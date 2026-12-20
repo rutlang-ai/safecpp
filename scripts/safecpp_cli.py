@@ -56,6 +56,23 @@ def compile_flags(entry):
                 raise ValueError(f'missing argument for {flag}')
         elif flag in ('-c', '-w', '-MD', '-MMD', '-MP', '-MG'):
             continue
+        elif flag.startswith('-Wp,'):
+            parts = flag.split(',')[1:]
+            kept = []
+            skip_next = False
+            for part in parts:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if part in ('-MD', '-MMD', '-MP', '-MG'):
+                    skip_next = part in ('-MD', '-MMD')
+                    continue
+                if part in ('-MF', '-MT', '-MQ', '-MJ'):
+                    skip_next = True
+                    continue
+                kept.append(part)
+            if kept:
+                flags.append('-Wp,' + ','.join(kept))
         elif not flag.startswith(('-MF', '-MT', '-MQ', '-MJ')):
             flags.append(flag)
     return flags

@@ -61,6 +61,22 @@ char use(Cell& source) {
         database.write_text('[]')
         self.run_cli(2, '-p', build)
 
+    def test_forwarded_dependency_flags_preserve_preprocessor_and_depfile(self):
+        source = self.root / 'forwarded.cc'
+        source.write_text('#ifndef FORWARDED\n#error forwarded preprocessor flag was lost\n#endif\n')
+        dep = self.root / 'forwarded.d'
+        database = self.root / 'compile_commands.json'
+        for option in ('-MD', '-MMD'):
+            dep.write_text('preserve')
+            database.write_text(json.dumps([dict(
+                directory=str(self.root),
+                file=source.name,
+                command=(f'clang++ -std=c++23 -Wp,{option},forwarded.d '
+                         '-Wp,-DFORWARDED ' + source.name),
+            )]))
+            self.run_cli(0, '-p', database)
+            self.assertEqual(dep.read_text(), 'preserve')
+
     def test_require_completion_for_requested_input(self):
         self.assertIn('expected one CFG completion', self.run_cli(2, '--clang', '/usr/bin/true', self.source))
         database = self.root / 'compile_commands.json'

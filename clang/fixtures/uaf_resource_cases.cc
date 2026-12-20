@@ -42,6 +42,19 @@ struct PtrHolder {
     const Cell* external;
 };
 
+struct RefHolder {
+    const Cell& external;
+};
+
+struct Box {
+    Cell cell;
+    Cell* link;
+};
+
+struct ViaPtr {
+    Box* link;
+};
+
 struct SAFECPP_POOLED_OBJECT Session {
     char state;
     SAFECPP_INVALIDATES void retire();
@@ -101,6 +114,38 @@ const char* unrelated_field(const Cell& declared SAFECPP_VIEW, const Holder& hol
 const Cell* unrelated_resource_field(const Cell& declared SAFECPP_VIEW,
                                      const PtrHolder& holder) {
     return holder.external;
+}
+
+const Cell& embedded_resource(const Cell& declared SAFECPP_VIEW, const Box& box) {
+    // expected-error@+1 {{returned view borrows from parameter 'box' missing SAFECPP_VIEW}}
+    return box.cell;
+}
+
+const Cell* embedded_resource_address(const Cell& declared SAFECPP_VIEW, const Box& box) {
+    // expected-error@+1 {{returned view borrows from parameter 'box' missing SAFECPP_VIEW}}
+    return &box.cell;
+}
+
+const Cell& unrelated_reference_field(const Cell& declared SAFECPP_VIEW,
+                                      const RefHolder& holder) {
+    return holder.external;
+}
+
+const Cell* nested_pointer_field(const Cell& declared SAFECPP_VIEW, const Box& box) {
+    return box.link;
+}
+
+const Cell& nested_pointer_member(const Cell& declared SAFECPP_VIEW, const ViaPtr& box) {
+    return box.link->cell;
+}
+
+const Cell& nested_pointer_member_deref(const Cell& declared SAFECPP_VIEW, const ViaPtr& box) {
+    return (*box.link).cell;
+}
+
+const Cell& direct_box_pointer(const Cell& declared SAFECPP_VIEW, const Box* box) {
+    // expected-error@+1 {{returned view borrows from parameter 'box' missing SAFECPP_VIEW}}
+    return box->cell;
 }
 
 const Cell* pick(const Cell* origin SAFECPP_VIEW);

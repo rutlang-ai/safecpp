@@ -7231,6 +7231,20 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
 
     // Use the same joined alias sets as the lifetime check. An empty set can
     // denote a null result or an unknown origin, so diagnose only known roots.
+    static bool by_value_member_chain(const Expr* expr, unsigned depth = 0) {
+        if (!expr || depth > 8) return false;
+        expr = strip_wrappers(expr);
+        if (const auto* unary = dyn_cast_or_null<UnaryOperator>(expr);
+            unary && (unary->getOpcode() == UO_Deref || unary->getOpcode() == UO_AddrOf))
+            return by_value_member_chain(unary->getSubExpr(), depth + 1);
+        const auto* member = dyn_cast_or_null<MemberExpr>(expr);
+        if (!member) return true;
+        const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl());
+        if (!field || field->getType()->isPointerType() || field->getType()->isReferenceType())
+            return false;
+        return by_value_member_chain(member->getBase(), depth + 1);
+    }
+
     static std::set<OwnerKey> direct_resource_owner_keys(const Expr* expr,
                                                          const CfgState& state,
                                                          unsigned depth = 0) {
@@ -7250,6 +7264,14 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         if (const auto* uop = dyn_cast<UnaryOperator>(expr);
             uop && (uop->getOpcode() == UO_AddrOf || uop->getOpcode() == UO_Deref))
             return direct_resource_owner_keys(uop->getSubExpr(), state, depth + 1);
+        if (const auto* member = dyn_cast<MemberExpr>(expr)) {
+            const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl());
+            if (!field || field->getType()->isPointerType() || field->getType()->isReferenceType() ||
+                !is_tracked_owner_type(field->getType()))
+                return {};
+            if (!by_value_member_chain(member->getBase())) return {};
+            return extract_owner_keys(expr, state);
+        }
         if (!isa<DeclRefExpr>(expr) && !isa<CXXThisExpr>(expr)) return {};
         if (!is_tracked_owner_type(expr->getType())) return {};
         return extract_owner_keys(expr, state);

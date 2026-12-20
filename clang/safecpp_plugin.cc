@@ -6380,14 +6380,6 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                (method->getIdentifier() && is_invalidation_method(method->getName()));
     }
 
-    static bool invalidates_receiver(const CXXMemberCallExpr* call) {
-        const auto* obj = call->getImplicitObjectArgument();
-        if (!obj) return false;
-        const auto* method = call->getMethodDecl();
-        if (is_tracked_owner_type(obj->getType())) return is_consuming_method(method);
-        return annotated(method, "safecpp.invalidates") && is_tracked_conn_type(obj->getType());
-    }
-
     static bool is_consuming_param(const ParmVarDecl* param) {
         if (!param) return false;
         if (annotated(param, "safecpp.invalidates")) return true;
@@ -6461,6 +6453,29 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         return isa<CXXOperatorCallExpr>(call) && method && method->isImplicitObjectMemberFunction()
                    ? 1
                    : 0;
+    }
+
+    // Return the receiver only when its call contract invalidates it. Clang
+    // stores an implicit operator receiver at the same offset used by call
+    // argument forwarding; keep this recognition shared by both paths.
+    static const Expr* invalidated_receiver(const CallExpr* call) {
+        const CXXMethodDecl* method = nullptr;
+        const Expr* receiver = nullptr;
+        if (const auto* member = dyn_cast<CXXMemberCallExpr>(call)) {
+            method = member->getMethodDecl();
+            receiver = member->getImplicitObjectArgument();
+        } else if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call)) {
+            method = dyn_cast_or_null<CXXMethodDecl>(op->getDirectCallee());
+            const unsigned offset = call_arg_offset(call, method);
+            if (offset == 0 || op->getNumArgs() < offset) return nullptr;
+            receiver = op->getArg(offset - 1);
+        }
+        if (!method || !receiver) return nullptr;
+        if (is_tracked_owner_type(receiver->getType()))
+            return is_consuming_method(method) ? receiver : nullptr;
+        return annotated(method, "safecpp.invalidates") && is_tracked_conn_type(receiver->getType())
+                   ? receiver
+                   : nullptr;
     }
 
     // Preserve a bool parameter through reordered calls and negation. An
@@ -6564,8 +6579,10 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             if (!llvm::is_contained(effects, effect)) effects.push_back(std::move(effect));
         };
         auto record_receiver = [&](const Expr* expr) {
-            const auto* member = dyn_cast_or_null<CXXMemberCallExpr>(strip_wrappers(expr));
-            if (member && invalidates_receiver(member)) record(member->getImplicitObjectArgument());
+            const auto* candidate = dyn_cast_or_null<CallExpr>(strip_wrappers(expr));
+            if (candidate) {
+                if (const Expr* receiver = invalidated_receiver(candidate)) record(receiver);
+            }
         };
         record_receiver(call);
         const bool closes = uses_implicit_close_target(target);
@@ -7131,11 +7148,11 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             const auto* method = mcall->getMethodDecl();
             if (method) {
                 const llvm::ArrayRef<const Expr*> args(mcall->getArgs(), mcall->getNumArgs());
-                if (invalidates_receiver(mcall)) {
-                    if (is_tracked_conn_type(obj->getType()))
-                        invalidate_conns_from_expr(obj, state);
+                if (const Expr* receiver = invalidated_receiver(mcall)) {
+                    if (is_tracked_conn_type(receiver->getType()))
+                        invalidate_conns_from_expr(receiver, state);
                     else
-                        invalidate_owners(extract_owner_keys(obj, state), state, mcall);
+                        invalidate_owners(extract_owner_keys(receiver, state), state, mcall);
                 } else {
                     invalidate_conn_destroy_call(method, args, state);
                 }
@@ -7150,11 +7167,17 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 eval_expr(arg, state, report_diagnostics, cfg_stmts, unevaluated_stmts);
             const FunctionDecl* callee = call->getDirectCallee();
             const unsigned arg_offset = call_arg_offset(call, callee);
-            if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(call)) {
-                if (ocall->getOperator() == OO_Equal && ocall->getNumArgs() >= 1 &&
-                    is_tracked_owner_type(ocall->getArg(0)->getType())) {
-                    invalidate_owners(extract_owner_keys(ocall->getArg(0), state), state, ocall);
-                }
+            if (const Expr* receiver = invalidated_receiver(call)) {
+                if (is_tracked_conn_type(receiver->getType()))
+                    invalidate_conns_from_expr(receiver, state);
+                else
+                    invalidate_owners(extract_owner_keys(receiver, state), state, call);
+            } else if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(call);
+                       ocall && ocall->getOperator() == OO_Equal && ocall->getNumArgs() >= 1 &&
+                       is_tracked_owner_type(ocall->getArg(0)->getType())) {
+                // Preserve the legacy owner-assignment behavior when the
+                // assignment itself has no invalidation contract.
+                invalidate_owners(extract_owner_keys(ocall->getArg(0), state), state, ocall);
             }
             if (callee) {
                 const llvm::ArrayRef<const Expr*> args(call->getArgs(), call->getNumArgs());

@@ -27,6 +27,7 @@ struct SAFECPP_SLOT Cell {
 struct SAFECPP_POOLED_OBJECT Session {
     char state;
     SAFECPP_INVALIDATES void retire();
+    SAFECPP_INVALIDATES Session& operator=(const Session& other);
 };
 
 void consume(Ticket<char>&&);
@@ -85,6 +86,49 @@ char either_source(Cell& first, Cell& second) {
 struct Reader {
     const char* operator()(const Cell& peer, const Cell& source SAFECPP_VIEW) const;
 };
+
+struct SAFECPP_LEASE Callable {
+    SAFECPP_VIEW const char* inspect() const;
+    SAFECPP_INVALIDATES void operator()();
+    SAFECPP_INVALIDATES void operator()(int value);
+    void operator()(const char* value) const;
+};
+
+void operator_direct(Callable& cell) {
+    const auto* bytes = cell.inspect();
+    cell();
+    // expected-warning@+1 {{use of pointer or reference alias after owning lease/slot}}
+    inspect_only(bytes);
+}
+
+void operator_explicit(Callable& cell) {
+    const auto* bytes = cell.inspect();
+    cell.operator()();
+    // expected-warning@+1 {{use of pointer or reference alias after owning lease/slot}}
+    inspect_only(bytes);
+}
+
+void operator_with_argument(Callable& cell, int value) {
+    const auto* bytes = cell.inspect();
+    cell(value);
+    // expected-warning@+1 {{use of pointer or reference alias after owning lease/slot}}
+    inspect_only(bytes);
+}
+
+void invoke_callable(Callable& cell) { cell(); }
+
+void operator_forward(Callable& cell) {
+    const auto* bytes = cell.inspect();
+    invoke_callable(cell);
+    // expected-warning@+1 {{use of pointer or reference alias after owning lease/slot}}
+    inspect_only(bytes);
+}
+
+void operator_noninvalidating(Callable& cell) {
+    const auto* bytes = cell.inspect();
+    cell(nullptr);
+    inspect_only(bytes);
+}
 
 void operator_view(Reader read, Cell& first, Cell& second) {
     const auto* bytes = read(first, second);
@@ -176,6 +220,12 @@ void member(Session& session) {
     session.retire();
     // expected-warning@+1 {{use of connection or pooled object after close/free}}
     session.state = 3;
+}
+
+void pooled_assignment(Session& target, const Session& source) {
+    target = source;
+    // expected-warning@+1 {{use of connection or pooled object after close/free}}
+    target.state = 4;
 }
 
 }  // namespace resource_tests

@@ -76,6 +76,11 @@ def compile_flags(entry):
             operand = next(args, None)
             if operand is None:
                 raise ValueError('missing argument for -Xclang')
+            if operand in ('-serialize-diagnostic-file', '-dependency-file'):
+                marker = next(args, None)
+                if marker != '-Xclang' or next(args, None) is None:
+                    raise ValueError(f'malformed {flag} {operand} output sequence')
+                continue
             flags.extend((flag, operand))
         elif flag in ('-o', '-MF', '-MT', '-MQ', '-MJ', '--serialize-diagnostics',
                       '-serialize-diagnostics'):

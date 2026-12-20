@@ -7264,9 +7264,16 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         if (const auto* uop = dyn_cast<UnaryOperator>(expr);
             uop && (uop->getOpcode() == UO_AddrOf || uop->getOpcode() == UO_Deref))
             return direct_resource_owner_keys(uop->getSubExpr(), state, depth + 1);
-        if (const auto* comma = dyn_cast<BinaryOperator>(expr);
-            comma && comma->getOpcode() == BO_Comma)
-            return direct_resource_owner_keys(comma->getRHS(), state, depth + 1);
+        if (const auto* binary = dyn_cast<BinaryOperator>(expr)) {
+            if (binary->getOpcode() == BO_Comma)
+                return direct_resource_owner_keys(binary->getRHS(), state, depth + 1);
+            if (binary->getOpcode() == BO_Assign)
+                return direct_resource_owner_keys(
+                    binary->getLHS()->getType()->isPointerType() ? binary->getRHS()
+                                                                  : binary->getLHS(),
+                    state,
+                    depth + 1);
+        }
         if (const auto* member = dyn_cast<MemberExpr>(expr)) {
             const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl());
             if (!field || field->getType()->isPointerType() || field->getType()->isReferenceType() ||

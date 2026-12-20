@@ -93,6 +93,31 @@ char use(Cell& source) {
         for path in (self.root / 'test.o', self.root / 'test.d', self.root / 'existing.dia'):
             self.assertEqual(path.read_text(), 'preserve')
 
+    def test_xclang_artifacts_are_preserved(self):
+        dep = self.root / 'xclang.d'
+        dia = self.root / 'xclang.dia'
+        dep.write_text('preserve')
+        dia.write_text('preserve')
+        database = self.root / 'compile_commands.json'
+        database.write_text(json.dumps([dict(
+            directory=str(self.root), file=self.source.name,
+            arguments=['clang++', '-std=c++23', '-Xclang', '-serialize-diagnostic-file',
+                       '-Xclang', str(dia), '-Xclang', '-dependency-file',
+                       '-Xclang', str(dep), self.source.name],
+        )]))
+        self.run_cli(0, '-p', database)
+        self.assertEqual(dep.read_text(), 'preserve')
+        self.assertEqual(dia.read_text(), 'preserve')
+
+    def test_xclang_artifact_sequence_rejects_unrelated_operand(self):
+        database = self.root / 'compile_commands.json'
+        database.write_text(json.dumps([dict(
+            directory=str(self.root), file=self.source.name,
+            arguments=['clang++', '-Xclang', '-dependency-file', '-DKEEP', self.source.name],
+        )]))
+        self.assertIn('malformed -Xclang -dependency-file output sequence',
+                      self.run_cli(2, '-p', database))
+
     def test_forwarded_dependency_flags_preserve_preprocessor_and_depfile(self):
         source = self.root / 'forwarded.cc'
         source.write_text('#ifndef FORWARDED\n#error forwarded preprocessor flag was lost\n#endif\n')

@@ -121,6 +121,17 @@ const Cell& comma_declared(const Cell& declared SAFECPP_VIEW, const Cell& other)
     return (static_cast<void>(other), declared);
 }
 
+const Cell* assign_undeclared(const Cell* declared SAFECPP_VIEW, const Cell* other) {
+    const Cell* result = other;
+    // expected-error@+1 {{returned view borrows from parameter 'other' missing SAFECPP_VIEW}}
+    return result = other;
+}
+
+const Cell* assign_declared(const Cell* declared SAFECPP_VIEW, const Cell* other) {
+    const Cell* result = other;
+    return result = declared;
+}
+
 const Cell* unrelated_resource_field(const Cell& declared SAFECPP_VIEW,
                                      const PtrHolder& holder) {
     return holder.external;

@@ -174,6 +174,51 @@ KQUEUE_INPUTS = ('src/runtime/kqueue_backend.cc', 'include/rut/runtime/kqueue_ba
                   'include/rut/runtime/kqueue_event_loop.h', 'tests/test_kqueue.cc')
 
 
+UAF_GATES = {
+    'pointer': UAF_POINTER_MESSAGES,
+    'allocator': UAF_ALLOCATOR_MESSAGES,
+    'heap': UAF_HEAP_MESSAGES,
+    'cfg': UAF_CFG_MESSAGES,
+}
+UAF_MESSAGE_GATE = {message: gate for gate, messages in UAF_GATES.items() for message in messages}
+UAF_COMPLETION = 'safecpp-uaf-complete: '
+
+
+def uaf_plugin_args(report_completion):
+    flags = []
+    for gate in UAF_GATES:
+        plugin = f'rut-uaf-{gate}-gate'
+        flags.extend(['-Xclang', '-add-plugin', '-Xclang', plugin,
+                      '-Xclang', f'-plugin-arg-{plugin}', '-Xclang', str(ROOT)])
+        if report_completion:
+            flags.extend(['-Xclang', f'-plugin-arg-{plugin}', '-Xclang', 'report-completion'])
+    return flags
+
+
+def verify_uaf_completion(cwd, source, stderr, accepted=()):
+    # Check each invocation separately, including multiple targets for one file.
+    # A clean diagnostic stream alone does not establish that Clang ran a visitor.
+    observed = Counter()
+    # Count warnings accepted by the inventory before deduplicating sites.
+    # The separate RE2 audit permits no UAF warnings.
+    counts = Counter(accepted)
+    expected = source.resolve()
+    for line in stderr.splitlines():
+        if not line.startswith(UAF_COMPLETION):
+            continue
+        gate, _, details = line[len(UAF_COMPLETION):].partition(' ')
+        emitted, _, filename = details.partition(' ')
+        if not filename or (cwd / filename).resolve() != expected:
+            raise RuntimeError(f'{source}: unexpected UAF input for {gate}: {filename!r}')
+        if emitted != str(counts[gate]):
+            raise RuntimeError(f'{source}: UAF {gate} warning count mismatch, '
+                               f'plugin reported {emitted!r}, inventory accepted {counts[gate]}')
+        observed[gate] += 1
+    if observed != Counter(UAF_GATES.keys()):
+        raise RuntimeError(f'{source}: expected one UAF completion per gate {tuple(UAF_GATES)}, '
+                           f'got {dict(observed)}')
+
+
 def tracked_gate_inputs():
     # A new source directory must not silently fall outside the build.
     names = subprocess.check_output(['git', 'ls-files', '-z'], cwd=ROOT)
@@ -515,6 +560,7 @@ def audit_kqueue_parameters(args, plugin_args, strict_uaf_files=None, allowed_ua
         if len(diagnostics) != sum(run.stderr.count(f'warning: {message}')
                                    for message in kqueue_messages):
             raise RuntimeError(f'could not read native kqueue parameter diagnostics\n{run.stderr}')
+        accepted_uaf = Counter()
         for filename, line, column, first, start, last, end, message, identity in diagnostics:
             reported = (cwd / filename).resolve()
             if ((reported in paths and in_runtime_scope(reported)) or
@@ -532,7 +578,11 @@ def audit_kqueue_parameters(args, plugin_args, strict_uaf_files=None, allowed_ua
                       (strict_uaf_cfg and in_runtime_scope(reported)))) or
                     (message == UAF_ORIGIN_MESSAGE and first_party(reported))):
                 span = tuple(map(int, (first, start, last, end))) if first else ()
+                if message in UAF_MESSAGE_GATE:
+                    accepted_uaf[UAF_MESSAGE_GATE[message]] += 1
                 findings.add((reported, int(line), int(column), span, message, identity))
+        if coverage:
+            verify_uaf_completion(cwd, path, run.stderr, accepted_uaf)
 
     if coverage:
         covered.difference_update(missing_sources)
@@ -739,6 +789,12 @@ def audit_re2(args, plugin_args):
             failed.add(source)
             print(run.stderr)
             continue
+        try:
+            verify_uaf_completion(cwd, source, run.stderr)
+        except RuntimeError as error:
+            failed.add(source)
+            print(error)
+            continue
         seen.add(source)
         for line in run.stderr.splitlines():
             depth, _, header = line.partition(' ')
@@ -893,14 +949,7 @@ def main():
     load_plugin = ['-fsyntax-only', '-Xclang', '-load', '-Xclang', str(args.plugin.resolve())]
     parameter_width_check = ['-Xclang', '-add-plugin', '-Xclang', 'rut-u32-parameters',
                              '-Xclang', '-plugin-arg-rut-u32-parameters', '-Xclang', str(ROOT)]
-    uaf_pointer_check = ['-Xclang', '-add-plugin', '-Xclang', 'rut-uaf-pointer-gate',
-                         '-Xclang', '-plugin-arg-rut-uaf-pointer-gate', '-Xclang', str(ROOT)]
-    uaf_allocator_check = ['-Xclang', '-add-plugin', '-Xclang', 'rut-uaf-allocator-gate',
-                           '-Xclang', '-plugin-arg-rut-uaf-allocator-gate', '-Xclang', str(ROOT)]
-    uaf_heap_check = ['-Xclang', '-add-plugin', '-Xclang', 'rut-uaf-heap-gate',
-                      '-Xclang', '-plugin-arg-rut-uaf-heap-gate', '-Xclang', str(ROOT)]
-    uaf_cfg_check = ['-Xclang', '-add-plugin', '-Xclang', 'rut-uaf-cfg-gate',
-                     '-Xclang', '-plugin-arg-rut-uaf-cfg-gate', '-Xclang', str(ROOT)]
+    uaf_checks = uaf_plugin_args(args.uaf_coverage or args.audit_re2)
     strict_uaf_files, allowed_uaf_files = resolve_uaf_policy_files(args, parser)
     allowed_escape_files = resolve_uaf_escape_allowlist(args, parser)
     allowed_heap_files = resolve_uaf_heap_allowlist(args, parser)
@@ -914,15 +963,13 @@ def main():
     if args.audit_re2:
         if args.audit_kqueue_parameters or args.uaf_coverage:
             parser.error('--audit-re2 must run separately from the project audit')
-        return audit_re2(args, [*load_plugin, *uaf_pointer_check, *uaf_allocator_check,
-                                *uaf_heap_check, *uaf_cfg_check])
+        return audit_re2(args, [*load_plugin, *uaf_checks])
     if args.audit_kqueue_parameters:
         if not args.u32_parameter_base:
             parser.error('the native kqueue audit requires a parameter comparison base')
         return audit_kqueue_parameters(
             args,
-            [*load_plugin, *parameter_width_check, *uaf_pointer_check, *uaf_allocator_check,
-             *uaf_heap_check, *uaf_cfg_check],
+            [*load_plugin, *parameter_width_check, *uaf_checks],
             strict_uaf_files=strict_uaf_files,
             allowed_uaf_files=allowed_uaf_files,
             allowed_escape_files=allowed_escape_files,
@@ -1087,6 +1134,9 @@ def main():
                     str(args.plugin.resolve()), *uaf_cfg_verify_check, '-Xclang', '-verify',
                     *ISYSTEM_FLAGS, '-std=c++23',
                     FIXTURES_DIR / 'uaf_cfg_gate_cases.cc'], check=True)
+    verify_fixture([args.clang, *load_plugin, '-Xclang', '-add-plugin', '-Xclang',
+                    'safecpp-uaf-cfg-gate', '-Xclang', '-verify', '-std=c++23',
+                    '-I', SAFECPP_INCLUDE, FIXTURES_DIR / 'uaf_resource_cases.cc'], check=True)
     cast_check = ['-Xclang', '-add-plugin', '-Xclang', 'rut-explicit-cast-style']
     verify_fixture([args.clang, '-fsyntax-only', '-Xclang', '-load', '-Xclang',
                     str(args.plugin.resolve()), *cast_check, '-Xclang', '-verify',
@@ -1224,6 +1274,8 @@ def main():
                     flags += ('--target=arm64-apple-darwin', '-ffreestanding')
                 elif path.name == 'borrow_cases.cc':
                     flags += ('-ferror-limit=0', '-Xclang', '-verify=expected,escape')
+                elif path.name == 'uaf_contract_cases.cc':
+                    flags += ('-Xclang', '-verify')
                 elif path.name == 'uaf_cfg_gate_cases.cc':
                     flags += ('-Xclang', '-verify=typestate')
             elif path.parent == ROOT / 'scripts/musl_derisk':
@@ -1276,7 +1328,7 @@ def main():
         else:
             compiler += load_plugin
         if production or args.uaf_coverage:
-            compiler += [*uaf_pointer_check, *uaf_allocator_check, *uaf_heap_check, *uaf_cfg_check]
+            compiler += uaf_checks
         if args.uaf_coverage and input_file.suffix != '.c':
             compiler += BORROW_FLAGS
         if (production and parameter_files) or args.uaf_coverage:
@@ -1294,6 +1346,7 @@ def main():
         sites = set()
         strict_observed = set()
         parameter_keys = defaultdict(Counter)
+        accepted_uaf = Counter()
         for filename, line, column, first, start, last, end, message, identity in diagnostics:
             if message == STRICT_SIGNED_BUFFER_OBSERVED:
                 if not identity:
@@ -1318,6 +1371,8 @@ def main():
                 if inherited_overflow_call(base, path, span):
                     continue
             site = (path, line, int(column), span, message)
+            if message in UAF_MESSAGE_GATE:
+                accepted_uaf[UAF_MESSAGE_GATE[message]] += 1
             sites.add(site)
             if message == UNSIGNED_PARAMETER_MESSAGE:
                 if not identity:
@@ -1329,6 +1384,7 @@ def main():
                 cwd, input_file, run.stderr, parameter_files, parameter_file_names)
         gate_seen = set()
         if args.uaf_coverage:
+            verify_uaf_completion(cwd, input_file, run.stderr, accepted_uaf)
             gate_seen = included_parameter_files(cwd, input_file, run.stderr, gate_headers, gate_names)
             gate_seen.add(input_file)
         return sites, covered, parameter_keys, strict_observed, gate_seen

@@ -4144,6 +4144,25 @@ class MixedSignCompareAction : public PluginASTAction {
     }
 };
 
+// Count each warning after visitor deduplication but before Clang decides
+// whether and how to print it. Hard errors already fail the compilation.
+class UafWarnings {
+    int64_t count = 0;
+
+public:
+    void report(ASTContext& context,
+                SourceLocation loc,
+                const char* message,
+                CharSourceRange range) {
+        ++count;
+        auto& diagnostics = context.getDiagnostics();
+        const auto id = diagnostics.getCustomDiagID(DiagnosticsEngine::Warning, "%0");
+        diagnostics.Report(loc, id) << message << range;
+    }
+
+    int64_t size() const { return count; }
+};
+
 class UafPointerGateVisitor : public RecursiveASTVisitor<UafPointerGateVisitor> {
     ASTContext& context;
     std::string checkout;
@@ -4532,10 +4551,8 @@ class UafPointerGateVisitor : public RecursiveASTVisitor<UafPointerGateVisitor> 
     void report_origin(SourceLocation loc, CharSourceRange range) {
         if (!is_first_party_location(loc) || !reported_origins.insert(loc.getRawEncoding()).second)
             return;
-        auto& diagnostics = context.getDiagnostics();
-        const auto id = diagnostics.getCustomDiagID(
-            DiagnosticsEngine::Warning, "type source introduces a raw UAF-prone pointer field");
-        diagnostics.Report(loc, id) << range;
+        warnings.report(
+            context, loc, "type source introduces a raw UAF-prone pointer field", range);
     }
 
     void report_macro_spelling(SourceLocation spelling) {
@@ -4544,10 +4561,10 @@ class UafPointerGateVisitor : public RecursiveASTVisitor<UafPointerGateVisitor> 
         const auto key = std::make_pair(source.getFileID(spelling).getHashValue(),
                                         source.getSpellingLineNumber(spelling));
         if (!reported_macro_lines.insert(key).second) return;
-        auto& diagnostics = context.getDiagnostics();
-        const auto id = diagnostics.getCustomDiagID(
-            DiagnosticsEngine::Warning, "type source introduces a raw UAF-prone pointer field");
-        diagnostics.Report(spelling, id) << CharSourceRange::getTokenRange(spelling);
+        warnings.report(context,
+                        spelling,
+                        "type source introduces a raw UAF-prone pointer field",
+                        CharSourceRange::getTokenRange(spelling));
     }
 
     void report_type_macro(SourceLocation loc) {
@@ -4588,9 +4605,7 @@ class UafPointerGateVisitor : public RecursiveASTVisitor<UafPointerGateVisitor> 
                       const OriginInfo& origins) {
         const auto& source = context.getSourceManager();
         if (reported.insert({exp_loc.getRawEncoding(), field_loc.getRawEncoding()}).second) {
-            auto& diagnostics = context.getDiagnostics();
-            const auto id = diagnostics.getCustomDiagID(DiagnosticsEngine::Warning, "%0");
-            diagnostics.Report(exp_loc, id) << message << source.getExpansionRange(range);
+            warnings.report(context, exp_loc, message, source.getExpansionRange(range));
         }
         report_origins(origins);
     }
@@ -4717,6 +4732,9 @@ class UafPointerGateVisitor : public RecursiveASTVisitor<UafPointerGateVisitor> 
     }
 
 public:
+    static constexpr llvm::StringLiteral gate_name = "pointer";
+    UafWarnings warnings;
+
     UafPointerGateVisitor(ASTContext& context, std::string checkout)
         : context(context), checkout(std::move(checkout)) {}
 
@@ -4787,31 +4805,6 @@ public:
             audit_member(*declaration, dyn_cast<CXXRecordDecl>(declaration->getDeclContext()));
         else if (declaration->hasGlobalStorage())
             audit_global_var(*declaration);
-        return true;
-    }
-};
-
-class UafPointerGateConsumer : public ASTConsumer {
-    std::string checkout;
-
-public:
-    explicit UafPointerGateConsumer(std::string checkout) : checkout(std::move(checkout)) {}
-
-    void HandleTranslationUnit(ASTContext& context) override {
-        UafPointerGateVisitor(context, checkout).TraverseDecl(context.getTranslationUnitDecl());
-    }
-};
-
-class UafPointerGateAction : public PluginASTAction {
-    std::string checkout;
-
-    std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance&, llvm::StringRef) override {
-        return std::make_unique<UafPointerGateConsumer>(checkout);
-    }
-
-    bool ParseArgs(const CompilerInstance&, const std::vector<std::string>& args) override {
-        if (args.size() > 1) return false;
-        if (!args.empty()) checkout = args.front();
         return true;
     }
 };
@@ -4903,12 +4896,13 @@ class UafAllocatorGateVisitor : public RecursiveASTVisitor<UafAllocatorGateVisit
         const SourceLocation exp_loc = source.getExpansionLoc(loc);
         if (!is_runtime_location(exp_loc)) return;
         if (!reported.insert({exp_loc.getRawEncoding(), kind_id}).second) return;
-        auto& diagnostics = context.getDiagnostics();
-        const auto id = diagnostics.getCustomDiagID(DiagnosticsEngine::Warning, "%0");
-        diagnostics.Report(exp_loc, id) << message << source.getExpansionRange(range);
+        warnings.report(context, exp_loc, message, source.getExpansionRange(range));
     }
 
 public:
+    static constexpr llvm::StringLiteral gate_name = "allocator";
+    UafWarnings warnings;
+
     UafAllocatorGateVisitor(ASTContext& context, std::string checkout)
         : context(context), checkout(std::move(checkout)) {}
 
@@ -4957,31 +4951,6 @@ public:
         if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(ref->getDecl())) {
             check_method_use(method, ref->getLocation(), ref->getSourceRange());
         }
-        return true;
-    }
-};
-
-class UafAllocatorGateConsumer : public ASTConsumer {
-    std::string checkout;
-
-public:
-    explicit UafAllocatorGateConsumer(std::string checkout) : checkout(std::move(checkout)) {}
-
-    void HandleTranslationUnit(ASTContext& context) override {
-        UafAllocatorGateVisitor(context, checkout).TraverseDecl(context.getTranslationUnitDecl());
-    }
-};
-
-class UafAllocatorGateAction : public PluginASTAction {
-    std::string checkout;
-
-    std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance&, llvm::StringRef) override {
-        return std::make_unique<UafAllocatorGateConsumer>(checkout);
-    }
-
-    bool ParseArgs(const CompilerInstance&, const std::vector<std::string>& args) override {
-        if (args.size() > 1) return false;
-        if (!args.empty()) checkout = args.front();
         return true;
     }
 };
@@ -5036,12 +5005,13 @@ class UafHeapGateVisitor : public RecursiveASTVisitor<UafHeapGateVisitor> {
         const SourceLocation exp_loc = source.getExpansionLoc(loc);
         if (!is_runtime_location(exp_loc)) return;
         if (!reported.insert({exp_loc.getRawEncoding(), kind_id}).second) return;
-        auto& diagnostics = context.getDiagnostics();
-        const auto id = diagnostics.getCustomDiagID(DiagnosticsEngine::Warning, "%0");
-        diagnostics.Report(exp_loc, id) << message << source.getExpansionRange(range);
+        warnings.report(context, exp_loc, message, source.getExpansionRange(range));
     }
 
 public:
+    static constexpr llvm::StringLiteral gate_name = "heap";
+    UafWarnings warnings;
+
     UafHeapGateVisitor(ASTContext& context, std::string checkout)
         : context(context), checkout(std::move(checkout)) {}
 
@@ -5082,31 +5052,6 @@ public:
                expr->getSourceRange(),
                2,
                "runtime uses raw heap new/delete; use Arena, SlicePool, or SlabPool");
-        return true;
-    }
-};
-
-class UafHeapGateConsumer : public ASTConsumer {
-    std::string checkout;
-
-public:
-    explicit UafHeapGateConsumer(std::string checkout) : checkout(std::move(checkout)) {}
-
-    void HandleTranslationUnit(ASTContext& context) override {
-        UafHeapGateVisitor(context, checkout).TraverseDecl(context.getTranslationUnitDecl());
-    }
-};
-
-class UafHeapGateAction : public PluginASTAction {
-    std::string checkout;
-
-    std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance&, llvm::StringRef) override {
-        return std::make_unique<UafHeapGateConsumer>(checkout);
-    }
-
-    bool ParseArgs(const CompilerInstance&, const std::vector<std::string>& args) override {
-        if (args.size() > 1) return false;
-        if (!args.empty()) checkout = args.front();
         return true;
     }
 };
@@ -5253,11 +5198,31 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                name == "rut::PinnedConfigSlot";
     }
 
+    static bool annotated(const Decl* decl, llvm::StringRef tag) {
+        if (!decl || !decl->hasAttrs()) return false;
+        for (const auto* attr : decl->specific_attrs<AnnotateAttr>()) {
+            if (attr->getAnnotation() == tag) return true;
+        }
+        return false;
+    }
+
+    static bool annotated_record(const CXXRecordDecl* record, llvm::StringRef tag) {
+        if (const auto* definition = record->getDefinition()) record = definition;
+        if (annotated(record, tag)) return true;
+        // Explicit specializations need not inherit the primary template's attributes.
+        const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(record);
+        if (!spec) return false;
+        const auto* primary = spec->getSpecializedTemplate()->getTemplatedDecl();
+        if (const auto* definition = primary->getDefinition()) primary = definition;
+        return annotated(primary, tag);
+    }
+
     static bool is_tracked_lease_type(QualType type) {
         if (type.isNull()) return false;
         type = type.getNonReferenceType().getCanonicalType().getUnqualifiedType();
         const auto* record = type->getAsCXXRecordDecl();
         if (!record) return false;
+        if (annotated_record(record, "safecpp.lease")) return true;
         const std::string name = record->getQualifiedNameAsString();
         return name == "rut::SliceLease" || name == "rut::SlabLease" || name == "rut::EpochLease";
     }
@@ -5269,6 +5234,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             type = ptr->getPointeeType().getCanonicalType().getUnqualifiedType();
         const auto* record = type->getAsCXXRecordDecl();
         if (!record) return false;
+        if (annotated_record(record, "safecpp.lease") || annotated_record(record, "safecpp.slot"))
+            return true;
         const std::string name = record->getQualifiedNameAsString();
         return name == "rut::SliceLease" || name == "rut::SliceSlot" ||
                name == "rut::ReceiveSlice" || name == "rut::SliceSlot::Link" ||
@@ -5283,6 +5250,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             type = ptr->getPointeeType().getCanonicalType().getUnqualifiedType();
         const auto* record = type->getAsCXXRecordDecl();
         if (!record) return false;
+        if (annotated_record(record, "safecpp.pooled_object")) return true;
         const std::string name = record->getQualifiedNameAsString();
         return name == "rut::Connection" || name == "rut::ConnectionBase" ||
                name == "rut::Http2Conn";
@@ -5364,18 +5332,39 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         return nullptr;
     }
 
-    static const Expr* pinned_config_ptr_arg(const CallExpr* call) {
-        if (!call || call->getNumArgs() != 1) return nullptr;
-        const FunctionDecl* callee = call->getDirectCallee();
-        if (!callee || !callee->getIdentifier() || callee->getName() != "pinned_config_ptr")
-            return nullptr;
-        const Expr* arg0 = call->getArg(0);
-        return (arg0 && is_tracked_owner_type(arg0->getType())) ? arg0 : nullptr;
-    }
+    // Recover all possible owners of a returned view from the visible declaration.
+    // An operator call can carry an implicit receiver in its argument list.
+    static llvm::SmallVector<const Expr*, 2> view_sources(const CallExpr* call) {
+        llvm::SmallVector<const Expr*, 2> sources;
+        const auto* callee = call->getDirectCallee();
+        if (!callee) return sources;
+        auto add = [&](const Expr* source) {
+            if (source && is_tracked_owner_type(source->getType())) sources.push_back(source);
+        };
+        const unsigned offset = call_arg_offset(call, callee);
+        for (unsigned i = 0; i < callee->getNumParams() && i + offset < call->getNumArgs(); ++i) {
+            if (annotated(callee->getParamDecl(i), "safecpp.view")) add(call->getArg(i + offset));
+        }
 
-    static bool is_alias_getter_method(llvm::StringRef name) {
-        return name == "data" || name == "as" || name == "get" || name == "resolve" ||
-               name == "config_ptr" || name == "config";
+        // An explicit parameter contract takes precedence over legacy getter names.
+        const auto* member = dyn_cast<CXXMemberCallExpr>(call);
+        const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
+        const auto name = callee->getIdentifier() ? callee->getName() : llvm::StringRef();
+        if (member) {
+            if (annotated(callee, "safecpp.view") ||
+                (sources.empty() &&
+                 (name == "data" || name == "as" || name == "get" || name == "resolve" ||
+                  name == "config_ptr" || name == "config")))
+                add(member->getImplicitObjectArgument());
+        } else if (op && op->getNumArgs()) {
+            if ((offset && annotated(callee, "safecpp.view")) ||
+                (sources.empty() &&
+                 (op->getOperator() == OO_Star || op->getOperator() == OO_Arrow)))
+                add(op->getArg(0));
+        } else if (sources.empty() && name == "pinned_config_ptr" && call->getNumArgs() == 1) {
+            add(call->getArg(0));
+        }
+        return sources;
     }
 
     static bool is_invalidation_method(llvm::StringRef name) {
@@ -5387,9 +5376,18 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                name == "unpin" || name == "set_borrowed";
     }
 
-    static bool is_conn_destroy_method(llvm::StringRef name) {
-        return name == "free_conn" || name == "free_conn_impl" || name == "close_conn" ||
-               name == "close_conn_if_live" || name == "close_conn_after_complete_response";
+    static bool uses_implicit_close_target(const FunctionDecl* callee) {
+        if (!callee || !callee->getIdentifier()) return false;
+        const auto name = callee->getName();
+        if (name != "free_conn" && name != "free_conn_impl" && name != "close_conn" &&
+            name != "close_conn_if_live" && name != "close_conn_after_complete_response")
+            return false;
+        // Only infer the first pooled argument when the contract leaves the target implicit.
+        for (const auto* param : callee->parameters()) {
+            if (annotated(param, "safecpp.invalidates") && is_tracked_conn_type(param->getType()))
+                return false;
+        }
+        return true;
     }
 
     bool path_has_prefix(llvm::StringRef path, llvm::StringRef sub) const {
@@ -5619,6 +5617,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         }
         if (!expr) return {};
         if (fields.empty()) {
+            if (isa<CXXThisExpr>(expr) && is_tracked_owner_type(expr->getType()))
+                return {make_owner_key(nullptr, nullptr, fields)};
             if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
                 const auto* var = dyn_cast<VarDecl>(ref->getDecl());
                 if (!var) return {};
@@ -5840,42 +5840,27 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         }
         if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
             if (require_address) return {};
+            if (is_tracked_owner_type(mem->getBase()->getType()))
+                return owner_keys_with_enclosing(mem->getBase(), state, mem->isArrow(), depth);
             return derive_owners_from_expr(mem->getBase(), state, mem->isArrow(), depth + 1);
         }
-        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(expr)) {
-            const auto* method = mcall->getMethodDecl();
-            if (method && method->getIdentifier() && is_alias_getter_method(method->getName())) {
-                const Expr* obj = mcall->getImplicitObjectArgument();
-                if (obj && is_tracked_owner_type(obj->getType())) {
-                    return owner_keys_with_enclosing(
-                        obj, state, obj->getType()->isPointerType(), depth);
-                }
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            std::set<OwnerKey> keys;
+            for (const auto* source : view_sources(call)) {
+                const auto owners = owner_keys_with_enclosing(
+                    source, state, source->getType()->isPointerType(), depth);
+                keys.insert(owners.begin(), owners.end());
             }
-            if (is_conn_buffer_getter_call(mcall)) {
-                const Expr* obj = mcall->getImplicitObjectArgument();
-                std::set<OwnerKey> keys = derive_buffer_backing_slot_keys(obj, state);
-                std::set<OwnerKey> enclosing =
+            if (const auto* member = dyn_cast<CXXMemberCallExpr>(call);
+                member && is_conn_buffer_getter_call(member)) {
+                const Expr* obj = member->getImplicitObjectArgument();
+                const auto backing = derive_buffer_backing_slot_keys(obj, state);
+                keys.insert(backing.begin(), backing.end());
+                const auto enclosing =
                     derive_owners_from_expr(obj, state, obj->getType()->isPointerType(), depth + 1);
                 keys.insert(enclosing.begin(), enclosing.end());
-                return keys;
             }
-            return {};
-        }
-        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(expr)) {
-            if ((ocall->getOperator() == OO_Star || ocall->getOperator() == OO_Arrow) &&
-                ocall->getNumArgs() >= 1 && is_tracked_owner_type(ocall->getArg(0)->getType())) {
-                const Expr* arg0 = ocall->getArg(0);
-                return owner_keys_with_enclosing(
-                    arg0, state, arg0->getType()->isPointerType(), depth);
-            }
-            return {};
-        }
-        if (const auto* call = dyn_cast<CallExpr>(expr)) {
-            if (const Expr* arg0 = pinned_config_ptr_arg(call)) {
-                return owner_keys_with_enclosing(
-                    arg0, state, arg0->getType()->isPointerType(), depth);
-            }
-            return {};
+            return keys;
         }
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
             if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
@@ -5978,22 +5963,13 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             targets.insert(false_targets.begin(), false_targets.end());
             return targets;
         }
-        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(expr)) {
-            const auto* method = mcall->getMethodDecl();
-            if (method && method->getIdentifier() && is_alias_getter_method(method->getName())) {
-                const Expr* obj = mcall->getImplicitObjectArgument();
-                if (obj && is_tracked_owner_type(obj->getType())) {
-                    return derive_owner_conn_keys(obj, state);
-                }
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            std::set<ConnKey> keys;
+            for (const auto* source : view_sources(call)) {
+                const auto owners = derive_owner_conn_keys(source, state);
+                keys.insert(owners.begin(), owners.end());
             }
-            return {};
-        }
-        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(expr)) {
-            if ((ocall->getOperator() == OO_Star || ocall->getOperator() == OO_Arrow) &&
-                ocall->getNumArgs() >= 1 && is_tracked_owner_type(ocall->getArg(0)->getType())) {
-                return derive_owner_conn_keys(ocall->getArg(0), state);
-            }
-            return {};
+            return keys;
         }
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
             const auto* var = dyn_cast<VarDecl>(ref->getDecl());
@@ -6236,47 +6212,26 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             if (require_address) return flags;
             return expr_dead_deps(mem->getBase(), state, mem->isArrow(), depth + 1);
         }
-        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(expr)) {
-            const auto* method = mcall->getMethodDecl();
-            if (method && method->getIdentifier() && is_alias_getter_method(method->getName())) {
-                const Expr* obj = mcall->getImplicitObjectArgument();
-                if (obj && is_tracked_owner_type(obj->getType())) {
-                    DeadFlags out =
-                        expr_dead_deps(obj, state, obj->getType()->isPointerType(), depth + 1);
-                    if (is_tracked_conn_type(mcall->getType()) ||
-                        is_record_ptr_or_ref_type(mcall->getType())) {
-                        for (const ConnKey& ck : derive_owner_conn_keys(obj, state)) {
-                            if (state.dead_owner_conns.count(ck)) out.conn = true;
-                        }
-                    }
-                    return out;
-                }
-            }
-            if (is_conn_buffer_getter_call(mcall)) {
-                const Expr* obj = mcall->getImplicitObjectArgument();
-                return expr_dead_deps(obj, state, obj->getType()->isPointerType(), depth + 1);
-            }
-            return flags;
-        }
-        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(expr)) {
-            if ((ocall->getOperator() == OO_Star || ocall->getOperator() == OO_Arrow) &&
-                ocall->getNumArgs() >= 1 && is_tracked_owner_type(ocall->getArg(0)->getType())) {
-                const Expr* arg0 = ocall->getArg(0);
-                DeadFlags out =
-                    expr_dead_deps(arg0, state, arg0->getType()->isPointerType(), depth + 1);
-                if (is_tracked_conn_type(ocall->getType()) ||
-                    is_record_ptr_or_ref_type(ocall->getType())) {
-                    for (const ConnKey& ck : derive_owner_conn_keys(arg0, state)) {
-                        if (state.dead_owner_conns.count(ck)) out.conn = true;
-                    }
-                }
-                return out;
-            }
-            return flags;
-        }
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
-            if (const Expr* arg0 = pinned_config_ptr_arg(call)) {
-                return expr_dead_deps(arg0, state, arg0->getType()->isPointerType(), depth + 1);
+            for (const auto* source : view_sources(call)) {
+                const auto deps =
+                    expr_dead_deps(source, state, source->getType()->isPointerType(), depth + 1);
+                flags.alias |= deps.alias;
+                flags.conn |= deps.conn;
+                if (is_tracked_conn_type(call->getType()) ||
+                    is_record_ptr_or_ref_type(call->getType())) {
+                    for (const ConnKey& ck : derive_owner_conn_keys(source, state)) {
+                        if (state.dead_owner_conns.count(ck)) flags.conn = true;
+                    }
+                }
+            }
+            if (const auto* member = dyn_cast<CXXMemberCallExpr>(call);
+                member && is_conn_buffer_getter_call(member)) {
+                const auto* obj = member->getImplicitObjectArgument();
+                const auto deps =
+                    expr_dead_deps(obj, state, obj->getType()->isPointerType(), depth + 1);
+                flags.alias |= deps.alias;
+                flags.conn |= deps.conn;
             }
             return flags;
         }
@@ -6300,9 +6255,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         const SourceLocation exp_loc = source.getExpansionLoc(loc);
         if (!is_runtime_location(exp_loc)) return;
         if (!reported.insert({exp_loc.getRawEncoding(), kind_id}).second) return;
-        auto& diagnostics = context.getDiagnostics();
-        const auto id = diagnostics.getCustomDiagID(DiagnosticsEngine::Warning, "%0");
-        diagnostics.Report(exp_loc, id) << message << source.getExpansionRange(range);
+        warnings.report(context, exp_loc, message, source.getExpansionRange(range));
     }
 
     static bool is_null_ptr_expr(const Expr* expr) {
@@ -6423,11 +6376,21 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         if (const auto* set = method->getAttr<SetTypestateAttr>()) {
             if (set->getNewState() == SetTypestateAttr::Consumed) return true;
         }
-        return method->getIdentifier() && is_invalidation_method(method->getName());
+        return annotated(method, "safecpp.invalidates") ||
+               (method->getIdentifier() && is_invalidation_method(method->getName()));
     }
 
-    static bool is_consuming_lease_param(const ParmVarDecl* param) {
+    static bool invalidates_receiver(const CXXMemberCallExpr* call) {
+        const auto* obj = call->getImplicitObjectArgument();
+        if (!obj) return false;
+        const auto* method = call->getMethodDecl();
+        if (is_tracked_owner_type(obj->getType())) return is_consuming_method(method);
+        return annotated(method, "safecpp.invalidates") && is_tracked_conn_type(obj->getType());
+    }
+
+    static bool is_consuming_param(const ParmVarDecl* param) {
         if (!param) return false;
+        if (annotated(param, "safecpp.invalidates")) return true;
         if (const auto* ret = param->getAttr<ReturnTypestateAttr>()) {
             if (ret->getState() == ReturnTypestateAttr::Consumed) return true;
         }
@@ -6602,12 +6565,10 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         };
         auto record_receiver = [&](const Expr* expr) {
             const auto* member = dyn_cast_or_null<CXXMemberCallExpr>(strip_wrappers(expr));
-            if (!member || !is_consuming_method(member->getMethodDecl())) return;
-            const auto* obj = member->getImplicitObjectArgument();
-            if (obj && is_tracked_owner_type(obj->getType())) record(obj);
+            if (member && invalidates_receiver(member)) record(member->getImplicitObjectArgument());
         };
         record_receiver(call);
-        const bool closes = target->getIdentifier() && is_conn_destroy_method(target->getName());
+        const bool closes = uses_implicit_close_target(target);
         bool forwarded = false;
         for (unsigned i = 0; i < target->getNumParams() && i + offset < call->getNumArgs(); ++i) {
             const auto* arg = call->getArg(i + offset);
@@ -6617,8 +6578,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 record(arg);
                 break;
             }
-            if (is_consuming_lease_param(target->getParamDecl(i)))
-                record(unwrap_consuming_arg(arg));
+            if (is_consuming_param(target->getParamDecl(i))) record(unwrap_consuming_arg(arg));
             if (is_tracked_conn_type(arg->getType()) || is_tracked_owner_type(arg->getType()))
                 forwarded = true;
         }
@@ -6648,10 +6608,14 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         }
         const unsigned num_params = callee->getNumParams();
         for (unsigned i = 0; i < num_params && (i + arg_offset) < args.size(); ++i) {
-            if (!is_consuming_lease_param(callee->getParamDecl(i))) continue;
+            const auto* param = callee->getParamDecl(i);
+            if (!is_consuming_param(param)) continue;
             const Expr* raw_arg = unwrap_consuming_arg(args[i + arg_offset]);
             if (raw_arg && is_tracked_owner_type(raw_arg->getType())) {
                 invalidate_owners(extract_owner_keys(raw_arg, state), state, origin);
+            } else if (raw_arg && annotated(param, "safecpp.invalidates") &&
+                       is_tracked_conn_type(raw_arg->getType())) {
+                invalidate_conns_from_expr(raw_arg, state);
             }
         }
     }
@@ -6961,9 +6925,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
     void invalidate_conn_destroy_call(const FunctionDecl* callee,
                                       llvm::ArrayRef<const Expr*> args,
                                       CfgState& state) {
-        if (!callee || !callee->getIdentifier() || !is_conn_destroy_method(callee->getName())) {
-            return;
-        }
+        if (!uses_implicit_close_target(callee)) return;
         for (const Expr* arg : args) {
             if (arg && is_tracked_conn_type(arg->getType())) {
                 invalidate_conns_from_expr(arg, state);
@@ -7169,8 +7131,11 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             const auto* method = mcall->getMethodDecl();
             if (method) {
                 const llvm::ArrayRef<const Expr*> args(mcall->getArgs(), mcall->getNumArgs());
-                if (obj && is_tracked_owner_type(obj->getType()) && is_consuming_method(method)) {
-                    invalidate_owners(extract_owner_keys(obj, state), state, mcall);
+                if (invalidates_receiver(mcall)) {
+                    if (is_tracked_conn_type(obj->getType()))
+                        invalidate_conns_from_expr(obj, state);
+                    else
+                        invalidate_owners(extract_owner_keys(obj, state), state, mcall);
                 } else {
                     invalidate_conn_destroy_call(method, args, state);
                 }
@@ -7226,28 +7191,82 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         }
     }
 
-    void analyze_function(const FunctionDecl* fn) {
+    static bool has_view_contract(const FunctionDecl* fn) {
+        if (annotated(fn, "safecpp.view")) return true;
+        for (const auto* param : fn->parameters())
+            if (annotated(param, "safecpp.view")) return true;
+        return false;
+    }
+
+    // Use the same joined alias sets as the lifetime check. An empty set can
+    // denote a null result or an unknown origin, so diagnose only known roots.
+    void check_returned_view(const FunctionDecl* fn, const ReturnStmt* ret, const CfgState& state) {
+        const auto* value = ret->getRetValue();
+        if (!value) return;
+        for (const auto& key :
+             derive_owners_from_expr(value, state, fn->getReturnType()->isPointerType())) {
+            if (!key.valid) continue;
+            const auto* param = dyn_cast_or_null<ParmVarDecl>(key.base);
+            if (param && (param->getDeclContext() != fn || annotated(param, "safecpp.view")))
+                continue;
+            if (!key.base && annotated(fn, "safecpp.view")) continue;
+            if (key.base && !param &&
+                (!key.base->hasLocalStorage() || key.base->getType()->isPointerType() ||
+                 key.base->getType()->isReferenceType()))
+                continue;
+            auto& diagnostics = context.getDiagnostics();
+            if (param) {
+                const auto id = diagnostics.getCustomDiagID(
+                    DiagnosticsEngine::Error,
+                    "returned view borrows from parameter %0 missing SAFECPP_VIEW");
+                diagnostics.Report(ret->getReturnLoc(), id) << param;
+            } else if (!key.base) {
+                const auto id = diagnostics.getCustomDiagID(
+                    DiagnosticsEngine::Error,
+                    "returned view borrows from the receiver missing SAFECPP_VIEW");
+                diagnostics.Report(ret->getReturnLoc(), id);
+            } else {
+                const auto id = diagnostics.getCustomDiagID(
+                    DiagnosticsEngine::Error, "returned view borrows from local resource %0");
+                diagnostics.Report(ret->getReturnLoc(), id) << key.base;
+            }
+            break;
+        }
+    }
+
+    bool analyze_function(const FunctionDecl* fn) {
         if (!fn || !fn->doesThisDeclarationHaveABody() || fn->isDependentContext() ||
             decl_in_cfg_tcb(fn))
-            return;
-        if (!analyzed_functions.insert(fn).second) return;
+            return true;
+        if (!analyzed_functions.insert(fn).second) return true;
         const auto& source = context.getSourceManager();
         const SourceLocation loc = source.getExpansionLoc(fn->getLocation());
-        if (!is_runtime_location(loc)) return;
+        if (!is_runtime_location(loc)) return true;
+        // Once a definition is in scope, the visitor may only report completion
+        // after its dataflow analysis has reached a fixed point.
+        auto incomplete = [&](llvm::StringRef reason) {
+            auto& diagnostics = context.getDiagnostics();
+            const auto id = diagnostics.getCustomDiagID(DiagnosticsEngine::Error,
+                                                        "incomplete UAF CFG analysis for %0: %1");
+            diagnostics.Report(loc, id) << fn << reason;
+            return false;
+        };
         Stmt* body = fn->getBody();
-        if (!body) return;
+        if (!body) return incomplete("missing function body");
 
         llvm::DenseSet<const Stmt*> unevaluated_stmts;
-        UnevaluatedStmtCollector(unevaluated_stmts).TraverseStmt(body);
+        if (!UnevaluatedStmtCollector(unevaluated_stmts).TraverseStmt(body))
+            return incomplete("statement traversal failed");
 
         CFG::BuildOptions opts;
         opts.AddImplicitDtors = false;
         opts.AddTemporaryDtors = false;
         const std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, body, &context, opts);
-        if (!cfg) return;
+        if (!cfg) return incomplete("CFG construction failed");
 
         const unsigned num_blocks = cfg->getNumBlockIDs();
-        if (num_blocks == 0 || num_blocks > 4096) return;
+        if (num_blocks == 0) return incomplete("empty CFG");
+        if (num_blocks > 4096) return incomplete("CFG exceeds 4096 blocks");
 
         // Compute reachable blocks from entry.
         llvm::BitVector reachable(num_blocks, false);
@@ -7302,7 +7321,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             worklist.pop_front();
             const unsigned bid = b->getBlockID();
             in_worklist.reset(bid);
-            if (!in_states[bid].initialized) continue;
+            if (!in_states[bid].initialized) return incomplete("missing block entry state");
 
             CfgState cur = in_states[bid];
             for (const CFGElement& elem : *b) {
@@ -7328,15 +7347,23 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             }
         }
 
+        if (!worklist.empty()) return incomplete("dataflow step limit reached");
+
         // Final diagnostic pass over converged block entry states.
+        const bool check_views = has_view_contract(fn);
         for (const CFGBlock* b : *cfg) {
-            if (!b || !reachable.test(b->getBlockID()) || !in_states[b->getBlockID()].initialized)
-                continue;
+            if (!b || !reachable.test(b->getBlockID())) continue;
+            if (!in_states[b->getBlockID()].initialized)
+                return incomplete("reachable block has no entry state");
             CfgState cur = in_states[b->getBlockID()];
             for (const CFGElement& elem : *b) {
                 if (const auto cfg_stmt = elem.getAs<CFGStmt>()) {
                     const Stmt* cfg_s = cfg_stmt->getStmt();
                     if (!unevaluated_stmts.count(cfg_s)) {
+                        if (check_views) {
+                            if (const auto* ret = dyn_cast<ReturnStmt>(cfg_s))
+                                check_returned_view(fn, ret, cur);
+                        }
                         eval_expr(cfg_s, cur, true, cfg_stmts, unevaluated_stmts, true);
                     }
                 }
@@ -7347,13 +7374,17 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 }
             }
         }
+        return true;
     }
 
     // Borrow guards only count live guards. Enforce the storage boundary in
     // every translation unit, including JIT, loaders and test code, independently
     // of the runtime-only lease CFG analysis.
     static bool is_borrow_guard(const CXXRecordDecl* record) {
-        return record && record->getIdentifier() && record->getName() == "Borrow" &&
+        if (!record) return false;
+        if (annotated_record(record, "safecpp.borrow_guard")) return true;
+        // Keep checking Rut headers predating the annotation.
+        return record->getIdentifier() && record->getName() == "Borrow" &&
                record->getQualifiedNameAsString() == "rut::Borrow";
     }
 
@@ -7363,7 +7394,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         auto& diagnostics = context.getDiagnostics();
         const auto id = diagnostics.getCustomDiagID(
             DiagnosticsEngine::Error,
-            "rut::Borrow view escapes through storage or capture; copy the value instead");
+            "borrowed view escapes through storage or capture; copy the value instead");
         diagnostics.Report(expansion, id);
     }
 
@@ -7394,8 +7425,89 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
 
     static bool retained_async(const ParmVarDecl* parameter) {
         for (const auto* attr : parameter->specific_attrs<AnnotateAttr>())
-            if (attr->getAnnotation() == "rut.async_retained") return true;
+            if (attr->getAnnotation() == "safecpp.async_retained" ||
+                attr->getAnnotation() == "rut.async_retained")
+                return true;
         return false;
+    }
+
+    void check_resource_contract(const FunctionDecl* fn,
+                                 const Decl* subject,
+                                 const Decl* original) {
+        const bool view = annotated(subject, "safecpp.view");
+        const bool invalidates = annotated(subject, "safecpp.invalidates");
+        if (!view && !invalidates) return;
+        auto& diagnostics = context.getDiagnostics();
+        const auto* first = fn->getFirstDecl();
+        if (first != fn && ((view && !annotated(original, "safecpp.view")) ||
+                            (invalidates && !annotated(original, "safecpp.invalidates")))) {
+            const auto id = diagnostics.getCustomDiagID(
+                DiagnosticsEngine::Error,
+                "resource contract must be declared on the first declaration of %0");
+            diagnostics.Report(subject->getLocation(), id) << fn;
+            const auto note =
+                diagnostics.getCustomDiagID(DiagnosticsEngine::Note, "first declaration is here");
+            diagnostics.Report(first->getLocation(), note);
+            return;
+        }
+        if (const auto* param = dyn_cast<ParmVarDecl>(subject)) {
+            const auto type = param->getType();
+            if (view && !type->isDependentType() &&
+                ((!type->isPointerType() && !type->isReferenceType()) ||
+                 !is_tracked_owner_type(type))) {
+                const auto id = diagnostics.getCustomDiagID(
+                    DiagnosticsEngine::Error,
+                    "view source must be a pointer or reference to a lease or slot");
+                diagnostics.Report(subject->getLocation(), id);
+                return;
+            }
+        } else {
+            const auto* method = dyn_cast<CXXMethodDecl>(fn);
+            if (!method || !method->isImplicitObjectMemberFunction()) {
+                const auto id = diagnostics.getCustomDiagID(
+                    DiagnosticsEngine::Error,
+                    "resource contract requires an implicit receiver or an annotated parameter");
+                diagnostics.Report(subject->getLocation(), id);
+                return;
+            }
+        }
+        const auto result = fn->getReturnType();
+        if (view && !result->isDependentType() && !result->isUndeducedType() &&
+            !result->isPointerType() && !result->isReferenceType()) {
+            const auto id = diagnostics.getCustomDiagID(
+                DiagnosticsEngine::Error, "view requires a pointer or reference return type");
+            diagnostics.Report(subject->getLocation(), id);
+        }
+    }
+
+    // Call sites can bind to an earlier prototype. A contract introduced by
+    // a later declaration cannot protect those calls.
+    void check_parameter_contracts(const FunctionDecl* fn) {
+        const auto* first = fn->getFirstDecl();
+        if (fn->hasAttrs()) check_resource_contract(fn, fn, first);
+        for (unsigned i = 0; i < fn->getNumParams(); ++i) {
+            const auto* param = fn->getParamDecl(i);
+            if (param->hasAttrs())
+                check_resource_contract(
+                    fn, param, i < first->getNumParams() ? first->getParamDecl(i) : nullptr);
+            if (!retained_async(param)) continue;
+            auto& diagnostics = context.getDiagnostics();
+            if (param->hasAttr<NoEscapeAttr>()) {
+                const auto id = diagnostics.getCustomDiagID(
+                    DiagnosticsEngine::Error,
+                    "a parameter cannot be both noescape and asynchronously retained");
+                diagnostics.Report(param->getLocation(), id);
+            } else if (first != fn &&
+                       (i >= first->getNumParams() || !retained_async(first->getParamDecl(i)))) {
+                const auto id = diagnostics.getCustomDiagID(
+                    DiagnosticsEngine::Error,
+                    "asynchronous retention must be declared on the first declaration of %0");
+                diagnostics.Report(param->getLocation(), id) << fn;
+                const auto note = diagnostics.getCustomDiagID(DiagnosticsEngine::Note,
+                                                              "first declaration is here");
+                diagnostics.Report(first->getLocation(), note);
+            }
+        }
     }
 
     // Follow storage, not merely the local variable holding a pointer.
@@ -7865,6 +7977,9 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
     }
 
 public:
+    static constexpr llvm::StringLiteral gate_name = "cfg";
+    UafWarnings warnings;
+
     UafCfgGateVisitor(ASTContext& context, std::string checkout)
         : context(context), checkout(std::move(checkout)) {}
 
@@ -8001,13 +8116,14 @@ public:
         return true;
     }
 
-    void finish_borrows() {
+    bool finish_borrows() {
         while (!pending_bodies.empty()) {
             auto* body = pending_bodies.pop_back_val();
             checking_receiver = receiver_bodies.contains(body);
-            TraverseStmt(body);
+            if (!TraverseStmt(body)) return false;
         }
         checking_receiver = false;
+        return true;
     }
 
     bool VisitCXXThisExpr(const CXXThisExpr* self) {
@@ -8063,8 +8179,8 @@ public:
     }
 
     bool VisitFunctionDecl(const FunctionDecl* fn) {
-        analyze_function(fn);
-        return true;
+        check_parameter_contracts(fn);
+        return analyze_function(fn);
     }
 
     bool VisitLambdaExpr(const LambdaExpr* lambda) {
@@ -8085,41 +8201,64 @@ public:
                 reject_borrow_escape(capture.getLocation());
         }
         if (const CXXMethodDecl* call_op = lambda->getCallOperator()) {
-            analyze_function(call_op);
+            if (!analyze_function(call_op)) return false;
             if (const FunctionTemplateDecl* ftd = call_op->getDescribedFunctionTemplate()) {
-                for (const FunctionDecl* spec : ftd->specializations()) analyze_function(spec);
+                for (const FunctionDecl* spec : ftd->specializations()) {
+                    if (!analyze_function(spec)) return false;
+                }
             }
         }
         return true;
     }
 };
 
-class UafCfgGateConsumer : public ASTConsumer {
+// In coverage mode the driver needs positive evidence from each visitor,
+// even when the translation unit produces no diagnostics.
+template <typename Visitor, bool (Visitor::*Finish)() = nullptr>
+class UafGateAction : public PluginASTAction {
     std::string checkout;
+    bool report_completion = false;
 
-public:
-    explicit UafCfgGateConsumer(std::string checkout) : checkout(std::move(checkout)) {}
+    class Consumer : public ASTConsumer {
+        std::string checkout;
+        bool report_completion;
 
-    void HandleTranslationUnit(ASTContext& context) override {
-        UafCfgGateVisitor visitor(context, checkout);
-        visitor.TraverseDecl(context.getTranslationUnitDecl());
-        visitor.finish_borrows();
-    }
-};
+    public:
+        Consumer(std::string checkout, bool report_completion)
+            : checkout(std::move(checkout)), report_completion(report_completion) {}
 
-class UafCfgGateAction : public PluginASTAction {
-    std::string checkout;
+        void HandleTranslationUnit(ASTContext& context) override {
+            Visitor visitor(context, checkout);
+            if (!visitor.TraverseDecl(context.getTranslationUnitDecl())) return;
+            if constexpr (Finish != nullptr) {
+                if (!(visitor.*Finish)()) return;
+            }
+            if (!report_completion) return;
+            const auto& source = context.getSourceManager();
+            const auto file = source.getFileEntryRefForID(source.getMainFileID());
+            if (file) {
+                llvm::errs() << "safecpp-uaf-complete: " << Visitor::gate_name << " "
+                             << visitor.warnings.size() << " " << file->getName() << "\n";
+            }
+        }
+    };
 
     std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance&, llvm::StringRef) override {
-        return std::make_unique<UafCfgGateConsumer>(checkout);
+        return std::make_unique<Consumer>(checkout, report_completion);
     }
 
     bool ParseArgs(const CompilerInstance&, const std::vector<std::string>& args) override {
-        if (args.size() > 1) return false;
+        if (args.size() > 2 || (args.size() == 2 && args[1] != "report-completion")) return false;
         if (!args.empty()) checkout = args.front();
+        report_completion = args.size() == 2;
         return true;
     }
 };
+
+using UafPointerGateAction = UafGateAction<UafPointerGateVisitor>;
+using UafAllocatorGateAction = UafGateAction<UafAllocatorGateVisitor>;
+using UafHeapGateAction = UafGateAction<UafHeapGateVisitor>;
+using UafCfgGateAction = UafGateAction<UafCfgGateVisitor, &UafCfgGateVisitor::finish_borrows>;
 }  // namespace
 
 static FrontendPluginRegistry::Add<SignedConversionAction> registration(

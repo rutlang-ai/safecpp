@@ -1,0 +1,181 @@
+#include "safecpp/linear_type.h"
+
+namespace resource_tests {
+
+template <typename T>
+struct SAFECPP_LEASE Ticket {
+    SAFECPP_VIEW const T* inspect() const;
+    SAFECPP_INVALIDATES void yield();
+};
+
+template <>
+struct Ticket<int> {
+    SAFECPP_VIEW const int* inspect() const;
+    SAFECPP_INVALIDATES void yield();
+};
+
+struct SAFECPP_SLOT Cell {
+    char byte;
+    const char* wrong(const Cell& other SAFECPP_VIEW) const {
+        // expected-error@+1 {{returned view borrows from the receiver}}
+        return inspect();
+    }
+    SAFECPP_VIEW const char* inspect() const;
+    const char* get(const Cell& source SAFECPP_VIEW) const;
+};
+
+struct SAFECPP_POOLED_OBJECT Session {
+    char state;
+    SAFECPP_INVALIDATES void retire();
+};
+
+void consume(Ticket<char>&&);
+void replace(Cell& cell SAFECPP_INVALIDATES);
+void close_conn(Session& other, Session& target SAFECPP_INVALIDATES);
+void inspect_only(const char*);
+
+// A shared declaration supplies the owner even when the body is in another TU.
+const char* read_cell(const Cell& peer, const Cell* source SAFECPP_VIEW);
+const char* read_cell(const Cell&, const Cell*);
+const char& choose(const Cell& left SAFECPP_VIEW, const Cell& right SAFECPP_VIEW);
+
+const char* checked(const Cell& first SAFECPP_VIEW, const Cell& second SAFECPP_VIEW, bool flag) {
+    if (flag) return &first.byte;
+    return second.inspect();
+}
+
+const char* wrong_source(const Cell& declared SAFECPP_VIEW, const Cell& other, bool flag) {
+    const char* value = declared.inspect();
+    if (flag) value = read_cell(declared, &other);
+    // expected-error@+1 {{returned view borrows from parameter 'other' missing SAFECPP_VIEW}}
+    return value;
+}
+
+const char& wrong_field(const Cell& declared SAFECPP_VIEW, const Cell& other) {
+    // expected-error@+1 {{returned view borrows from parameter 'other' missing SAFECPP_VIEW}}
+    return other.byte;
+}
+
+const char* wrong_local(const Cell& declared SAFECPP_VIEW) {
+    Cell local{};
+    // expected-error@+1 {{returned view borrows from local resource 'local'}}
+    return local.inspect();
+}
+
+void parameter_view(Cell& first, Cell& second) {
+    const char* bytes = read_cell(first, &second);
+    replace(first);
+    inspect_only(bytes);
+    replace(second);
+    // expected-warning@+1 {{use of pointer or reference alias after owning lease/slot}}
+    inspect_only(bytes);
+    inspect_only(read_cell(first, &second));
+}
+
+char either_source(Cell& first, Cell& second) {
+    const char& a = choose(first, second);
+    const char& b = choose(second, first);
+    replace(first);
+    // expected-warning@+1 {{use of pointer or reference alias after owning lease/slot}}
+    inspect_only(&a);
+    // expected-warning@+1 {{use of pointer or reference alias after owning lease/slot}}
+    return b;
+}
+
+struct Reader {
+    const char* operator()(const Cell& peer, const Cell& source SAFECPP_VIEW) const;
+};
+
+void operator_view(Reader read, Cell& first, Cell& second) {
+    const auto* bytes = read(first, second);
+    replace(first);
+    inspect_only(bytes);
+    replace(second);
+    // expected-warning@+1 {{use of pointer or reference alias after owning lease/slot}}
+    inspect_only(bytes);
+}
+
+void named_getter(Cell& first, Cell& second) {
+    const auto* bytes = first.get(second);
+    replace(first);
+    inspect_only(bytes);
+    replace(second);
+    // expected-warning@+1 {{use of pointer or reference alias after owning lease/slot}}
+    inspect_only(bytes);
+}
+
+Session* session_from(Cell& source SAFECPP_VIEW);
+
+void pooled_view(Cell& source) {
+    Session* session = session_from(source);
+    session->retire();
+    Session* same = session_from(source);
+    // expected-warning@+1 {{use of connection or pooled object after close/free}}
+    same->state = 1;
+    replace(source);
+    Session* fresh = session_from(source);
+    fresh->state = 2;
+}
+
+void direct(Ticket<char>& ticket) {
+    const auto* bytes = ticket.inspect();
+    inspect_only(bytes);
+    ticket.yield();
+    // expected-warning@+1 {{use of pointer or reference alias after owning lease/slot}}
+    inspect_only(bytes);
+}
+
+void transfer(Ticket<char>& ticket) {
+    const auto* bytes = ticket.inspect();
+    consume(static_cast<Ticket<char>&&>(ticket));
+    // expected-warning@+1 {{use of pointer or reference alias after owning lease/slot}}
+    inspect_only(bytes);
+}
+
+int specialized(Ticket<int>& ticket) {
+    const auto* value = ticket.inspect();
+    ticket.yield();
+    // expected-warning@+1 {{use of pointer or reference alias after owning lease/slot}}
+    return *value;
+}
+
+void replace_if(Cell& cell, bool enabled) {
+    if (enabled) replace(cell);
+}
+
+void forward(Cell& cell, Cell& other) {
+    const auto* bytes = cell.inspect();
+    replace_if(cell, false);
+    replace(other);
+    inspect_only(bytes);
+    replace_if(cell, true);
+    // expected-warning@+1 {{use of pointer or reference alias after owning lease/slot}}
+    inspect_only(bytes);
+    inspect_only(cell.inspect());
+}
+
+void close_second(Session& target, Session& other) {
+    close_conn(other, target);
+}
+
+void direct_selected(Session& first, Session& second) {
+    close_conn(first, second);
+    first.state = 1;
+    // expected-warning@+1 {{use of connection or pooled object after close/free}}
+    second.state = 2;
+}
+
+void selected(Session& first, Session& second) {
+    close_second(second, first);
+    first.state = 1;
+    // expected-warning@+1 {{use of connection or pooled object after close/free}}
+    second.state = 2;
+}
+
+void member(Session& session) {
+    session.retire();
+    // expected-warning@+1 {{use of connection or pooled object after close/free}}
+    session.state = 3;
+}
+
+}  // namespace resource_tests

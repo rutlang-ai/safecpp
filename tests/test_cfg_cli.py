@@ -41,6 +41,21 @@ char use(Cell& source) {
         self.source.write_text('void broken(')
         self.assertIn('Clang failed', self.run_cli(1, self.source))
 
+    def test_warning_suppression_cannot_hide_builtin_lifetime_check(self):
+        self.assertNotIn('warning:', self.run_cli(0, self.source, '--', '-w'))
+        self.assertNotIn('warning:', self.run_cli(0, self.source, '--', '-Xclang', '-w'))
+        self.source.write_text('int* escaped() { int local; return &local; }\n')
+        diagnostic = 'address of stack memory associated with local variable'
+        self.assertIn(diagnostic, self.run_cli(1, self.source, '--', '-w'))
+        self.assertIn(diagnostic, self.run_cli(1, self.source, '--', '-Xclang', '-w'))
+        database = self.root / 'compile_commands.json'
+        database.write_text(json.dumps([dict(
+            directory=str(self.root),
+            file=self.source.name,
+            arguments=['clang++', '-std=c++23', '-Xclang', '-w', self.source.name],
+        )]))
+        self.assertIn(diagnostic, self.run_cli(1, '-p', database))
+
     def test_database_variants(self):
         build = self.root / 'build'
         build.mkdir()

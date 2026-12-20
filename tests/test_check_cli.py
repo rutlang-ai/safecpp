@@ -72,16 +72,20 @@ void acquire(SlicePool& pool) { pool.alloc(); }
         self.run_cli(2, '--checks', '', self.source)
 
     def test_database_checks_each_variant_even_with_warning_text_disabled(self):
+        self.source.write_text(self.source.read_text() + '#warning SAFECPP_WARNING_PROBE\n')
         database = self.root / 'compile_commands.json'
         database.write_text(json.dumps([
             dict(directory=str(self.root), file=self.source.name,
                  arguments=['clang++', '-std=c++23', flag, '-c', self.source.name])
             for flag in ('-DTEST_POINTER', '-DTEST_ALLOCATOR')
         ]))
-        result = self.run_cli(1, '-p', self.root, '--', '-w')
+        result = self.run_cli(1, '--checks', 'pointer,allocator', '-p', self.root, '--', '-w')
+        self.assertNotIn('SAFECPP_WARNING_PROBE', result)
         self.assertIn('pointer=1', result)
         self.assertIn('allocator=1', result)
         self.assertIn('2 commands checked, 2 failed', result)
+        unsuppressed = self.run_cli(1, '--checks', 'pointer,allocator', '-p', self.root)
+        self.assertIn('SAFECPP_WARNING_PROBE', unsuppressed)
 
     def test_incremental_invalidation(self):
         cache = self.root / 'shared cache'
@@ -134,13 +138,13 @@ void acquire(SlicePool& pool) { pool.alloc(); }
 
     def test_sarif_preserves_suppressed_findings_and_errors(self):
         report = self.root / 'results.sarif'
-        def run(*flags):
-            self.run_cli(1, '--sarif', report, self.source, '--', *flags)
+        def run(*flags, checks='allocator'):
+            self.run_cli(1, '--checks', checks, '--sarif', report, self.source, '--', *flags)
             return json.loads(report.read_text())['runs'][0]
 
         hidden = run('-w', '-DTEST_ALLOCATOR')
         self.assertEqual(hidden['results'][0]['ruleId'], 'safecpp/allocator')
-        borrow = run('-DTEST_BORROW')['results'][0]
+        borrow = run('-DTEST_BORROW', checks='borrow')['results'][0]
         self.assertEqual(borrow['ruleId'], 'safecpp/borrow')
         self.assertIn('retains stack storage', borrow['message']['text'])
         self.source.write_text('void broken(')

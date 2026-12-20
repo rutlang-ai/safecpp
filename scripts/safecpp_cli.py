@@ -41,6 +41,23 @@ def gate_flags(gates, checkout):
     return flags
 
 
+def filter_check_flags(flags):
+    """Drop warning suppression flags that would hide built-in checks."""
+    filtered = []
+    index = 0
+    while index < len(flags):
+        flag = flags[index]
+        if flag == '-w':
+            index += 1
+            continue
+        if flag == '-Xclang' and index + 1 < len(flags) and flags[index + 1] == '-w':
+            index += 2
+            continue
+        filtered.append(flag)
+        index += 1
+    return filtered
+
+
 def compile_flags(entry):
     """Keep the compilation context without rewriting objects or dependency files."""
     command = entry.get('arguments') or shlex.split(entry['command'])
@@ -51,7 +68,12 @@ def compile_flags(entry):
         next(args, None)
     flags = []
     for flag in args:
-        if flag in ('-o', '-MF', '-MT', '-MQ', '-MJ', '--serialize-diagnostics'):
+        if flag == '-Xclang':
+            operand = next(args, None)
+            if operand is None:
+                raise ValueError('missing argument for -Xclang')
+            flags.extend((flag, operand))
+        elif flag in ('-o', '-MF', '-MT', '-MQ', '-MJ', '--serialize-diagnostics'):
             if next(args, None) is None:
                 raise ValueError(f'missing argument for {flag}')
         elif flag in ('-c', '-w', '-MD', '-MMD', '-MP', '-MG'):
@@ -208,7 +230,12 @@ def main(argv, *, cfg_only=False):
 
         def run(job):
             cwd, source, flags = job
-            return check(compiler, plugin, args.checks, checkout, cwd, source, [*flags, *extra], cache)
+            if 'cfg' in args.checks:
+                flags = filter_check_flags([*flags, *extra])
+            else:
+                flags = [*flags, *extra]
+            return check(compiler, plugin, args.checks, checkout, cwd, source,
+                         flags, cache)
 
         results = []
         report_root = Path(checkout or '.').resolve()

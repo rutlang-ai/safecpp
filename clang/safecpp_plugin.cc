@@ -7276,6 +7276,13 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                                                                   : binary->getLHS(),
                     state,
                     depth + 1);
+            if ((binary->getOpcode() == BO_Add || binary->getOpcode() == BO_Sub) &&
+                binary->getType()->isPointerType()) {
+                if (binary->getLHS()->getType()->isPointerType())
+                    return direct_resource_owner_keys(binary->getLHS(), state, depth + 1);
+                if (binary->getOpcode() == BO_Add && binary->getRHS()->getType()->isPointerType())
+                    return direct_resource_owner_keys(binary->getRHS(), state, depth + 1);
+            }
         }
         if (const auto* member = dyn_cast<MemberExpr>(expr)) {
             const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl());

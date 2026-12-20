@@ -145,6 +145,29 @@ const Cell* assign_declared(const Cell* declared SAFECPP_VIEW, const Cell* other
     return result = declared;
 }
 
+const Cell* add_undeclared(const Cell* declared SAFECPP_VIEW, const Cell* other, int offset) {
+    // expected-error@+1 {{returned view borrows from parameter 'other' missing SAFECPP_VIEW}}
+    return other + offset;
+}
+
+const Cell* zero_add_undeclared(const Cell* declared SAFECPP_VIEW, const Cell* other) {
+    // expected-error@+1 {{returned view borrows from parameter 'other' missing SAFECPP_VIEW}}
+    return 0 + other;
+}
+
+const Cell* sub_undeclared(const Cell* declared SAFECPP_VIEW, const Cell* other, int offset) {
+    // expected-error@+1 {{returned view borrows from parameter 'other' missing SAFECPP_VIEW}}
+    return other - offset;
+}
+
+const Cell* add_declared(const Cell* declared SAFECPP_VIEW, const Cell* other, int offset) {
+    return declared + offset;
+}
+
+const Cell* offset_expression(const Cell* declared SAFECPP_VIEW, const Cell* other) {
+    return declared + (other - other);
+}
+
 const Cell* unrelated_resource_field(const Cell& declared SAFECPP_VIEW,
                                      const PtrHolder& holder) {
     return holder.external;

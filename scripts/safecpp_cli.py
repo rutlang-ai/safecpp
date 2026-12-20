@@ -88,6 +88,9 @@ def compile_flags(entry):
                 raise ValueError(f'missing argument for {flag}')
         elif flag in ('-c', '-w', '-MD', '-MMD', '-MP', '-MG'):
             continue
+        elif (flag in ('-save-temps', '--save-temps') or
+              flag.startswith(('-save-temps=', '--save-temps='))):
+            continue
         elif flag.startswith('-Wp,'):
             parts = flag.split(',')[1:]
             kept = []

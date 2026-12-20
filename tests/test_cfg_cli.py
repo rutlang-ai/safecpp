@@ -118,6 +118,19 @@ char use(Cell& source) {
         self.assertIn('malformed -Xclang -dependency-file output sequence',
                       self.run_cli(2, '-p', database))
 
+    def test_save_temps_flags_preserve_intermediates(self):
+        intermediate = self.root / 'source file.ii'
+        database = self.root / 'compile_commands.json'
+        for option in ('-save-temps', '--save-temps', '-save-temps=obj',
+                       '-save-temps=cwd', '--save-temps=obj', '--save-temps=cwd'):
+            intermediate.write_text('preserve')
+            database.write_text(json.dumps([dict(
+                directory=str(self.root), file=self.source.name,
+                arguments=['clang++', '-std=c++23', option, self.source.name],
+            )]))
+            self.run_cli(0, '-p', database)
+            self.assertEqual(intermediate.read_text(), 'preserve')
+
     def test_forwarded_dependency_flags_preserve_preprocessor_and_depfile(self):
         source = self.root / 'forwarded.cc'
         source.write_text('#ifndef FORWARDED\n#error forwarded preprocessor flag was lost\n#endif\n')

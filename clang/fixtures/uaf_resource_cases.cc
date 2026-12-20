@@ -168,6 +168,20 @@ const Cell* offset_expression(const Cell* declared SAFECPP_VIEW, const Cell* oth
     return declared + (other - other);
 }
 
+const Cell& subscript_undeclared(const Cell* declared SAFECPP_VIEW, const Cell* other) {
+    // expected-error@+1 {{returned view borrows from parameter 'other' missing SAFECPP_VIEW}}
+    return other[0];
+}
+
+const Cell& subscript_commuted(const Cell* declared SAFECPP_VIEW, const Cell* other) {
+    // expected-error@+1 {{returned view borrows from parameter 'other' missing SAFECPP_VIEW}}
+    return 0[other];
+}
+
+const Cell& subscript_declared(const Cell* declared SAFECPP_VIEW, const Cell* other) {
+    return declared[0];
+}
+
 const Cell* unrelated_resource_field(const Cell& declared SAFECPP_VIEW,
                                      const PtrHolder& holder) {
     return holder.external;

@@ -7223,11 +7223,40 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
 
     // Use the same joined alias sets as the lifetime check. An empty set can
     // denote a null result or an unknown origin, so diagnose only known roots.
+    static std::set<OwnerKey> direct_resource_owner_keys(const Expr* expr,
+                                                         const CfgState& state,
+                                                         unsigned depth = 0) {
+        if (!expr || depth > 8) return {};
+        expr = strip_syntax_wrappers(expr);
+        if (!expr) return {};
+        if (const auto* cast = dyn_cast<CastExpr>(expr))
+            return direct_resource_owner_keys(cast->getSubExpr(), state, depth + 1);
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            std::set<OwnerKey> keys =
+                direct_resource_owner_keys(cond->getTrueExpr(), state, depth + 1);
+            const std::set<OwnerKey> false_keys =
+                direct_resource_owner_keys(cond->getFalseExpr(), state, depth + 1);
+            keys.insert(false_keys.begin(), false_keys.end());
+            return keys;
+        }
+        if (const auto* uop = dyn_cast<UnaryOperator>(expr);
+            uop && (uop->getOpcode() == UO_AddrOf || uop->getOpcode() == UO_Deref))
+            return direct_resource_owner_keys(uop->getSubExpr(), state, depth + 1);
+        if (!isa<DeclRefExpr>(expr)) return {};
+        if (!is_tracked_owner_type(expr->getType())) return {};
+        return extract_owner_keys(expr, state);
+    }
+
     void check_returned_view(const FunctionDecl* fn, const ReturnStmt* ret, const CfgState& state) {
         const auto* value = ret->getRetValue();
         if (!value) return;
-        for (const auto& key :
-             derive_owners_from_expr(value, state, fn->getReturnType()->isPointerType())) {
+        std::set<OwnerKey> owners =
+            derive_owners_from_expr(value, state, fn->getReturnType()->isPointerType());
+        if (is_tracked_owner_type(value->getType())) {
+            const std::set<OwnerKey> direct = direct_resource_owner_keys(value, state);
+            owners.insert(direct.begin(), direct.end());
+        }
+        for (const auto& key : owners) {
             if (!key.valid) continue;
             const auto* param = dyn_cast_or_null<ParmVarDecl>(key.base);
             if (param && (param->getDeclContext() != fn || annotated(param, "safecpp.view")))

@@ -24,6 +24,14 @@ struct SAFECPP_SLOT Cell {
     const char* get(const Cell& source SAFECPP_VIEW) const;
 };
 
+struct Holder {
+    const char* external;
+};
+
+struct PtrHolder {
+    const Cell* external;
+};
+
 struct SAFECPP_POOLED_OBJECT Session {
     char state;
     SAFECPP_INVALIDATES void retire();
@@ -43,6 +51,63 @@ const char& choose(const Cell& left SAFECPP_VIEW, const Cell& right SAFECPP_VIEW
 const char* checked(const Cell& first SAFECPP_VIEW, const Cell& second SAFECPP_VIEW, bool flag) {
     if (flag) return &first.byte;
     return second.inspect();
+}
+
+const Cell& direct_ref_valid(const Cell& source SAFECPP_VIEW) { return source; }
+
+const Cell& direct_ref_undeclared(const Cell& declared SAFECPP_VIEW, const Cell& other) {
+    // expected-error@+1 {{returned view borrows from parameter 'other' missing SAFECPP_VIEW}}
+    return other;
+}
+
+const Cell* direct_ptr_valid(const Cell* source SAFECPP_VIEW) { return source; }
+
+const Cell* direct_ptr_undeclared(const Cell* declared SAFECPP_VIEW, const Cell* other) {
+    // expected-error@+1 {{returned view borrows from parameter 'other' missing SAFECPP_VIEW}}
+    return other;
+}
+
+const Cell* direct_ptr_null(const Cell& source SAFECPP_VIEW) { return nullptr; }
+
+const Cell* direct_local(const Cell& source SAFECPP_VIEW) {
+    Cell local{};
+    // expected-error@+2 {{returned view borrows from local resource 'local'}}
+    // expected-warning@+1 {{address of stack memory associated with local variable 'local' returned}}
+    return &local;
+}
+
+const Cell* direct_rebound(const Cell& source SAFECPP_VIEW) {
+    Cell local{};
+    const Cell* pointer = &local;
+    pointer = nullptr;
+    return pointer;
+}
+
+const char* unrelated_field(const Cell& declared SAFECPP_VIEW, const Holder& holder) {
+    return holder.external;
+}
+
+const Cell* unrelated_resource_field(const Cell& declared SAFECPP_VIEW,
+                                     const PtrHolder& holder) {
+    return holder.external;
+}
+
+const Cell* pick(const Cell* origin SAFECPP_VIEW);
+
+const Cell* wrapped_pick(const Cell* declared SAFECPP_VIEW, const Cell* other) {
+    // expected-error@+1 {{returned view borrows from parameter 'other' missing SAFECPP_VIEW}}
+    return pick(other);
+}
+
+const Cell* wrong_local_alias(const Cell& declared SAFECPP_VIEW, const Cell& other) {
+    const Cell* alias = &other;
+    // expected-error@+1 {{returned view borrows from parameter 'other' missing SAFECPP_VIEW}}
+    return alias;
+}
+
+const Cell* wrong_conditional(const Cell& declared SAFECPP_VIEW, const Cell& other, bool flag) {
+    // expected-error@+1 {{returned view borrows from parameter 'other' missing SAFECPP_VIEW}}
+    return flag ? &other : &declared;
 }
 
 const char* wrong_source(const Cell& declared SAFECPP_VIEW, const Cell& other, bool flag) {

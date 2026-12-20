@@ -77,6 +77,22 @@ char use(Cell& source) {
         database.write_text('[]')
         self.run_cli(2, '-p', build)
 
+    def test_database_response_file_is_rejected(self):
+        for path in (self.root / 'test.o', self.root / 'test.d', self.root / 'existing.dia'):
+            path.write_text('preserve')
+        (self.root / 'args.rsp').write_text(
+            '-o "test.o" -MD -MF "test.d" -serialize-diagnostics "existing.dia" '
+            '"source file.cc"\n')
+        database = self.root / 'compile_commands.json'
+        database.write_text(json.dumps([dict(
+            directory=str(self.root), file=self.source.name,
+            arguments=['clang++', '@args.rsp'],
+        )]))
+        self.assertIn('@args.rsp: response files in compilation databases are unsupported',
+                      self.run_cli(2, '-p', database))
+        for path in (self.root / 'test.o', self.root / 'test.d', self.root / 'existing.dia'):
+            self.assertEqual(path.read_text(), 'preserve')
+
     def test_forwarded_dependency_flags_preserve_preprocessor_and_depfile(self):
         source = self.root / 'forwarded.cc'
         source.write_text('#ifndef FORWARDED\n#error forwarded preprocessor flag was lost\n#endif\n')

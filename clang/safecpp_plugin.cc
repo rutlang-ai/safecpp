@@ -7262,8 +7262,11 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             return keys;
         }
         if (const auto* uop = dyn_cast<UnaryOperator>(expr);
-            uop && (uop->getOpcode() == UO_AddrOf || uop->getOpcode() == UO_Deref))
+            uop && (uop->getOpcode() == UO_AddrOf || uop->getOpcode() == UO_Deref)) {
+            if (uop->getOpcode() == UO_AddrOf && uop->getSubExpr()->getType()->isPointerType())
+                return {};
             return direct_resource_owner_keys(uop->getSubExpr(), state, depth + 1);
+        }
         if (const auto* binary = dyn_cast<BinaryOperator>(expr)) {
             if (binary->getOpcode() == BO_Comma)
                 return direct_resource_owner_keys(binary->getRHS(), state, depth + 1);
@@ -7292,10 +7295,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         if (!value) return;
         std::set<OwnerKey> owners =
             derive_owners_from_expr(value, state, fn->getReturnType()->isPointerType());
-        if (is_tracked_owner_type(value->getType())) {
-            const std::set<OwnerKey> direct = direct_resource_owner_keys(value, state);
-            owners.insert(direct.begin(), direct.end());
-        }
+        const std::set<OwnerKey> direct = direct_resource_owner_keys(value, state);
+        owners.insert(direct.begin(), direct.end());
         for (const auto& key : owners) {
             if (!key.valid) continue;
             const auto* param = dyn_cast_or_null<ParmVarDecl>(key.base);

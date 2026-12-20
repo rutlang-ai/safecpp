@@ -92,6 +92,19 @@ const Cell* direct_ptr_undeclared(const Cell* declared SAFECPP_VIEW, const Cell*
     return other;
 }
 
+const void* direct_erased_undeclared(const Cell& declared SAFECPP_VIEW, const Cell& other) {
+    // expected-error@+1 {{returned view borrows from parameter 'other' missing SAFECPP_VIEW}}
+    return &other;
+}
+
+const void* direct_erased_declared(const Cell& declared SAFECPP_VIEW, const Cell& other) {
+    return &declared;
+}
+
+const void* storage(const Cell& declared SAFECPP_VIEW, const Cell*& other) {
+    return &other;
+}
+
 const Cell* direct_ptr_null(const Cell& source SAFECPP_VIEW) { return nullptr; }
 
 const Cell* direct_local(const Cell& source SAFECPP_VIEW) {

@@ -66,6 +66,7 @@ void replace(Cell& cell SAFECPP_INVALIDATES);
 Cell& select(Cell& source SAFECPP_VIEW);
 void close_conn(Session& other, Session& target SAFECPP_INVALIDATES);
 void inspect_only(const char*);
+void touch(char);
 
 // A shared declaration supplies the owner even when the body is in another TU.
 const char* read_cell(const Cell& peer, const Cell* source SAFECPP_VIEW);
@@ -109,6 +110,15 @@ const Cell* direct_rebound(const Cell& source SAFECPP_VIEW) {
 
 const char* unrelated_field(const Cell& declared SAFECPP_VIEW, const Holder& holder) {
     return holder.external;
+}
+
+const Cell& comma_resource(const Cell& declared SAFECPP_VIEW, const Cell& other) {
+    // expected-error@+1 {{returned view borrows from parameter 'other' missing SAFECPP_VIEW}}
+    return (touch(declared.byte), other);
+}
+
+const Cell& comma_declared(const Cell& declared SAFECPP_VIEW, const Cell& other) {
+    return (static_cast<void>(other), declared);
 }
 
 const Cell* unrelated_resource_field(const Cell& declared SAFECPP_VIEW,

@@ -73,7 +73,8 @@ def compile_flags(entry):
             if operand is None:
                 raise ValueError('missing argument for -Xclang')
             flags.extend((flag, operand))
-        elif flag in ('-o', '-MF', '-MT', '-MQ', '-MJ', '--serialize-diagnostics'):
+        elif flag in ('-o', '-MF', '-MT', '-MQ', '-MJ', '--serialize-diagnostics',
+                      '-serialize-diagnostics'):
             if next(args, None) is None:
                 raise ValueError(f'missing argument for {flag}')
         elif flag in ('-c', '-w', '-MD', '-MMD', '-MP', '-MG'):

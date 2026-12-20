@@ -59,19 +59,20 @@ char use(Cell& source) {
     def test_database_variants(self):
         build = self.root / 'build'
         build.mkdir()
-        obj, dep = build / 'test.o', build / 'test.d'
-        for path in obj, dep:
+        obj, dep, dia = build / 'test.o', build / 'test.d', build / 'existing.dia'
+        for path in obj, dep, dia:
             path.write_text('preserve')
         entry = {'file': '../source file.cc', 'directory': str(build)}
         database = build / 'compile_commands.json'
         database.write_text(json.dumps([
-            dict(entry, command='ccache c++ -std=c++23 -c "../source file.cc" -o test.o -MD -MFtest.d'),
+            dict(entry, command=('ccache c++ -std=c++23 -c "../source file.cc" -o test.o '
+                                '-MD -MFtest.d -serialize-diagnostics existing.dia')),
             dict(entry, arguments=['clang++', '-std=c++23', '-DREPLACE', '../source file.cc']),
         ]))
         self.assertIn('2 commands checked, 1 failed', self.run_cli(1, '-p', build))
         self.run_cli(1, '-p', database, self.source)
         self.run_cli(2, '-p', build, 'absent.cc')
-        for path in obj, dep:
+        for path in obj, dep, dia:
             self.assertEqual(path.read_text(), 'preserve')
         database.write_text('[]')
         self.run_cli(2, '-p', build)

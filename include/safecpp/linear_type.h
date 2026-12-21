@@ -24,6 +24,16 @@
 #define SAFECPP_CONSUME_PARAM \
     [[clang::param_typestate(unconsumed)]] [[clang::return_typestate(consumed)]]
 #define SAFECPP_LIFETIMEBOUND [[clang::lifetimebound]]
+// Parameter lifetime contracts consumed by the safecpp UAF CFG plugin.
+#define SAFECPP_NOESCAPE [[clang::noescape]]
+#define SAFECPP_ASYNC_RETAINED [[clang::annotate("safecpp.async_retained")]]
+// Resource roles and operations for the CFG lifetime analysis.
+#define SAFECPP_LEASE [[clang::annotate("safecpp.lease")]]
+#define SAFECPP_SLOT [[clang::annotate("safecpp.slot")]]
+#define SAFECPP_POOLED_OBJECT [[clang::annotate("safecpp.pooled_object")]]
+// Mark the member for a view of its receiver, or each parameter supplying the view.
+#define SAFECPP_VIEW [[clang::annotate("safecpp.view")]]
+#define SAFECPP_INVALIDATES [[clang::annotate("safecpp.invalidates")]]
 #else
 #define SAFECPP_CONSUMABLE(state)
 #define SAFECPP_RETURN_TYPESTATE(state)
@@ -33,4 +43,31 @@
 #define SAFECPP_CALLABLE_WHEN(...)
 #define SAFECPP_CONSUME_PARAM
 #define SAFECPP_LIFETIMEBOUND
+#define SAFECPP_NOESCAPE
+#define SAFECPP_ASYNC_RETAINED
+#define SAFECPP_LEASE
+#define SAFECPP_SLOT
+#define SAFECPP_POOLED_OBJECT
+#define SAFECPP_VIEW
+#define SAFECPP_INVALIDATES
+#endif
+
+// The CFG plugin recognizes the guard independently of Clang's support
+// for shared, reentrant capability tracking.
+#if defined(__clang__) && __has_attribute(reentrant_capability)
+#define SAFECPP_BORROW_OWNER __attribute__((capability("borrow"), reentrant_capability))
+#define SAFECPP_BORROW_GUARD __attribute__((scoped_lockable, annotate("safecpp.borrow_guard")))
+#define SAFECPP_BORROW_BEGIN(owner) __attribute__((acquire_shared_capability(owner)))
+#define SAFECPP_BORROW_END __attribute__((release_capability()))
+#define SAFECPP_UNBORROWED(...) __attribute__((locks_excluded(__VA_ARGS__)))
+#else
+#define SAFECPP_BORROW_OWNER
+#if defined(__clang__)
+#define SAFECPP_BORROW_GUARD __attribute__((annotate("safecpp.borrow_guard")))
+#else
+#define SAFECPP_BORROW_GUARD
+#endif
+#define SAFECPP_BORROW_BEGIN(owner)
+#define SAFECPP_BORROW_END
+#define SAFECPP_UNBORROWED(...)
 #endif

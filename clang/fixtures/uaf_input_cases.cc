@@ -119,6 +119,9 @@ void file(std::FILE* file) {
     SAFECPP_TRACK_INIT Byte buffer[16]{};
     auto n = std::fread(buffer, 1, sizeof(buffer), file);
     emit(buffer, n);
+    std::fwrite(buffer, 1, n, file);
+    // expected-warning@+1 {{read of byte range not initialized}}
+    std::fwrite(buffer, 1, sizeof buffer, file);
     // A full-buffer receive starts a new payload, even after value initialization.
     // expected-warning@+1 {{read of byte range not initialized}}
     emit(buffer, 16);
@@ -159,6 +162,33 @@ void read_file(int fd) {
     emit(buffer, 1);
     // expected-warning@+1 {{read of byte range not initialized}}
     emit(buffer, sizeof buffer);
+}
+
+void forward(int in, int out, size_t cap) {
+    SAFECPP_TRACK_INIT Byte buffer[128];
+    if (cap > sizeof buffer) return;
+    auto n = ::read(in, buffer, cap);
+    if (n < 0) return;
+    ::write(out, buffer, n);
+    ::send(out, buffer, n, 0);
+    // expected-warning@+1 {{read of byte range not initialized}}
+    ::write(out, buffer, cap);
+    // expected-warning@+1 {{read of byte range not initialized}}
+    ::send(out, buffer, sizeof buffer, 0);
+    auto m = ::pread(in, buffer, sizeof buffer, 0);
+    if (m < 0) return;
+    ::pwrite(out, buffer, m, 0);
+    // expected-warning@+1 {{read of byte range not initialized}}
+    ::pwrite(out, buffer, n, 0);
+}
+
+void datagram(int fd) {
+    SAFECPP_TRACK_INIT Byte buffer[16];
+    auto n = ::recvfrom(fd, buffer, sizeof buffer, 0, nullptr, nullptr);
+    if (n < 0) return;
+    ::sendto(fd, buffer, n, 0, nullptr, 0);
+    // expected-warning@+1 {{read of byte range not initialized}}
+    ::sendto(fd, buffer, sizeof buffer, 0, nullptr, 0);
 }
 
 void receive(int fd) {

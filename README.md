@@ -162,7 +162,7 @@ declared in a loop starts a new lifetime on each iteration.
 ### Short reads and buffer reuse
 
 Keep the original result type and bind the return value directly to an
-unchanged local in the outer function block. Use a known capacity.
+unchanged local in the outer function block. Prove the capacity fits.
 
 ```cpp
 #include "safecpp/initialized_memory.h"
@@ -178,19 +178,85 @@ void load(int fd) {
 }
 ```
 
-A successful `read`, `pread` or `recv` with zero flags proves only the
-returned prefix. The checker trusts the system declarations for these
-calls. It also recognizes `fread` with element size one. For `snprintf`,
+A successful `read`, `pread`, `recv` or `recvfrom` proves only the returned
+prefix. The checker verifies the readable range for `write`, `pwrite`,
+`send` and `sendto`. These models rely on system declarations and require
+zero flags for socket operations. The checker also recognizes `fread`
+and `fwrite` with element size one. For `snprintf`,
 prove both `n >= 0` and `n < capacity` before consuming the formatted
 prefix. The proof excludes the terminating zero.
 
-A modeled input covering the entire array starts a new record, even
-when the array was previously zeroed. For manual reuse, put
+A modeled input invalidates previous contents within the requested range,
+even if the array was previously zeroed. For a variable capacity the
+checker uses its proven upper bound. Disjoint writes remain valid.
+For manual reuse, put
 `SAFECPP_RESET_INIT(bytes);` before writing the next record in a local
 C array. This discards prior facts for all its views. Without that marker
 ordinary writes preserve the other bytes. The marker never clears memory
 and its argument is unevaluated in normal builds. Use a direct array name.
 See the [input cases](clang/fixtures/uaf_input_cases.cc).
+
+### External writers and completion callbacks
+
+Use a trusted writer contract only for synchronous functions that write
+at most the supplied capacity, retain no pointer, and return the actual
+number of bytes written. A negative result gives no readable prefix.
+The caller must establish that the requested capacity fits the view.
+Status codes, element counts and would-have-written lengths need a
+different model.
+
+```cpp
+#include "safecpp/initialized_memory.h"
+#include <span>
+
+using Byte = unsigned char;
+void consume(const Byte* data SAFECPP_READS, std::size_t count);
+int fetch(void* ctx, void* dst SAFECPP_WRITES_RETURN, std::size_t capacity);
+
+using Reader SAFECPP_WRITER(1) = int (*)(void*, void*, std::size_t);
+
+void load(Reader read_bytes, void* ctx) {
+    SAFECPP_TRACK_INIT Byte packet[64];
+    auto payload = std::span{packet}.subspan<8>();
+    auto n = read_bytes(ctx, payload.data(), payload.size());
+    if (n < 0) return;
+    consume(payload.data(), n);
+}
+```
+
+`SAFECPP_WRITES_RETURN` marks the output parameter of a direct function.
+`SAFECPP_WRITER(1)` selects argument 1 using zero-based indexing on a
+function pointer alias, parameter, variable or field. In both forms the
+next argument is the byte capacity. A local annotated binding can describe
+a third-party API without editing its header. Use the contract only when
+all possible targets satisfy it. An unchanged local pointer to a known
+function can reuse its contract or a simple store summary.
+
+For an external callback receiving completed data, mark the incoming
+pointer with `SAFECPP_INITIALIZED`. Its next parameter gives the number
+of initialized bytes. The checker treats the input as read-only even
+when the ABI requires a mutable pointer. Keep both parameters stable.
+
+```cpp
+void on_data(void* ctx, const Byte* data SAFECPP_INITIALIZED, int n) {
+    if (n < 0) return;
+    std::span<const Byte> bytes(data, n);
+    consume(bytes.data(), bytes.size());
+    if (bytes.size() < 4) return;
+    auto header = bytes.first<4>();
+    consume(header.data(), header.size());
+}
+```
+
+The callback can also receive a `void*` and use
+`static_cast<const Byte*>(data)` directly in the span constructor.
+The checker validates direct calls from tracked storage. For external
+invocations, the caller is trusted to provide live initialized storage
+for the duration of the callback. Submission alone establishes no
+initialization. This analysis does not prove asynchronous lifetime,
+cancellation, exclusive ownership or that a particular completion
+belongs to a specific submission. See the
+[callback cases](clang/fixtures/uaf_callback_cases.cc).
 
 ### Byte intervals and bulk operations
 
@@ -230,8 +296,8 @@ marks the destination. Here the move may overlap, so replacing it with
   proven tracked source or a byte string literal of sufficient size.
 - The checker also models `std::array::fill`, `std::fill_n` and
   `std::copy_n` with recognized contiguous storage. It can infer writes
-  from visible single-pointer free functions returning `void` whose
-  bodies consist solely of constant byte stores.
+  from visible functions and directly invoked lambdas returning `void`
+  with a single byte pointer or span and only constant byte stores.
 - Direct comparisons with constants, known span lengths and other
   tracked counts can refine the bounds. Signed counts need a proof of
   nonnegativity. A fixed read after a variable write needs a sufficient

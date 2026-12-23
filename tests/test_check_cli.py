@@ -66,6 +66,32 @@ void encode() {
             'bytes + 1', 'std::span{bytes}.subspan<1>().data()'))
         self.run_cli(0, self.source)
 
+    def test_callback_contracts(self):
+        self.source.write_text('''#include "safecpp/initialized_memory.h"
+#include <span>
+using Read = int (*)(void*, unsigned);
+void consume(const char* p SAFECPP_READS, unsigned count);
+void forward(Read read SAFECPP_WRITER(0)) {
+    SAFECPP_TRACK_INIT char data[16];
+    auto n = read(data, sizeof data);
+    if (n < 0) return;
+    consume(data, n);
+}
+void done(const char* p SAFECPP_INITIALIZED, int n) {
+    if (n < 0) return;
+    std::span<const char> bytes(p, n);
+    if (bytes.size() < 4) return;
+    auto header = bytes.first<4>();
+    consume(header.data(), header.size());
+}
+''')
+        self.run_cli(0, self.source)
+        self.source.write_text(self.source.read_text().replace(
+            'consume(data, n)', 'consume(data, sizeof data)').replace('bytes.size() < 4',
+                                                                      'bytes.size() < 3'))
+        result = self.run_cli(1, self.source)
+        self.assertGreaterEqual(result.count('not initialized on every path'), 2)
+
     def test_initialized_memory(self):
         self.source.write_text('''#include "safecpp/initialized_memory.h"
 void consume(const char* p SAFECPP_READS, int len);

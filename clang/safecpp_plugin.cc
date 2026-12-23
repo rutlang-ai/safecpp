@@ -8130,6 +8130,12 @@ public:
 
     bool VisitVarDecl(const VarDecl* var) {
         const auto* record = tracked_records.empty() ? nullptr : var->getType()->getAsCXXRecordDecl();
+        if (isa<ParmVarDecl>(var) && annotated(var, "safecpp.initialized")) {
+            const auto* fn = dyn_cast<FunctionDecl>(var->getDeclContext());
+            if (fn && fn->doesThisDeclarationHaveABody() && !fn->isDependentContext() &&
+                checked_init_functions.insert(fn).second)
+                InitializedMemoryCheck(context, warnings, fn).run();
+        }
         if (annotated(var, "safecpp.track_init") ||
             (record && tracked_records.contains(record->getCanonicalDecl()) &&
              var->hasLocalStorage() && !isa<ParmVarDecl>(var))) {

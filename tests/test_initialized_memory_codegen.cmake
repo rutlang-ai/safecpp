@@ -10,6 +10,12 @@ file(WRITE "${source}" [=[
 #ifdef PLAIN
 #undef SAFECPP_TRACK_INIT
 #undef SAFECPP_READS
+#undef SAFECPP_WRITER
+#undef SAFECPP_WRITES_RETURN
+#undef SAFECPP_INITIALIZED
+#define SAFECPP_WRITER(slot)
+#define SAFECPP_WRITES_RETURN
+#define SAFECPP_INITIALIZED
 #define SAFECPP_TRACK_INIT
 #define SAFECPP_READS
 #endif
@@ -54,6 +60,20 @@ void refill(unsigned char tag) {
     std::fill_n(tmp.begin(), 4, tag);
     std::copy_n(tmp.begin(), 4, bytes);
     send_bytes(bytes, 4);
+}
+using Writer = int (*)(void*, void*, size_t);
+int receive(void* dst SAFECPP_WRITES_RETURN, size_t cap);
+void callback(Writer fn SAFECPP_WRITER(1), void* ctx) {
+    SAFECPP_TRACK_INIT unsigned char buf[64];
+    auto n = fn(ctx, buf, sizeof buf);
+    if (n >= 0) send_bytes(buf, n);
+    auto m = receive(buf, sizeof buf);
+    if (m >= 0) send_bytes(buf, m);
+}
+void completion(const unsigned char* data SAFECPP_INITIALIZED, int n) {
+    if (n <= 0) return;
+    std::span<const unsigned char> input(data, n);
+    send_bytes(input.data(), n);
 }
 ]=])
 

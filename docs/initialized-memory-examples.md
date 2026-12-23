@@ -45,11 +45,13 @@ The [branch oracle](../tests/test_initialized_intervals.py) compares
 all 256 pairs of four-byte write masks across 15 possible half-open
 read intervals, including empty intervals. The [input fixtures](../clang/fixtures/uaf_input_cases.cc)
 cover short reads, formatting truncation, instance isolation and reset
-through shared views. The [assembly test](../tests/test_initialized_memory_codegen.cmake)
+through shared views. The [callback fixtures](../clang/fixtures/uaf_callback_cases.cc)
+cover direct writers, function pointers, lambdas, signed results,
+callback input and stale subviews. The [assembly test](../tests/test_initialized_memory_codegen.cmake)
 compares annotated and plain builds at `-O0`, `-O2` and `-O3`.
 
 These results cover the listed patterns. The analysis relies on
 `SAFECPP_READS` contracts and modeled library behavior. It cannot infer
-arbitrary pointer aliases, asynchronous completion, third-party callback
-effects or general helper bodies. See the [supported forms](../README.md#short-reads-and-buffer-reuse)
+arbitrary pointer aliases, asynchronous ownership, unannotated external
+callback effects or general helper bodies. See the [supported forms](../README.md#short-reads-and-buffer-reuse)
 for how to express a checkable read.

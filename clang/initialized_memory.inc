@@ -237,6 +237,22 @@ class InitializedMemoryCheck {
         const VarDecl* owner;
     };
     llvm::DenseMap<const VarDecl*, View> views;
+    // Incoming buffers have a symbolic extent. Never use the saturation
+    // sentinel as a concrete size or a proof for a fixed index.
+    llvm::DenseMap<const VarDecl*, const VarDecl*> incoming_sizes;
+    llvm::DenseMap<const Stmt*, Range> span_bounds;
+
+    const VarDecl* incoming_size(const Expr* expr) const {
+        const auto* call = dyn_cast<CXXMemberCallExpr>(expr->IgnoreParenImpCasts());
+        if (!call || !call->getMethodDecl() || !call->getMethodDecl()->getIdentifier())
+            return nullptr;
+        auto name = call->getMethodDecl()->getName();
+        if (name != "size" && name != "size_bytes") return nullptr;
+        auto it = views.find(variable(call->getImplicitObjectArgument()));
+        return it == views.end() || it->second.length != max_capacity + 1
+                   ? nullptr
+                   : incoming_sizes.lookup(it->second.owner);
+    }
 
     static const ClassTemplateSpecializationDecl* std_template(QualType type,
                                                                llvm::StringRef name) {
@@ -254,7 +270,7 @@ class InitializedMemoryCheck {
         const auto& arg = span->getTemplateArgs()[1];
         if (arg.getKind() != TemplateArgument::Integral) return false;
         const auto& extent = arg.getAsIntegral();
-        return extent.isAllOnes() || extent == length;
+        return extent.isAllOnes() || (length <= max_capacity && extent == length);
     }
 
     bool slice(const CXXMemberCallExpr* call, View& view) const {
@@ -300,6 +316,7 @@ class InitializedMemoryCheck {
     // could produce a different value each iteration.
     const VarDecl* symbol(const Expr* expr) {
         if (!expr->getType()->isIntegerType() || expr->getType()->isBooleanType()) return nullptr;
+        if (const auto* n = incoming_size(expr)) return n;
         const auto* v = variable(expr);
         return register_length(v) ? v : nullptr;
     }
@@ -354,20 +371,24 @@ class InitializedMemoryCheck {
         return true;
     }
 
-    enum class ResultKind { Elements, SignedBytes, Formatted };
+    enum class ResultKind { Elements, UnsignedBytes, SignedBytes, Formatted };
     struct Producer {
         Range output;
         ResultKind kind;
-        bool replaces;
+        Range capacity;
     };
     llvm::DenseMap<const Stmt*, Producer> producers;
     llvm::DenseMap<const Stmt*, const VarDecl*> resets;
     llvm::DenseMap<const Stmt*, llvm::SmallVector<Range, 4>> helper_stores;
 
-    bool producer(const CallExpr* call, View view, ResultKind kind) {
+    bool producer(const CallExpr* call, View view, ResultKind kind, unsigned slot = 2) {
+        if (incoming_sizes.count(view.owner) || producers.count(call)) return false;
         // Require the original return type. Truncating a count breaks the
         // link between the call and a later check of its result.
-        const auto parents = context.getParents(*call);
+        const Stmt* outer = call;
+        while (isa_and_nonnull<ExprWithCleanups, ParenExpr>(parent(outer)))
+            outer = parent(outer);
+        const auto parents = context.getParents(*outer);
         const auto* result = parents.size() == 1 ? parents[0].get<VarDecl>() : nullptr;
         if (!result || !context.hasSameUnqualifiedType(result->getType(), call->getType()) ||
             !register_length(result))
@@ -375,25 +396,30 @@ class InitializedMemoryCheck {
         unsigned count;
         if (kind == ResultKind::Elements && (!constant(call->getArg(1), 1, count) || count != 1))
             return false;
-        if (!known_size(call->getArg(kind == ResultKind::Formatted ? 1 : 2), count) ||
-            count > view.length)
+        Range capacity;
+        if (kind == ResultKind::Formatted) slot = 1;
+        if (slot >= call->getNumArgs() || !range(call->getArg(slot), view, capacity) ||
+            (kind == ResultKind::Formatted && capacity.length))
             return false;
-        const bool replaces = !view.offset && count == views.lookup(view.owner).length;
-        producers[call] = {{view.owner, view.offset, view.offset + count, result}, kind, replaces};
+        producers[call] = {{view.owner, view.offset, capacity.limit, result}, kind, capacity};
         return true;
     }
 
     // Infer a deliberately small summary from the actual definition. No
-    // effect is assumed for declarations, indirect calls or partial summaries.
+    // effect is assumed for declarations or partial summaries.
     bool summarize(const CallExpr* call, const FunctionDecl* callee, View view) {
         const auto* def = callee->getDefinition();
-        if (!def || isa<CXXMethodDecl>(def) || def->getNumParams() != 1 ||
+        if (!def || incoming_sizes.count(view.owner) || def->getNumParams() != 1 ||
             !def->getReturnType()->isVoidType() || !standalone(call))
+            return false;
+        if (const auto* method = dyn_cast<CXXMethodDecl>(def);
+            method && !method->getParent()->isLambda())
             return false;
         const auto* p = def->getParamDecl(0);
         const auto* body = dyn_cast_or_null<CompoundStmt>(def->getBody());
-        if (!body || !p->getType()->isPointerType() ||
-            !byte_element(p->getType()->getPointeeType()))
+        const bool span = std_template(p->getType().getNonReferenceType(), "span");
+        if (!body || (!span && (!p->getType()->isPointerType() ||
+                                !byte_element(p->getType()->getPointeeType()))))
             return false;
         llvm::SmallVector<Range, 4> stores;
         for (const auto* stmt : body->body()) {
@@ -401,11 +427,21 @@ class InitializedMemoryCheck {
             if (!store || store->getOpcode() != BO_Assign ||
                 !store->getRHS()->isIntegerConstantExpr(context))
                 return false;
-            const auto* sub = dyn_cast<ArraySubscriptExpr>(store->getLHS()->IgnoreParens());
+            const auto* lhs = store->getLHS()->IgnoreParens();
+            const Expr* idx;
+            if (span) {
+                const auto* sub = dyn_cast<CXXOperatorCallExpr>(lhs);
+                if (!sub || sub->getOperator() != OO_Subscript || sub->getNumArgs() != 2 ||
+                    variable(sub->getArg(0)) != p)
+                    return false;
+                idx = sub->getArg(1);
+            } else {
+                const auto* sub = dyn_cast<ArraySubscriptExpr>(lhs);
+                if (!sub || variable(sub->getBase()) != p) return false;
+                idx = sub->getIdx();
+            }
             unsigned index;
-            if (!sub || variable(sub->getBase()) != p || !view.length ||
-                !constant(sub->getIdx(), view.length - 1, index))
-                return false;
+            if (!view.length || !constant(idx, view.length - 1, index)) return false;
             index += view.offset;
             stores.push_back({view.owner, index, index + 1});
         }
@@ -413,9 +449,70 @@ class InitializedMemoryCheck {
         return true;
     }
 
+    static bool contract(const Decl* d, llvm::StringRef name) {
+        for (const auto* attr : d->specific_attrs<AnnotateAttr>())
+            if (attr->getAnnotation() == name) return true;
+        return false;
+    }
+
+    bool writer(const CallExpr* call, const Expr* data, View view, unsigned slot) {
+        if (slot >= call->getNumArgs() || call->getNumArgs() - slot < 2 ||
+            call->getArg(slot)->IgnoreParenImpCasts() != data)
+            return false;
+        const auto type = call->getArg(slot)->getType();
+        const auto size = call->getArg(slot + 1)->getType();
+        const auto result = call->getType();
+        if (!type->isPointerType() || type->getPointeeType().isConstQualified() ||
+            (!type->getPointeeType()->isVoidType() && !byte_element(type->getPointeeType())) ||
+            !size->isIntegerType() || size->isBooleanType() || !result->isIntegerType() ||
+            result->isBooleanType())
+            return false;
+        return producer(call, view,
+                        result->isSignedIntegerType() ? ResultKind::SignedBytes
+                                                      : ResultKind::UnsignedBytes,
+                        slot + 1);
+    }
+
     bool prefix(const CallExpr* call, const Expr* data, const Expr* ref, View view) {
         const auto* callee = call->getDirectCallee();
-        if (!callee || isa<CXXOperatorCallExpr>(call)) return false;
+        if (!callee) {
+            const auto* targetExpr = call->getCallee()->IgnoreParenImpCasts();
+            if (const auto* op = dyn_cast<UnaryOperator>(targetExpr);
+                op && op->getOpcode() == UO_Deref)
+                targetExpr = op->getSubExpr()->IgnoreParenImpCasts();
+            const auto* cb = variable(targetExpr);
+            const auto* member = dyn_cast<MemberExpr>(targetExpr);
+            const ValueDecl* binding = member ? member->getMemberDecl() : cb;
+            if (!binding || !binding->getType()->isFunctionPointerType()) return false;
+            const auto* alias = binding->getType()->getAs<TypedefType>();
+            for (const Decl* d : {static_cast<const Decl*>(binding),
+                                  alias ? static_cast<const Decl*>(alias->getDecl()) : nullptr}) {
+                if (!d) continue;
+                for (const auto* attr : d->specific_attrs<AnnotateAttr>()) {
+                    auto tag = attr->getAnnotation();
+                    unsigned slot;
+                    if (tag.consume_front("safecpp.writer."))
+                        return !tag.getAsInteger(10, slot) && writer(call, data, view, slot);
+                }
+            }
+            // A local function pointer with a single stable target can
+            // reuse that function's declaration or visible store summary.
+            if (!cb || !cb->hasLocalStorage() || !cb->hasInit() || !only_reads(fn->getBody(), cb))
+                return false;
+            const auto* init = cb->getInit()->IgnoreParenImpCasts();
+            if (const auto* addr = dyn_cast<UnaryOperator>(init);
+                addr && addr->getOpcode() == UO_AddrOf)
+                init = addr->getSubExpr()->IgnoreParenImpCasts();
+            const auto* target = dyn_cast<DeclRefExpr>(init);
+            callee = target ? dyn_cast<FunctionDecl>(target->getDecl()) : nullptr;
+            if (!callee) return false;
+        }
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call))
+            return op->getOperator() == OO_Call && op->getNumArgs() == 2 &&
+                   op->getArg(1)->IgnoreParenImpCasts() == data && summarize(call, callee, view);
+        for (unsigned i = 0; i < callee->getNumParams(); ++i)
+            if (contract(callee->getParamDecl(i), "safecpp.writes_return"))
+                return i + 1 < callee->getNumParams() && writer(call, data, view, i);
         const auto id = callee->getBuiltinID();
         const bool first = call->getNumArgs() && call->getArg(0)->IgnoreParenImpCasts() == data;
         if (first && (id == Builtin::BIfread || id == Builtin::BIsnprintf ||
@@ -424,18 +521,34 @@ class InitializedMemoryCheck {
                             id == Builtin::BIfread ? ResultKind::Elements : ResultKind::Formatted);
         const bool system =
             context.getSourceManager().isInSystemHeader(callee->getCanonicalDecl()->getLocation());
+        auto consume = [&](const Expr* count) {
+            Range r;
+            if (!range(count, view, r, true)) return false;
+            accesses[ref] = {r, false};
+            return true;
+        };
+        if (first && id == Builtin::BIfwrite && call->getNumArgs() == 4) {
+            unsigned size;
+            return constant(call->getArg(1), 1, size) && size == 1 && consume(call->getArg(2));
+        }
         if (system && callee->isExternC() && callee->getIdentifier() && call->getNumArgs() >= 3 &&
             call->getArg(1)->IgnoreParenImpCasts() == data) {
             const auto name = callee->getName();
             unsigned flags;
-            // MSG_TRUNC can report a length larger than the bytes copied.
-            if ((name == "read" && call->getNumArgs() == 3) ||
-                (name == "pread" && call->getNumArgs() == 4) ||
-                (name == "recv" && call->getNumArgs() == 4 && constant(call->getArg(3), 0, flags)))
+            const unsigned argc = call->getNumArgs();
+            // Nonzero flags may change the reported byte count or allow
+            // the kernel to retain the buffer after the call returns.
+            if ((name == "read" && argc == 3) || (name == "pread" && argc == 4) ||
+                (((name == "recv" && argc == 4) || (name == "recvfrom" && argc == 6)) &&
+                 constant(call->getArg(3), 0, flags)))
                 return producer(call, view, ResultKind::SignedBytes);
+            if ((name == "write" && argc == 3) || (name == "pwrite" && argc == 4) ||
+                (((name == "send" && argc == 4) || (name == "sendto" && argc == 6)) &&
+                 constant(call->getArg(3), 0, flags)))
+                return consume(call->getArg(2));
         }
         if (first && callee->getQualifiedNameAsString() == "safecpp::detail::reset_init" &&
-            variable(data) == view.owner && standalone(call)) {
+            variable(data) == view.owner && !incoming_sizes.count(view.owner) && standalone(call)) {
             resets[call] = view.owner;
             return true;
         }
@@ -446,7 +559,9 @@ class InitializedMemoryCheck {
         const bool copy_n = algorithm && callee->getName() == "copy_n";
         if (first && algorithm && callee->getName() == "fill_n" && call->getNumArgs() == 3) {
             Range r;
-            if (!standalone(call) || !range(call->getArg(1), view, r)) return false;
+            if (incoming_sizes.count(view.owner) || !standalone(call) ||
+                !range(call->getArg(1), view, r))
+                return false;
             remember_fill_value(call->getArg(2));
             accesses[call] = {r, true};
             return true;
@@ -458,7 +573,7 @@ class InitializedMemoryCheck {
             Range r;
             if (!range(call->getArg(copy_n ? 1 : 2), view, r)) return false;
             // The returned destination pointer must not become an untracked alias.
-            if (dest && !standalone(call)) return false;
+            if (dest && (incoming_sizes.count(view.owner) || !standalone(call))) return false;
             if (fill) {
                 remember_input(call->getArg(1));
                 accesses[call] = {r, true};
@@ -488,15 +603,16 @@ class InitializedMemoryCheck {
             if (call->getArg(i)->IgnoreParenImpCasts() != data) continue;
             const auto* param = callee->getParamDecl(i);
             const auto type = param->getType();
-            if (!type->isPointerType() || !type->getPointeeType().isConstQualified() ||
+            if (!type->isPointerType() ||
+                (!type->getPointeeType().isConstQualified() &&
+                 !contract(param, "safecpp.initialized")) ||
                 !callee->getParamDecl(i + 1)->getType()->isIntegerType())
                 return false;
             for (const auto* attr : param->specific_attrs<AnnotateAttr>()) {
-                if (attr->getAnnotation() != "safecpp.reads") continue;
-                Range r;
-                if (!range(call->getArg(i + 1), view, r, true)) return false;
-                accesses[ref] = {r, false};
-                return true;
+                if (attr->getAnnotation() != "safecpp.reads" &&
+                    attr->getAnnotation() != "safecpp.initialized")
+                    continue;
+                return consume(call->getArg(i + 1));
             }
         }
         return first && summarize(call, callee, view);
@@ -548,8 +664,20 @@ class InitializedMemoryCheck {
                 current = cast<Expr>(use);
                 continue;
             }
+            if (const auto* cast = dyn_cast<CXXStaticCastExpr>(use);
+                cast && incoming_sizes.count(view.owner) && cast->getType()->isPointerType() &&
+                current->getType()->isVoidPointerType() &&
+                byte_element(cast->getType()->getPointeeType())) {
+                current = cast;
+                continue;
+            }
             if (const auto* conversion = dyn_cast<ImplicitCastExpr>(use)) {
                 const auto kind = conversion->getCastKind();
+                if (kind == CK_LValueToRValue && current->getType()->isPointerType() &&
+                    incoming_sizes.count(view.owner)) {
+                    current = conversion;
+                    continue;
+                }
                 if (kind != CK_ArrayToPointerDecay && kind != CK_NoOp && kind != CK_BitCast &&
                     kind != CK_ConstructorConversion)
                     return false;
@@ -560,18 +688,26 @@ class InitializedMemoryCheck {
                 if (!std_template(ctor->getType(), "span") || !ctor->getNumArgs() ||
                     ctor->getArg(0) != current || ctor->getNumArgs() > 2)
                     return false;
-                if (ctor->getNumArgs() == 2 && !constant(ctor->getArg(1), view.length, view.length))
-                    return false;
+                if (ctor->getNumArgs() == 2) {
+                    if (view.length > max_capacity) {
+                        const auto* n = incoming_sizes.lookup(view.owner);
+                        if (!n || symbol(ctor->getArg(1)) != n ||
+                            context.getIntWidth(n->getType()) >
+                                context.getIntWidth(ctor->getArg(1)->getType()))
+                            return false;
+                        span_bounds[ctor] = {view.owner, 0, view.length, n};
+                    } else if (!constant(ctor->getArg(1), view.length, view.length))
+                        return false;
+                }
                 if (!extent_matches(ctor->getType(), view.length)) return false;
                 current = ctor;
                 span = true;
                 continue;
             }
             if (!span) {
-                if (const auto* op = dyn_cast<BinaryOperator>(use);
-                    op && op->isAdditiveOp()) {
-                    reject(ref->getSourceRange(),
-                           "pointer arithmetic on tracked storage is forbidden, use std::span::subspan");
+                if (const auto* op = dyn_cast<BinaryOperator>(use); op && op->isAdditiveOp()) {
+                    reject(ref->getSourceRange(), "pointer arithmetic on tracked storage is "
+                                                  "forbidden, use std::span::subspan");
                     return true;
                 }
                 if (extracted && isa<ArraySubscriptExpr>(use)) {
@@ -581,6 +717,10 @@ class InitializedMemoryCheck {
                 }
                 break;
             }
+            if (const auto* call = dyn_cast<CallExpr>(use);
+                call && (!isa<CXXOperatorCallExpr>(call) ||
+                         cast<CXXOperatorCallExpr>(call)->getOperator() == OO_Call))
+                return prefix(call, current->IgnoreParenImpCasts(), ref, view);
             if (const auto* op = dyn_cast<CXXOperatorCallExpr>(use)) {
                 if (op->getOperator() != OO_Subscript || op->getNumArgs() != 2 ||
                     op->getArg(0) != current)
@@ -593,6 +733,17 @@ class InitializedMemoryCheck {
                 return false;
             auto name = call->getMethodDecl()->getName();
             if (name == "size" || name == "size_bytes" || name == "empty") return true;
+            if (view.length > max_capacity) {
+                if (name == "back" || name == "last") return false;
+                if (name == "first" || name == "subspan") {
+                    if (!slice(call, view) || view.offset + view.length > max_capacity)
+                        return false;
+                    // Forming even an empty subspan requires a valid offset.
+                    accesses[call] = {{view.owner, 0, view.offset + view.length}, false};
+                    current = call;
+                    continue;
+                }
+            }
             if (name == "front" || name == "back") {
                 if (!view.length) return false;
                 const unsigned index = view.offset + (name == "front" ? 0 : view.length - 1);
@@ -637,7 +788,10 @@ class InitializedMemoryCheck {
             const auto* cast = dyn_cast_or_null<ImplicitCastExpr>(skip_parens(parent(ref)));
             return cast && cast->getCastKind() == CK_LValueToRValue;
         }
-        if (isa<LambdaExpr, AsmStmt, GotoStmt, IndirectGotoStmt>(stmt)) return false;
+        if (const auto* lambda = dyn_cast<LambdaExpr>(stmt))
+            for (const auto& capture : lambda->captures())
+                if (capture.capturesVariable() && capture.getCapturedVar() == counter) return false;
+        if (isa<AsmStmt, GotoStmt, IndirectGotoStmt>(stmt)) return false;
         for (const auto* child : stmt->children())
             if (!only_reads(child, counter)) return false;
         return true;
@@ -651,7 +805,7 @@ class InitializedMemoryCheck {
         const auto name = size->getMethodDecl()->getName();
         if (name != "size" && name != "size_bytes") return false;
         auto it = views.find(variable(size->getImplicitObjectArgument()));
-        if (it == views.end()) return false;
+        if (it == views.end() || it->second.length > max_capacity) return false;
         end = it->second.length;
         const auto type = bound->getType();
         if (!type->isIntegerType() || type->isBooleanType()) return false;
@@ -689,7 +843,13 @@ class InitializedMemoryCheck {
         } else {
             r.length = symbol(cmp->getRHS());
             if (!r.length || begin != 0 || cmp->getOpcode() != BO_LT) return nullptr;
-            r.limit = view.offset + std::min(view.length, maximum);
+            const auto length_type = r.length->getType();
+            const unsigned required =
+                context.getIntWidth(length_type) - length_type->isSignedIntegerType();
+            // The sentinel can stand for an arbitrary callback extent only
+            // when the induction variable can represent the entire domain.
+            r.limit =
+                view.offset + (digits >= required ? view.length : std::min(view.length, maximum));
         }
         for (auto& sweep : sweeps) {
             if (sweep.loop == loop && sweep.range.owner == r.owner &&
@@ -720,7 +880,7 @@ class InitializedMemoryCheck {
             return true;
         }
         const auto* assign = dyn_cast_or_null<BinaryOperator>(use);
-        if (!assign || assign->getOpcode() != BO_Assign ||
+        if (incoming_sizes.count(r.owner) || !assign || assign->getOpcode() != BO_Assign ||
             assign->getLHS()->IgnoreParens() != sub || !standalone(assign))
             return false;
         remember_input(assign->getRHS());
@@ -913,11 +1073,11 @@ class InitializedMemoryCheck {
         auto op = cmp->getOpcode();
         const Expr* lhs = cmp->getLHS();
         const Expr* rhs = cmp->getRHS();
-        if (!state.lengths.count(variable(lhs))) {
+        if (!incoming_size(lhs) && !state.lengths.count(variable(lhs))) {
             std::swap(lhs, rhs);
             op = BinaryOperator::reverseComparisonOp(op);
         }
-        const auto* v = variable(lhs);
+        const auto* v = incoming_size(lhs) ? incoming_size(lhs) : variable(lhs);
         auto it = state.lengths.find(v);
         unsigned n;
         if (it == state.lengths.end() || !lhs->getType()->isIntegerType()) return;
@@ -947,8 +1107,8 @@ class InitializedMemoryCheck {
         if (!known_size(rhs, n)) return;
         auto& b = it->second;
         const unsigned width = context.getIntWidth(lhs->getType());
-        const bool converted =
-            v->getType()->isSignedIntegerType() && lhs->getType()->isUnsignedIntegerType();
+        const bool converted = b.lo < 0 && v->getType()->isSignedIntegerType() &&
+                               lhs->getType()->isUnsignedIntegerType();
         if (converted && width <= 17) return;
         switch (op) {
         case BO_EQ:
@@ -991,6 +1151,40 @@ class InitializedMemoryCheck {
         return nullptr;
     }
 
+    void replace_slice(State& state, const Range& output) const {
+        // A short write must never expose stale bytes in this slice.
+        // Preserve disjoint header/trailer writes and invalidate any
+        // loop proof or pending result that could overlap the slice.
+        if (output.first == output.limit) return;
+        auto& bytes = state.initialized.at(output.owner);
+        auto old = std::move(bytes);
+        bytes = {};
+        for (auto [lo, hi] : old.fixed) {
+            if (lo < output.first) bytes.insert(lo, std::min(hi, output.first));
+            if (hi > output.limit) bytes.insert(std::max(lo, output.limit), hi);
+        }
+        auto overlaps = [&](unsigned start, unsigned limit) {
+            return start < output.limit && output.first < limit;
+        };
+        for (auto [start, n] : old.symbolic)
+            if (!overlaps(start, start + state.lengths.at(n).hi)) bytes.symbolic.emplace(start, n);
+        for (auto pos = state.pending.begin(); pos != state.pending.end();) {
+            const auto& prev = pos->second;
+            if (prev.owner == output.owner &&
+                overlaps(prev.first, prev.first + state.lengths.at(pos->first).hi))
+                pos = state.pending.erase(pos);
+            else
+                ++pos;
+        }
+        for (const auto& sweep : sweeps) {
+            if (sweep.range.owner == output.owner &&
+                overlaps(sweep.range.first, sweep.range.limit)) {
+                state.loop.reset(sweep.current);
+                state.loop.reset(sweep.complete);
+            }
+        }
+    }
+
     void transfer(const CFGBlock* block, State& state, bool diagnose) {
         for (const auto& element : *block) {
             auto item = element.getAs<CFGStmt>();
@@ -1030,18 +1224,28 @@ class InitializedMemoryCheck {
                         state.loop.reset(sweep.complete);
                     }
             };
+            if (auto bound = span_bounds.find(stmt);
+                bound != span_bounds.end() && !state.fits(bound->second) && diagnose)
+                reject(stmt->getSourceRange(), "cannot prove nonnegative callback span length");
             if (auto reset = resets.find(stmt); reset != resets.end()) forget_record(reset->second);
             if (auto it = helper_stores.find(stmt); it != helper_stores.end())
                 for (const auto& store : it->second)
                     state.mark(store);
             if (auto it = producers.find(stmt); it != producers.end()) {
-                const auto& output = it->second.output;
-                if (it->second.replaces) forget_record(output.owner);
+                auto output = it->second.output;
+                const auto& capacity = it->second.capacity;
+                if (!state.fits(capacity)) {
+                    if (diagnose) reject(stmt->getSourceRange(), "cannot prove writer capacity");
+                    continue;
+                }
+                output.limit = output.first + state.bounds(capacity).hi;
+                if (capacity.length) state.at_most.emplace(output.length, capacity.length);
+                replace_slice(state, output);
                 const auto kind = it->second.kind;
                 if (kind != ResultKind::Formatted)
-                    state.lengths.at(output.length) = {kind == ResultKind::Elements ? 0 : -1,
+                    state.lengths.at(output.length) = {kind == ResultKind::SignedBytes ? -1 : 0,
                                                        output.limit - output.first};
-                if (kind == ResultKind::Elements) {
+                if (kind == ResultKind::Elements || kind == ResultKind::UnsignedBytes) {
                     state.mark(output);
                 } else {
                     // A signed read needs a success guard. A formatted result
@@ -1081,6 +1285,22 @@ public:
         : context(context), warnings(warnings), fn(fn) {}
 
     void run() {
+        for (unsigned i = 0; i < fn->getNumParams(); ++i) {
+            const auto* p = fn->getParamDecl(i);
+            if (!contract(p, "safecpp.initialized")) continue;
+            const auto* n = i + 1 < fn->getNumParams() ? fn->getParamDecl(i + 1) : nullptr;
+            const auto type = p->getType();
+            if (!type->isPointerType() ||
+                (!type->getPointeeType()->isVoidType() && !byte_element(type->getPointeeType())) ||
+                !register_length(n) || !only_reads(fn->getBody(), p)) {
+                reject(p->getSourceRange(),
+                       "SAFECPP_INITIALIZED requires a stable byte pointer and byte count");
+                continue;
+            }
+            views[p] = {0, max_capacity + 1, p};
+            incoming_sizes[p] = n;
+            entry.initialized[p].symbolic.emplace(0, n);
+        }
         collect(fn->getBody());
         if (entry.initialized.empty()) return;
         // Follow direct local-to-local assignments as well as initializers.
@@ -1118,6 +1338,7 @@ public:
                     reject(operation.first->getSourceRange(),
                            "cannot locate tracked operation in control flow");
         };
+        require_cfg(span_bounds);
         require_cfg(copies);
         require_cfg(producers);
         require_cfg(resets);

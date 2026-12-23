@@ -203,7 +203,7 @@ BOUNDARIES = [
 # patterns to stay unsupported.
 SUPPORTED = {
     'pixel_rgba', 'sensor_sample', 'file_magic', 'audio_channels', 'sparse_registers',
-    'sample_loop', 'template_codec', 'macro_encoder', 'two_buffers', 'loop_local', 'std_span',
+    'sample_loop', 'template_codec', 'macro_encoder', 'two_buffers', 'loop_local', 'std_span', 'fixed_loop',
 }
 
 
@@ -246,7 +246,8 @@ def main(cli):
             good, bad = exercise(cli, root, case)
             if (good, bad) == ('pass', 'unwritten'):
                 distinguished += 1
-            elif case[0] in SUPPORTED or bad == 'pass':
+            elif (case[0] in SUPPORTED or bad == 'pass' or
+                  (case[0] == 'variable_length' and good != 'pass')):
                 failures.append(case[0])
         print(f'{distinguished}/{len(CASES)} pairs distinguished')
         print('boundary probes (outside the local byte-array contract)')

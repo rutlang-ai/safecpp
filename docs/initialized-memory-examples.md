@@ -20,9 +20,19 @@ the real CFG checker on each file separately. It never executes the
 examples. The standard library examples require the compiler's C++
 headers. They add no dependencies to the freestanding headers.
 
-## Current results with span tracking
+## Current results with loop tracking
 
-The checker now distinguishes **11 of 24** pairs. The `std_span` case
+The checker accepts **13 of 24** valid examples. It reports a missing
+write for the corresponding edit in **12 of 24** pairs, including the
+fixed loop that stops one byte early. For the variable-length loop,
+it accepts the same bounded length and rejects the edited `x + 1` as
+unsupported. The other eleven valid examples still fail the check.
+See the [loop tests](../clang/fixtures/uaf_loop_cases.cc) for early exits,
+counter changes, overflow, subviews and conditional writes.
+
+## Earlier results with span tracking
+
+The span change distinguished **11 of 24** pairs. The `std_span` case
 passes with both bytes initialized and diagnoses the missing second
 write. The [span tests](../clang/fixtures/uaf_span_cases.cc) separately
 exercise aliasing, subviews, branch joins, escape and view boundaries.

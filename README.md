@@ -152,13 +152,44 @@ declared in a loop starts a new lifetime on each iteration.
   non-retaining read of at most the following integer argument in bytes.
   This is a trusted callee contract. The checker verifies the caller's
   prefix and does not verify the implementation of the callee.
-- The first version handles direct constant-index stores and reads, and
-  direct calls with known counts. Unsupported uses such as dynamic
-  indices, unknown counts, raw pointer aliases and raw I/O calls fail
-  the check.
+- The checker handles constant indices, counted loops and direct calls
+  with proven counts. Unknown indices, unproven lengths, raw pointer
+  aliases and raw I/O calls fail the check.
   The analysis does not infer initialization from a syscall result or
   verify that a stored value was itself initialized outside tracked arrays.
   Functions exceeding the 4096-block analysis budget get a diagnostic.
+
+### Counted for loops
+
+The CFG checker tracks direct subscripts using a loop-local integer that
+advances by `++i` or `i++`. A constant start and an exclusive upper bound
+can describe a partial interval. Comparisons using `<`, `<=` and `!=` are
+supported when the checker can prove the bound and final increment fit.
+A tracked span's known `size()` can supply the limit.
+
+```cpp
+#include "safecpp/initialized_memory.h"
+
+void emit(const unsigned char* p SAFECPP_READS, unsigned length);
+
+void fill(unsigned char n, unsigned char value) {
+    SAFECPP_TRACK_INIT unsigned char bytes[256];
+    for (unsigned i = 0; i < n; ++i) bytes[i] = value;
+    emit(bytes, n);
+}
+```
+
+Here the whole domain of the unchanged, unsigned by-value parameter
+`n` fits the array. A loop from zero to `i < n` proves exactly the
+prefix needed by the call. It cannot justify a read of even one fixed
+byte because `n` may be zero. Arbitrary runtime counts and arithmetic
+such as `n + 1` remain unsupported.
+
+The checker records a store to the current element and verifies that
+each path to the increment has performed it. A `continue` before the
+store prevents the proof. A `break` bypasses normal completion and
+contributes its own facts to the exit. The analysis adds no runtime
+state or loop unrolling. See the [loop cases](clang/fixtures/uaf_loop_cases.cc).
 
 ### Shared initialization through std::span
 

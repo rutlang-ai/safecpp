@@ -25,6 +25,13 @@ void encode_span(unsigned char tag) {
     bytes[3] = 1;
     send_bytes(header.data(), header.size());
 }
+void fill(unsigned char n, unsigned char x) {
+    SAFECPP_TRACK_INIT unsigned char bytes[256];
+    for (unsigned i = 0; i < n; ++i) bytes[i] = x;
+    send_bytes(bytes, n);
+    for (unsigned i = 0; i < sizeof(bytes); ++i) bytes[i] = 7;
+    send_bytes(bytes, sizeof(bytes));
+}
 ]=])
 
 foreach(opt IN ITEMS -O0 -O2 -O3)

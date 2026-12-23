@@ -10,6 +10,7 @@ class InitializedMemoryCheck {
         unsigned first;
         unsigned end;
         bool write;
+        unsigned proof = 0;
     };
     llvm::DenseMap<const Stmt*, Access> accesses;
 
@@ -134,9 +135,25 @@ class InitializedMemoryCheck {
             for (const auto* attr : param->specific_attrs<AnnotateAttr>()) {
                 if (attr->getAnnotation() != "safecpp.reads") continue;
                 unsigned count;
-                if (!read_count(call->getArg(i + 1), data, view, count)) return false;
-                accesses[ref] = {view.offset, view.offset + count, false};
-                return true;
+                const auto* length = call->getArg(i + 1);
+                if (read_count(length, data, view, count)) {
+                    accesses[ref] = {view.offset, view.offset + count, false};
+                    return true;
+                }
+                // A symbolic prefix is usable only with the same stable count
+                // and storage origin. It never proves a fixed byte was stored.
+                for (const auto& sweep : sweeps) {
+                    if (!sweep.length || sweep.length != variable(length) ||
+                        sweep.first != view.offset || sweep.end > view.offset + view.length)
+                        continue;
+                    const auto type = length->getType();
+                    if (context.getIntWidth(type) - type->isSignedIntegerType() <
+                        context.getIntWidth(sweep.length->getType()))
+                        return false;
+                    accesses[ref] = {sweep.first, sweep.end, false, sweep.prefix};
+                    return true;
+                }
+                return false;
             }
         }
         return false;
@@ -214,17 +231,118 @@ class InitializedMemoryCheck {
         return element(sub, sub->getIdx(), ref, view);
     }
 
-    bool element(const Expr* sub, const Expr* idx, const DeclRefExpr* ref, View view) {
-        unsigned index;
-        if (view.length == 0 || !constant(idx, view.length - 1, index)) return false;
-        return element(sub, view.offset + index, ref);
+    // For each (loop, storage offset) reserve two compiler-only facts:
+    // current = this iteration stored element i, complete = every iteration
+    // reaching the increment so far stored it. Both merge by intersection.
+    struct Sweep {
+        const ForStmt* loop;
+        const VarDecl* counter;
+        unsigned offset;
+        unsigned first;
+        unsigned end;
+        unsigned current;
+        unsigned complete;
+        const ParmVarDecl* length;
+        unsigned prefix;
+    };
+    llvm::SmallVector<Sweep, 4> sweeps;
+    const ForStmt* active_loop = nullptr;
+
+    bool only_reads(const Stmt* stmt, const VarDecl* counter) const {
+        if (!stmt) return true;
+        if (const auto* ref = dyn_cast<DeclRefExpr>(stmt); ref && ref->getDecl() == counter) {
+            const auto* cast = dyn_cast_or_null<ImplicitCastExpr>(skip_parens(parent(ref)));
+            return cast && cast->getCastKind() == CK_LValueToRValue;
+        }
+        if (isa<LambdaExpr, AsmStmt, GotoStmt, IndirectGotoStmt>(stmt)) return false;
+        for (const auto* child : stmt->children())
+            if (!only_reads(child, counter)) return false;
+        return true;
     }
 
-    bool element(const Expr* sub, unsigned index, const DeclRefExpr* ref) {
+    bool loop_limit(const Expr* bound, unsigned& end) const {
+        if (constant(bound, capacity, end)) return true;
+        const auto* size = dyn_cast<CXXMemberCallExpr>(bound->IgnoreParenImpCasts());
+        if (!size || !size->getMethodDecl() || !size->getMethodDecl()->getIdentifier())
+            return false;
+        const auto name = size->getMethodDecl()->getName();
+        if (name != "size" && name != "size_bytes") return false;
+        auto it = views.find(variable(size->getImplicitObjectArgument()));
+        if (it == views.end()) return false;
+        end = it->second.length;
+        return true;
+    }
+
+    const Sweep* sweep_for(const Expr* idx, View view) {
+        const auto* loop = active_loop;
+        if (!loop || !loop->getCond() || !loop->getInc()) return nullptr;
+        const auto* init = dyn_cast_or_null<DeclStmt>(loop->getInit());
+        if (!init || !init->isSingleDecl()) return nullptr;
+        const auto* counter = dyn_cast<VarDecl>(init->getSingleDecl());
+        if (!counter || !counter->hasLocalStorage() || !counter->hasInit() ||
+            !counter->getType()->isIntegerType() || counter->getType().isVolatileQualified() ||
+            variable(idx) != counter)
+            return nullptr;
+        for (const auto& sweep : sweeps) {
+            if (sweep.loop != loop) continue;
+            if (sweep.offset == view.offset)
+                return sweep.end <= view.offset + view.length ? &sweep : nullptr;
+        }
+        const auto* cmp = dyn_cast<BinaryOperator>(loop->getCond()->IgnoreParens());
+        const auto* step = dyn_cast<UnaryOperator>(loop->getInc()->IgnoreParens());
+        if (!cmp ||
+            (cmp->getOpcode() != BO_LT && cmp->getOpcode() != BO_LE && cmp->getOpcode() != BO_NE) ||
+            variable(cmp->getLHS()) != counter || !step || !step->isIncrementOp() ||
+            variable(step->getSubExpr()) != counter || !only_reads(loop->getBody(), counter))
+            return nullptr;
+        unsigned begin, end;
+        if (!constant(counter->getInit(), view.length, begin)) return nullptr;
+        const ParmVarDecl* length = nullptr;
+        if (!loop_limit(cmp->getRHS(), end)) {
+            // Use the parameter type's entire domain as a capacity proof.
+            // A by-value argument cannot change through an external alias.
+            length = dyn_cast_or_null<ParmVarDecl>(variable(cmp->getRHS()));
+            if (!length || begin != 0 || cmp->getOpcode() != BO_LT ||
+                length->getDeclContext() != array->getDeclContext() ||
+                !length->getType()->isUnsignedIntegerType() || length->getType()->isBooleanType() ||
+                length->getType().isVolatileQualified())
+                return nullptr;
+            const unsigned width = context.getIntWidth(length->getType());
+            if (width > 16 ||
+                !only_reads(cast<FunctionDecl>(length->getDeclContext())->getBody(), length))
+                return nullptr;
+            end = (1u << width) - 1;
+        }
+        if (cmp->getOpcode() == BO_LE) ++end;
+        if (begin > end || end > view.length) return nullptr;
+        // The final increment must reach the exclusive bound without wrapping.
+        const auto type = counter->getType();
+        const unsigned digits = context.getIntWidth(type) - type->isSignedIntegerType();
+        if (digits < 32 && end >= (1u << digits)) return nullptr;
+        const unsigned bit = capacity + 3 * sweeps.size();
+        sweeps.push_back({loop, counter, view.offset, view.offset + begin, view.offset + end, bit,
+                          bit + 1, length, bit + 2});
+        return &sweeps.back();
+    }
+
+    bool element(const Expr* sub, const Expr* idx, const DeclRefExpr* ref, View view) {
+        unsigned index;
+        if (view.length && constant(idx, view.length - 1, index))
+            return element(sub, view.offset + index, ref);
+        const auto* sweep = sweep_for(idx, view);
+        if (!sweep) return false;
+        return element(sub, sweep->current, ref, sweep);
+    }
+
+    bool element(const Expr* sub, unsigned index, const DeclRefExpr* ref,
+                 const Sweep* sweep = nullptr) {
         const auto* use = skip_parens(parent(sub));
         if (const auto* cast = dyn_cast_or_null<ImplicitCastExpr>(use)) {
             if (cast->getCastKind() != CK_LValueToRValue) return false;
-            accesses[ref] = {index, index + 1, false};
+            if (sweep)
+                accesses[ref] = {sweep->first, sweep->end, false, sweep->current};
+            else
+                accesses[ref] = {index, index + 1, false};
             return true;
         }
         const auto* assign = dyn_cast_or_null<BinaryOperator>(use);
@@ -253,8 +371,12 @@ class InitializedMemoryCheck {
             if (it != views.end() && !classify(ref, it->second))
                 reject(ref->getSourceRange(), "cannot prove access to tracked byte array");
         }
-        for (const auto* child : stmt->children())
+        for (const auto* child : stmt->children()) {
+            const auto* loop = dyn_cast<ForStmt>(stmt);
+            llvm::SaveAndRestore<const ForStmt*> scope(
+                active_loop, loop && child == loop->getBody() ? loop : active_loop);
             collect(child);
+        }
     }
 
 public:
@@ -310,19 +432,29 @@ public:
                 const auto* stmt = item->getStmt();
                 if (const auto* decl = dyn_cast<DeclStmt>(stmt)) {
                     for (const auto* d : decl->decls()) {
-                        if (d != array) continue;
-                        if (array->hasInit())
-                            bits.set();
-                        else
+                        if (d == array) {
                             bits.reset();
+                            if (array->hasInit()) bits.set(0, capacity);
+                        }
+                        for (const auto& sweep : sweeps) {
+                            if (d != sweep.counter) continue;
+                            bits.set(sweep.complete);
+                            bits.reset(sweep.current);
+                        }
                     }
+                }
+                for (const auto& sweep : sweeps) {
+                    if (stmt != sweep.loop->getInc()->IgnoreParens()) continue;
+                    if (!bits.test(sweep.current)) bits.reset(sweep.complete);
+                    bits.reset(sweep.current);
                 }
                 auto it = accesses.find(stmt);
                 if (it == accesses.end()) continue;
                 const auto& access = it->second;
                 if (access.write)
                     bits.set(access.first, access.end);
-                else if (diagnose && bits.find_first_unset_in(access.first, access.end) >= 0)
+                else if (diagnose && (!access.proof || !bits.test(access.proof)) &&
+                         bits.find_first_unset_in(access.first, access.end) >= 0)
                     reject(stmt->getSourceRange(),
                            "read of byte range not initialized on every path");
             }
@@ -330,20 +462,35 @@ public:
 
         std::map<const CFGBlock*, llvm::BitVector> incoming;
         const auto* entry = &graph->getEntry();
-        incoming.emplace(entry, llvm::BitVector(capacity));
+        incoming.emplace(entry, llvm::BitVector(capacity + 3 * sweeps.size()));
         std::deque<const CFGBlock*> pending{entry};
         while (!pending.empty()) {
             const auto* block = pending.front();
             pending.pop_front();
             auto out = incoming.at(block);
             transfer(block, out, false);
+            unsigned successor = 0;
             for (const auto& edge : block->succs()) {
+                const bool exit = successor++ == 1 && block->succ_size() == 2;
                 const auto* next = edge.getReachableBlock();
                 if (!next) continue;
-                auto [it, fresh] = incoming.try_emplace(next, out);
+                // Clang orders the for-condition successors as body, exit.
+                // A break bypasses this edge and contributes its own facts.
+                auto edge_bits = out;
+                if (exit) {
+                    for (const auto& sweep : sweeps) {
+                        if (block->getTerminatorStmt() != sweep.loop || !out.test(sweep.complete))
+                            continue;
+                        if (sweep.length)
+                            edge_bits.set(sweep.prefix);
+                        else
+                            edge_bits.set(sweep.first, sweep.end);
+                    }
+                }
+                auto [it, fresh] = incoming.try_emplace(next, edge_bits);
                 if (!fresh) {
                     auto merged = it->second;
-                    merged &= out;
+                    merged &= edge_bits;
                     if (merged == it->second) continue;
                     it->second = std::move(merged);
                 }

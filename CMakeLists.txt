@@ -77,7 +77,7 @@ if(SAFECPP_BUILD_TESTS)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         if(SAFECPP_BUILD_CLANG_PLUGIN)
             include(tests/gates.cmake)
-            foreach(suite IN ITEMS contract resource init_contract span loop interval)
+            foreach(suite IN ITEMS contract resource init_contract span loop interval input)
                 add_test(NAME test_safecpp_uaf_${suite}s
                     COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0 -Werror=thread-safety
                         -DSAFECPP_ANALYZE_INIT -I${CMAKE_CURRENT_SOURCE_DIR}/include

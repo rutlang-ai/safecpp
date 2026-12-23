@@ -169,13 +169,23 @@ CASES = [
 ]
 
 # Separate questions beyond definite assignment in a single array lifetime.
-# These are probes, not claims that the checker supports the operation.
+# Reuse preserves previous writes until the caller explicitly starts a new record.
 BOUNDARIES = [
     ('reuse', '', '''
     SAFECPP_TRACK_INIT Byte scratch[2];
     scratch[0] = x;
     scratch[1] = y;
     emit(scratch, 2);
+    scratch[0] = y;
+    scratch[1] = x;
+    emit(scratch, 2);
+    ''', 'scratch[1] = x;', ''),
+    ('marked_reuse', '', '''
+    SAFECPP_TRACK_INIT Byte scratch[2];
+    scratch[0] = x;
+    scratch[1] = y;
+    emit(scratch, 2);
+    SAFECPP_RESET_INIT(scratch);
     scratch[0] = y;
     scratch[1] = x;
     emit(scratch, 2);
@@ -198,15 +208,6 @@ BOUNDARIES = [
     emit(message.payload, 2);
     ''', 'message.payload[1] = y;', ''),
 ]
-
-# Prevent regressions in supported cases without requiring unsupported
-# patterns to stay unsupported.
-SUPPORTED = {
-    'pixel_rgba', 'sensor_sample', 'file_magic', 'audio_channels', 'sparse_registers',
-    'sample_loop', 'template_codec', 'macro_encoder', 'two_buffers', 'loop_local', 'std_span', 'fixed_loop',
-    'offset_slice', 'binary_tag', 'memcpy', 'memset',
-}
-
 
 def check(cli, source):
     result = subprocess.run([*cli, '--checks', 'cfg', source], capture_output=True, text=True)
@@ -247,13 +248,14 @@ def main(cli):
             good, bad = exercise(cli, root, case)
             if (good, bad) == ('pass', 'unwritten'):
                 distinguished += 1
-            elif (case[0] in SUPPORTED or bad == 'pass' or
-                  (case[0] == 'variable_length' and good != 'pass')):
+            else:
                 failures.append(case[0])
         print(f'{distinguished}/{len(CASES)} pairs distinguished')
-        print('boundary probes (outside the local byte-array contract)')
+        print('boundary cases')
         for case in BOUNDARIES:
-            exercise(cli, root, case)
+            expected = 'pass' if case[0] == 'reuse' else 'unwritten'
+            if exercise(cli, root, case) != ('pass', expected):
+                failures.append(case[0])
     if failures:
         raise SystemExit('Unexpected results for ' + ', '.join(failures))
 

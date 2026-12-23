@@ -145,19 +145,52 @@ bytes uninitialized. The checker tracks byte intervals, intersects
 facts at branch joins and iterates loops to a fixed point. A local array
 declared in a loop starts a new lifetime on each iteration.
 
-- `SAFECPP_TRACK_INIT` selects a fixed local array of 1–65536 bytes with
-  an 8-bit character element type. A constant aggregate initializer such
-  as `{}` initializes every element, including implicit zeros.
+- `SAFECPP_TRACK_INIT` selects a fixed local array or `std::array` of
+  1–65536 bytes with an 8-bit character element type. It also supports
+  array fields accessed directly on local aggregates. Initializers can
+  include runtime values and implicit zeros. The checker follows direct
+  assignments from local integer variables used to populate the buffer.
 - `SAFECPP_READS` on a pointer to const data promises a synchronous,
   non-retaining read of at most the following integer argument in bytes.
   This is a trusted callee contract. The checker verifies the caller's
   prefix and does not verify the implementation of the callee.
-- The checker handles constant indices, counted loops and direct calls
-  with proven counts. Unknown indices, unproven lengths, raw pointer
-  aliases and raw I/O calls fail the check.
-  The analysis does not infer initialization from a syscall result or
-  verify that a stored value was itself initialized outside tracked arrays.
-  Functions exceeding the 4096-block analysis budget get a diagnostic.
+- Unknown indices, unproven lengths and escaping raw pointers can
+  prevent a proof. Functions exceeding the 4096-block analysis budget
+  get a diagnostic. The checker can distinguish repeated conditions on
+  up to three unchanged by-value boolean parameters.
+
+### Short reads and buffer reuse
+
+Keep the original result type and bind the return value directly to an
+unchanged local in the outer function block. Use a known capacity.
+
+```cpp
+#include "safecpp/initialized_memory.h"
+#include <unistd.h>
+
+void consume(const unsigned char* data SAFECPP_READS, size_t count);
+
+void load(int fd) {
+    SAFECPP_TRACK_INIT unsigned char bytes[4096];
+    const auto n = ::read(fd, bytes, sizeof bytes);
+    if (n < 0) return;
+    consume(bytes, n);
+}
+```
+
+A successful `read`, `pread` or `recv` with zero flags proves only the
+returned prefix. The checker trusts the system declarations for these
+calls. It also recognizes `fread` with element size one. For `snprintf`,
+prove both `n >= 0` and `n < capacity` before consuming the formatted
+prefix. The proof excludes the terminating zero.
+
+A modeled input covering the entire array starts a new record, even
+when the array was previously zeroed. For manual reuse, put
+`SAFECPP_RESET_INIT(bytes);` before writing the next record in a local
+C array. This discards prior facts for all its views. Without that marker
+ordinary writes preserve the other bytes. The marker never clears memory
+and its argument is unevaluated in normal builds. Use a direct array name.
+See the [input cases](clang/fixtures/uaf_input_cases.cc).
 
 ### Byte intervals and bulk operations
 
@@ -193,6 +226,10 @@ marks the destination. Here the move may overlap, so replacing it with
   `memmove`, including their standard library names when recognized by
   Clang. Use standalone calls. A copy into tracked storage requires a
   proven tracked source or a byte string literal of sufficient size.
+- The checker also models `std::array::fill`, `std::fill_n` and
+  `std::copy_n` with recognized contiguous storage. It can infer writes
+  from visible single-pointer free functions returning `void` whose
+  bodies consist solely of constant byte stores.
 - Direct comparisons with constants, known span lengths and other
   tracked counts can refine the bounds. Signed counts need a proof of
   nonnegativity. A fixed read after a variable write needs a sufficient
@@ -231,7 +268,8 @@ Here the whole domain of the unchanged, unsigned by-value parameter
 `n` fits the array. A loop from zero to `i < n` proves exactly the
 prefix needed by the call. It cannot justify a read of even one fixed
 byte because `n` may be zero. Larger integer types can also use
-explicit range guards. Arithmetic such as `n + 1` remains unsupported.
+explicit range guards. A read of `n + 1` bytes requires a
+separate proof for the extra byte and sufficient arithmetic width.
 
 The checker records a store to the current element and verifies that
 each path to the increment has performed it. A `continue` before the
@@ -276,7 +314,7 @@ that require runtime information are unsupported. See the
 
 The driver defines `SAFECPP_ANALYZE_INIT` during syntax checking. When
 loading the CFG plugin manually, add `-DSAFECPP_ANALYZE_INIT`. In ordinary
-builds both annotations expand to nothing. No state, clearing, checks or
+builds the annotations disappear and the reset expands to a no-op. No state, clearing, checks or
 callbacks are added to the application. Run the checker in CI to enforce
 the contracts. See the [control-flow cases](clang/fixtures/uaf_init_contract_cases.cc),
 [assembly comparison](tests/test_initialized_memory_codegen.cmake) and

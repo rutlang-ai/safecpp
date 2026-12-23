@@ -5062,6 +5062,7 @@ public:
 
 class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
     llvm::DenseSet<const FunctionDecl*> checked_init_functions;
+    llvm::DenseSet<const CXXRecordDecl*> tracked_records;
     ASTContext& context;
     std::string checkout;
     llvm::DenseSet<std::pair<unsigned, unsigned>> reported;
@@ -8119,8 +8120,19 @@ public:
         return true;
     }
 
+    bool VisitFieldDecl(const FieldDecl* field) {
+        if (annotated(field, "safecpp.track_init")) {
+            if (const auto* record = dyn_cast<CXXRecordDecl>(field->getParent()))
+                tracked_records.insert(record->getCanonicalDecl());
+        }
+        return true;
+    }
+
     bool VisitVarDecl(const VarDecl* var) {
-        if (annotated(var, "safecpp.track_init")) {
+        const auto* record = tracked_records.empty() ? nullptr : var->getType()->getAsCXXRecordDecl();
+        if (annotated(var, "safecpp.track_init") ||
+            (record && tracked_records.contains(record->getCanonicalDecl()) &&
+             var->hasLocalStorage() && !isa<ParmVarDecl>(var))) {
             const auto* fn = dyn_cast<FunctionDecl>(var->getDeclContext());
             if (!fn || !fn->hasBody() || !var->hasLocalStorage() || isa<ParmVarDecl>(var))
                 warnings.report(context,

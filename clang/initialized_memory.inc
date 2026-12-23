@@ -11,6 +11,11 @@ class InitializedMemoryCheck {
         unsigned first = 0;
         unsigned limit = 0;
         const VarDecl* length = nullptr;
+        unsigned extra = 0; // Read-only, nonnegative constant suffix.
+        bool operator==(const Range& other) const {
+            return owner == other.owner && first == other.first && limit == other.limit &&
+                   length == other.length && extra == other.extra;
+        }
     };
     struct Access {
         Range range;
@@ -88,16 +93,34 @@ class InitializedMemoryCheck {
     struct State {
         std::map<const VarDecl*, Intervals> initialized;
         std::map<const VarDecl*, Bounds> lengths;
+        // snprintf reports the would-have-written count. Publish the
+        // prefix only once success and non-truncation have been proved.
+        std::map<const VarDecl*, Range> pending;
         using Relation = std::pair<const VarDecl*, const VarDecl*>;
         std::set<Relation> at_most;
         llvm::BitVector loop;
 
         bool operator==(const State& b) const {
-            return initialized == b.initialized && lengths == b.lengths && at_most == b.at_most &&
-                   loop == b.loop;
+            return pending == b.pending && initialized == b.initialized && lengths == b.lengths &&
+                   at_most == b.at_most && loop == b.loop;
         }
 
+        void forget(const VarDecl* owner) {
+            initialized.at(owner) = {};
+            for (auto it = pending.begin(); it != pending.end();) {
+                if (it->second.owner == owner)
+                    it = pending.erase(it);
+                else
+                    ++it;
+            }
+        }
         void join(const State& b) {
+            for (auto it = pending.begin(); it != pending.end();) {
+                if (!b.pending.count(it->first))
+                    it = pending.erase(it);
+                else
+                    ++it;
+            }
             for (auto& [owner, ranges] : initialized) {
                 const auto& other = b.initialized.at(owner);
                 // A full fixed write on one path can satisfy the other
@@ -129,7 +152,12 @@ class InitializedMemoryCheck {
         }
 
         Bounds bounds(const Range& r) const {
-            if (r.length) return lengths.at(r.length);
+            if (r.length) {
+                auto n = lengths.at(r.length);
+                if (n.lo >= 0) n.lo += r.extra;
+                n.hi += r.extra;
+                return n;
+            }
             return {int(r.limit - r.first), r.limit - r.first};
         }
 
@@ -140,7 +168,7 @@ class InitializedMemoryCheck {
 
         bool contains(const Range& r) const {
             const auto& set = initialized.at(r.owner);
-            if (r.length) {
+            if (r.length && !r.extra) {
                 for (auto [start, symbol] : set.symbolic) {
                     if (start == r.first &&
                         (symbol == r.length || at_most.count({r.length, symbol})))
@@ -152,6 +180,12 @@ class InitializedMemoryCheck {
 
         void materialize(const VarDecl* length) {
             const auto n = lengths.at(length);
+            if (auto it = pending.find(length); it != pending.end() && n.lo >= 0 &&
+                                                unsigned(n.lo) <= n.hi &&
+                                                n.hi < it->second.limit - it->second.first) {
+                mark(it->second);
+                pending.erase(it);
+            }
             if (n.lo <= 0 || unsigned(n.lo) > n.hi) return;
             for (auto& [owner, set] : initialized) {
                 for (auto [first, symbol] : set.symbolic)
@@ -167,7 +201,9 @@ class InitializedMemoryCheck {
     };
     State entry;
 
+    llvm::DenseSet<unsigned> diagnostics;
     void reject(SourceRange range, const char* reason) {
+        if (!diagnostics.insert(range.getBegin().getRawEncoding()).second) return;
         auto& source = context.getSourceManager();
         warnings.report(context, source.getExpansionLoc(range.getBegin()), reason,
                         source.getExpansionRange(range));
@@ -202,17 +238,18 @@ class InitializedMemoryCheck {
     };
     llvm::DenseMap<const VarDecl*, View> views;
 
-    static const ClassTemplateSpecializationDecl* span_type(QualType type) {
+    static const ClassTemplateSpecializationDecl* std_template(QualType type,
+                                                               llvm::StringRef name) {
         const auto* record =
             dyn_cast_or_null<ClassTemplateSpecializationDecl>(type->getAsCXXRecordDecl());
         if (!record || !record->isInStdNamespace() || !record->getIdentifier() ||
-            record->getName() != "span")
+            record->getName() != name)
             return nullptr;
         return record;
     }
 
     static bool extent_matches(QualType type, unsigned length) {
-        const auto* span = span_type(type);
+        const auto* span = std_template(type, "span");
         if (!span || span->getTemplateArgs().size() != 2) return false;
         const auto& arg = span->getTemplateArgs()[1];
         if (arg.getKind() != TemplateArgument::Integral) return false;
@@ -262,11 +299,15 @@ class InitializedMemoryCheck {
     // both direct writes and reference escapes. Loop-local initializers
     // could produce a different value each iteration.
     const VarDecl* symbol(const Expr* expr) {
+        if (!expr->getType()->isIntegerType() || expr->getType()->isBooleanType()) return nullptr;
         const auto* v = variable(expr);
+        return register_length(v) ? v : nullptr;
+    }
+
+    bool register_length(const VarDecl* v) {
         if (!v || v->getDeclContext() != fn || !v->getType()->isIntegerType() ||
-            v->getType()->isBooleanType() || v->getType().isVolatileQualified() ||
-            !expr->getType()->isIntegerType() || expr->getType()->isBooleanType())
-            return nullptr;
+            v->getType()->isBooleanType() || v->getType().isVolatileQualified())
+            return false;
         const auto type = v->getType();
         const unsigned digits = context.getIntWidth(type) - type->isSignedIntegerType();
         if (!entry.lengths.count(v)) {
@@ -275,16 +316,16 @@ class InitializedMemoryCheck {
                 const auto* decl = parents.size() == 1 ? parents[0].get<DeclStmt>() : nullptr;
                 if (!v->hasInit() || !v->hasLocalStorage() || !decl ||
                     parent(decl) != fn->getBody())
-                    return nullptr;
+                    return false;
             }
-            if (!only_reads(fn->getBody(), v)) return nullptr;
+            if (!only_reads(fn->getBody(), v)) return false;
             entry.lengths[v] = {type->isSignedIntegerType() ? -1 : 0,
                                 digits > 16 ? max_capacity + 1 : (1u << digits) - 1};
         }
-        return v;
+        return true;
     }
 
-    bool range(const Expr* count, View view, Range& out) {
+    bool range(const Expr* count, View view, Range& out, bool read = false) {
         unsigned n;
         if (known_size(count, n)) {
             if (n > view.length) return false;
@@ -292,6 +333,16 @@ class InitializedMemoryCheck {
             return true;
         }
         const auto* length = symbol(count);
+        unsigned extra = 0;
+        if (!length && read) {
+            const auto* add = dyn_cast<BinaryOperator>(count->IgnoreParenImpCasts());
+            if (!add || add->getOpcode() != BO_Add || !constant(add->getRHS(), view.length, extra))
+                return false;
+            length = symbol(add->getLHS());
+            const auto sum = add->getType();
+            const unsigned digits = context.getIntWidth(sum) - sum->isSignedIntegerType();
+            if (digits <= 16 && view.length >= (1u << digits)) return false;
+        }
         if (!length) return false;
         // A guarded length can also establish that conversion to the sink's
         // count parameter is lossless, even for a narrower parameter.
@@ -299,37 +350,134 @@ class InitializedMemoryCheck {
         const unsigned digits = context.getIntWidth(type) - type->isSignedIntegerType();
         const unsigned limit =
             digits > 16 ? view.length : std::min(view.length, (1u << digits) - 1);
-        out = {view.owner, view.offset, view.offset + limit, length};
+        out = {view.owner, view.offset, view.offset + limit, length, extra};
         return true;
     }
 
-    bool prefix(const CallExpr* call, const Expr* data, const DeclRefExpr* ref, View view) {
+    enum class ResultKind { Elements, SignedBytes, Formatted };
+    struct Producer {
+        Range output;
+        ResultKind kind;
+        bool replaces;
+    };
+    llvm::DenseMap<const Stmt*, Producer> producers;
+    llvm::DenseMap<const Stmt*, const VarDecl*> resets;
+    llvm::DenseMap<const Stmt*, llvm::SmallVector<Range, 4>> helper_stores;
+
+    bool producer(const CallExpr* call, View view, ResultKind kind) {
+        // Require the original return type. Truncating a count breaks the
+        // link between the call and a later check of its result.
+        const auto parents = context.getParents(*call);
+        const auto* result = parents.size() == 1 ? parents[0].get<VarDecl>() : nullptr;
+        if (!result || !context.hasSameUnqualifiedType(result->getType(), call->getType()) ||
+            !register_length(result))
+            return false;
+        unsigned count;
+        if (kind == ResultKind::Elements && (!constant(call->getArg(1), 1, count) || count != 1))
+            return false;
+        if (!known_size(call->getArg(kind == ResultKind::Formatted ? 1 : 2), count) ||
+            count > view.length)
+            return false;
+        const bool replaces = !view.offset && count == views.lookup(view.owner).length;
+        producers[call] = {{view.owner, view.offset, view.offset + count, result}, kind, replaces};
+        return true;
+    }
+
+    // Infer a deliberately small summary from the actual definition. No
+    // effect is assumed for declarations, indirect calls or partial summaries.
+    bool summarize(const CallExpr* call, const FunctionDecl* callee, View view) {
+        const auto* def = callee->getDefinition();
+        if (!def || isa<CXXMethodDecl>(def) || def->getNumParams() != 1 ||
+            !def->getReturnType()->isVoidType() || !standalone(call))
+            return false;
+        const auto* p = def->getParamDecl(0);
+        const auto* body = dyn_cast_or_null<CompoundStmt>(def->getBody());
+        if (!body || !p->getType()->isPointerType() ||
+            !byte_element(p->getType()->getPointeeType()))
+            return false;
+        llvm::SmallVector<Range, 4> stores;
+        for (const auto* stmt : body->body()) {
+            const auto* store = dyn_cast<BinaryOperator>(stmt);
+            if (!store || store->getOpcode() != BO_Assign ||
+                !store->getRHS()->isIntegerConstantExpr(context))
+                return false;
+            const auto* sub = dyn_cast<ArraySubscriptExpr>(store->getLHS()->IgnoreParens());
+            unsigned index;
+            if (!sub || variable(sub->getBase()) != p || !view.length ||
+                !constant(sub->getIdx(), view.length - 1, index))
+                return false;
+            index += view.offset;
+            stores.push_back({view.owner, index, index + 1});
+        }
+        helper_stores[call] = std::move(stores);
+        return true;
+    }
+
+    bool prefix(const CallExpr* call, const Expr* data, const Expr* ref, View view) {
         const auto* callee = call->getDirectCallee();
         if (!callee || isa<CXXOperatorCallExpr>(call)) return false;
         const auto id = callee->getBuiltinID();
+        const bool first = call->getNumArgs() && call->getArg(0)->IgnoreParenImpCasts() == data;
+        if (first && (id == Builtin::BIfread || id == Builtin::BIsnprintf ||
+                      id == Builtin::BI__builtin_snprintf))
+            return producer(call, view,
+                            id == Builtin::BIfread ? ResultKind::Elements : ResultKind::Formatted);
+        const bool system =
+            context.getSourceManager().isInSystemHeader(callee->getCanonicalDecl()->getLocation());
+        if (system && callee->isExternC() && callee->getIdentifier() && call->getNumArgs() >= 3 &&
+            call->getArg(1)->IgnoreParenImpCasts() == data) {
+            const auto name = callee->getName();
+            unsigned flags;
+            // MSG_TRUNC can report a length larger than the bytes copied.
+            if ((name == "read" && call->getNumArgs() == 3) ||
+                (name == "pread" && call->getNumArgs() == 4) ||
+                (name == "recv" && call->getNumArgs() == 4 && constant(call->getArg(3), 0, flags)))
+                return producer(call, view, ResultKind::SignedBytes);
+        }
+        if (first && callee->getQualifiedNameAsString() == "safecpp::detail::reset_init" &&
+            variable(data) == view.owner && standalone(call)) {
+            resets[call] = view.owner;
+            return true;
+        }
         const bool fill = id == Builtin::BImemset || id == Builtin::BI__builtin_memset;
         const bool move = id == Builtin::BImemmove || id == Builtin::BI__builtin_memmove;
         const bool copy = id == Builtin::BImemcpy || id == Builtin::BI__builtin_memcpy;
-        if ((fill || copy || move) && call->getNumArgs() == 3) {
-            const bool dest = call->getArg(0)->IgnoreParenImpCasts() == data;
-            if (!dest && (fill || call->getArg(1)->IgnoreParenImpCasts() != data)) return false;
+        const bool algorithm = system && callee->getIdentifier() && callee->isInStdNamespace();
+        const bool copy_n = algorithm && callee->getName() == "copy_n";
+        if (first && algorithm && callee->getName() == "fill_n" && call->getNumArgs() == 3) {
             Range r;
-            if (!range(call->getArg(2), view, r)) return false;
+            if (!standalone(call) || !range(call->getArg(1), view, r)) return false;
+            remember_fill_value(call->getArg(2));
+            accesses[call] = {r, true};
+            return true;
+        }
+        if ((fill || copy || move || copy_n) && call->getNumArgs() == 3) {
+            const auto* source = call->getArg(copy_n ? 0 : 1)->IgnoreParenImpCasts();
+            const bool dest = call->getArg(copy_n ? 2 : 0)->IgnoreParenImpCasts() == data;
+            if (!dest && (fill || source != data)) return false;
+            Range r;
+            if (!range(call->getArg(copy_n ? 1 : 2), view, r)) return false;
             // The returned destination pointer must not become an untracked alias.
             if (dest && !standalone(call)) return false;
-            if (fill)
+            if (fill) {
+                remember_input(call->getArg(1));
                 accesses[call] = {r, true};
-            else {
+            } else {
                 auto& op = copies[call];
                 op.move = move;
                 if (dest) {
                     op.destination = r;
-                    const auto* literal =
-                        dyn_cast<StringLiteral>(call->getArg(1)->IgnoreParenImpCasts());
+                    const auto* literal = dyn_cast<StringLiteral>(source);
                     if (literal && literal->getCharByteWidth() == 1) {
                         op.literal = true;
                         op.source.limit =
                             std::min<uint64_t>(literal->getLength() + 1ULL, max_capacity);
+                    } else if (const auto* v = variable(source);
+                               v && v->getType()->isArrayType() &&
+                               v->getType().isConstQualified() && v->hasInit() &&
+                               v->getInit()->isConstantInitializer(context, false)) {
+                        op.literal = true;
+                        op.source.limit = capacity_of(v->getType());
                     }
                 } else
                     op.source = r;
@@ -346,12 +494,12 @@ class InitializedMemoryCheck {
             for (const auto* attr : param->specific_attrs<AnnotateAttr>()) {
                 if (attr->getAnnotation() != "safecpp.reads") continue;
                 Range r;
-                if (!range(call->getArg(i + 1), view, r)) return false;
+                if (!range(call->getArg(i + 1), view, r, true)) return false;
                 accesses[ref] = {r, false};
                 return true;
             }
         }
-        return false;
+        return first && summarize(call, callee, view);
     }
 
     bool standalone(const Stmt* stmt) const {
@@ -365,10 +513,10 @@ class InitializedMemoryCheck {
         return false;
     }
 
-    bool classify(const DeclRefExpr* ref, View view) {
+    bool classify(const Expr* ref, View view) {
         const Expr* current = ref;
         const Stmt* use = nullptr;
-        bool span = span_type(ref->getType());
+        bool span = std_template(ref->getType(), "span") || std_template(ref->getType(), "array");
         for (;;) {
             const auto parents = context.getParents(*current);
             if (parents.size() != 1) return false;
@@ -395,7 +543,7 @@ class InitializedMemoryCheck {
                 continue;
             }
             if (const auto* ctor = dyn_cast<CXXConstructExpr>(use)) {
-                if (!span_type(ctor->getType()) || !ctor->getNumArgs() ||
+                if (!std_template(ctor->getType(), "span") || !ctor->getNumArgs() ||
                     ctor->getArg(0) != current || ctor->getNumArgs() > 2)
                     return false;
                 if (ctor->getNumArgs() == 2 && !constant(ctor->getArg(1), view.length, view.length))
@@ -433,7 +581,13 @@ class InitializedMemoryCheck {
                 const unsigned index = view.offset + (name == "front" ? 0 : view.length - 1);
                 return element(call, {view.owner, index, index + 1}, ref);
             }
-            if (name == "data")
+            if (name == "fill" && std_template(current->getType(), "array") &&
+                call->getNumArgs() == 1 && standalone(call)) {
+                remember_fill_value(call->getArg(0));
+                accesses[call] = {{view.owner, view.offset, view.offset + view.length}, true};
+                return true;
+            }
+            if (name == "data" || name == "begin" || name == "cbegin")
                 span = false;
             else if (!slice(call, view))
                 return false;
@@ -531,7 +685,7 @@ class InitializedMemoryCheck {
         return &sweeps.back();
     }
 
-    bool element(const Expr* sub, const Expr* idx, const DeclRefExpr* ref, View view) {
+    bool element(const Expr* sub, const Expr* idx, const Expr* ref, View view) {
         unsigned index;
         if (view.length && constant(idx, view.length - 1, index))
             return element(sub, {view.owner, view.offset + index, view.offset + index + 1}, ref);
@@ -540,7 +694,7 @@ class InitializedMemoryCheck {
         return element(sub, sweep->range, ref, sweep->current);
     }
 
-    bool element(const Expr* sub, Range r, const DeclRefExpr* ref, unsigned current = 0) {
+    bool element(const Expr* sub, Range r, const Expr* ref, unsigned current = 0) {
         const auto* use = skip_parens(parent(sub));
         if (const auto* cast = dyn_cast_or_null<ImplicitCastExpr>(use)) {
             if (cast->getCastKind() != CK_LValueToRValue) return false;
@@ -551,36 +705,143 @@ class InitializedMemoryCheck {
         if (!assign || assign->getOpcode() != BO_Assign ||
             assign->getLHS()->IgnoreParens() != sub || !standalone(assign))
             return false;
+        remember_input(assign->getRHS());
         accesses[assign] = {r, true, current};
         return true;
     }
 
+    // Direct scalar assignments are part of the same definite-initialization
+    // problem. Only check locals that feed a tracked write or initializer.
+    llvm::DenseSet<const VarDecl*> scalar_inputs;
+    llvm::DenseMap<const DeclRefExpr*, const VarDecl*> scalar_reads;
+    llvm::DenseMap<const Stmt*, const VarDecl*> scalar_stores;
+    llvm::DenseMap<const VarDecl*, Intervals> initial;
+    using FieldKey = std::pair<const VarDecl*, const FieldDecl*>;
+    std::map<FieldKey, View> members;
+    llvm::DenseSet<const VarDecl*> records;
+
+    // fill and fill_n bind the value by const reference, so Clang emits
+    // no lvalue-to-rvalue conversion at the call site.
+    void remember_fill_value(const Expr* value) {
+        remember_input(value);
+        if (const auto* ref = dyn_cast<DeclRefExpr>(value->IgnoreParenImpCasts()))
+            if (const auto* v = dyn_cast<VarDecl>(ref->getDecl())) scalar_reads[ref] = v;
+    }
+
+    void remember_input(const Stmt* stmt) {
+        if (!stmt) return;
+        if (const auto* ref = dyn_cast<DeclRefExpr>(stmt)) {
+            const auto* v = dyn_cast<VarDecl>(ref->getDecl());
+            if (v && !isa<ParmVarDecl>(v) && v->getDeclContext() == fn && v->hasLocalStorage() &&
+                v->getType()->isIntegerType() && scalar_inputs.insert(v).second)
+                remember_input(v->getInit());
+        }
+        for (const auto* child : stmt->children())
+            remember_input(child);
+    }
+
+    bool byte_element(QualType type) const {
+        return type->isAnyCharacterType() && context.getTypeSize(type) == 8;
+    }
+
+    unsigned capacity_of(QualType type) const {
+        if (const auto* raw = context.getAsConstantArrayType(type)) {
+            if (byte_element(raw->getElementType()))
+                return raw->getSize().getLimitedValue(max_capacity + 1);
+        }
+        if (const auto* storage = std_template(type, "array")) {
+            const auto& args = storage->getTemplateArgs();
+            if (args.size() == 2 && args[0].getKind() == TemplateArgument::Type &&
+                byte_element(args[0].getAsType()) &&
+                args[1].getKind() == TemplateArgument::Integral)
+                return args[1].getAsIntegral().getLimitedValue(max_capacity + 1);
+        }
+        return 0;
+    }
+
+    static bool tracked(const Decl* d) {
+        for (const auto* attr : d->specific_attrs<AnnotateAttr>())
+            if (attr->getAnnotation() == "safecpp.track_init") return true;
+        return false;
+    }
+
     void track(const VarDecl* array) {
         if (array->getDeclContext() != fn) return;
-        bool tracked = false;
-        for (const auto* attr : array->specific_attrs<AnnotateAttr>())
-            tracked |= attr->getAnnotation() == "safecpp.track_init";
-        if (!tracked) return;
-        const auto* type = context.getAsConstantArrayType(array->getType());
-        if (!array->hasLocalStorage() || !type || !type->getElementType()->isAnyCharacterType() ||
-            context.getTypeSize(type->getElementType()) != 8 || type->getSize().isZero() ||
-            type->getSize().getLimitedValue() > max_capacity) {
+        const auto* record = array->getType()->getAsCXXRecordDecl();
+        const auto* init = array->getInit();
+        if (init) init = init->IgnoreParenImpCasts();
+        if (!tracked(array)) {
+            if (!record || !record->hasDefinition() || !array->hasLocalStorage() ||
+                context.getSourceManager().isInSystemHeader(record->getLocation()))
+                return;
+            unsigned offset = 0;
+            for (const auto* field : record->getDefinition()->fields()) {
+                if (!tracked(field)) continue;
+                const unsigned capacity = capacity_of(field->getType());
+                if (!capacity || capacity > max_capacity - offset || record->isUnion() ||
+                    !record->isAggregate() || record->getNumBases()) {
+                    reject(array->getSourceRange(), "cannot prove tracked member storage");
+                    return;
+                }
+                // Give each object its own address space. These offsets are
+                // logical intervals, independent of object padding and ABI.
+                members[{array, field}] = {offset, capacity, array};
+                records.insert(array);
+                entry.initialized.try_emplace(array);
+                if (isa_and_nonnull<InitListExpr>(init) &&
+                    init->isConstantInitializer(context, false))
+                    initial[array].insert(offset, offset + capacity);
+                offset += capacity;
+            }
+            return;
+        }
+        const unsigned capacity = capacity_of(array->getType());
+        if (!array->hasLocalStorage() || !capacity || capacity > max_capacity) {
             reject(array->getSourceRange(),
                    "SAFECPP_TRACK_INIT requires a local byte array of 1..65536 bytes");
             return;
         }
-        const unsigned capacity = type->getSize().getZExtValue();
-        if (array->hasInit() && !array->getInit()->isConstantInitializer(context, false)) {
-            reject(array->getSourceRange(),
-                   "tracked byte array requires a constant initializer or no initializer");
-            return;
+        // A default-constructed std::array leaves scalar elements unwritten.
+        if (init && !isa<CXXConstructExpr>(init)) {
+            if (!isa<InitListExpr>(init) && !init->isConstantInitializer(context, false)) {
+                reject(array->getSourceRange(), "cannot prove tracked byte array initializer");
+                return;
+            }
+            remember_input(init);
+            initial[array].insert(0, capacity);
+        } else if (init && cast<CXXConstructExpr>(init)->getNumArgs()) {
+            reject(array->getSourceRange(), "cannot prove tracked byte array initializer");
         }
         views[array] = {0, capacity, array};
         entry.initialized.try_emplace(array);
     }
 
+    // Split only repeated, immutable boolean parameter tests. Other
+    // conditions retain ordinary must-analysis joins. Three flags bound
+    // path growth to at most eight fixed-point runs per function.
+    struct FlagTest {
+        const ParmVarDecl* flag;
+        bool inverted;
+    };
+    llvm::DenseMap<const IfStmt*, FlagTest> tests;
+    llvm::DenseMap<const ParmVarDecl*, unsigned> flags;
+
+    void remember_condition(const IfStmt* branch) {
+        if (!branch->getCond()) return;
+        const auto* condition = branch->getCond()->IgnoreParenImpCasts();
+        const auto* unary = dyn_cast<UnaryOperator>(condition);
+        const bool inverted = unary && unary->getOpcode() == UO_LNot;
+        if (inverted) condition = unary->getSubExpr();
+        const auto* flag = dyn_cast_or_null<ParmVarDecl>(variable(condition));
+        if (!flag || !flag->getType()->isBooleanType() || flag->getType().isVolatileQualified() ||
+            flag->getDeclContext() != fn)
+            return;
+        tests[branch] = {flag, inverted};
+    }
+
     void collect(const Stmt* stmt) {
         if (!stmt) return;
+        if (const auto* branch = dyn_cast<IfStmt>(stmt)) remember_condition(branch);
         if (const auto* decl = dyn_cast<DeclStmt>(stmt))
             for (const auto* d : decl->decls())
                 if (const auto* var = dyn_cast<VarDecl>(d)) track(var);
@@ -592,7 +853,29 @@ class InitializedMemoryCheck {
                                   "tracked byte array cannot escape into a lambda");
             }
         }
+        if (const auto* member = dyn_cast<MemberExpr>(stmt)) {
+            const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl());
+            if (field && tracked(field)) {
+                auto it = members.find({variable(member->getBase()), field});
+                if (it == members.end() || !classify(member, it->second))
+                    reject(stmt->getSourceRange(), "cannot prove access to tracked member array");
+            }
+        }
+        if (const auto* assign = dyn_cast<BinaryOperator>(stmt);
+            assign && assign->getOpcode() == BO_Assign) {
+            const auto* v = variable(assign->getLHS());
+            if (v && v->getType()->isIntegerType() && v->hasLocalStorage() && standalone(assign))
+                scalar_stores[stmt] = v;
+        }
         if (const auto* ref = dyn_cast<DeclRefExpr>(stmt)) {
+            const auto* v = dyn_cast<VarDecl>(ref->getDecl());
+            if (v && v->getType()->isIntegerType() && !isa<ParmVarDecl>(v) &&
+                v->hasLocalStorage()) {
+                const auto* cast = dyn_cast_or_null<ImplicitCastExpr>(skip_parens(parent(ref)));
+                if (cast && cast->getCastKind() == CK_LValueToRValue) scalar_reads[ref] = v;
+            }
+            if (records.contains(v) && !isa_and_nonnull<MemberExpr>(skip_parens(parent(ref))))
+                reject(ref->getSourceRange(), "cannot prove use of record with tracked storage");
             auto it = views.find(dyn_cast<VarDecl>(ref->getDecl()));
             if (it != views.end() && !classify(ref, it->second))
                 reject(ref->getSourceRange(), "cannot prove access to tracked byte array");
@@ -700,8 +983,9 @@ class InitializedMemoryCheck {
                     const auto* var = dyn_cast<VarDecl>(d);
                     auto found = state.initialized.find(var);
                     if (found != state.initialized.end()) {
-                        found->second = {};
-                        if (var->hasInit()) found->second.insert(0, views.lookup(var).length);
+                        state.forget(var);
+                        if (const auto init = initial.find(var); init != initial.end())
+                            found->second = init->second;
                     }
                     for (const auto& sweep : sweeps) {
                         if (var == sweep.counter) {
@@ -720,6 +1004,38 @@ class InitializedMemoryCheck {
                 if (!state.loop.test(sweep.current)) state.loop.reset(sweep.complete);
                 state.loop.reset(sweep.current);
             }
+            auto forget_record = [&](const VarDecl* owner) {
+                state.forget(owner);
+                for (const auto& sweep : sweeps)
+                    if (sweep.range.owner == owner) {
+                        state.loop.reset(sweep.current);
+                        state.loop.reset(sweep.complete);
+                    }
+            };
+            if (auto reset = resets.find(stmt); reset != resets.end()) forget_record(reset->second);
+            if (auto it = helper_stores.find(stmt); it != helper_stores.end())
+                for (const auto& store : it->second)
+                    state.mark(store);
+            if (auto it = producers.find(stmt); it != producers.end()) {
+                const auto& output = it->second.output;
+                if (it->second.replaces) forget_record(output.owner);
+                const auto kind = it->second.kind;
+                if (kind != ResultKind::Formatted)
+                    state.lengths.at(output.length) = {kind == ResultKind::Elements ? 0 : -1,
+                                                       output.limit - output.first};
+                if (kind == ResultKind::Elements) {
+                    state.mark(output);
+                } else {
+                    // A signed read needs a success guard. A formatted result
+                    // also needs a strict upper bound to exclude truncation.
+                    auto pending = output;
+                    if (kind == ResultKind::SignedBytes) ++pending.limit;
+                    state.pending[output.length] = pending;
+                }
+            }
+            if (auto write = scalar_stores.find(stmt);
+                write != scalar_stores.end() && scalar_inputs.contains(write->second))
+                state.initialized.at(write->second).insert(0, 1);
             if (auto it = copies.find(stmt); it != copies.end()) {
                 if (auto* error = transfer_copy(state, it->second); error && diagnose)
                     reject(stmt->getSourceRange(), error);
@@ -749,6 +1065,20 @@ public:
     void run() {
         collect(fn->getBody());
         if (entry.initialized.empty()) return;
+        // Follow direct local-to-local assignments as well as initializers.
+        size_t before;
+        do {
+            before = scalar_inputs.size();
+            for (const auto& [store, v] : scalar_stores)
+                if (scalar_inputs.contains(v))
+                    remember_input(cast<BinaryOperator>(store)->getRHS());
+        } while (before != scalar_inputs.size());
+        for (const auto* v : scalar_inputs) {
+            entry.initialized.try_emplace(v);
+            if (v->hasInit()) initial[v].insert(0, 1);
+        }
+        for (const auto& [ref, v] : scalar_reads)
+            if (scalar_inputs.contains(v)) accesses[ref] = {{v, 0, 1}, false};
         CFG::BuildOptions options;
         options.setAllAlwaysAdd();
         auto graph = CFG::buildCFG(fn, fn->getBody(), &context, options);
@@ -764,14 +1094,37 @@ public:
         for (const auto& [stmt, access] : accesses)
             if (!represented.contains(stmt))
                 reject(stmt->getSourceRange(), "cannot locate tracked byte access in control flow");
-        for (const auto& [stmt, op] : copies)
-            if (!represented.contains(stmt))
-                reject(stmt->getSourceRange(), "cannot locate tracked copy in control flow");
+        const auto require_cfg = [&](const auto& operations) {
+            for (const auto& operation : operations)
+                if (!represented.contains(operation.first))
+                    reject(operation.first->getSourceRange(),
+                           "cannot locate tracked operation in control flow");
+        };
+        require_cfg(copies);
+        require_cfg(producers);
+        require_cfg(resets);
+        require_cfg(helper_stores);
 
         entry.loop.resize(1 + 2 * sweeps.size());
+        for (const auto* param : fn->parameters()) {
+            if (flags.size() == 3) break;
+            unsigned uses = 0;
+            for (const auto& test : tests)
+                uses += test.second.flag == param;
+            if (uses > 1 && only_reads(fn->getBody(), param)) {
+                const unsigned mask = 1u << flags.size();
+                flags[param] = mask;
+            }
+        }
+        for (unsigned values = 0; values < (1u << flags.size()); ++values)
+            solve(*graph, values);
+    }
+
+private:
+    void solve(const CFG& graph, unsigned values) {
         std::map<const CFGBlock*, State> incoming;
-        incoming.emplace(&graph->getEntry(), entry);
-        std::deque<const CFGBlock*> pending{&graph->getEntry()};
+        incoming.emplace(&graph.getEntry(), entry);
+        std::deque<const CFGBlock*> pending{&graph.getEntry()};
         while (!pending.empty()) {
             const auto* block = pending.front();
             pending.pop_front();
@@ -785,6 +1138,11 @@ public:
                 auto path = out;
                 if (block->succ_size() == 2) {
                     const auto* term = block->getTerminatorStmt();
+                    if (const auto* branch = dyn_cast_or_null<IfStmt>(term)) {
+                        const auto test = tests.lookup(branch);
+                        const auto mask = flags.lookup(test.flag);
+                        if (mask && first != (bool(values & mask) != test.inverted)) continue;
+                    }
                     if (isa_and_nonnull<IfStmt, BinaryOperator>(term))
                         refine(path, dyn_cast_or_null<BinaryOperator>(block->getLastCondition()),
                                first);

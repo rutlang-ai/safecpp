@@ -99,7 +99,7 @@ void bounded_count(Byte n, Byte other, bool skip) {
     emit(buffer, 1);
     // expected-warning@+1 {{read of byte range not initialized on every path}}
     emit(buffer, other);
-    // expected-warning@+1 {{cannot prove access}}
+    // expected-warning@+1 {{read of byte range not initialized on every path}}
     emit(buffer, n + 1);
 
     SAFECPP_TRACK_INIT Byte partial[256];

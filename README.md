@@ -153,11 +153,47 @@ declared in a loop starts a new lifetime on each iteration.
   This is a trusted callee contract. The checker verifies the caller's
   prefix and does not verify the implementation of the callee.
 - The first version handles direct constant-index stores and reads, and
-  direct calls with constant counts. Unsupported uses such as dynamic
-  indices, dynamic counts, aliases and raw I/O calls fail the check.
+  direct calls with known counts. Unsupported uses such as dynamic
+  indices, unknown counts, raw pointer aliases and raw I/O calls fail
+  the check.
   The analysis does not infer initialization from a syscall result or
   verify that a stored value was itself initialized outside tracked arrays.
   Functions exceeding the 4096-block analysis budget get a diagnostic.
+
+### Shared initialization through std::span
+
+A local `std::span` over a tracked array shares its initialization facts.
+Constructing the view does not read the array. Each subview maps a
+bounded interval back to the same storage. In this example either write
+initializes `bytes[3]` and both are visible through the read-only view.
+
+```cpp
+#include "safecpp/initialized_memory.h"
+#include <span>
+
+void consume(const unsigned char* data SAFECPP_READS, unsigned count);
+
+void encode(bool flag) {
+    SAFECPP_TRACK_INIT unsigned char bytes[8];
+    std::span full{bytes};
+    auto header = full.subspan<2, 4>();
+    auto field = header.subspan(1, 2);
+    std::span<const unsigned char> input = field;
+    if (flag) field[0] = 1;
+    else bytes[3] = 2;
+    header[2] = 7;
+    consume(input.data(), input.size());
+}
+```
+
+The CFG check recognizes named local span copies, const conversions,
+`first`, `last`, `subspan`, `front`, `back` and constant subscripts.
+A dynamic-extent span works when its bounds can be inferred at construction.
+Lengths from the same view's `size()` or `size_bytes()` are accepted at
+annotated calls. The analysis rejects out-of-view access even if the
+underlying array has enough space. Rebinding, escaping views and offsets
+that require runtime information are unsupported. See the
+[span cases](clang/fixtures/uaf_span_cases.cc).
 
 The driver defines `SAFECPP_ANALYZE_INIT` during syntax checking. When
 loading the CFG plugin manually, add `-DSAFECPP_ANALYZE_INIT`. In ordinary

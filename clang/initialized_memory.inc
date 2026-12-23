@@ -25,24 +25,107 @@ class InitializedMemoryCheck {
     }
 
     const Stmt* skip_parens(const Stmt* stmt) const {
-        while (isa_and_nonnull<ParenExpr>(stmt))
+        while (isa_and_nonnull<ParenExpr, ExprWithCleanups>(stmt))
             stmt = parent(stmt);
         return stmt;
     }
 
     bool constant(const Expr* expr, unsigned limit, unsigned& result) const {
-        if (expr->isValueDependent()) return false;
+        if (expr->isValueDependent() || !expr->getType()->isIntegralOrEnumerationType())
+            return false;
         auto value = expr->getIntegerConstantExpr(context);
         if (!value || value->isNegative() || value->getLimitedValue() > limit) return false;
         result = value->getZExtValue();
         return true;
     }
 
-    bool prefix(const CallExpr* call, const DeclRefExpr* ref) {
+    // Views share the array's CFG facts. A binding has one immutable
+    // origin in this analysis. Reassignment and escapes are unsupported.
+    struct View {
+        unsigned offset;
+        unsigned length;
+    };
+    llvm::DenseMap<const VarDecl*, View> views;
+
+    static const ClassTemplateSpecializationDecl* span_type(QualType type) {
+        const auto* record =
+            dyn_cast_or_null<ClassTemplateSpecializationDecl>(type->getAsCXXRecordDecl());
+        if (!record || !record->isInStdNamespace() || !record->getIdentifier() ||
+            record->getName() != "span")
+            return nullptr;
+        return record;
+    }
+
+    static bool extent_matches(QualType type, unsigned length) {
+        const auto* span = span_type(type);
+        if (!span || span->getTemplateArgs().size() != 2) return false;
+        const auto& arg = span->getTemplateArgs()[1];
+        if (arg.getKind() != TemplateArgument::Integral) return false;
+        const auto& extent = arg.getAsIntegral();
+        return extent.isAllOnes() || extent == length;
+    }
+
+    bool slice(const CXXMemberCallExpr* call, View& view) const {
+        const auto* method = call->getMethodDecl();
+        if (!method || !method->getIdentifier()) return false;
+        const auto name = method->getName();
+        if (name != "first" && name != "last" && name != "subspan") return false;
+        const auto argument = [&](unsigned i, unsigned limit, unsigned& result) {
+            if (i < call->getNumArgs()) {
+                const auto* arg = call->getArg(i);
+                if (i == 1 && isa<CXXDefaultArgExpr>(arg)) {
+                    result = limit;
+                    return true;
+                }
+                return constant(arg, limit, result);
+            }
+            const auto* args = method->getTemplateSpecializationArgs();
+            if (!args || i >= args->size() || args->get(i).getKind() != TemplateArgument::Integral)
+                return false;
+            const auto& n = args->get(i).getAsIntegral();
+            if (i == 1 && n.isAllOnes()) {
+                result = limit;
+                return true;
+            }
+            if (n.getLimitedValue() > limit) return false;
+            result = n.getZExtValue();
+            return true;
+        };
+        unsigned first;
+        if (!argument(0, view.length, first)) return false;
+        if (name == "subspan") {
+            view.offset += first;
+            if (!argument(1, view.length - first, view.length)) return false;
+        } else {
+            if (name == "last") view.offset += view.length - first;
+            view.length = first;
+        }
+        return extent_matches(call->getType(), view.length);
+    }
+
+    bool read_count(const Expr* expr, const Expr* data, View view, unsigned& count) const {
+        if (constant(expr, view.length, count)) return true;
+        const auto* size = dyn_cast<CXXMemberCallExpr>(expr->IgnoreParenImpCasts());
+        const auto* ptr = dyn_cast<CXXMemberCallExpr>(data);
+        if (!ptr || !size || !size->getMethodDecl() || !size->getMethodDecl()->getIdentifier())
+            return false;
+        auto name = size->getMethodDecl()->getName();
+        if (name != "size" && name != "size_bytes") return false;
+        const auto* owner = variable(ptr->getImplicitObjectArgument());
+        if (!owner || variable(size->getImplicitObjectArgument()) != owner) return false;
+        // An implicit conversion of size() must preserve the full count.
+        const unsigned width = context.getIntWidth(expr->getType());
+        const unsigned digits = width - expr->getType()->isSignedIntegerType();
+        if (digits < 32 && view.length >= (1u << digits)) return false;
+        count = view.length;
+        return true;
+    }
+
+    bool prefix(const CallExpr* call, const Expr* data, const DeclRefExpr* ref, View view) {
         const auto* fn = call->getDirectCallee();
         if (!fn || isa<CXXOperatorCallExpr>(call)) return false;
         for (unsigned i = 0; i + 1 < fn->getNumParams() && i + 1 < call->getNumArgs(); ++i) {
-            if (call->getArg(i)->IgnoreParenImpCasts() != ref) continue;
+            if (call->getArg(i)->IgnoreParenImpCasts() != data) continue;
             const auto* param = fn->getParamDecl(i);
             const auto type = param->getType();
             if (!type->isPointerType() || !type->getPointeeType().isConstQualified() ||
@@ -51,29 +134,94 @@ class InitializedMemoryCheck {
             for (const auto* attr : param->specific_attrs<AnnotateAttr>()) {
                 if (attr->getAnnotation() != "safecpp.reads") continue;
                 unsigned count;
-                if (!constant(call->getArg(i + 1), capacity, count)) return false;
-                accesses[ref] = {0, count, false};
+                if (!read_count(call->getArg(i + 1), data, view, count)) return false;
+                accesses[ref] = {view.offset, view.offset + count, false};
                 return true;
             }
         }
         return false;
     }
 
-    bool classify(const DeclRefExpr* ref) {
-        const Stmt* use = skip_parens(parent(ref));
-        if (isa_and_nonnull<UnaryExprOrTypeTraitExpr>(use)) return true;
-        while (const auto* cast = dyn_cast_or_null<ImplicitCastExpr>(use)) {
-            if (cast->getCastKind() != CK_ArrayToPointerDecay && cast->getCastKind() != CK_NoOp &&
-                cast->getCastKind() != CK_BitCast)
+    bool classify(const DeclRefExpr* ref, View view) {
+        const Expr* current = ref;
+        const Stmt* use = nullptr;
+        bool span = span_type(ref->getType());
+        for (;;) {
+            const auto parents = context.getParents(*current);
+            if (parents.size() != 1) return false;
+            if (const auto* local = parents[0].get<VarDecl>()) {
+                if (!span || !local->hasLocalStorage() ||
+                    local->getDeclContext() != array->getDeclContext() ||
+                    !extent_matches(local->getType(), view.length))
+                    return false;
+                views[local] = view;
+                return true;
+            }
+            use = parents[0].get<Stmt>();
+            if (!use) return false;
+            if (isa<UnaryExprOrTypeTraitExpr>(use)) return true;
+            if (isa<ParenExpr, MaterializeTemporaryExpr, ExprWithCleanups>(use)) {
+                current = cast<Expr>(use);
+                continue;
+            }
+            if (const auto* conversion = dyn_cast<ImplicitCastExpr>(use)) {
+                const auto kind = conversion->getCastKind();
+                if (kind != CK_ArrayToPointerDecay && kind != CK_NoOp && kind != CK_BitCast &&
+                    kind != CK_ConstructorConversion)
+                    return false;
+                current = conversion;
+                continue;
+            }
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(use)) {
+                if (!span_type(ctor->getType()) || !ctor->getNumArgs() ||
+                    ctor->getArg(0) != current || ctor->getNumArgs() > 2)
+                    return false;
+                if (ctor->getNumArgs() == 2 && !constant(ctor->getArg(1), view.length, view.length))
+                    return false;
+                if (!extent_matches(ctor->getType(), view.length)) return false;
+                current = ctor;
+                span = true;
+                continue;
+            }
+            if (!span) break;
+            if (const auto* op = dyn_cast<CXXOperatorCallExpr>(use)) {
+                if (op->getOperator() != OO_Subscript || op->getNumArgs() != 2 ||
+                    op->getArg(0) != current)
+                    return false;
+                return element(op, op->getArg(1), ref, view);
+            }
+            if (!isa<MemberExpr>(use)) return false;
+            const auto* call = dyn_cast_or_null<CXXMemberCallExpr>(parent(use));
+            if (!call || !call->getMethodDecl() || !call->getMethodDecl()->getIdentifier())
                 return false;
-            use = skip_parens(parent(cast));
+            auto name = call->getMethodDecl()->getName();
+            if (name == "size" || name == "size_bytes" || name == "empty") return true;
+            if (name == "front" || name == "back") {
+                if (!view.length) return false;
+                const unsigned index = view.offset + (name == "front" ? 0 : view.length - 1);
+                return element(call, index, ref);
+            }
+            if (name == "data")
+                span = false;
+            else if (!slice(call, view))
+                return false;
+            current = call;
         }
-        if (const auto* call = dyn_cast_or_null<CallExpr>(use)) return prefix(call, ref);
-        const auto* sub = dyn_cast_or_null<ArraySubscriptExpr>(use);
-        if (!sub || sub->getBase()->IgnoreParenImpCasts() != ref) return false;
+        if (const auto* call = dyn_cast<CallExpr>(use))
+            return prefix(call, current->IgnoreParenImpCasts(), ref, view);
+        const auto* sub = dyn_cast<ArraySubscriptExpr>(use);
+        if (!sub || sub->getBase() != current) return false;
+        return element(sub, sub->getIdx(), ref, view);
+    }
+
+    bool element(const Expr* sub, const Expr* idx, const DeclRefExpr* ref, View view) {
         unsigned index;
-        if (!constant(sub->getIdx(), capacity - 1, index)) return false;
-        use = skip_parens(parent(sub));
+        if (view.length == 0 || !constant(idx, view.length - 1, index)) return false;
+        return element(sub, view.offset + index, ref);
+    }
+
+    bool element(const Expr* sub, unsigned index, const DeclRefExpr* ref) {
+        const auto* use = skip_parens(parent(sub));
         if (const auto* cast = dyn_cast_or_null<ImplicitCastExpr>(use)) {
             if (cast->getCastKind() != CK_LValueToRValue) return false;
             accesses[ref] = {index, index + 1, false};
@@ -94,14 +242,17 @@ class InitializedMemoryCheck {
         if (!stmt) return;
         if (const auto* lambda = dyn_cast<LambdaExpr>(stmt)) {
             for (const auto& capture : lambda->captures()) {
-                if (capture.capturesVariable() && capture.getCapturedVar() == array)
+                if (capture.capturesVariable() &&
+                    views.contains(dyn_cast<VarDecl>(capture.getCapturedVar())))
                     return reject(stmt->getSourceRange(),
                                   "tracked byte array cannot escape into a lambda");
             }
         }
-        if (const auto* ref = dyn_cast<DeclRefExpr>(stmt);
-            ref && ref->getDecl() == array && !classify(ref))
-            reject(ref->getSourceRange(), "cannot prove access to tracked byte array");
+        if (const auto* ref = dyn_cast<DeclRefExpr>(stmt)) {
+            auto it = views.find(dyn_cast<VarDecl>(ref->getDecl()));
+            if (it != views.end() && !classify(ref, it->second))
+                reject(ref->getSourceRange(), "cannot prove access to tracked byte array");
+        }
         for (const auto* child : stmt->children())
             collect(child);
     }
@@ -128,6 +279,7 @@ public:
                    "tracked byte array requires a constant initializer or no initializer");
             return;
         }
+        views[array] = {0, capacity};
         collect(fn->getBody());
         CFG::BuildOptions options;
         options.setAllAlwaysAdd();

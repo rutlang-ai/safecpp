@@ -203,7 +203,7 @@ BOUNDARIES = [
 # patterns to stay unsupported.
 SUPPORTED = {
     'pixel_rgba', 'sensor_sample', 'file_magic', 'audio_channels', 'sparse_registers',
-    'sample_loop', 'template_codec', 'macro_encoder', 'two_buffers', 'loop_local',
+    'sample_loop', 'template_codec', 'macro_encoder', 'two_buffers', 'loop_local', 'std_span',
 }
 
 

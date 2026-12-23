@@ -3,6 +3,7 @@
 set(source "${CMAKE_CURRENT_BINARY_DIR}/initialized_memory_codegen.cc")
 file(WRITE "${source}" [=[
 #include "safecpp/initialized_memory.h"
+#include <span>
 #ifdef PLAIN
 #undef SAFECPP_TRACK_INIT
 #undef SAFECPP_READS
@@ -16,6 +17,13 @@ void encode(unsigned char x, bool flag) {
     if (flag) bytes[1] = 42;
     else bytes[1] = 7;
     send_bytes(bytes, 2);
+}
+void encode_span(unsigned char tag) {
+    SAFECPP_TRACK_INIT unsigned char bytes[16];
+    auto header = std::span{bytes}.subspan<2, 2>();
+    header[0] = tag;
+    bytes[3] = 1;
+    send_bytes(header.data(), header.size());
 }
 ]=])
 

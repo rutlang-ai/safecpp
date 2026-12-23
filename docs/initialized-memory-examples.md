@@ -20,6 +20,14 @@ the real CFG checker on each file separately. It never executes the
 examples. The standard library examples require the compiler's C++
 headers. They add no dependencies to the freestanding headers.
 
+## Current results with span tracking
+
+The checker now distinguishes **11 of 24** pairs. The `std_span` case
+passes with both bytes initialized and diagnoses the missing second
+write. The [span tests](../clang/fixtures/uaf_span_cases.cc) separately
+exercise aliasing, subviews, branch joins, escape and view boundaries.
+The baseline below records the original results for comparison.
+
 ## Baseline results
 
 With Clang 23.1.6 on Linux at checker revision `ab7921f`, **10 of 24**
@@ -35,7 +43,7 @@ do not estimate detection rates in a production codebase.
 | Unwritten | Unwritten | 1 | Repeated condition guarding a write and its read |
 
 An unsupported result takes precedence over any later missing-write
-diagnostic in the same example. The test requires the ten supported pairs
+diagnostic in the same example. The test requires the supported pairs
 to keep working and every edited case to remain rejected. It permits
 improvements on the remaining valid cases.
 

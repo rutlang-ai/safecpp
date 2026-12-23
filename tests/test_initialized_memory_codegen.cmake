@@ -40,8 +40,9 @@ void copy_prefix(size_t n) {
     if (n > sizeof(source) - 1) return;
     std::memset(source, 7, n);
     std::memcpy(target, source, n);
-    std::memmove(target + 1, target, n);
-    send_bytes(target + 1, n);
+    auto tail = std::span{target}.subspan<1>();
+    std::memmove(tail.data(), target, n);
+    send_bytes(tail.data(), n);
 }
 void refill(unsigned char tag) {
     SAFECPP_TRACK_INIT unsigned char bytes[4]{};

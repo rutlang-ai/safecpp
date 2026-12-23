@@ -51,6 +51,21 @@ void acquire(SlicePool& pool) { pool.alloc(); }
         self.assertEqual(result.returncode, status, result.stderr)
         return result.stderr
 
+    def test_tracked_pointer_gate(self):
+        self.source.write_text('''#include "safecpp/initialized_memory.h"
+#include <span>
+void consume(const char* p SAFECPP_READS, int len);
+void encode() {
+    SAFECPP_TRACK_INIT char bytes[4]{};
+    consume(bytes + 1, 3);
+}
+''')
+        result = self.run_cli(1, self.source)
+        self.assertIn('pointer arithmetic on tracked storage', result)
+        self.source.write_text(self.source.read_text().replace(
+            'bytes + 1', 'std::span{bytes}.subspan<1>().data()'))
+        self.run_cli(0, self.source)
+
     def test_initialized_memory(self):
         self.source.write_text('''#include "safecpp/initialized_memory.h"
 void consume(const char* p SAFECPP_READS, int len);

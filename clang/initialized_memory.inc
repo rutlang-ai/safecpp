@@ -503,7 +503,13 @@ class InitializedMemoryCheck {
     }
 
     bool standalone(const Stmt* stmt) const {
-        const auto* outer = skip_parens(parent(stmt));
+        // A temporary span wraps the whole call in ExprWithCleanups. Compare
+        // the outermost expression with the branch or loop body.
+        const auto* outer = parent(stmt);
+        while (isa_and_nonnull<ParenExpr, ExprWithCleanups>(outer)) {
+            stmt = outer;
+            outer = parent(stmt);
+        }
         if (isa_and_nonnull<CompoundStmt, CaseStmt, DefaultStmt>(outer)) return true;
         if (const auto* branch = dyn_cast_or_null<IfStmt>(outer))
             return branch->getThen() == stmt || branch->getElse() == stmt;
@@ -516,11 +522,19 @@ class InitializedMemoryCheck {
     bool classify(const Expr* ref, View view) {
         const Expr* current = ref;
         const Stmt* use = nullptr;
+        // Preserve direct C array indexing. After data()/begin() the pointer
+        // may only feed a modeled call, even when the offset is constant.
+        bool extracted = false;
         bool span = std_template(ref->getType(), "span") || std_template(ref->getType(), "array");
         for (;;) {
             const auto parents = context.getParents(*current);
             if (parents.size() != 1) return false;
             if (const auto* local = parents[0].get<VarDecl>()) {
+                if (local->getType()->isPointerType()) {
+                    reject(ref->getSourceRange(),
+                           "raw pointer alias of tracked storage is forbidden, use std::span");
+                    return true;
+                }
                 if (!span || !local->hasLocalStorage() || local->getDeclContext() != fn ||
                     !extent_matches(local->getType(), view.length))
                     return false;
@@ -554,15 +568,18 @@ class InitializedMemoryCheck {
                 continue;
             }
             if (!span) {
-                const auto* add = dyn_cast<BinaryOperator>(use);
-                if (!add || add->getOpcode() != BO_Add || !add->getType()->isPointerType()) break;
-                const auto* step = add->getLHS() == current ? add->getRHS() : add->getLHS();
-                unsigned offset;
-                if (!constant(step, view.length, offset)) return false;
-                view.offset += offset;
-                view.length -= offset;
-                current = add;
-                continue;
+                if (const auto* op = dyn_cast<BinaryOperator>(use);
+                    op && op->isAdditiveOp()) {
+                    reject(ref->getSourceRange(),
+                           "pointer arithmetic on tracked storage is forbidden, use std::span::subspan");
+                    return true;
+                }
+                if (extracted && isa<ArraySubscriptExpr>(use)) {
+                    reject(ref->getSourceRange(),
+                           "index the tracked array or std::span directly instead of its pointer");
+                    return true;
+                }
+                break;
             }
             if (const auto* op = dyn_cast<CXXOperatorCallExpr>(use)) {
                 if (op->getOperator() != OO_Subscript || op->getNumArgs() != 2 ||
@@ -587,9 +604,10 @@ class InitializedMemoryCheck {
                 accesses[call] = {{view.owner, view.offset, view.offset + view.length}, true};
                 return true;
             }
-            if (name == "data" || name == "begin" || name == "cbegin")
+            if (name == "data" || name == "begin" || name == "cbegin") {
                 span = false;
-            else if (!slice(call, view))
+                extracted = true;
+            } else if (!slice(call, view))
                 return false;
             current = call;
         }

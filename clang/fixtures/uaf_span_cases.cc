@@ -1,4 +1,5 @@
 #include "safecpp/initialized_memory.h"
+#include <array>
 #include <span>
 
 namespace span_tests {
@@ -50,7 +51,7 @@ void endpoints() {
     bytes[4] = window.back();
     bytes[5] = window.last<1>().front();
     // expected-warning@+1 {{read of byte range not initialized on every path}}
-    bytes[0] = window.data()[1];
+    bytes[0] = window[1];
     // expected-warning@+1 {{read of byte range not initialized on every path}}
     consume(window.data(), window.size_bytes());
     // expected-warning@+1 {{cannot prove access}}
@@ -70,6 +71,33 @@ void alias_paths(bool flag) {
     consume(suffix.data(), 1);
 }
 
+void pointer_gate(unsigned n) {
+    SAFECPP_TRACK_INIT Byte bytes[8]{};
+    SAFECPP_TRACK_INIT std::array<Byte, 8> fixed{};
+    auto view = std::span{bytes}.subspan<2>();
+    consume(view.subspan<1>().data(), 2);
+    view[0] = fixed[1];
+    // expected-warning@+1 {{pointer arithmetic on tracked storage}}
+    consume(bytes + 1, 2);
+    // expected-warning@+1 {{pointer arithmetic on tracked storage}}
+    consume(1 + bytes, 2);
+    // expected-warning@+1 {{pointer arithmetic on tracked storage}}
+    consume(view.data() + n, 1);
+    // expected-warning@+1 {{pointer arithmetic on tracked storage}}
+    consume(fixed.data() - 0, 2);
+    // expected-warning@+1 {{pointer arithmetic on tracked storage}}
+    std::span<Byte> reconstructed(bytes + 1, 3);
+    // expected-warning@+1 {{index the tracked array or std::span directly}}
+    bytes[0] = view.data()[1];
+    // expected-warning@+1 {{index the tracked array or std::span directly}}
+    fixed.data()[0] = 1;
+    // expected-warning@+1 {{raw pointer alias of tracked storage}}
+    const Byte* alias = fixed.data();
+    Byte* assigned;
+    // expected-warning@+1 {{cannot prove access}}
+    assigned = view.data();
+}
+
 void bounds(unsigned n) {
     SAFECPP_TRACK_INIT Byte bytes[8]{};
     std::span<Byte> full(bytes, 4);
@@ -77,7 +105,7 @@ void bounds(unsigned n) {
     auto oversized = full.subspan(3, 2);
     // expected-warning@+1 {{cannot prove access}}
     auto dynamic = full.subspan(n);
-    // expected-warning@+1 {{cannot prove access}}
+    // expected-warning@+1 {{raw pointer alias of tracked storage}}
     auto* escape = full.data();
     // expected-warning@+1 {{cannot prove access}}
     full = {};

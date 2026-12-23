@@ -128,12 +128,13 @@ CASES = [
     if (n < 0 || n >= 16) return;
     text(buf, n);
     ''', 'buf, n', 'buf, sizeof buf'),
-    ('offset_slice', '', '''
+    ('offset_slice', '#include <span>', '''
     SAFECPP_TRACK_INIT Byte record[8];
     record[4] = x;
     record[5] = y;
-    emit(record + 4, 2);
-    ''', 'record + 4', 'record + 3'),
+    auto field = std::span{record}.subspan<4, 2>();
+    emit(field.data(), field.size());
+    ''', 'subspan<4, 2>', 'subspan<3, 2>'),
     ('output_helper', 'void fill(Byte* dst) { dst[0] = 1; dst[1] = 2; }', '''
     SAFECPP_TRACK_INIT Byte msg[2];
     fill(msg);

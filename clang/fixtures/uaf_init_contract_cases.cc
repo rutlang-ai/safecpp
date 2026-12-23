@@ -57,7 +57,7 @@ void unsupported(int n) {
     consume(bytes, 3);
     // expected-warning@+1 {{cannot prove access}}
     bytes[n] = 0;
-    // expected-warning@+1 {{cannot prove access}}
+    // expected-warning@+1 {{raw pointer alias of tracked storage}}
     auto* alias = bytes;
     // expected-warning@+1 {{cannot prove access}}
     auto& ref = bytes[0];

@@ -104,14 +104,15 @@ void header(Byte* output) {
 void uncertain(Byte* output);
 void helpers() {
     SAFECPP_TRACK_INIT Byte data[4];
-    header(data + 2);
-    emit(data + 2, 2);
+    auto tail = std::span{data}.last<2>();
+    header(tail.data());
+    emit(tail.data(), tail.size());
     // expected-warning@+1 {{read of byte range not initialized}}
     emit(data, 1);
     // expected-warning@+1 {{cannot prove access}}
     uncertain(data);
     // expected-warning@+1 {{cannot prove access}}
-    header(data + 3);
+    header(tail.last<1>().data());
 }
 
 void file(std::FILE* file) {

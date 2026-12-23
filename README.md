@@ -203,6 +203,7 @@ bulk operations contribute to the same facts.
 ```cpp
 #include "safecpp/initialized_memory.h"
 #include <cstring>
+#include <span>
 
 void send_bytes(const unsigned char* data SAFECPP_READS, std::size_t count);
 
@@ -210,9 +211,10 @@ void encode(std::size_t n, std::size_t m) {
     SAFECPP_TRACK_INIT unsigned char source[64], packet[72];
     if (n > sizeof(source)) return;
     std::memset(source, 7, n);
-    std::memcpy(packet + 8, source, n);
+    auto payload = std::span{packet}.subspan<8>();
+    std::memcpy(payload.data(), source, n);
     if (m > n) return;
-    std::memmove(packet, packet + 8, m);
+    std::memmove(packet, payload.data(), m);
     send_bytes(packet, m);
 }
 ```
@@ -236,7 +238,7 @@ marks the destination. Here the move may overlap, so replacing it with
   lower bound on that write.
 - A symbolic length can be an unchanged by-value integer parameter or
   an initialized integer local in the outer function block. The analysis
-  rejects mutations and address escapes. Pointer offsets must be constant.
+  rejects mutations and address escapes. Subview offsets must be constant.
   General arithmetic on symbolic values and indirect calls are unsupported.
 - The checker adds no guards to the application. It uses existing control
   flow and rejects accesses that lack the required proof.
@@ -278,6 +280,22 @@ contributes its own facts to the exit. The analysis adds no runtime
 state or loop unrolling. See the [loop cases](clang/fixtures/uaf_loop_cases.cc).
 
 ### Shared initialization through std::span
+
+For storage selected by `SAFECPP_TRACK_INIT`, the CFG check requires
+`std::span` for local aliases and slices. It rejects saved raw pointers,
+pointer arithmetic (including constant offsets) and indexing through
+`.data()`. Direct indexing on the array or span remains supported.
+
+| Rejected | Use instead |
+| --- | --- |
+| `auto* p = bytes;` | `auto view = std::span{bytes};` |
+| `consume(bytes + 2, 4);` | `consume(view.subspan<2, 4>().data(), 4);` |
+| `view.data()[1]` | `view[1]` |
+
+Pass pointers directly to modeled operations such as `read`, `memcpy`
+and `SAFECPP_READS` consumers. The checker verifies each access against
+the bounds of the originating view. This rule runs under `cfg` and in
+the default checks. It does not change the separate `pointer` field check.
 
 A local `std::span` over a tracked array shares its initialization facts.
 Constructing the view does not read the array. Each subview maps a

@@ -8,6 +8,7 @@ import tempfile
 
 def generate():
     yield '#include "safecpp/initialized_memory.h"'
+    yield '#include <span>'
     yield 'void emit(const char* data SAFECPP_READS, int count);'
     for left in range(16):
         for right in range(16):
@@ -19,12 +20,13 @@ def generate():
                     if mask & (1 << i):
                         yield f'        buf[{i}] = 1;'
                 yield '    }'
+            yield '    std::span view{buf};'
             for start in range(5):
                 for end in range(start, 5):
                     needed = ((1 << (end - start)) - 1) << start
                     if left & right & needed != needed:
                         yield '    // expected-warning@+1 {{read of byte range not initialized}}'
-                    yield f'    emit(buf + {start}, {end - start});'
+                    yield f'    emit(view.subspan({start}).data(), {end - start});'
             yield '}'
 
 

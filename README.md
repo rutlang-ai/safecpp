@@ -163,8 +163,9 @@ The driver defines `SAFECPP_ANALYZE_INIT` during syntax checking. When
 loading the CFG plugin manually, add `-DSAFECPP_ANALYZE_INIT`. In ordinary
 builds both annotations expand to nothing. No state, clearing, checks or
 callbacks are added to the application. Run the checker in CI to enforce
-the contracts. See the [control-flow cases](clang/fixtures/uaf_init_contract_cases.cc)
-and [assembly comparison](tests/test_initialized_memory_codegen.cmake).
+the contracts. See the [control-flow cases](clang/fixtures/uaf_init_contract_cases.cc),
+[assembly comparison](tests/test_initialized_memory_codegen.cmake) and
+[results for 24 C++ example pairs](docs/initialized-memory-examples.md).
 
 ## Parameter lifetimes
 

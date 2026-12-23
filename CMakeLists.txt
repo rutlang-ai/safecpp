@@ -107,6 +107,9 @@ if(SAFECPP_BUILD_TESTS)
                     "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_${gate}_gate.py"
                     $<TARGET_FILE:safecpp_clang_plugin> --clang "${_safecpp_clang}")
             endforeach()
+            add_test(NAME test_safecpp_initialized_examples COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_initialized_examples.py
+                "${_safecpp_bin}/safecpp" check)
             add_test(NAME test_safecpp_check_cli COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_check_cli.py
                 "${_safecpp_bin}/safecpp" check)

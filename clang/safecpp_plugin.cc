@@ -8,6 +8,7 @@
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/TypeLoc.h"
 #include "clang/Analysis/CFG.h"
+#include "clang/Basic/Builtins.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/FrontendPluginRegistry.h"
 #include "clang/Lex/Lexer.h"
@@ -22,6 +23,7 @@
 #include "llvm/Support/MD5.h"
 #include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/raw_ostream.h"
+#include <algorithm>
 #include <deque>
 #include <map>
 #include <set>
@@ -5059,7 +5061,7 @@ public:
 #include "initialized_memory.inc"
 
 class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
-    llvm::DenseSet<const VarDecl*> checked_arrays;
+    llvm::DenseSet<const FunctionDecl*> checked_init_functions;
     ASTContext& context;
     std::string checkout;
     llvm::DenseSet<std::pair<unsigned, unsigned>> reported;
@@ -8118,8 +8120,16 @@ public:
     }
 
     bool VisitVarDecl(const VarDecl* var) {
-        if (annotated(var, "safecpp.track_init") && checked_arrays.insert(var).second)
-            InitializedMemoryCheck(context, warnings, var).run();
+        if (annotated(var, "safecpp.track_init")) {
+            const auto* fn = dyn_cast<FunctionDecl>(var->getDeclContext());
+            if (!fn || !fn->hasBody() || !var->hasLocalStorage() || isa<ParmVarDecl>(var))
+                warnings.report(context,
+                                var->getLocation(),
+                                "SAFECPP_TRACK_INIT requires a local byte array",
+                                context.getSourceManager().getExpansionRange(var->getSourceRange()));
+            else if (!fn->isDependentContext() && checked_init_functions.insert(fn).second)
+                InitializedMemoryCheck(context, warnings, fn).run();
+        }
         if (var->hasInit()) remember_alias(var, var->getInit());
         return true;
     }

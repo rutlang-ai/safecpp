@@ -97,7 +97,7 @@ void bounded_count(Byte n, Byte other, bool skip) {
     // The bound might be zero.
     // expected-warning@+1 {{read of byte range not initialized on every path}}
     emit(buffer, 1);
-    // expected-warning@+1 {{cannot prove access}}
+    // expected-warning@+1 {{read of byte range not initialized on every path}}
     emit(buffer, other);
     // expected-warning@+1 {{cannot prove access}}
     emit(buffer, n + 1);

@@ -77,7 +77,7 @@ if(SAFECPP_BUILD_TESTS)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         if(SAFECPP_BUILD_CLANG_PLUGIN)
             include(tests/gates.cmake)
-            foreach(suite IN ITEMS contract resource init_contract span loop)
+            foreach(suite IN ITEMS contract resource init_contract span loop interval)
                 add_test(NAME test_safecpp_uaf_${suite}s
                     COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0 -Werror=thread-safety
                         -DSAFECPP_ANALYZE_INIT -I${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -107,6 +107,9 @@ if(SAFECPP_BUILD_TESTS)
                     "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_${gate}_gate.py"
                     $<TARGET_FILE:safecpp_clang_plugin> --clang "${_safecpp_clang}")
             endforeach()
+            add_test(NAME test_safecpp_interval_joins COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_initialized_intervals.py
+                "${_safecpp_clang}" $<TARGET_FILE:safecpp_clang_plugin> "${CMAKE_CURRENT_SOURCE_DIR}/include")
             add_test(NAME test_safecpp_initialized_examples COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_initialized_examples.py
                 "${_safecpp_bin}/safecpp" check)

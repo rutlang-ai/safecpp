@@ -141,7 +141,7 @@ void encode(unsigned char tag, bool flag) {
 
 Removing the `else` makes the call fail the check. Reading `bytes[2]`
 also fails. Writing only the last byte of a range leaves the earlier
-bytes uninitialized. The checker tracks individual bytes, intersects
+bytes uninitialized. The checker tracks byte intervals, intersects
 facts at branch joins and iterates loops to a fixed point. A local array
 declared in a loop starts a new lifetime on each iteration.
 
@@ -158,6 +158,54 @@ declared in a loop starts a new lifetime on each iteration.
   The analysis does not infer initialization from a syscall result or
   verify that a stored value was itself initialized outside tracked arrays.
   Functions exceeding the 4096-block analysis budget get a diagnostic.
+
+### Byte intervals and bulk operations
+
+The CFG checker analyzes all tracked arrays in a function together. A
+store at offset `k` with length `n` initializes the half-open interval
+`[k, k + n)`. Adjacent writes merge. Branch joins retain only bytes
+initialized on both paths. Array stores, span views, counted loops and
+bulk operations contribute to the same facts.
+
+```cpp
+#include "safecpp/initialized_memory.h"
+#include <cstring>
+
+void send_bytes(const unsigned char* data SAFECPP_READS, std::size_t count);
+
+void encode(std::size_t n, std::size_t m) {
+    SAFECPP_TRACK_INIT unsigned char source[64], packet[72];
+    if (n > sizeof(source)) return;
+    std::memset(source, 7, n);
+    std::memcpy(packet + 8, source, n);
+    if (m > n) return;
+    std::memmove(packet, packet + 8, m);
+    send_bytes(packet, m);
+}
+```
+
+The comparison establishes `m <= n` on the path to the move. The
+checker verifies the source against the state before copying, then
+marks the destination. Here the move may overlap, so replacing it with
+`memcpy` would require an additional proof that `m <= 8`.
+
+- The checker recognizes Clang builtins for `memset`, `memcpy` and
+  `memmove`, including their standard library names when recognized by
+  Clang. Use standalone calls. A copy into tracked storage requires a
+  proven tracked source or a byte string literal of sufficient size.
+- Direct comparisons with constants, known span lengths and other
+  tracked counts can refine the bounds. Signed counts need a proof of
+  nonnegativity. A fixed read after a variable write needs a sufficient
+  lower bound on that write.
+- A symbolic length can be an unchanged by-value integer parameter or
+  an initialized integer local in the outer function block. The analysis
+  rejects mutations and address escapes. Pointer offsets must be constant.
+  General arithmetic on symbolic values and indirect calls are unsupported.
+- The checker adds no guards to the application. It uses existing control
+  flow and rejects accesses that lack the required proof.
+
+See the [interval cases](clang/fixtures/uaf_interval_cases.cc) and
+[exhaustive four-byte branch tests](tests/test_initialized_intervals.py).
 
 ### Counted for loops
 
@@ -182,8 +230,8 @@ void fill(unsigned char n, unsigned char value) {
 Here the whole domain of the unchanged, unsigned by-value parameter
 `n` fits the array. A loop from zero to `i < n` proves exactly the
 prefix needed by the call. It cannot justify a read of even one fixed
-byte because `n` may be zero. Arbitrary runtime counts and arithmetic
-such as `n + 1` remain unsupported.
+byte because `n` may be zero. Larger integer types can also use
+explicit range guards. Arithmetic such as `n + 1` remains unsupported.
 
 The checker records a store to the current element and verifies that
 each path to the increment has performed it. A `continue` before the

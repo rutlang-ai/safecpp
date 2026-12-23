@@ -20,9 +20,28 @@ the real CFG checker on each file separately. It never executes the
 examples. The standard library examples require the compiler's C++
 headers. They add no dependencies to the freestanding headers.
 
-## Current results with loop tracking
+## Current results with interval analysis
 
-The checker accepts **13 of 24** valid examples. It reports a missing
+With Clang 23.1.6, **17 of 24** valid examples pass. **16 of 24** pairs
+also get a specific missing-write diagnostic on the edited version.
+The remaining accepted example uses a variable count. Its edit changes
+the count to `x + 1`, which the checker rejects as unsupported.
+
+The new passing pairs cover `memset`, `memcpy`, constant pointer offsets
+and switch labels. Seven valid examples still fail, covering `std::copy_n`,
+`std::array`, `fread`, `snprintf`, output helpers, correlated branches
+and runtime aggregate initialization. The three boundary probes below
+are unchanged.
+
+The [interval fixtures](../clang/fixtures/uaf_interval_cases.cc) also
+exercise `memmove`, overlap, guarded lengths and subviews. The
+[branch test](../tests/test_initialized_intervals.py) compares all 256
+pairs of four-byte write masks with every contiguous read interval,
+including empty ranges. Its 3,840 expectations use an independent bitmap.
+
+## Earlier results with loop tracking
+
+The loop change accepted **13 of 24** valid examples. It reported a missing
 write for the corresponding edit in **12 of 24** pairs, including the
 fixed loop that stops one byte early. For the variable-length loop,
 it accepts the same bounded length and rejects the edited `x + 1` as
@@ -85,6 +104,6 @@ can infer from a successful check.
 
 The probes are reported separately because they test properties beyond
 definite assignment within one local array lifetime. A useful next step
-is to diagnose unsupported annotation sites, then support bounded bulk
-operations and common loop patterns. Keep library and external I/O
+is to diagnose unsupported annotation sites and support additional
+library contracts. Keep library and external I/O
 contracts explicit so callers can see which facts the checker trusts.

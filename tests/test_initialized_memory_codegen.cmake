@@ -4,6 +4,7 @@ set(source "${CMAKE_CURRENT_BINARY_DIR}/initialized_memory_codegen.cc")
 file(WRITE "${source}" [=[
 #include "safecpp/initialized_memory.h"
 #include <span>
+#include <cstring>
 #ifdef PLAIN
 #undef SAFECPP_TRACK_INIT
 #undef SAFECPP_READS
@@ -31,6 +32,14 @@ void fill(unsigned char n, unsigned char x) {
     send_bytes(bytes, n);
     for (unsigned i = 0; i < sizeof(bytes); ++i) bytes[i] = 7;
     send_bytes(bytes, sizeof(bytes));
+}
+void copy_prefix(size_t n) {
+    SAFECPP_TRACK_INIT unsigned char source[128], target[128];
+    if (n > sizeof(source) - 1) return;
+    std::memset(source, 7, n);
+    std::memcpy(target, source, n);
+    std::memmove(target + 1, target, n);
+    send_bytes(target + 1, n);
 }
 ]=])
 

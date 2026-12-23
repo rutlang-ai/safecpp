@@ -1,0 +1,34 @@
+# Compile exactly the same source path in both modes. This keeps source
+# locations and file names identical even on targets that record them.
+set(source "${CMAKE_CURRENT_BINARY_DIR}/initialized_memory_codegen.cc")
+file(WRITE "${source}" [=[
+#include "safecpp/initialized_memory.h"
+#ifdef PLAIN
+#undef SAFECPP_TRACK_INIT
+#undef SAFECPP_READS
+#define SAFECPP_TRACK_INIT
+#define SAFECPP_READS
+#endif
+void send_bytes(const unsigned char* p SAFECPP_READS, int size);
+void encode(unsigned char x, bool flag) {
+    SAFECPP_TRACK_INIT unsigned char bytes[1024];
+    bytes[0] = x;
+    if (flag) bytes[1] = 42;
+    else bytes[1] = 7;
+    send_bytes(bytes, 2);
+}
+]=])
+
+foreach(opt IN ITEMS -O0 -O2 -O3)
+    foreach(mode IN ITEMS PLAIN NORMAL)
+        execute_process(
+            COMMAND "${COMPILER}" -std=c++23 "${opt}" "-D${mode}" -I "${INCLUDE_DIR}"
+                    -S "${source}" -o -
+            OUTPUT_VARIABLE asm_${mode}
+            COMMAND_ERROR_IS_FATAL ANY
+        )
+    endforeach()
+    if(NOT asm_PLAIN STREQUAL asm_NORMAL OR asm_NORMAL STREQUAL "")
+        message(FATAL_ERROR "Initialization annotations changed assembly at ${opt}")
+    endif()
+endforeach()

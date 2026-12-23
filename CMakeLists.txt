@@ -77,10 +77,10 @@ if(SAFECPP_BUILD_TESTS)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         if(SAFECPP_BUILD_CLANG_PLUGIN)
             include(tests/gates.cmake)
-            foreach(suite IN ITEMS contract resource)
+            foreach(suite IN ITEMS contract resource init_contract)
                 add_test(NAME test_safecpp_uaf_${suite}s
                     COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0 -Werror=thread-safety
-                        -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                        -DSAFECPP_ANALYZE_INIT -I${CMAKE_CURRENT_SOURCE_DIR}/include
                         -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
                         -Xclang -add-plugin -Xclang safecpp-uaf-cfg-gate
                         -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/uaf_${suite}_cases.cc

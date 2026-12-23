@@ -51,6 +51,22 @@ void acquire(SlicePool& pool) { pool.alloc(); }
         self.assertEqual(result.returncode, status, result.stderr)
         return result.stderr
 
+    def test_initialized_memory(self):
+        self.source.write_text('''#include "safecpp/initialized_memory.h"
+void consume(const char* p SAFECPP_READS, int len);
+void encode(bool flag) {
+    SAFECPP_TRACK_INIT char bytes[2];
+    bytes[0] = 1;
+    if (flag) bytes[1] = 2;
+    consume(bytes, 2);
+}
+''')
+        result = self.run_cli(1, '--checks', 'cfg', self.source)
+        self.assertIn('not initialized on every path', result)
+        self.assertIn('cfg=1', self.run_cli(1, self.source, '--', '-w'))
+        self.source.write_text(self.source.read_text().replace('if (flag) ', ''))
+        self.run_cli(0, '--checks', 'cfg', self.source)
+
     def test_default_and_individual_checks(self):
         self.assertIn('[cfg+borrow, pointer, heap, allocator]', self.run_cli(0, self.source))
         for name in ('cfg', 'pointer', 'heap', 'allocator', 'borrow'):

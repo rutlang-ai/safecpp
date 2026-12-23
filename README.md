@@ -26,7 +26,7 @@ command. Use `--checks` to select a comma-separated subset.
 
 | Check | What it covers |
 | --- | --- |
-| `cfg`, `borrow` | Resource lifetime, view sources, borrow escapes and Clang typestate diagnostics. These share one visitor and always run together. |
+| `cfg`, `borrow` | Resource lifetime, view sources, borrow escapes, initialized byte ranges and Clang typestate diagnostics. These share one visitor and always run together. |
 | `pointer` | Persistent fields containing restricted raw pointer types or borrowed spans. |
 | `heap` | Raw heap operations such as `malloc`, `free`, `new` and `delete`. |
 | `allocator` | Direct calls to restricted Rut pool methods and lease ownership operations. |
@@ -118,6 +118,53 @@ Zero C++ standard library runtime dependencies, no exceptions, no RTTI, no heap 
 ### 3. TLA+ Formal Verification Tooling (`tla/`)
 - `acquire_tla2tools.py`: Pinned, SHA-256 verified, atomic downloader for `tla2tools.jar`.
 - `tlc_runner.py`: Reusable TLC model-checking runner and verdict classifier (`success`, `safety`, `liveness`, `error`).
+
+## Check initialized byte ranges at compile time
+
+Run `build/safecpp/safecpp check --checks cfg example.cc` on code that
+includes [initialized_memory.h](include/safecpp/initialized_memory.h).
+The default checks also include this analysis.
+
+```cpp
+#include "safecpp/initialized_memory.h"
+
+void consume(const unsigned char* data SAFECPP_READS, int count);
+
+void encode(unsigned char tag, bool flag) {
+    SAFECPP_TRACK_INIT unsigned char bytes[4096];
+    bytes[0] = tag;
+    if (flag) bytes[1] = 42;
+    else bytes[1] = 7;
+    consume(bytes, 2);
+}
+```
+
+Removing the `else` makes the call fail the check. Reading `bytes[2]`
+also fails. Writing only the last byte of a range leaves the earlier
+bytes uninitialized. The checker tracks individual bytes, intersects
+facts at branch joins and iterates loops to a fixed point. A local array
+declared in a loop starts a new lifetime on each iteration.
+
+- `SAFECPP_TRACK_INIT` selects a fixed local array of 1–65536 bytes with
+  an 8-bit character element type. A constant aggregate initializer such
+  as `{}` initializes every element, including implicit zeros.
+- `SAFECPP_READS` on a pointer to const data promises a synchronous,
+  non-retaining read of at most the following integer argument in bytes.
+  This is a trusted callee contract. The checker verifies the caller's
+  prefix and does not verify the implementation of the callee.
+- The first version handles direct constant-index stores and reads, and
+  direct calls with constant counts. Unsupported uses such as dynamic
+  indices, dynamic counts, aliases and raw I/O calls fail the check.
+  The analysis does not infer initialization from a syscall result or
+  verify that a stored value was itself initialized outside tracked arrays.
+  Functions exceeding the 4096-block analysis budget get a diagnostic.
+
+The driver defines `SAFECPP_ANALYZE_INIT` during syntax checking. When
+loading the CFG plugin manually, add `-DSAFECPP_ANALYZE_INIT`. In ordinary
+builds both annotations expand to nothing. No state, clearing, checks or
+callbacks are added to the application. Run the checker in CI to enforce
+the contracts. See the [control-flow cases](clang/fixtures/uaf_init_contract_cases.cc)
+and [assembly comparison](tests/test_initialized_memory_codegen.cmake).
 
 ## Parameter lifetimes
 

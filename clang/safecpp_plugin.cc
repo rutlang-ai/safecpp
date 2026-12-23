@@ -5056,7 +5056,10 @@ public:
     }
 };
 
+#include "initialized_memory.inc"
+
 class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
+    llvm::DenseSet<const VarDecl*> checked_arrays;
     ASTContext& context;
     std::string checkout;
     llvm::DenseSet<std::pair<unsigned, unsigned>> reported;
@@ -8115,6 +8118,8 @@ public:
     }
 
     bool VisitVarDecl(const VarDecl* var) {
+        if (annotated(var, "safecpp.track_init") && checked_arrays.insert(var).second)
+            InitializedMemoryCheck(context, warnings, var).run();
         if (var->hasInit()) remember_alias(var, var->getInit());
         return true;
     }

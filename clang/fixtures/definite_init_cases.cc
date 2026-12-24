@@ -3395,6 +3395,25 @@ void tracked_pending_assignment_cases(bool flag) {
     try { TrackedPendingDeadArm value{flag}; } catch (...) {}
     try { TrackedPendingBothDead value{flag}; } catch (...) {}
 }
+struct TrackedMaterializedTerminationValue { int n; };
+struct TrackedMaterializedTermination {
+    int first =
+        TrackedMaterializedTerminationValue{(throw 1, 0)}.n;
+    int second = later;
+    int later = 1;
+};
+bool tracked_materialized_flag();
+struct TrackedMaterializedNontermination {
+    int first =
+        TrackedMaterializedTerminationValue{(tracked_materialized_flag() ? throw 1 : 0)}.n;
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int second = later;
+    int later;
+};
+void tracked_materialized_termination_cases() {
+    try { TrackedMaterializedTermination value{}; } catch (...) {}
+    TrackedMaterializedNontermination value{};
+}
 int tracked_pending_assignment_handler(bool flag) {
     int x;
     try {

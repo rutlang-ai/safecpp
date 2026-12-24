@@ -654,6 +654,37 @@ void binary_conditional_controls() {
     BinaryConditionalNoreturnConstant constant{};
     BinaryConditionalNoreturnDynamic dynamic{};
 }
+struct BoundDmiInner {
+    int a;
+    int b;
+    ~BoundDmiInner() {}
+};
+struct BoundDmiValid {
+    BoundDmiInner inner = BoundDmiInner{1, inner.a};
+};
+struct BoundDmiForward {
+    // expected-warning@+1 {{read before definite initialization of 'forward.inner.a'}}
+    BoundDmiInner inner = BoundDmiInner{inner.a, 1};
+};
+int bound_dmi_controls() {
+    BoundDmiValid value{};
+    BoundDmiForward forward{};
+    return value.inner.b + forward.inner.b;
+}
+int binary_conditional_source_read(bool flag) {
+    P first{1, 2, 3}, second;
+    // expected-warning@+1 {{read before definite initialization of 'second.a'}}
+    return first.a ?: second.a;
+}
+int binary_conditional_source_read_initialized(bool flag) {
+    P first{1, 2, 3}, second{4, 5, 6};
+    return first.a ?: second.a;
+}
+int binary_conditional_copy_read(bool flag) {
+    Pair first{1, 2}, second;
+    // expected-warning@+1 {{read before definite initialization of 'second.a'}}
+    return first.a ?: second.a;
+}
 int conditional_arrow_member_projection(bool flag) {
     P first, second;
     auto* first_ptr = &first;

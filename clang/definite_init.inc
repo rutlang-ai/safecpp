@@ -495,7 +495,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             const auto* parent = parents[0].get<Expr>();
             if (!parent) return false;
             if (isa<ExprWithCleanups>(parent) || isa<ParenExpr>(parent) ||
-                isa<ImplicitCastExpr>(parent) || isa<ExplicitCastExpr>(parent))
+                isa<ImplicitCastExpr>(parent) || isa<ExplicitCastExpr>(parent) ||
+                isa<CXXBindTemporaryExpr>(parent))
                 return flows_to_initializer(parent, root);
             if (const auto* comma = dyn_cast<BinaryOperator>(parent);
                 comma && comma->getOpcode() == BO_Comma && comma->getRHS() == value)
@@ -531,6 +532,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             auto&& self) -> void {
                 if (const auto* cleanups = dyn_cast<ExprWithCleanups>(current)) {
                     self(cleanups->getSubExpr(), state, need_value, self);
+                    return;
+                }
+                if (const auto* temporary = dyn_cast<CXXBindTemporaryExpr>(current)) {
+                    self(temporary->getSubExpr(), state, need_value, self);
                     return;
                 }
                 if (const auto* paren = dyn_cast<ParenExpr>(current)) {
@@ -1004,8 +1009,17 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         }
 
         static const Expr* unwrap_cleanups(const Expr* expr) {
-            while (const auto* cleanups = dyn_cast_or_null<ExprWithCleanups>(expr))
-                expr = cleanups->getSubExpr();
+            while (expr) {
+                if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr)) {
+                    expr = cleanups->getSubExpr();
+                    continue;
+                }
+                if (const auto* temporary = dyn_cast<CXXBindTemporaryExpr>(expr)) {
+                    expr = temporary->getSubExpr();
+                    continue;
+                }
+                break;
+            }
             return expr;
         }
 
@@ -1039,6 +1053,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             aggregate_inits[expr] = {path, index};
             if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr)) {
                 register_aggregate_expr(cleanups->getSubExpr(), std::move(path), index,
+                                        destination);
+                return;
+            }
+            if (const auto* temporary = dyn_cast<CXXBindTemporaryExpr>(expr)) {
+                register_aggregate_expr(temporary->getSubExpr(), std::move(path), index,
                                         destination);
                 return;
             }
@@ -1346,6 +1365,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
                 collect_read(cond->getTrueExpr(), true, suffix);
                 collect_read(cond->getFalseExpr(), true, suffix);
+            } else if (const auto* cond = dyn_cast<BinaryConditionalOperator>(expr)) {
+                collect_read(cond->getFalseExpr(), true, suffix);
             } else if (const auto* op = dyn_cast<BinaryOperator>(expr);
                        op && op->getOpcode() == BO_Comma) {
                 collect_read(op->getRHS(), arm, suffix);
@@ -1383,6 +1404,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 }
             } else if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
                 collect_copy_read(cond->getTrueExpr(), move, assignment, true, suffix);
+                collect_copy_read(cond->getFalseExpr(), move, assignment, true, suffix);
+            } else if (const auto* cond = dyn_cast<BinaryConditionalOperator>(expr)) {
                 collect_copy_read(cond->getFalseExpr(), move, assignment, true, suffix);
             } else if (const auto* op = dyn_cast<BinaryOperator>(expr);
                        op && op->getOpcode() == BO_Comma) {

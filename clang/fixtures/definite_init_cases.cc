@@ -4677,5 +4677,54 @@ void tracked_discard_stop_same_expression() {
     TrackedDiscardStopOuter value{};
     (void)value;
 }
+namespace tracked_common_pointer_write {
+int same_scalar(bool flag) {
+    int value;
+    auto* pointer = &(flag ? value : value);
+    *pointer = 1;
+    return value;
+}
+struct Pair {
+    int x;
+    int y;
+};
+int same_projected(bool flag) {
+    Pair value;
+    auto* pointer = &(flag ? value : value);
+    pointer->x = 1;
+    return value.x;
+}
+int distinct_scalar(bool flag) {
+    int first, second;
+    auto* pointer = &(flag ? first : second);
+    *pointer = 1;
+    // expected-warning@+1 {{read before definite initialization of 'first'}}
+    return first;
+}
+int same_defaulted_assignment(bool flag) {
+    Pair value;
+    Pair source{};
+    auto* pointer = &(flag ? value : value);
+    *pointer = source;
+    return value.x;
+}
+int external_scalar_arm(bool flag, int* external) {
+    int value;
+    auto* const pointer = &(flag ? value : *external);
+    *pointer = 1;
+    // expected-warning@+1 {{read before definite initialization of 'value'}}
+    return value;
+}
+struct ExternalPair {
+    int x;
+};
+int external_projected_arm(bool flag, ExternalPair* external) {
+    ExternalPair value;
+    auto* const pointer = &(flag ? value : *external);
+    *pointer = ExternalPair{};
+    // expected-warning@+1 {{read before definite initialization of 'value.x'}}
+    return value.x;
+}
+}  // namespace tracked_common_pointer_write
 }  // namespace tracked_temporary_and_assignment
 }  // namespace definite_init

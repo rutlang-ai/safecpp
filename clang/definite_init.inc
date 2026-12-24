@@ -36,6 +36,20 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         }
     };
 
+    struct CommonTarget {
+        Path path;
+        bool seen = false;
+
+        void add(const Path& next) {
+            if (!seen) {
+                path = next;
+                seen = true;
+            } else if (path.root != next.root || path.fields != next.fields) {
+                path = {};
+            }
+        }
+    };
+
     struct Analysis {
         Analysis(DefiniteInitVisitor& visitor, const FunctionDecl* fn) : visitor(visitor), fn(fn) {}
         DefiniteInitVisitor& visitor;
@@ -404,17 +418,22 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         }
 
         void write_lvalue(llvm::BitVector& facts, const Expr* expr) {
+            CommonTarget common;
             if (visit_addressed_read(
                     facts, expr,
-                    [&](const ValueDecl* pointer, const Path&, const Path& relative, const Expr*) {
+                    [&](const ValueDecl* pointer, const Path& path, const Path& relative,
+                        const Expr*) {
                         const auto pointer_fact = conditional_pointer_indices.find(pointer);
                         if (pointer_fact != conditional_pointer_indices.end())
                             for (unsigned i = pointer_fact->second.first;
                                  i < pointer_fact->second.second; ++i)
                                 if (relative.fields.empty() || relative.includes(leaves[i].path))
                                     facts.set(i);
-                    }))
+                        common.add(path);
+                    })) {
+                if (common.path.root) write(facts, common.path);
                 return;
+            }
             visit_projected_lvalue_targets(
                 facts, expr,
                 [&](llvm::BitVector& state, const Path& path, const Expr*) { write(state, path); });
@@ -601,17 +620,24 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         }
 
         void write_defaulted_assignment(llvm::BitVector& facts, const Expr* expr, bool move) const {
+            CommonTarget common;
             if (visit_addressed_read(
                     facts, expr,
-                    [&](const ValueDecl* pointer, const Path&, const Path& relative, const Expr*) {
+                    [&](const ValueDecl* pointer, const Path& path, const Path& relative,
+                        const Expr*) {
                         const auto range = conditional_pointer_indices.lookup(pointer);
                         const auto type = expr->getType().getNonReferenceType();
                         for (unsigned i = range.first; i < range.second; ++i)
                             if ((relative.fields.empty() || relative.includes(leaves[i].path)) &&
                                 !delegated(relative, leaves[i].path, type, move, true))
                                 facts.set(i);
-                    }))
+                        common.add(path);
+                    })) {
+                if (common.path.root)
+                    write_defaulted_assignment_path(
+                        facts, common.path, move, expr->getType().getNonReferenceType());
                 return;
+            }
             visit_projected_lvalue_targets(
                 facts, expr,
                 [&](llvm::BitVector& state, const Path& path, const Expr*) {

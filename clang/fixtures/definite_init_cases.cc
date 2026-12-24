@@ -2896,6 +2896,59 @@ int delete_dmi_null_test() {
     DeleteDmiNullHolder value{};
     return value.first;
 }
+struct DynamicCastDmiBase { virtual ~DynamicCastDmiBase() = default; };
+struct DynamicCastDmiDerived : DynamicCastDmiBase {};
+struct DynamicCastDmiHolder {
+    DynamicCastDmiBase& base;
+    DynamicCastDmiDerived& derived = dynamic_cast<DynamicCastDmiDerived&>(base);
+};
+int dynamic_cast_dmi_reference_test(DynamicCastDmiBase& base) {
+    int x;
+    try { DynamicCastDmiHolder value{base}; x = 1; }
+    catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+struct DynamicCastDmiPointerHolder {
+    DynamicCastDmiBase* base;
+    DynamicCastDmiDerived* derived = dynamic_cast<DynamicCastDmiDerived*>(base);
+};
+int dynamic_cast_dmi_pointer_test(DynamicCastDmiBase* base) {
+    int x;
+    try { DynamicCastDmiPointerHolder value{base}; x = 1; }
+    catch (...) {}
+    return x;
+}
+struct DynamicCastDmiUpcastHolder {
+    DynamicCastDmiDerived& derived;
+    DynamicCastDmiBase& base = dynamic_cast<DynamicCastDmiBase&>(derived);
+};
+int dynamic_cast_dmi_upcast_test(DynamicCastDmiDerived& derived) {
+    int x;
+    try { DynamicCastDmiUpcastHolder value{derived}; x = 1; }
+    catch (...) {}
+    return x;
+}
+struct AssignmentTerminationDmiHolder {
+    int first = ((throw 1, later) = 0);
+    int second = later;
+    int later = 1;
+};
+struct CompoundAssignmentTerminationDmiHolder {
+    int first = ((throw 1, later) += 1);
+    int second = later;
+    int later = 1;
+};
+int assignment_termination_dmi_test() {
+    try { AssignmentTerminationDmiHolder value{}; }
+    catch (...) { return 1; }
+    return 1;
+}
+int compound_assignment_termination_dmi_test() {
+    try { CompoundAssignmentTerminationDmiHolder value{}; }
+    catch (...) { return 1; }
+    return 1;
+}
 int conditional_pointer_write_same(bool b) {
     ConditionalPointerWrite value;
     auto* p = &value;

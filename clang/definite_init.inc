@@ -545,7 +545,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 return cannot_complete_normally(comma->getLHS()) ||
                        cannot_complete_normally(comma->getRHS());
             if (const auto* binary = dyn_cast<BinaryOperator>(expr)) {
-                if (binary->isAssignmentOp()) return cannot_complete_normally(binary->getRHS());
+                if (binary->isAssignmentOp())
+                    return cannot_complete_normally(binary->getLHS()) ||
+                           cannot_complete_normally(binary->getRHS());
                 if (binary->getOpcode() == BO_LAnd || binary->getOpcode() == BO_LOr) {
                     if (cannot_complete_normally(binary->getLHS())) return true;
                     bool lhs;
@@ -1003,6 +1005,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return;
                     }
                     self(cast->getSubExpr(), state, need_value, self);
+                    if (cannot_complete_normally(cast->getSubExpr())) return;
+                    if (on_throw && cast->getCastKind() == CK_Dynamic &&
+                        !cast->getType()->isPointerType())
+                        on_throw(state);
                     return;
                 }
                 if (const auto* choose = dyn_cast<ChooseExpr>(current);
@@ -1236,6 +1242,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     }
                     if (const auto* compound = dyn_cast<CompoundAssignOperator>(binary)) {
                         self(compound->getRHS(), state, true, self);
+                        if (cannot_complete_normally(compound->getRHS())) return;
                         eval_lvalue_target(
                             compound->getLHS(), state, true, {},
                             [&](llvm::BitVector& facts, const Path& path, const Expr* target, bool) {
@@ -1247,6 +1254,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     }
                     if (binary->isAssignmentOp()) {
                         self(binary->getRHS(), state, true, self);
+                        if (cannot_complete_normally(binary->getRHS())) return;
                         eval_lvalue_target(
                             binary->getLHS(), state, false, {},
                             [&](llvm::BitVector& facts, const Path& path, const Expr*, bool) {

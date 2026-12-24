@@ -444,6 +444,17 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             if (const auto* cleanup = dyn_cast<ExprWithCleanups>(expr))
                 return cannot_complete_normally(cleanup->getSubExpr());
             if (isa<CXXThrowExpr>(expr)) return true;
+            if (const auto* default_init = dyn_cast<CXXDefaultInitExpr>(expr))
+                return cannot_complete_normally(default_init->getExpr());
+            if (const auto* temporary = dyn_cast<CXXBindTemporaryExpr>(expr))
+                return cannot_complete_normally(temporary->getSubExpr());
+            if (isa<InitListExpr>(expr) || isa<CXXParenListInitExpr>(expr)) {
+                for (const auto* child : expr->children())
+                    if (const auto* child_expr = dyn_cast_or_null<Expr>(child);
+                        child_expr && cannot_complete_normally(child_expr))
+                        return true;
+                return false;
+            }
             if (const auto* call = dyn_cast<CallExpr>(expr)) {
                 if (const auto* callee = call->getDirectCallee()) return callee->isNoReturn();
             }
@@ -777,6 +788,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                     }
                                 }
                                 ++index;
+                                const Expr* completion_expr = child_expr;
+                                if (const auto* default_init = dyn_cast<CXXDefaultInitExpr>(child_expr))
+                                    completion_expr = default_init->getExpr();
+                                const bool terminates = cannot_complete_normally(completion_expr);
                                 auto child_path = base;
                                 if (!field) {
                                     for (const auto* nested : child_expr->children())
@@ -789,7 +804,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                         dyn_cast<CXXDefaultInitExpr>(child_expr);
                                     field && field->getIdentifier() && nested_default) {
                                     read_default_member(facts, nested_default, diagnose, &base);
-                                    write(facts, child_path);
+                                    if (!terminates) write(facts, child_path);
+                                    if (terminates) break;
                                     continue;
                                 }
                                 const auto* child_record = field
@@ -806,13 +822,15 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                     self(child_expr, facts, !field->getType()->isReferenceType(), self);
                                     destination_base = saved_base;
                                     destination_root = saved_destination;
-                                    if (!cannot_complete_normally(child_expr))
+                                    if (!terminates)
                                         write(facts, child_path);
                                 } else {
                                     self(child_expr, facts,
                                          !field->getType()->isReferenceType(), self);
-                                    if (field && field->getIdentifier()) write(facts, child_path);
+                                    if (field && field->getIdentifier() && !terminates)
+                                        write(facts, child_path);
                                 }
+                                if (terminates) break;
                             }
                             if (index == 0) {
                                 for (const auto* field : aggregate_record->getDefinition()->fields()) {
@@ -1406,6 +1424,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 collect_copy_read(cond->getTrueExpr(), move, assignment, true, suffix);
                 collect_copy_read(cond->getFalseExpr(), move, assignment, true, suffix);
             } else if (const auto* cond = dyn_cast<BinaryConditionalOperator>(expr)) {
+                collect_copy_read(cond->getCommon(), move, assignment, true, suffix);
                 collect_copy_read(cond->getFalseExpr(), move, assignment, true, suffix);
             } else if (const auto* op = dyn_cast<BinaryOperator>(expr);
                        op && op->getOpcode() == BO_Comma) {

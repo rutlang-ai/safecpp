@@ -724,6 +724,58 @@ int binary_conditional_copy_read(bool flag) {
     // expected-warning@+1 {{read before definite initialization of 'second.a'}}
     return first.a ?: second.a;
 }
+struct BinaryConditionalCopyType {
+    int a = 1;
+    int b;
+    explicit operator bool() const { return true; }
+};
+int binary_conditional_common_copy() {
+    BinaryConditionalCopyType source;
+    BinaryConditionalCopyType fallback{};
+    // expected-warning@+1 {{read before definite initialization of 'source.b'}}
+    BinaryConditionalCopyType result = source ?: fallback;
+    return result.b;
+}
+struct TerminatingAggregateElement {
+    int a;
+    int b;
+};
+struct TerminatingAggregateDmi {
+    TerminatingAggregateElement inner = {(throw 1, 0), inner.b};
+};
+void terminating_aggregate_element_control() {
+    try {
+        TerminatingAggregateDmi value{};
+    } catch (...) {
+    }
+}
+struct NestedTerminatingInner {
+    int a;
+    int b;
+};
+struct NestedTerminatingOuter {
+    NestedTerminatingInner i;
+    int c;
+};
+struct NestedTerminatingAggregate {
+    NestedTerminatingOuter outer = {{(throw 1, 0), outer.i.b}, outer.c};
+};
+void nested_terminating_aggregate_control() {
+    try {
+        NestedTerminatingAggregate value{};
+    } catch (...) {
+    }
+}
+bool nested_terminating_flag();
+struct NestedDynamicTerminatingAggregate {
+    NestedTerminatingOuter outer = {
+        // expected-warning@+2 {{read before definite initialization of 'value.outer.i.b'}}
+        // expected-warning@+1 {{read before definite initialization of 'value.outer.c'}}
+        {nested_terminating_flag() ? (throw 1, 0) : 1, outer.i.b}, outer.c};
+};
+void nested_dynamic_terminating_aggregate_control() {
+    NestedDynamicTerminatingAggregate value{};
+}
 int conditional_arrow_member_projection(bool flag) {
     P first, second;
     auto* first_ptr = &first;

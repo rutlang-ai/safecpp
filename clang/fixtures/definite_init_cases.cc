@@ -648,6 +648,50 @@ int choose_default_member_forward_read() {
     ChooseBForwardRead value{};
     return value.i.b;
 }
+int choose_cfg_selected_destination() {
+    int value;
+    __builtin_choose_expr(1, value, value) = 1;
+    return value;
+}
+int choose_cfg_discarded_destination() {
+    P a, b;
+    __builtin_choose_expr(0, a, b).a = 1;
+    // expected-warning@+1 {{read before definite initialization of 'a.a'}}
+    return a.a + b.a;
+}
+[[noreturn]] void choose_does_not_return();
+struct ChooseNoreturnDefault {
+    int first = (choose_does_not_return(), later);
+    int later = 1;
+};
+void choose_noreturn_default_control() { ChooseNoreturnDefault value{}; }
+bool choose_dynamic_flag();
+[[noreturn]] int choose_does_not_return_value();
+[[noreturn]] int choose_does_not_return_arg(int);
+struct ChooseNoreturnDynamic {
+    int first = (choose_dynamic_flag() ? choose_does_not_return_value() : (later = 1), later);
+    int later = 1;
+};
+struct ChooseNoreturnArgument {
+    // expected-warning@+1 {{read before definite initialization of 'argument.later'}}
+    int first = choose_does_not_return_arg(later);
+    int later = 1;
+};
+struct ChooseNoreturnSelected {
+    int first = (__builtin_choose_expr(1, choose_does_not_return_value(), 0), later);
+    int later;
+};
+struct ChooseNoreturnDiscarded {
+    // expected-warning@+1 {{read before definite initialization of 'discarded.later'}}
+    int first = (__builtin_choose_expr(0, choose_does_not_return_value(), 0), later);
+    int later;
+};
+void choose_noreturn_dynamic_control() {
+    ChooseNoreturnDynamic dynamic{};
+    ChooseNoreturnArgument argument{};
+    ChooseNoreturnSelected selected{};
+    ChooseNoreturnDiscarded discarded{};
+}
 int pointer_rebind_not_alias() {
     P s, t;
     auto* p = &s;

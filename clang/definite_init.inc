@@ -213,6 +213,12 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 visit_projected_lvalue_targets_impl(facts, comma->getRHS(), suffix, leaf);
                 return;
             }
+            if (const auto* choose = dyn_cast<ChooseExpr>(expr);
+                choose && !choose->isConditionDependent()) {
+                visit_projected_lvalue_targets_impl(facts, choose->getChosenSubExpr(), suffix,
+                                                    leaf);
+                return;
+            }
             if (const auto* conditional = dyn_cast<ConditionalOperator>(expr)) {
                 bool condition;
                 if (conditional->getCond()->EvaluateAsBooleanCondition(condition, visitor.context)) {
@@ -427,21 +433,28 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             }
         }
 
-        bool always_throws(const Expr* expr) const {
+        bool cannot_complete_normally(const Expr* expr) const {
             expr = expr ? expr->IgnoreParenImpCasts() : nullptr;
             if (!expr) return false;
             if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr))
-                return always_throws(cast->getSubExpr());
+                return cannot_complete_normally(cast->getSubExpr());
             if (const auto* cleanup = dyn_cast<ExprWithCleanups>(expr))
-                return always_throws(cleanup->getSubExpr());
+                return cannot_complete_normally(cleanup->getSubExpr());
             if (isa<CXXThrowExpr>(expr)) return true;
+            if (const auto* call = dyn_cast<CallExpr>(expr)) {
+                if (const auto* callee = call->getDirectCallee()) return callee->isNoReturn();
+            }
+            if (const auto* choose = dyn_cast<ChooseExpr>(expr);
+                choose && !choose->isConditionDependent())
+                return cannot_complete_normally(choose->getChosenSubExpr());
             if (const auto* comma = dyn_cast<BinaryOperator>(expr);
                 comma && comma->getOpcode() == BO_Comma)
-                return always_throws(comma->getLHS()) || always_throws(comma->getRHS());
+                return cannot_complete_normally(comma->getLHS()) ||
+                       cannot_complete_normally(comma->getRHS());
             if (const auto* binary = dyn_cast<BinaryOperator>(expr)) {
-                if (binary->isAssignmentOp()) return always_throws(binary->getRHS());
+                if (binary->isAssignmentOp()) return cannot_complete_normally(binary->getRHS());
                 if (binary->getOpcode() == BO_LAnd || binary->getOpcode() == BO_LOr) {
-                    if (always_throws(binary->getLHS())) return true;
+                    if (cannot_complete_normally(binary->getLHS())) return true;
                     bool lhs;
                     if (binary->getLHS()->EvaluateAsBooleanCondition(lhs, visitor.context) &&
                         ((binary->getOpcode() == BO_LAnd && !lhs) ||
@@ -449,17 +462,17 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return false;
                     if (!binary->getLHS()->EvaluateAsBooleanCondition(lhs, visitor.context))
                         return false;
-                    return always_throws(binary->getRHS());
+                    return cannot_complete_normally(binary->getRHS());
                 }
             }
             if (const auto* conditional = dyn_cast<ConditionalOperator>(expr)) {
                 bool condition;
                 if (conditional->getCond()->EvaluateAsBooleanCondition(condition,
                                                                        visitor.context))
-                    return always_throws(condition ? conditional->getTrueExpr()
-                                                  : conditional->getFalseExpr());
-                return always_throws(conditional->getTrueExpr()) &&
-                       always_throws(conditional->getFalseExpr());
+                    return cannot_complete_normally(condition ? conditional->getTrueExpr()
+                                                              : conditional->getFalseExpr());
+                return cannot_complete_normally(conditional->getTrueExpr()) &&
+                       cannot_complete_normally(conditional->getFalseExpr());
             }
             return false;
         }
@@ -822,7 +835,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 }
                 if (const auto* conditional = dyn_cast<ConditionalOperator>(current)) {
                     self(conditional->getCond(), state, true, self);
-                    if (always_throws(conditional->getCond())) return;
+                    if (cannot_complete_normally(conditional->getCond())) return;
                     bool condition;
                     if (conditional->getCond()->EvaluateAsBooleanCondition(condition,
                                                                           visitor.context)) {
@@ -833,8 +846,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         auto on_false = state;
                         self(conditional->getTrueExpr(), on_true, need_value, self);
                         self(conditional->getFalseExpr(), on_false, need_value, self);
-                        const bool true_terminates = always_throws(conditional->getTrueExpr());
-                        const bool false_terminates = always_throws(conditional->getFalseExpr());
+                        const bool true_terminates =
+                            cannot_complete_normally(conditional->getTrueExpr());
+                        const bool false_terminates =
+                            cannot_complete_normally(conditional->getFalseExpr());
                         if (true_terminates && false_terminates)
                             state.reset();
                         else if (true_terminates)
@@ -851,7 +866,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 if (const auto* binary = dyn_cast<BinaryOperator>(current)) {
                     if (binary->getOpcode() == BO_Comma) {
                         self(binary->getLHS(), state, false, self);
-                        if (always_throws(binary->getLHS())) return;
+                        if (cannot_complete_normally(binary->getLHS())) return;
                         self(binary->getRHS(), state, need_value, self);
                         return;
                     }

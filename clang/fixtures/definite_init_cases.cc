@@ -2817,6 +2817,74 @@ ConditionalDerefValue conditional_copy_nested(bool b) {
     // expected-warning@+1 {{read before definite initialization of 'first.value'}}
     return *(b ? &second : p);
 }
+int conditional_comma_arrow_active(bool b) {
+    ConditionalDerefValue first, second{};
+    auto* p = &first;
+    // expected-warning@+1 {{read before definite initialization of 'first.value'}}
+    return (void(), (b ? &second : p))->value;
+}
+ConditionalDerefValue conditional_comma_copy_active(bool b) {
+    ConditionalDerefValue first, second{};
+    auto* p = &first;
+    // expected-warning@+1 {{read before definite initialization of 'first.value'}}
+    return *(void(), (b ? p : &second));
+}
+int conditional_comma_live_control(bool b) {
+    ConditionalDerefValue first{1}, second{2};
+    auto* p = &first;
+    return (void(), (b ? &second : p))->value;
+}
+struct CopyTerminatingCommaDmi {
+    ConditionalDerefValue first = (throw 1, later);
+    ConditionalDerefValue later;
+};
+int copy_terminating_comma_dmi_control() {
+    try { CopyTerminatingCommaDmi value{}; }
+    catch (...) { return 1; }
+    return 1;
+}
+struct TrackedConditionalCopyThrowingPrefix {
+    ConditionalDerefValue first = (throw 1, later);
+    ConditionalDerefValue later;
+};
+struct TrackedConditionalCopyThrowingCondition {
+    ConditionalDerefValue first = (throw 1, false) ? left : right;
+    ConditionalDerefValue left, right;
+};
+struct TrackedConditionalCopyLivePrefix {
+    // expected-warning@+1 {{read before definite initialization of 'value.later.value'}}
+    ConditionalDerefValue first = (void(), later);
+    ConditionalDerefValue later;
+};
+void tracked_conditional_copy_prefix_cases() {
+    try { TrackedConditionalCopyThrowingPrefix value{}; } catch (...) {}
+    try { TrackedConditionalCopyThrowingCondition value{}; } catch (...) {}
+    TrackedConditionalCopyLivePrefix value{};
+}
+int tracked_conditional_copy_prefix_write(bool b) {
+    ConditionalDerefValue first, second{};
+    auto* p = &first;
+    return (first.value = 1, b ? p : &second)->value;
+}
+struct TrackedConditionalCopyOneLiveArm {
+    bool b;
+    ConditionalDerefValue live{};
+    ConditionalDerefValue first =
+        b ? (throw 1, later) : (later.value = 1, live);
+    int second = later.value;
+    ConditionalDerefValue later;
+};
+struct TrackedConditionalCopyNoLiveArms {
+    bool b;
+    ConditionalDerefValue first =
+        b ? (throw 1, later) : (throw 2, later);
+    int second = later.value;
+    ConditionalDerefValue later;
+};
+void tracked_conditional_copy_arm_cases(bool b) {
+    try { TrackedConditionalCopyOneLiveArm value{b}; } catch (...) {}
+    try { TrackedConditionalCopyNoLiveArms value{b}; } catch (...) {}
+}
 ConditionalDerefValue conditional_deref_copy(bool b) {
     ConditionalDerefValue first, second;
     auto* p = &first;

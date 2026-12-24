@@ -165,18 +165,25 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             }
         }
 
-        void write_lvalue(llvm::BitVector& facts, const Expr* expr) const {
+        template <typename Leaf>
+        void visit_lvalue_targets(llvm::BitVector& facts, const Expr* expr, Leaf&& leaf) const {
             expr = expr->IgnoreParenImpCasts();
+            if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr);
+                cast && cast->getCastKind() == CK_NoOp) {
+                visit_lvalue_targets(facts, cast->getSubExpr(), leaf);
+                return;
+            }
             if (const auto* conditional = dyn_cast<ConditionalOperator>(expr)) {
                 bool condition;
                 if (conditional->getCond()->EvaluateAsBooleanCondition(condition, visitor.context)) {
-                    write_lvalue(facts, condition ? conditional->getTrueExpr()
-                                                   : conditional->getFalseExpr());
+                    visit_lvalue_targets(facts, condition ? conditional->getTrueExpr()
+                                                          : conditional->getFalseExpr(),
+                                         leaf);
                 } else {
                     auto on_true = facts;
                     auto on_false = facts;
-                    write_lvalue(on_true, conditional->getTrueExpr());
-                    write_lvalue(on_false, conditional->getFalseExpr());
+                    visit_lvalue_targets(on_true, conditional->getTrueExpr(), leaf);
+                    visit_lvalue_targets(on_false, conditional->getFalseExpr(), leaf);
                     on_true &= on_false;
                     facts = std::move(on_true);
                 }
@@ -184,10 +191,16 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             }
             if (const auto* comma = dyn_cast<BinaryOperator>(expr);
                 comma && comma->getOpcode() == BO_Comma) {
-                write_lvalue(facts, comma->getRHS());
+                visit_lvalue_targets(facts, comma->getRHS(), leaf);
                 return;
             }
-            write(facts, location(expr));
+            leaf(facts, expr);
+        }
+
+        void write_lvalue(llvm::BitVector& facts, const Expr* expr) const {
+            visit_lvalue_targets(facts, expr, [&](llvm::BitVector& state, const Expr* target) {
+                write(state, location(target));
+            });
         }
 
         void read_path(const llvm::BitVector& facts, Path path, const Expr* expr, bool diagnose) {
@@ -288,8 +301,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         }
 
         void write_defaulted_assignment(llvm::BitVector& facts, const Expr* expr, bool move) const {
-            write_defaulted_assignment_path(facts, location(expr), move,
-                                            expr->getType().getNonReferenceType());
+            visit_lvalue_targets(facts, expr, [&](llvm::BitVector& state, const Expr* target) {
+                write_defaulted_assignment_path(state, location(target), move,
+                                                 target->getType().getNonReferenceType());
+            });
         }
 
         void write_aggregate_prefix(llvm::BitVector& facts, const Expr* expr) const {
@@ -545,10 +560,15 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     if (defaulted_assignment_call(call, destination, source, move)) {
                         eval_copy_source(source, state, move, true, eval_copy_source);
                         self(destination, state, false, self);
-                        auto destination_path = contextualize(destination);
-                        if (destination_path.root)
-                            write_defaulted_assignment_path(state, destination_path, move,
-                                                             destination->getType().getNonReferenceType());
+                        visit_lvalue_targets(
+                            state, destination,
+                            [&](llvm::BitVector& target_state, const Expr* target) {
+                                const auto destination_path = contextualize(target);
+                                if (destination_path.root)
+                                    write_defaulted_assignment_path(
+                                        target_state, destination_path, move,
+                                        target->getType().getNonReferenceType());
+                            });
                         return;
                     }
                 }
@@ -790,6 +810,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         // writes on that path and unreachable arms are handled correctly.
         void collect_read(const Expr* expr, bool arm = false) {
             expr = expr->IgnoreParenImpCasts();
+            if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr);
+                cast && cast->getCastKind() == CK_NoOp) {
+                collect_read(cast->getSubExpr(), arm);
+                return;
+            }
             if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
                 collect_read(cond->getTrueExpr(), true);
                 collect_read(cond->getFalseExpr(), true);
@@ -803,6 +828,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
 
         void collect_copy_read(const Expr* expr, bool move, bool assignment, bool arm = false) {
             expr = expr->IgnoreParenImpCasts();
+            if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr);
+                cast && cast->getCastKind() == CK_NoOp) {
+                collect_copy_read(cast->getSubExpr(), move, assignment, arm);
+                return;
+            }
             if (const auto* materialized = dyn_cast<MaterializeTemporaryExpr>(expr)) {
                 collect_copy_read(materialized->getSubExpr(), move, assignment, arm);
             } else if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {

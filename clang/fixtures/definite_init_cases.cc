@@ -351,6 +351,21 @@ int aggregate_member_constructor_initializers() {
     return valid.value.b + paren.value.b + forward.value.b;
 }
 
+int conditional_defaulted_assignment() {
+    Pair source{1, 2};
+    Pair destination;
+    (true ? destination : destination) = source;
+    return destination.a;
+}
+
+int conditional_noop_reference_cast_read(bool flag) {
+    int first;
+    int second;
+    // expected-warning@+2 {{read before definite initialization of 'first'}}
+    // expected-warning@+1 {{read before definite initialization of 'second'}}
+    return (static_cast<int&>((flag ? first : second)));
+}
+
 struct ConditionalCopySource {
     int value;
 };
@@ -815,6 +830,28 @@ struct AssignmentDefaultMemberConditional {
 };
 int assignment_default_member_conditional() {
     AssignmentDefaultMemberConditional value{};
+    return value.n;
+}
+struct DynamicDefaultedDestination {
+    DefaultedCopyInner prior{1};
+    // expected-warning@+1 {{read before definite initialization of 'value.first.x'}}
+    int n = ((aggregate_default_member_condition() ? first : second) = prior, first.x);
+    DefaultedCopyInner first;
+    DefaultedCopyInner second;
+};
+int dynamic_defaulted_destination() {
+    DynamicDefaultedDestination value{};
+    return value.n;
+}
+struct CommaDefaultedDestination {
+    DefaultedCopyInner prior{1};
+    DefaultedCopyInner destination{};
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int n = ((later += 1, destination) = prior, 1);
+    int later;
+};
+int comma_defaulted_destination() {
+    CommaDefaultedDestination value{};
     return value.n;
 }
 struct NestedCommaConditionalCopy {

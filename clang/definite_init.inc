@@ -747,6 +747,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 bool stops = false;
                 llvm::BitVector normal;
                 llvm::BitVector exceptional;
+                bool nested_stop = false;
             };
             Cleanup pending_temporary_cleanup;
             // Cleanup occurs after the remaining operands. Keep outcome-specific
@@ -768,7 +769,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 };
                 return Cleanup{a.may_throw || b.may_throw, a.stops && b.stops,
                                combine(!a.stops, !b.stops, a.normal, b.normal),
-                               combine(a.may_throw, b.may_throw, a.exceptional, b.exceptional)};
+                               combine(a.may_throw, b.may_throw, a.exceptional, b.exceptional),
+                               a.nested_stop && b.nested_stop};
             };
             auto contextualize = [&](const Expr* value,
                                      llvm::ArrayRef<const FieldDecl*> suffix = {}) {
@@ -1374,10 +1376,15 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                 if (const auto* nested_default =
                                         dyn_cast<CXXDefaultInitExpr>(child_expr);
                                     field && field->getIdentifier() && nested_default) {
+                                    bool nested_stops = false;
                                     read_default_member(facts, nested_default, diagnose, &base,
-                                                        on_throw);
-                                    if (!terminates) write(facts, child_path);
+                                                        on_throw, &nested_stops);
+                                    if (nested_stops) {
+                                        pending_temporary_cleanup = {false, true, {}, {}, true};
+                                        break;
+                                    }
                                     if (terminates) break;
+                                    write(facts, child_path);
                                     continue;
                                 }
                                 const auto* child_record = field
@@ -1394,6 +1401,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                     self(child_expr, facts, !field->getType()->isReferenceType(), self);
                                     destination_base = saved_base;
                                     destination_root = saved_destination;
+                                    if (pending_temporary_cleanup.nested_stop) break;
                                     if (!terminates)
                                         write(facts, child_path);
                                 } else {

@@ -3628,6 +3628,64 @@ struct TrackedCleanupMixedArms {
     int second = later;
     int later;
 };
+struct TrackedNestedCleanupStop {
+    [[noreturn]] ~TrackedNestedCleanupStop() noexcept;
+};
+struct TrackedNestedCleanupInner {
+    int first = (TrackedNestedCleanupStop{}, 0);
+    int second = later;
+    int later = 1;
+};
+struct TrackedNestedCleanupOuter {
+    TrackedNestedCleanupInner inner{};
+    int sibling = later;
+    int later = 1;
+};
+struct TrackedNestedCleanupMid {
+    TrackedNestedCleanupInner inner;
+    int sibling = later;
+    int later;
+};
+struct TrackedNestedCleanupDeep {
+    TrackedNestedCleanupMid mid = {{}};
+    int sibling = later;
+    int later;
+};
+struct TrackedNestedCleanupLive {
+    bool flag;
+    int first = flag ? (TrackedNestedCleanupStop{}, 0) : 0;
+    // expected-warning@+1 {{read before definite initialization of 'live.later'}}
+    int second = later;
+    int later = 1;
+};
+bool tracked_alive_flag();
+struct TrackedDynamicNestedCleanupInner {
+    int first = tracked_alive_flag() ? (TrackedNestedCleanupStop{}, 0) : 0;
+    // expected-warning@+1 {{read before definite initialization of 'value.mid.inner.later'}}
+    int second = later;
+    int later;
+};
+struct TrackedDynamicNestedCleanupMid {
+    TrackedDynamicNestedCleanupInner inner;
+    // expected-warning@+1 {{read before definite initialization of 'value.mid.later'}}
+    int second = later;
+    int later;
+};
+struct TrackedDynamicNestedCleanupOuter {
+    TrackedDynamicNestedCleanupMid mid = {{}};
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int second = later;
+    int later;
+};
+struct TrackedNestedThrowDestructor {
+    [[noreturn]] ~TrackedNestedThrowDestructor() noexcept(false);
+};
+struct TrackedNestedThrowInner {
+    int first = (TrackedNestedThrowDestructor{}, 0);
+};
+struct TrackedNestedThrowOuter {
+    TrackedNestedThrowInner inner{};
+};
 struct TrackedTemporaryInitializerList {
     int first = (TrackedTemporaryPair{(throw 1, 0), later}, 0);
     int second = later;
@@ -3787,6 +3845,31 @@ void tracked_unevaluated_typeid_case() {
 void tracked_cleanup_mixed_case(bool flag) {
     TrackedCleanupMixedArms mixed{flag};
     (void)mixed;
+}
+void tracked_nested_cleanup_case() {
+    TrackedNestedCleanupOuter value{};
+    (void)value;
+}
+void tracked_nested_cleanup_deep_case() {
+    TrackedNestedCleanupDeep deep{};
+    (void)deep;
+}
+void tracked_nested_cleanup_live_case(bool flag) {
+    TrackedNestedCleanupLive live{flag};
+    (void)live;
+}
+void tracked_dynamic_nested_cleanup_case() {
+    TrackedDynamicNestedCleanupOuter value{};
+    (void)value;
+}
+int tracked_nested_throw_handler() {
+    int x;
+    try {
+        TrackedNestedThrowOuter value{};
+        x = 1;
+    } catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
 }
 int tracked_pending_assignment_handler(bool flag) {
     int x;

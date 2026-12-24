@@ -59,7 +59,9 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
             const auto* var = dyn_cast<VarDecl>(capture.getCapturedVar());
             if (!var) continue;
             const auto type = var->getType().getNonReferenceType();
-            if (!type->isPointerType() && !type->isRecordType()) continue;
+            const bool scalar_reference = capture.getCaptureKind() == LCK_ByRef &&
+                                          var->getType()->isReferenceType();
+            if (!type->isPointerType() && !type->isRecordType() && !scalar_reference) continue;
             const auto captured = recurse(value);
             for (const auto& [used, prefix] : accesses) {
                 if (used != var) continue;
@@ -142,17 +144,27 @@ static void bind_views(const VarDecl* var, const ViewPath& prefix, const Expr* v
     if (tree.empty()) state.views.erase(var);
 }
 
+static bool view_fact_dead(const ViewFact& fact, const CfgState& state,
+                           std::set<ViewLocation>& visiting) {
+    if (fact.dead) return true;
+    for (const auto& [var, prefix] : fact.references) {
+        if (state.dead_aliases.count(var)) return true;
+        if (auto views = state.views.find(var); views != state.views.end())
+            for (const auto& [path, nested] : views->second)
+                if (under_path(path, prefix) &&
+                    visiting.insert({var, path}).second &&
+                    view_fact_dead(nested, state, visiting))
+                    return true;
+    }
+    return false;
+}
+
 void check_view_use(const Expr* expr, const CfgState& state) {
     auto tree = stored_views(expr, state);
     auto it = tree.find({});
     if (it == tree.end()) return;
-    bool dead = it->second.dead;
-    for (const auto& [var, prefix] : it->second.references) {
-        dead |= state.dead_aliases.count(var) != 0;
-        if (auto views = state.views.find(var); views != state.views.end())
-            for (const auto& [path, fact] : views->second)
-                if (under_path(path, prefix)) dead |= fact.dead;
-    }
+    std::set<ViewLocation> visiting;
+    const bool dead = view_fact_dead(it->second, state, visiting);
     if (dead)
         report_uaf(expr->getExprLoc(), expr->getSourceRange(), 1,
                    "use of borrowed view after owning lease/slot was released or overwritten");

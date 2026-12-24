@@ -104,6 +104,44 @@ char by_reference(Store& a) {
     // expected-warning@+1 {{after owning lease/slot}}
     return read();
 }
+char scalar_reference_capture(Store& a) {
+    const char& c = *a.data();
+    auto read = [&c] { return c; };
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return read();
+}
+char scalar_reference_copy(Store& a) {
+    const char& c = *a.data();
+    auto read = [c] { return c; };
+    a.reset();
+    return read();
+}
+char nested_reference_capture(Store& a) {
+    auto p = a.data();
+    auto inner = [&p] { return *p; };
+    auto outer = [&inner] { return inner(); };
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return outer();
+}
+char nested_reference_refresh(Store& a) {
+    auto p = a.data();
+    auto inner = [&p] { return *p; };
+    auto outer = [&inner] { return inner(); };
+    a.reset();
+    p = a.data();
+    return outer();
+}
+char nested_reference_deep(Store& a) {
+    auto p = a.data();
+    auto inner = [&p] { return *p; };
+    auto middle = [&inner] { return inner(); };
+    auto outer = [&middle] { return middle(); };
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return outer();
+}
 Slice local_return() {
     Store local;
     // expected-warning@+1 {{borrowed view escapes}}

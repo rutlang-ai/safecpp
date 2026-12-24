@@ -3185,6 +3185,60 @@ int tracked_pointer_cleanup_conditional_test() {
     }
     return 1;
 }
+struct TrackedCommaPointerItem { int k; };
+int tracked_comma_pointer_arrow(bool flag) {
+    TrackedCommaPointerItem x, y{};
+    auto* p = &x;
+    // expected-warning@+1 {{read before definite initialization of 'x.k'}}
+    return (flag ? (void(), p) : &y)->k;
+}
+TrackedCommaPointerItem tracked_comma_pointer_copy(bool flag) {
+    TrackedCommaPointerItem x, y{};
+    auto* p = &x;
+    // expected-warning@+1 {{read before definite initialization of 'x.k'}}
+    return *(flag ? (void(), p) : &y);
+}
+int tracked_comma_pointer_scalar(bool flag) {
+    int x, y = 0;
+    auto* const p = &x;
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return *(flag ? (void(), p) : &y);
+}
+int tracked_comma_pointer_scalar_live(bool flag) {
+    int x, y = 0;
+    auto* const p = &x;
+    return *(flag ? (x = 1, p) : &y);
+}
+int tracked_comma_pointer_rebound(bool flag) {
+    int x, y = 0;
+    auto* p = &x;
+    (void(), p) = &y;
+    return *(flag ? (void(), p) : &y);
+}
+struct TrackedTerminatingArrow {
+    int first = (throw 1, this)->later;
+    int second = later;
+    int later = 1;
+};
+struct TrackedTerminatingDot {
+    int first = (throw 1, *this).later;
+    int second = later;
+    int later = 1;
+};
+struct TrackedLiveMember {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = (void(), this)->later;
+    int later = 1;
+};
+void tracked_terminating_member_cases() {
+    try {
+        TrackedTerminatingArrow arrow{};
+    } catch (...) {}
+    try {
+        TrackedTerminatingDot dot{};
+    } catch (...) {}
+    TrackedLiveMember value{};
+}
 void tracked_pointer_dmi_cases() {
     TrackedPointerDmiDirect direct{};
     TrackedPointerDmiNegative negative{};

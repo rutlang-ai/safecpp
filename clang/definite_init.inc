@@ -60,8 +60,19 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         }
 
         void mark_pointer_arm(const Expr* expr) {
-            if (const auto* normalized = normalize_pointer_arm(expr))
-                pointer_read_arms.insert(normalized);
+            const auto* normalized = normalize_pointer_arm(expr);
+            if (!normalized) return;
+            if (const auto* comma = dyn_cast<BinaryOperator>(normalized);
+                comma && comma->getOpcode() == BO_Comma) {
+                mark_pointer_arm(comma->getRHS());
+                return;
+            }
+            if (const auto* cond = dyn_cast<ConditionalOperator>(normalized)) {
+                mark_pointer_arm(cond->getTrueExpr());
+                mark_pointer_arm(cond->getFalseExpr());
+                return;
+            }
+            pointer_read_arms.insert(normalized);
         }
         struct CopyRead {
             bool move;
@@ -159,6 +170,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             if (isa<CXXThisExpr>(e)) return {fn, {}};
             if (const auto* op = dyn_cast<UnaryOperator>(e); op && op->getOpcode() == UO_AddrOf)
                 return location(op->getSubExpr(), depth + 1);
+            if (const auto* comma = dyn_cast<BinaryOperator>(e);
+                comma && comma->getOpcode() == BO_Comma)
+                return pointee(comma->getRHS(), depth + 1);
             if (const auto* v = variable(e);
                 v && v->hasLocalStorage() && !unstable.contains(v) && v->hasInit())
                 return pointee(v->getInit(), depth + 1);
@@ -540,6 +554,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             }
             if (const auto* unary = dyn_cast<UnaryOperator>(expr))
                 return cannot_complete_normally(unary->getSubExpr());
+            if (const auto* member = dyn_cast<MemberExpr>(expr))
+                return cannot_complete_normally(member->getBase());
             if (const auto* deletion = dyn_cast<CXXDeleteExpr>(expr))
                 return cannot_complete_normally(deletion->getArgument());
             if (const auto* allocation = dyn_cast<CXXNewExpr>(expr)) {
@@ -969,6 +985,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     if (const auto* comma = dyn_cast<BinaryOperator>(target);
                         comma && comma->getOpcode() == BO_Comma) {
                         self(comma->getLHS(), target_facts, false, self);
+                        if (cannot_complete_normally(comma->getLHS())) return;
                         recurse(comma->getRHS(), target_facts, suffix, recurse);
                         return;
                     }
@@ -1943,6 +1960,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 collect_read(cond->getFalseExpr(), true, suffix);
             } else if (const auto* op = dyn_cast<BinaryOperator>(expr);
                        op && op->getOpcode() == BO_Comma) {
+                if (cannot_complete_normally(op->getLHS())) return;
                 collect_read(op->getRHS(), arm, suffix);
             } else if (arm) {
                 branch_reads[expr] = {suffix.begin(), suffix.end()};
@@ -2023,6 +2041,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 collect_copy_read(cond->getFalseExpr(), move, assignment, true, suffix);
             } else if (const auto* op = dyn_cast<BinaryOperator>(expr);
                        op && op->getOpcode() == BO_Comma) {
+                if (cannot_complete_normally(op->getLHS())) return;
                 collect_copy_read(op->getRHS(), move, assignment, arm, suffix);
             } else if (arm) {
                 copy_branch_reads[expr] = {move, assignment,
@@ -2083,6 +2102,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 }
                 if (const auto* conditional = parents[0].get<ConditionalOperator>()) {
                     use = conditional;
+                    continue;
+                }
+                if (const auto* comma = parents[0].get<BinaryOperator>();
+                    comma && comma->getOpcode() == BO_Comma && comma->getRHS() == use) {
+                    use = comma;
                     continue;
                 }
                 cast = parents[0].get<ImplicitCastExpr>();

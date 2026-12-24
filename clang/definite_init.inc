@@ -81,6 +81,16 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 mark_pointer_arm(cond->getFalseExpr());
                 return;
             }
+            if (const auto* cond = dyn_cast<BinaryConditionalOperator>(normalized)) {
+                mark_pointer_arm(cond->getCommon());
+                mark_pointer_arm(cond->getFalseExpr());
+                return;
+            }
+            if (const auto* choose = dyn_cast<ChooseExpr>(normalized);
+                choose && !choose->isConditionDependent()) {
+                mark_pointer_arm(choose->getChosenSubExpr());
+                return;
+            }
             pointer_read_arms.insert(normalized);
         }
         struct CopyRead {
@@ -933,6 +943,20 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             },
                             eval_pointer);
                         return;
+                    }
+                    if (const auto* member = dyn_cast<MemberExpr>(target);
+                        member && member->isArrow()) {
+                        if (const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl())) {
+                            llvm::SmallVector<const FieldDecl*, 4> next(suffix.begin(), suffix.end());
+                            next.insert(next.begin(), field);
+                            eval_pointer(
+                                member->getBase(), facts, next,
+                                [&](llvm::BitVector& target_facts, const Path& path, const Expr*) {
+                                    leaf(target_facts, path, target, read_before_write);
+                                },
+                                eval_pointer);
+                            return;
+                        }
                     }
                     if (const auto* member = dyn_cast<MemberExpr>(target);
                         member && !member->isArrow()) {

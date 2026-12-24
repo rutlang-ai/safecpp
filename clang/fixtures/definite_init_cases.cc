@@ -3414,6 +3414,53 @@ void tracked_materialized_termination_cases() {
     try { TrackedMaterializedTermination value{}; } catch (...) {}
     TrackedMaterializedNontermination value{};
 }
+struct TrackedArrowAssignment {
+    int first = ((true ? this : this)->later = 1);
+    int second = later;
+    int later;
+};
+struct TrackedArrowProjectedAssignment {
+    bool flag;
+    int first = ((flag ? this : this)->later.value = 1);
+    int second = later.value;
+    ConditionalDerefValue later;
+};
+struct TrackedArrowCompoundAssignment {
+    bool flag;
+    // expected-warning@+1 {{read before definite initialization of 'compound.later'}}
+    int first = ((flag ? this : this)->later += 1);
+    int second = later;
+    int later;
+};
+void tracked_arrow_assignment_cases(bool flag) {
+    TrackedArrowAssignment plain{};
+    TrackedArrowProjectedAssignment projected{flag};
+    TrackedArrowCompoundAssignment compound{flag};
+    (void)plain;
+    (void)projected;
+    (void)compound;
+}
+int tracked_nested_gnu_pointer_read(bool flag) {
+    int x, y = 0;
+    auto* const p = &x;
+    auto* const q = &y;
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return *(flag ? (p ?: q) : &y);
+}
+int tracked_nested_gnu_arrow_read(bool flag) {
+    ConditionalDerefValue x, y{};
+    auto* const p = &x;
+    auto* const q = &y;
+    // expected-warning@+1 {{read before definite initialization of 'x.value'}}
+    return (flag ? (p ?: q) : &y)->value;
+}
+ConditionalDerefValue tracked_nested_gnu_copy_read(bool flag) {
+    ConditionalDerefValue x, y{};
+    auto* const p = &x;
+    auto* const q = &y;
+    // expected-warning@+1 {{read before definite initialization of 'x.value'}}
+    return *(flag ? (p ?: q) : &y);
+}
 int tracked_pending_assignment_handler(bool flag) {
     int x;
     try {

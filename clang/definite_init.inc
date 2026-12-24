@@ -773,20 +773,24 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             return spec != EST_BasicNoexcept && spec != EST_NoexceptTrue;
         }
 
-        const Stmt* dtor_trigger(const CFGImplicitDtor& dtor) const {
-            if (dtor.getKind() == CFGElement::AutomaticObjectDtor)
-                return static_cast<const CFGAutomaticObjDtor&>(dtor).getTriggerStmt();
-            if (dtor.getKind() == CFGElement::TemporaryDtor)
-                return static_cast<const CFGTemporaryDtor&>(dtor).getBindTemporaryExpr();
-            return nullptr;
-        }
-
         void enclosing_tries_for_dtor(const CFGImplicitDtor& dtor,
                                       llvm::SmallVectorImpl<const CXXTryStmt*>& tries) const {
+            DynTypedNode current;
+            if (dtor.getKind() == CFGElement::AutomaticObjectDtor) {
+                const auto* var = static_cast<const CFGAutomaticObjDtor&>(dtor).getVarDecl();
+                if (!var) return;
+                current = DynTypedNode::create(*var);
+            } else if (dtor.getKind() == CFGElement::TemporaryDtor) {
+                const auto* temporary = static_cast<const CFGTemporaryDtor&>(dtor)
+                                            .getBindTemporaryExpr();
+                if (!temporary) return;
+                current = DynTypedNode::create(*temporary);
+            } else {
+                return;
+            }
             const CXXCatchStmt* active_catch = nullptr;
-            const Stmt* current = dtor_trigger(dtor);
-            for (unsigned depth = 0; current && depth < 32; ++depth) {
-                const auto parents = visitor.context.getParents(*current);
+            for (unsigned depth = 0; depth < 32; ++depth) {
+                const auto parents = visitor.context.getParents(current);
                 if (parents.empty()) break;
                 if (const auto* catch_node = parents[0].get<CXXCatchStmt>())
                     active_catch = catch_node;
@@ -802,7 +806,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     if (!owns_catch && catches_all) return;
                     if (owns_catch) active_catch = nullptr;
                 }
-                current = parents[0].get<Stmt>();
+                current = parents[0];
             }
         }
 

@@ -750,6 +750,33 @@ int nested_catch_all_destructor_handler_control() {
     }
     return value;
 }
+int destructor_decl_scope_excludes_inner_handler() {
+    int value;
+    try {
+        ThrowingScopeDestructor object;
+        try {
+            return 0;
+        } catch (...) {
+            value = 1;
+        }
+    } catch (...) {
+    }
+    // expected-warning@+1 {{read before definite initialization of 'value'}}
+    return value;
+}
+int destructor_decl_scope_reaches_inner_handler() {
+    int value;
+    try {
+        try {
+            ThrowingScopeDestructor object;
+            return 0;
+        } catch (...) {
+            value = 1;
+        }
+    } catch (...) {
+    }
+    return value;
+}
 struct NestedDefaultMemberInner {
     // expected-warning@+1 {{read before definite initialization of 'value.inner.later'}}
     int first = later;

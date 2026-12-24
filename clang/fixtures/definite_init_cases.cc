@@ -544,6 +544,50 @@ int conditional_projected_default_copy(bool flag) {
     Pair result = (flag ? first : second).inner;
     return result.a;
 }
+struct DefaultProjectedCopyInner {
+    int x;
+};
+struct DefaultProjectedCopyOuter {
+    DefaultProjectedCopyInner i;
+};
+struct DefaultProjectedCopyMember {
+    // expected-warning@+1 {{read before definite initialization of 'value.a.i.x'}}
+    DefaultProjectedCopyInner first = (true ? a : b).i;
+    DefaultProjectedCopyOuter a;
+    DefaultProjectedCopyOuter b;
+};
+int default_projected_copy_member() {
+    DefaultProjectedCopyMember value{};
+    return value.first.x;
+}
+struct DefaultProjectedCopyMemberInitialized {
+    DefaultProjectedCopyOuter a{{1}};
+    DefaultProjectedCopyOuter b{{2}};
+    DefaultProjectedCopyInner first = (true ? a : b).i;
+};
+int default_projected_copy_member_initialized() {
+    DefaultProjectedCopyMemberInitialized value{};
+    return value.first.x;
+}
+struct DefaultProjectedCopyCastMember {
+    // expected-warning@+1 {{read before definite initialization of 'value.a.i.x'}}
+    DefaultProjectedCopyInner first = static_cast<DefaultProjectedCopyOuter&>(true ? a : b).i;
+    DefaultProjectedCopyOuter a;
+    DefaultProjectedCopyOuter b;
+};
+int default_projected_copy_cast_member() {
+    DefaultProjectedCopyCastMember value{};
+    return value.first.x;
+}
+struct DefaultProjectedCopyCastMemberInitialized {
+    DefaultProjectedCopyOuter a{{1}};
+    DefaultProjectedCopyOuter b{{2}};
+    DefaultProjectedCopyInner first = static_cast<DefaultProjectedCopyOuter&>(true ? a : b).i;
+};
+int default_projected_copy_cast_member_initialized() {
+    DefaultProjectedCopyCastMemberInitialized value{};
+    return value.first.x;
+}
 int initialized_projected_default_copy(bool flag) {
     NestedProjectionPair first{{1, 2}}, second{{3, 4}};
     Pair result = (flag ? first : second).inner;
@@ -1413,6 +1457,18 @@ int temporary_nonthrowing_destructor_control() {
     int value;
     try {
         TemporaryNonthrowingDestructor{};
+        value = 1;
+    } catch (...) {
+    }
+    return value;
+}
+struct DynamicNoneDestructor {
+    ~DynamicNoneDestructor() throw() {}
+};
+int dynamic_none_destructor_control() {
+    int value;
+    try {
+        { DynamicNoneDestructor d; }
         value = 1;
     } catch (...) {
     }

@@ -478,16 +478,30 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     }
                 };
                 auto eval_copy_source = [&](const Expr* source, llvm::BitVector& target, bool move,
-                                            bool assignment, auto&& recurse) -> void {
+                                            bool assignment, llvm::ArrayRef<const FieldDecl*> suffix,
+                                            auto&& recurse) -> void {
                     source = source->IgnoreParenImpCasts();
                     if (const auto* cast = dyn_cast<ImplicitCastExpr>(source)) {
-                        recurse(cast->getSubExpr(), target, move, assignment, recurse);
+                        recurse(cast->getSubExpr(), target, move, assignment, suffix, recurse);
                         return;
+                    }
+                    if (const auto* cast = dyn_cast<ExplicitCastExpr>(source);
+                        cast && cast->getCastKind() == CK_NoOp) {
+                        recurse(cast->getSubExpr(), target, move, assignment, suffix, recurse);
+                        return;
+                    }
+                    if (const auto* member = dyn_cast<MemberExpr>(source); member && !member->isArrow()) {
+                        if (const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl())) {
+                            llvm::SmallVector<const FieldDecl*, 4> next(suffix.begin(), suffix.end());
+                            next.insert(next.begin(), field);
+                            recurse(member->getBase(), target, move, assignment, next, recurse);
+                            return;
+                        }
                     }
                     if (const auto* comma = dyn_cast<BinaryOperator>(source);
                         comma && comma->getOpcode() == BO_Comma) {
                         self(comma->getLHS(), target, false, self);
-                        recurse(comma->getRHS(), target, move, assignment, recurse);
+                        recurse(comma->getRHS(), target, move, assignment, suffix, recurse);
                         return;
                     }
                     if (const auto* conditional = dyn_cast<ConditionalOperator>(source)) {
@@ -497,13 +511,14 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                                                               visitor.context)) {
                             recurse(condition ? conditional->getTrueExpr()
                                               : conditional->getFalseExpr(), target, move,
-                                     assignment, recurse);
+                                     assignment, suffix, recurse);
                         } else {
                             auto on_true = target;
                             auto on_false = target;
-                            recurse(conditional->getTrueExpr(), on_true, move, assignment, recurse);
-                            recurse(conditional->getFalseExpr(), on_false, move, assignment,
+                            recurse(conditional->getTrueExpr(), on_true, move, assignment, suffix,
                                     recurse);
+                            recurse(conditional->getFalseExpr(), on_false, move, assignment,
+                                    suffix, recurse);
                             on_true &= on_false;
                             target = std::move(on_true);
                         }
@@ -511,10 +526,12 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     }
                     self(source, target, false, self);
                     auto path = contextualize(source);
-                    if (path.root)
+                    if (path.root) {
+                        path.fields.append(suffix.begin(), suffix.end());
                         read_defaulted_copy_path(target, path, source,
                                                  source->getType().getNonReferenceType(), diagnose,
                                                  move, assignment);
+                    }
                 };
                 auto eval_member_projection = [&](const Expr* target, llvm::BitVector& target_facts,
                                                   llvm::ArrayRef<const FieldDecl*> suffix,
@@ -750,7 +767,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 if (const auto* ctor = dyn_cast<CXXConstructExpr>(current)) {
                     const auto* c = ctor->getConstructor();
                     if (c->isCopyOrMoveConstructor() && c->isDefaulted() && ctor->getNumArgs()) {
-                        eval_copy_source(ctor->getArg(0), state, c->isMoveConstructor(), false,
+                        eval_copy_source(ctor->getArg(0), state, c->isMoveConstructor(), false, {},
                                          eval_copy_source);
                         return;
                     }
@@ -772,7 +789,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     const Expr* source = nullptr;
                     bool move = false;
                     if (defaulted_assignment_call(call, destination, source, move)) {
-                        eval_copy_source(source, state, move, true, eval_copy_source);
+                        eval_copy_source(source, state, move, true, {}, eval_copy_source);
                         self(destination, state, false, self);
                         visit_lvalue_targets(
                             state, destination,
@@ -890,7 +907,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             const auto* destructor = dtor.getDestructorDecl(visitor.context);
             if (!destructor) return true;
             const auto spec = destructor->getExceptionSpecType();
-            return spec != EST_BasicNoexcept && spec != EST_NoexceptTrue;
+            return spec != EST_BasicNoexcept && spec != EST_NoexceptTrue &&
+                   spec != EST_DynamicNone;
         }
 
         void enclosing_tries_for_dtor(const CFGImplicitDtor& dtor,

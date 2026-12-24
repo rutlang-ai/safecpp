@@ -652,6 +652,8 @@ void binary_conditional_controls() {
     BinaryConditionalForward forward{};
     BinaryConditionalWrite written{};
     BinaryConditionalNoreturnConstant constant{};
+}
+void binary_conditional_noreturn_dynamic_control() {
     BinaryConditionalNoreturnDynamic dynamic{};
 }
 struct StaticStorageZeroInit {
@@ -1002,6 +1004,8 @@ void choose_noreturn_dynamic_control() {
     ChooseNoreturnDynamic dynamic{};
     ChooseNoreturnArgument argument{};
     ChooseNoreturnSelected selected{};
+}
+void choose_noreturn_discarded_control() {
     ChooseNoreturnDiscarded discarded{};
 }
 int pointer_rebind_not_alias() {
@@ -2404,5 +2408,70 @@ int conditional_read_modify_write_uninitialized(bool flag) {
     // expected-warning@+1 {{read before definite initialization of 'uninitialized_b'}}
     ++(flag ? uninitialized_a : uninitialized_b);
     return 0;
+}
+
+struct TripleDmiThrow { int a = (throw 1, 0); };
+bool triple_dmi_flag();
+struct TripleDmiDynamicThrow { int a = triple_dmi_flag() ? 1 : throw 1; };
+struct TripleDmiUnevaluatedThrow { int a = noexcept(throw 1); };
+int triple_dmi_throw_exit() {
+    int x;
+    try { TripleDmiThrow value{}; x = 1; }
+    catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+int triple_dmi_throw_return() {
+    int x;
+    try { TripleDmiThrow value{}; return x; }
+    catch (...) { return 1; }
+}
+int triple_dmi_throw_catch_write() {
+    int x;
+    try { TripleDmiThrow value{}; }
+    catch (...) { x = 1; }
+    return x;
+}
+int triple_dmi_dynamic_throw() {
+    int x;
+    try { TripleDmiDynamicThrow value{}; x = 1; }
+    catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+int triple_dmi_unevaluated_throw() {
+    int x;
+    try { TripleDmiUnevaluatedThrow value{}; x = 1; }
+    catch (...) {}
+    return x;
+}
+
+struct TriplePointer { int x; };
+int triple_pointer_conditional(bool b) {
+    TriplePointer s, t;
+    auto* p = &s;
+    auto* q = &t;
+    // expected-warning@+2 {{read before definite initialization of 's.x'}}
+    // expected-warning@+1 {{read before definite initialization of 't.x'}}
+    return (b ? p : q)->x;
+}
+int triple_pointer_conditional_initialized(bool b) {
+    TriplePointer s{}, t{};
+    auto* p = &s;
+    auto* q = &t;
+    return (b ? p : q)->x;
+}
+
+struct TripleGNUConditional { int x; explicit operator bool() const { return false; } };
+int triple_gnu_same_target() {
+    TripleGNUConditional p;
+    (p ?: p) = TripleGNUConditional{};
+    return p.x;
+}
+int triple_gnu_distinct_target() {
+    TripleGNUConditional p, q;
+    (p ?: q) = TripleGNUConditional{};
+    // expected-warning@+1 {{read before definite initialization of 'p.x'}}
+    return p.x;
 }
 }  // namespace definite_init

@@ -49,6 +49,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         llvm::DenseMap<const ValueDecl*, std::pair<unsigned, unsigned>> slots;
         llvm::DenseSet<const Stmt*> diagnosed;
         llvm::DenseMap<const Expr*, llvm::SmallVector<const FieldDecl*, 4>> branch_reads;
+        llvm::SmallPtrSet<const Expr*, 32> pointer_read_arms;
         struct CopyRead {
             bool move;
             bool assignment;
@@ -193,6 +194,24 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 }
                 return;
             }
+            if (const auto* conditional = dyn_cast<BinaryConditionalOperator>(expr)) {
+                bool condition;
+                if (conditional->getCommon()->EvaluateAsBooleanCondition(condition,
+                                                                         visitor.context)) {
+                    visit_lvalue_targets(facts,
+                                         condition ? conditional->getCommon()
+                                                   : conditional->getFalseExpr(),
+                                         leaf);
+                } else {
+                    auto on_true = facts;
+                    auto on_false = facts;
+                    visit_lvalue_targets(on_true, conditional->getCommon(), leaf);
+                    visit_lvalue_targets(on_false, conditional->getFalseExpr(), leaf);
+                    on_true &= on_false;
+                    facts = std::move(on_true);
+                }
+                return;
+            }
             if (const auto* comma = dyn_cast<BinaryOperator>(expr);
                 comma && comma->getOpcode() == BO_Comma) {
                 visit_lvalue_targets(facts, comma->getRHS(), leaf);
@@ -232,6 +251,25 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     auto on_true = facts;
                     auto on_false = facts;
                     visit_projected_lvalue_targets_impl(on_true, conditional->getTrueExpr(), suffix,
+                                                        leaf);
+                    visit_projected_lvalue_targets_impl(on_false, conditional->getFalseExpr(), suffix,
+                                                        leaf);
+                    on_true &= on_false;
+                    facts = std::move(on_true);
+                }
+                return;
+            }
+            if (const auto* conditional = dyn_cast<BinaryConditionalOperator>(expr)) {
+                bool condition;
+                if (conditional->getCommon()->EvaluateAsBooleanCondition(condition,
+                                                                         visitor.context)) {
+                    visit_projected_lvalue_targets_impl(
+                        facts, condition ? conditional->getCommon()
+                                         : conditional->getFalseExpr(), suffix, leaf);
+                } else {
+                    auto on_true = facts;
+                    auto on_false = facts;
+                    visit_projected_lvalue_targets_impl(on_true, conditional->getCommon(), suffix,
                                                         leaf);
                     visit_projected_lvalue_targets_impl(on_false, conditional->getFalseExpr(), suffix,
                                                         leaf);
@@ -522,8 +560,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             return false;
         }
 
-        void read_default_member(llvm::BitVector& facts, const CXXDefaultInitExpr* expr,
-                                 bool diagnose, const Path* context = nullptr) {
+        void read_default_member(
+            llvm::BitVector& facts, const CXXDefaultInitExpr* expr, bool diagnose,
+            const Path* context = nullptr,
+            llvm::function_ref<void(const llvm::BitVector&)> on_throw = {}) {
             const auto it = default_member_inits.find(expr);
             if (!context && it == default_member_inits.end()) return;
             const Path base = context ? *context : it->second;
@@ -743,6 +783,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 if (const auto* throwing = dyn_cast<CXXThrowExpr>(current)) {
                     if (const auto* operand = throwing->getSubExpr())
                         self(operand, state, true, self);
+                    if (on_throw) on_throw(state);
                     return;
                 }
                 if (isa<CXXNoexceptExpr>(current)) return;
@@ -803,7 +844,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                 if (const auto* nested_default =
                                         dyn_cast<CXXDefaultInitExpr>(child_expr);
                                     field && field->getIdentifier() && nested_default) {
-                                    read_default_member(facts, nested_default, diagnose, &base);
+                                    read_default_member(facts, nested_default, diagnose, &base,
+                                                        on_throw);
                                     if (!terminates) write(facts, child_path);
                                     if (terminates) break;
                                     continue;
@@ -1212,21 +1254,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                    spec != EST_DynamicNone;
         }
 
-        void enclosing_tries_for_dtor(const CFGImplicitDtor& dtor,
-                                      llvm::SmallVectorImpl<const CXXTryStmt*>& tries) const {
-            DynTypedNode current;
-            if (dtor.getKind() == CFGElement::AutomaticObjectDtor) {
-                const auto* var = static_cast<const CFGAutomaticObjDtor&>(dtor).getVarDecl();
-                if (!var) return;
-                current = DynTypedNode::create(*var);
-            } else if (dtor.getKind() == CFGElement::TemporaryDtor) {
-                const auto* temporary = static_cast<const CFGTemporaryDtor&>(dtor)
-                                            .getBindTemporaryExpr();
-                if (!temporary) return;
-                current = DynTypedNode::create(*temporary);
-            } else {
-                return;
-            }
+        void enclosing_tries(DynTypedNode current,
+                             llvm::SmallVectorImpl<const CXXTryStmt*>& tries) const {
+            // Parent traversal below is shared by automatic and temporary
+            // destructors, and by default member initializers that throw.
             const CXXCatchStmt* active_catch = nullptr;
             for (unsigned depth = 0; depth < 32; ++depth) {
                 const auto parents = visitor.context.getParents(current);
@@ -1246,6 +1277,18 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     if (owns_catch) active_catch = nullptr;
                 }
                 current = parents[0];
+            }
+        }
+
+        void enclosing_tries_for_dtor(const CFGImplicitDtor& dtor,
+                                      llvm::SmallVectorImpl<const CXXTryStmt*>& tries) const {
+            if (dtor.getKind() == CFGElement::AutomaticObjectDtor) {
+                const auto* var = static_cast<const CFGAutomaticObjDtor&>(dtor).getVarDecl();
+                if (var) enclosing_tries(DynTypedNode::create(*var), tries);
+            } else if (dtor.getKind() == CFGElement::TemporaryDtor) {
+                const auto* temporary = static_cast<const CFGTemporaryDtor&>(dtor)
+                                            .getBindTemporaryExpr();
+                if (temporary) enclosing_tries(DynTypedNode::create(*temporary), tries);
             }
         }
 
@@ -1277,10 +1320,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             return true;
         }
 
-        void transfer(
+        bool transfer(
             const CFGBlock* block, llvm::BitVector& facts, bool diagnose,
             const Stmt* stop_before = nullptr,
-            llvm::function_ref<void(const CFGImplicitDtor&, const llvm::BitVector&)> on_dtor = {}) {
+            llvm::function_ref<void(const CFGImplicitDtor&, const llvm::BitVector&)> on_dtor = {},
+            llvm::function_ref<void(const ValueDecl*, const llvm::BitVector&)> on_dmi_throw = {}) {
             for (const auto& element : *block) {
                 if (const auto dtor = element.getAs<CFGImplicitDtor>();
                     dtor && on_dtor && potentially_throwing_dtor(*dtor))
@@ -1300,16 +1344,34 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 if (const auto* expr = dyn_cast<Expr>(stmt)) {
                     if (const auto* default_init = dyn_cast<CXXDefaultInitExpr>(expr)) {
                         write_default_member_prefix(facts, default_init);
-                        read_default_member(facts, default_init, diagnose);
+                        const ValueDecl* dmi_root = nullptr;
+                        if (on_dmi_throw) {
+                            const auto it = default_member_inits.find(default_init);
+                            if (it != default_member_inits.end()) dmi_root = it->second.root;
+                        }
+                        if (dmi_root) {
+                            read_default_member(
+                                facts, default_init, diagnose, nullptr,
+                                [&](const llvm::BitVector& at_throw) {
+                                    on_dmi_throw(dmi_root, at_throw);
+                                });
+                        } else {
+                            read_default_member(facts, default_init, diagnose);
+                        }
+                        if (cannot_complete_normally(default_init->getExpr())) {
+                            return false;
+                        }
                     }
                     write_aggregate_prefix(facts, expr);
                     if (const auto it = branch_reads.find(expr); it != branch_reads.end()) {
-                        auto path = location(expr);
+                        auto path = pointer_read_arms.contains(expr) ? pointee(expr, 0)
+                                                                      : location(expr);
                         path.fields.append(it->second.begin(), it->second.end());
                         read_path(facts, path, expr, diagnose);
                     }
                     if (const auto it = copy_branch_reads.find(expr); it != copy_branch_reads.end()) {
-                        auto path = location(expr);
+                        auto path = pointer_read_arms.contains(expr) ? pointee(expr, 0)
+                                                                      : location(expr);
                         path.fields.append(it->second.suffix.begin(), it->second.suffix.end());
                         read_defaulted_copy_path(facts, path, expr,
                                                  expr->getType().getNonReferenceType(), diagnose,
@@ -1349,6 +1411,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     }
                 }
             }
+            return true;
         }
 
         // For an lvalue conditional Clang emits a single conversion at
@@ -1370,8 +1433,21 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             if (const auto* member = dyn_cast<MemberExpr>(expr)) {
                 if (const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl())) {
                     if (member->isArrow()) {
-                        if (arm)
+                        llvm::SmallVector<const FieldDecl*, 4> next(suffix.begin(), suffix.end());
+                        next.insert(next.begin(), field);
+                        const auto* base = member->getBase()->IgnoreParenImpCasts();
+                        if (const auto* cond = dyn_cast<ConditionalOperator>(base)) {
+                            pointer_read_arms.insert(cond->getTrueExpr());
+                            pointer_read_arms.insert(cond->getFalseExpr());
+                            collect_read(cond->getTrueExpr(), true, next);
+                            collect_read(cond->getFalseExpr(), true, next);
+                        } else if (const auto* cond =
+                                       dyn_cast<BinaryConditionalOperator>(base)) {
+                            pointer_read_arms.insert(cond->getFalseExpr());
+                            collect_read(cond->getFalseExpr(), true, next);
+                        } else if (arm) {
                             branch_reads[expr] = {suffix.begin(), suffix.end()};
+                        }
                         return;
                     }
                     llvm::SmallVector<const FieldDecl*, 4> next(suffix.begin(), suffix.end());
@@ -1411,9 +1487,22 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             } else if (const auto* member = dyn_cast<MemberExpr>(expr)) {
                 if (const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl())) {
                     if (member->isArrow()) {
-                        if (arm)
+                        llvm::SmallVector<const FieldDecl*, 4> next(suffix.begin(), suffix.end());
+                        next.insert(next.begin(), field);
+                        const auto* base = member->getBase()->IgnoreParenImpCasts();
+                        if (const auto* cond = dyn_cast<ConditionalOperator>(base)) {
+                            pointer_read_arms.insert(cond->getTrueExpr());
+                            pointer_read_arms.insert(cond->getFalseExpr());
+                            collect_copy_read(cond->getTrueExpr(), move, assignment, true, next);
+                            collect_copy_read(cond->getFalseExpr(), move, assignment, true, next);
+                        } else if (const auto* cond =
+                                       dyn_cast<BinaryConditionalOperator>(base)) {
+                            pointer_read_arms.insert(cond->getFalseExpr());
+                            collect_copy_read(cond->getFalseExpr(), move, assignment, true, next);
+                        } else if (arm) {
                             copy_branch_reads[expr] = {move, assignment,
                                                        llvm::SmallVector<const FieldDecl*, 4>(suffix)};
+                        }
                         return;
                     }
                     llvm::SmallVector<const FieldDecl*, 4> next(suffix.begin(), suffix.end());
@@ -1481,6 +1570,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 if (parents.size() != 1) break;
                 if (const auto* paren = parents[0].get<ParenExpr>()) {
                     use = paren;
+                    continue;
+                }
+                if (const auto* conditional = parents[0].get<ConditionalOperator>()) {
+                    use = conditional;
                     continue;
                 }
                 cast = parents[0].get<ImplicitCastExpr>();
@@ -1556,22 +1649,20 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         tail_stmt = item->getStmt();
                     if (tail_stmt) transfer(block, pre_exception, false, tail_stmt);
                 }
-                auto propagate_dtor = [&](const CFGImplicitDtor& dtor,
-                                          const llvm::BitVector& at_dtor) {
-                    llvm::SmallVector<const CXXTryStmt*, 4> enclosing_tries;
-                    enclosing_tries_for_dtor(dtor, enclosing_tries);
+                auto propagate_handlers = [&](llvm::ArrayRef<const CXXTryStmt*> enclosing_tries,
+                                              const llvm::BitVector& at_throw) {
                     for (const auto* enclosing_try : enclosing_tries)
                         for (const auto& [catch_block, catch_node] : catch_blocks) {
                             bool belongs = false;
                             for (unsigned i = 0; i < enclosing_try->getNumHandlers(); ++i)
                                 belongs |= enclosing_try->getHandler(i) == catch_node;
                             if (!belongs) continue;
-                            auto [it, fresh] = incoming.try_emplace(catch_block, at_dtor);
+                            auto [it, fresh] = incoming.try_emplace(catch_block, at_throw);
                             if (fresh) {
                                 work.push_back(catch_block);
                             } else {
                                 auto joined = it->second;
-                                joined &= at_dtor;
+                                joined &= at_throw;
                                 if (joined != it->second) {
                                     it->second = std::move(joined);
                                     work.push_back(catch_block);
@@ -1579,7 +1670,22 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             }
                         }
                 };
-                transfer(block, facts, false, nullptr, propagate_dtor);
+                auto propagate_dtor = [&](const CFGImplicitDtor& dtor,
+                                          const llvm::BitVector& at_dtor) {
+                    llvm::SmallVector<const CXXTryStmt*, 4> enclosing_tries;
+                    enclosing_tries_for_dtor(dtor, enclosing_tries);
+                    propagate_handlers(enclosing_tries, at_dtor);
+                };
+                auto propagate_dmi_throw = [&](const ValueDecl* root,
+                                               const llvm::BitVector& at_throw) {
+                    if (!root) return;
+                    llvm::SmallVector<const CXXTryStmt*, 4> tries;
+                    this->enclosing_tries(DynTypedNode::create(*root), tries);
+                    propagate_handlers(tries, at_throw);
+                };
+                const bool completes = transfer(block, facts, false, nullptr, propagate_dtor,
+                                                propagate_dmi_throw);
+                if (!completes) continue;
                 unsigned edge_index = 0;
                 for (const auto& edge : block->succs()) {
                     // CFG exception edges follow the normal continuation; preserve edge 0.

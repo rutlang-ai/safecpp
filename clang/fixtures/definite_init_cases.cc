@@ -596,6 +596,58 @@ int conditional_factory_aggregate_destination(bool flag) {
     P p = flag ? make_aggregate_for_default() : P{1, p.a, 0};
     return p.b;
 }
+struct ChooseDefaultMemberSelected {
+    int first = __builtin_choose_expr(1, 1, later + 1);
+    int later = 1;
+};
+struct ChooseDefaultMemberUnselected {
+    int first = __builtin_choose_expr(0, later + 1, 1);
+    int later = 1;
+};
+struct ChooseDefaultMemberRead {
+    // expected-warning@+1 {{read before definite initialization of 'read.later'}}
+    int first = __builtin_choose_expr(1, later + 1, 1);
+    int later = 1;
+};
+struct ChooseDefaultMemberWrite {
+    int first = (__builtin_choose_expr(1, later = 1, other = 1), later);
+    int later;
+    int other;
+};
+struct ChooseUnselectedWrite {
+    // expected-warning@+1 {{read before definite initialization of 'unselected.other'}}
+    int first = (__builtin_choose_expr(1, later = 1, other = 1), other);
+    int later;
+    int other;
+};
+int choose_default_member_controls() {
+    ChooseDefaultMemberSelected selected{};
+    ChooseDefaultMemberUnselected value{};
+    ChooseDefaultMemberRead read{};
+    ChooseDefaultMemberWrite written{};
+    ChooseUnselectedWrite unselected{};
+    return selected.first + value.first + read.first + written.first + unselected.first;
+}
+struct ChooseI {
+    int a;
+    int b;
+};
+struct ChooseB {
+    ChooseI i = __builtin_choose_expr(1, ChooseI{1, i.a}, ChooseI{0, 0});
+};
+int choose_default_member_exact_selected() {
+    ChooseB value{};
+    ChooseI local = __builtin_choose_expr(1, ChooseI{1, local.a}, ChooseI{0, 0});
+    return value.i.b + local.b;
+}
+struct ChooseBForwardRead {
+    // expected-warning@+1 {{read before definite initialization of 'value.i.a'}}
+    ChooseI i = __builtin_choose_expr(1, ChooseI{i.a, 1}, ChooseI{0, 0});
+};
+int choose_default_member_forward_read() {
+    ChooseBForwardRead value{};
+    return value.i.b;
+}
 int pointer_rebind_not_alias() {
     P s, t;
     auto* p = &s;

@@ -480,6 +480,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 conditional && (conditional->getTrueExpr() == value ||
                                 conditional->getFalseExpr() == value))
                 return flows_to_initializer(parent, root);
+            if (const auto* choose = dyn_cast<ChooseExpr>(parent);
+                choose && !choose->isConditionDependent() && choose->getChosenSubExpr() == value)
+                return flows_to_initializer(parent, root);
             return false;
         }
 
@@ -500,6 +503,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             };
             auto eval = [&](const Expr* current, llvm::BitVector& state, bool need_value,
                             auto&& self) -> void {
+                if (const auto* paren = dyn_cast<ParenExpr>(current)) {
+                    self(paren->getSubExpr(), state, need_value, self);
+                    return;
+                }
                 auto eval_lvalue_target = [&](const Expr* target, llvm::BitVector& facts,
                                               bool read_before_write,
                                               llvm::ArrayRef<const FieldDecl*> suffix,
@@ -529,6 +536,12 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             on_true &= on_false;
                             facts = std::move(on_true);
                         }
+                        return;
+                    }
+                    if (const auto* choose = dyn_cast<ChooseExpr>(target);
+                        choose && !choose->isConditionDependent()) {
+                        recurse(choose->getChosenSubExpr(), facts, read_before_write, suffix, leaf,
+                                recurse);
                         return;
                     }
                     if (const auto* comma = dyn_cast<BinaryOperator>(target);
@@ -600,6 +613,12 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         }
                         return;
                     }
+                    if (const auto* choose = dyn_cast<ChooseExpr>(source);
+                        choose && !choose->isConditionDependent()) {
+                        recurse(choose->getChosenSubExpr(), target, move, assignment, suffix,
+                                recurse);
+                        return;
+                    }
                     self(source, target, false, self);
                     auto path = contextualize(source, suffix);
                     if (path.root) {
@@ -665,6 +684,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     self(cast->getSubExpr(), state, need_value, self);
                     return;
                 }
+                if (const auto* choose = dyn_cast<ChooseExpr>(current);
+                    choose && !choose->isConditionDependent()) {
+                    self(choose->getChosenSubExpr(), state, need_value, self);
+                    return;
+                }
                 current = current->IgnoreParenImpCasts();
                 if (const auto* throwing = dyn_cast<CXXThrowExpr>(current)) {
                     if (const auto* operand = throwing->getSubExpr())
@@ -689,7 +713,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 {
                     const auto* record = current->getType().getNonReferenceType()
                                              ->getAsCXXRecordDecl();
-                    if (need_value && flows_to_initializer(current, expr->getExpr()) && record &&
+                    if (need_value &&
+                        (flows_to_initializer(current, expr->getExpr()) ||
+                         destination_aggregate(expr->getExpr()) == current) &&
+                        record &&
                         record->isAggregate() &&
                         (isa<InitListExpr>(current) || isa<CXXParenListInitExpr>(current))) {
                         auto eval_aggregate = [&](const Expr* aggregate, Path base,
@@ -937,6 +964,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     return destination_aggregate(conditional->getFalseExpr());
                 }
             }
+            if (const auto* choose = dyn_cast<ChooseExpr>(expr);
+                choose && !choose->isConditionDependent())
+                return destination_aggregate(choose->getChosenSubExpr());
             if (const auto* paren = dyn_cast<ParenExpr>(expr))
                 return destination_aggregate(paren->getSubExpr());
             if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr))
@@ -976,6 +1006,13 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     register_aggregate_expr(conditional->getCond(), path, index, false);
                     register_aggregate_expr(conditional->getTrueExpr(), path, index, destination);
                     register_aggregate_expr(conditional->getFalseExpr(), path, index, destination);
+                    return;
+                }
+                if (const auto* choose = dyn_cast<ChooseExpr>(expr)) {
+                    register_aggregate_expr(choose->getCond(), path, index, false);
+                    if (!choose->isConditionDependent())
+                        register_aggregate_expr(choose->getChosenSubExpr(), path, index,
+                                                destination);
                     return;
                 }
                 for (const auto* child : expr->children()) {

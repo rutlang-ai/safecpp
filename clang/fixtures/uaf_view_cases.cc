@@ -315,6 +315,24 @@ char copy_guard(const Guard& guard) { return *guard; }
 struct PointerReferenceField {
     const char*& value;
 };
+struct ScalarReferenceField {
+    const char& value;
+};
+char tracked_scalar_reference_field_alias(Store& a) {
+    const char& source = *a.data();
+    ScalarReferenceField ref{source};
+    const char& alias = ref.value;
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return alias;
+}
+char tracked_scalar_reference_field_value_copy(Store& a) {
+    const char& source = *a.data();
+    ScalarReferenceField ref{source};
+    const char copy = ref.value;
+    a.reset();
+    return copy;
+}
 char tracked_reference_rebind(Store& a, Store& b) {
     auto p = a.data();
     PointerReferenceField ref{p};
@@ -400,6 +418,32 @@ char tracked_reference_field_assignment_alias(Store& a, Store& b) {
     b.reset();
     // expected-warning@+1 {{after owning lease/slot}}
     return *p;
+}
+struct TrackedInheritedViewBase {
+    const char* data;
+};
+struct TrackedInheritedView : TrackedInheritedViewBase {
+    int size;
+};
+char tracked_inherited_view(Store& a) {
+    TrackedInheritedView value{{a.data()}, 1};
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *value.data;
+}
+char tracked_inherited_view_copy(Store& a) {
+    TrackedInheritedView value{{a.data()}, 1};
+    auto copy = value;
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *copy.data;
+}
+char tracked_inherited_view_capture(Store& a) {
+    TrackedInheritedView value{{a.data()}, 1};
+    auto read = [value] { return *value.data; };
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return read();
 }
 struct SpanReferenceField {
     Bytes& value;

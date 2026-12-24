@@ -197,8 +197,12 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
         ViewTree result;
         auto child = expr->child_begin();
         const auto end = expr->child_end();
-        for (unsigned i = 0; i < record->getNumBases() && child != end; ++i)
-            ++child;
+        for (unsigned i = 0; i < record->getNumBases() && child != end; ++i) {
+            const auto* init = dyn_cast_or_null<Expr>(*child++);
+            if (!init) continue;
+            auto base_views = recurse(init);
+            merge_views(result, base_views);
+        }
         const auto* list = dyn_cast<InitListExpr>(expr);
         for (const auto* field : record->getDefinition()->fields()) {
             if (child == end) break;
@@ -255,7 +259,9 @@ static ViewTree projected_views(const Expr* expr, const CfgState& state) {
     auto stored = stored_views(expr, state);
     if (is_std_view(expr->getType()) ||
         (expr->getType()->isPointerType() &&
-         (isa<MemberExpr>(expr) || isa<DeclRefExpr>(expr)))) {
+         (isa<MemberExpr>(expr) || isa<DeclRefExpr>(expr))) ||
+        (isa<MemberExpr>(expr) &&
+         cast<MemberExpr>(expr)->getMemberDecl()->getType()->isReferenceType())) {
         for (auto& [path, fact] : stored) {
             std::set<ViewLocation> visiting;
             materialize_view_fact(fact, state, visiting);

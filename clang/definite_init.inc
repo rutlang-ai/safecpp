@@ -915,6 +915,17 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             };
             auto eval = [&](const Expr* current, llvm::BitVector& state, bool need_value,
                             auto&& self) -> void {
+                if (pending_temporary_cleanup.nested_stop) return;
+                if (const auto* default_init = dyn_cast<CXXDefaultInitExpr>(current)) {
+                    const Path untracked{};
+                    bool nested_stops = false;
+                    read_default_member(
+                        state, default_init, diagnose, &untracked, on_throw, &nested_stops);
+                    if (nested_stops) {
+                        pending_temporary_cleanup = {false, true, {}, {}, true};
+                    }
+                    return;
+                }
                 if (const auto* cleanups = dyn_cast<ExprWithCleanups>(current)) {
                     self(cleanups->getSubExpr(), state, need_value, self);
                     return;
@@ -925,9 +936,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 }
                 if (const auto* temporary = dyn_cast<CXXBindTemporaryExpr>(current)) {
                     self(temporary->getSubExpr(), state, need_value, self);
+                    if (pending_temporary_cleanup.nested_stop) return;
                     const auto* destructor = temporary->getTemporary()->getDestructor();
                     if (destructor && !flows_to_initializer(temporary, destination_root)) {
-                        if (destructor->isNoReturn()) pending_temporary_cleanup = {false, true, {}, {}};
+                        if (destructor->isNoReturn())
+                            pending_temporary_cleanup = {false, true, {}, {}, false};
                         if (on_throw) {
                             const auto spec = destructor->getExceptionSpecType();
                             if (spec != EST_BasicNoexcept && spec != EST_NoexceptTrue &&

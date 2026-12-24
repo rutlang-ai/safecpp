@@ -4610,5 +4610,72 @@ void tracked_pointer_member_cases() {
     (void)arrow_live;
     (void)cleanup;
 }
+struct TrackedDiscardTemporaryInner {
+    int value = (may_throw(), 0);
+};
+struct TrackedDiscardTemporaryOuter {
+    TrackedDiscardTemporaryInner inner{};
+};
+struct TrackedDiscardTemporaryDeep {
+    int first = (TrackedDiscardTemporaryOuter{}, 0);
+};
+struct TrackedDiscardTemporaryNamed {
+    int first = (TrackedDiscardTemporaryInner{}, 0);
+};
+struct TrackedDiscardTemporaryStop {
+    int first = (TrackedNoReturnTemporaryDestructor{}, 0);
+    int second = later;
+    int later = 1;
+};
+struct TrackedDiscardStopOuter {
+    int first = (TrackedDiscardTemporaryStop{}, later);
+    int second = later;
+    int later;
+};
+struct TrackedDiscardTemporaryNoexceptInner {
+    int value = 0;
+};
+struct TrackedDiscardTemporaryNoexceptOuter {
+    TrackedDiscardTemporaryNoexceptInner inner{};
+};
+int tracked_discard_nested_handler() {
+    int x;
+    try {
+        (void)TrackedDiscardTemporaryOuter{};
+        x = 1;
+    } catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+int tracked_discard_deep_handler() {
+    int x;
+    try {
+        (void)TrackedDiscardTemporaryDeep{};
+        x = 1;
+    } catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+int tracked_discard_named_handler() {
+    int x;
+    try {
+        TrackedDiscardTemporaryNamed value{};
+        x = 1;
+    } catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+int tracked_discard_noexcept_handler() {
+    int x;
+    try {
+        (void)TrackedDiscardTemporaryNoexceptOuter{};
+        x = 1;
+    } catch (...) {}
+    return x;
+}
+void tracked_discard_stop_same_expression() {
+    TrackedDiscardStopOuter value{};
+    (void)value;
+}
 }  // namespace tracked_temporary_and_assignment
 }  // namespace definite_init

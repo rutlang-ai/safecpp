@@ -843,9 +843,19 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             eval(expr->getExpr(), facts, !expr->getField()->getType()->isReferenceType(), eval);
         }
 
+        static const Expr* unwrap_cleanups(const Expr* expr) {
+            while (const auto* cleanups = dyn_cast_or_null<ExprWithCleanups>(expr))
+                expr = cleanups->getSubExpr();
+            return expr;
+        }
+
         void register_aggregate_expr(const Expr* expr, Path path, unsigned index) {
             if (!expr) return;
             aggregate_inits[expr] = {path, index};
+            if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr)) {
+                register_aggregate_expr(cleanups->getSubExpr(), std::move(path), index);
+                return;
+            }
             if (const auto* default_init = dyn_cast<CXXDefaultInitExpr>(expr))
                 default_member_inits[default_init] = path;
             const bool list = isa<InitListExpr>(expr) || isa<CXXParenListInitExpr>(expr);
@@ -1165,11 +1175,13 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     if (const auto* v = dyn_cast<VarDecl>(d);
                         v && v->hasLocalStorage() && !v->isImplicit()) {
                         track(v, v->getType());
+                        const auto* init = v->getInit();
+                        const auto* aggregate = unwrap_cleanups(init);
                         const auto* record = v->getType()->getAsCXXRecordDecl();
                         if (record && record->isAggregate()) {
-                            if (isa_and_nonnull<InitListExpr>(v->getInit()) ||
-                                isa_and_nonnull<CXXParenListInitExpr>(v->getInit()))
-                                register_aggregate_expr(v->getInit(), {v, {}}, 0);
+                            if (isa_and_nonnull<InitListExpr>(aggregate) ||
+                                isa_and_nonnull<CXXParenListInitExpr>(aggregate))
+                                register_aggregate_expr(init, {v, {}}, 0);
                         }
                     }
             }
@@ -1195,10 +1207,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         const auto* initializer = item->getInitializer();
                         if (!initializer->isMemberInitializer()) continue;
                         const auto* expr = initializer->getInit();
-                        const auto* record = expr->getType().getNonReferenceType()
+                        const auto* aggregate = unwrap_cleanups(expr);
+                        const auto* record = aggregate->getType().getNonReferenceType()
                                                  ->getAsCXXRecordDecl();
                         if (record && record->isAggregate() &&
-                            (isa<InitListExpr>(expr) || isa<CXXParenListInitExpr>(expr)))
+                            (isa<InitListExpr>(aggregate) || isa<CXXParenListInitExpr>(aggregate)))
                             register_aggregate_expr(expr, {fn, {initializer->getMember()}}, 0);
                     }
             if (objects > object_limit) {

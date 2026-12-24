@@ -515,6 +515,50 @@ int default_member_scalar_distinct_assignment() {
     DefaultMemberScalarDistinctAssignment value{};
     return value.first;
 }
+struct CleanupAggregateTemporary {
+    ~CleanupAggregateTemporary() {}
+};
+struct CleanupAggregateLocal {
+    int a;
+    int b;
+};
+int cleanup_aggregate_local() {
+    CleanupAggregateLocal value{(CleanupAggregateTemporary{}, 1), value.a};
+    return value.b;
+}
+int cleanup_aggregate_local_forward() {
+    // expected-warning@+1 {{read before definite initialization of 'value.b'}}
+    CleanupAggregateLocal value{(CleanupAggregateTemporary{}, value.b), 1};
+    return value.b;
+}
+struct CleanupAggregateConstructor {
+    int a;
+    int b;
+    CleanupAggregateConstructor() : a((CleanupAggregateTemporary{}, 1)), b(a) {}
+};
+int cleanup_aggregate_constructor() {
+    CleanupAggregateConstructor value;
+    return value.b;
+}
+struct CleanupAggregateMemberConstructor {
+    CleanupAggregateLocal pair;
+    CleanupAggregateMemberConstructor()
+        : pair{(CleanupAggregateTemporary{}, 1), pair.a} {}
+};
+int cleanup_aggregate_member_constructor() {
+    CleanupAggregateMemberConstructor value;
+    return value.pair.b;
+}
+struct CleanupAggregateMemberConstructorForward {
+    CleanupAggregateLocal pair;
+    CleanupAggregateMemberConstructorForward()
+        // expected-warning@+1 {{read before definite initialization of 'this.pair.b'}}
+        : pair{(CleanupAggregateTemporary{}, pair.b), 1} {}
+};
+int cleanup_aggregate_member_constructor_forward() {
+    CleanupAggregateMemberConstructorForward value;
+    return value.pair.b;
+}
 struct OverflowDefaultMember {
     int first = (__builtin_add_overflow(1, 2, &later), later);
     int later;

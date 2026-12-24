@@ -52,6 +52,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         struct CopyRead {
             bool move;
             bool assignment;
+            llvm::SmallVector<const FieldDecl*, 4> suffix;
         };
         struct AggregateInit {
             Path path;
@@ -197,21 +198,63 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             leaf(facts, expr);
         }
 
-        void write_lvalue(llvm::BitVector& facts, const Expr* expr) const {
-            llvm::SmallVector<const FieldDecl*, 4> suffix;
-            const Expr* base = expr->IgnoreParenImpCasts();
-            while (const auto* member = dyn_cast<MemberExpr>(base)) {
-                if (member->isArrow()) break;
-                if (const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl()))
-                    suffix.push_back(field);
-                base = member->getBase()->IgnoreParenImpCasts();
+        template <typename Leaf>
+        void visit_projected_lvalue_targets_impl(
+            llvm::BitVector& facts, const Expr* expr,
+            llvm::ArrayRef<const FieldDecl*> suffix, Leaf& leaf) const {
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr);
+                cast && cast->getCastKind() == CK_NoOp) {
+                visit_projected_lvalue_targets_impl(facts, cast->getSubExpr(), suffix, leaf);
+                return;
             }
-            std::reverse(suffix.begin(), suffix.end());
-            visit_lvalue_targets(facts, base, [&](llvm::BitVector& state, const Expr* target) {
-                auto path = location(target);
-                path.fields.append(suffix.begin(), suffix.end());
-                write(state, path);
-            });
+            if (const auto* comma = dyn_cast<BinaryOperator>(expr);
+                comma && comma->getOpcode() == BO_Comma) {
+                visit_projected_lvalue_targets_impl(facts, comma->getRHS(), suffix, leaf);
+                return;
+            }
+            if (const auto* conditional = dyn_cast<ConditionalOperator>(expr)) {
+                bool condition;
+                if (conditional->getCond()->EvaluateAsBooleanCondition(condition, visitor.context)) {
+                    visit_projected_lvalue_targets_impl(
+                        facts, condition ? conditional->getTrueExpr() : conditional->getFalseExpr(),
+                        suffix, leaf);
+                } else {
+                    auto on_true = facts;
+                    auto on_false = facts;
+                    visit_projected_lvalue_targets_impl(on_true, conditional->getTrueExpr(), suffix,
+                                                        leaf);
+                    visit_projected_lvalue_targets_impl(on_false, conditional->getFalseExpr(), suffix,
+                                                        leaf);
+                    on_true &= on_false;
+                    facts = std::move(on_true);
+                }
+                return;
+            }
+            if (const auto* member = dyn_cast<MemberExpr>(expr); member && !member->isArrow()) {
+                if (const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl())) {
+                    llvm::SmallVector<const FieldDecl*, 4> next(suffix.begin(), suffix.end());
+                    next.insert(next.begin(), field);
+                    visit_projected_lvalue_targets_impl(facts, member->getBase(), next, leaf);
+                    return;
+                }
+            }
+            auto path = location(expr);
+            path.fields.append(suffix.begin(), suffix.end());
+            leaf(facts, path, expr);
+        }
+
+        template <typename Leaf>
+        void visit_projected_lvalue_targets(llvm::BitVector& facts, const Expr* expr,
+                                            Leaf&& leaf) const {
+            auto callback = std::forward<Leaf>(leaf);
+            visit_projected_lvalue_targets_impl(facts, expr, {}, callback);
+        }
+
+        void write_lvalue(llvm::BitVector& facts, const Expr* expr) const {
+            visit_projected_lvalue_targets(
+                facts, expr,
+                [&](llvm::BitVector& state, const Path& path, const Expr*) { write(state, path); });
         }
 
         void read_path(const llvm::BitVector& facts, Path path, const Expr* expr, bool diagnose) {
@@ -312,10 +355,12 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         }
 
         void write_defaulted_assignment(llvm::BitVector& facts, const Expr* expr, bool move) const {
-            visit_lvalue_targets(facts, expr, [&](llvm::BitVector& state, const Expr* target) {
-                write_defaulted_assignment_path(state, location(target), move,
-                                                 target->getType().getNonReferenceType());
-            });
+            visit_projected_lvalue_targets(
+                facts, expr,
+                [&](llvm::BitVector& state, const Path& path, const Expr*) {
+                    write_defaulted_assignment_path(state, path, move,
+                                                    expr->getType().getNonReferenceType());
+                });
         }
 
         void write_aggregate_prefix(llvm::BitVector& facts, const Expr* expr) const {
@@ -896,9 +941,13 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         path.fields.append(it->second.begin(), it->second.end());
                         read_path(facts, path, expr, diagnose);
                     }
-                    if (const auto it = copy_branch_reads.find(expr); it != copy_branch_reads.end())
-                        read_defaulted_copy(facts, expr, diagnose, it->second.move,
-                                            it->second.assignment);
+                    if (const auto it = copy_branch_reads.find(expr); it != copy_branch_reads.end()) {
+                        auto path = location(expr);
+                        path.fields.append(it->second.suffix.begin(), it->second.suffix.end());
+                        read_defaulted_copy_path(facts, path, expr,
+                                                 expr->getType().getNonReferenceType(), diagnose,
+                                                 it->second.move, it->second.assignment);
+                    }
                 }
                 if (const auto* decl = dyn_cast<DeclStmt>(stmt)) {
                     for (const auto* d : decl->decls())
@@ -964,23 +1013,31 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             }
         }
 
-        void collect_copy_read(const Expr* expr, bool move, bool assignment, bool arm = false) {
+        void collect_copy_read(const Expr* expr, bool move, bool assignment, bool arm = false,
+                               llvm::ArrayRef<const FieldDecl*> suffix = {}) {
             expr = expr->IgnoreParenImpCasts();
             if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr);
                 cast && cast->getCastKind() == CK_NoOp) {
-                collect_copy_read(cast->getSubExpr(), move, assignment, arm);
+                collect_copy_read(cast->getSubExpr(), move, assignment, arm, suffix);
                 return;
             }
             if (const auto* materialized = dyn_cast<MaterializeTemporaryExpr>(expr)) {
-                collect_copy_read(materialized->getSubExpr(), move, assignment, arm);
+                collect_copy_read(materialized->getSubExpr(), move, assignment, arm, suffix);
+            } else if (const auto* member = dyn_cast<MemberExpr>(expr)) {
+                if (const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl())) {
+                    llvm::SmallVector<const FieldDecl*, 4> next(suffix.begin(), suffix.end());
+                    next.insert(next.begin(), field);
+                    collect_copy_read(member->getBase(), move, assignment, arm, next);
+                }
             } else if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
-                collect_copy_read(cond->getTrueExpr(), move, assignment, true);
-                collect_copy_read(cond->getFalseExpr(), move, assignment, true);
+                collect_copy_read(cond->getTrueExpr(), move, assignment, true, suffix);
+                collect_copy_read(cond->getFalseExpr(), move, assignment, true, suffix);
             } else if (const auto* op = dyn_cast<BinaryOperator>(expr);
                        op && op->getOpcode() == BO_Comma) {
-                collect_copy_read(op->getRHS(), move, assignment, arm);
+                collect_copy_read(op->getRHS(), move, assignment, arm, suffix);
             } else if (arm) {
-                copy_branch_reads[expr] = {move, assignment};
+                copy_branch_reads[expr] = {move, assignment,
+                                           llvm::SmallVector<const FieldDecl*, 4>(suffix)};
             }
         }
 

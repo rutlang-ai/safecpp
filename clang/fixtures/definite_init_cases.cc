@@ -492,6 +492,62 @@ int overflow_forward_default_member_projection() {
     OverflowForwardDefaultMember value{};
     return value.first;
 }
+int conditional_projected_default_copy(bool flag) {
+    NestedProjectionPair first, second;
+    // expected-warning@+2 {{read before definite initialization of 'first.inner.a'}}
+    // expected-warning@+1 {{read before definite initialization of 'second.inner.a'}}
+    Pair result = (flag ? first : second).inner;
+    return result.a;
+}
+int initialized_projected_default_copy(bool flag) {
+    NestedProjectionPair first{{1, 2}}, second{{3, 4}};
+    Pair result = (flag ? first : second).inner;
+    return result.a;
+}
+int conditional_projected_default_assignment(bool flag) {
+    Pair source{1, 2};
+    NestedProjectionPair first, second;
+    (flag ? first : first).inner = source;
+    return first.inner.a;
+}
+struct ProjectedCopyOuter {
+    Pair i;
+};
+struct ProjectedCopyPair {
+    ProjectedCopyOuter a;
+};
+int interleaved_projected_default_assignment(bool flag) {
+    ProjectedCopyPair first, second;
+    Pair source{};
+    (static_cast<ProjectedCopyOuter&>((flag ? first : first).a)).i = source;
+    return first.a.i.a;
+}
+int comma_interleaved_projected_default_assignment(bool flag) {
+    ProjectedCopyPair first, second;
+    Pair source{};
+    ((void)0, (flag ? first : first).a).i = source;
+    return first.a.i.a;
+}
+int nested_conditional_projected_default_assignment(bool flag, bool other) {
+    ProjectedCopyPair first, second;
+    Pair source{};
+    (flag ? (other ? first : first).a : first.a).i = source;
+    return first.a.i.a;
+}
+int nested_conditional_projected_default_assignment_distinct(bool flag, bool other) {
+    ProjectedCopyPair first, second;
+    Pair source{};
+    (flag ? (other ? first : second).a : first.a).i = source;
+    // expected-warning@+1 {{read before definite initialization of 'first.a.i.a'}}
+    return first.a.i.a;
+}
+int distinct_projected_default_assignment(bool flag) {
+    ProjectedCopyPair first, second;
+    Pair source{};
+    (static_cast<ProjectedCopyOuter&>((flag ? first : second).a)).i = source;
+    // expected-warning@+1 {{read before definite initialization of 'first.a.i.a'}}
+    return first.a.i.a;
+}
 
 struct ConditionalCopySource {
     int value;

@@ -405,8 +405,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             visit_projected_lvalue_targets(
                 facts, expr,
                 [&](llvm::BitVector& state, const Path& path, const Expr*) {
-                    write_defaulted_assignment_path(state, path, move,
-                                                    expr->getType().getNonReferenceType());
+                    if (path.root)
+                        write_defaulted_assignment_path(state, path, move,
+                                                        expr->getType().getNonReferenceType());
                 });
         }
 
@@ -648,9 +649,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     }
                     self(target, facts, false, self);
                     auto path = contextualize(target, suffix);
-                    if (path.root) {
-                        leaf(facts, path, target, read_before_write);
-                    }
+                    leaf(facts, path, target, read_before_write);
                 };
                 auto eval_copy_source = [&](const Expr* source, llvm::BitVector& target, bool move,
                                             bool assignment, llvm::ArrayRef<const FieldDecl*> suffix,
@@ -1034,8 +1033,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 }
                 if (const auto* call = dyn_cast<CallExpr>(current)) {
                     if (const auto* out = overflow_output(call)) {
-                        for (const auto* arg : call->arguments())
-                            self(arg, state, true, self);
+                        for (const auto* arg : call->arguments()) self(arg, state, true, self);
+                        if (on_throw && potentially_throwing_call(call)) on_throw(state);
                         auto output_path = pointee(out, 0);
                         if (output_path.root == fn) {
                             auto contextual_output = base;
@@ -1054,12 +1053,19 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         eval_lvalue_target(
                             destination, state, false, {},
                             [&](llvm::BitVector& facts, const Path& path, const Expr*, bool) {
-                                write_defaulted_assignment_path(facts, path, move,
-                                                                destination_type);
+                                if (on_throw && potentially_throwing_call(call)) on_throw(facts);
+                                if (path.root)
+                                    write_defaulted_assignment_path(facts, path, move,
+                                                                    destination_type);
                             },
                             eval_lvalue_target);
                         return;
                     }
+                    for (const auto* child : call->children())
+                        if (const auto* child_expr = dyn_cast_or_null<Expr>(child))
+                            self(child_expr, state, false, self);
+                    if (on_throw && potentially_throwing_call(call)) on_throw(state);
+                    return;
                 }
                 for (const auto* child : current->children())
                     if (const auto* child_expr = dyn_cast_or_null<Expr>(child))
@@ -1244,6 +1250,17 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 return spec != EST_BasicNoexcept && spec != EST_NoexceptTrue;
             }
             return false;
+        }
+
+        bool potentially_throwing_call(const CallExpr* call) const {
+            const FunctionDecl* callee = call->getDirectCallee();
+            QualType type = callee ? callee->getType() : call->getCallee()->getType();
+            while (type->isPointerType() || type->isReferenceType()) type = type->getPointeeType();
+            const auto* proto = type->getAs<FunctionProtoType>();
+            if (!proto) return true;
+            const auto spec = proto->getExceptionSpecType();
+            return spec != EST_BasicNoexcept && spec != EST_NoexceptTrue &&
+                   spec != EST_DynamicNone;
         }
 
         bool potentially_throwing_dtor(const CFGImplicitDtor& dtor) const {

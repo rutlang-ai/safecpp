@@ -2414,6 +2414,65 @@ struct TripleDmiThrow { int a = (throw 1, 0); };
 bool triple_dmi_flag();
 struct TripleDmiDynamicThrow { int a = triple_dmi_flag() ? 1 : throw 1; };
 struct TripleDmiUnevaluatedThrow { int a = noexcept(throw 1); };
+int triple_dmi_may_throw();
+int triple_dmi_noexcept() noexcept;
+int triple_dmi_throw_none() throw();
+struct TripleDmiCallThrow { int a = triple_dmi_may_throw(); };
+struct TripleDmiCallNoexcept { int a = triple_dmi_noexcept(); };
+struct TripleDmiCallThrowNone { int a = triple_dmi_throw_none(); };
+struct TripleDmiIndirectNoexcept {
+    int (*fp)() noexcept;
+    int a = fp();
+};
+int triple_dmi_call_throw_exit() {
+    int x;
+    try { TripleDmiCallThrow value{}; x = 1; }
+    catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+int triple_dmi_call_throw_catch_write() {
+    int x;
+    try { TripleDmiCallThrow value{}; }
+    catch (...) { x = 1; }
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+int triple_dmi_call_noexcept_control() {
+    int x;
+    try { TripleDmiCallNoexcept value{}; x = 1; }
+    catch (...) {}
+    return x;
+}
+int triple_dmi_call_noexcept_indirect() {
+    int x;
+    try { TripleDmiIndirectNoexcept value{triple_dmi_noexcept}; x = 1; }
+    catch (...) {}
+    return x;
+}
+int triple_dmi_call_throw_none_control() {
+    int x;
+    try { TripleDmiCallThrowNone value{}; x = 1; }
+    catch (...) {}
+    return x;
+}
+struct GlobalAssignmentLeaf {
+    GlobalAssignmentLeaf& operator=(const GlobalAssignmentLeaf&);
+};
+struct GlobalAssignmentOuter {
+    GlobalAssignmentLeaf leaf;
+};
+GlobalAssignmentOuter global_assignment_outer;
+struct GlobalAssignmentDmi {
+    int value = ((global_assignment_outer = GlobalAssignmentOuter{}), 1);
+};
+int global_assignment_dmi_control() {
+    int x;
+    try { GlobalAssignmentDmi value{}; x = 1; }
+    catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
 int triple_dmi_throw_exit() {
     int x;
     try { TripleDmiThrow value{}; x = 1; }

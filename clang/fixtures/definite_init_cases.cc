@@ -232,6 +232,120 @@ int capture() {
     return read();
 }
 
+void may_throw();
+void does_not_throw() noexcept {}
+
+int caught_exception_leaves_value_uninitialized() {
+    int value;
+    try {
+        may_throw();
+        value = 1;
+    } catch (...) {
+    }
+    // expected-warning@+1 {{read before definite initialization of 'value'}}
+    return value;
+}
+
+int caught_exception_initializes_only_handler_path() {
+    int value;
+    try {
+        may_throw();
+    } catch (...) {
+        value = 1;
+    }
+    // expected-warning@+1 {{read before definite initialization of 'value'}}
+    return value;
+}
+
+int nonthrowing_call_preserves_initialization() {
+    int value;
+    try {
+        does_not_throw();
+        value = 1;
+    } catch (...) {
+    }
+    return value;
+}
+
+struct ConstructorEscapesOnCall {
+    int value;
+    ConstructorEscapesOnCall() {
+        may_throw();
+        value = 1;
+    }
+};
+int constructor_escaping_exception_is_not_a_exit_path() {
+    ConstructorEscapesOnCall value;
+    return value.value;
+}
+
+struct ConstructorCatchesException {
+    int value;
+    ConstructorCatchesException() {
+        try {
+            may_throw();
+            value = 1;
+        } catch (...) {
+            value = 2;
+        }
+    }
+};
+int constructor_catch_path_initializes_value() {
+    ConstructorCatchesException value;
+    return value.value;
+}
+
+struct ConstructorPropagatesException {
+    int value;
+    ConstructorPropagatesException() { throw 1; }
+};
+void constructor_propagates_exception() { ConstructorPropagatesException value; }
+
+struct ConstructorCallNoInit {
+    int value;
+    // expected-warning@+1 {{constructor may leave field 'this.value' uninitialized}}
+    ConstructorCallNoInit() { may_throw(); }
+};
+
+struct ConditionalCopySource {
+    int value;
+};
+int default_copy_conditional_sources(bool flag) {
+    ConditionalCopySource first, second;
+    // expected-warning@+2 {{read before definite initialization of 'first.value'}}
+    // expected-warning@+1 {{read before definite initialization of 'second.value'}}
+    ConditionalCopySource result = flag ? first : second;
+    return result.value;
+}
+int default_copy_conditional_sources_initialized(bool flag) {
+    ConditionalCopySource first{1}, second{2};
+    ConditionalCopySource result = flag ? first : second;
+    return result.value;
+}
+int default_assign_conditional_sources(bool flag) {
+    ConditionalCopySource first, second, result{1};
+    // expected-warning@+2 {{read before definite initialization of 'first.value'}}
+    // expected-warning@+1 {{read before definite initialization of 'second.value'}}
+    result = flag ? first : second;
+    return result.value;
+}
+
+struct ConditionalCustomChild {
+    int value;
+    ConditionalCustomChild() = default;
+    ConditionalCustomChild(const ConditionalCustomChild&) : value(0) {}
+};
+struct ConditionalCustomOuter {
+    ConditionalCustomChild child;
+    ConditionalCustomOuter() = default;
+    ConditionalCustomOuter(const ConditionalCustomOuter&) = default;
+};
+int conditional_default_copy_delegates_custom_child(bool flag) {
+    ConditionalCustomOuter first, second;
+    ConditionalCustomOuter result = flag ? first : second;
+    return result.child.value;
+}
+
 struct CustomCopy {
     int value;
     CustomCopy() = default;

@@ -49,6 +49,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         llvm::DenseMap<const ValueDecl*, std::pair<unsigned, unsigned>> slots;
         llvm::DenseSet<const Stmt*> diagnosed;
         llvm::DenseSet<const Expr*> branch_reads;
+        struct CopyRead {
+            bool move;
+            bool assignment;
+        };
+        llvm::DenseMap<const Expr*, CopyRead> copy_branch_reads;
         llvm::DenseSet<const VarDecl*> unstable;
         unsigned objects = 0;
         static constexpr unsigned object_limit = 16384;
@@ -266,6 +271,28 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             return nullptr;
         }
 
+        static bool potentially_throwing_tail(const CFGBlock* block) {
+            if (block->empty()) return false;
+            const auto item = block->back().getAs<CFGStmt>();
+            if (!item) return false;
+            const auto* expr = dyn_cast<Expr>(item->getStmt());
+            if (!expr) return false;
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr))
+                expr = cleanups->getSubExpr()->IgnoreParenImpCasts();
+            if (const auto* call = dyn_cast<CallExpr>(expr)) {
+                const auto* callee = call->getDirectCallee();
+                if (!callee) return true;
+                const auto spec = callee->getExceptionSpecType();
+                return spec != EST_BasicNoexcept && spec != EST_NoexceptTrue;
+            }
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+                const auto spec = ctor->getConstructor()->getExceptionSpecType();
+                return spec != EST_BasicNoexcept && spec != EST_NoexceptTrue;
+            }
+            return false;
+        }
+
         void transfer(const CFGBlock* block, llvm::BitVector& facts, bool diagnose) {
             for (const auto& element : *block) {
                 if (auto item = element.getAs<CFGInitializer>()) {
@@ -279,8 +306,12 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 auto item = element.getAs<CFGStmt>();
                 if (!item) continue;
                 const auto* stmt = item->getStmt();
-                if (const auto* expr = dyn_cast<Expr>(stmt); expr && branch_reads.contains(expr))
-                    read(facts, expr, diagnose);
+                if (const auto* expr = dyn_cast<Expr>(stmt)) {
+                    if (branch_reads.contains(expr)) read(facts, expr, diagnose);
+                    if (const auto it = copy_branch_reads.find(expr); it != copy_branch_reads.end())
+                        read_defaulted_copy(facts, expr, diagnose, it->second.move,
+                                            it->second.assignment);
+                }
                 if (const auto* decl = dyn_cast<DeclStmt>(stmt)) {
                     for (const auto* d : decl->decls())
                         if (const auto* v = dyn_cast<VarDecl>(d))
@@ -331,10 +362,36 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             }
         }
 
+        void collect_copy_read(const Expr* expr, bool move, bool assignment, bool arm = false) {
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* materialized = dyn_cast<MaterializeTemporaryExpr>(expr)) {
+                collect_copy_read(materialized->getSubExpr(), move, assignment, arm);
+            } else if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+                collect_copy_read(cond->getTrueExpr(), move, assignment, true);
+                collect_copy_read(cond->getFalseExpr(), move, assignment, true);
+            } else if (const auto* op = dyn_cast<BinaryOperator>(expr);
+                       op && op->getOpcode() == BO_Comma) {
+                collect_copy_read(op->getRHS(), move, assignment, arm);
+            } else if (arm) {
+                copy_branch_reads[expr] = {move, assignment};
+            }
+        }
+
         void collect(const Stmt* stmt) {
             if (const auto* cast = dyn_cast<ImplicitCastExpr>(stmt);
                 cast && cast->getCastKind() == CK_LValueToRValue)
                 collect_read(cast->getSubExpr());
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(stmt)) {
+                const auto* c = ctor->getConstructor();
+                if (c->isCopyOrMoveConstructor() && c->isDefaulted() && ctor->getNumArgs())
+                    collect_copy_read(ctor->getArg(0), c->isMoveConstructor(), false);
+            }
+            if (const auto* call = dyn_cast<CXXOperatorCallExpr>(stmt)) {
+                const auto* method = dyn_cast_or_null<CXXMethodDecl>(call->getDirectCallee());
+                if (call->getOperator() == OO_Equal && call->getNumArgs() == 2 && method &&
+                    method->isDefaulted())
+                    collect_copy_read(call->getArg(1), method->isMoveAssignmentOperator(), true);
+            }
             if (const auto* op = dyn_cast<BinaryOperator>(stmt); op && op->isCompoundAssignmentOp())
                 collect_read(op->getLHS());
             if (const auto* op = dyn_cast<UnaryOperator>(stmt); op && op->isIncrementDecrementOp())
@@ -377,14 +434,19 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 work.pop_front();
                 auto facts = incoming.at(block);
                 transfer(block, facts, false);
+                unsigned edge_index = 0;
                 for (const auto& edge : block->succs()) {
+                    // CFG exception edges follow the normal continuation; preserve edge 0.
+                    const unsigned current_edge = edge_index++;
                     const auto* next = edge.getReachableBlock();
                     if (!next) continue;
                     if (next == &cfg.getExit() &&
                         (block->hasNoReturnElement() ||
                          (!block->empty() && block->back().getAs<CFGStmt>() &&
-                          isa<CXXThrowExpr>(block->back().castAs<CFGStmt>().getStmt()))))
+                          isa<CXXThrowExpr>(block->back().castAs<CFGStmt>().getStmt())) ||
+                         (potentially_throwing_tail(block) && current_edge > 0))) {
                         continue;
+                    }
                     auto [it, fresh] = incoming.try_emplace(next, facts);
                     if (!fresh) {
                         auto joined = it->second;
@@ -425,6 +487,7 @@ public:
         options.setAllAlwaysAdd();
         options.AddInitializers = true;
         options.AddCXXDefaultInitExprInCtors = true;
+        options.AddEHEdges = true;
         auto graph = CFG::buildCFG(fn, fn->getBody(), &context, options);
         Analysis check{*this, fn};
         if (!graph || graph->getNumBlockIDs() > 4096)

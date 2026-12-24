@@ -2845,7 +2845,57 @@ int unevaluated_builtin_dmi_test() {
     UnevaluatedBuiltinDmiHolder value{};
     return value.first;
 }
+struct AddressTerminationDmiHolder {
+    int* pointer = &(dmi_call_termination_stop(), later);
+    int second = later;
+    int later;
+};
+int address_termination_dmi_test() {
+    AddressTerminationDmiHolder value{};
+    return value.pointer != nullptr;
+}
 struct ConditionalPointerWrite { int x; };
+struct ArithmeticTerminationHolder {
+    int first = 1 + (throw 1, 0);
+    int second = later;
+    int later = 1;
+};
+int arithmetic_termination_test() {
+    try { ArithmeticTerminationHolder value{}; }
+    catch (...) { return 1; }
+    return 1;
+}
+struct DeleteDmiThrowObject { ~DeleteDmiThrowObject() noexcept(false); };
+struct DeleteDmiThrowHolder {
+    DeleteDmiThrowObject* pointer;
+    int first = (delete pointer, 0);
+};
+int delete_dmi_throw_test(DeleteDmiThrowObject* pointer) {
+    int x;
+    try { DeleteDmiThrowHolder value{pointer}; x = 1; }
+    catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+struct DeleteDmiNoexceptObject { ~DeleteDmiNoexceptObject() noexcept; };
+struct DeleteDmiNoexceptHolder {
+    DeleteDmiNoexceptObject* pointer;
+    int first = (delete pointer, 0);
+};
+int delete_dmi_noexcept_test(DeleteDmiNoexceptObject* pointer) {
+    int x;
+    try { DeleteDmiNoexceptHolder value{pointer}; x = 1; }
+    catch (...) {}
+    return x;
+}
+struct DeleteDmiNullHolder {
+    DeleteDmiThrowObject* pointer = nullptr;
+    int first = (delete pointer, 0);
+};
+int delete_dmi_null_test() {
+    DeleteDmiNullHolder value{};
+    return value.first;
+}
 int conditional_pointer_write_same(bool b) {
     ConditionalPointerWrite value;
     auto* p = &value;

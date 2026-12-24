@@ -514,6 +514,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 return cannot_complete_normally(default_arg->getExpr());
             if (const auto* temporary = dyn_cast<CXXBindTemporaryExpr>(expr))
                 return cannot_complete_normally(temporary->getSubExpr());
+            if (const auto* unary = dyn_cast<UnaryOperator>(expr))
+                return cannot_complete_normally(unary->getSubExpr());
+            if (const auto* deletion = dyn_cast<CXXDeleteExpr>(expr))
+                return cannot_complete_normally(deletion->getArgument());
             if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
                 for (const auto* arg : ctor->arguments())
                     if (cannot_complete_normally(arg)) return true;
@@ -553,6 +557,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return false;
                     return cannot_complete_normally(binary->getRHS());
                 }
+                return cannot_complete_normally(binary->getLHS()) ||
+                       cannot_complete_normally(binary->getRHS());
             }
             if (const auto* conditional = dyn_cast<ConditionalOperator>(expr)) {
                 if (cannot_complete_normally(conditional->getCond())) return true;
@@ -1286,6 +1292,15 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     eval_member_projection(member, state, {}, eval_member_projection);
                     return;
                 }
+                if (const auto* deletion = dyn_cast<CXXDeleteExpr>(current)) {
+                    const auto* argument = deletion->getArgument();
+                    self(argument, state, true, self);
+                    if (on_throw && !cannot_complete_normally(argument) &&
+                        !known_null_pointer(argument) &&
+                        potentially_throwing_delete(deletion))
+                        on_throw(state);
+                    return;
+                }
                 if (const auto* allocation = dyn_cast<CXXNewExpr>(current)) {
                     for (const auto* arg : allocation->placement_arguments())
                         self(arg, state, true, self);
@@ -1582,6 +1597,34 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             const auto spec = alloc->getExceptionSpecType();
             return spec != EST_BasicNoexcept && spec != EST_NoexceptTrue &&
                    spec != EST_DynamicNone;
+        }
+
+        bool potentially_throwing_delete(const CXXDeleteExpr* expr) const {
+            const auto destroyed = expr->getDestroyedType();
+            if (destroyed.isNull()) return false;
+            const auto* record = destroyed->getAsCXXRecordDecl();
+            if (!record || !record->hasDefinition()) return false;
+            const auto* destructor = record->getDestructor();
+            if (!destructor || destructor->isTrivial()) return false;
+            const auto spec = destructor->getExceptionSpecType();
+            return spec != EST_BasicNoexcept && spec != EST_NoexceptTrue &&
+                   spec != EST_DynamicNone;
+        }
+
+        bool known_null_pointer(const Expr* expr) const {
+            expr = expr ? expr->IgnoreParenImpCasts() : nullptr;
+            if (!expr) return false;
+            if (isa<CXXNullPtrLiteralExpr>(expr)) return true;
+            if (const auto* cast = dyn_cast<CastExpr>(expr);
+                cast && cast->getCastKind() == CK_NullToPointer)
+                return true;
+            if (const auto* literal = dyn_cast<IntegerLiteral>(expr))
+                return literal->getValue() == 0;
+            Expr::EvalResult result;
+            if (expr->EvaluateAsRValue(result, visitor.context) && result.Val.isLValue() &&
+                result.Val.isNullPointer())
+                return true;
+            return false;
         }
 
         bool potentially_throwing_dtor(const CFGImplicitDtor& dtor) const {

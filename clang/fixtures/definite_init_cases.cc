@@ -3532,6 +3532,43 @@ struct TrackedPositiveArrayHolder {
     unsigned count;
     TrackedPositiveArrayElement* items = new TrackedPositiveArrayElement[1];
 };
+struct TrackedTemporaryPair {
+    int a;
+    int b;
+};
+struct TrackedTemporaryInitializerList {
+    int first = (TrackedTemporaryPair{(throw 1, 0), later}, 0);
+    int second = later;
+    int later = 1;
+};
+struct TrackedTemporaryParenInitializer {
+    int first = (TrackedTemporaryPair((throw 1, 0), later), 0);
+    int second = later;
+    int later = 1;
+};
+struct TrackedTemporaryReachableInitializer {
+    // expected-warning@+1 {{read before definite initialization of 'reachable.later'}}
+    int first = (TrackedTemporaryPair{0, later}, 0);
+    // expected-warning@+1 {{read before definite initialization of 'reachable.later'}}
+    int second = later;
+    int later = 1;
+};
+struct TrackedProjectedConditionalRead {
+    bool flag;
+    TrackedTemporaryPair p{};
+    int first = (flag ? (throw 1, p) : (later = 1, p)).a;
+    int second = later;
+    int later;
+};
+struct TrackedProjectionThrowArm {
+    ~TrackedProjectionThrowArm() noexcept(false);
+};
+[[noreturn]] void tracked_projection_stop() noexcept;
+struct TrackedProjectionCatchRead {
+    bool flag;
+    TrackedTemporaryPair p{};
+    int first = (flag ? (TrackedProjectionThrowArm{}, tracked_projection_stop(), p) : p).a;
+};
 int tracked_positive_array_nullable_case(unsigned count) {
     int x;
     try {
@@ -3573,6 +3610,28 @@ void tracked_array_and_subscript_termination_cases(unsigned count) {
     } catch (...) {}
     TrackedOrdinarySubscript ordinary{};
     (void)ordinary;
+}
+int tracked_temporary_and_projection_cases(bool flag) {
+    try {
+        TrackedTemporaryInitializerList temporary{};
+        (void)temporary;
+    } catch (...) {}
+    try {
+        TrackedTemporaryParenInitializer temporary_paren{};
+        (void)temporary_paren;
+    } catch (...) {}
+    TrackedTemporaryReachableInitializer reachable{};
+    (void)reachable;
+    try {
+        TrackedProjectedConditionalRead projected_dynamic{flag};
+        (void)projected_dynamic;
+    } catch (...) {}
+    int x;
+    try {
+        TrackedProjectionCatchRead projection{flag};
+        x = 1;
+    } catch (...) {}
+    return x;
 }
 int tracked_pending_assignment_handler(bool flag) {
     int x;

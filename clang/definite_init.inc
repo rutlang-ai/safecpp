@@ -1163,20 +1163,44 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return;
                     }
                     if (const auto* conditional = dyn_cast<ConditionalOperator>(target)) {
+                        const bool pending_before = pending_temporary_cleanup;
                         self(conditional->getCond(), target_facts, true, self);
+                        if (cannot_complete_normally(conditional->getCond())) return;
+                        const bool pending_condition = pending_temporary_cleanup;
                         bool condition;
                         if (conditional->getCond()->EvaluateAsBooleanCondition(condition,
                                                                               visitor.context)) {
+                            pending_temporary_cleanup = pending_condition;
                             recurse(condition ? conditional->getTrueExpr()
                                               : conditional->getFalseExpr(),
                                      target_facts, suffix, recurse);
                         } else {
                             auto on_true = target_facts;
                             auto on_false = target_facts;
+                            pending_temporary_cleanup = pending_condition;
                             recurse(conditional->getTrueExpr(), on_true, suffix, recurse);
+                            const bool pending_true = pending_temporary_cleanup;
+                            pending_temporary_cleanup = pending_condition;
                             recurse(conditional->getFalseExpr(), on_false, suffix, recurse);
-                            on_true &= on_false;
-                            target_facts = std::move(on_true);
+                            const bool pending_false = pending_temporary_cleanup;
+                            const bool true_terminates =
+                                cannot_complete_normally(conditional->getTrueExpr());
+                            const bool false_terminates =
+                                cannot_complete_normally(conditional->getFalseExpr());
+                            if (true_terminates && false_terminates) {
+                                target_facts.reset();
+                                pending_temporary_cleanup = pending_before;
+                            } else if (true_terminates) {
+                                target_facts = std::move(on_false);
+                                pending_temporary_cleanup = pending_false;
+                            } else if (false_terminates) {
+                                target_facts = std::move(on_true);
+                                pending_temporary_cleanup = pending_true;
+                            } else {
+                                on_true &= on_false;
+                                target_facts = std::move(on_true);
+                                pending_temporary_cleanup = pending_true || pending_false;
+                            }
                         }
                         return;
                     }
@@ -1366,6 +1390,15 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                              aggregate_base.fields.back() != expr->getField()))
                             aggregate_base.fields.push_back(expr->getField());
                         eval_aggregate(current, aggregate_base, state, eval_aggregate);
+                        return;
+                    }
+                    if (isa<InitListExpr>(current) || isa<CXXParenListInitExpr>(current)) {
+                        for (const auto* child : current->children()) {
+                            const auto* child_expr = dyn_cast_or_null<Expr>(child);
+                            if (!child_expr) continue;
+                            self(child_expr, state, true, self);
+                            if (cannot_complete_normally(child_expr)) break;
+                        }
                         return;
                     }
                 }

@@ -67,6 +67,28 @@ void fields(Byte tag) {
     emit(zero.payload, 2);
 }
 
+#if defined(__unix__) || defined(__APPLE__)
+void aggregate_short_read(int fd) {
+    Message message{};
+    std::span payload{message.payload};
+    auto n = ::read(fd, message.payload, sizeof message.payload);
+    if (n < 0) return;
+    emit(message.head, sizeof message.head);
+    // expected-warning@+1 {{read of byte range not initialized}}
+    emit(payload.data(), payload.size());
+}
+
+struct RuntimeMessage {
+    SAFECPP_TRACK_INIT Byte payload[2];
+    int sequence;
+};
+
+void aggregate_runtime(int sequence) {
+    RuntimeMessage message{{1, 2}, sequence};
+    emit(message.payload, 2);
+}
+#endif
+
 void scalars(bool flag, Byte tag) {
     Byte source;
     if (flag) source = tag;

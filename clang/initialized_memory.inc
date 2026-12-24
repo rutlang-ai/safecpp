@@ -953,7 +953,15 @@ class InitializedMemoryCheck {
                 context.getSourceManager().isInSystemHeader(record->getLocation()))
                 return;
             unsigned offset = 0;
+            unsigned field_index = 0;
+            const auto* aggregate = dyn_cast_or_null<InitListExpr>(init);
+            const bool aligned_initializers = aggregate && !aggregate->hasDesignatedInit();
             for (const auto* field : record->getDefinition()->fields()) {
+                const auto* field_init =
+                    aligned_initializers && field_index < aggregate->getNumInits()
+                        ? aggregate->getInit(field_index)
+                        : nullptr;
+                ++field_index;
                 if (!tracked(field)) continue;
                 const unsigned capacity = capacity_of(field->getType());
                 if (!capacity || capacity > max_capacity - offset || record->isUnion() ||
@@ -966,8 +974,9 @@ class InitializedMemoryCheck {
                 members[{array, field}] = {offset, capacity, array};
                 records.insert(array);
                 entry.initialized.try_emplace(array);
-                if (isa_and_nonnull<InitListExpr>(init) &&
-                    init->isConstantInitializer(context, false))
+                if (aggregate && aggregate->isConstantInitializer(context, false))
+                    initial[array].insert(offset, offset + capacity);
+                else if (field_init && field_init->isConstantInitializer(context, false))
                     initial[array].insert(offset, offset + capacity);
                 offset += capacity;
             }

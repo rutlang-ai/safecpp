@@ -87,6 +87,12 @@ if(SAFECPP_BUILD_TESTS)
                 )
             endforeach()
         endif()
+        add_test(NAME test_safecpp_initialized_memory_codegen
+            COMMAND ${CMAKE_COMMAND}
+                -DCOMPILER=${CMAKE_CXX_COMPILER}
+                -DINCLUDE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/include
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_initialized_memory_codegen.cmake
+        )
         add_test(NAME test_safecpp_linear_compile_fail
             COMMAND ${CMAKE_COMMAND}
                 -DCOMPILER=${CMAKE_CXX_COMPILER}

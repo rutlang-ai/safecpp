@@ -141,6 +141,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         Path pointee(const Expr* e, unsigned depth) const {
             if (depth > 64) return {};
             e = e->IgnoreParenImpCasts();
+            if (const auto* opaque = dyn_cast<OpaqueValueExpr>(e))
+                return pointee(opaque->getSourceExpr(), depth + 1);
             if (isa<CXXThisExpr>(e)) return {fn, {}};
             if (const auto* op = dyn_cast<UnaryOperator>(e); op && op->getOpcode() == UO_AddrOf)
                 return location(op->getSubExpr(), depth + 1);
@@ -239,6 +241,16 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 choose && !choose->isConditionDependent()) {
                 visit_projected_lvalue_targets_impl(facts, choose->getChosenSubExpr(), suffix,
                                                     leaf);
+                return;
+            }
+            if (const auto* unary = dyn_cast<UnaryOperator>(expr);
+                unary && unary->getOpcode() == UO_Deref) {
+                visit_lvalue_targets(
+                    facts, unary->getSubExpr(), [&](llvm::BitVector& state, const Expr* arm) {
+                        auto path = pointee(arm, 0);
+                        path.fields.append(suffix.begin(), suffix.end());
+                        leaf(state, path, expr);
+                    });
                 return;
             }
             if (const auto* conditional = dyn_cast<ConditionalOperator>(expr)) {
@@ -1083,6 +1095,19 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     eval_member_projection(member, state, {}, eval_member_projection);
                     return;
                 }
+                if (const auto* allocation = dyn_cast<CXXNewExpr>(current)) {
+                    for (const auto* arg : allocation->placement_arguments())
+                        self(arg, state, true, self);
+                    if (const auto size = allocation->getArraySize())
+                        self(*size, state, true, self);
+                    if (on_throw && potentially_throwing_new(allocation)) on_throw(state);
+                    const auto before_initializer = state;
+                    if (const auto* init = allocation->getInitializer()) {
+                        self(init, state, true, self);
+                        if (allocation->shouldNullCheckAllocation()) state &= before_initializer;
+                    }
+                    return;
+                }
                 if (const auto* ctor = dyn_cast<CXXConstructExpr>(current)) {
                     const auto* c = ctor->getConstructor();
                     if (c->isCopyOrMoveConstructor() && c->isDefaulted() && ctor->getNumArgs()) {
@@ -1336,6 +1361,14 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                    spec != EST_DynamicNone;
         }
 
+        bool potentially_throwing_new(const CXXNewExpr* expr) const {
+            const auto* alloc = expr->getOperatorNew();
+            if (!alloc) return true;
+            const auto spec = alloc->getExceptionSpecType();
+            return spec != EST_BasicNoexcept && spec != EST_NoexceptTrue &&
+                   spec != EST_DynamicNone;
+        }
+
         bool potentially_throwing_dtor(const CFGImplicitDtor& dtor) const {
             const auto* destructor = dtor.getDestructorDecl(visitor.context);
             if (!destructor) return true;
@@ -1520,6 +1553,28 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 collect_read(choose->getChosenSubExpr(), arm, suffix);
                 return;
             }
+            if (const auto* unary = dyn_cast<UnaryOperator>(expr);
+                unary && unary->getOpcode() == UO_Deref) {
+                const auto* base = unary->getSubExpr()->IgnoreParenImpCasts();
+                if (const auto* cond = dyn_cast<ConditionalOperator>(base)) {
+                    pointer_read_arms.insert(cond->getTrueExpr());
+                    pointer_read_arms.insert(cond->getFalseExpr());
+                    collect_read(cond->getTrueExpr(), true, suffix);
+                    collect_read(cond->getFalseExpr(), true, suffix);
+                } else if (const auto* cond = dyn_cast<BinaryConditionalOperator>(base)) {
+                    pointer_read_arms.insert(cond->getCommon());
+                    pointer_read_arms.insert(cond->getFalseExpr());
+                    collect_read(cond->getCommon(), true, suffix);
+                    collect_read(cond->getFalseExpr(), true, suffix);
+                } else {
+                    if (arm) {
+                        pointer_read_arms.insert(unary->getSubExpr());
+                        branch_reads[unary->getSubExpr()] = {suffix.begin(), suffix.end()};
+                    }
+                    collect_read(unary->getSubExpr(), arm, suffix);
+                }
+                return;
+            }
             if (const auto* member = dyn_cast<MemberExpr>(expr)) {
                 if (const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl())) {
                     if (member->isArrow()) {
@@ -1533,7 +1588,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             collect_read(cond->getFalseExpr(), true, next);
                         } else if (const auto* cond =
                                        dyn_cast<BinaryConditionalOperator>(base)) {
+                            pointer_read_arms.insert(cond->getCommon());
                             pointer_read_arms.insert(cond->getFalseExpr());
+                            collect_read(cond->getCommon(), true, next);
                             collect_read(cond->getFalseExpr(), true, next);
                         } else if (arm) {
                             branch_reads[expr] = {suffix.begin(), suffix.end()};
@@ -1550,6 +1607,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 collect_read(cond->getTrueExpr(), true, suffix);
                 collect_read(cond->getFalseExpr(), true, suffix);
             } else if (const auto* cond = dyn_cast<BinaryConditionalOperator>(expr)) {
+                collect_read(cond->getCommon(), true, suffix);
                 collect_read(cond->getFalseExpr(), true, suffix);
             } else if (const auto* op = dyn_cast<BinaryOperator>(expr);
                        op && op->getOpcode() == BO_Comma) {
@@ -1572,6 +1630,30 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 collect_copy_read(choose->getChosenSubExpr(), move, assignment, arm, suffix);
                 return;
             }
+            if (const auto* unary = dyn_cast<UnaryOperator>(expr);
+                unary && unary->getOpcode() == UO_Deref) {
+                const auto* base = unary->getSubExpr()->IgnoreParenImpCasts();
+                if (const auto* cond = dyn_cast<ConditionalOperator>(base)) {
+                    pointer_read_arms.insert(cond->getTrueExpr());
+                    pointer_read_arms.insert(cond->getFalseExpr());
+                    collect_copy_read(cond->getTrueExpr(), move, assignment, true, suffix);
+                    collect_copy_read(cond->getFalseExpr(), move, assignment, true, suffix);
+                } else if (const auto* cond = dyn_cast<BinaryConditionalOperator>(base)) {
+                    pointer_read_arms.insert(cond->getCommon());
+                    pointer_read_arms.insert(cond->getFalseExpr());
+                    collect_copy_read(cond->getCommon(), move, assignment, true, suffix);
+                    collect_copy_read(cond->getFalseExpr(), move, assignment, true, suffix);
+                } else {
+                    if (arm) {
+                        pointer_read_arms.insert(unary->getSubExpr());
+                        copy_branch_reads[unary->getSubExpr()] = {
+                            move, assignment,
+                            llvm::SmallVector<const FieldDecl*, 4>(suffix)};
+                    }
+                    collect_copy_read(unary->getSubExpr(), move, assignment, arm, suffix);
+                }
+                return;
+            }
             if (const auto* materialized = dyn_cast<MaterializeTemporaryExpr>(expr)) {
                 collect_copy_read(materialized->getSubExpr(), move, assignment, arm, suffix);
             } else if (const auto* member = dyn_cast<MemberExpr>(expr)) {
@@ -1587,7 +1669,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             collect_copy_read(cond->getFalseExpr(), move, assignment, true, next);
                         } else if (const auto* cond =
                                        dyn_cast<BinaryConditionalOperator>(base)) {
+                            pointer_read_arms.insert(cond->getCommon());
                             pointer_read_arms.insert(cond->getFalseExpr());
+                            collect_copy_read(cond->getCommon(), move, assignment, true, next);
                             collect_copy_read(cond->getFalseExpr(), move, assignment, true, next);
                         } else if (arm) {
                             copy_branch_reads[expr] = {move, assignment,

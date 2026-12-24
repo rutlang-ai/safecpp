@@ -2639,6 +2639,94 @@ int dtor_noreturn_throw_test() {
     }
     return 1;
 }
+struct NewDmiThrowHolder { int* p = new int(0); };
+int new_dmi_throw_test() {
+    int x;
+    try { NewDmiThrowHolder value{}; x = 1; delete value.p; }
+    catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+struct NoexceptNewObject {
+    static void* operator new(unsigned long) noexcept;
+};
+struct NewDmiNoexceptHolder { NoexceptNewObject* p = new NoexceptNewObject; };
+int new_dmi_noexcept_test() {
+    int x;
+    try { NewDmiNoexceptHolder value{}; x = 1; }
+    catch (...) {}
+    return x;
+}
+int conditional_deref_scalar(bool b) {
+    int first, second;
+    auto* p = &first;
+    auto* q = &second;
+    // expected-warning@+2 {{read before definite initialization of 'first'}}
+    // expected-warning@+1 {{read before definite initialization of 'second'}}
+    return *(b ? p : q);
+}
+int conditional_deref_expression(bool b) {
+    int first, second;
+    auto* p = &first;
+    auto* q = &second;
+    // expected-warning@+2 {{read before definite initialization of 'first'}}
+    // expected-warning@+1 {{read before definite initialization of 'second'}}
+    return b ? *p : *q;
+}
+struct ConditionalDerefValue { int value; };
+ConditionalDerefValue conditional_deref_copy(bool b) {
+    ConditionalDerefValue first, second;
+    auto* p = &first;
+    auto* q = &second;
+    // expected-warning@+2 {{read before definite initialization of 'first.value'}}
+    // expected-warning@+1 {{read before definite initialization of 'second.value'}}
+    return b ? *p : *q;
+}
+struct ConditionalDerefPair { int first, second; };
+int conditional_deref_projected(bool b) {
+    ConditionalDerefPair first, second;
+    auto* p = &first;
+    auto* q = &second;
+    // expected-warning@+2 {{read before definite initialization of 'first.first'}}
+    // expected-warning@+1 {{read before definite initialization of 'second.first'}}
+    return (*(b ? p : q)).first;
+}
+int conditional_deref_assignment(bool b) {
+    ConditionalDerefPair first, second;
+    auto* p = &first;
+    auto* q = &second;
+    *(b ? p : q) = ConditionalDerefPair{};
+    // expected-warning@+1 {{read before definite initialization of 'first.second'}}
+    return first.second;
+}
+struct NullableNewDmiObject {
+    static void* operator new(__SIZE_TYPE__) noexcept;
+    NullableNewDmiObject(int) noexcept;
+};
+struct NullableNewDmiHolder {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int n = ((void)new NullableNewDmiObject(later = 1), later);
+    int later;
+};
+int nullable_new_dmi_test() {
+    NullableNewDmiHolder value{};
+    return value.later;
+}
+struct ThrowingNewDmiObject {
+    static void* operator new(__SIZE_TYPE__);
+    ThrowingNewDmiObject(int) noexcept;
+};
+struct ThrowingNewDmiHolder {
+    int n = ((void)new ThrowingNewDmiObject(later = 1), later);
+    int later;
+};
+int throwing_new_dmi_test() {
+    int x;
+    try { ThrowingNewDmiHolder value{}; x = 1; }
+    catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
 struct ConditionalPointerWrite { int x; };
 int conditional_pointer_write_same(bool b) {
     ConditionalPointerWrite value;

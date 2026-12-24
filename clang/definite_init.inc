@@ -578,6 +578,22 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             }
         }
 
+        enum class InitExecution { Never, Maybe, Always };
+
+        InitExecution init_execution(const CXXNewExpr* allocation, const Expr* init) const {
+            if (!init) return InitExecution::Never;
+            if (const auto* list = dyn_cast<InitListExpr>(init))
+                if (list->getNumInits()) return InitExecution::Always;
+            if (const auto* list = dyn_cast<CXXParenListInitExpr>(init))
+                if (!list->getUserSpecifiedInitExprs().empty()) return InitExecution::Always;
+            const auto size = allocation->getArraySize();
+            if (!size) return InitExecution::Always;
+            Expr::EvalResult result;
+            if (!(*size)->EvaluateAsRValue(result, visitor.context) || !result.Val.isInt())
+                return InitExecution::Maybe;
+            return result.Val.getInt().isZero() ? InitExecution::Never : InitExecution::Always;
+        }
+
         bool cannot_complete_normally(const Expr* expr) const {
             expr = expr ? expr->IgnoreParenImpCasts() : nullptr;
             if (!expr) return false;
@@ -609,6 +625,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 return cannot_complete_normally(member->getBase());
             if (const auto* deletion = dyn_cast<CXXDeleteExpr>(expr))
                 return cannot_complete_normally(deletion->getArgument());
+            if (const auto* subscript = dyn_cast<ArraySubscriptExpr>(expr)) {
+                if (cannot_complete_normally(subscript->getLHS())) return true;
+                return cannot_complete_normally(subscript->getRHS());
+            }
             if (const auto* allocation = dyn_cast<CXXNewExpr>(expr)) {
                 for (const auto* arg : allocation->placement_arguments())
                     if (cannot_complete_normally(arg)) return true;
@@ -618,6 +638,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     return true;
                 const auto* init = allocation->getInitializer();
                 return init && !allocation->shouldNullCheckAllocation() &&
+                       init_execution(allocation, init) == InitExecution::Always &&
                        cannot_complete_normally(init);
             }
             if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
@@ -1505,6 +1526,13 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return;
                     }
                 }
+                if (const auto* subscript = dyn_cast<ArraySubscriptExpr>(current)) {
+                    self(subscript->getLHS(), state, true, self);
+                    if (cannot_complete_normally(subscript->getLHS())) return;
+                    self(subscript->getRHS(), state, true, self);
+                    if (cannot_complete_normally(subscript->getRHS())) return;
+                    return;
+                }
                 if (const auto* member = dyn_cast<MemberExpr>(current); need_value && member) {
                     eval_member_projection(member, state, {}, eval_member_projection);
                     return;
@@ -1530,13 +1558,27 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     if (on_throw && potentially_throwing_new(allocation)) on_throw(state);
                     if (const auto* alloc = allocation->getOperatorNew(); alloc && alloc->isNoReturn())
                         return;
-                    const auto before_initializer = state;
+                    const bool pending_before_initializer = pending_temporary_cleanup;
                     if (const auto* init = allocation->getInitializer()) {
-                        self(init, state, true, self);
-                        if (!allocation->shouldNullCheckAllocation() &&
-                            cannot_complete_normally(init))
-                            return;
-                        if (allocation->shouldNullCheckAllocation()) state &= before_initializer;
+                        const auto execution = init_execution(allocation, init);
+                        if (execution != InitExecution::Never) {
+                            auto initialized = state;
+                            self(init, initialized, true, self);
+                            const bool pending_initialized = pending_temporary_cleanup;
+                            const bool init_terminates = cannot_complete_normally(init);
+                            if (execution == InitExecution::Always &&
+                                !allocation->shouldNullCheckAllocation()) {
+                                state = std::move(initialized);
+                                if (init_terminates) return;
+                                pending_temporary_cleanup = pending_initialized;
+                            } else if (init_terminates) {
+                                pending_temporary_cleanup = pending_before_initializer;
+                            } else {
+                                state &= initialized;
+                                pending_temporary_cleanup = pending_before_initializer ||
+                                                            pending_initialized;
+                            }
+                        }
                     }
                     return;
                 }

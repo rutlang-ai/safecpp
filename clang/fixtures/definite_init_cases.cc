@@ -3461,6 +3461,119 @@ ConditionalDerefValue tracked_nested_gnu_copy_read(bool flag) {
     // expected-warning@+1 {{read before definite initialization of 'x.value'}}
     return *(flag ? (p ?: q) : &y);
 }
+struct TrackedArrayThrowingDefault {
+    TrackedArrayThrowingDefault(int = (throw 1, 0)) {}
+};
+struct TrackedZeroArrayDefault {
+    TrackedArrayThrowingDefault* items = new TrackedArrayThrowingDefault[0];
+    // expected-warning@+1 {{read before definite initialization of 'zero.later'}}
+    int second = later;
+    int later = 1;
+};
+struct TrackedDynamicArrayDefault {
+    unsigned count;
+    TrackedArrayThrowingDefault* items = new TrackedArrayThrowingDefault[count];
+    // expected-warning@+1 {{read before definite initialization of 'dynamic.later'}}
+    int second = later;
+    int later = 1;
+};
+struct TrackedPositiveArrayDefault {
+    TrackedArrayThrowingDefault* items = new TrackedArrayThrowingDefault[1];
+    int second = later;
+    int later = 1;
+};
+struct TrackedExplicitArrayInitializer {
+    unsigned count;
+    int* items = new int[count]{(throw 1, 0)};
+    int second = later;
+    int later = 1;
+};
+struct TrackedSubscriptIndexThrow {
+    int first = (&later)[(throw 1, 0)];
+    int second = later;
+    int later = 1;
+};
+struct TrackedSubscriptBaseThrow {
+    int first = (throw 1, &later)[later];
+    int second = later;
+    int later = 1;
+};
+struct TrackedSubscriptReversedThrow {
+    int* ptr;
+    int first = (throw 1, 0)[ptr];
+    int second = later;
+    int later = 1;
+};
+struct TrackedOrdinarySubscript {
+    int* ptr;
+    int first = ptr[0];
+    // expected-warning@+1 {{read before definite initialization of 'ordinary.later'}}
+    int second = later;
+    int later = 1;
+};
+struct TrackedConditionalArrayInitializer {
+    unsigned count;
+    bool flag;
+    int* items = new int[count]{flag ? throw 1 : 1};
+    // expected-warning@+1 {{read before definite initialization of 'conditional.later'}}
+    int second = later;
+    int later = 1;
+};
+struct TrackedPositiveArrayTemporary {
+    ~TrackedPositiveArrayTemporary() noexcept(false);
+};
+[[noreturn]] int tracked_positive_array_stop() noexcept;
+struct TrackedPositiveArrayElement {
+    static void* operator new[](unsigned long) noexcept;
+    TrackedPositiveArrayElement(
+        int = (TrackedPositiveArrayTemporary{}, tracked_positive_array_stop())) noexcept;
+};
+struct TrackedPositiveArrayHolder {
+    unsigned count;
+    TrackedPositiveArrayElement* items = new TrackedPositiveArrayElement[1];
+};
+int tracked_positive_array_nullable_case(unsigned count) {
+    int x;
+    try {
+        TrackedPositiveArrayHolder holder{count};
+        x = 1;
+    } catch (...) {}
+    return x;
+}
+void tracked_array_and_subscript_termination_cases(unsigned count) {
+    try {
+        TrackedZeroArrayDefault zero{};
+        (void)zero;
+    } catch (...) {}
+    try {
+        TrackedDynamicArrayDefault dynamic{count};
+        (void)dynamic;
+    } catch (...) {}
+    try {
+        TrackedPositiveArrayDefault positive{};
+        (void)positive;
+    } catch (...) {}
+    try {
+        TrackedExplicitArrayInitializer explicit_initializer{0};
+        (void)explicit_initializer;
+    } catch (...) {}
+    TrackedConditionalArrayInitializer conditional{count, true};
+    (void)conditional;
+    try {
+        TrackedSubscriptIndexThrow index{};
+        (void)index;
+    } catch (...) {}
+    try {
+        TrackedSubscriptBaseThrow base{};
+        (void)base;
+    } catch (...) {}
+    try {
+        TrackedSubscriptReversedThrow reversed{};
+        (void)reversed;
+    } catch (...) {}
+    TrackedOrdinarySubscript ordinary{};
+    (void)ordinary;
+}
 int tracked_pending_assignment_handler(bool flag) {
     int x;
     try {

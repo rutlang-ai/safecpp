@@ -311,4 +311,57 @@ auto leak_capture(const Guard& guard) {
     return [p = &*guard] { return *p; };
 }
 char copy_guard(const Guard& guard) { return *guard; }
+
+struct PointerReferenceField {
+    const char*& value;
+};
+char tracked_reference_rebind(Store& a, Store& b) {
+    auto p = a.data();
+    PointerReferenceField ref{p};
+    p = b.data();
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *ref.value;
+}
+char tracked_reference_old_owner_clean(Store& a, Store& b) {
+    auto p = a.data();
+    PointerReferenceField ref{p};
+    p = b.data();
+    a.reset();
+    return *ref.value;
+}
+char tracked_reference_copy(Store& a, Store& b) {
+    auto p = a.data();
+    PointerReferenceField ref{p};
+    auto copy = ref;
+    p = b.data();
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *copy.value;
+}
+char tracked_reference_pointer_snapshot(Store& a, Store& b) {
+    auto p = a.data();
+    PointerReferenceField ref{p};
+    p = b.data();
+    auto snapshot = ref.value;
+    p = a.data();
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *snapshot;
+}
+char tracked_reference_field_refresh(Store& a, Store& b) {
+    auto p = a.data();
+    PointerReferenceField ref{p};
+    a.reset();
+    ref.value = b.data();
+    return *p;
+}
+char tracked_reference_field_reassign(Store& a, Store& b) {
+    auto p = a.data();
+    PointerReferenceField ref{p};
+    ref.value = b.data();
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *p;
+}
 } // namespace view_tests

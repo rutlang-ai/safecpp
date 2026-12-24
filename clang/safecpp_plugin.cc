@@ -7164,6 +7164,27 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                     ViewPath path;
                     if (const auto* root = view_location(lhs, path);
                         root && !root->getType()->isReferenceType()) {
+                        if (auto views = state.views.find(root); views != state.views.end()) {
+                            if (auto field = views->second.find(path); field != views->second.end() &&
+                                !field->second.references.empty()) {
+                                const auto references = field->second.references;
+                                std::set<const VarDecl*> targets;
+                                for (const auto& [target, reference_path] : references) {
+                                    if (!target) continue;
+                                    if (!reference_path.empty()) {
+                                        bind_views(target, reference_path, bop->getRHS(), state);
+                                    } else if (auto aliases = state.ptr_ref_targets.find(target);
+                                               aliases != state.ptr_ref_targets.end()) {
+                                        targets.insert(aliases->second.begin(), aliases->second.end());
+                                    } else {
+                                        targets.insert(target);
+                                    }
+                                }
+                                if (!targets.empty())
+                                    rebind_or_merge_targets(targets, bop->getRHS(), bop, state);
+                                return;
+                            }
+                        }
                         bind_views(root, path, bop->getRHS(), state);
                         return;
                     }

@@ -18,6 +18,37 @@ static ViewTree stored_views(const Expr* expr, const CfgState& state) {
     return result;
 }
 
+static void materialize_view_fact(ViewFact& fact, const CfgState& state,
+                                  std::set<ViewLocation>& visiting) {
+    const auto references = fact.references;
+    fact.references.clear();
+    for (const auto& [root, prefix] : references) {
+        auto views = state.views.find(root);
+        if (views != state.views.end()) {
+            for (const auto& [path, nested] : views->second) {
+                if (!under_path(path, prefix) || !visiting.insert({root, path}).second) continue;
+                ViewFact resolved = nested;
+                materialize_view_fact(resolved, state, visiting);
+                fact.merge(resolved);
+            }
+        } else {
+            if (state.dead_aliases.count(root)) fact.dead = true;
+            if (auto aliases = state.aliases.find(root); aliases != state.aliases.end())
+                fact.owners.insert(aliases->second.begin(), aliases->second.end());
+            if (auto aliases = state.owner_aliases.find(root); aliases != state.owner_aliases.end())
+                fact.owners.insert(aliases->second.begin(), aliases->second.end());
+            if (auto targets = state.ptr_ref_targets.find(root);
+                targets != state.ptr_ref_targets.end())
+                for (const auto* target : targets->second) {
+                    if (state.dead_aliases.count(target)) fact.dead = true;
+                    if (auto aliases = state.aliases.find(target);
+                        aliases != state.aliases.end())
+                        fact.owners.insert(aliases->second.begin(), aliases->second.end());
+                }
+        }
+    }
+}
+
 static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned depth = 0) {
     if (!expr || depth > 24) return {};
     expr = strip_wrappers(expr);
@@ -96,13 +127,35 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
                 continue;
             const auto* init = dyn_cast_or_null<Expr>(*child++);
             auto type = field->getType();
+            if (type->isReferenceType()) {
+                ViewPath reference_path;
+                if (const auto* root = view_location(init, reference_path, false)) {
+                    ViewFact deferred;
+                    deferred.references.emplace(root, std::move(reference_path));
+                    result[ViewPath{field}].merge(deferred);
+                    continue;
+                }
+            }
             if (!type->isPointerType() && !type->isReferenceType() && !type->isRecordType())
                 continue;
-            merge_views(result, recurse(init), {field});
+            auto child_views = recurse(init);
+            if (type->isPointerType()) {
+                for (auto& [child_path, child_fact] : child_views) {
+                    std::set<ViewLocation> visiting;
+                    materialize_view_fact(child_fact, state, visiting);
+                }
+            }
+            merge_views(result, child_views, {field});
         }
         return result;
     }
     auto stored = stored_views(expr, state);
+    if (expr->getType()->isPointerType() && isa<MemberExpr>(expr)) {
+        for (auto& [path, fact] : stored) {
+            std::set<ViewLocation> visiting;
+            materialize_view_fact(fact, state, visiting);
+        }
+    }
     if (!stored.empty()) return stored;
     if (expr->getType()->isRecordType() && !isa<CallExpr>(expr)) return {};
     if (!expr->getType()->isPointerType() && !expr->isGLValue()) return {};
@@ -117,7 +170,14 @@ static ViewTree projected_views(const Expr* expr, const CfgState& state) {
         if (const auto* obj = view_receiver(call)) return collect_views(obj, state);
         return {};
     }
-    return stored_views(expr, state);
+    auto stored = stored_views(expr, state);
+    if (expr->getType()->isPointerType() && isa<MemberExpr>(expr)) {
+        for (auto& [path, fact] : stored) {
+            std::set<ViewLocation> visiting;
+            materialize_view_fact(fact, state, visiting);
+        }
+    }
+    return stored;
 }
 
 static void bind_views(const VarDecl* var, const ViewPath& prefix, const Expr* value,

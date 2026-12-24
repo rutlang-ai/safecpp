@@ -4566,5 +4566,49 @@ int unnamed_stop_handler() {
     } catch (...) {}
     return x;
 }
+struct TrackedPointerMemberP {
+    int x;
+};
+struct TrackedPointerMemberDirectThrow {
+    int first = ((throw 1, TrackedPointerMemberP{}).* *(&member));
+    int TrackedPointerMemberP::*member = &TrackedPointerMemberP::x;
+};
+struct TrackedPointerMemberArrowThrow {
+    int first = ((throw 1, static_cast<TrackedPointerMemberP*>(nullptr))->*
+                 *(&member));
+    int TrackedPointerMemberP::*member = &TrackedPointerMemberP::x;
+};
+struct TrackedPointerMemberLive {
+    // expected-warning@+1 {{read before definite initialization of 'live.member'}}
+    int first = (TrackedPointerMemberP{}.* *(&member));
+    int TrackedPointerMemberP::*member = &TrackedPointerMemberP::x;
+};
+struct TrackedPointerMemberArrowLive {
+    // expected-warning@+1 {{read before definite initialization of 'arrow_live.pointer'}}
+    int first = (pointer->* &TrackedPointerMemberP::x);
+    TrackedPointerMemberP* pointer;
+};
+struct TrackedPointerMemberCleanup {
+    // expected-warning@+2 {{read before definite initialization of 'cleanup.member'}}
+    int first = ((TrackedNoReturnTemporaryDestructor{}, TrackedPointerMemberP{}).*
+                 *(&member));
+    int TrackedPointerMemberP::*member = &TrackedPointerMemberP::x;
+};
+void tracked_pointer_member_cases() {
+    try {
+        TrackedPointerMemberDirectThrow direct{};
+        (void)direct;
+    } catch (...) {}
+    try {
+        TrackedPointerMemberArrowThrow arrow{};
+        (void)arrow;
+    } catch (...) {}
+    TrackedPointerMemberLive live{};
+    TrackedPointerMemberArrowLive arrow_live{};
+    TrackedPointerMemberCleanup cleanup{};
+    (void)live;
+    (void)arrow_live;
+    (void)cleanup;
+}
 }  // namespace tracked_temporary_and_assignment
 }  // namespace definite_init

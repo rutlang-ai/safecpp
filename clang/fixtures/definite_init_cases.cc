@@ -3557,6 +3557,31 @@ struct TrackedListConstructorReachable {
     int second = later;
     int later = 1;
 };
+struct TrackedNoReturnNoexcept {
+    [[noreturn]] TrackedNoReturnNoexcept() noexcept;
+};
+struct TrackedNoReturnMayThrow {
+    [[noreturn]] TrackedNoReturnMayThrow();
+};
+struct TrackedNoReturnArgument {
+    [[noreturn]] TrackedNoReturnArgument(int) noexcept;
+};
+struct TrackedNoReturnNoexceptMember {
+    int first = (TrackedNoReturnNoexcept{}, 0);
+    int second = later;
+    int later = 1;
+};
+struct TrackedNoReturnMayThrowMember {
+    int first = (TrackedNoReturnMayThrow{}, 0);
+    int second = later;
+    int later = 1;
+};
+struct TrackedNoReturnArgumentMember {
+    // expected-warning@+1 {{read before definite initialization of 'noreturn_arg.later'}}
+    int first = (TrackedNoReturnArgument{later}, 0);
+    int second = later;
+    int later = 1;
+};
 struct TrackedTemporaryInitializerList {
     int first = (TrackedTemporaryPair{(throw 1, 0), later}, 0);
     int second = later;
@@ -3665,6 +3690,30 @@ int tracked_temporary_and_projection_cases(bool flag) {
         x = 1;
     } catch (...) {}
     return x;
+}
+int tracked_noreturn_noexcept_case() {
+    int x;
+    try {
+        TrackedNoReturnNoexceptMember no_throw{};
+        x = 1;
+    } catch (...) {}
+    return x;
+}
+int tracked_noreturn_may_throw_case() {
+    int x;
+    try {
+        TrackedNoReturnMayThrowMember may_throw{};
+        x = 1;
+    } catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    int first = x;
+    (void)first;
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+void tracked_noreturn_argument_case() {
+    TrackedNoReturnArgumentMember noreturn_arg{};
+    (void)noreturn_arg;
 }
 int tracked_pending_assignment_handler(bool flag) {
     int x;

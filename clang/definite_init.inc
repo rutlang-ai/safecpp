@@ -642,6 +642,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                        cannot_complete_normally(init);
             }
             if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+                if (ctor->getConstructor()->isNoReturn()) return true;
                 for (const auto* arg : ctor->arguments())
                     if (cannot_complete_normally(arg)) return true;
             }

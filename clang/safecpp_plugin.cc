@@ -8,6 +8,7 @@
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/TypeLoc.h"
 #include "clang/Analysis/CFG.h"
+#include "clang/Basic/Builtins.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/FrontendPluginRegistry.h"
 #include "clang/Lex/Lexer.h"
@@ -22,6 +23,7 @@
 #include "llvm/Support/MD5.h"
 #include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/raw_ostream.h"
+#include <algorithm>
 #include <deque>
 #include <map>
 #include <set>
@@ -5056,7 +5058,11 @@ public:
     }
 };
 
+#include "initialized_memory.inc"
+
 class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
+    llvm::DenseSet<const FunctionDecl*> checked_init_functions;
+    llvm::DenseSet<const CXXRecordDecl*> tracked_records;
     ASTContext& context;
     std::string checkout;
     llvm::DenseSet<std::pair<unsigned, unsigned>> reported;
@@ -8114,7 +8120,34 @@ public:
         return true;
     }
 
+    bool VisitFieldDecl(const FieldDecl* field) {
+        if (annotated(field, "safecpp.track_init")) {
+            if (const auto* record = dyn_cast<CXXRecordDecl>(field->getParent()))
+                tracked_records.insert(record->getCanonicalDecl());
+        }
+        return true;
+    }
+
     bool VisitVarDecl(const VarDecl* var) {
+        const auto* record = tracked_records.empty() ? nullptr : var->getType()->getAsCXXRecordDecl();
+        if (isa<ParmVarDecl>(var) && annotated(var, "safecpp.initialized")) {
+            const auto* fn = dyn_cast<FunctionDecl>(var->getDeclContext());
+            if (fn && fn->doesThisDeclarationHaveABody() && !fn->isDependentContext() &&
+                checked_init_functions.insert(fn).second)
+                InitializedMemoryCheck(context, warnings, fn).run();
+        }
+        if (annotated(var, "safecpp.track_init") ||
+            (record && tracked_records.contains(record->getCanonicalDecl()) &&
+             var->hasLocalStorage() && !isa<ParmVarDecl>(var))) {
+            const auto* fn = dyn_cast<FunctionDecl>(var->getDeclContext());
+            if (!fn || !fn->hasBody() || !var->hasLocalStorage() || isa<ParmVarDecl>(var))
+                warnings.report(context,
+                                var->getLocation(),
+                                "SAFECPP_TRACK_INIT requires a local byte array",
+                                context.getSourceManager().getExpansionRange(var->getSourceRange()));
+            else if (!fn->isDependentContext() && checked_init_functions.insert(fn).second)
+                InitializedMemoryCheck(context, warnings, fn).run();
+        }
         if (var->hasInit()) remember_alias(var, var->getInit());
         return true;
     }

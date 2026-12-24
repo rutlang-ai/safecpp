@@ -26,7 +26,7 @@ command. Use `--checks` to select a comma-separated subset.
 
 | Check | What it covers |
 | --- | --- |
-| `cfg`, `borrow` | Resource lifetime, view sources, borrow escapes and Clang typestate diagnostics. These share one visitor and always run together. |
+| `cfg`, `borrow` | Resource lifetime, view sources, borrow escapes, initialized byte ranges and Clang typestate diagnostics. These share one visitor and always run together. |
 | `pointer` | Persistent fields containing restricted raw pointer types or borrowed spans. |
 | `heap` | Raw heap operations such as `malloc`, `free`, `new` and `delete`. |
 | `allocator` | Direct calls to restricted Rut pool methods and lease ownership operations. |
@@ -118,6 +118,291 @@ Zero C++ standard library runtime dependencies, no exceptions, no RTTI, no heap 
 ### 3. TLA+ Formal Verification Tooling (`tla/`)
 - `acquire_tla2tools.py`: Pinned, SHA-256 verified, atomic downloader for `tla2tools.jar`.
 - `tlc_runner.py`: Reusable TLC model-checking runner and verdict classifier (`success`, `safety`, `liveness`, `error`).
+
+## Check initialized byte ranges at compile time
+
+Run `build/safecpp/safecpp check --checks cfg example.cc` on code that
+includes [initialized_memory.h](include/safecpp/initialized_memory.h).
+The default checks also include this analysis.
+
+```cpp
+#include "safecpp/initialized_memory.h"
+
+void consume(const unsigned char* data SAFECPP_READS, int count);
+
+void encode(unsigned char tag, bool flag) {
+    SAFECPP_TRACK_INIT unsigned char bytes[4096];
+    bytes[0] = tag;
+    if (flag) bytes[1] = 42;
+    else bytes[1] = 7;
+    consume(bytes, 2);
+}
+```
+
+Removing the `else` makes the call fail the check. Reading `bytes[2]`
+also fails. Writing only the last byte of a range leaves the earlier
+bytes uninitialized. The checker tracks byte intervals, intersects
+facts at branch joins and iterates loops to a fixed point. A local array
+declared in a loop starts a new lifetime on each iteration.
+
+- `SAFECPP_TRACK_INIT` selects a fixed local array or `std::array` of
+  1–65536 bytes with an 8-bit character element type. It also supports
+  array fields accessed directly on local aggregates. Initializers can
+  include runtime values and implicit zeros. The checker follows direct
+  assignments from local integer variables used to populate the buffer.
+- `SAFECPP_READS` on a pointer to const data promises a synchronous,
+  non-retaining read of at most the following integer argument in bytes.
+  This is a trusted callee contract. The checker verifies the caller's
+  prefix and does not verify the implementation of the callee.
+- Unknown indices, unproven lengths and escaping raw pointers can
+  prevent a proof. Functions exceeding the 4096-block analysis budget
+  get a diagnostic. The checker can distinguish repeated conditions on
+  up to three unchanged by-value boolean parameters.
+
+### Short reads and buffer reuse
+
+Keep the original result type and bind the return value directly to an
+unchanged local in the outer function block. Prove the capacity fits.
+
+```cpp
+#include "safecpp/initialized_memory.h"
+#include <unistd.h>
+
+void consume(const unsigned char* data SAFECPP_READS, size_t count);
+
+void load(int fd) {
+    SAFECPP_TRACK_INIT unsigned char bytes[4096];
+    const auto n = ::read(fd, bytes, sizeof bytes);
+    if (n < 0) return;
+    consume(bytes, n);
+}
+```
+
+A successful `read`, `pread`, `recv` or `recvfrom` proves only the returned
+prefix. The checker verifies the readable range for `write`, `pwrite`,
+`send` and `sendto`. These models rely on system declarations and require
+zero flags for socket operations. The checker also recognizes `fread`
+and `fwrite` with element size one. For `snprintf`,
+prove both `n >= 0` and `n < capacity` before consuming the formatted
+prefix. The proof excludes the terminating zero.
+
+A modeled input invalidates previous contents within the requested range,
+even if the array was previously zeroed. For a variable capacity the
+checker uses its proven upper bound. Disjoint writes remain valid.
+For manual reuse, put
+`SAFECPP_RESET_INIT(bytes);` before writing the next record in a local
+C array. This discards prior facts for all its views. Without that marker
+ordinary writes preserve the other bytes. The marker never clears memory
+and its argument is unevaluated in normal builds. Use a direct array name.
+See the [input cases](clang/fixtures/uaf_input_cases.cc).
+
+### External writers and completion callbacks
+
+Use a trusted writer contract only for synchronous functions that write
+at most the supplied capacity, retain no pointer, and return the actual
+number of bytes written. A negative result gives no readable prefix.
+The caller must establish that the requested capacity fits the view.
+Status codes, element counts and would-have-written lengths need a
+different model.
+
+```cpp
+#include "safecpp/initialized_memory.h"
+#include <span>
+
+using Byte = unsigned char;
+void consume(const Byte* data SAFECPP_READS, std::size_t count);
+int fetch(void* ctx, void* dst SAFECPP_WRITES_RETURN, std::size_t capacity);
+
+using Reader SAFECPP_WRITER(1) = int (*)(void*, void*, std::size_t);
+
+void load(Reader read_bytes, void* ctx) {
+    SAFECPP_TRACK_INIT Byte packet[64];
+    auto payload = std::span{packet}.subspan<8>();
+    auto n = read_bytes(ctx, payload.data(), payload.size());
+    if (n < 0) return;
+    consume(payload.data(), n);
+}
+```
+
+`SAFECPP_WRITES_RETURN` marks the output parameter of a direct function.
+`SAFECPP_WRITER(1)` selects argument 1 using zero-based indexing on a
+function pointer alias, parameter, variable or field. In both forms the
+next argument is the byte capacity. A local annotated binding can describe
+a third-party API without editing its header. Use the contract only when
+all possible targets satisfy it. An unchanged local pointer to a known
+function can reuse its contract or a simple store summary.
+
+For an external callback receiving completed data, mark the incoming
+pointer with `SAFECPP_INITIALIZED`. Its next parameter gives the number
+of initialized bytes. The checker treats the input as read-only even
+when the ABI requires a mutable pointer. Keep both parameters stable.
+
+```cpp
+void on_data(void* ctx, const Byte* data SAFECPP_INITIALIZED, int n) {
+    if (n < 0) return;
+    std::span<const Byte> bytes(data, n);
+    consume(bytes.data(), bytes.size());
+    if (bytes.size() < 4) return;
+    auto header = bytes.first<4>();
+    consume(header.data(), header.size());
+}
+```
+
+The callback can also receive a `void*` and use
+`static_cast<const Byte*>(data)` directly in the span constructor.
+The checker validates direct calls from tracked storage. For external
+invocations, the caller is trusted to provide live initialized storage
+for the duration of the callback. Submission alone establishes no
+initialization. This analysis does not prove asynchronous lifetime,
+cancellation, exclusive ownership or that a particular completion
+belongs to a specific submission. See the
+[callback cases](clang/fixtures/uaf_callback_cases.cc).
+
+### Byte intervals and bulk operations
+
+The CFG checker analyzes all tracked arrays in a function together. A
+store at offset `k` with length `n` initializes the half-open interval
+`[k, k + n)`. Adjacent writes merge. Branch joins retain only bytes
+initialized on both paths. Array stores, span views, counted loops and
+bulk operations contribute to the same facts.
+
+```cpp
+#include "safecpp/initialized_memory.h"
+#include <cstring>
+#include <span>
+
+void send_bytes(const unsigned char* data SAFECPP_READS, std::size_t count);
+
+void encode(std::size_t n, std::size_t m) {
+    SAFECPP_TRACK_INIT unsigned char source[64], packet[72];
+    if (n > sizeof(source)) return;
+    std::memset(source, 7, n);
+    auto payload = std::span{packet}.subspan<8>();
+    std::memcpy(payload.data(), source, n);
+    if (m > n) return;
+    std::memmove(packet, payload.data(), m);
+    send_bytes(packet, m);
+}
+```
+
+The comparison establishes `m <= n` on the path to the move. The
+checker verifies the source against the state before copying, then
+marks the destination. Here the move may overlap, so replacing it with
+`memcpy` would require an additional proof that `m <= 8`.
+
+- The checker recognizes Clang builtins for `memset`, `memcpy` and
+  `memmove`, including their standard library names when recognized by
+  Clang. Use standalone calls. A copy into tracked storage requires a
+  proven tracked source or a byte string literal of sufficient size.
+- The checker also models `std::array::fill`, `std::fill_n` and
+  `std::copy_n` with recognized contiguous storage. It can infer writes
+  from visible functions and directly invoked lambdas returning `void`
+  with a single byte pointer or span and only constant byte stores.
+- Direct comparisons with constants, known span lengths and other
+  tracked counts can refine the bounds. Signed counts need a proof of
+  nonnegativity. A fixed read after a variable write needs a sufficient
+  lower bound on that write.
+- A symbolic length can be an unchanged by-value integer parameter or
+  an initialized integer local in the outer function block. The analysis
+  rejects mutations and address escapes. Subview offsets must be constant.
+  General arithmetic on symbolic values and indirect calls are unsupported.
+- The checker adds no guards to the application. It uses existing control
+  flow and rejects accesses that lack the required proof.
+
+See the [interval cases](clang/fixtures/uaf_interval_cases.cc) and
+[exhaustive four-byte branch tests](tests/test_initialized_intervals.py).
+
+### Counted for loops
+
+The CFG checker tracks direct subscripts using a loop-local integer that
+advances by `++i` or `i++`. A constant start and an exclusive upper bound
+can describe a partial interval. Comparisons using `<`, `<=` and `!=` are
+supported when the checker can prove the bound and final increment fit.
+A tracked span's known `size()` can supply the limit.
+
+```cpp
+#include "safecpp/initialized_memory.h"
+
+void emit(const unsigned char* p SAFECPP_READS, unsigned length);
+
+void fill(unsigned char n, unsigned char value) {
+    SAFECPP_TRACK_INIT unsigned char bytes[256];
+    for (unsigned i = 0; i < n; ++i) bytes[i] = value;
+    emit(bytes, n);
+}
+```
+
+Here the whole domain of the unchanged, unsigned by-value parameter
+`n` fits the array. A loop from zero to `i < n` proves exactly the
+prefix needed by the call. It cannot justify a read of even one fixed
+byte because `n` may be zero. Larger integer types can also use
+explicit range guards. A read of `n + 1` bytes requires a
+separate proof for the extra byte and sufficient arithmetic width.
+
+The checker records a store to the current element and verifies that
+each path to the increment has performed it. A `continue` before the
+store prevents the proof. A `break` bypasses normal completion and
+contributes its own facts to the exit. The analysis adds no runtime
+state or loop unrolling. See the [loop cases](clang/fixtures/uaf_loop_cases.cc).
+
+### Shared initialization through std::span
+
+For storage selected by `SAFECPP_TRACK_INIT`, the CFG check requires
+`std::span` for local aliases and slices. It rejects saved raw pointers,
+pointer arithmetic (including constant offsets) and indexing through
+`.data()`. Direct indexing on the array or span remains supported.
+
+| Rejected | Use instead |
+| --- | --- |
+| `auto* p = bytes;` | `auto view = std::span{bytes};` |
+| `consume(bytes + 2, 4);` | `consume(view.subspan<2, 4>().data(), 4);` |
+| `view.data()[1]` | `view[1]` |
+
+Pass pointers directly to modeled operations such as `read`, `memcpy`
+and `SAFECPP_READS` consumers. The checker verifies each access against
+the bounds of the originating view. This rule runs under `cfg` and in
+the default checks. It does not change the separate `pointer` field check.
+
+A local `std::span` over a tracked array shares its initialization facts.
+Constructing the view does not read the array. Each subview maps a
+bounded interval back to the same storage. In this example either write
+initializes `bytes[3]` and both are visible through the read-only view.
+
+```cpp
+#include "safecpp/initialized_memory.h"
+#include <span>
+
+void consume(const unsigned char* data SAFECPP_READS, unsigned count);
+
+void encode(bool flag) {
+    SAFECPP_TRACK_INIT unsigned char bytes[8];
+    std::span full{bytes};
+    auto header = full.subspan<2, 4>();
+    auto field = header.subspan(1, 2);
+    std::span<const unsigned char> input = field;
+    if (flag) field[0] = 1;
+    else bytes[3] = 2;
+    header[2] = 7;
+    consume(input.data(), input.size());
+}
+```
+
+The CFG check recognizes named local span copies, const conversions,
+`first`, `last`, `subspan`, `front`, `back` and constant subscripts.
+A dynamic-extent span works when its bounds can be inferred at construction.
+Lengths from the same view's `size()` or `size_bytes()` are accepted at
+annotated calls. The analysis rejects out-of-view access even if the
+underlying array has enough space. Rebinding, escaping views and offsets
+that require runtime information are unsupported. See the
+[span cases](clang/fixtures/uaf_span_cases.cc).
+
+The driver defines `SAFECPP_ANALYZE_INIT` during syntax checking. When
+loading the CFG plugin manually, add `-DSAFECPP_ANALYZE_INIT`. In ordinary
+builds the annotations disappear and the reset expands to a no-op. No state, clearing, checks or
+callbacks are added to the application. Run the checker in CI to enforce
+the contracts. See the [control-flow cases](clang/fixtures/uaf_init_contract_cases.cc),
+[assembly comparison](tests/test_initialized_memory_codegen.cmake) and
+[results for 24 C++ example pairs](docs/initialized-memory-examples.md).
 
 ## Parameter lifetimes
 

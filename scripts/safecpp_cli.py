@@ -141,6 +141,9 @@ def commands(database, files):
 
 def check(compiler, plugin, gates, checkout, cwd, source, flags, cache):
     flags = [*flags, '-I', str(INCLUDE)]
+    if 'cfg' in gates:
+        # Keep cache preprocessing and the actual syntax check identical.
+        flags.append('-DSAFECPP_ANALYZE_INIT')
     command = [compiler, *flags, '-fsyntax-only', '-fno-color-diagnostics',
                '-Xclang', '-load', '-Xclang', plugin, *gate_flags(gates, checkout)]
     receipt = None

@@ -77,16 +77,22 @@ if(SAFECPP_BUILD_TESTS)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         if(SAFECPP_BUILD_CLANG_PLUGIN)
             include(tests/gates.cmake)
-            foreach(suite IN ITEMS contract resource)
+            foreach(suite IN ITEMS contract resource init_contract span loop interval input callback)
                 add_test(NAME test_safecpp_uaf_${suite}s
                     COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0 -Werror=thread-safety
-                        -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                        -DSAFECPP_ANALYZE_INIT -I${CMAKE_CURRENT_SOURCE_DIR}/include
                         -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
                         -Xclang -add-plugin -Xclang safecpp-uaf-cfg-gate
                         -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/uaf_${suite}_cases.cc
                 )
             endforeach()
         endif()
+        add_test(NAME test_safecpp_initialized_memory_codegen
+            COMMAND ${CMAKE_COMMAND}
+                -DCOMPILER=${CMAKE_CXX_COMPILER}
+                -DINCLUDE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/include
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_initialized_memory_codegen.cmake
+        )
         add_test(NAME test_safecpp_linear_compile_fail
             COMMAND ${CMAKE_COMMAND}
                 -DCOMPILER=${CMAKE_CXX_COMPILER}
@@ -107,6 +113,12 @@ if(SAFECPP_BUILD_TESTS)
                     "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_${gate}_gate.py"
                     $<TARGET_FILE:safecpp_clang_plugin> --clang "${_safecpp_clang}")
             endforeach()
+            add_test(NAME test_safecpp_interval_joins COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_initialized_intervals.py
+                "${_safecpp_clang}" $<TARGET_FILE:safecpp_clang_plugin> "${CMAKE_CURRENT_SOURCE_DIR}/include")
+            add_test(NAME test_safecpp_initialized_examples COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_initialized_examples.py
+                "${_safecpp_bin}/safecpp" check)
             add_test(NAME test_safecpp_check_cli COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_check_cli.py
                 "${_safecpp_bin}/safecpp" check)

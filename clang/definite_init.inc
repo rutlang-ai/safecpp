@@ -433,11 +433,13 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             if (!context && it == default_member_inits.end()) return;
             const Path base = context ? *context : it->second;
             Path expression_base = base;
-            auto contextualize = [&](const Expr* value) {
+            auto contextualize = [&](const Expr* value,
+                                     llvm::ArrayRef<const FieldDecl*> suffix = {}) {
                 auto path = location(value);
-                if (path.root != fn || path.fields.empty()) return Path{};
+                if (path.root != fn || (path.fields.empty() && suffix.empty())) return Path{};
                 auto aggregate = expression_base;
                 aggregate.fields.append(path.fields.begin(), path.fields.end());
+                aggregate.fields.append(suffix.begin(), suffix.end());
                 return aggregate;
             };
             auto eval = [&](const Expr* current, llvm::BitVector& state, bool need_value,
@@ -525,9 +527,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return;
                     }
                     self(source, target, false, self);
-                    auto path = contextualize(source);
+                    auto path = contextualize(source, suffix);
                     if (path.root) {
-                        path.fields.append(suffix.begin(), suffix.end());
                         read_defaulted_copy_path(target, path, source,
                                                  source->getType().getNonReferenceType(), diagnose,
                                                  move, assignment);
@@ -576,9 +577,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         }
                     }
                     self(target, target_facts, false, self);
-                    auto path = contextualize(target);
+                    auto path = contextualize(target, suffix);
                     if (path.root) {
-                        path.fields.append(suffix.begin(), suffix.end());
                         read_path(target_facts, path, target, diagnose);
                     }
                 };

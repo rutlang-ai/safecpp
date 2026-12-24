@@ -481,6 +481,32 @@ int overflow_default_member_projection() {
     OverflowDefaultMember value{};
     return value.first;
 }
+struct ThisProjectionDefaultMember {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = (*this).later;
+    int later = 1;
+};
+int this_projection_default_member() {
+    ThisProjectionDefaultMember value{};
+    return value.first;
+}
+struct ThisProjectionDefaultMemberInitialized {
+    int later = 1;
+    int first = (*this).later;
+};
+int this_projection_default_member_initialized() {
+    ThisProjectionDefaultMemberInitialized value{};
+    return value.first;
+}
+struct ThisProjectionCopyDefaultMember {
+    // expected-warning@+1 {{read before definite initialization of 'value.later.a'}}
+    Pair first = (*this).later;
+    Pair later;
+};
+int this_projection_copy_default_member() {
+    ThisProjectionCopyDefaultMember value{};
+    return value.first.a;
+}
 struct ConditionalProjectionDefaultMember {
     // expected-warning@+1 {{read before definite initialization of 'value.a.a'}}
     int first = (true ? a : b).a;

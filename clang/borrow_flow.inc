@@ -149,6 +149,10 @@ static bool view_fact_dead(const ViewFact& fact, const CfgState& state,
     if (fact.dead) return true;
     for (const auto& [var, prefix] : fact.references) {
         if (state.dead_aliases.count(var)) return true;
+        if (auto targets = state.ptr_ref_targets.find(var);
+            targets != state.ptr_ref_targets.end())
+            for (const auto* target : targets->second)
+                if (target && state.dead_aliases.count(target)) return true;
         if (auto views = state.views.find(var); views != state.views.end())
             for (const auto& [path, nested] : views->second)
                 if (under_path(path, prefix) &&
@@ -170,11 +174,61 @@ void check_view_use(const Expr* expr, const CfgState& state) {
                    "use of borrowed view after owning lease/slot was released or overwritten");
 }
 
+static bool local_view_owner(const OwnerKey& owner) {
+    const auto* var = owner.base;
+    return var && var->hasLocalStorage() && !var->getType()->isPointerType() &&
+           !var->getType()->isReferenceType();
+}
+
+static bool view_fact_has_local_owner(const ViewFact& fact, const CfgState& state,
+                                      std::set<ViewLocation>& visiting) {
+    for (const auto& owner : fact.owners) {
+        if (local_view_owner(owner))
+            return true;
+    }
+    for (const auto& [var, prefix] : fact.references) {
+        if (view_var_has_local_owner(var, prefix, state, visiting)) return true;
+    }
+    return false;
+}
+
+static bool view_var_has_local_owner(const VarDecl* var, const ViewPath& prefix,
+                                     const CfgState& state,
+                                     std::set<ViewLocation>& visiting) {
+    if (!var) return false;
+    if (auto aliases = state.aliases.find(var); aliases != state.aliases.end())
+        for (const auto& owner : aliases->second) {
+            if (local_view_owner(owner))
+                return true;
+        }
+    if (auto aliases = state.owner_aliases.find(var); aliases != state.owner_aliases.end())
+        for (const auto& owner : aliases->second) {
+            if (local_view_owner(owner))
+                return true;
+        }
+    if (auto views = state.views.find(var); views != state.views.end()) {
+        for (const auto& [path, nested] : views->second)
+            if (under_path(path, prefix) && visiting.insert({var, path}).second &&
+                view_fact_has_local_owner(nested, state, visiting))
+                return true;
+    }
+    if (auto targets = state.ptr_ref_targets.find(var);
+        targets != state.ptr_ref_targets.end())
+        for (const auto* target : targets->second) {
+            if (target && target->hasLocalStorage() &&
+                !target->getType()->isReferenceType())
+                return true;
+        }
+    return false;
+}
+
 // Only diagnose escape when the root itself has automatic storage. A
 // reference parameter can describe a caller-owned resource of unknown lifetime.
 void check_view_escape(const Expr* value, const CfgState& state) {
+    value = strip_wrappers(value);
     if (!value || !value->getType()->isRecordType()) return;
     for (const auto& [path, fact] : collect_views(value, state)) {
+        std::set<ViewLocation> visiting;
         for (const auto& [root, prefix] : fact.references) {
             if (root->hasLocalStorage() && !root->getType()->isReferenceType()) {
                 report_uaf(value->getExprLoc(), value->getSourceRange(), 3,
@@ -182,10 +236,13 @@ void check_view_escape(const Expr* value, const CfgState& state) {
                 return;
             }
         }
+        if (!fact.references.empty() && view_fact_has_local_owner(fact, state, visiting)) {
+            report_uaf(value->getExprLoc(), value->getSourceRange(), 3,
+                       "borrowed view escapes via a reference capture of local storage");
+            return;
+        }
         for (const auto& owner : fact.owners) {
-            const auto* var = owner.base;
-            if (var && var->hasLocalStorage() && !var->getType()->isPointerType() &&
-                !var->getType()->isReferenceType()) {
+            if (local_view_owner(owner)) {
                 report_uaf(value->getExprLoc(), value->getSourceRange(), 3,
                            "borrowed view escapes the lifetime of a local lease/slot");
                 return;

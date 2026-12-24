@@ -133,6 +133,55 @@ char nested_reference_refresh(Store& a) {
     p = a.data();
     return outer();
 }
+char pointer_reference_alias(Store& a) {
+    auto p = a.data();
+    auto& q = p;
+    auto read = [&q] { return *q; };
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return read();
+}
+char pointer_reference_nested(Store& a) {
+    auto p = a.data();
+    auto& q = p;
+    auto read = [&q] { return *q; };
+    auto outer = [&read] { return read(); };
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return outer();
+}
+char pointer_reference_refresh(Store& a) {
+    auto p = a.data();
+    auto& q = p;
+    auto read = [&q] { return *q; };
+    a.reset();
+    q = a.data();
+    return read();
+}
+auto scalar_local_reference_escape() {
+    Store local;
+    const auto& c = *local.data();
+    // expected-warning@+1 {{borrowed view escapes}}
+    return [&c] { return c; };
+}
+auto scalar_caller_reference_escape(Store& a) {
+    const auto& c = *a.data();
+    return [&c] { return c; };
+}
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wreturn-stack-address"
+auto pointer_reference_escape(Store& a) {
+    auto p = a.data();
+    auto& q = p;
+    // expected-warning@+1 {{borrowed view escapes}}
+    return [&q] { return *q; };
+}
+#pragma clang diagnostic pop
+auto scalar_reference_copy_escape() {
+    Store local;
+    const auto& c = *local.data();
+    return [c] { return c; };
+}
 char nested_reference_deep(Store& a) {
     auto p = a.data();
     auto inner = [&p] { return *p; };
@@ -159,6 +208,16 @@ auto local_callback() {
     return [p = local.data()] { return p[0]; };
 }
 template <typename F> void submit(F callback SAFECPP_ASYNC_RETAINED) { (void)callback; }
+void async_scalar_local_reference() {
+    Store local;
+    const auto& c = *local.data();
+    // expected-warning@+1 {{borrowed view escapes}}
+    submit([&c] { return c; });
+}
+void async_scalar_caller_reference(Store& a) {
+    const auto& c = *a.data();
+    submit([&c] { return c; });
+}
 void enqueue() {
     Store local;
     // expected-warning@+1 {{borrowed view escapes}}

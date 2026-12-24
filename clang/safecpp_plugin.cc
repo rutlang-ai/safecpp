@@ -6322,10 +6322,16 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
 
     void invalidate_owners_from_expr(const Expr* expr, CfgState& state, const Stmt* origin) {
         if (!expr) return;
-        invalidate_owners(
-            owner_keys_with_enclosing(expr, state, expr->getType()->isPointerType(), 0),
-            state,
-            origin);
+        // A view depends on both an embedded slot and its enclosing storage.
+        // Releasing the slot only ends the lifetime of the slot's contents.
+        auto keys = extract_owner_keys(expr, state);
+        // A reference returned by a view helper can have its own local key.
+        // Keep its source dependencies unless the target is a known field.
+        if (keys.empty() || !llvm::all_of(keys, [](const OwnerKey& key) { return key.field1; })) {
+            auto sources = derive_owners_from_expr(expr, state, expr->getType()->isPointerType(), 1);
+            keys.insert(sources.begin(), sources.end());
+        }
+        invalidate_owners(keys, state, origin);
     }
 
     static bool owner_belongs_to_conn(const OwnerKey& owner, const ConnKey& key) {

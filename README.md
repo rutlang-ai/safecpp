@@ -244,3 +244,18 @@ ctest --test-dir build/safecpp --output-on-failure
 To build the plugin and run its parameter and resource contract tests, add
 `-DSAFECPP_BUILD_CLANG_PLUGIN=ON` to the configure command. Use a Clang
 compiler matching the LLVM and Clang development packages.
+
+With Python 3 and Git available, the plugin build also runs the gate drivers
+in temporary repositories. Clang's `-verify` checks fixture diagnostics and
+15 pairs of valid C++ snippets. Each pair changes one expression, type or
+annotation and requires silence for one variant and a specific warning for
+the other. To run just these tests and the range checks, use
+
+```bash
+ctest --test-dir build/safecpp -R 'range_int|test_fixture_|test_driver_|test_gate_pairs' --output-on-failure
+```
+
+The standalone tests use small Rut declarations in `tests/compat/include`
+for project-specific types referenced by the fixtures. The arithmetic and
+range types come from SafeCpp's public headers. The compatibility directory
+is only on the test include path.

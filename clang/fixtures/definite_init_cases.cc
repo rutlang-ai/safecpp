@@ -3863,6 +3863,65 @@ struct TrackedGnuProjectionBoolControls {
     int overloaded_out = (oa ?: ob).x;
     TrackedGnuProjectionOverloadedBool ob;
 };
+struct TrackedGnuCopyThrowI {
+    int n;
+    explicit operator bool() const;
+};
+struct TrackedGnuCopyThrow {
+    TrackedGnuCopyThrowI a{};
+    TrackedGnuCopyThrowI out = a ?: a;
+};
+struct TrackedGnuCopyNoexceptI {
+    int n;
+    explicit operator bool() const noexcept;
+};
+struct TrackedGnuCopyNoexcept {
+    TrackedGnuCopyNoexceptI a{};
+    TrackedGnuCopyNoexceptI out = a ?: a;
+};
+struct TrackedGnuCopyNoReturnI {
+    int n;
+    [[noreturn]] explicit operator bool() const noexcept;
+};
+struct TrackedGnuCopyNoReturn {
+    TrackedGnuCopyNoReturnI a{};
+    TrackedGnuCopyNoReturnI out = a ?: b;
+    int second = later;
+    int later;
+    TrackedGnuCopyNoReturnI b;
+};
+struct TrackedGnuCopyConstTrueI {
+    int n;
+    constexpr explicit operator bool() const noexcept { return true; }
+};
+struct TrackedGnuCopyConstTrue {
+    TrackedGnuCopyConstTrueI a{};
+    TrackedGnuCopyConstTrueI out = a ?: b;
+    TrackedGnuCopyConstTrueI b;
+};
+struct TrackedGnuCopyConstFalseI {
+    int n;
+    constexpr explicit operator bool() const noexcept { return false; }
+};
+struct TrackedGnuCopyConstFalse {
+    TrackedGnuCopyConstFalseI a{};
+    // expected-warning@+1 {{read before definite initialization of 'copy_value.b.n'}}
+    TrackedGnuCopyConstFalseI out = a ?: b;
+    TrackedGnuCopyConstFalseI b;
+};
+struct TrackedGnuDiscardedThrowI {
+    int n;
+    explicit operator bool() const;
+};
+struct TrackedGnuDiscardedThrow {
+    TrackedGnuDiscardedThrowI a{};
+    int n = ((a ?: a), 0);
+};
+struct TrackedGnuScalarThrow {
+    int n = 0 ?: (throw 1, 0);
+    int second = later;
+    int later;
+};
 struct TrackedOperatorShiftLeft {
     int first = (((throw 1, TrackedOperatorToken{}) << later), 0);
     int later = 1;
@@ -4244,6 +4303,19 @@ void tracked_gnu_projection_cases() {
     (void)clean;
     TrackedGnuProjectionBoolControls controls{};
     (void)controls;
+    TrackedGnuCopyConstTrue true_copy{};
+    TrackedGnuCopyConstFalse copy_value{};
+    (void)true_copy;
+    (void)copy_value;
+}
+int tracked_gnu_copy_eh_case() {
+    int x;
+    try {
+        TrackedGnuCopyThrow value{};
+        x = 1;
+    } catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
 }
 int tracked_gnu_projection_eh_case() {
     int x;
@@ -4253,6 +4325,35 @@ int tracked_gnu_projection_eh_case() {
     } catch (...) {}
     // expected-warning@+1 {{read before definite initialization of 'x'}}
     return x;
+}
+int tracked_gnu_copy_noexcept_case() {
+    int x;
+    try {
+        TrackedGnuCopyNoexcept value{};
+        x = 1;
+    } catch (...) {}
+    return x;
+}
+void tracked_gnu_copy_noreturn_case() {
+    try {
+        TrackedGnuCopyNoReturn value{};
+        (void)value;
+    } catch (...) {}
+}
+int tracked_gnu_discarded_case() {
+    int x;
+    try {
+        TrackedGnuDiscardedThrow value{};
+        x = 1;
+    } catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+void tracked_gnu_scalar_throw_case() {
+    try {
+        TrackedGnuScalarThrow value{};
+        (void)value;
+    } catch (...) {}
 }
 int tracked_pointer_write_through_case(bool flag) {
     int x, y;

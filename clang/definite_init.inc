@@ -704,6 +704,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         bool gnu_condition(const BinaryConditionalOperator* conditional, bool& result) const {
             if (conditional->getCond()->EvaluateAsBooleanCondition(result, visitor.context))
                 return true;
+            if (conditional->getCommon()->getType()->isScalarType() &&
+                conditional->getCommon()->EvaluateAsBooleanCondition(result, visitor.context))
+                return true;
             const auto* call = dyn_cast<CXXMemberCallExpr>(
                 conditional->getCond()->IgnoreParenImpCasts());
             const auto* conversion =
@@ -828,9 +831,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             }
             if (const auto* conditional = dyn_cast<BinaryConditionalOperator>(expr)) {
                 if (cannot_complete_normally(conditional->getCommon())) return true;
+                if (cannot_complete_normally(conditional->getCond())) return true;
                 bool condition;
-                if (conditional->getCommon()->EvaluateAsBooleanCondition(condition,
-                                                                         visitor.context))
+                if (gnu_condition(conditional, condition))
                     return condition ? false
                                      : cannot_complete_normally(conditional->getFalseExpr());
             }
@@ -1271,26 +1274,27 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return;
                     }
                     if (const auto* conditional = dyn_cast<BinaryConditionalOperator>(source)) {
-                        self(conditional->getCommon(), target, true, self);
+                        self(conditional->getCommon(), target, false, self);
                         if (cannot_complete_normally(conditional->getCommon())) return;
-                        const auto pending_common = pending_temporary_cleanup;
+                        self(conditional->getCond(), target, true, self);
+                        if (cannot_complete_normally(conditional->getCond())) return;
+                        const auto pending_condition = pending_temporary_cleanup;
                         bool condition;
-                        if (conditional->getCommon()->EvaluateAsBooleanCondition(condition,
-                                                                                 visitor.context)) {
+                        if (gnu_condition(conditional, condition)) {
                             if (condition) {
                                 emit_copy(target, conditional->getCommon());
                             } else {
-                                pending_temporary_cleanup = pending_common;
+                                pending_temporary_cleanup = pending_condition;
                                 recurse(conditional->getFalseExpr(), target, move, assignment,
                                          suffix, recurse);
                             }
                         } else {
                             auto on_true = target;
                             auto on_false = target;
-                            pending_temporary_cleanup = pending_common;
+                            pending_temporary_cleanup = pending_condition;
                             emit_copy(on_true, conditional->getCommon());
                             const auto pending_true = pending_temporary_cleanup;
-                            pending_temporary_cleanup = pending_common;
+                            pending_temporary_cleanup = pending_condition;
                             recurse(conditional->getFalseExpr(), on_false, move, assignment,
                                      suffix, recurse);
                             const auto pending_false = pending_temporary_cleanup;
@@ -1688,15 +1692,19 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 }
                 if (const auto* conditional = dyn_cast<BinaryConditionalOperator>(current)) {
                     const auto pending_before = pending_temporary_cleanup;
-                    self(conditional->getCommon(), state, true, self);
+                    self(conditional->getCommon(), state, false, self);
                     const auto pending_common = pending_temporary_cleanup;
                     if (cannot_complete_normally(conditional->getCommon())) {
                         pending_temporary_cleanup = pending_before;
                         return;
                     }
+                    self(conditional->getCond(), state, true, self);
+                    if (cannot_complete_normally(conditional->getCond())) {
+                        pending_temporary_cleanup = pending_before;
+                        return;
+                    }
                     bool condition;
-                    if (conditional->getCommon()->EvaluateAsBooleanCondition(condition,
-                                                                             visitor.context)) {
+                    if (gnu_condition(conditional, condition)) {
                         if (condition) return;
                         self(conditional->getFalseExpr(), state, need_value, self);
                         return;

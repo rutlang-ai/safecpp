@@ -4,17 +4,53 @@ template <class Matches> static void invalidate_views(CfgState& state, Matches m
             if (llvm::any_of(fact.owners, matches)) fact.dead = true;
 }
 
+static std::set<ViewLocation> resolved_view_locations(const Expr* expr, const CfgState& state) {
+    ViewPath initial;
+    const auto* root = view_location(expr, initial);
+    std::set<ViewLocation> result;
+    std::set<ViewLocation> seen;
+    std::deque<ViewLocation> work;
+    if (root) work.emplace_back(root, initial);
+    while (!work.empty()) {
+        auto current = std::move(work.front());
+        work.pop_front();
+        if (!seen.insert(current).second) continue;
+        result.insert(current);
+        if (current.second.size() > 64) continue;
+        auto it = state.views.find(current.first);
+        if (it == state.views.end()) continue;
+        bool expanded = false;
+        for (const auto& [prefix, fact] : it->second) {
+            if (prefix.empty() || !under_path(current.second, prefix)) continue;
+            const auto* field = prefix.back();
+            const auto type = field->getType();
+            if (!type->isReferenceType() || !type.getNonReferenceType()->isRecordType() ||
+                is_std_view(type))
+                continue;
+            for (const auto& [next, next_path] : fact.references) {
+                ViewPath combined = next_path;
+                combined.insert(combined.end(), current.second.begin() + prefix.size(),
+                                current.second.end());
+                work.emplace_back(next, std::move(combined));
+                expanded = true;
+            }
+        }
+        if (expanded) result.erase(current);
+    }
+    return result;
+}
+
 static ViewTree stored_views(const Expr* expr, const CfgState& state) {
     if (state.views.empty()) return {};
-    ViewPath prefix;
-    const auto* root = view_location(expr, prefix);
-    auto it = state.views.find(root);
-    if (it == state.views.end()) return {};
-    if (prefix.empty()) return it->second;
     ViewTree result;
-    for (const auto& [path, fact] : it->second)
-        if (under_path(path, prefix))
-            result.emplace(ViewPath(path.begin() + prefix.size(), path.end()), fact);
+    for (const auto& [root, prefix] : resolved_view_locations(expr, state)) {
+        auto it = state.views.find(root);
+        if (it == state.views.end()) continue;
+        for (const auto& [path, fact] : it->second)
+            if (under_path(path, prefix))
+                result[path == prefix ? ViewPath{} : ViewPath(path.begin() + prefix.size(), path.end())]
+                    .merge(fact);
+    }
     return result;
 }
 

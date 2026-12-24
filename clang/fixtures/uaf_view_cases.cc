@@ -376,6 +376,15 @@ char tracked_span_reference_snapshot(Store& a, Store& b) {
     // expected-warning@+1 {{after owning lease/slot}}
     return copy[0];
 }
+char tracked_span_reference_record_copy(Store& a, Store& b) {
+    Bytes source(a.data(), 2);
+    SpanReferenceField ref{source};
+    auto copy = ref;
+    source = Bytes(b.data(), 2);
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return copy.value[0];
+}
 char tracked_span_reference_refresh(Store& a, Store& b) {
     Bytes source(a.data(), 2);
     SpanReferenceField ref{source};
@@ -405,6 +414,39 @@ char tracked_string_reference_snapshot(Store& a, Store& b) {
     // expected-warning@+1 {{after owning lease/slot}}
     return copy[0];
 }
+struct TrackedRecordReference {
+    Slice& value;
+};
+char tracked_record_reference_copy(Store& a, Store& b) {
+    Slice source{a.data(), 1};
+    TrackedRecordReference ref{source};
+    Slice copy = ref.value;
+    source.data = b.data();
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *copy.data;
+}
+int tracked_record_reference_sibling(Store& a) {
+    Slice source{a.data(), 1};
+    TrackedRecordReference ref{source};
+    a.reset();
+    return ref.value.size;
+}
+char tracked_record_reference_read(Store& a) {
+    Slice source{a.data(), 1};
+    TrackedRecordReference ref{source};
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *ref.value.data;
+}
+char tracked_record_reference_write(Store& a, Store& b) {
+    Slice source{a.data(), 1};
+    TrackedRecordReference ref{source};
+    ref.value.data = b.data();
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *source.data;
+}
 char tracked_nested_reference_assignment(Store& a, Store& b) {
     auto p = a.data();
     PointerReferenceField first{p};
@@ -413,5 +455,44 @@ char tracked_nested_reference_assignment(Store& a, Store& b) {
     b.reset();
     // expected-warning@+1 {{after owning lease/slot}}
     return *p;
+}
+char tracked_conditional_reference_copy(Store& a, Store& b, Store& c, bool flag) {
+    Slice x{a.data(), 1}, y{b.data(), 2};
+    TrackedRecordReference first{x};
+    TrackedRecordReference second{y};
+    auto ref = flag ? first : second;
+    Slice copy = ref.value;
+    x.data = c.data();
+    y.data = c.data();
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *copy.data;
+}
+int tracked_conditional_reference_size(Store& a, Store& b, bool flag) {
+    Slice x{a.data(), 1}, y{b.data(), 2};
+    TrackedRecordReference first{x};
+    TrackedRecordReference second{y};
+    auto ref = flag ? first : second;
+    a.reset();
+    return ref.value.size;
+}
+char tracked_conditional_reference_read(Store& a, Store& b, bool flag) {
+    Slice x{a.data(), 1}, y{b.data(), 2};
+    TrackedRecordReference first{x};
+    TrackedRecordReference second{y};
+    auto ref = flag ? first : second;
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *ref.value.data;
+}
+char tracked_conditional_reference_write(Store& a, Store& b, Store& c, bool flag) {
+    Slice x{a.data(), 1}, y{b.data(), 2};
+    TrackedRecordReference first{x};
+    TrackedRecordReference second{y};
+    auto ref = flag ? first : second;
+    ref.value.data = c.data();
+    c.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *x.data;
 }
 } // namespace view_tests

@@ -7019,6 +7019,26 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         return true;
     }
 
+    void bind_resolved(const Expr* lhs, const Expr* rhs, const Stmt* origin, CfgState& state) {
+        const auto targets = resolved_view_locations(lhs, state);
+        auto apply = [&](const ViewLocation& location, CfgState& dest) {
+            if (!assign_view_reference_field(location.first, location.second, rhs, origin, dest))
+                bind_views(location.first, location.second, rhs, dest);
+        };
+        if (targets.empty()) return;
+        if (targets.size() == 1) {
+            apply(*targets.begin(), state);
+            return;
+        }
+        CfgState joined;
+        for (const auto& location : targets) {
+            auto branch = state;
+            apply(location, branch);
+            joined.join_from(branch);
+        }
+        state = std::move(joined);
+    }
+
     void invalidate_conn_destroy_call(const FunctionDecl* callee,
                                       llvm::ArrayRef<const Expr*> args,
                                       CfgState& state) {
@@ -7205,9 +7225,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                     ViewPath path;
                     if (const auto* root = view_location(lhs, path);
                         root && !root->getType()->isReferenceType()) {
-                        if (assign_view_reference_field(root, path, bop->getRHS(), bop, state))
-                                return;
-                        bind_views(root, path, bop->getRHS(), state);
+                        bind_resolved(lhs, bop->getRHS(), bop, state);
                         return;
                     }
                 }
@@ -7258,8 +7276,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 (is_std_view(lhs->getType()) || (method->isDefaulted() &&
                  (method->isCopyAssignmentOperator() || method->isMoveAssignmentOperator())))) {
                 eval_expr(op->getArg(1), state, report_diagnostics, cfg_stmts, unevaluated_stmts);
-                if (assign_view_reference_field(root, path, op->getArg(1), op, state)) return;
-                bind_views(root, path, op->getArg(1), state);
+                bind_resolved(lhs, op->getArg(1), op, state);
                 return;
             }
         }

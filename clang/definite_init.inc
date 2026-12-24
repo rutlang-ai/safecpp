@@ -312,6 +312,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             if (it == aggregate_inits.end()) return;
             Path prefix{it->second.path.root, {}};
             for (unsigned level = 0; level < it->second.path.fields.size(); ++level) {
+                if (level == 0 && prefix.root == fn) {
+                    prefix.fields.push_back(it->second.path.fields.front());
+                    continue;
+                }
                 QualType type = prefix.fields.empty()
                                     ? prefix.root->getType()
                                     : prefix.fields.back()->getType();

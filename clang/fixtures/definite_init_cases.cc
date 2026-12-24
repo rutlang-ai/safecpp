@@ -417,6 +417,35 @@ int conditional_noop_reference_cast_read(bool flag) {
     // expected-warning@+1 {{read before definite initialization of 'second'}}
     return (static_cast<int&>((flag ? first : second)));
 }
+struct NestedConstructorInner {
+    int x;
+};
+struct NestedConstructorOuter {
+    int a;
+    NestedConstructorInner inner;
+};
+struct NestedConstructorAggregate {
+    NestedConstructorOuter p;
+    NestedConstructorAggregate() : p{1, {p.a}} {}
+};
+struct NestedConstructorUnrelatedRead {
+    int sibling;
+    NestedConstructorOuter p;
+    // expected-warning@+1 {{read before definite initialization of 'this.sibling'}}
+    NestedConstructorUnrelatedRead() : p{1, {sibling}} { sibling = 1; }
+};
+struct NestedConstructorLaterRead {
+    NestedConstructorOuter p;
+    int later;
+    // expected-warning@+1 {{read before definite initialization of 'this.later'}}
+    NestedConstructorLaterRead() : p{1, {later}} { later = 1; }
+};
+int nested_constructor_aggregate_prefixes() {
+    NestedConstructorAggregate valid;
+    NestedConstructorUnrelatedRead invalid;
+    NestedConstructorLaterRead later;
+    return valid.p.inner.x + invalid.p.inner.x + later.p.inner.x;
+}
 
 struct ConditionalCopySource {
     int value;

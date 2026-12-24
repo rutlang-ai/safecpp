@@ -699,6 +699,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     return;
                 }
                 if (const auto* cast = dyn_cast<ExplicitCastExpr>(current)) {
+                    if (cast->getCastKind() == CK_LValueToRValueBitCast) {
+                        self(cast->getSubExpr(), state, true, self);
+                        return;
+                    }
                     self(cast->getSubExpr(), state, need_value, self);
                     return;
                 }
@@ -1251,8 +1255,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     for (const auto* d : decl->decls())
                         if (const auto* v = dyn_cast<VarDecl>(d))
                             write(facts, {v, {}}, defaults_only(v->getInit()));
-                } else if (const auto* cast = dyn_cast<ImplicitCastExpr>(stmt)) {
-                    if (cast->getCastKind() == CK_LValueToRValue)
+                } else if (const auto* cast = dyn_cast<CastExpr>(stmt)) {
+                    if (cast->getCastKind() == CK_LValueToRValue ||
+                        cast->getCastKind() == CK_LValueToRValueBitCast)
                         read(facts, cast->getSubExpr(), diagnose);
                 } else if (const auto* op = dyn_cast<BinaryOperator>(stmt)) {
                     if (!op->isAssignmentOp()) continue;
@@ -1361,8 +1366,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         }
 
         void collect(const Stmt* stmt) {
-            if (const auto* cast = dyn_cast<ImplicitCastExpr>(stmt);
-                cast && cast->getCastKind() == CK_LValueToRValue)
+            if (const auto* cast = dyn_cast<CastExpr>(stmt);
+                cast && (cast->getCastKind() == CK_LValueToRValue ||
+                         cast->getCastKind() == CK_LValueToRValueBitCast))
                 collect_read(cast->getSubExpr());
             if (const auto* ctor = dyn_cast<CXXConstructExpr>(stmt)) {
                 const auto* c = ctor->getConstructor();

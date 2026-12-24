@@ -564,6 +564,51 @@ struct P {
     int b;
     int c;
 };
+unsigned bit_cast_scalar_source() {
+    int value;
+    // expected-warning@+1 {{read before definite initialization of 'value'}}
+    return __builtin_bit_cast(unsigned, value);
+}
+int bit_cast_aggregate_field_source() {
+    P value;
+    // expected-warning@+1 {{read before definite initialization of 'value.a'}}
+    return __builtin_bit_cast(int, value.a);
+}
+int bit_cast_conditional_projection_source(bool flag) {
+    P first, second;
+    // expected-warning@+2 {{read before definite initialization of 'first.a'}}
+    // expected-warning@+1 {{read before definite initialization of 'second.a'}}
+    return __builtin_bit_cast(int, (flag ? first : second).a);
+}
+int bit_cast_initialized_projection_source(bool flag) {
+    P first{1, 2, 3}, second{4, 5, 6};
+    return __builtin_bit_cast(int, (flag ? first : second).a);
+}
+struct BitCastDefaultMember {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = __builtin_bit_cast(int, later);
+    int later;
+};
+struct BitCastDefaultMemberDiscarded {
+    // expected-warning@+1 {{read before definite initialization of 'discarded.later'}}
+    int first = (static_cast<void>(__builtin_bit_cast(int, later)), 1);
+    int later = 1;
+};
+struct BitCastDefaultMemberComma {
+    // expected-warning@+1 {{read before definite initialization of 'comma.later'}}
+    int first = (__builtin_bit_cast(int, later), 1);
+    int later = 1;
+};
+struct BitCastToVoidControl {
+    int first = (static_cast<void>(later), 1);
+    int later;
+};
+void bit_cast_default_member_controls() {
+    BitCastDefaultMember value{};
+    BitCastDefaultMemberDiscarded discarded{};
+    BitCastDefaultMemberComma comma{};
+    BitCastToVoidControl control{};
+}
 int conditional_arrow_member_projection(bool flag) {
     P first, second;
     auto* first_ptr = &first;

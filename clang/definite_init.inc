@@ -340,6 +340,41 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             };
             auto eval = [&](const Expr* current, llvm::BitVector& state, bool need_value,
                             auto&& self) -> void {
+                auto eval_lvalue_target = [&](const Expr* target, llvm::BitVector& facts,
+                                              bool read_before_write, auto&& recurse) -> void {
+                    target = target->IgnoreParenImpCasts();
+                    if (const auto* conditional = dyn_cast<ConditionalOperator>(target)) {
+                        self(conditional->getCond(), facts, true, self);
+                        bool condition;
+                        if (conditional->getCond()->EvaluateAsBooleanCondition(condition,
+                                                                              visitor.context)) {
+                            recurse(condition ? conditional->getTrueExpr()
+                                              : conditional->getFalseExpr(), facts,
+                                     read_before_write, recurse);
+                        } else {
+                            auto on_true = facts;
+                            auto on_false = facts;
+                            recurse(conditional->getTrueExpr(), on_true, read_before_write, recurse);
+                            recurse(conditional->getFalseExpr(), on_false, read_before_write,
+                                    recurse);
+                            on_true &= on_false;
+                            facts = std::move(on_true);
+                        }
+                        return;
+                    }
+                    if (const auto* comma = dyn_cast<BinaryOperator>(target);
+                        comma && comma->getOpcode() == BO_Comma) {
+                        self(comma->getLHS(), facts, false, self);
+                        recurse(comma->getRHS(), facts, read_before_write, recurse);
+                        return;
+                    }
+                    self(target, facts, false, self);
+                    auto path = contextualize(target);
+                    if (path.root) {
+                        if (read_before_write) read_path(facts, path, target, diagnose);
+                        write(facts, path);
+                    }
+                };
                 auto eval_copy_source = [&](const Expr* source, llvm::BitVector& target, bool move,
                                             bool assignment, auto&& recurse) -> void {
                     source = source->IgnoreParenImpCasts();
@@ -396,13 +431,14 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     }
                     if (unary->getOpcode() == UO_Deref) {
                         self(unary->getSubExpr(), state, true, self);
+                        if (need_value) {
+                            auto path = contextualize(unary);
+                            if (path.root) read_path(state, path, unary, diagnose);
+                        }
                         return;
                     }
                     if (unary->isIncrementDecrementOp()) {
-                        self(unary->getSubExpr(), state, false, self);
-                        auto path = contextualize(unary->getSubExpr());
-                        if (path.root) read_path(state, path, unary->getSubExpr(), diagnose);
-                        if (path.root) write(state, path);
+                        eval_lvalue_target(unary->getSubExpr(), state, true, eval_lvalue_target);
                         return;
                     }
                 }
@@ -430,18 +466,13 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return;
                     }
                     if (const auto* compound = dyn_cast<CompoundAssignOperator>(binary)) {
-                        auto path = contextualize(compound->getLHS());
                         self(compound->getRHS(), state, true, self);
-                        self(compound->getLHS(), state, false, self);
-                        if (path.root) read_path(state, path, compound->getLHS(), diagnose);
-                        if (path.root) write(state, path);
+                        eval_lvalue_target(compound->getLHS(), state, true, eval_lvalue_target);
                         return;
                     }
                     if (binary->isAssignmentOp()) {
                         self(binary->getRHS(), state, true, self);
-                        self(binary->getLHS(), state, false, self);
-                        auto path = contextualize(binary->getLHS());
-                        if (path.root) write(state, path);
+                        eval_lvalue_target(binary->getLHS(), state, false, eval_lvalue_target);
                         return;
                     }
                     if (binary->getOpcode() == BO_LAnd || binary->getOpcode() == BO_LOr) {
@@ -452,11 +483,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                              (binary->getOpcode() == BO_LOr && lhs)))
                             return;
                         auto eval_rhs = [&](llvm::BitVector& target) {
-                            auto rhs_path = contextualize(binary->getRHS());
-                            if (rhs_path.root)
-                                read_path(target, rhs_path, binary->getRHS(), diagnose);
-                            else
-                                self(binary->getRHS(), target, true, self);
+                            self(binary->getRHS(), target, true, self);
                         };
                         if (binary->getLHS()->EvaluateAsBooleanCondition(lhs, visitor.context)) {
                             eval_rhs(state);

@@ -815,6 +815,63 @@ int assignment_destination_default_member() {
     AssignmentDestinationDefaultMember value{};
     return value.first;
 }
+struct LogicalRhsSideEffectDefault {
+    int first = true && (later = 1, later);
+    int later = 2;
+};
+int logical_rhs_side_effect_default() {
+    LogicalRhsSideEffectDefault value{};
+    return value.first;
+}
+struct DereferenceAddressDefault {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = *&later;
+    int later = 1;
+};
+struct ConditionalIncrementDefault {
+    // expected-warning@+2 {{read before definite initialization of 'value.later'}}
+    // expected-warning@+1 {{read before definite initialization of 'value.other'}}
+    int first = ++(aggregate_default_member_condition() ? later : other);
+    int later = 1;
+    int other = 2;
+};
+int dereference_address_default() {
+    DereferenceAddressDefault value{};
+    return value.first;
+}
+int conditional_increment_default() {
+    ConditionalIncrementDefault value{};
+    return value.first;
+}
+struct ConditionalAssignmentTargetDefault {
+    int first = (((true ? later : other) = 1), later);
+    int later = 2;
+    int other = 3;
+};
+int conditional_assignment_target_default() {
+    ConditionalAssignmentTargetDefault value{};
+    return value.first;
+}
+struct DynamicAssignmentTargetDefault {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = (((aggregate_default_member_condition() ? later : other) = 1), later);
+    int later = 2;
+    int other = 3;
+};
+int dynamic_assignment_target_default() {
+    DynamicAssignmentTargetDefault value{};
+    return value.first;
+}
+struct ConditionalCompoundTargetDefault {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = ((true ? later : other) += 1);
+    int later = 2;
+    int other = 3;
+};
+int conditional_compound_target_default() {
+    ConditionalCompoundTargetDefault value{};
+    return value.first;
+}
 struct NoexceptDefaultMember {
     bool first = noexcept(later + 1);
     // expected-warning@+1 {{read before definite initialization of 'value.later'}}

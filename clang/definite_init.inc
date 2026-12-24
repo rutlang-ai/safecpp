@@ -1608,6 +1608,26 @@ public:
 
     bool shouldVisitTemplateInstantiations() const { return true; }
 
+    bool has_static_storage_initializer(const CXXConstructExpr* expr) const {
+        DynTypedNode current = DynTypedNode::create(*expr);
+        for (unsigned depth = 0; depth < 16; ++depth) {
+            const auto parents = context.getParents(current);
+            if (parents.size() != 1) return false;
+            if (const auto* var = parents[0].get<VarDecl>())
+                return var->getStorageDuration() == SD_Static ||
+                       var->getStorageDuration() == SD_Thread;
+            if (const auto* parent_expr = parents[0].get<Expr>()) {
+                if (!isa<ExprWithCleanups>(parent_expr) && !isa<ParenExpr>(parent_expr) &&
+                    !isa<ImplicitCastExpr>(parent_expr) && !isa<ExplicitCastExpr>(parent_expr))
+                    return false;
+                current = DynTypedNode::create(*parent_expr);
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+
     bool analyze(const FunctionDecl* fn) {
         if (!fn->doesThisDeclarationHaveABody() || fn->isDependentContext() ||
             !in_scope(fn->getLocation()) || !fn->getBody() || !visited.insert(fn).second)
@@ -1637,7 +1657,7 @@ public:
         // An implicit default constructor can evaluate a default member
         // initializer that reads an earlier, still indeterminate member.
         if (ctor->isDefaulted() && ctor->isDefaultConstructor() &&
-            !expr->requiresZeroInitialization())
+            !expr->requiresZeroInitialization() && !has_static_storage_initializer(expr))
             return analyze(ctor);
         return true;
     }

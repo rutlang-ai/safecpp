@@ -654,6 +654,45 @@ void binary_conditional_controls() {
     BinaryConditionalNoreturnConstant constant{};
     BinaryConditionalNoreturnDynamic dynamic{};
 }
+struct StaticStorageZeroInit {
+    int a;
+    // expected-warning@+1 {{read before definite initialization of 'this.a'}}
+    int b = *(&a);
+};
+StaticStorageZeroInit namespace_zero_init;
+thread_local StaticStorageZeroInit thread_zero_init;
+int static_zero_init_control() {
+    static StaticStorageZeroInit local_zero_init;
+    return namespace_zero_init.b + thread_zero_init.b + local_zero_init.b;
+}
+int automatic_zero_init_control() {
+    StaticStorageZeroInit value;
+    return value.b;
+}
+struct StaticOnlyZeroInit {
+    int a;
+    int b = *(&a);
+};
+static StaticOnlyZeroInit static_only_zero_init;
+int static_only_zero_init_control() { return static_only_zero_init.b; }
+struct NewZeroInitNegative {
+    int a;
+    // expected-warning@+1 {{read before definite initialization of 'this.a'}}
+    int b = *(&a);
+};
+int new_zero_init_negative() {
+    NewZeroInitNegative* value = new NewZeroInitNegative;
+    return value->b;
+}
+struct StaticNewZeroInitNegative {
+    int a;
+    // expected-warning@+1 {{read before definite initialization of 'this.a'}}
+    int b = *(&a);
+};
+int static_pointer_new_zero_init_negative() {
+    static StaticNewZeroInitNegative* value = new StaticNewZeroInitNegative;
+    return value->b;
+}
 struct BoundDmiInner {
     int a;
     int b;

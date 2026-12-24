@@ -71,16 +71,54 @@ To reuse an existing plugin build directly, run
 ### Definite initialization of locals and fields
 
 Run `build/safecpp/safecpp check --checks init example.cc` to select this
-check alone. It follows scalar automatic variables and named scalar fields,
-including nested fields, pointers, enums and bit-fields. Assignments,
-in-class defaults and value initialization establish facts; branch joins
-retain only facts established on every reachable predecessor. User-provided
-constructors must initialize tracked fields on every normal exit.
+check alone. It also runs by default. No annotations, source instrumentation
+or runtime state are required.
 
-The analysis is intraprocedural and conservative. It does not cover arrays,
-unions, arbitrary aliases or reads hidden inside callees. See the
-[initialization cases](clang/fixtures/definite_init_cases.cc) and
-[branch combinations](tests/test_definite_init.py).
+```cpp
+struct Sample {
+    int count;
+    int sum = 0;
+};
+
+int average(bool ready) {
+    Sample sample;
+    if (ready) sample.count = 2;
+    return sample.sum / sample.count;
+}
+```
+
+The checker reports `read before definite initialization of 'sample.count'`
+because the path with `ready == false` reaches the division. Returning early
+on that path fixes the example. Initializing the count to zero would still
+leave a possible division by zero, which is outside this check.
+
+The checker follows scalar automatic variables and named scalar fields
+of local objects, including nested fields, pointers, enums and bit-fields.
+Each object has its own state. Assignments, in-class defaults and value
+initialization establish facts. Compound assignments and increments also
+read their destination. A join retains only facts established on every
+reachable predecessor. Loop-local declarations reset their state on each
+iteration. The checker also follows direct local references and simple
+stable pointers initialized with an address.
+
+User-provided constructors must initialize tracked fields on every normal
+exit, including early returns. Initializer expressions run in declaration
+order. A constructor that throws before completing need not initialize
+the remaining fields. The checker also examines reads in implicit default
+member initialization and defaulted copies of local objects.
+
+This analysis is intraprocedural. It does not cover array elements, unions,
+base subobjects, arbitrary aliases, heap contents or reads hidden inside
+a callee. It recognizes the guaranteed result writes of Clang's generic
+add, subtract and multiply overflow builtins and simple forwarding wrappers.
+Other output arguments do not prove assignment. A helper that initializes
+a field or a repeated condition may therefore produce a conservative
+diagnostic. Functions exceeding 4,096 CFG blocks or 16,384 tracked objects
+and subobjects get an incomplete-analysis diagnostic.
+
+See the [initialization cases](clang/fixtures/definite_init_cases.cc) and
+[exhaustive branch combinations](tests/test_definite_init.py). SARIF
+reports use `safecpp/init`.
 
 ### Parallel checks, incremental runs and SARIF
 

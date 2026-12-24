@@ -625,7 +625,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             if (const auto* member = dyn_cast<MemberExpr>(expr))
                 return cannot_complete_normally(member->getBase());
             if (const auto* deletion = dyn_cast<CXXDeleteExpr>(expr))
-                return cannot_complete_normally(deletion->getArgument());
+                return cannot_complete_normally(deletion->getArgument()) ||
+                       mandatory_noreturn_delete(deletion);
             if (const auto* subscript = dyn_cast<ArraySubscriptExpr>(expr)) {
                 if (cannot_complete_normally(subscript->getLHS())) return true;
                 return cannot_complete_normally(subscript->getRHS());
@@ -1629,8 +1630,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 if (const auto* deletion = dyn_cast<CXXDeleteExpr>(current)) {
                     const auto* argument = deletion->getArgument();
                     self(argument, state, true, self);
-                    if (on_throw && !cannot_complete_normally(argument) &&
-                        !known_null_pointer(argument) &&
+                    if (cannot_complete_normally(argument)) return;
+                    if (on_throw && !known_null_pointer(argument) &&
                         potentially_throwing_delete(deletion))
                         on_throw(state);
                     return;
@@ -1973,6 +1974,29 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             const auto spec = destructor->getExceptionSpecType();
             return spec != EST_BasicNoexcept && spec != EST_NoexceptTrue &&
                    spec != EST_DynamicNone;
+        }
+
+        bool mandatory_noreturn_delete(const CXXDeleteExpr* expr) const {
+            const auto* operator_delete = expr->getOperatorDelete();
+            if (!operator_delete || operator_delete->isDestroyingOperatorDelete()) return false;
+            const auto destroyed = expr->getDestroyedType();
+            if (destroyed.isNull()) return false;
+            const auto* record = destroyed->getAsCXXRecordDecl();
+            if (!record || !record->hasDefinition()) return false;
+            const auto* destructor = record->getDestructor();
+            if (!destructor || !destructor->isNoReturn()) return false;
+            const auto* allocation =
+                dyn_cast<CXXNewExpr>(expr->getArgument()->IgnoreParenImpCasts());
+            if (!allocation || allocation->shouldNullCheckAllocation()) return false;
+            const auto* allocated_record =
+                allocation->getAllocatedType().getNonReferenceType()->getAsCXXRecordDecl();
+            if (allocated_record != record) return false;
+            if (!expr->isArrayForm()) return true;
+            const auto size = allocation->getArraySize();
+            if (!size) return false;
+            Expr::EvalResult result;
+            return (*size)->EvaluateAsRValue(result, visitor.context) && result.Val.isInt() &&
+                   !result.Val.getInt().isZero();
         }
 
         bool potentially_throwing_typeid(const CXXTypeidExpr* expr) const {

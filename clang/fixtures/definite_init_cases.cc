@@ -1,4 +1,5 @@
 #include <typeinfo>
+#include <new>
 
 namespace definite_init {
 using TypeInfo = std::type_info;
@@ -3704,6 +3705,46 @@ struct TrackedShiftTemporaryLeft {
     int first = ((TrackedNestedCleanupStop{}, 0) << later);
     int later = 1;
 };
+struct TrackedDeleteMandatory {
+    int first = (delete new TrackedNestedCleanupStop, 0);
+    int second = later;
+    int later = 1;
+};
+struct TrackedDeleteSameExpression {
+    int first = (delete new TrackedNestedCleanupStop, later);
+    int later = 1;
+};
+struct TrackedDeletePointer {
+    TrackedNestedCleanupStop* pointer;
+    int first = (delete pointer, 0);
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int second = later;
+    int later;
+};
+struct TrackedDeleteNothrow {
+    int first = (delete new (std::nothrow) TrackedNestedCleanupStop, 0);
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int second = later;
+    int later;
+};
+struct TrackedDeleteArrayPositive {
+    int first = (delete[] new TrackedNestedCleanupStop[1], 0);
+    int second = later;
+    int later;
+};
+struct TrackedDeleteArrayZero {
+    int first = (delete[] new TrackedNestedCleanupStop[0], 0);
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int second = later;
+    int later;
+};
+struct TrackedDeleteArrayDynamic {
+    unsigned count;
+    int first = (delete[] new TrackedNestedCleanupStop[count], 0);
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int second = later;
+    int later;
+};
 struct TrackedNestedThrowDestructor {
     [[noreturn]] ~TrackedNestedThrowDestructor() noexcept(false);
 };
@@ -3922,6 +3963,48 @@ void tracked_shift_writing_left_case() {
 void tracked_shift_temporary_left_case() {
     try {
         TrackedShiftTemporaryLeft value{};
+        (void)value;
+    } catch (...) {}
+}
+void tracked_delete_mandatory_case() {
+    try {
+        TrackedDeleteMandatory value{};
+        (void)value;
+    } catch (...) {}
+}
+void tracked_delete_same_expression_case() {
+    try {
+        TrackedDeleteSameExpression value{};
+        (void)value;
+    } catch (...) {}
+}
+void tracked_delete_pointer_case(TrackedNestedCleanupStop* pointer) {
+    try {
+        TrackedDeletePointer value{pointer};
+        (void)value;
+    } catch (...) {}
+}
+void tracked_delete_nothrow_case() {
+    try {
+        TrackedDeleteNothrow value{};
+        (void)value;
+    } catch (...) {}
+}
+void tracked_delete_array_positive_case() {
+    try {
+        TrackedDeleteArrayPositive value{};
+        (void)value;
+    } catch (...) {}
+}
+void tracked_delete_array_zero_case() {
+    try {
+        TrackedDeleteArrayZero value{};
+        (void)value;
+    } catch (...) {}
+}
+void tracked_delete_array_dynamic_case(unsigned count) {
+    try {
+        TrackedDeleteArrayDynamic value{count};
         (void)value;
     } catch (...) {}
 }

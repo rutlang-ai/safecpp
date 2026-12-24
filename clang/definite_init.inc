@@ -427,6 +427,62 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             }
         }
 
+        bool always_throws(const Expr* expr) const {
+            expr = expr ? expr->IgnoreParenImpCasts() : nullptr;
+            if (!expr) return false;
+            if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr))
+                return always_throws(cast->getSubExpr());
+            if (const auto* cleanup = dyn_cast<ExprWithCleanups>(expr))
+                return always_throws(cleanup->getSubExpr());
+            if (isa<CXXThrowExpr>(expr)) return true;
+            if (const auto* comma = dyn_cast<BinaryOperator>(expr);
+                comma && comma->getOpcode() == BO_Comma)
+                return always_throws(comma->getLHS()) || always_throws(comma->getRHS());
+            if (const auto* binary = dyn_cast<BinaryOperator>(expr)) {
+                if (binary->isAssignmentOp()) return always_throws(binary->getRHS());
+                if (binary->getOpcode() == BO_LAnd || binary->getOpcode() == BO_LOr) {
+                    if (always_throws(binary->getLHS())) return true;
+                    bool lhs;
+                    if (binary->getLHS()->EvaluateAsBooleanCondition(lhs, visitor.context) &&
+                        ((binary->getOpcode() == BO_LAnd && !lhs) ||
+                         (binary->getOpcode() == BO_LOr && lhs)))
+                        return false;
+                    if (!binary->getLHS()->EvaluateAsBooleanCondition(lhs, visitor.context))
+                        return false;
+                    return always_throws(binary->getRHS());
+                }
+            }
+            if (const auto* conditional = dyn_cast<ConditionalOperator>(expr)) {
+                bool condition;
+                if (conditional->getCond()->EvaluateAsBooleanCondition(condition,
+                                                                       visitor.context))
+                    return always_throws(condition ? conditional->getTrueExpr()
+                                                  : conditional->getFalseExpr());
+                return always_throws(conditional->getTrueExpr()) &&
+                       always_throws(conditional->getFalseExpr());
+            }
+            return false;
+        }
+
+        bool flows_to_initializer(const Expr* value, const Expr* root) const {
+            if (value == root) return true;
+            const auto parents = visitor.context.getParents(*value);
+            if (parents.size() != 1) return false;
+            const auto* parent = parents[0].get<Expr>();
+            if (!parent) return false;
+            if (isa<ExprWithCleanups>(parent) || isa<ParenExpr>(parent) ||
+                isa<ImplicitCastExpr>(parent) || isa<ExplicitCastExpr>(parent))
+                return flows_to_initializer(parent, root);
+            if (const auto* comma = dyn_cast<BinaryOperator>(parent);
+                comma && comma->getOpcode() == BO_Comma && comma->getRHS() == value)
+                return flows_to_initializer(parent, root);
+            if (const auto* conditional = dyn_cast<ConditionalOperator>(parent);
+                conditional && (conditional->getTrueExpr() == value ||
+                                conditional->getFalseExpr() == value))
+                return flows_to_initializer(parent, root);
+            return false;
+        }
+
         void read_default_member(llvm::BitVector& facts, const CXXDefaultInitExpr* expr,
                                  bool diagnose, const Path* context = nullptr) {
             const auto it = default_member_inits.find(expr);
@@ -610,6 +666,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     return;
                 }
                 current = current->IgnoreParenImpCasts();
+                if (const auto* throwing = dyn_cast<CXXThrowExpr>(current)) {
+                    if (const auto* operand = throwing->getSubExpr())
+                        self(operand, state, true, self);
+                    return;
+                }
                 if (isa<CXXNoexceptExpr>(current)) return;
                 if (const auto* trait = dyn_cast<UnaryExprOrTypeTraitExpr>(current);
                     trait && (trait->getKind() == UETT_SizeOf || trait->getKind() == UETT_AlignOf ||
@@ -628,7 +689,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 {
                     const auto* record = current->getType().getNonReferenceType()
                                              ->getAsCXXRecordDecl();
-                    if (record && record->isAggregate() &&
+                    if (need_value && flows_to_initializer(current, expr->getExpr()) && record &&
+                        record->isAggregate() &&
                         (isa<InitListExpr>(current) || isa<CXXParenListInitExpr>(current))) {
                         auto eval_aggregate = [&](const Expr* aggregate, Path base,
                                                   llvm::BitVector& facts, auto&& recurse) -> void {
@@ -733,6 +795,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 }
                 if (const auto* conditional = dyn_cast<ConditionalOperator>(current)) {
                     self(conditional->getCond(), state, true, self);
+                    if (always_throws(conditional->getCond())) return;
                     bool condition;
                     if (conditional->getCond()->EvaluateAsBooleanCondition(condition,
                                                                           visitor.context)) {
@@ -743,14 +806,25 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         auto on_false = state;
                         self(conditional->getTrueExpr(), on_true, need_value, self);
                         self(conditional->getFalseExpr(), on_false, need_value, self);
-                        on_true &= on_false;
-                        state = std::move(on_true);
+                        const bool true_terminates = always_throws(conditional->getTrueExpr());
+                        const bool false_terminates = always_throws(conditional->getFalseExpr());
+                        if (true_terminates && false_terminates)
+                            state.reset();
+                        else if (true_terminates)
+                            state = std::move(on_false);
+                        else if (false_terminates)
+                            state = std::move(on_true);
+                        else {
+                            on_true &= on_false;
+                            state = std::move(on_true);
+                        }
                     }
                     return;
                 }
                 if (const auto* binary = dyn_cast<BinaryOperator>(current)) {
                     if (binary->getOpcode() == BO_Comma) {
                         self(binary->getLHS(), state, false, self);
+                        if (always_throws(binary->getLHS())) return;
                         self(binary->getRHS(), state, need_value, self);
                         return;
                     }

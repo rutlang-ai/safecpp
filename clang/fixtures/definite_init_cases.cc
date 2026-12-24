@@ -559,6 +559,143 @@ int cleanup_aggregate_member_constructor_forward() {
     CleanupAggregateMemberConstructorForward value;
     return value.pair.b;
 }
+struct TemporaryAggregateDefaultMember {
+    // expected-warning@+1 {{read before definite initialization of 'value.inner.b'}}
+    Pair inner = (static_cast<void>(CleanupAggregateTemporary{}), Pair{inner.b, 0});
+};
+int temporary_aggregate_default_member() {
+    TemporaryAggregateDefaultMember value{};
+    return value.inner.a;
+}
+struct ThrowingDefaultMember {
+    int first = (throw 1, later);
+    int later = 1;
+};
+int throwing_default_member() {
+    try {
+        ThrowingDefaultMember value{};
+        return value.first;
+    } catch (...) {
+        return 0;
+    }
+}
+struct ThrowingDefaultMemberOperand {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = (throw later, 0);
+    int later = 1;
+};
+int throwing_default_member_operand() {
+    try {
+        ThrowingDefaultMemberOperand value{};
+        return value.first;
+    } catch (...) {
+        return 0;
+    }
+}
+void consume_cleanup_pair(Pair);
+struct TemporaryPairDefaultMember {
+    // expected-warning@+1 {{read before definite initialization of 'value.inner.b'}}
+    Pair inner = (static_cast<void>(Pair{1, 2}), Pair{inner.b, 0});
+};
+int temporary_pair_default_member() {
+    TemporaryPairDefaultMember value{};
+    return value.inner.a;
+}
+struct ParenthesizedTemporaryPairDefaultMember {
+    Pair inner = (static_cast<void>(Pair{1, 2}), Pair{1, inner.a});
+};
+int parenthesized_temporary_pair_default_member() {
+    ParenthesizedTemporaryPairDefaultMember value{};
+    return value.inner.a;
+}
+struct ArgumentPairDefaultMember {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = (consume_cleanup_pair(Pair{1, 2}), later);
+    int later = 1;
+};
+int argument_pair_default_member() {
+    ArgumentPairDefaultMember value{};
+    return value.first;
+}
+struct ConditionalThrowDefaultMember {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = (aggregate_default_member_condition() ? throw 1 : later, later);
+    int later = 1;
+};
+struct ConditionalThrowWriteDefaultMember {
+    int first = ((aggregate_default_member_condition() ? throw 1 : (later = 1)), later);
+    int later;
+};
+int conditional_throw_write_default_member() {
+    try {
+        ConditionalThrowWriteDefaultMember value{};
+        return value.first;
+    } catch (...) {
+        return 0;
+    }
+}
+int conditional_throw_default_member() {
+    try {
+        ConditionalThrowDefaultMember value{};
+        return value.first;
+    } catch (...) {
+        return 0;
+    }
+}
+struct BothThrowDefaultMember {
+    int first = (aggregate_default_member_condition() ? throw 1 : throw 2, later);
+    int later = 1;
+};
+int both_throw_default_member() {
+    try {
+        BothThrowDefaultMember value{};
+        return value.first;
+    } catch (...) {
+        return 0;
+    }
+}
+struct CastThrowDefaultMember {
+    int n = (static_cast<void>(throw 1), later);
+    int later = 1;
+};
+struct AssignmentThrowDefaultMember {
+    int n = ((x = (throw 1, 1)), later);
+    int x;
+    int later = 1;
+};
+struct ShortCircuitThrowDefaultMember {
+    int n = (true && (throw 1, true), later);
+    int later = 1;
+};
+int abrupt_default_member_controls() {
+    try {
+        CastThrowDefaultMember a{};
+        AssignmentThrowDefaultMember b{};
+        ShortCircuitThrowDefaultMember d{};
+        return a.n + b.n + d.n;
+    } catch (...) {
+        return 0;
+    }
+}
+struct UnknownAndThrowDefaultMember {
+    // expected-warning@+1 {{read before definite initialization of 'a.later'}}
+    int n = (aggregate_default_member_condition() && (throw 1, true), later);
+    int later;
+};
+struct UnknownOrThrowDefaultMember {
+    // expected-warning@+1 {{read before definite initialization of 'b.later'}}
+    int n = (aggregate_default_member_condition() || (throw 1, true), later);
+    int later;
+};
+int unknown_short_circuit_throw_default_members() {
+    try {
+        UnknownAndThrowDefaultMember a{};
+        UnknownOrThrowDefaultMember b{};
+        return a.n + b.n;
+    } catch (...) {
+        return 0;
+    }
+}
 struct OverflowDefaultMember {
     int first = (__builtin_add_overflow(1, 2, &later), later);
     int later;

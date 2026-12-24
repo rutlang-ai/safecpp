@@ -648,6 +648,72 @@ int choose_default_member_forward_read() {
     ChooseBForwardRead value{};
     return value.i.b;
 }
+int choose_source_selected_read() {
+    int value;
+    // expected-warning@+1 {{read before definite initialization of 'value'}}
+    return __builtin_choose_expr(1, value, value);
+}
+int choose_source_selected_projection() {
+    P value;
+    // expected-warning@+1 {{read before definite initialization of 'value.a'}}
+    return __builtin_choose_expr(1, value, value).a;
+}
+int choose_source_discarded_projection() {
+    P first{}, second;
+    second.a = 1;
+    return __builtin_choose_expr(0, first, second).a;
+}
+int choose_source_comma_lhs_read() {
+    int value;
+    // expected-warning@+1 {{read before definite initialization of 'value'}}
+    return (value + 1, 0);
+}
+struct ChooseDmiInner {
+    int a;
+    int b;
+};
+struct ChooseDmiOuter {
+    ChooseDmiInner i;
+};
+struct ChooseDmiNested {
+    ChooseDmiOuter outer = {(void(), ChooseDmiInner{1, outer.i.a})};
+};
+struct ChooseDmiNestedForward {
+    // expected-warning@+1 {{read before definite initialization of 'forward.outer.i.a'}}
+    ChooseDmiOuter outer = {(void(), ChooseDmiInner{outer.i.a, 1})};
+};
+int choose_dmi_nested_destination() {
+    ChooseDmiNested value{};
+    ChooseDmiNestedForward forward{};
+    return value.outer.i.b + forward.outer.i.b;
+}
+struct ChooseDmiNestedCommaLhs {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    ChooseDmiOuter outer = {((void)(later + 1), ChooseDmiInner{1, outer.i.a})};
+    int later;
+};
+bool choose_dmi_nested_flag();
+struct ChooseDmiNestedConditional {
+    ChooseDmiOuter outer = {
+        // expected-warning@+1 {{read before definite initialization of 'conditional.outer.i.b'}}
+        choose_dmi_nested_flag() ? ChooseDmiInner{1, outer.i.a} : ChooseDmiInner{outer.i.b, 0}};
+};
+int choose_dmi_nested_wrappers() {
+    ChooseDmiNestedCommaLhs value{};
+    ChooseDmiNestedConditional conditional{};
+    return value.outer.i.b + conditional.outer.i.b;
+}
+ChooseDmiInner choose_dmi_make_inner();
+struct ChooseDmiFactoryOuter {
+    ChooseDmiInner i;
+    int c;
+};
+struct ChooseDmiFactory {
+    ChooseDmiFactoryOuter outer = {choose_dmi_make_inner(), outer.i.a};
+};
+void choose_dmi_factory_destination() {
+    ChooseDmiFactory value{};
+}
 int choose_cfg_selected_destination() {
     int value;
     __builtin_choose_expr(1, value, value) = 1;

@@ -112,6 +112,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             if (const auto* cast = dyn_cast<ExplicitCastExpr>(e);
                 cast && cast->getCastKind() == CK_NoOp)
                 return location(cast->getSubExpr(), depth + 1);
+            if (const auto* choose = dyn_cast<ChooseExpr>(e);
+                choose && !choose->isConditionDependent())
+                return location(choose->getChosenSubExpr(), depth + 1);
             if (const auto* ref = dyn_cast<DeclRefExpr>(e))
                 if (const auto* binding = dyn_cast<BindingDecl>(ref->getDecl());
                     binding && binding->getBinding())
@@ -505,6 +508,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             if (!context && it == default_member_inits.end()) return;
             const Path base = context ? *context : it->second;
             Path expression_base = base;
+            Path destination_base = base;
+            const Expr* destination_root = expr->getExpr();
             auto contextualize = [&](const Expr* value,
                                      llvm::ArrayRef<const FieldDecl*> suffix = {}) {
                 auto path = location(value);
@@ -727,8 +732,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     const auto* record = current->getType().getNonReferenceType()
                                              ->getAsCXXRecordDecl();
                     if (need_value &&
-                        (flows_to_initializer(current, expr->getExpr()) ||
-                         destination_aggregate(expr->getExpr()) == current) &&
+                        (flows_to_initializer(current, destination_root) ||
+                         destination_aggregate(destination_root) == current) &&
                         record &&
                         record->isAggregate() &&
                         (isa<InitListExpr>(current) || isa<CXXParenListInitExpr>(current))) {
@@ -772,10 +777,16 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                                                      ->getAsCXXRecordDecl()
                                                                : nullptr;
                                 if (field && child_record && child_record->hasDefinition() &&
-                                    child_record->isAggregate() &&
-                                    (isa<InitListExpr>(child_expr) ||
-                                     isa<CXXParenListInitExpr>(child_expr))) {
-                                    recurse(child_expr, child_path, facts, recurse);
+                                    child_record->isAggregate()) {
+                                    const auto* saved_destination = destination_root;
+                                    const auto saved_base = destination_base;
+                                    destination_root = child_expr;
+                                    destination_base = child_path;
+                                    self(child_expr, facts, !field->getType()->isReferenceType(), self);
+                                    destination_base = saved_base;
+                                    destination_root = saved_destination;
+                                    if (!cannot_complete_normally(child_expr))
+                                        write(facts, child_path);
                                 } else {
                                     self(child_expr, facts,
                                          !field->getType()->isReferenceType(), self);
@@ -801,9 +812,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                 }
                             }
                         };
-                        auto aggregate_base = base;
-                        if (aggregate_base.fields.empty() ||
-                            aggregate_base.fields.back() != expr->getField())
+                        auto aggregate_base = destination_base;
+                        if (destination_root == expr->getExpr() &&
+                            (aggregate_base.fields.empty() ||
+                             aggregate_base.fields.back() != expr->getField()))
                             aggregate_base.fields.push_back(expr->getField());
                         eval_aggregate(current, aggregate_base, state, eval_aggregate);
                         return;
@@ -1280,6 +1292,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 collect_read(cast->getSubExpr(), arm, suffix);
                 return;
             }
+            if (const auto* choose = dyn_cast<ChooseExpr>(expr);
+                choose && !choose->isConditionDependent()) {
+                collect_read(choose->getChosenSubExpr(), arm, suffix);
+                return;
+            }
             if (const auto* member = dyn_cast<MemberExpr>(expr)) {
                 if (const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl())) {
                     llvm::SmallVector<const FieldDecl*, 4> next(suffix.begin(), suffix.end());
@@ -1305,6 +1322,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr);
                 cast && cast->getCastKind() == CK_NoOp) {
                 collect_copy_read(cast->getSubExpr(), move, assignment, arm, suffix);
+                return;
+            }
+            if (const auto* choose = dyn_cast<ChooseExpr>(expr);
+                choose && !choose->isConditionDependent()) {
+                collect_copy_read(choose->getChosenSubExpr(), move, assignment, arm, suffix);
                 return;
             }
             if (const auto* materialized = dyn_cast<MaterializeTemporaryExpr>(expr)) {

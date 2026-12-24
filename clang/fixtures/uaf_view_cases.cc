@@ -364,6 +364,43 @@ char tracked_reference_field_reassign(Store& a, Store& b) {
     // expected-warning@+1 {{after owning lease/slot}}
     return *p;
 }
+char tracked_reference_field_offset(Store& a, Store& b) {
+    auto p = a.data();
+    PointerReferenceField ref{p};
+    auto& q = ref.value;
+    p = b.data();
+    auto old = q + 1;
+    p = a.data();
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *old;
+}
+char tracked_reference_field_live_alias(Store& a, Store& b) {
+    auto p = a.data();
+    PointerReferenceField ref{p};
+    auto& q = ref.value;
+    p = b.data();
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *q;
+}
+char tracked_reference_field_live_alias_clean(Store& a, Store& b) {
+    auto p = a.data();
+    PointerReferenceField ref{p};
+    auto& q = ref.value;
+    p = b.data();
+    a.reset();
+    return *q;
+}
+char tracked_reference_field_assignment_alias(Store& a, Store& b) {
+    auto p = a.data();
+    PointerReferenceField ref{p};
+    auto& q = ref.value;
+    q = b.data();
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *p;
+}
 struct SpanReferenceField {
     Bytes& value;
 };

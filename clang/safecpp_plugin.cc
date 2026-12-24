@@ -5789,7 +5789,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         if (!expr || depth > 8) return {};
         expr = strip_syntax_wrappers(expr);
         if (!expr) return {};
-        if (isa<MemberExpr>(expr) || isa<CallExpr>(expr)) {
+        if (isa<MemberExpr>(expr) || isa<CallExpr>(expr) ||
+            (isa<DeclRefExpr>(expr) && expr->getType()->isPointerType())) {
             auto tree = projected_views(expr, state);
             if (auto it = tree.find({}); it != tree.end()) return it->second.owners;
         }
@@ -6165,7 +6166,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         if (!expr || depth > 8) return flags;
         expr = strip_syntax_wrappers(expr);
         if (!expr) return flags;
-        if (isa<MemberExpr>(expr) || isa<CallExpr>(expr)) {
+        if (isa<MemberExpr>(expr) || isa<CallExpr>(expr) ||
+            (isa<DeclRefExpr>(expr) && expr->getType()->isPointerType())) {
             auto tree = projected_views(expr, state);
             if (auto it = tree.find({}); it != tree.end()) return {it->second.dead, false};
         }
@@ -6875,6 +6877,14 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                                    CfgState& state) {
         if (origin && isa<DeclStmt>(origin) && var->getType()->isReferenceType() &&
             var->getType().getNonReferenceType()->isPointerType()) {
+            auto tree = stored_views(init, state);
+            if (!tree.empty()) {
+                auto it = tree.find({});
+                if (it != tree.end() && !it->second.references.empty()) {
+                    state.views[var] = std::move(tree);
+                    return;
+                }
+            }
             std::set<const VarDecl*> ptr_targets = derive_ptr_ref_targets(init, state);
             if (!ptr_targets.empty()) {
                 state.dead_aliases.erase(var);
@@ -7231,6 +7241,9 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 }
                 if (const auto* ref = dyn_cast_or_null<DeclRefExpr>(lhs)) {
                     if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
+                        if (var->getType()->isReferenceType() &&
+                            assign_view_reference_field(var, {}, bop->getRHS(), bop, state))
+                            return;
                         if (var->getType()->isPointerType()) {
                             rebind_var_aliases(var, bop->getRHS(), bop, state);
                             return;

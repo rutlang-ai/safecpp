@@ -2785,6 +2785,17 @@ int conditional_deref_scalar(bool b) {
     // expected-warning@+1 {{read before definite initialization of 'second'}}
     return *(b ? p : q);
 }
+int conditional_deref_mixed_lvalue_prvalue(bool b) {
+    int x, y = 0;
+    auto* p = &x;
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return *(b ? p : &y);
+}
+int conditional_deref_mixed_initialized(bool b) {
+    int x = 1, y = 0;
+    auto* p = &x;
+    return *(b ? p : &y);
+}
 int conditional_deref_expression(bool b) {
     int first, second;
     auto* p = &first;
@@ -2794,6 +2805,18 @@ int conditional_deref_expression(bool b) {
     return b ? *p : *q;
 }
 struct ConditionalDerefValue { int value; };
+int conditional_arrow_nested(bool b) {
+    ConditionalDerefValue first, second{};
+    auto* p = &first;
+    // expected-warning@+1 {{read before definite initialization of 'first.value'}}
+    return (b ? &second : p)->value;
+}
+ConditionalDerefValue conditional_copy_nested(bool b) {
+    ConditionalDerefValue first, second{};
+    auto* p = &first;
+    // expected-warning@+1 {{read before definite initialization of 'first.value'}}
+    return *(b ? &second : p);
+}
 ConditionalDerefValue conditional_deref_copy(bool b) {
     ConditionalDerefValue first, second;
     auto* p = &first;
@@ -2811,6 +2834,31 @@ int conditional_deref_projected(bool b) {
     // expected-warning@+1 {{read before definite initialization of 'second.first'}}
     return (*(b ? p : q)).first;
 }
+struct NestedImplicitInner {
+    int a;
+    // expected-warning@+1 {{read before definite initialization of 'this.a'}}
+    int b = *(&a);
+};
+struct NestedImplicitOuter { NestedImplicitInner inner; };
+int nested_implicit_default_test() {
+    NestedImplicitOuter value;
+    return value.inner.b;
+}
+struct NestedZeroInner { int a; int b = *(&a); };
+struct NestedZeroOuter {
+    NestedZeroInner inner;
+    NestedZeroOuter() = default;
+};
+int nested_implicit_value_test() {
+    NestedZeroOuter value{};
+    return value.inner.b;
+}
+int nested_implicit_static_test() {
+    static NestedZeroOuter value;
+    return value.inner.b;
+}
+thread_local NestedZeroOuter nested_implicit_thread_value;
+int nested_implicit_thread_test() { return nested_implicit_thread_value.inner.b; }
 int conditional_deref_assignment(bool b) {
     ConditionalDerefPair first, second;
     auto* p = &first;

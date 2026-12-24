@@ -446,6 +446,52 @@ int nested_constructor_aggregate_prefixes() {
     NestedConstructorLaterRead later;
     return valid.p.inner.x + invalid.p.inner.x + later.p.inner.x;
 }
+int conditional_member_projection(bool flag) {
+    Pair first, second;
+    // expected-warning@+2 {{read before definite initialization of 'first.a'}}
+    // expected-warning@+1 {{read before definite initialization of 'second.a'}}
+    int read = (flag ? first : second).a;
+    (flag ? first : first).a = 1;
+    return read + first.a;
+}
+int conditional_member_projection_predecessors(bool flag) {
+    Pair first, second;
+    return (flag ? (first.a = 1, first) : (second.a = 1, second)).a;
+}
+int conditional_member_projection_wrappers(bool flag) {
+    Pair first;
+    ((0, flag ? first : first)).a = 1;
+    (static_cast<Pair&>(flag ? first : first)).a = 1;
+    return first.a;
+}
+struct NestedProjectionPair {
+    Pair inner;
+};
+int conditional_nested_member_projection(bool flag) {
+    NestedProjectionPair first, second;
+    // expected-warning@+2 {{read before definite initialization of 'first.inner.a'}}
+    // expected-warning@+1 {{read before definite initialization of 'second.inner.a'}}
+    return (flag ? first : second).inner.a;
+}
+struct OverflowDefaultMember {
+    int first = (__builtin_add_overflow(1, 2, &later), later);
+    int later;
+};
+int overflow_default_member_projection() {
+    OverflowDefaultMember value{};
+    return value.first;
+}
+int forward_overflow(int* output) {
+    return __builtin_add_overflow(1, 2, output);
+}
+struct OverflowForwardDefaultMember {
+    int first = (forward_overflow(&later), later);
+    int later;
+};
+int overflow_forward_default_member_projection() {
+    OverflowForwardDefaultMember value{};
+    return value.first;
+}
 
 struct ConditionalCopySource {
     int value;

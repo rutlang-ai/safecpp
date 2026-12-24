@@ -48,7 +48,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         // Leaves of each object occupy consecutive bits.
         llvm::DenseMap<const ValueDecl*, std::pair<unsigned, unsigned>> slots;
         llvm::DenseSet<const Stmt*> diagnosed;
-        llvm::DenseSet<const Expr*> branch_reads;
+        llvm::DenseMap<const Expr*, llvm::SmallVector<const FieldDecl*, 4>> branch_reads;
         struct CopyRead {
             bool move;
             bool assignment;
@@ -198,8 +198,19 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         }
 
         void write_lvalue(llvm::BitVector& facts, const Expr* expr) const {
-            visit_lvalue_targets(facts, expr, [&](llvm::BitVector& state, const Expr* target) {
-                write(state, location(target));
+            llvm::SmallVector<const FieldDecl*, 4> suffix;
+            const Expr* base = expr->IgnoreParenImpCasts();
+            while (const auto* member = dyn_cast<MemberExpr>(base)) {
+                if (member->isArrow()) break;
+                if (const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl()))
+                    suffix.push_back(field);
+                base = member->getBase()->IgnoreParenImpCasts();
+            }
+            std::reverse(suffix.begin(), suffix.end());
+            visit_lvalue_targets(facts, base, [&](llvm::BitVector& state, const Expr* target) {
+                auto path = location(target);
+                path.fields.append(suffix.begin(), suffix.end());
+                write(state, path);
             });
         }
 
@@ -652,6 +663,18 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     }
                 }
                 if (const auto* call = dyn_cast<CallExpr>(current)) {
+                    if (const auto* out = overflow_output(call)) {
+                        for (const auto* arg : call->arguments())
+                            self(arg, state, true, self);
+                        auto output_path = pointee(out, 0);
+                        if (output_path.root == fn) {
+                            auto contextual_output = base;
+                            contextual_output.fields.append(output_path.fields.begin(),
+                                                            output_path.fields.end());
+                            write(state, contextual_output);
+                        }
+                        return;
+                    }
                     const Expr* destination = nullptr;
                     const Expr* source = nullptr;
                     bool move = false;
@@ -868,7 +891,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         read_default_member(facts, default_init, diagnose);
                     }
                     write_aggregate_prefix(facts, expr);
-                    if (branch_reads.contains(expr)) read(facts, expr, diagnose);
+                    if (const auto it = branch_reads.find(expr); it != branch_reads.end()) {
+                        auto path = location(expr);
+                        path.fields.append(it->second.begin(), it->second.end());
+                        read_path(facts, path, expr, diagnose);
+                    }
                     if (const auto it = copy_branch_reads.find(expr); it != copy_branch_reads.end())
                         read_defaulted_copy(facts, expr, diagnose, it->second.move,
                                             it->second.assignment);
@@ -910,21 +937,30 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         // For an lvalue conditional Clang emits a single conversion at
         // the join. Check the selected operand in its own predecessor so
         // writes on that path and unreachable arms are handled correctly.
-        void collect_read(const Expr* expr, bool arm = false) {
+        void collect_read(const Expr* expr, bool arm = false,
+                          llvm::ArrayRef<const FieldDecl*> suffix = {}) {
             expr = expr->IgnoreParenImpCasts();
             if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr);
                 cast && cast->getCastKind() == CK_NoOp) {
-                collect_read(cast->getSubExpr(), arm);
+                collect_read(cast->getSubExpr(), arm, suffix);
                 return;
             }
+            if (const auto* member = dyn_cast<MemberExpr>(expr)) {
+                if (const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl())) {
+                    llvm::SmallVector<const FieldDecl*, 4> next(suffix.begin(), suffix.end());
+                    next.insert(next.begin(), field);
+                    collect_read(member->getBase(), arm, next);
+                    return;
+                }
+            }
             if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
-                collect_read(cond->getTrueExpr(), true);
-                collect_read(cond->getFalseExpr(), true);
+                collect_read(cond->getTrueExpr(), true, suffix);
+                collect_read(cond->getFalseExpr(), true, suffix);
             } else if (const auto* op = dyn_cast<BinaryOperator>(expr);
                        op && op->getOpcode() == BO_Comma) {
-                collect_read(op->getRHS(), arm);
+                collect_read(op->getRHS(), arm, suffix);
             } else if (arm) {
-                branch_reads.insert(expr);
+                branch_reads[expr] = {suffix.begin(), suffix.end()};
             }
         }
 

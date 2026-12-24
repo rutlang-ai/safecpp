@@ -3677,6 +3677,33 @@ struct TrackedDynamicNestedCleanupOuter {
     int second = later;
     int later;
 };
+struct TrackedShiftThrowingLeft {
+    int first = ((throw 1, 0) << later);
+    int later = 1;
+};
+struct TrackedShiftRightThrowingLeft {
+    int first = ((throw 1, 0) >> later);
+    int later = 1;
+};
+struct TrackedShiftReachableRight {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = (1 >> later);
+    int later = 1;
+};
+struct TrackedShiftThrowingRight {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = (later << (throw 1, 0));
+    int later = 1;
+};
+struct TrackedShiftWritingLeft {
+    int first = ((later = 1) << later);
+    int later;
+};
+struct TrackedShiftTemporaryLeft {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = ((TrackedNestedCleanupStop{}, 0) << later);
+    int later = 1;
+};
 struct TrackedNestedThrowDestructor {
     [[noreturn]] ~TrackedNestedThrowDestructor() noexcept(false);
 };
@@ -3861,6 +3888,42 @@ void tracked_nested_cleanup_live_case(bool flag) {
 void tracked_dynamic_nested_cleanup_case() {
     TrackedDynamicNestedCleanupOuter value{};
     (void)value;
+}
+void tracked_shift_throwing_left_case() {
+    try {
+        TrackedShiftThrowingLeft value{};
+        (void)value;
+    } catch (...) {}
+}
+void tracked_shift_right_throwing_left_case() {
+    try {
+        TrackedShiftRightThrowingLeft value{};
+        (void)value;
+    } catch (...) {}
+}
+void tracked_shift_reachable_right_case() {
+    try {
+        TrackedShiftReachableRight value{};
+        (void)value;
+    } catch (...) {}
+}
+void tracked_shift_throwing_right_case() {
+    try {
+        TrackedShiftThrowingRight value{};
+        (void)value;
+    } catch (...) {}
+}
+void tracked_shift_writing_left_case() {
+    try {
+        TrackedShiftWritingLeft value{};
+        (void)value;
+    } catch (...) {}
+}
+void tracked_shift_temporary_left_case() {
+    try {
+        TrackedShiftTemporaryLeft value{};
+        (void)value;
+    } catch (...) {}
 }
 int tracked_nested_throw_handler() {
     int x;

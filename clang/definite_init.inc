@@ -1575,6 +1575,12 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             eval_lvalue_target);
                         return;
                     }
+                    if (binary->getOpcode() == BO_Shl || binary->getOpcode() == BO_Shr) {
+                        self(binary->getLHS(), state, true, self);
+                        if (cannot_complete_normally(binary->getLHS())) return;
+                        self(binary->getRHS(), state, true, self);
+                        return;
+                    }
                     if (binary->getOpcode() == BO_LAnd || binary->getOpcode() == BO_LOr) {
                         const auto pending_before = pending_temporary_cleanup;
                         self(binary->getLHS(), state, true, self);

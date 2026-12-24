@@ -397,6 +397,126 @@ int aggregate_initializer_anonymous_union_self_member() {
     AggregateAnonymousUnion value{{1}, value.a, 2};
     return value.b;
 }
+struct AggregateDefaultMemberRead {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = later + 1;
+    int later = 1;
+};
+int aggregate_default_member_reads_later() {
+    AggregateDefaultMemberRead value{};
+    return value.first;
+}
+struct AggregateDefaultMemberReadInitialized {
+    int first = 1;
+    int later = 2;
+};
+struct AggregateDefaultMemberReadPrior {
+    int first = 1;
+    int later = first + 1;
+};
+int aggregate_default_member_reads_prior() {
+    AggregateDefaultMemberReadPrior value{};
+    return value.later;
+}
+int aggregate_default_member_read_is_initialized() {
+    AggregateDefaultMemberReadInitialized value{};
+    return value.first;
+}
+struct AggregateDefaultMemberUnevaluated {
+    int* ptr = &later;
+    int n = sizeof(later + 1);
+    int later = 1;
+};
+int aggregate_default_member_unevaluated_controls() {
+    AggregateDefaultMemberUnevaluated value{};
+    return value.later;
+}
+struct AggregateDefaultMemberRmw {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = later++;
+    int later = 1;
+};
+struct AggregateDefaultMemberCompound {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = (later += 1);
+    int later = 1;
+};
+int aggregate_default_member_compound_warning() {
+    AggregateDefaultMemberCompound value{};
+    return value.first;
+}
+int aggregate_default_member_rmw_warning() {
+    AggregateDefaultMemberRmw value{};
+    return value.first;
+}
+
+struct ThrowingScopeDestructor {
+    ~ThrowingScopeDestructor() noexcept(false) { throw 1; }
+};
+int implicit_destructor_exception_preserves_pre_call_facts() {
+    int value;
+    try {
+        {
+            ThrowingScopeDestructor object;
+        }
+        value = 1;
+    } catch (...) {
+    }
+    // expected-warning@+1 {{read before definite initialization of 'value'}}
+    return value;
+}
+int implicit_destructor_same_block_facts() {
+    int value;
+    try {
+        ThrowingScopeDestructor first;
+        value = 1;
+        ThrowingScopeDestructor second;
+    } catch (...) {
+        return value;
+    }
+    return value;
+}
+struct NonthrowingScopeDestructor {
+    ~NonthrowingScopeDestructor() noexcept {}
+};
+int implicit_nonthrowing_destructor_control() {
+    int value;
+    try {
+        {
+            NonthrowingScopeDestructor object;
+        }
+        value = 1;
+    } catch (...) {
+    }
+    return value;
+}
+int destructor_handler_sequence_control() {
+    int value;
+    try {
+        ThrowingScopeDestructor object;
+    } catch (...) {
+    }
+    value = 1;
+    try {
+        may_throw();
+    } catch (...) {
+        return value;
+    }
+    return value;
+}
+struct ConstructorWithThrowingScopeDestructor {
+    int value;
+    ConstructorWithThrowingScopeDestructor() {
+        {
+            ThrowingScopeDestructor object;
+        }
+        value = 1;
+    }
+};
+int constructor_implicit_destructor_escape_control() {
+    ConstructorWithThrowingScopeDestructor value;
+    return value.value;
+}
 
 struct ExplicitDefaultAssignment {
     int value;

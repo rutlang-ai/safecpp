@@ -77,6 +77,13 @@ if(SAFECPP_BUILD_TESTS)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         if(SAFECPP_BUILD_CLANG_PLUGIN)
             include(tests/gates.cmake)
+            add_test(NAME test_safecpp_definite_init
+                COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0
+                    -Wno-uninitialized -Wno-unused-value
+                    -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
+                    -Xclang -add-plugin -Xclang safecpp-uaf-init-gate
+                    -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/definite_init_cases.cc
+            )
             foreach(suite IN ITEMS contract resource init_contract span loop interval input callback)
                 add_test(NAME test_safecpp_uaf_${suite}s
                     COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0 -Werror=thread-safety
@@ -119,6 +126,13 @@ if(SAFECPP_BUILD_TESTS)
             add_test(NAME test_safecpp_initialized_examples COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_initialized_examples.py
                 "${_safecpp_bin}/safecpp" check)
+            add_test(NAME test_safecpp_init_headers
+                COMMAND "${_safecpp_bin}/safecpp" check --checks init
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_safecpp_headers.cc
+            )
+            add_test(NAME test_safecpp_init_branches COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_definite_init.py
+                "${_safecpp_clang}" $<TARGET_FILE:safecpp_clang_plugin>)
             add_test(NAME test_safecpp_check_cli COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_check_cli.py
                 "${_safecpp_bin}/safecpp" check)

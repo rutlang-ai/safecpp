@@ -110,6 +110,10 @@ def findings(result):
             continue
         filename, row, column, severity, message = match.groups()
         gate = UAF_MESSAGE_GATE.get(message)
+        if message.startswith(("read before definite initialization of '",
+                               "constructor may leave field '",
+                               "incomplete definite initialization analysis")):
+            gate = 'init'
         if gate:
             seen[gate] += 1
         elif severity == 'warning':

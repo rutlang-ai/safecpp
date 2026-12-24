@@ -2,7 +2,7 @@
 
 `safecpp` is a standalone, freestanding C++23 safety toolkit combining compile-time safe types, Clang AST / UAF / CFG static enforcement plugins, and TLA+ formal verification helpers.
 
-## Check C++ lifetimes with `safecpp check`
+## Check C++ lifetimes and initialization with `safecpp check`
 
 Use Python 3, CMake and a Clang compiler matching the LLVM and Clang
 development packages. From the repository root, build the plugin once.
@@ -21,12 +21,13 @@ build/safecpp/safecpp check example.cc -- -Iinclude -DDEBUG
 build/safecpp/safecpp check --checks cfg,heap example.cc
 ```
 
-By default all four Clang visitors run in one compiler invocation per
+By default all five Clang visitors run in one compiler invocation per
 command. Use `--checks` to select a comma-separated subset.
 
 | Check | What it covers |
 | --- | --- |
 | `cfg`, `borrow` | Resource lifetime, view sources, borrow escapes, initialized byte ranges and Clang typestate diagnostics. These share one visitor and always run together. |
+| `init` | Reads of uninitialized scalar locals and fields, plus missing constructor writes. |
 | `pointer` | Persistent fields containing restricted raw pointer types or borrowed spans. |
 | `heap` | Raw heap operations such as `malloc`, `free`, `new` and `delete`. |
 | `allocator` | Direct calls to restricted Rut pool methods and lease ownership operations. |
@@ -66,6 +67,58 @@ file inventory and runs platform-specific builds.
 
 To reuse an existing plugin build directly, run
 `scripts/safecpp check --plugin PATH --clang CLANG++ FILE`.
+
+### Definite initialization of locals and fields
+
+Run `build/safecpp/safecpp check --checks init example.cc` to select this
+check alone. It also runs by default. No annotations, source instrumentation
+or runtime state are required.
+
+```cpp
+struct Sample {
+    int count;
+    int sum = 0;
+};
+
+int average(bool ready) {
+    Sample sample;
+    if (ready) sample.count = 2;
+    return sample.sum / sample.count;
+}
+```
+
+The checker reports `read before definite initialization of 'sample.count'`
+because the path with `ready == false` reaches the division. Returning early
+on that path fixes the example. Initializing the count to zero would still
+leave a possible division by zero, which is outside this check.
+
+The checker follows scalar automatic variables and named scalar fields
+of local objects, including nested fields, pointers, enums and bit-fields.
+Each object has its own state. Assignments, in-class defaults and value
+initialization establish facts. Compound assignments and increments also
+read their destination. A join retains only facts established on every
+reachable predecessor. Loop-local declarations reset their state on each
+iteration. The checker also follows direct local references and simple
+stable pointers initialized with an address.
+
+User-provided constructors must initialize tracked fields on every normal
+exit, including early returns. Initializer expressions run in declaration
+order. A constructor that throws before completing need not initialize
+the remaining fields. The checker also examines reads in implicit default
+member initialization and defaulted copies of local objects.
+
+This analysis is intraprocedural. It does not cover array elements, unions,
+base subobjects, arbitrary aliases, heap contents or reads hidden inside
+a callee. It recognizes the guaranteed result writes of Clang's generic
+add, subtract and multiply overflow builtins and simple forwarding wrappers.
+Other output arguments do not prove assignment. A helper that initializes
+a field or a repeated condition may therefore produce a conservative
+diagnostic. Functions exceeding 4,096 CFG blocks or 16,384 tracked objects
+and subobjects get an incomplete-analysis diagnostic.
+
+See the [initialization cases](clang/fixtures/definite_init_cases.cc) and
+[exhaustive branch combinations](tests/test_definite_init.py). SARIF
+reports use `safecpp/init`.
 
 ### Parallel checks, incremental runs and SARIF
 

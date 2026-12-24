@@ -449,6 +449,21 @@ int aggregate_default_member_rmw_warning() {
     AggregateDefaultMemberRmw value{};
     return value.first;
 }
+bool aggregate_default_member_condition();
+struct AggregateDefaultMemberControlFlow {
+    int false_conditional = false ? later : 0;
+    int false_short_circuit = false && later;
+    int true_short_circuit = true || later;
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int true_conditional = true ? later : 0;
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int dynamic_short_circuit = aggregate_default_member_condition() && later;
+    int later = 1;
+};
+int aggregate_default_member_control_flow() {
+    AggregateDefaultMemberControlFlow value{};
+    return value.false_conditional + value.false_short_circuit + value.true_short_circuit;
+}
 
 struct ThrowingScopeDestructor {
     ~ThrowingScopeDestructor() noexcept(false) { throw 1; }
@@ -516,6 +531,32 @@ struct ConstructorWithThrowingScopeDestructor {
 int constructor_implicit_destructor_escape_control() {
     ConstructorWithThrowingScopeDestructor value;
     return value.value;
+}
+int nested_typed_destructor_handler_route() {
+    int value;
+    try {
+        try {
+            ThrowingScopeDestructor object;
+        } catch (double) {
+        }
+        value = 1;
+    } catch (int) {
+    }
+    // expected-warning@+1 {{read before definite initialization of 'value'}}
+    return value;
+}
+int nested_catch_all_destructor_handler_control() {
+    int value;
+    try {
+        try {
+            ThrowingScopeDestructor object;
+        } catch (...) {
+            return 0;
+        }
+        value = 1;
+    } catch (int) {
+    }
+    return value;
 }
 
 struct ExplicitDefaultAssignment {

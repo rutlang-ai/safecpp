@@ -313,6 +313,30 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     return;
                 }
                 current = current->IgnoreParenImpCasts();
+                if (const auto* conditional = dyn_cast<ConditionalOperator>(current)) {
+                    bool condition;
+                    if (conditional->getCond()->EvaluateAsBooleanCondition(condition,
+                                                                          visitor.context))
+                        read_expr_ref(condition ? conditional->getTrueExpr()
+                                                : conditional->getFalseExpr(), read_expr_ref);
+                    else {
+                        read_expr_ref(conditional->getCond(), read_expr_ref);
+                        read_expr_ref(conditional->getTrueExpr(), read_expr_ref);
+                        read_expr_ref(conditional->getFalseExpr(), read_expr_ref);
+                    }
+                    return;
+                }
+                if (const auto* logical = dyn_cast<BinaryOperator>(current);
+                    logical && (logical->getOpcode() == BO_LAnd || logical->getOpcode() == BO_LOr)) {
+                    bool lhs;
+                    const bool short_circuit =
+                        logical->getLHS()->EvaluateAsBooleanCondition(lhs, visitor.context) &&
+                        ((logical->getOpcode() == BO_LAnd && !lhs) ||
+                         (logical->getOpcode() == BO_LOr && lhs));
+                    read_expr_ref(logical->getLHS(), read_expr_ref);
+                    if (!short_circuit) read_expr_ref(logical->getRHS(), read_expr_ref);
+                    return;
+                }
                 if (const auto* trait = dyn_cast<UnaryExprOrTypeTraitExpr>(current);
                     trait && trait->getKind() == UETT_SizeOf)
                     return;
@@ -402,7 +426,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             return spec != EST_BasicNoexcept && spec != EST_NoexceptTrue;
         }
 
-        const CXXTryStmt* enclosing_try_for_dtor(const CFGAutomaticObjDtor& dtor) const {
+        void enclosing_tries_for_dtor(const CFGAutomaticObjDtor& dtor,
+                                      llvm::SmallVectorImpl<const CXXTryStmt*>& tries) const {
             const CXXCatchStmt* active_catch = nullptr;
             const Stmt* current = dtor.getTriggerStmt();
             for (unsigned depth = 0; current && depth < 32; ++depth) {
@@ -411,16 +436,19 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 if (const auto* catch_node = parents[0].get<CXXCatchStmt>())
                     active_catch = catch_node;
                 if (const auto* try_stmt = parents[0].get<CXXTryStmt>()) {
-                    if (!active_catch) return try_stmt;
                     bool owns_catch = false;
+                    if (active_catch)
+                        for (unsigned i = 0; i < try_stmt->getNumHandlers(); ++i)
+                            owns_catch |= try_stmt->getHandler(i) == active_catch;
+                    if (!owns_catch) tries.push_back(try_stmt);
+                    bool catches_all = false;
                     for (unsigned i = 0; i < try_stmt->getNumHandlers(); ++i)
-                        owns_catch |= try_stmt->getHandler(i) == active_catch;
-                    if (!owns_catch) return try_stmt;
-                    active_catch = nullptr;
+                        catches_all |= !try_stmt->getHandler(i)->getExceptionDecl();
+                    if (!owns_catch && catches_all) return;
+                    if (owns_catch) active_catch = nullptr;
                 }
                 current = parents[0].get<Stmt>();
             }
-            return nullptr;
         }
 
         static const CXXCatchStmt* catch_stmt(const CFGBlock* block) {
@@ -625,25 +653,26 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 }
                 auto propagate_dtor = [&](const CFGAutomaticObjDtor& dtor,
                                           const llvm::BitVector& at_dtor) {
-                    const auto* enclosing_try = enclosing_try_for_dtor(dtor);
-                    if (!enclosing_try) return;
-                    for (const auto& [catch_block, catch_node] : catch_blocks) {
-                        bool belongs = false;
-                        for (unsigned i = 0; i < enclosing_try->getNumHandlers(); ++i)
-                            belongs |= enclosing_try->getHandler(i) == catch_node;
-                        if (!belongs) continue;
-                        auto [it, fresh] = incoming.try_emplace(catch_block, at_dtor);
-                        if (fresh) {
-                            work.push_back(catch_block);
-                        } else {
-                            auto joined = it->second;
-                            joined &= at_dtor;
-                            if (joined != it->second) {
-                                it->second = std::move(joined);
+                    llvm::SmallVector<const CXXTryStmt*, 4> enclosing_tries;
+                    enclosing_tries_for_dtor(dtor, enclosing_tries);
+                    for (const auto* enclosing_try : enclosing_tries)
+                        for (const auto& [catch_block, catch_node] : catch_blocks) {
+                            bool belongs = false;
+                            for (unsigned i = 0; i < enclosing_try->getNumHandlers(); ++i)
+                                belongs |= enclosing_try->getHandler(i) == catch_node;
+                            if (!belongs) continue;
+                            auto [it, fresh] = incoming.try_emplace(catch_block, at_dtor);
+                            if (fresh) {
                                 work.push_back(catch_block);
+                            } else {
+                                auto joined = it->second;
+                                joined &= at_dtor;
+                                if (joined != it->second) {
+                                    it->second = std::move(joined);
+                                    work.push_back(catch_block);
+                                }
                             }
                         }
-                    }
                 };
                 transfer(block, facts, false, nullptr, propagate_dtor);
                 unsigned edge_index = 0;

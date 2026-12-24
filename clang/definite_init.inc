@@ -510,8 +510,14 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             if (isa<CXXThrowExpr>(expr)) return true;
             if (const auto* default_init = dyn_cast<CXXDefaultInitExpr>(expr))
                 return cannot_complete_normally(default_init->getExpr());
+            if (const auto* default_arg = dyn_cast<CXXDefaultArgExpr>(expr))
+                return cannot_complete_normally(default_arg->getExpr());
             if (const auto* temporary = dyn_cast<CXXBindTemporaryExpr>(expr))
                 return cannot_complete_normally(temporary->getSubExpr());
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+                for (const auto* arg : ctor->arguments())
+                    if (cannot_complete_normally(arg)) return true;
+            }
             if (isa<InitListExpr>(expr) || isa<CXXParenListInitExpr>(expr)) {
                 for (const auto* child : expr->children())
                     if (const auto* child_expr = dyn_cast_or_null<Expr>(child);
@@ -520,6 +526,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 return false;
             }
             if (const auto* call = dyn_cast<CallExpr>(expr)) {
+                if (!call->isUnevaluatedBuiltinCall(visitor.context)) {
+                    if (cannot_complete_normally(call->getCallee())) return true;
+                    for (const auto* arg : call->arguments())
+                        if (cannot_complete_normally(arg)) return true;
+                }
                 if (const auto* callee = call->getDirectCallee()) return callee->isNoReturn();
             }
             if (const auto* choose = dyn_cast<ChooseExpr>(expr);
@@ -647,6 +658,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     }
                     if (const auto* conditional = dyn_cast<ConditionalOperator>(target)) {
                         self(conditional->getCond(), facts, true, self);
+                        if (cannot_complete_normally(conditional->getCond())) return;
                         bool condition;
                         if (conditional->getCond()->EvaluateAsBooleanCondition(condition,
                                                                               visitor.context)) {
@@ -674,6 +686,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     if (const auto* comma = dyn_cast<BinaryOperator>(target);
                         comma && comma->getOpcode() == BO_Comma) {
                         self(comma->getLHS(), facts, false, self);
+                        if (cannot_complete_normally(comma->getLHS())) return;
                         recurse(comma->getRHS(), facts, read_before_write, suffix, leaf, recurse);
                         return;
                     }
@@ -688,6 +701,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         }
                     }
                     self(target, facts, false, self);
+                    if (cannot_complete_normally(target)) return;
                     auto path = contextualize(target, suffix);
                     leaf(facts, path, target, read_before_write);
                 };
@@ -1109,22 +1123,42 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     }
                     return;
                 }
+                if (const auto* default_arg = dyn_cast<CXXDefaultArgExpr>(current)) {
+                    self(default_arg->getExpr(), state, need_value, self);
+                    return;
+                }
                 if (const auto* ctor = dyn_cast<CXXConstructExpr>(current)) {
                     const auto* c = ctor->getConstructor();
                     if (c->isCopyOrMoveConstructor() && c->isDefaulted() && ctor->getNumArgs()) {
                         eval_copy_source(ctor->getArg(0), state, c->isMoveConstructor(), false, {},
                                          eval_copy_source);
-                        if (on_throw && potentially_throwing_constructor(ctor)) on_throw(state);
+                        if (on_throw && potentially_throwing_constructor(ctor) &&
+                            !cannot_complete_normally(ctor->getArg(0)))
+                            on_throw(state);
                         return;
                     }
-                    for (const auto* arg : ctor->arguments()) self(arg, state, false, self);
-                    if (on_throw && potentially_throwing_constructor(ctor)) on_throw(state);
+                    bool argument_terminates = false;
+                    for (const auto* arg : ctor->arguments()) {
+                        self(arg, state, false, self);
+                        argument_terminates |= cannot_complete_normally(arg);
+                    }
+                    if (on_throw && potentially_throwing_constructor(ctor) && !argument_terminates)
+                        on_throw(state);
                     return;
                 }
                 if (const auto* call = dyn_cast<CallExpr>(current)) {
+                    if (call->isUnevaluatedBuiltinCall(visitor.context)) return;
+                    self(call->getCallee(), state, false, self);
+                    if (cannot_complete_normally(call->getCallee())) return;
                     if (const auto* out = overflow_output(call)) {
-                        for (const auto* arg : call->arguments()) self(arg, state, true, self);
-                        if (on_throw && potentially_throwing_call(call)) on_throw(state);
+                        bool argument_terminates = false;
+                        for (const auto* arg : call->arguments()) {
+                            self(arg, state, true, self);
+                            argument_terminates |= cannot_complete_normally(arg);
+                        }
+                        if (argument_terminates) return;
+                        if (on_throw && potentially_throwing_call(call) && !argument_terminates)
+                            on_throw(state);
                         auto output_path = pointee(out, 0);
                         if (output_path.root == fn) {
                             auto contextual_output = base;
@@ -1139,6 +1173,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     bool move = false;
                     if (defaulted_assignment_call(call, destination, source, move)) {
                         eval_copy_source(source, state, move, true, {}, eval_copy_source);
+                        if (cannot_complete_normally(source)) return;
                         const auto destination_type = destination->getType().getNonReferenceType();
                         eval_lvalue_target(
                             destination, state, false, {},
@@ -1151,10 +1186,13 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             eval_lvalue_target);
                         return;
                     }
-                    for (const auto* child : call->children())
-                        if (const auto* child_expr = dyn_cast_or_null<Expr>(child))
-                            self(child_expr, state, false, self);
-                    if (on_throw && potentially_throwing_call(call)) on_throw(state);
+                    bool argument_terminates = false;
+                    for (const auto* arg : call->arguments()) {
+                        self(arg, state, false, self);
+                        argument_terminates |= cannot_complete_normally(arg);
+                    }
+                    if (on_throw && potentially_throwing_call(call) && !argument_terminates)
+                        on_throw(state);
                     return;
                 }
                 for (const auto* child : current->children())

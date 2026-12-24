@@ -2758,6 +2758,93 @@ int conditional_condition_reachable_test() {
     ConditionalConditionReachableHolder value{};
     return value.second;
 }
+int dmi_call_argument_consumer(int);
+struct DmiCallArgumentThrowHolder {
+    int first = dmi_call_argument_consumer((throw 1, 0));
+    int second = later;
+    int later = 1;
+};
+int dmi_call_argument_throw_test() {
+    try { DmiCallArgumentThrowHolder value{}; }
+    catch (...) { return 1; }
+    return 1;
+}
+struct DmiConstructorArgumentThrow {
+    DmiConstructorArgumentThrow(int) noexcept;
+};
+struct DmiConstructorArgumentThrowHolder {
+    DmiConstructorArgumentThrow first = DmiConstructorArgumentThrow((throw 1, 0));
+    int second = later;
+    int later = 1;
+};
+int dmi_constructor_argument_throw_test() {
+    try { DmiConstructorArgumentThrowHolder value{}; }
+    catch (...) { return 1; }
+    return 1;
+}
+[[noreturn]] int dmi_noreturn_noexcept_argument() noexcept;
+int dmi_indirect_consumer(int);
+struct DmiNoexceptNoreturnArgumentHolder {
+    int first = dmi_indirect_consumer(dmi_noreturn_noexcept_argument());
+    int second = later;
+    int later = 1;
+};
+int dmi_noreturn_noexcept_argument_test() {
+    try { DmiNoexceptNoreturnArgumentHolder value{}; }
+    catch (...) { return 1; }
+    return 1;
+}
+using DmiIndirectFunction = int (*)(int);
+extern DmiIndirectFunction dmi_indirect_function;
+struct DmiIndirectArgumentThrowHolder {
+    int first = dmi_indirect_function((throw 1, 0));
+    int second = later;
+    int later = 1;
+};
+int dmi_indirect_argument_throw_test() {
+    try { DmiIndirectArgumentThrowHolder value{}; }
+    catch (...) { return 1; }
+    return 1;
+}
+int dmi_call_termination_consumer(int);
+[[noreturn]] int dmi_call_termination_stop() noexcept;
+struct DmiCallTerminationHolder {
+    int first = dmi_call_termination_consumer(dmi_call_termination_stop());
+    int second = later;
+    int later = 1;
+};
+int dmi_call_termination_test() {
+    int x;
+    try { DmiCallTerminationHolder value{}; x = 1; }
+    catch (...) { return x; }
+    return 1;
+}
+struct DmiDestinationStopObject {
+    struct Part {
+        Part& operator=(const Part&);
+    } value;
+    DmiDestinationStopObject& operator=(const DmiDestinationStopObject&) = default;
+};
+DmiDestinationStopObject dmi_destination_stop_object;
+struct DmiDestinationStopHolder {
+    int first = (((dmi_call_termination_stop(), dmi_destination_stop_object) =
+                  DmiDestinationStopObject{}),
+                 1);
+};
+int dmi_destination_stop_test() {
+    int x;
+    try { DmiDestinationStopHolder value{}; x = 1; }
+    catch (...) { return x; }
+    return 1;
+}
+struct UnevaluatedBuiltinDmiHolder {
+    int first = __builtin_constant_p(later + 1);
+    int later;
+};
+int unevaluated_builtin_dmi_test() {
+    UnevaluatedBuiltinDmiHolder value{};
+    return value.first;
+}
 struct ConditionalPointerWrite { int x; };
 int conditional_pointer_write_same(bool b) {
     ConditionalPointerWrite value;

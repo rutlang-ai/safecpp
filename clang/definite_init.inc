@@ -1019,6 +1019,28 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             for (const auto* candidate : cfg)
                 if (const auto* catch_node = catch_stmt(candidate))
                     catch_blocks.push_back({candidate, catch_node});
+            llvm::SmallPtrSet<const CFGBlock*, 16> function_try_handlers;
+            if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn);
+                ctor && isa<CXXTryStmt>(fn->getBody())) {
+                const auto* function_try = cast<CXXTryStmt>(fn->getBody());
+                llvm::SmallVector<const CFGBlock*, 8> pending;
+                for (const auto& [candidate, catch_node] : catch_blocks) {
+                    bool handler = false;
+                    for (unsigned i = 0; i < function_try->getNumHandlers(); ++i)
+                        handler |= function_try->getHandler(i) == catch_node;
+                    if (handler && function_try_handlers.insert(candidate).second)
+                        pending.push_back(candidate);
+                }
+                while (!pending.empty()) {
+                    const auto* block = pending.pop_back_val();
+                    for (const auto& edge : block->succs()) {
+                        const auto* next = edge.getReachableBlock();
+                        if (next && next != &cfg.getExit() &&
+                            function_try_handlers.insert(next).second)
+                            pending.push_back(next);
+                    }
+                }
+            }
             while (!work.empty()) {
                 const auto* block = work.front();
                 work.pop_front();
@@ -1063,6 +1085,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     if (!next) continue;
                     if (next == &cfg.getExit() &&
                         (block->hasNoReturnElement() ||
+                         function_try_handlers.contains(block) ||
                          (!block->empty() && block->back().getAs<CFGStmt>() &&
                           isa<CXXThrowExpr>(block->back().castAs<CFGStmt>().getStmt())) ||
                          (throwing_tail && current_edge > 0))) {

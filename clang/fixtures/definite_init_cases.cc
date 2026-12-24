@@ -309,6 +309,55 @@ struct ConstructorCallNoInit {
     // expected-warning@+1 {{constructor may leave field 'this.value' uninitialized}}
     ConstructorCallNoInit() { may_throw(); }
 };
+struct FunctionTryEmptyHandler {
+    int value;
+    FunctionTryEmptyHandler() try { throw 1; } catch (...) {}
+};
+struct FunctionTryBranchingHandler {
+    int value;
+    FunctionTryBranchingHandler(bool flag) try {
+        throw 1;
+    } catch (...) {
+        if (flag) may_throw();
+    }
+};
+struct FunctionTryNormalBody {
+    int value;
+    // expected-warning@+1 {{constructor may leave field 'this.value' uninitialized}}
+    FunctionTryNormalBody(bool flag) try {
+        if (flag) value = 1;
+    } catch (int) {
+    }
+};
+int function_try_constructor_controls(bool flag) {
+    FunctionTryEmptyHandler empty;
+    FunctionTryBranchingHandler branching(flag);
+    FunctionTryNormalBody normal(flag);
+    return empty.value + branching.value + normal.value;
+}
+struct FunctionTryD {
+    ~FunctionTryD() noexcept;
+};
+struct FunctionTryCleanup {
+    int x;
+    FunctionTryCleanup(bool b) try {
+        throw 1;
+    } catch (...) {
+        FunctionTryD d;
+        if (b) throw 1;
+    }
+};
+struct FunctionTryNested {
+    int x;
+    FunctionTryNested(bool b) try {
+        throw 1;
+    } catch (...) {
+        try {
+            throw 1;
+        } catch (...) {
+        }
+    }
+};
 
 struct ConditionalConstructorWrite {
     int value;

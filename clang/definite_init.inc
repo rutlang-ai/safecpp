@@ -613,6 +613,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 typeid_expr->isPotentiallyEvaluated()) {
                 const auto* dereference =
                     dyn_cast<UnaryOperator>(typeid_expr->getExprOperand()->IgnoreParenImpCasts());
+                if (cannot_complete_normally(typeid_expr->getExprOperand())) return true;
                 if (!dereference || dereference->getOpcode() != UO_Deref) return false;
                 const auto* pointer = dereference->getSubExpr()->IgnoreParenImpCasts();
                 while (const auto* cast = dyn_cast<CastExpr>(pointer))
@@ -733,14 +734,42 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         void read_default_member(
             llvm::BitVector& facts, const CXXDefaultInitExpr* expr, bool diagnose,
             const Path* context = nullptr,
-            llvm::function_ref<void(const llvm::BitVector&)> on_throw = {}) {
+            llvm::function_ref<void(const llvm::BitVector&)> on_throw = {},
+            bool* stops = nullptr) {
             const auto it = default_member_inits.find(expr);
             if (!context && it == default_member_inits.end()) return;
             const Path base = context ? *context : it->second;
             Path expression_base = base;
             Path destination_base = base;
             const Expr* destination_root = expr->getExpr();
-            bool pending_temporary_cleanup = false;
+            struct Cleanup {
+                bool may_throw = false;
+                bool stops = false;
+                llvm::BitVector normal;
+                llvm::BitVector exceptional;
+            };
+            Cleanup pending_temporary_cleanup;
+            // Cleanup occurs after the remaining operands. Keep outcome-specific
+            // facts separate until then so earlier reads still see both arms.
+            auto merge_cleanup = [](const Cleanup& a, const Cleanup& b,
+                                    const llvm::BitVector& left, const llvm::BitVector& right) {
+                auto combine = [&](bool x, bool y, const llvm::BitVector& u,
+                                   const llvm::BitVector& v) -> llvm::BitVector {
+                    if ((!x && !y) || (x && y && u.empty() && v.empty())) return {};
+                    auto result = x ? left : right;
+                    if (x && !u.empty()) result |= u;
+                    if (!x && !v.empty()) result |= v;
+                    if (x && y) {
+                        auto other = right;
+                        if (!v.empty()) other |= v;
+                        result &= other;
+                    }
+                    return result;
+                };
+                return Cleanup{a.may_throw || b.may_throw, a.stops && b.stops,
+                               combine(!a.stops, !b.stops, a.normal, b.normal),
+                               combine(a.may_throw, b.may_throw, a.exceptional, b.exceptional)};
+            };
             auto contextualize = [&](const Expr* value,
                                      llvm::ArrayRef<const FieldDecl*> suffix = {}) {
                 auto path = location(value);
@@ -762,13 +791,16 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 }
                 if (const auto* temporary = dyn_cast<CXXBindTemporaryExpr>(current)) {
                     self(temporary->getSubExpr(), state, need_value, self);
-                    if (on_throw) {
-                        const auto* destructor = temporary->getTemporary()->getDestructor();
-                        if (destructor && !flows_to_initializer(temporary, destination_root)) {
+                    const auto* destructor = temporary->getTemporary()->getDestructor();
+                    if (destructor && !flows_to_initializer(temporary, destination_root)) {
+                        if (destructor->isNoReturn()) pending_temporary_cleanup = {false, true, {}, {}};
+                        if (on_throw) {
                             const auto spec = destructor->getExceptionSpecType();
                             if (spec != EST_BasicNoexcept && spec != EST_NoexceptTrue &&
-                                spec != EST_DynamicNone)
-                                pending_temporary_cleanup = true;
+                                spec != EST_DynamicNone) {
+                                pending_temporary_cleanup.may_throw = true;
+                                pending_temporary_cleanup.exceptional.clear();
+                            }
                         }
                     }
                     return;
@@ -810,10 +842,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return;
                     }
                     if (const auto* conditional = dyn_cast<ConditionalOperator>(pointer)) {
-                        const bool pending_before = pending_temporary_cleanup;
+                        const auto pending_before = pending_temporary_cleanup;
                         self(conditional->getCond(), target_facts, true, self);
                         if (cannot_complete_normally(conditional->getCond())) return;
-                        const bool pending_condition = pending_temporary_cleanup;
+                        const auto pending_condition = pending_temporary_cleanup;
                         bool condition;
                         if (conditional->getCond()->EvaluateAsBooleanCondition(condition,
                                                                               visitor.context)) {
@@ -826,10 +858,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             auto on_false = target_facts;
                             pending_temporary_cleanup = pending_condition;
                             recurse(conditional->getTrueExpr(), on_true, suffix, leaf, recurse);
-                            const bool pending_true = pending_temporary_cleanup;
+                            const auto pending_true = pending_temporary_cleanup;
                             pending_temporary_cleanup = pending_condition;
                             recurse(conditional->getFalseExpr(), on_false, suffix, leaf, recurse);
-                            const bool pending_false = pending_temporary_cleanup;
+                            const auto pending_false = pending_temporary_cleanup;
                             const bool true_terminates =
                                 cannot_complete_normally(conditional->getTrueExpr());
                             const bool false_terminates =
@@ -844,9 +876,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                 target_facts = std::move(on_true);
                                 pending_temporary_cleanup = pending_true;
                             } else {
+                                pending_temporary_cleanup = merge_cleanup(
+                                    pending_true, pending_false, on_true, on_false);
                                 on_true &= on_false;
                                 target_facts = std::move(on_true);
-                                pending_temporary_cleanup = pending_true || pending_false;
                             }
                         }
                         return;
@@ -854,7 +887,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     if (const auto* conditional = dyn_cast<BinaryConditionalOperator>(pointer)) {
                         self(conditional->getCommon(), target_facts, true, self);
                         if (cannot_complete_normally(conditional->getCommon())) return;
-                        const bool pending_common = pending_temporary_cleanup;
+                        const auto pending_common = pending_temporary_cleanup;
                         bool condition;
                         if (conditional->getCommon()->EvaluateAsBooleanCondition(condition,
                                                                                  visitor.context)) {
@@ -869,17 +902,18 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             auto on_false = target_facts;
                             pending_temporary_cleanup = pending_common;
                             emit(on_true, conditional->getCommon());
-                            const bool pending_true = pending_temporary_cleanup;
+                            const auto pending_true = pending_temporary_cleanup;
                             pending_temporary_cleanup = pending_common;
                             recurse(conditional->getFalseExpr(), on_false, suffix, leaf, recurse);
-                            const bool pending_false = pending_temporary_cleanup;
+                            const auto pending_false = pending_temporary_cleanup;
                             if (cannot_complete_normally(conditional->getFalseExpr())) {
                                 target_facts = std::move(on_true);
                                 pending_temporary_cleanup = pending_true;
                             } else {
+                                pending_temporary_cleanup = merge_cleanup(
+                                    pending_true, pending_false, on_true, on_false);
                                 on_true &= on_false;
                                 target_facts = std::move(on_true);
-                                pending_temporary_cleanup = pending_true || pending_false;
                             }
                         }
                         return;
@@ -899,10 +933,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return;
                     }
                     if (const auto* conditional = dyn_cast<ConditionalOperator>(target)) {
-                        const bool pending_before = pending_temporary_cleanup;
+                        const auto pending_before = pending_temporary_cleanup;
                         self(conditional->getCond(), facts, true, self);
                         if (cannot_complete_normally(conditional->getCond())) return;
-                        const bool pending_condition = pending_temporary_cleanup;
+                        const auto pending_condition = pending_temporary_cleanup;
                         bool condition;
                         if (conditional->getCond()->EvaluateAsBooleanCondition(condition,
                                                                               visitor.context)) {
@@ -916,11 +950,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             pending_temporary_cleanup = pending_condition;
                             recurse(conditional->getTrueExpr(), on_true, read_before_write, suffix,
                                     leaf, recurse);
-                            const bool pending_true = pending_temporary_cleanup;
+                            const auto pending_true = pending_temporary_cleanup;
                             pending_temporary_cleanup = pending_condition;
                             recurse(conditional->getFalseExpr(), on_false, read_before_write,
                                     suffix, leaf, recurse);
-                            const bool pending_false = pending_temporary_cleanup;
+                            const auto pending_false = pending_temporary_cleanup;
                             const bool true_terminates =
                                 cannot_complete_normally(conditional->getTrueExpr());
                             const bool false_terminates =
@@ -936,9 +970,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                 facts = std::move(on_true);
                                 pending_temporary_cleanup = pending_true;
                             } else {
+                                pending_temporary_cleanup = merge_cleanup(
+                                    pending_true, pending_false, on_true, on_false);
                                 on_true &= on_false;
                                 facts = std::move(on_true);
-                                pending_temporary_cleanup = pending_true || pending_false;
                             }
                         }
                         return;
@@ -1059,10 +1094,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return;
                     }
                     if (const auto* conditional = dyn_cast<ConditionalOperator>(source)) {
-                        const bool pending_before = pending_temporary_cleanup;
+                        const auto pending_before = pending_temporary_cleanup;
                         self(conditional->getCond(), target, true, self);
                         if (cannot_complete_normally(conditional->getCond())) return;
-                        const bool pending_condition = pending_temporary_cleanup;
+                        const auto pending_condition = pending_temporary_cleanup;
                         bool condition;
                         if (conditional->getCond()->EvaluateAsBooleanCondition(condition,
                                                                               visitor.context)) {
@@ -1076,11 +1111,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             pending_temporary_cleanup = pending_condition;
                             recurse(conditional->getTrueExpr(), on_true, move, assignment, suffix,
                                     recurse);
-                            const bool pending_true = pending_temporary_cleanup;
+                            const auto pending_true = pending_temporary_cleanup;
                             pending_temporary_cleanup = pending_condition;
                             recurse(conditional->getFalseExpr(), on_false, move, assignment,
                                     suffix, recurse);
-                            const bool pending_false = pending_temporary_cleanup;
+                            const auto pending_false = pending_temporary_cleanup;
                             const bool true_terminates =
                                 cannot_complete_normally(conditional->getTrueExpr());
                             const bool false_terminates =
@@ -1096,9 +1131,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                 target = std::move(on_true);
                                 pending_temporary_cleanup = pending_true;
                             } else {
+                                pending_temporary_cleanup = merge_cleanup(
+                                    pending_true, pending_false, on_true, on_false);
                                 on_true &= on_false;
                                 target = std::move(on_true);
-                                pending_temporary_cleanup = pending_true || pending_false;
                             }
                         }
                         return;
@@ -1106,7 +1142,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     if (const auto* conditional = dyn_cast<BinaryConditionalOperator>(source)) {
                         self(conditional->getCommon(), target, true, self);
                         if (cannot_complete_normally(conditional->getCommon())) return;
-                        const bool pending_common = pending_temporary_cleanup;
+                        const auto pending_common = pending_temporary_cleanup;
                         bool condition;
                         if (conditional->getCommon()->EvaluateAsBooleanCondition(condition,
                                                                                  visitor.context)) {
@@ -1122,18 +1158,19 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             auto on_false = target;
                             pending_temporary_cleanup = pending_common;
                             emit_copy(on_true, conditional->getCommon());
-                            const bool pending_true = pending_temporary_cleanup;
+                            const auto pending_true = pending_temporary_cleanup;
                             pending_temporary_cleanup = pending_common;
                             recurse(conditional->getFalseExpr(), on_false, move, assignment,
                                      suffix, recurse);
-                            const bool pending_false = pending_temporary_cleanup;
+                            const auto pending_false = pending_temporary_cleanup;
                             if (cannot_complete_normally(conditional->getFalseExpr())) {
                                 target = std::move(on_true);
                                 pending_temporary_cleanup = pending_true;
                             } else {
+                                pending_temporary_cleanup = merge_cleanup(
+                                    pending_true, pending_false, on_true, on_false);
                                 on_true &= on_false;
                                 target = std::move(on_true);
-                                pending_temporary_cleanup = pending_true || pending_false;
                             }
                         }
                         return;
@@ -1164,10 +1201,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return;
                     }
                     if (const auto* conditional = dyn_cast<ConditionalOperator>(target)) {
-                        const bool pending_before = pending_temporary_cleanup;
+                        const auto pending_before = pending_temporary_cleanup;
                         self(conditional->getCond(), target_facts, true, self);
                         if (cannot_complete_normally(conditional->getCond())) return;
-                        const bool pending_condition = pending_temporary_cleanup;
+                        const auto pending_condition = pending_temporary_cleanup;
                         bool condition;
                         if (conditional->getCond()->EvaluateAsBooleanCondition(condition,
                                                                               visitor.context)) {
@@ -1180,10 +1217,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             auto on_false = target_facts;
                             pending_temporary_cleanup = pending_condition;
                             recurse(conditional->getTrueExpr(), on_true, suffix, recurse);
-                            const bool pending_true = pending_temporary_cleanup;
+                            const auto pending_true = pending_temporary_cleanup;
                             pending_temporary_cleanup = pending_condition;
                             recurse(conditional->getFalseExpr(), on_false, suffix, recurse);
-                            const bool pending_false = pending_temporary_cleanup;
+                            const auto pending_false = pending_temporary_cleanup;
                             const bool true_terminates =
                                 cannot_complete_normally(conditional->getTrueExpr());
                             const bool false_terminates =
@@ -1198,9 +1235,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                 target_facts = std::move(on_true);
                                 pending_temporary_cleanup = pending_true;
                             } else {
+                                pending_temporary_cleanup = merge_cleanup(
+                                    pending_true, pending_false, on_true, on_false);
                                 on_true &= on_false;
                                 target_facts = std::move(on_true);
-                                pending_temporary_cleanup = pending_true || pending_false;
                             }
                         }
                         return;
@@ -1442,13 +1480,13 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     } else {
                         auto on_true = state;
                         auto on_false = state;
-                        const bool pending_before = pending_temporary_cleanup;
+                        const auto pending_before = pending_temporary_cleanup;
                         pending_temporary_cleanup = pending_before;
                         self(conditional->getTrueExpr(), on_true, need_value, self);
-                        const bool pending_true = pending_temporary_cleanup;
+                        const auto pending_true = pending_temporary_cleanup;
                         pending_temporary_cleanup = pending_before;
                         self(conditional->getFalseExpr(), on_false, need_value, self);
-                        const bool pending_false = pending_temporary_cleanup;
+                        const auto pending_false = pending_temporary_cleanup;
                         const bool true_terminates =
                             cannot_complete_normally(conditional->getTrueExpr());
                         const bool false_terminates =
@@ -1463,17 +1501,18 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             state = std::move(on_true);
                             pending_temporary_cleanup = pending_true;
                         } else {
+                            pending_temporary_cleanup = merge_cleanup(
+                                pending_true, pending_false, on_true, on_false);
                             on_true &= on_false;
                             state = std::move(on_true);
-                            pending_temporary_cleanup = pending_true || pending_false;
                         }
                     }
                     return;
                 }
                 if (const auto* conditional = dyn_cast<BinaryConditionalOperator>(current)) {
-                    const bool pending_before = pending_temporary_cleanup;
+                    const auto pending_before = pending_temporary_cleanup;
                     self(conditional->getCommon(), state, true, self);
-                    const bool pending_common = pending_temporary_cleanup;
+                    const auto pending_common = pending_temporary_cleanup;
                     if (cannot_complete_normally(conditional->getCommon())) {
                         pending_temporary_cleanup = pending_before;
                         return;
@@ -1488,13 +1527,14 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     auto on_false = state;
                     pending_temporary_cleanup = pending_common;
                     self(conditional->getFalseExpr(), on_false, need_value, self);
-                    const bool pending_false = pending_temporary_cleanup;
+                    const auto pending_false = pending_temporary_cleanup;
                     if (cannot_complete_normally(conditional->getFalseExpr())) {
                         pending_temporary_cleanup = pending_common;
                         return;
                     }
+                    pending_temporary_cleanup = merge_cleanup(
+                        pending_common, pending_false, state, on_false);
                     state &= on_false;
-                    pending_temporary_cleanup = pending_common || pending_false;
                     return;
                 }
                 if (const auto* binary = dyn_cast<BinaryOperator>(current)) {
@@ -1528,9 +1568,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return;
                     }
                     if (binary->getOpcode() == BO_LAnd || binary->getOpcode() == BO_LOr) {
-                        const bool pending_before = pending_temporary_cleanup;
+                        const auto pending_before = pending_temporary_cleanup;
                         self(binary->getLHS(), state, true, self);
-                        const bool pending_lhs = pending_temporary_cleanup;
+                        const auto pending_lhs = pending_temporary_cleanup;
                         if (cannot_complete_normally(binary->getLHS())) {
                             pending_temporary_cleanup = pending_before;
                             return;
@@ -1550,13 +1590,14 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         }
                         auto rhs = state;
                         eval_rhs(rhs);
-                        const bool pending_rhs = pending_temporary_cleanup;
+                        const auto pending_rhs = pending_temporary_cleanup;
                         if (cannot_complete_normally(binary->getRHS())) {
                             pending_temporary_cleanup = pending_lhs;
                             return;
                         }
+                        pending_temporary_cleanup = merge_cleanup(
+                            pending_lhs, pending_rhs, state, rhs);
                         state &= rhs;
-                        pending_temporary_cleanup = pending_lhs || pending_rhs;
                         return;
                     }
                 }
@@ -1592,13 +1633,13 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     if (on_throw && potentially_throwing_new(allocation)) on_throw(state);
                     if (const auto* alloc = allocation->getOperatorNew(); alloc && alloc->isNoReturn())
                         return;
-                    const bool pending_before_initializer = pending_temporary_cleanup;
+                    const auto pending_before_initializer = pending_temporary_cleanup;
                     if (const auto* init = allocation->getInitializer()) {
                         const auto execution = init_execution(allocation, init);
                         if (execution != InitExecution::Never) {
                             auto initialized = state;
                             self(init, initialized, true, self);
-                            const bool pending_initialized = pending_temporary_cleanup;
+                            const auto pending_initialized = pending_temporary_cleanup;
                             const bool init_terminates = cannot_complete_normally(init);
                             if (execution == InitExecution::Always &&
                                 !allocation->shouldNullCheckAllocation()) {
@@ -1608,9 +1649,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             } else if (init_terminates) {
                                 pending_temporary_cleanup = pending_before_initializer;
                             } else {
+                                pending_temporary_cleanup = merge_cleanup(
+                                    pending_before_initializer, pending_initialized, state, initialized);
                                 state &= initialized;
-                                pending_temporary_cleanup = pending_before_initializer ||
-                                                            pending_initialized;
                             }
                         }
                     }
@@ -1694,9 +1735,15 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         self(child_expr, state, false, self);
             };
             eval(expr->getExpr(), facts, !expr->getField()->getType()->isReferenceType(), eval);
-            if (pending_temporary_cleanup && on_throw &&
-                !cannot_complete_normally(expr->getExpr()))
-                on_throw(facts);
+            if (stops) *stops = pending_temporary_cleanup.stops;
+            if (pending_temporary_cleanup.may_throw && on_throw &&
+                !cannot_complete_normally(expr->getExpr())) {
+                auto exceptional = facts;
+                if (!pending_temporary_cleanup.exceptional.empty())
+                    exceptional |= pending_temporary_cleanup.exceptional;
+                on_throw(exceptional);
+            }
+            if (!pending_temporary_cleanup.normal.empty()) facts |= pending_temporary_cleanup.normal;
         }
 
         static const Expr* unwrap_cleanups(const Expr* expr) {
@@ -2050,15 +2097,20 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             const auto it = default_member_inits.find(default_init);
                             if (it != default_member_inits.end()) dmi_root = it->second.root;
                         }
+                        bool dmi_stops = false;
                         if (dmi_root) {
                             read_default_member(
                                 facts, default_init, diagnose, nullptr,
                                 [&](const llvm::BitVector& at_throw) {
                                     on_dmi_throw(dmi_root, at_throw);
-                                });
+                                },
+                                &dmi_stops);
+                            if (dmi_stops) return false;
                         } else {
-                            read_default_member(facts, default_init, diagnose);
+                            read_default_member(facts, default_init, diagnose, nullptr, {},
+                                                &dmi_stops);
                         }
+                        if (dmi_stops) return false;
                         if (cannot_complete_normally(default_init->getExpr())) {
                             return false;
                         }

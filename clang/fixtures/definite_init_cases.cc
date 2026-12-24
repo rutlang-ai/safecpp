@@ -3582,6 +3582,52 @@ struct TrackedNoReturnArgumentMember {
     int second = later;
     int later = 1;
 };
+struct TrackedNoReturnTemporaryDestructor {
+    [[noreturn]] ~TrackedNoReturnTemporaryDestructor() noexcept;
+};
+struct TrackedNoReturnDestructorMember {
+    int first = (TrackedNoReturnTemporaryDestructor{}, 0);
+    int second = later;
+    int later = 1;
+};
+struct TrackedNoReturnDestructorRead {
+    // expected-warning@+1 {{read before definite initialization of 'dtor_read.later'}}
+    int first = (TrackedNoReturnTemporaryDestructor{}, later);
+    int second = later;
+    int later = 1;
+};
+struct TrackedNoReturnDestructorConditional {
+    bool flag;
+    int first = flag ? (TrackedNoReturnTemporaryDestructor{}, 0) : 0;
+    // expected-warning@+1 {{read before definite initialization of 'dtor_conditional.later'}}
+    int second = later;
+    int later = 1;
+};
+struct TrackedTypeidPolymorphic {
+    virtual ~TrackedTypeidPolymorphic() = default;
+};
+struct TrackedEvaluatedTypeidThrow {
+    TrackedTypeidPolymorphic* pointer;
+    const TypeInfo& info = typeid(*(throw 1, pointer));
+    int second = later;
+    int later = 1;
+};
+struct TrackedUnevaluatedTypeidThrow {
+    int* pointer;
+    const TypeInfo& info = typeid(*(throw 1, pointer));
+    // expected-warning@+1 {{read before definite initialization of 'unevaluated.later'}}
+    int second = later;
+    int later = 1;
+};
+struct TrackedCleanupMixedArms {
+    bool flag;
+    int first = (flag ? (later = 1, TrackedPositiveArrayTemporary{}, 0)
+                      : (TrackedNoReturnTemporaryDestructor{}, 0),
+                 // expected-warning@+1 {{read before definite initialization of 'mixed.later'}}
+                 later);
+    int second = later;
+    int later;
+};
 struct TrackedTemporaryInitializerList {
     int first = (TrackedTemporaryPair{(throw 1, 0), later}, 0);
     int second = later;
@@ -3714,6 +3760,33 @@ int tracked_noreturn_may_throw_case() {
 void tracked_noreturn_argument_case() {
     TrackedNoReturnArgumentMember noreturn_arg{};
     (void)noreturn_arg;
+}
+void tracked_noreturn_destructor_case() {
+    TrackedNoReturnDestructorMember dtor{};
+    (void)dtor;
+}
+void tracked_noreturn_destructor_read_case() {
+    TrackedNoReturnDestructorRead dtor_read{};
+    (void)dtor_read;
+}
+void tracked_noreturn_destructor_conditional_case(bool flag) {
+    TrackedNoReturnDestructorConditional dtor_conditional{flag};
+    (void)dtor_conditional;
+    (void)flag;
+}
+void tracked_evaluated_typeid_case(TrackedTypeidPolymorphic* pointer) {
+    try {
+        TrackedEvaluatedTypeidThrow evaluated{pointer};
+        (void)evaluated;
+    } catch (...) {}
+}
+void tracked_unevaluated_typeid_case() {
+    TrackedUnevaluatedTypeidThrow unevaluated{nullptr};
+    (void)unevaluated;
+}
+void tracked_cleanup_mixed_case(bool flag) {
+    TrackedCleanupMixedArms mixed{flag};
+    (void)mixed;
 }
 int tracked_pending_assignment_handler(bool flag) {
     int x;

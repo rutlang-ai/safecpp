@@ -468,6 +468,72 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 if (const auto* trait = dyn_cast<UnaryExprOrTypeTraitExpr>(current);
                     trait && trait->getKind() == UETT_SizeOf)
                     return;
+                if (const auto* typeid_expr = dyn_cast<CXXTypeidExpr>(current);
+                    typeid_expr && !typeid_expr->isTypeOperand() &&
+                    !typeid_expr->isPotentiallyEvaluated())
+                    return;
+                if (const auto* typeid_expr = dyn_cast<CXXTypeidExpr>(current);
+                    typeid_expr && !typeid_expr->isTypeOperand() &&
+                    typeid_expr->isPotentiallyEvaluated()) {
+                    self(typeid_expr->getExprOperand(), state, true, self);
+                    return;
+                }
+                {
+                    const auto* record = current->getType().getNonReferenceType()
+                                             ->getAsCXXRecordDecl();
+                    if (record && record->isAggregate() &&
+                        (isa<InitListExpr>(current) || isa<CXXParenListInitExpr>(current))) {
+                        auto eval_aggregate = [&](const Expr* aggregate, Path base,
+                                                  llvm::BitVector& facts, auto&& recurse) -> void {
+                            const auto* aggregate_record = aggregate->getType().getNonReferenceType()
+                                                               ->getAsCXXRecordDecl();
+                            if (!aggregate_record || !aggregate_record->hasDefinition()) return;
+                            unsigned index = 0;
+                            for (const auto* child : aggregate->children()) {
+                                const auto* child_expr = dyn_cast_or_null<Expr>(child);
+                                if (!child_expr) continue;
+                                const FieldDecl* field = nullptr;
+                                unsigned field_index = aggregate_record->getNumBases();
+                                for (const auto* candidate : aggregate_record->getDefinition()->fields()) {
+                                    if (candidate->isUnnamedBitField()) continue;
+                                    if (field_index++ == index) {
+                                        field = candidate;
+                                        break;
+                                    }
+                                }
+                                ++index;
+                                auto child_path = base;
+                                if (!field) {
+                                    for (const auto* nested : child_expr->children())
+                                        if (const auto* nested_expr = dyn_cast_or_null<Expr>(nested))
+                                            self(nested_expr, facts, true, self);
+                                    continue;
+                                }
+                                if (field->getIdentifier()) child_path.fields.push_back(field);
+                                const auto* child_record = field
+                                                               ? field->getType()
+                                                                     .getNonReferenceType()
+                                                                     ->getAsCXXRecordDecl()
+                                                               : nullptr;
+                                if (field && child_record && child_record->hasDefinition() &&
+                                    child_record->isAggregate() &&
+                                    (isa<InitListExpr>(child_expr) ||
+                                     isa<CXXParenListInitExpr>(child_expr))) {
+                                    recurse(child_expr, child_path, facts, recurse);
+                                } else {
+                                    self(child_expr, facts, true, self);
+                                    if (field && field->getIdentifier()) write(facts, child_path);
+                                }
+                            }
+                        };
+                        auto aggregate_base = it->second;
+                        if (aggregate_base.fields.empty() ||
+                            aggregate_base.fields.back() != expr->getField())
+                            aggregate_base.fields.push_back(expr->getField());
+                        eval_aggregate(current, aggregate_base, state, eval_aggregate);
+                        return;
+                    }
+                }
                 if (const auto* unary = dyn_cast<UnaryOperator>(current)) {
                     if (unary->getOpcode() == UO_AddrOf) {
                         self(unary->getSubExpr(), state, false, self);

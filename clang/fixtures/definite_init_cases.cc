@@ -1,4 +1,7 @@
+#include <typeinfo>
+
 namespace definite_init {
+using TypeInfo = std::type_info;
 struct Pair { int a, b = 7; };
 struct Frame { Pair head, tail; unsigned mode : 2; };
 
@@ -473,6 +476,94 @@ struct AggregateDefaultMemberReadPrior {
     int first = 1;
     int later = first + 1;
 };
+struct AggregateDefaultMemberList {
+    // expected-warning@+1 {{braces around scalar initializer}}
+    Pair inner = {{1}, inner.a};
+};
+struct AggregateDefaultMemberForwardList {
+    // expected-warning@+1 {{read before definite initialization of 'value.inner.b'}}
+    Pair inner = {inner.b, 2};
+};
+int aggregate_default_member_list_order() {
+    AggregateDefaultMemberList value{};
+    return value.inner.a;
+}
+int aggregate_default_member_forward_list() {
+    AggregateDefaultMemberForwardList value{};
+    return value.inner.b;
+}
+struct AggregateDefaultMemberNestedForwardList {
+    // expected-warning@+2 {{braces around scalar initializer}}
+    // expected-warning@+1 {{read before definite initialization of 'value.inner.b'}}
+    Pair inner = {{inner.b}, 1};
+};
+int aggregate_default_member_nested_forward_list() {
+    AggregateDefaultMemberNestedForwardList value{};
+    return value.inner.b;
+}
+struct AggregateDefaultMemberBraceControls {
+    int scalar = {1};
+    int array[2] = {1, array[0]};
+};
+int aggregate_default_member_brace_controls() {
+    AggregateDefaultMemberBraceControls value{};
+    return value.scalar + value.array[1];
+}
+struct AggregateBaseDM {
+    int base;
+};
+struct AggregateDerivedDM : AggregateBaseDM {
+    int child;
+};
+struct DerivedAggregateDefaultMember {
+    AggregateDerivedDM value = {{value.base}, 1};
+};
+int derived_aggregate_default_member() {
+    DerivedAggregateDefaultMember value{};
+    return value.value.child;
+}
+struct TypeidDefaultMemberUnevaluated {
+    const TypeInfo& first = typeid(later + 1);
+    int later = 1;
+};
+int typeid_default_member_unevaluated() {
+    TypeidDefaultMemberUnevaluated value{};
+    return value.later;
+}
+struct TypeidDefaultMemberEvaluated {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = (typeid(later = 1), later);
+    int later;
+};
+int typeid_default_member_evaluated() {
+    TypeidDefaultMemberEvaluated value{};
+    return value.first;
+}
+struct TypeidOperandPolymorphic {
+    virtual ~TypeidOperandPolymorphic() = default;
+};
+struct TypeidPolymorphicDefaultMember {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    const TypeInfo& first = typeid(*later);
+    TypeidOperandPolymorphic* later = nullptr;
+};
+int typeid_polymorphic_default_member() {
+    TypeidPolymorphicDefaultMember value{};
+    return value.later != nullptr;
+}
+struct TypeidDefaultMemberAssignment {
+    int first = (typeid(later = 1), 0);
+    int later;
+};
+struct TypeidPolymorphic {
+    virtual ~TypeidPolymorphic() = default;
+};
+int typeid_default_member_controls() {
+    TypeidDefaultMemberAssignment value{};
+    TypeidPolymorphic object;
+    TypeidPolymorphic* pointer = &object;
+    return value.first + (typeid(*pointer) == typeid(TypeidPolymorphic));
+}
 int aggregate_default_member_reads_prior() {
     AggregateDefaultMemberReadPrior value{};
     return value.later;

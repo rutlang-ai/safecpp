@@ -7,14 +7,18 @@ struct ViewFact {
     bool dead = false;
     // Reference captures read the current binding at invocation.
     std::set<ViewLocation> references;
+    std::set<ViewLocation> lifetime_references;
 
     bool merge(const ViewFact& other) {
         const auto before = owners.size();
         const auto refs = references.size();
+        const auto lifetimes = lifetime_references.size();
         references.insert(other.references.begin(), other.references.end());
+        lifetime_references.insert(other.lifetime_references.begin(), other.lifetime_references.end());
         owners.insert(other.owners.begin(), other.owners.end());
         const bool changed =
-            refs != references.size() || before != owners.size() || (other.dead && !dead);
+            refs != references.size() || lifetimes != lifetime_references.size() ||
+            before != owners.size() || (other.dead && !dead);
         dead |= other.dead;
         return changed;
     }
@@ -98,9 +102,12 @@ static bool under_path(const ViewPath& path, const ViewPath& prefix) {
 }
 
 // A closure that reads only a length does not use a sibling borrowed pointer.
-static void capture_accesses(const Stmt* stmt, std::set<ViewLocation>& accesses) {
+static void capture_accesses(const Stmt* stmt, std::set<ViewLocation>& accesses,
+                             bool include_metadata = false) {
     if (!stmt || is_unevaluated_expr(stmt)) return;
-    if (const auto* call = dyn_cast<CXXMemberCallExpr>(stmt); call && view_metadata(call)) return;
+    if (const auto* call = dyn_cast<CXXMemberCallExpr>(stmt); call && view_metadata(call) &&
+        !include_metadata)
+        return;
     if (isa<MemberExpr>(stmt) || isa<DeclRefExpr>(stmt)) {
         ViewPath path;
         if (const auto* root = view_location(cast<Expr>(stmt), path, false)) {
@@ -109,5 +116,5 @@ static void capture_accesses(const Stmt* stmt, std::set<ViewLocation>& accesses)
         }
     }
     for (const auto* child : stmt->children())
-        capture_accesses(child, accesses);
+        capture_accesses(child, accesses, include_metadata);
 }

@@ -495,4 +495,29 @@ char tracked_conditional_reference_write(Store& a, Store& b, Store& c, bool flag
     // expected-warning@+1 {{after owning lease/slot}}
     return *x.data;
 }
+char tracked_capture_record_by_value(Store& a) {
+    Slice source{a.data(), 1};
+    TrackedRecordReference ref{source};
+    auto read = [ref] { return *ref.value.data; };
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return read();
+}
+void tracked_capture_metadata_escape(Store& a) {
+    Bytes bytes(a.data(), 1);
+    // expected-warning@+1 {{borrowed view escapes}}
+    submit([&bytes] { return bytes.size(); });
+}
+void tracked_capture_metadata_wrapper_escape(Store& a) {
+    Bytes bytes(a.data(), 1);
+    SpanReferenceField ref{bytes};
+    // expected-warning@+1 {{borrowed view escapes}}
+    submit([ref] { return ref.value.size(); });
+}
+int tracked_capture_metadata_immediate(Store& a) {
+    Bytes bytes(a.data(), 1);
+    auto read = [&bytes] { return bytes.size(); };
+    a.reset();
+    return read();
+}
 } // namespace view_tests

@@ -85,6 +85,23 @@ static void materialize_view_fact(ViewFact& fact, const CfgState& state,
     }
 }
 
+static ViewFact project_reference(const ViewFact& source, const ViewPath& path,
+                                  const ViewPath& prefix, bool metadata = false) {
+    ViewFact result = metadata ? ViewFact{} : source;
+    result.references.clear();
+    if (prefix.size() < path.size()) return result;
+    const ViewPath suffix(prefix.begin() + path.size(), prefix.end());
+    for (const auto& [root, ref_prefix] : source.references) {
+        auto combined = ref_prefix;
+        combined.insert(combined.end(), suffix.begin(), suffix.end());
+        if (metadata)
+            result.lifetime_references.emplace(root, std::move(combined));
+        else
+            result.references.emplace(root, std::move(combined));
+    }
+    return result;
+}
+
 static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned depth = 0) {
     if (!expr || depth > 24) return {};
     expr = strip_wrappers(expr);
@@ -118,7 +135,9 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
     if (const auto* lambda = dyn_cast<LambdaExpr>(expr)) {
         ViewFact all;
         std::set<ViewLocation> accesses;
+        std::set<ViewLocation> metadata_accesses;
         capture_accesses(lambda->getBody(), accesses);
+        capture_accesses(lambda->getBody(), metadata_accesses, true);
         auto init = lambda->capture_init_begin();
         for (const auto& capture : lambda->captures()) {
             const auto* value = *init++;
@@ -140,11 +159,36 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
                     }
                 } else {
                     for (const auto& [path, fact] : captured)
-                        if (under_path(path, prefix)) all.merge(fact);
+                        if (under_path(path, prefix)) {
+                            all.merge(fact);
+                        } else if (under_path(prefix, path) && !fact.references.empty()) {
+                            ViewFact projected = project_reference(fact, path, prefix);
+                            all.merge(projected);
+                        }
+                }
+            }
+            if (capture.getCaptureKind() != LCK_ByRef) {
+                for (const auto& [used, prefix] : metadata_accesses) {
+                    if (used != var || accesses.count({used, prefix})) continue;
+                    for (const auto& [path, fact] : captured) {
+                        if (!under_path(prefix, path) || fact.references.empty()) continue;
+                        ViewFact projected = project_reference(fact, path, prefix, true);
+                        all.merge(projected);
+                    }
+                }
+            }
+            if (capture.getCaptureKind() == LCK_ByRef) {
+                for (const auto& [used, prefix] : metadata_accesses) {
+                    if (used != var || accesses.count({used, prefix})) continue;
+                    ViewPath path;
+                    if (const auto* root = view_location(value, path)) {
+                        path.insert(path.end(), prefix.begin(), prefix.end());
+                        all.lifetime_references.emplace(root, std::move(path));
+                    }
                 }
             }
         }
-        if (all.owners.empty() && all.references.empty()) return {};
+        if (all.owners.empty() && all.references.empty() && all.lifetime_references.empty()) return {};
         return {{{}, all}};
     }
     if (isa<InitListExpr>(expr) || isa<CXXParenListInitExpr>(expr)) {
@@ -252,11 +296,17 @@ static bool view_fact_dead(const ViewFact& fact, const CfgState& state,
             for (const auto* target : targets->second)
                 if (target && state.dead_aliases.count(target)) return true;
         if (auto views = state.views.find(var); views != state.views.end())
-            for (const auto& [path, nested] : views->second)
-                if (under_path(path, prefix) &&
-                    visiting.insert({var, path}).second &&
+            for (const auto& [path, nested] : views->second) {
+                if (under_path(path, prefix) && visiting.insert({var, path}).second &&
                     view_fact_dead(nested, state, visiting))
                     return true;
+                if (under_path(prefix, path) && prefix.size() > path.size()) {
+                    ViewFact projected = project_reference(nested, path, prefix);
+                    if (visiting.insert({var, prefix}).second &&
+                        view_fact_dead(projected, state, visiting))
+                        return true;
+                }
+            }
     }
     return false;
 }
@@ -285,6 +335,9 @@ static bool view_fact_has_local_owner(const ViewFact& fact, const CfgState& stat
             return true;
     }
     for (const auto& [var, prefix] : fact.references) {
+        if (view_var_has_local_owner(var, prefix, state, visiting)) return true;
+    }
+    for (const auto& [var, prefix] : fact.lifetime_references) {
         if (view_var_has_local_owner(var, prefix, state, visiting)) return true;
     }
     return false;
@@ -328,6 +381,13 @@ void check_view_escape(const Expr* value, const CfgState& state) {
     for (const auto& [path, fact] : collect_views(value, state)) {
         std::set<ViewLocation> visiting;
         for (const auto& [root, prefix] : fact.references) {
+            if (root->hasLocalStorage() && !root->getType()->isReferenceType()) {
+                report_uaf(value->getExprLoc(), value->getSourceRange(), 3,
+                           "borrowed view escapes via a reference capture of local storage");
+                return;
+            }
+        }
+        for (const auto& [root, prefix] : fact.lifetime_references) {
             if (root->hasLocalStorage() && !root->getType()->isReferenceType()) {
                 report_uaf(value->getExprLoc(), value->getSourceRange(), 3,
                            "borrowed view escapes via a reference capture of local storage");

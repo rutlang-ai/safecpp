@@ -1633,6 +1633,47 @@ int typeid_polymorphic_default_member() {
     TypeidPolymorphicDefaultMember value{};
     return value.later != nullptr;
 }
+struct TypeidPolymorphicExceptionHolder {
+    TypeidOperandPolymorphic* pointer;
+    const TypeInfo& info = typeid(*pointer);
+};
+int typeid_polymorphic_exception_test(TypeidOperandPolymorphic* pointer) {
+    int x;
+    try { TypeidPolymorphicExceptionHolder value{pointer}; x = 1; }
+    catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+struct TypeidPolymorphicControls {
+    TypeidOperandPolymorphic& reference;
+    const TypeInfo& reference_info = typeid(reference);
+    const TypeInfo& address_info = typeid(*&reference);
+};
+struct TypeidNonPolymorphic { int value; };
+struct TypeidNonPolymorphicControl {
+    TypeidNonPolymorphic* pointer;
+    const TypeInfo& info = typeid(*pointer);
+};
+int typeid_type_operand_controls(TypeidOperandPolymorphic& reference,
+                                 TypeidNonPolymorphic* pointer) {
+    int x;
+    try {
+        TypeidPolymorphicControls polymorphic{reference};
+        TypeidNonPolymorphicControl non_polymorphic{pointer};
+        x = 1;
+    } catch (...) {}
+    return x;
+}
+struct TypeidKnownNullPolymorphic {
+    const TypeInfo& info = typeid(*static_cast<TypeidOperandPolymorphic*>(nullptr));
+};
+int typeid_known_null_polymorphic_control() {
+    int x;
+    try { TypeidKnownNullPolymorphic value{}; x = 1; }
+    catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
 struct TypeidDefaultMemberAssignment {
     int first = (typeid(later = 1), 0);
     int later;

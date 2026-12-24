@@ -514,6 +514,17 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 return cannot_complete_normally(default_arg->getExpr());
             if (const auto* temporary = dyn_cast<CXXBindTemporaryExpr>(expr))
                 return cannot_complete_normally(temporary->getSubExpr());
+            if (const auto* typeid_expr = dyn_cast<CXXTypeidExpr>(expr);
+                typeid_expr && !typeid_expr->isTypeOperand() &&
+                typeid_expr->isPotentiallyEvaluated()) {
+                const auto* dereference =
+                    dyn_cast<UnaryOperator>(typeid_expr->getExprOperand()->IgnoreParenImpCasts());
+                if (!dereference || dereference->getOpcode() != UO_Deref) return false;
+                const auto* pointer = dereference->getSubExpr()->IgnoreParenImpCasts();
+                while (const auto* cast = dyn_cast<CastExpr>(pointer))
+                    pointer = cast->getSubExpr()->IgnoreParenImpCasts();
+                return known_null_pointer(pointer);
+            }
             if (const auto* unary = dyn_cast<UnaryOperator>(expr))
                 return cannot_complete_normally(unary->getSubExpr());
             if (const auto* deletion = dyn_cast<CXXDeleteExpr>(expr))
@@ -1035,7 +1046,12 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 if (const auto* typeid_expr = dyn_cast<CXXTypeidExpr>(current);
                     typeid_expr && !typeid_expr->isTypeOperand() &&
                     typeid_expr->isPotentiallyEvaluated()) {
-                    self(typeid_expr->getExprOperand(), state, true, self);
+                    const auto* operand = typeid_expr->getExprOperand();
+                    self(operand, state, true, self);
+                    if (cannot_complete_normally(operand)) return;
+                    if (on_throw && potentially_throwing_typeid(typeid_expr)) {
+                        on_throw(state);
+                    }
                     return;
                 }
                 {
@@ -1619,6 +1635,20 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                    spec != EST_DynamicNone;
         }
 
+        bool potentially_throwing_typeid(const CXXTypeidExpr* expr) const {
+            const auto* operand = expr->getExprOperand()->IgnoreParenImpCasts();
+            const auto* dereference = dyn_cast<UnaryOperator>(operand);
+            if (!dereference || dereference->getOpcode() != UO_Deref) return false;
+            const auto* record = dereference->getType().getNonReferenceType()->getAsCXXRecordDecl();
+            if (!record || !record->isPolymorphic()) return false;
+            const auto* pointer = dereference->getSubExpr()->IgnoreParenImpCasts();
+            if (const auto* unary = dyn_cast<UnaryOperator>(pointer);
+                unary && unary->getOpcode() == UO_AddrOf)
+                return false;
+            if (isa<CXXThisExpr>(pointer)) return false;
+            return true;
+        }
+
         bool known_null_pointer(const Expr* expr) const {
             expr = expr ? expr->IgnoreParenImpCasts() : nullptr;
             if (!expr) return false;
@@ -1626,6 +1656,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             if (const auto* cast = dyn_cast<CastExpr>(expr);
                 cast && cast->getCastKind() == CK_NullToPointer)
                 return true;
+            if (const auto* cast = dyn_cast<CastExpr>(expr);
+                cast && cast->getSubExpr() != expr)
+                return known_null_pointer(cast->getSubExpr());
             if (const auto* literal = dyn_cast<IntegerLiteral>(expr))
                 return literal->getValue() == 0;
             Expr::EvalResult result;

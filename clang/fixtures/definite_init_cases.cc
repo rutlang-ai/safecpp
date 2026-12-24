@@ -669,6 +669,68 @@ int parenthesized_aggregate_forward_read() {
     ParenthesizedAggregate value(value.b, 1);
     return value.a;
 }
+struct NestedPrefixInner {
+    int value;
+};
+struct NestedPrefixOuter {
+    int first;
+    NestedPrefixInner child;
+};
+int nested_outer_prefix_default_member() {
+    NestedPrefixOuter value{1, {value.first}};
+    return value.child.value;
+}
+struct MemberBaseDefault {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = later->x;
+    struct Point { int x; }* later = nullptr;
+};
+int member_base_default_member() {
+    MemberBaseDefault value{};
+    return value.first;
+}
+struct MemberBaseExpressionHolder {
+    int x;
+};
+struct MemberBaseExpressionDefault {
+    MemberBaseExpressionHolder holder{7};
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = (later + 1, holder).x;
+    int later = 2;
+};
+int member_base_expression_default_member() {
+    MemberBaseExpressionDefault value{};
+    return value.first;
+}
+struct CommaDiscardedDefault {
+    int first = (later, 0);
+    int later = 1;
+};
+int comma_discarded_default_member() {
+    CommaDiscardedDefault value{};
+    return value.first;
+}
+struct DeepAggregateInner {
+    int x;
+};
+struct DeepAggregateMiddle {
+    int y;
+    DeepAggregateInner i;
+};
+struct DeepAggregateOuter {
+    int first;
+    DeepAggregateMiddle m;
+    int last;
+};
+int deep_aggregate_prior_members() {
+    DeepAggregateOuter value{1, {2, {value.first + value.m.y}}, 3};
+    return value.m.i.x;
+}
+int deep_aggregate_forward_member() {
+    // expected-warning@+1 {{read before definite initialization of 'value.last'}}
+    DeepAggregateOuter value{1, {2, {value.last}}, 3};
+    return value.m.i.x;
+}
 struct NoexceptDefaultMember {
     bool first = noexcept(later + 1);
     // expected-warning@+1 {{read before definite initialization of 'value.later'}}

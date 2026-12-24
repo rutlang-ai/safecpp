@@ -257,6 +257,25 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         void write_aggregate_prefix(llvm::BitVector& facts, const Expr* expr) const {
             const auto it = aggregate_inits.find(expr);
             if (it == aggregate_inits.end()) return;
+            Path prefix{it->second.path.root, {}};
+            for (unsigned level = 0; level < it->second.path.fields.size(); ++level) {
+                QualType type = prefix.fields.empty()
+                                    ? prefix.root->getType()
+                                    : prefix.fields.back()->getType();
+                const auto* outer = type->getAsCXXRecordDecl();
+                if (!outer || !outer->hasDefinition() || !outer->isAggregate()) break;
+                const auto* target = it->second.path.fields[level];
+                for (const auto* field : outer->getDefinition()->fields()) {
+                    if (field->isUnnamedBitField()) continue;
+                    if (field == target) break;
+                    if (field->getIdentifier()) {
+                        auto path = prefix;
+                        path.fields.push_back(field);
+                        write(facts, path, false);
+                    }
+                }
+                prefix.fields.push_back(target);
+            }
             QualType type = it->second.path.fields.empty()
                                 ? it->second.path.root->getType()
                                 : it->second.path.fields.back()->getType();
@@ -353,7 +372,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 }
                 if (const auto* binary = dyn_cast<BinaryOperator>(current)) {
                     if (binary->getOpcode() == BO_Comma) {
-                        self(binary->getLHS(), state, true, self);
+                        self(binary->getLHS(), state, false, self);
                         self(binary->getRHS(), state, need_value, self);
                         return;
                     }
@@ -395,6 +414,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     }
                 }
                 if (const auto* member = dyn_cast<MemberExpr>(current); need_value && member) {
+                    self(member->getBase(), state, member->isArrow(), self);
                     auto path = contextualize(member);
                     if (path.root) read_path(state, path, member, diagnose);
                     return;
@@ -439,7 +459,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     }
                 }
                 if (!descend) continue;
-                register_aggregate_expr(child_expr, std::move(child_path), element_index);
+                const unsigned child_init_index =
+                    isa<InitListExpr>(child_expr) || isa<CXXParenListInitExpr>(child_expr)
+                        ? 0
+                        : element_index;
+                register_aggregate_expr(child_expr, std::move(child_path), child_init_index);
             }
         }
 

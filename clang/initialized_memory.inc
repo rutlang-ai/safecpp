@@ -957,6 +957,7 @@ class InitializedMemoryCheck {
             const auto* aggregate = dyn_cast_or_null<InitListExpr>(init);
             const bool aligned_initializers = aggregate && !aggregate->hasDesignatedInit();
             for (const auto* field : record->getDefinition()->fields()) {
+                if (field->isUnnamedBitField()) continue;
                 const auto* field_init =
                     aligned_initializers && field_index < aggregate->getNumInits()
                         ? aggregate->getInit(field_index)

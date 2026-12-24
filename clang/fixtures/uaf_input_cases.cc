@@ -79,6 +79,7 @@ void aggregate_short_read(int fd) {
 }
 
 struct RuntimeMessage {
+    unsigned : 3;
     SAFECPP_TRACK_INIT Byte payload[2];
     int sequence;
 };

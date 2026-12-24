@@ -4726,5 +4726,49 @@ int external_projected_arm(bool flag, ExternalPair* external) {
     return value.x;
 }
 }  // namespace tracked_common_pointer_write
+struct TemporaryReference {
+    int& ref;
+};
+struct TemporaryReferenceValue {
+    int& ref;
+    int value;
+};
+struct TemporaryReferenceHolder {
+    int first = (TemporaryReference{later}, 0);
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int second = (TemporaryReferenceValue{later, later}, 0);
+    int later;
+};
+struct TemporaryReferenceParenHolder {
+    int first = (TemporaryReference(later), 0);
+    int later;
+};
+void temporary_reference_binding_cases() {
+    TemporaryReferenceHolder value{};
+    TemporaryReferenceParenHolder paren{};
+    (void)value;
+    (void)paren;
+}
+struct TrackedConstReferencePrvalue {
+    const int& ref;
+};
+struct TrackedConstReferenceArithmetic {
+    // expected-warning@+1 {{read before definite initialization of 'arithmetic.later'}}
+    int first = (TrackedConstReferencePrvalue{later + 1}, 0);
+    int later;
+};
+struct TrackedNestedReference {
+    TrackedConstReferencePrvalue ref;
+};
+struct TrackedNestedReferenceHolder {
+    int first = (TrackedNestedReference{{later}}, 0);
+    int later;
+};
+void tracked_const_reference_cases() {
+    TrackedConstReferenceArithmetic arithmetic{};
+    TrackedNestedReferenceHolder nested{};
+    (void)arithmetic;
+    (void)nested;
+}
 }  // namespace tracked_temporary_and_assignment
 }  // namespace definite_init

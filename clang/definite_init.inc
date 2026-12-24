@@ -50,6 +50,16 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         }
     };
 
+    static const FieldDecl* aggregate_field(const CXXRecordDecl* record, unsigned index) {
+        if (!record || !record->hasDefinition()) return nullptr;
+        unsigned field_index = record->getNumBases();
+        for (const auto* field : record->getDefinition()->fields()) {
+            if (field->isUnnamedBitField()) continue;
+            if (field_index++ == index) return field;
+        }
+        return nullptr;
+    }
+
     struct Analysis {
         Analysis(DefiniteInitVisitor& visitor, const FunctionDecl* fn) : visitor(visitor), fn(fn) {}
         DefiniteInitVisitor& visitor;
@@ -1602,15 +1612,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             for (const auto* child : aggregate->children()) {
                                 const auto* child_expr = dyn_cast_or_null<Expr>(child);
                                 if (!child_expr) continue;
-                                const FieldDecl* field = nullptr;
-                                unsigned field_index = aggregate_record->getNumBases();
-                                for (const auto* candidate : aggregate_record->getDefinition()->fields()) {
-                                    if (candidate->isUnnamedBitField()) continue;
-                                    if (field_index++ == index) {
-                                        field = candidate;
-                                        break;
-                                    }
-                                }
+                                const FieldDecl* field = aggregate_field(aggregate_record, index);
                                 ++index;
                                 const Expr* completion_expr = child_expr;
                                 if (const auto* default_init = dyn_cast<CXXDefaultInitExpr>(child_expr))
@@ -1691,10 +1693,16 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return;
                     }
                     if (isa<InitListExpr>(current) || isa<CXXParenListInitExpr>(current)) {
+                        const auto* aggregate_record = current->getType().getNonReferenceType()
+                                                           ->getAsCXXRecordDecl();
+                        unsigned index = 0;
                         for (const auto* child : current->children()) {
                             const auto* child_expr = dyn_cast_or_null<Expr>(child);
                             if (!child_expr) continue;
-                            self(child_expr, state, true, self);
+                            const FieldDecl* field = aggregate_field(aggregate_record, index);
+                            ++index;
+                            self(child_expr, state,
+                                 !field || !field->getType()->isReferenceType(), self);
                             if (cannot_complete_normally(child_expr)) break;
                         }
                         return;
@@ -2139,20 +2147,13 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 bool descend = true;
                 const auto* child_aggregate = destination_aggregate(child_expr);
                 if (list && record && record->isAggregate() && child_aggregate) {
-                    unsigned field_index = record->getNumBases();
-                    if (element_index < field_index) {
+                    const auto* field = aggregate_field(record, element_index);
+                    if (element_index < record->getNumBases()) {
                         descend = false;
+                    } else if (field && field->getIdentifier()) {
+                        child_path.fields.push_back(field);
                     } else {
-                        for (const auto* field : record->getDefinition()->fields()) {
-                            if (field->isUnnamedBitField()) continue;
-                            if (field_index++ == element_index) {
-                                if (field->getIdentifier())
-                                    child_path.fields.push_back(field);
-                                else
-                                    descend = false;
-                                break;
-                            }
-                        }
+                        descend = false;
                     }
                 }
                 if (!descend) continue;

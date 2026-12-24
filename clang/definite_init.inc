@@ -226,15 +226,15 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             return false;
         }
 
-        void read_defaulted_copy(const llvm::BitVector& facts, const Expr* expr, bool diagnose,
-                                 bool move, bool assignment) {
-            if (!diagnose) return;
-            const auto path = location(expr);
+        void read_defaulted_copy_path(const llvm::BitVector& facts, const Path& path,
+                                      const Expr* expr, QualType type, bool diagnose, bool move,
+                                      bool assignment) {
+            if (!diagnose || !path.root) return;
             auto [begin, end] = slots.lookup(path.root);
             for (unsigned i = begin; i < end; ++i) {
                 const auto& leaf = leaves[i].path;
                 if (facts.test(i) || !path.includes(leaf)) continue;
-                if (delegated(path, leaf, expr->getType().getNonReferenceType(), move, assignment))
+                if (delegated(path, leaf, type, move, assignment))
                     continue;
                 if (diagnosed.insert(expr).second)
                     report(expr->getSourceRange(),
@@ -243,15 +243,28 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             }
         }
 
-        void write_defaulted_assignment(llvm::BitVector& facts, const Expr* expr, bool move) const {
+        void read_defaulted_copy(const llvm::BitVector& facts, const Expr* expr, bool diagnose,
+                                 bool move, bool assignment) {
+            if (!diagnose) return;
             const auto path = location(expr);
+            read_defaulted_copy_path(facts, path, expr, expr->getType().getNonReferenceType(),
+                                     diagnose, move, assignment);
+        }
+
+        void write_defaulted_assignment_path(llvm::BitVector& facts, const Path& path, bool move,
+                                             QualType type) const {
             auto [begin, end] = slots.lookup(path.root);
             for (unsigned i = begin; i < end; ++i) {
                 const auto& leaf = leaves[i].path;
                 if (!path.includes(leaf)) continue;
-                if (!delegated(path, leaf, expr->getType().getNonReferenceType(), move, true))
+                if (!delegated(path, leaf, type, move, true))
                     facts.set(i);
             }
+        }
+
+        void write_defaulted_assignment(llvm::BitVector& facts, const Expr* expr, bool move) const {
+            write_defaulted_assignment_path(facts, location(expr), move,
+                                            expr->getType().getNonReferenceType());
         }
 
         void write_aggregate_prefix(llvm::BitVector& facts, const Expr* expr) const {
@@ -327,6 +340,45 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             };
             auto eval = [&](const Expr* current, llvm::BitVector& state, bool need_value,
                             auto&& self) -> void {
+                auto eval_copy_source = [&](const Expr* source, llvm::BitVector& target, bool move,
+                                            bool assignment, auto&& recurse) -> void {
+                    source = source->IgnoreParenImpCasts();
+                    if (const auto* cast = dyn_cast<ImplicitCastExpr>(source)) {
+                        recurse(cast->getSubExpr(), target, move, assignment, recurse);
+                        return;
+                    }
+                    if (const auto* comma = dyn_cast<BinaryOperator>(source);
+                        comma && comma->getOpcode() == BO_Comma) {
+                        self(comma->getLHS(), target, false, self);
+                        recurse(comma->getRHS(), target, move, assignment, recurse);
+                        return;
+                    }
+                    if (const auto* conditional = dyn_cast<ConditionalOperator>(source)) {
+                        self(conditional->getCond(), target, true, self);
+                        bool condition;
+                        if (conditional->getCond()->EvaluateAsBooleanCondition(condition,
+                                                                              visitor.context)) {
+                            recurse(condition ? conditional->getTrueExpr()
+                                              : conditional->getFalseExpr(), target, move,
+                                     assignment, recurse);
+                        } else {
+                            auto on_true = target;
+                            auto on_false = target;
+                            recurse(conditional->getTrueExpr(), on_true, move, assignment, recurse);
+                            recurse(conditional->getFalseExpr(), on_false, move, assignment,
+                                    recurse);
+                            on_true &= on_false;
+                            target = std::move(on_true);
+                        }
+                        return;
+                    }
+                    self(source, target, false, self);
+                    auto path = contextualize(source);
+                    if (path.root)
+                        read_defaulted_copy_path(target, path, source,
+                                                 source->getType().getNonReferenceType(), diagnose,
+                                                 move, assignment);
+                };
                 if (const auto* cast = dyn_cast<ImplicitCastExpr>(current)) {
                     self(cast->getSubExpr(), state,
                          need_value || cast->getCastKind() == CK_LValueToRValue, self);
@@ -347,6 +399,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return;
                     }
                     if (unary->isIncrementDecrementOp()) {
+                        self(unary->getSubExpr(), state, false, self);
                         auto path = contextualize(unary->getSubExpr());
                         if (path.root) read_path(state, path, unary->getSubExpr(), diagnose);
                         if (path.root) write(state, path);
@@ -379,12 +432,14 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     if (const auto* compound = dyn_cast<CompoundAssignOperator>(binary)) {
                         auto path = contextualize(compound->getLHS());
                         self(compound->getRHS(), state, true, self);
+                        self(compound->getLHS(), state, false, self);
                         if (path.root) read_path(state, path, compound->getLHS(), diagnose);
                         if (path.root) write(state, path);
                         return;
                     }
                     if (binary->isAssignmentOp()) {
                         self(binary->getRHS(), state, true, self);
+                        self(binary->getLHS(), state, false, self);
                         auto path = contextualize(binary->getLHS());
                         if (path.root) write(state, path);
                         return;
@@ -418,6 +473,28 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     auto path = contextualize(member);
                     if (path.root) read_path(state, path, member, diagnose);
                     return;
+                }
+                if (const auto* ctor = dyn_cast<CXXConstructExpr>(current)) {
+                    const auto* c = ctor->getConstructor();
+                    if (c->isCopyOrMoveConstructor() && c->isDefaulted() && ctor->getNumArgs()) {
+                        eval_copy_source(ctor->getArg(0), state, c->isMoveConstructor(), false,
+                                         eval_copy_source);
+                        return;
+                    }
+                }
+                if (const auto* call = dyn_cast<CallExpr>(current)) {
+                    const Expr* destination = nullptr;
+                    const Expr* source = nullptr;
+                    bool move = false;
+                    if (defaulted_assignment_call(call, destination, source, move)) {
+                        eval_copy_source(source, state, move, true, eval_copy_source);
+                        self(destination, state, false, self);
+                        auto destination_path = contextualize(destination);
+                        if (destination_path.root)
+                            write_defaulted_assignment_path(state, destination_path, move,
+                                                             destination->getType().getNonReferenceType());
+                        return;
+                    }
                 }
                 for (const auto* child : current->children())
                     if (const auto* child_expr = dyn_cast_or_null<Expr>(child))

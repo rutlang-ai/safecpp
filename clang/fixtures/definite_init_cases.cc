@@ -731,6 +731,90 @@ int deep_aggregate_forward_member() {
     DeepAggregateOuter value{1, {2, {value.last}}, 3};
     return value.m.i.x;
 }
+struct DefaultedCopyInner {
+    int x;
+};
+struct DefaultedCopyMember {
+    // expected-warning@+1 {{read before definite initialization of 'value.later.x'}}
+    DefaultedCopyInner first = later;
+    DefaultedCopyInner later;
+};
+int defaulted_copy_member_initializer() {
+    DefaultedCopyMember value{};
+    return value.first.x;
+}
+struct ValidPriorDefaultedCopy {
+    DefaultedCopyInner prior{1};
+    DefaultedCopyInner first = prior;
+    DefaultedCopyInner later;
+};
+int valid_prior_defaulted_copy() {
+    ValidPriorDefaultedCopy value{};
+    return value.first.x;
+}
+struct AssignmentDefaultMemberDirect {
+    DefaultedCopyInner dst{};
+    // expected-warning@+1 {{read before definite initialization of 'value.later.x'}}
+    int n = (dst = later, 1);
+    DefaultedCopyInner later;
+};
+int assignment_default_member_direct() {
+    AssignmentDefaultMemberDirect value{};
+    return value.n;
+}
+struct AssignmentDefaultMemberConditional {
+    DefaultedCopyInner prior{1};
+    DefaultedCopyInner dst{};
+    // expected-warning@+1 {{read before definite initialization of 'value.later.x'}}
+    int n = (dst = (aggregate_default_member_condition() ? later : prior), 1);
+    DefaultedCopyInner later;
+};
+int assignment_default_member_conditional() {
+    AssignmentDefaultMemberConditional value{};
+    return value.n;
+}
+struct NestedCommaConditionalCopy {
+    DefaultedCopyInner prior{1};
+    // expected-warning@+1 {{read before definite initialization of 'value.later.x'}}
+    DefaultedCopyInner n = (0, aggregate_default_member_condition() ? later : prior);
+    DefaultedCopyInner later;
+};
+int nested_comma_conditional_copy() {
+    NestedCommaConditionalCopy value{};
+    return value.n.x;
+}
+struct CustomCopyInner {
+    int x;
+    CustomCopyInner() = default;
+    CustomCopyInner(const CustomCopyInner&) : x(0) {}
+};
+struct CustomCopyDefaultMember {
+    CustomCopyInner first = later;
+    CustomCopyInner later;
+};
+int custom_copy_default_member() {
+    CustomCopyDefaultMember value{};
+    return value.first.x;
+}
+struct ConditionalCopyDefaultMember {
+    // expected-warning@+1 {{read before definite initialization of 'value.later.x'}}
+    DefaultedCopyInner first = aggregate_default_member_condition() ? later
+                                                                      : DefaultedCopyInner{1};
+    DefaultedCopyInner later;
+};
+int conditional_copy_default_member() {
+    ConditionalCopyDefaultMember value{};
+    return value.first.x;
+}
+struct AssignmentDestinationDefaultMember {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = (*later = 1);
+    int* later = nullptr;
+};
+int assignment_destination_default_member() {
+    AssignmentDestinationDefaultMember value{};
+    return value.first;
+}
 struct NoexceptDefaultMember {
     bool first = noexcept(later + 1);
     // expected-warning@+1 {{read before definite initialization of 'value.later'}}

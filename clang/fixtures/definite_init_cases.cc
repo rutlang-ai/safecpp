@@ -2859,6 +2859,36 @@ int nested_implicit_static_test() {
 }
 thread_local NestedZeroOuter nested_implicit_thread_value;
 int nested_implicit_thread_test() { return nested_implicit_thread_value.inner.b; }
+struct InheritedCtorBase { InheritedCtorBase(int) {} };
+struct InheritedCtorDerived : InheritedCtorBase {
+    using InheritedCtorBase::InheritedCtorBase;
+    int a;
+    // expected-warning@+1 {{read before definite initialization of 'this.a'}}
+    int b = *(&a);
+};
+int inherited_ctor_default_member_test() {
+    InheritedCtorDerived value(1);
+    return value.b;
+}
+struct InheritedCtorSafe : InheritedCtorBase {
+    using InheritedCtorBase::InheritedCtorBase;
+    int a = 1;
+    int b = *(&a);
+};
+int inherited_ctor_initialized_test() {
+    InheritedCtorSafe value(1);
+    return value.b;
+}
+struct InheritedCtorStatic : InheritedCtorBase {
+    using InheritedCtorBase::InheritedCtorBase;
+    int a;
+    int b = *(&a);
+};
+static InheritedCtorStatic inherited_ctor_static_value(1);
+thread_local InheritedCtorStatic inherited_ctor_thread_value(1);
+int inherited_ctor_static_controls() {
+    return inherited_ctor_static_value.b + inherited_ctor_thread_value.b;
+}
 int conditional_deref_assignment(bool b) {
     ConditionalDerefPair first, second;
     auto* p = &first;

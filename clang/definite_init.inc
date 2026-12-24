@@ -2058,8 +2058,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 const auto* c = ctor->getConstructor();
                 if (c->isCopyOrMoveConstructor() && c->isDefaulted() && ctor->getNumArgs())
                     collect_copy_read(ctor->getArg(0), c->isMoveConstructor(), false);
-                if (c->isDefaultConstructor() && c->isDefaulted() &&
-                    !ctor->requiresZeroInitialization() && !visitor.has_static_storage_initializer(ctor))
+                if (visitor.should_analyze_nested_constructor(ctor))
                     visitor.analyze(c);
             }
             if (const auto* call = dyn_cast<CallExpr>(stmt)) {
@@ -2249,7 +2248,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 transfer(block, facts, true);
             }
             const auto exit = incoming.find(&cfg.getExit());
-            if (!ctor || !ctor->isUserProvided() || exit == incoming.end()) return;
+            if (!ctor || !ctor->isUserProvided() || ctor->isInheritingConstructor() ||
+                exit == incoming.end())
+                return;
             auto [begin, end] = slots.lookup(fn);
             for (unsigned i = begin; i < end; ++i)
                 if (!exit->second.test(i))
@@ -2310,12 +2311,18 @@ public:
         return fn->isImplicit() || fn->isDefaulted() || analyze(fn);
     }
 
+    bool should_analyze_nested_constructor(const CXXConstructExpr* expr) const {
+        const auto* ctor = expr->getConstructor();
+        return ((ctor->isDefaulted() && ctor->isDefaultConstructor()) ||
+                ctor->isInheritingConstructor()) &&
+               !expr->requiresZeroInitialization() && !has_static_storage_initializer(expr);
+    }
+
     bool VisitCXXConstructExpr(const CXXConstructExpr* expr) {
         const auto* ctor = expr->getConstructor();
         // An implicit default constructor can evaluate a default member
         // initializer that reads an earlier, still indeterminate member.
-        if (ctor->isDefaulted() && ctor->isDefaultConstructor() &&
-            !expr->requiresZeroInitialization() && !has_static_storage_initializer(expr))
+        if (should_analyze_nested_constructor(expr))
             return analyze(ctor);
         return true;
     }

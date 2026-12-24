@@ -501,6 +501,47 @@ int aggregate_default_member_nested_forward_list() {
     AggregateDefaultMemberNestedForwardList value{};
     return value.inner.b;
 }
+struct AggregateReferenceElement {
+    int& ref;
+};
+struct AggregateReferenceElementDefault {
+    AggregateReferenceElement inner = {later};
+    int later = 1;
+};
+int aggregate_reference_element_default() {
+    AggregateReferenceElementDefault value{};
+    return value.inner.ref;
+}
+struct NestedDefaultCtxInner {
+    // expected-warning@+1 {{read before definite initialization of 'value.inner.b'}}
+    int a = b;
+    int b = 1;
+};
+struct NestedDefaultCtxOuter {
+    NestedDefaultCtxInner inner = {};
+};
+int nested_default_member_context() {
+    NestedDefaultCtxOuter value{};
+    return value.inner.a;
+}
+struct NestedDefaultCtxPartial {
+    NestedDefaultCtxInner inner = {3};
+};
+int nested_default_member_partial_context() {
+    NestedDefaultCtxPartial value{};
+    return value.inner.a;
+}
+struct NestedDefaultCtxValueInner {
+    int a;
+    int b = a;
+};
+struct NestedDefaultCtxValueOuter {
+    NestedDefaultCtxValueInner inner = {};
+};
+int nested_default_member_value_init() {
+    NestedDefaultCtxValueOuter value{};
+    return value.inner.b;
+}
 struct AggregateDefaultMemberBraceControls {
     int scalar = {1};
     int array[2] = {1, array[0]};

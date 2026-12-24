@@ -368,13 +368,15 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         }
 
         void read_default_member(llvm::BitVector& facts, const CXXDefaultInitExpr* expr,
-                                 bool diagnose) {
+                                 bool diagnose, const Path* context = nullptr) {
             const auto it = default_member_inits.find(expr);
-            if (it == default_member_inits.end()) return;
+            if (!context && it == default_member_inits.end()) return;
+            const Path base = context ? *context : it->second;
+            Path expression_base = base;
             auto contextualize = [&](const Expr* value) {
                 auto path = location(value);
                 if (path.root != fn || path.fields.empty()) return Path{};
-                auto aggregate = it->second;
+                auto aggregate = expression_base;
                 aggregate.fields.append(path.fields.begin(), path.fields.end());
                 return aggregate;
             };
@@ -510,6 +512,13 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                     continue;
                                 }
                                 if (field->getIdentifier()) child_path.fields.push_back(field);
+                                if (const auto* nested_default =
+                                        dyn_cast<CXXDefaultInitExpr>(child_expr);
+                                    field && field->getIdentifier() && nested_default) {
+                                    read_default_member(facts, nested_default, diagnose, &base);
+                                    write(facts, child_path);
+                                    continue;
+                                }
                                 const auto* child_record = field
                                                                ? field->getType()
                                                                      .getNonReferenceType()
@@ -521,12 +530,31 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                      isa<CXXParenListInitExpr>(child_expr))) {
                                     recurse(child_expr, child_path, facts, recurse);
                                 } else {
-                                    self(child_expr, facts, true, self);
+                                    self(child_expr, facts,
+                                         !field->getType()->isReferenceType(), self);
                                     if (field && field->getIdentifier()) write(facts, child_path);
                                 }
                             }
+                            if (index == 0) {
+                                for (const auto* field : aggregate_record->getDefinition()->fields()) {
+                                    if (!field->getIdentifier())
+                                        continue;
+                                    auto field_path = base;
+                                    field_path.fields.push_back(field);
+                                    if (!field->hasInClassInitializer()) {
+                                        write(facts, field_path);
+                                        continue;
+                                    }
+                                    const auto saved_base = expression_base;
+                                    expression_base = base;
+                                    self(field->getInClassInitializer(), facts,
+                                         !field->getType()->isReferenceType(), self);
+                                    expression_base = saved_base;
+                                    write(facts, field_path);
+                                }
+                            }
                         };
-                        auto aggregate_base = it->second;
+                        auto aggregate_base = base;
                         if (aggregate_base.fields.empty() ||
                             aggregate_base.fields.back() != expr->getField())
                             aggregate_base.fields.push_back(expr->getField());

@@ -865,7 +865,18 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             if (ctor) track(fn, ctor->getThisType()->getPointeeType());
             for (const auto* block : cfg)
                 for (const auto& element : *block)
-                    if (auto item = element.getAs<CFGStmt>()) collect(item->getStmt());
+                    if (auto item = element.getAs<CFGStmt>()) {
+                        collect(item->getStmt());
+                    } else if (auto item = element.getAs<CFGInitializer>()) {
+                        const auto* initializer = item->getInitializer();
+                        if (!initializer->isMemberInitializer()) continue;
+                        const auto* expr = initializer->getInit();
+                        const auto* record = expr->getType().getNonReferenceType()
+                                                 ->getAsCXXRecordDecl();
+                        if (record && record->isAggregate() &&
+                            (isa<InitListExpr>(expr) || isa<CXXParenListInitExpr>(expr)))
+                            register_aggregate_expr(expr, {fn, {initializer->getMember()}}, 0);
+                    }
             if (objects > object_limit) {
                 report(fn->getSourceRange(), "incomplete definite initialization analysis");
                 return;

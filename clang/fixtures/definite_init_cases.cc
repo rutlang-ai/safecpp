@@ -329,6 +329,28 @@ int conditional_constructor_writes(bool flag) {
     return a.value + b.value + c.first + c.second;
 }
 
+struct AggregateMemberConstructorInit {
+    int prior = 1;
+    Pair value;
+    AggregateMemberConstructorInit() : value{1, value.a} {}
+};
+struct AggregateMemberConstructorForward {
+    Pair value;
+    // expected-warning@+1 {{read before definite initialization of 'this.value.b'}}
+    AggregateMemberConstructorForward() : value{value.b, 1} {}
+};
+struct AggregateMemberConstructorParenInit {
+    int prior = 1;
+    Pair value;
+    AggregateMemberConstructorParenInit() : value(1, value.a) {}
+};
+int aggregate_member_constructor_initializers() {
+    AggregateMemberConstructorInit valid;
+    AggregateMemberConstructorParenInit paren;
+    AggregateMemberConstructorForward forward;
+    return valid.value.b + paren.value.b + forward.value.b;
+}
+
 struct ConditionalCopySource {
     int value;
 };

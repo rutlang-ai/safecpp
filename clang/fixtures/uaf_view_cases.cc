@@ -1,0 +1,217 @@
+#include "safecpp/linear_type.h"
+#include <span>
+#include <string_view>
+
+namespace view_tests {
+struct SAFECPP_SLOT Store {
+    SAFECPP_VIEW const char* data() const;
+    SAFECPP_INVALIDATES void reset();
+};
+struct Slice {
+    const char* data;
+    int size;
+};
+struct Pair {
+    Slice left, right;
+};
+using Bytes = std::span<const char>;
+char field(Store& a, Store& b) {
+    Pair p{{a.data(), 1}, {b.data(), 2}};
+    a.reset();
+    char good = p.right.data[0] + p.left.size;
+    // expected-warning@+1 {{after owning lease/slot}}
+    return good + p.left.data[0];
+}
+char subview(Store& a) {
+    Bytes bytes(a.data(), 4);
+    auto tail = bytes.subspan(1).last<2>();
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return tail.front();
+}
+char callback(Store& a) {
+    auto read = [p = a.data()] { return *p; };
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return read();
+}
+char copy(Store& a) {
+    char x = *a.data();
+    auto read = [x] { return x; };
+    a.reset();
+    return read();
+}
+
+char branch(Store& a, Store& b, bool use_a) {
+    Slice s{b.data(), 1};
+    if (use_a) s.data = a.data();
+    auto copy = s;
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return copy.data[0];
+}
+char refresh(Store& a, Store& b) {
+    Slice s{a.data(), 1};
+    const char* old = s.data;
+    a.reset();
+    s.data = a.data();
+    char fresh = *s.data;
+    s = Slice{b.data(), 1};
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return fresh + *s.data + *old;
+}
+char chain(Store& a) {
+    Bytes bytes(a.data(), 4);
+    const char* p = bytes.first(3).subspan<1>().data();
+    const auto& c = bytes[1];
+    const char value = bytes[0];
+    a.reset();
+    bytes = Bytes(a.data(), 1);
+    char fresh = bytes[0] + value;
+    // expected-warning@+1 {{after owning lease/slot}}
+    fresh += c;
+    // expected-warning@+1 {{after owning lease/slot}}
+    return fresh + *p;
+}
+char choose(Store& a, Store& b, bool flag) {
+    auto s = flag ? Slice{a.data(), 1} : Slice{b.data(), 1};
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return s.data[0];
+}
+char captured(Store& a, Store& b) {
+    auto p = a.data();
+    auto read = [p] { return *p; };
+    auto other = read;
+    p = b.data();
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return other() + *p;
+}
+char fresh_callback(Store& a) {
+    auto p = a.data();
+    auto read = [&p] { return *p; };
+    a.reset();
+    p = a.data();
+    return read();
+}
+
+char by_reference(Store& a) {
+    const auto* p = a.data();
+    auto read = [&p] { return *p; };
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return read();
+}
+Slice local_return() {
+    Store local;
+    // expected-warning@+1 {{borrowed view escapes}}
+    return {local.data(), 1};
+}
+Bytes local_span() {
+    Store local;
+    Bytes view(local.data(), 3);
+    // expected-warning@+1 {{borrowed view escapes}}
+    return view.last(1);
+}
+auto local_callback() {
+    Store local;
+    // expected-warning@+1 {{borrowed view escapes}}
+    return [p = local.data()] { return p[0]; };
+}
+template <typename F> void submit(F callback SAFECPP_ASYNC_RETAINED) { (void)callback; }
+void enqueue() {
+    Store local;
+    // expected-warning@+1 {{borrowed view escapes}}
+    submit([p = local.data()] { return *p; });
+}
+Slice external(Store& a) { return {a.data(), 2}; }
+char branch_refresh(Store& a, bool flag) {
+    Slice s{a.data(), 1};
+    a.reset();
+    if (flag) s.data = a.data();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *s.data;
+}
+char independent(Store& a, Store& b) {
+    Slice s{a.data(), 1};
+    auto copy = s;
+    copy.data = b.data();
+    a.reset();
+    return *copy.data + s.size;
+}
+char alias(Store& a) {
+    Slice s{a.data(), 1};
+    const auto& same = s;
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *same.data;
+}
+char alias_refresh(Store& a) {
+    Bytes s(a.data(), 1);
+    auto& same = s;
+    a.reset();
+    same = {a.data(), 1};
+    return s[0];
+}
+int capture_length(Store& a) {
+    Slice s{a.data(), 1};
+    auto get_size = [s] { return s.size; };
+    auto read = [&s] { return *s.data; };
+    a.reset();
+    int value = get_size();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return value + read();
+}
+char substring(Store& a) {
+    std::string_view text(a.data(), 4);
+    auto part = text.substr(1);
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return part[1];
+}
+char early(Store& a, bool stop) {
+    Slice s{a.data(), 1};
+    if (stop) {
+        a.reset();
+        return 0;
+    }
+    return *s.data;
+}
+void submit_reference() {
+    Store local;
+    auto p = local.data();
+    // expected-warning@+1 {{borrowed view escapes}}
+    submit([&p] { return *p; });
+}
+struct Packet {
+    Bytes body;
+    int type;
+};
+int metadata(Store& a) {
+    Packet p{{a.data(), 2}, 1};
+    auto length = [p] { return p.body.size(); };
+    auto read = [p] { return p.body.front(); };
+    a.reset();
+    int result = p.body.size_bytes() + p.body.empty() + length();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return result + read();
+}
+struct SAFECPP_BORROW_GUARD Guard {
+    const char& operator*() const;
+};
+Slice leak_guard(const Guard& guard) {
+    // expected-error@+1 {{borrowed view escapes}}
+    return {&*guard, 1};
+}
+Bytes leak_subview(const Guard& guard) {
+    // expected-error@+1 {{borrowed view escapes}}
+    return Bytes(&*guard, 1).first(1);
+}
+auto leak_capture(const Guard& guard) {
+    // expected-error@+1 {{borrowed view escapes}}
+    return [p = &*guard] { return *p; };
+}
+char copy_guard(const Guard& guard) { return *guard; }
+} // namespace view_tests

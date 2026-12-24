@@ -1,0 +1,113 @@
+// Included in UafCfgGateVisitor. Each path names a stored view, not the
+// enclosing object. Copying an aggregate copies its leaves independently.
+using ViewPath = std::vector<const FieldDecl*>;
+using ViewLocation = std::pair<const VarDecl*, ViewPath>;
+struct ViewFact {
+    std::set<OwnerKey> owners;
+    bool dead = false;
+    // Reference captures read the current binding at invocation.
+    std::set<ViewLocation> references;
+
+    bool merge(const ViewFact& other) {
+        const auto before = owners.size();
+        const auto refs = references.size();
+        references.insert(other.references.begin(), other.references.end());
+        owners.insert(other.owners.begin(), other.owners.end());
+        const bool changed =
+            refs != references.size() || before != owners.size() || (other.dead && !dead);
+        dead |= other.dead;
+        return changed;
+    }
+};
+using ViewTree = std::map<ViewPath, ViewFact>;
+
+static bool merge_views(ViewTree& dest, const ViewTree& src, const ViewPath& prefix = {}) {
+    bool changed = false;
+    for (const auto& [path, fact] : src) {
+        auto key = prefix;
+        key.insert(key.end(), path.begin(), path.end());
+        changed |= dest[key].merge(fact);
+    }
+    return changed;
+}
+
+static bool is_std_view(QualType type) {
+    const auto* record = type.getNonReferenceType()->getAsCXXRecordDecl();
+    if (!record || !record->getIdentifier() || !record->isInStdNamespace()) return false;
+    return record->getName() == "span" || record->getName() == "basic_string_view";
+}
+
+// Querying stored metadata need not touch an invalidated data pointer.
+// Limit this exception to a direct object so receiver side effects still run.
+static bool view_metadata(const CXXMemberCallExpr* call) {
+    const auto* method = call->getMethodDecl();
+    const auto* obj = call->getImplicitObjectArgument();
+    if (!obj || !method || !method->getIdentifier() || !is_std_view(obj->getType())) return false;
+    const auto name = method->getName();
+    if (name != "size" && name != "size_bytes" && name != "length" && name != "empty") return false;
+    ViewPath path;
+    const auto* root = view_location(obj, path, false);
+    return root && !root->getType()->isReferenceType();
+}
+
+static const Expr* view_receiver(const CallExpr* call) {
+    const auto* method = dyn_cast_or_null<CXXMethodDecl>(call->getDirectCallee());
+    if (!method) return nullptr;
+    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call)) {
+        if (op->getOperator() == OO_Subscript && op->getNumArgs() &&
+            is_std_view(op->getArg(0)->getType()))
+            return op->getArg(0);
+    }
+    const auto* member = dyn_cast<CXXMemberCallExpr>(call);
+    if (!member || !method->getIdentifier()) return nullptr;
+    const auto* obj = member->getImplicitObjectArgument();
+    if (!obj || !is_std_view(obj->getType())) return nullptr;
+    const auto name = method->getName();
+    if (name == "subspan" || name == "first" || name == "last" || name == "substr" ||
+        name == "data" || name == "front" || name == "back" || name == "at" || name == "begin" ||
+        name == "end")
+        return obj;
+    return nullptr;
+}
+
+static const VarDecl* view_location(const Expr* expr, ViewPath& path, bool follow_refs = true) {
+    for (unsigned depth = 0; depth < 32; ++depth) {
+        expr = strip_wrappers(expr);
+        if (const auto* member = dyn_cast_or_null<MemberExpr>(expr)) {
+            const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl());
+            if (!field || member->isArrow()) return nullptr;
+            path.push_back(field);
+            expr = member->getBase();
+            continue;
+        }
+        const auto* ref = dyn_cast_or_null<DeclRefExpr>(expr);
+        const auto* var = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
+        if (follow_refs && var && var->getType()->isReferenceType() && var->hasInit() &&
+            var->getType().getNonReferenceType()->isRecordType()) {
+            expr = var->getInit();
+            continue;
+        }
+        std::reverse(path.begin(), path.end());
+        return var;
+    }
+    return nullptr;
+}
+
+static bool under_path(const ViewPath& path, const ViewPath& prefix) {
+    return path.size() >= prefix.size() && std::equal(prefix.begin(), prefix.end(), path.begin());
+}
+
+// A closure that reads only a length does not use a sibling borrowed pointer.
+static void capture_accesses(const Stmt* stmt, std::set<ViewLocation>& accesses) {
+    if (!stmt || is_unevaluated_expr(stmt)) return;
+    if (const auto* call = dyn_cast<CXXMemberCallExpr>(stmt); call && view_metadata(call)) return;
+    if (isa<MemberExpr>(stmt) || isa<DeclRefExpr>(stmt)) {
+        ViewPath path;
+        if (const auto* root = view_location(cast<Expr>(stmt), path, false)) {
+            accesses.emplace(root, std::move(path));
+            return;
+        }
+    }
+    for (const auto* child : stmt->children())
+        capture_accesses(child, accesses);
+}

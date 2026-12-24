@@ -571,6 +571,55 @@ simple visible forwarding functions within a translation unit. Existing
 Rut names and Clang typestate annotations remain supported. The attributes
 do not manage resources at runtime and expand to nothing outside Clang.
 
+### Derived views and callback captures
+
+The `cfg` and `borrow` checks follow known lease and slot sources through
+local aggregate fields, `std::span`, `std::string_view` and lambda captures.
+They run in the compiler and add no counters or checks to the executable.
+
+```cpp
+#include <span>
+#include "safecpp/linear_type.h"
+
+struct SAFECPP_SLOT Store {
+    SAFECPP_VIEW const char* data() const;
+    SAFECPP_INVALIDATES void reset();
+};
+
+struct Packet {
+    std::span<const char> payload;
+    int tag;
+};
+
+char example(Store& source) {
+    Packet packet{{source.data(), 8}, 42};
+    auto read = [part = packet.payload.subspan(2)] { return part.front(); };
+    source.reset();
+    packet.payload = {source.data(), 8};
+    char fresh = packet.payload.front();  // OK, acquired after reset
+    return read() + fresh;                // Warning, captured the old subview
+}
+```
+
+A join keeps every possible owner. Replacing any of them can invalidate the
+view. Assigning a new view updates only the destination field. Other fields,
+independent scalar copies and previously copied views keep their own state.
+A reference capture follows the current binding when the callback is used.
+Accessing a direct span's size or emptiness does not read its elements.
+
+For example, returning a slice of a local slot or passing a closure over
+that slice to a `SAFECPP_ASYNC_RETAINED` parameter reports an escape. The
+lifetime of a caller-owned slot passed by reference is unknown. Use the
+existing guard or noescape contracts where retention must be prohibited.
+
+The analysis follows visible aggregate initialization, defaulted assignments,
+local reference aliases and direct calls. It recognizes span `first`, `last`,
+`subspan`, string view `substr` and pointer extraction with `data()`. It
+does not infer the behavior of arbitrary factories, custom assignment
+operators, type-erased callbacks or indirect calls. A clean result cannot
+establish dynamic resource identity or asynchronous completion. See the
+[paired view cases](clang/fixtures/uaf_view_cases.cc) for examples.
+
 ## Standalone Build & Test
 
 ```bash

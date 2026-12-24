@@ -1,0 +1,183 @@
+template <class Matches> static void invalidate_views(CfgState& state, Matches matches) {
+    for (auto& [var, tree] : state.views)
+        for (auto& [path, fact] : tree)
+            if (llvm::any_of(fact.owners, matches)) fact.dead = true;
+}
+
+static ViewTree stored_views(const Expr* expr, const CfgState& state) {
+    if (state.views.empty()) return {};
+    ViewPath prefix;
+    const auto* root = view_location(expr, prefix);
+    auto it = state.views.find(root);
+    if (it == state.views.end()) return {};
+    if (prefix.empty()) return it->second;
+    ViewTree result;
+    for (const auto& [path, fact] : it->second)
+        if (under_path(path, prefix))
+            result.emplace(ViewPath(path.begin() + prefix.size(), path.end()), fact);
+    return result;
+}
+
+static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned depth = 0) {
+    if (!expr || depth > 24) return {};
+    expr = strip_wrappers(expr);
+    auto recurse = [&](const Expr* child) { return collect_views(child, state, depth + 1); };
+    if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr);
+        cast && (cast->getCastKind() == CK_NoOp || cast->getCastKind() == CK_ConstructorConversion))
+        return recurse(cast->getSubExpr());
+    if (const auto* cond = dyn_cast<AbstractConditionalOperator>(expr)) {
+        auto result = recurse(cond->getTrueExpr());
+        merge_views(result, recurse(cond->getFalseExpr()));
+        return result;
+    }
+    if (const auto* binary = dyn_cast<BinaryOperator>(expr);
+        binary && binary->getOpcode() == BO_Comma)
+        return recurse(binary->getRHS());
+    if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+        if (!ctor->getNumArgs()) return {};
+        if (is_std_view(ctor->getType()) || ctor->getConstructor()->isCopyOrMoveConstructor())
+            return recurse(ctor->getArg(0));
+        return {};
+    }
+    if (const auto* call = dyn_cast<CallExpr>(expr)) {
+        if (const auto* obj = view_receiver(call)) return recurse(obj);
+        const auto* target = call->getDirectCallee();
+        if (target && target->isInStdNamespace() && target->getIdentifier() &&
+            call->getNumArgs() == 1 &&
+            (target->getName() == "move" || target->getName() == "forward" ||
+             target->getName() == "as_bytes" || target->getName() == "as_writable_bytes"))
+            return recurse(call->getArg(0));
+    }
+    if (const auto* lambda = dyn_cast<LambdaExpr>(expr)) {
+        ViewFact all;
+        std::set<ViewLocation> accesses;
+        capture_accesses(lambda->getBody(), accesses);
+        auto init = lambda->capture_init_begin();
+        for (const auto& capture : lambda->captures()) {
+            const auto* value = *init++;
+            if (!value || !capture.capturesVariable()) continue;
+            const auto* var = dyn_cast<VarDecl>(capture.getCapturedVar());
+            if (!var) continue;
+            const auto type = var->getType().getNonReferenceType();
+            if (!type->isPointerType() && !type->isRecordType()) continue;
+            const auto captured = recurse(value);
+            for (const auto& [used, prefix] : accesses) {
+                if (used != var) continue;
+                if (capture.getCaptureKind() == LCK_ByRef) {
+                    ViewPath path;
+                    if (const auto* root = view_location(value, path)) {
+                        path.insert(path.end(), prefix.begin(), prefix.end());
+                        all.references.emplace(root, std::move(path));
+                    }
+                } else {
+                    for (const auto& [path, fact] : captured)
+                        if (under_path(path, prefix)) all.merge(fact);
+                }
+            }
+        }
+        if (all.owners.empty() && all.references.empty()) return {};
+        return {{{}, all}};
+    }
+    if (isa<InitListExpr>(expr) || isa<CXXParenListInitExpr>(expr)) {
+        const auto* record = expr->getType()->getAsCXXRecordDecl();
+        if (!record || !record->hasDefinition() || !record->isAggregate()) return {};
+        ViewTree result;
+        auto child = expr->child_begin();
+        const auto end = expr->child_end();
+        for (unsigned i = 0; i < record->getNumBases() && child != end; ++i)
+            ++child;
+        const auto* list = dyn_cast<InitListExpr>(expr);
+        for (const auto* field : record->getDefinition()->fields()) {
+            if (child == end) break;
+            if (field->isUnnamedBitField()) continue;
+            if (record->isUnion() && (!list || list->getInitializedFieldInUnion() != field))
+                continue;
+            const auto* init = dyn_cast_or_null<Expr>(*child++);
+            auto type = field->getType();
+            if (!type->isPointerType() && !type->isReferenceType() && !type->isRecordType())
+                continue;
+            merge_views(result, recurse(init), {field});
+        }
+        return result;
+    }
+    auto stored = stored_views(expr, state);
+    if (!stored.empty()) return stored;
+    if (expr->getType()->isRecordType() && !isa<CallExpr>(expr)) return {};
+    if (!expr->getType()->isPointerType() && !expr->isGLValue()) return {};
+    auto owners = derive_owners_from_expr(expr, state, expr->getType()->isPointerType());
+    if (owners.empty()) return {};
+    const auto deps = expr_dead_deps(expr, state, expr->getType()->isPointerType());
+    return {{{}, {std::move(owners), deps.alias || deps.conn}}};
+}
+
+static ViewTree projected_views(const Expr* expr, const CfgState& state) {
+    if (const auto* call = dyn_cast<CallExpr>(expr)) {
+        if (const auto* obj = view_receiver(call)) return collect_views(obj, state);
+        return {};
+    }
+    return stored_views(expr, state);
+}
+
+static void bind_views(const VarDecl* var, const ViewPath& prefix, const Expr* value,
+                       CfgState& state) {
+    if (!var || (!var->hasLocalStorage() && !isa<ParmVarDecl>(var))) return;
+    auto incoming = collect_views(value, state);
+    if (prefix.empty()) {
+        if (incoming.empty())
+            state.views.erase(var);
+        else
+            state.views[var] = std::move(incoming);
+        return;
+    }
+    if (incoming.empty() && !state.views.count(var)) return;
+    auto& tree = state.views[var];
+    for (auto it = tree.begin(); it != tree.end();) {
+        const auto& path = it->first;
+        if (under_path(path, prefix))
+            it = tree.erase(it);
+        else
+            ++it;
+    }
+    merge_views(tree, incoming, prefix);
+    if (tree.empty()) state.views.erase(var);
+}
+
+void check_view_use(const Expr* expr, const CfgState& state) {
+    auto tree = stored_views(expr, state);
+    auto it = tree.find({});
+    if (it == tree.end()) return;
+    bool dead = it->second.dead;
+    for (const auto& [var, prefix] : it->second.references) {
+        dead |= state.dead_aliases.count(var) != 0;
+        if (auto views = state.views.find(var); views != state.views.end())
+            for (const auto& [path, fact] : views->second)
+                if (under_path(path, prefix)) dead |= fact.dead;
+    }
+    if (dead)
+        report_uaf(expr->getExprLoc(), expr->getSourceRange(), 1,
+                   "use of borrowed view after owning lease/slot was released or overwritten");
+}
+
+// Only diagnose escape when the root itself has automatic storage. A
+// reference parameter can describe a caller-owned resource of unknown lifetime.
+void check_view_escape(const Expr* value, const CfgState& state) {
+    if (!value || !value->getType()->isRecordType()) return;
+    for (const auto& [path, fact] : collect_views(value, state)) {
+        for (const auto& [root, prefix] : fact.references) {
+            if (root->hasLocalStorage() && !root->getType()->isReferenceType()) {
+                report_uaf(value->getExprLoc(), value->getSourceRange(), 3,
+                           "borrowed view escapes via a reference capture of local storage");
+                return;
+            }
+        }
+        for (const auto& owner : fact.owners) {
+            const auto* var = owner.base;
+            if (var && var->hasLocalStorage() && !var->getType()->isPointerType() &&
+                !var->getType()->isReferenceType()) {
+                report_uaf(value->getExprLoc(), value->getSourceRange(), 3,
+                           "borrowed view escapes the lifetime of a local lease/slot");
+                return;
+            }
+        }
+    }
+}

@@ -53,7 +53,12 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             bool move;
             bool assignment;
         };
+        struct AggregateInit {
+            const VarDecl* root;
+            unsigned index;
+        };
         llvm::DenseMap<const Expr*, CopyRead> copy_branch_reads;
+        llvm::DenseMap<const Expr*, AggregateInit> aggregate_inits;
         llvm::DenseSet<const VarDecl*> unstable;
         unsigned objects = 0;
         static constexpr unsigned object_limit = 16384;
@@ -241,6 +246,28 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             }
         }
 
+        void write_aggregate_prefix(llvm::BitVector& facts, const Expr* expr) const {
+            const auto it = aggregate_inits.find(expr);
+            if (it == aggregate_inits.end()) return;
+            const auto* record = it->second.root->getType()->getAsCXXRecordDecl();
+            if (!record || !record->hasDefinition() || !record->isAggregate()) return;
+            unsigned index = record->getNumBases();
+            for (const auto* field : record->getDefinition()->fields()) {
+                if (field->isUnnamedBitField()) continue;
+                if (index >= it->second.index) break;
+                if (field->getIdentifier()) write(facts, {it->second.root, {field}}, false);
+                ++index;
+            }
+        }
+
+        void register_aggregate_expr(const Expr* expr, const VarDecl* root, unsigned index) {
+            if (!expr) return;
+            aggregate_inits[expr] = {root, index};
+            for (const auto* child : expr->children())
+                if (const auto* child_expr = dyn_cast_or_null<Expr>(child))
+                    register_aggregate_expr(child_expr, root, index);
+        }
+
         static bool overflow_builtin(const CallExpr* call) {
             switch (call->getBuiltinCallee()) {
             case Builtin::BI__builtin_add_overflow:
@@ -293,7 +320,28 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             return false;
         }
 
-        void transfer(const CFGBlock* block, llvm::BitVector& facts, bool diagnose) {
+        static bool defaulted_assignment_call(const CallExpr* call, const Expr*& destination,
+                                              const Expr*& source, bool& move) {
+            const auto* method = dyn_cast_or_null<CXXMethodDecl>(call->getDirectCallee());
+            if (!method || !method->isDefaulted() || method->getOverloadedOperator() != OO_Equal)
+                return false;
+            if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call)) {
+                if (op->getNumArgs() != 2) return false;
+                destination = op->getArg(0);
+                source = op->getArg(1);
+            } else if (const auto* member = dyn_cast<CXXMemberCallExpr>(call)) {
+                if (member->getNumArgs() != 1) return false;
+                destination = member->getImplicitObjectArgument();
+                source = member->getArg(0);
+            } else {
+                return false;
+            }
+            move = method->isMoveAssignmentOperator();
+            return true;
+        }
+
+        void transfer(const CFGBlock* block, llvm::BitVector& facts, bool diagnose,
+                      const Stmt* stop_before = nullptr) {
             for (const auto& element : *block) {
                 if (auto item = element.getAs<CFGInitializer>()) {
                     const auto* init = item->getInitializer();
@@ -306,7 +354,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 auto item = element.getAs<CFGStmt>();
                 if (!item) continue;
                 const auto* stmt = item->getStmt();
+                if (stmt == stop_before) break;
                 if (const auto* expr = dyn_cast<Expr>(stmt)) {
+                    write_aggregate_prefix(facts, expr);
                     if (branch_reads.contains(expr)) read(facts, expr, diagnose);
                     if (const auto it = copy_branch_reads.find(expr); it != copy_branch_reads.end())
                         read_defaulted_copy(facts, expr, diagnose, it->second.move,
@@ -332,16 +382,16 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     if (c->isCopyOrMoveConstructor() && c->isDefaulted() && ctor->getNumArgs())
                         read_defaulted_copy(facts, ctor->getArg(0), diagnose,
                                             c->isMoveConstructor(), false);
-                } else if (const auto* call = dyn_cast<CXXOperatorCallExpr>(stmt)) {
-                    const auto* method = dyn_cast_or_null<CXXMethodDecl>(call->getDirectCallee());
-                    if (call->getOperator() == OO_Equal && call->getNumArgs() == 2 && method &&
-                        method->isDefaulted()) {
-                        const bool move = method->isMoveAssignmentOperator();
-                        read_defaulted_copy(facts, call->getArg(1), diagnose, move, true);
-                        write_defaulted_assignment(facts, call->getArg(0), move);
-                    }
                 } else if (const auto* call = dyn_cast<CallExpr>(stmt)) {
-                    if (const auto* out = overflow_output(call)) write(facts, pointee(out, 0));
+                    const Expr* destination = nullptr;
+                    const Expr* source = nullptr;
+                    bool move = false;
+                    if (defaulted_assignment_call(call, destination, source, move)) {
+                        read_defaulted_copy(facts, source, diagnose, move, true);
+                        write_defaulted_assignment(facts, destination, move);
+                    } else if (const auto* out = overflow_output(call)) {
+                        write(facts, pointee(out, 0));
+                    }
                 }
             }
         }
@@ -386,11 +436,12 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 if (c->isCopyOrMoveConstructor() && c->isDefaulted() && ctor->getNumArgs())
                     collect_copy_read(ctor->getArg(0), c->isMoveConstructor(), false);
             }
-            if (const auto* call = dyn_cast<CXXOperatorCallExpr>(stmt)) {
-                const auto* method = dyn_cast_or_null<CXXMethodDecl>(call->getDirectCallee());
-                if (call->getOperator() == OO_Equal && call->getNumArgs() == 2 && method &&
-                    method->isDefaulted())
-                    collect_copy_read(call->getArg(1), method->isMoveAssignmentOperator(), true);
+            if (const auto* call = dyn_cast<CallExpr>(stmt)) {
+                const Expr* destination = nullptr;
+                const Expr* source = nullptr;
+                bool move = false;
+                if (defaulted_assignment_call(call, destination, source, move))
+                    collect_copy_read(source, move, true);
             }
             if (const auto* op = dyn_cast<BinaryOperator>(stmt); op && op->isCompoundAssignmentOp())
                 collect_read(op->getLHS());
@@ -399,8 +450,15 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             if (const auto* decl = dyn_cast<DeclStmt>(stmt)) {
                 for (const auto* d : decl->decls())
                     if (const auto* v = dyn_cast<VarDecl>(d);
-                        v && v->hasLocalStorage() && !v->isImplicit())
+                        v && v->hasLocalStorage() && !v->isImplicit()) {
                         track(v, v->getType());
+                        const auto* record = v->getType()->getAsCXXRecordDecl();
+                        if (record && record->isAggregate()) {
+                            if (const auto* list = dyn_cast_or_null<InitListExpr>(v->getInit()))
+                                for (unsigned i = 0; i < list->getNumInits(); ++i)
+                                    register_aggregate_expr(list->getInit(i), v, i);
+                        }
+                    }
             }
             // Any use other than reading the pointer value may rebind it
             // or allow a reference to the pointer itself to escape.
@@ -433,6 +491,13 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 const auto* block = work.front();
                 work.pop_front();
                 auto facts = incoming.at(block);
+                llvm::BitVector pre_exception = facts;
+                const Stmt* tail_stmt = nullptr;
+                if (potentially_throwing_tail(block)) {
+                    if (const auto item = block->back().getAs<CFGStmt>())
+                        tail_stmt = item->getStmt();
+                    if (tail_stmt) transfer(block, pre_exception, false, tail_stmt);
+                }
                 transfer(block, facts, false);
                 unsigned edge_index = 0;
                 for (const auto& edge : block->succs()) {
@@ -447,10 +512,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                          (potentially_throwing_tail(block) && current_edge > 0))) {
                         continue;
                     }
-                    auto [it, fresh] = incoming.try_emplace(next, facts);
+                    const auto& outgoing = (tail_stmt && current_edge > 0) ? pre_exception : facts;
+                    auto [it, fresh] = incoming.try_emplace(next, outgoing);
                     if (!fresh) {
                         auto joined = it->second;
-                        joined &= facts;
+                        joined &= outgoing;
                         if (joined == it->second) continue;
                         it->second = std::move(joined);
                     }

@@ -340,6 +340,109 @@ struct ConditionalCustomOuter {
     ConditionalCustomOuter() = default;
     ConditionalCustomOuter(const ConditionalCustomOuter&) = default;
 };
+
+struct AggregateOrder {
+    int a;
+    int b;
+};
+int aggregate_initializer_reads_prior_member() {
+    AggregateOrder value{1, value.a};
+    return value.b;
+}
+int aggregate_initializer_reads_prior_member_expression() {
+    AggregateOrder value{1, value.a + 1};
+    return value.b;
+}
+int aggregate_initializer_reads_later_member() {
+    // expected-warning@+1 {{read before definite initialization of 'value.b'}}
+    AggregateOrder value{value.b, 1};
+    return value.a;
+}
+
+struct AggregateBase {
+    int z;
+};
+struct AggregateDerived : AggregateBase {
+    int a;
+    int b;
+};
+int aggregate_initializer_base_indexing() {
+    // expected-warning@+1 {{read before definite initialization of 'value.a'}}
+    AggregateDerived value{{1}, value.a, 2};
+    return value.b;
+}
+
+struct AggregateUnnamedBitfield {
+    unsigned : 1;
+    int a;
+    int b;
+};
+int aggregate_initializer_unnamed_bitfield() {
+    AggregateUnnamedBitfield value{1, value.a};
+    return value.b;
+}
+struct AggregateAnonymousUnion {
+    union {
+        int member;
+    };
+    int a;
+    int b;
+};
+int aggregate_initializer_anonymous_union_prior_member() {
+    AggregateAnonymousUnion value{{1}, 1, value.a};
+    return value.b;
+}
+int aggregate_initializer_anonymous_union_self_member() {
+    // expected-warning@+1 {{read before definite initialization of 'value.a'}}
+    AggregateAnonymousUnion value{{1}, value.a, 2};
+    return value.b;
+}
+
+struct ExplicitDefaultAssignment {
+    int value;
+    ExplicitDefaultAssignment& operator=(const ExplicitDefaultAssignment&) = default;
+};
+int explicit_default_assignment_initializes_destination() {
+    ExplicitDefaultAssignment source{1}, destination;
+    destination.operator=(source);
+    return destination.value;
+}
+int explicit_default_assignment_checks_source() {
+    ExplicitDefaultAssignment source, destination{1};
+    // expected-warning@+1 {{read before definite initialization of 'source.value'}}
+    destination.operator=(source);
+    return destination.value;
+}
+
+struct ThrowingMemberAssignment {
+    int value;
+    ThrowingMemberAssignment() : value(0) {}
+    ThrowingMemberAssignment& operator=(const ThrowingMemberAssignment&) { throw 1; }
+};
+struct OuterThrowingAssignment {
+    ThrowingMemberAssignment first;
+    int tail;
+    OuterThrowingAssignment() = default;
+    OuterThrowingAssignment& operator=(const OuterThrowingAssignment&) = default;
+};
+int exceptional_default_assignment_preserves_pre_call_facts() {
+    OuterThrowingAssignment source{}, destination;
+    try {
+        destination = source;
+    } catch (...) {
+    }
+    // expected-warning@+1 {{read before definite initialization of 'destination.tail'}}
+    return destination.tail;
+}
+int exceptional_default_assignment_initialized_control() {
+    OuterThrowingAssignment source{}, destination;
+    destination.tail = 1;
+    try {
+        destination = source;
+    } catch (...) {
+    }
+    return destination.tail;
+}
 int conditional_default_copy_delegates_custom_child(bool flag) {
     ConditionalCustomOuter first, second;
     ConditionalCustomOuter result = flag ? first : second;

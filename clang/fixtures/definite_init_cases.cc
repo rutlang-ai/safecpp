@@ -2473,6 +2473,31 @@ int global_assignment_dmi_control() {
     // expected-warning@+1 {{read before definite initialization of 'x'}}
     return x;
 }
+struct TripleDmiCtorThrow {
+    TripleDmiCtorThrow();
+};
+struct TripleDmiCtorNoexcept {
+    TripleDmiCtorNoexcept() noexcept;
+};
+struct TripleDmiCtorHolder {
+    TripleDmiCtorThrow member = TripleDmiCtorThrow();
+};
+struct TripleDmiCtorNoexceptHolder {
+    TripleDmiCtorNoexcept member = TripleDmiCtorNoexcept();
+};
+int triple_dmi_ctor_throw_control() {
+    int x;
+    try { TripleDmiCtorHolder value{}; x = 1; }
+    catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+int triple_dmi_ctor_noexcept_control() {
+    int x;
+    try { TripleDmiCtorNoexceptHolder value{}; x = 1; }
+    catch (...) {}
+    return x;
+}
 int triple_dmi_throw_exit() {
     int x;
     try { TripleDmiThrow value{}; x = 1; }

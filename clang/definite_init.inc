@@ -1028,8 +1028,12 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     if (c->isCopyOrMoveConstructor() && c->isDefaulted() && ctor->getNumArgs()) {
                         eval_copy_source(ctor->getArg(0), state, c->isMoveConstructor(), false, {},
                                          eval_copy_source);
+                        if (on_throw && potentially_throwing_constructor(ctor)) on_throw(state);
                         return;
                     }
+                    for (const auto* arg : ctor->arguments()) self(arg, state, false, self);
+                    if (on_throw && potentially_throwing_constructor(ctor)) on_throw(state);
+                    return;
                 }
                 if (const auto* call = dyn_cast<CallExpr>(current)) {
                     if (const auto* out = overflow_output(call)) {
@@ -1259,6 +1263,12 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             const auto* proto = type->getAs<FunctionProtoType>();
             if (!proto) return true;
             const auto spec = proto->getExceptionSpecType();
+            return spec != EST_BasicNoexcept && spec != EST_NoexceptTrue &&
+                   spec != EST_DynamicNone;
+        }
+
+        bool potentially_throwing_constructor(const CXXConstructExpr* ctor) const {
+            const auto spec = ctor->getConstructor()->getExceptionSpecType();
             return spec != EST_BasicNoexcept && spec != EST_NoexceptTrue &&
                    spec != EST_DynamicNone;
         }

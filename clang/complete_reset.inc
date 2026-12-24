@@ -1,0 +1,472 @@
+// Every acquisition starts with an empty set of proven effects. A bit is
+// present at a publication only if every reachable path established it.
+class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
+    ASTContext& context;
+    std::string checkout;
+
+    enum class Policy { Invalid, Reset, Preserve, Generation, Resource, Callback };
+    struct Field {
+        const FieldDecl* decl;
+        Policy policy;
+        llvm::StringRef partner;
+    };
+    struct Record {
+        llvm::SmallVector<Field, 8> fields;
+        llvm::DenseMap<const FieldDecl*, unsigned> indices;
+        bool valid = true;
+
+        const Field* find(llvm::StringRef name) const {
+            for (const auto& f : fields)
+                if (f.decl->getName() == name) return &f;
+            return nullptr;
+        }
+    };
+    std::map<const CXXRecordDecl*, Record> records;
+    llvm::DenseSet<const FunctionDecl*> analyzed;
+    std::set<std::pair<unsigned, std::string>> reported;
+
+    static bool has(const Decl* decl, llvm::StringRef tag) {
+        for (const auto* attr : decl->specific_attrs<AnnotateAttr>())
+            if (attr->getAnnotation() == tag) return true;
+        return false;
+    }
+
+    bool in_scope(SourceLocation loc) const {
+        const auto& source = context.getSourceManager();
+        loc = source.getExpansionLoc(loc);
+        if (loc.isInvalid() || source.isInSystemHeader(loc)) return false;
+        const auto file = source.getFileEntryRefForID(source.getFileID(loc));
+        if (!file) return false;
+        if (checkout.empty()) return true;
+        auto runtime = [&](llvm::StringRef path) {
+            return path.consume_front(checkout) && path.consume_front("/") &&
+                   (path.starts_with("src/runtime/") || path.starts_with("include/rut/runtime/"));
+        };
+        return runtime(file->getName()) || runtime(file->getFileEntry().tryGetRealPathName());
+    }
+
+    void report(SourceRange range, const std::string& reason) {
+        if (!reported.emplace(range.getBegin().getRawEncoding(), reason).second) return;
+        const auto& sm = context.getSourceManager();
+        warnings.report(context, sm.getExpansionLoc(range.getBegin()),
+                        ("[reset] " + reason).c_str(), sm.getExpansionRange(range));
+    }
+
+    Record* schema(const CXXRecordDecl* type) {
+        const auto* def = type ? type->getDefinition() : nullptr;
+        if (!def || !has(def, "safecpp.reusable")) return nullptr;
+        auto [it, added] = records.try_emplace(def);
+        auto& record = it->second;
+        if (!added) return &record;
+        if (def->isUnion() || def->getNumBases()) {
+            report(def->getLocation(), "reusable records cannot be unions or have base classes");
+            record.valid = false;
+            return &record;
+        }
+        for (const auto* field : def->fields()) {
+            if (field->isUnnamedBitField()) continue;
+            Field f{field, Policy::Invalid, {}};
+            unsigned count = 0;
+            for (const auto* attr : field->specific_attrs<AnnotateAttr>()) {
+                auto name = attr->getAnnotation();
+                if (!name.consume_front("safecpp.reset.")) continue;
+                ++count;
+                if (name == "field")
+                    f.policy = Policy::Reset;
+                else if (name == "preserve")
+                    f.policy = Policy::Preserve;
+                else if (name == "generation")
+                    f.policy = Policy::Generation;
+                else if (name == "resource")
+                    f.policy = Policy::Resource;
+                else if (name.consume_front("callback.")) {
+                    f.policy = Policy::Callback;
+                    f.partner = name;
+                }
+            }
+            const auto t = field->getType();
+            std::string issue;
+            if (!field->getIdentifier() || !t->isScalarType())
+                issue = "unsupported non-scalar or anonymous field";
+            else if (count != 1 || f.policy == Policy::Invalid)
+                issue = "expected exactly one policy for field";
+            else if (t.isConstQualified() && f.policy != Policy::Preserve)
+                issue = "const field requires SAFECPP_PRESERVE on";
+            else if (f.policy == Policy::Generation &&
+                     (!t->isUnsignedIntegerType() || t->isBooleanType()))
+                issue = "generation must be an unsigned integer field";
+            else if (t->isFunctionPointerType() != (f.policy == Policy::Callback))
+                issue = "callback must be a paired function pointer field";
+            if (!issue.empty()) {
+                report(field->getLocation(), issue + " '" + field->getNameAsString() + "'");
+                record.valid = false;
+                continue;
+            }
+            record.indices[field] = record.fields.size();
+            record.fields.push_back(f);
+        }
+        llvm::DenseSet<const FieldDecl*> paired;
+        for (const auto& f : record.fields) {
+            if (f.policy != Policy::Callback) continue;
+            const auto* ctx = record.find(f.partner);
+            if (!ctx || ctx->policy != Policy::Reset || !ctx->decl->getType()->isPointerType() ||
+                !paired.insert(ctx->decl).second) {
+                report(f.decl->getLocation(),
+                       "callback requires a distinct reset context pointer '" + f.partner.str() +
+                           "'");
+                record.valid = false;
+            }
+        }
+        return &record;
+    }
+
+    // Member contracts describe the receiver. Free functions use parameter 0.
+    static bool method(const FunctionDecl* fn) {
+        const auto* m = dyn_cast<CXXMethodDecl>(fn);
+        return m && !m->isStatic();
+    }
+
+    static const CXXRecordDecl* receiver(const FunctionDecl* fn, bool mutating) {
+        if (method(fn)) {
+            auto* m = cast<CXXMethodDecl>(fn);
+            if (mutating && m->isConst()) return nullptr;
+            return m->getParent();
+        }
+        if (!fn->getNumParams()) return nullptr;
+        const auto t = fn->getParamDecl(0)->getType();
+        if (!t->isLValueReferenceType() || (mutating && t->getPointeeType().isConstQualified()))
+            return nullptr;
+        return t->getPointeeType()->getAsCXXRecordDecl();
+    }
+
+    static Policy effect(llvm::StringRef& tag) {
+        if (tag.consume_front("safecpp.resets.")) return Policy::Reset;
+        if (tag.consume_front("safecpp.retires.")) return Policy::Resource;
+        if (tag.consume_front("safecpp.advances.")) return Policy::Generation;
+        return Policy::Invalid;
+    }
+
+    static bool matches(const Field* field, Policy policy) {
+        return field && (field->policy == policy ||
+                         (field->policy == Policy::Callback && policy == Policy::Reset));
+    }
+
+    struct Flow {
+        CompleteResetVisitor& gate;
+        const FunctionDecl* fn;
+        const Record& record;
+        using State = llvm::BitVector;
+
+        bool owner(const Expr* expr, unsigned depth = 0) const {
+            if (!expr || depth > 32) return false;
+            expr = expr->IgnoreParenImpCasts();
+            if (isa<CXXThisExpr>(expr)) return method(fn);
+            if (const auto* op = dyn_cast<UnaryOperator>(expr); op && op->getOpcode() == UO_Deref)
+                return owner(op->getSubExpr(), depth + 1);
+            const auto* v = variable(expr);
+            if (!v) return false;
+            if (!method(fn) && v == fn->getParamDecl(0)) return true;
+            return v->getDeclContext() == fn && v->getType()->isReferenceType() &&
+                   v->hasLocalStorage() && owner(v->getInit(), depth + 1);
+        }
+
+        // Partition on a stable success flag so a joined failure path
+        // cannot erase writes that are mandatory only on success.
+        const VarDecl* flag = nullptr;
+        bool choice = false;
+
+        static const VarDecl* boolean(const Expr* expr, bool& inverted) {
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* op = dyn_cast<UnaryOperator>(expr); op && op->getOpcode() == UO_LNot) {
+                inverted = true;
+                expr = op->getSubExpr();
+            }
+            const auto* v = variable(expr);
+            return v && v->getType()->isBooleanType() ? v : nullptr;
+        }
+
+        bool stable(const Stmt* stmt, const VarDecl* v) const {
+            if (!stmt) return true;
+            if (const auto* ref = dyn_cast<DeclRefExpr>(stmt); ref && ref->getDecl() == v) {
+                // C++23 can insert a no-op xvalue conversion before the
+                // lvalue-to-rvalue conversion in "return flag".
+                const Expr* current = ref;
+                for (;;) {
+                    const auto parents = gate.context.getParents(*current);
+                    if (parents.size() != 1) return false;
+                    if (const auto* paren = parents[0].get<ParenExpr>()) {
+                        current = paren;
+                        continue;
+                    }
+                    const auto* cast = parents[0].get<ImplicitCastExpr>();
+                    if (!cast) return false;
+                    if (cast->getCastKind() != CK_NoOp)
+                        return cast->getCastKind() == CK_LValueToRValue;
+                    current = cast;
+                }
+            }
+            if (isa<LambdaExpr, AsmStmt, GotoStmt, IndirectGotoStmt>(stmt)) return false;
+            for (const auto* child : stmt->children())
+                if (!stable(child, v)) return false;
+            return true;
+        }
+
+        void select_flag(const CFG& graph) {
+            if (!fn->getReturnType()->isBooleanType()) return;
+            for (const auto* block : graph) {
+                for (const auto& element : *block) {
+                    auto item = element.getAs<CFGStmt>();
+                    const auto* ret = item ? dyn_cast<ReturnStmt>(item->getStmt()) : nullptr;
+                    if (!ret || !ret->getRetValue()) continue;
+                    bool inverted = false;
+                    const auto* v = boolean(ret->getRetValue(), inverted);
+                    if (!v || v->getDeclContext() != fn || v->getType().isVolatileQualified())
+                        continue;
+                    if (!isa<ParmVarDecl>(v)) {
+                        const auto parents = gate.context.getParents(*v);
+                        const auto* decl =
+                            parents.size() == 1 ? parents[0].get<DeclStmt>() : nullptr;
+                        if (!decl || !v->hasLocalStorage() || !v->hasInit()) continue;
+                        const auto outer = gate.context.getParents(*decl);
+                        if (outer.size() != 1 || outer[0].get<Stmt>() != fn->getBody()) continue;
+                    }
+                    if (stable(fn->getBody(), v)) {
+                        flag = v;
+                        return;
+                    }
+                }
+            }
+        }
+
+        const Field* member(const Expr* expr, unsigned depth = 0) const {
+            if (depth > 32) return nullptr;
+            if (const auto* v = variable(expr); v && v->getDeclContext() == fn &&
+                                                v->getType()->isReferenceType() &&
+                                                v->hasLocalStorage() && v->hasInit())
+                return member(v->getInit(), depth + 1);
+            const auto* m = dyn_cast<MemberExpr>(expr->IgnoreParenImpCasts());
+            if (!m || !owner(m->getBase())) return nullptr;
+            auto* f = dyn_cast<FieldDecl>(m->getMemberDecl());
+            if (!f) return nullptr;
+            auto it = record.indices.find(f);
+            return it == record.indices.end() ? nullptr : &record.fields[it->second];
+        }
+
+        bool stale(const Stmt* stmt, const State& state) const {
+            if (!stmt || isa<UnaryExprOrTypeTraitExpr>(stmt)) return false;
+            if (const auto* expr = dyn_cast<Expr>(stmt);
+                expr && isa<MemberExpr, DeclRefExpr>(expr)) {
+                const auto* f = member(expr);
+                if (matches(f, Policy::Reset) && !state.test(record.indices.lookup(f->decl)))
+                    return true;
+            }
+            for (const auto* child : stmt->children())
+                if (stale(child, state)) return true;
+            return false;
+        }
+
+        void publish(SourceLocation where, const State& state) {
+            for (unsigned i = 0; i < record.fields.size(); ++i) {
+                const auto& field = record.fields[i];
+                if (field.policy == Policy::Preserve || state.test(i)) continue;
+                const char* action = field.policy == Policy::Resource     ? "retire"
+                                     : field.policy == Policy::Generation ? "advance"
+                                                                          : "reset";
+                gate.report(where, std::string("publication may not ") + action + " field '" +
+                                       field.decl->getNameAsString() + "'");
+            }
+        }
+
+        void store(const Expr* dst, const Expr* rhs, bool increment, State& state, bool diagnose) {
+            const auto* f = member(dst);
+            if (!f) return;
+            const auto bit = record.indices.lookup(f->decl);
+            if (f->policy == Policy::Preserve ||
+                (f->policy == Policy::Resource && !state.test(bit))) {
+                if (diagnose)
+                    gate.report(dst->getSourceRange(),
+                                std::string(f->policy == Policy::Preserve
+                                                ? "write to preserved field '"
+                                                : "overwrite before retirement of field '") +
+                                    f->decl->getNameAsString() + "'");
+            } else if (f->policy == Policy::Generation) {
+                if (increment)
+                    state.set(bit);
+                else {
+                    state.reset(bit);
+                    if (diagnose)
+                        gate.report(dst->getSourceRange(), "generation requires an increment");
+                }
+            } else if (matches(f, Policy::Reset) && rhs) {
+                if (stale(rhs, state))
+                    state.reset(bit);
+                else
+                    state.set(bit);
+            }
+        }
+
+        void apply(const CallExpr* call, State& state, bool diagnose) {
+            const auto* target = call->getDirectCallee();
+            if (!target) return;
+            if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
+                op && op->getOperator() == OO_Equal && owner(op->getArg(0))) {
+                if (diagnose)
+                    gate.report(call->getSourceRange(),
+                                "whole-object overwrite bypasses field policies");
+                return;
+            }
+            if (method(target)) {
+                const auto* m = dyn_cast<CXXMemberCallExpr>(call);
+                if (!m || !owner(m->getImplicitObjectArgument())) return;
+            } else if (!call->getNumArgs() || !owner(call->getArg(0)))
+                return;
+            if (has(target, "safecpp.publish") && diagnose) publish(call->getExprLoc(), state);
+            if (!target->getReturnType()->isVoidType()) return;
+            for (const auto* attr : target->specific_attrs<AnnotateAttr>()) {
+                auto name = attr->getAnnotation();
+                const auto policy = effect(name);
+                if (policy == Policy::Invalid) continue;
+                const auto* field = record.find(name);
+                if (matches(field, policy)) state.set(record.indices.lookup(field->decl));
+            }
+        }
+
+        void transfer(const CFGBlock* block, State& state, bool diagnose) {
+            for (const auto& element : *block) {
+                auto item = element.getAs<CFGStmt>();
+                if (!item) continue;
+                const auto* stmt = item->getStmt();
+                if (const auto* op = dyn_cast<BinaryOperator>(stmt); op && op->isAssignmentOp()) {
+                    bool increment = false;
+                    if (op->getOpcode() == BO_AddAssign) {
+                        auto value = op->getRHS()->getIntegerConstantExpr(gate.context);
+                        increment = value && *value == 1;
+                    }
+                    store(op->getLHS(), op->getOpcode() == BO_Assign ? op->getRHS() : nullptr,
+                          increment, state, diagnose);
+                } else if (const auto* op = dyn_cast<UnaryOperator>(stmt);
+                           op && op->isIncrementDecrementOp()) {
+                    store(op->getSubExpr(), nullptr, op->isIncrementOp(), state, diagnose);
+                } else if (const auto* call = dyn_cast<CallExpr>(stmt)) {
+                    apply(call, state, diagnose);
+                } else if (const auto* ret = dyn_cast<ReturnStmt>(stmt);
+                           diagnose && ret && ret->getRetValue() &&
+                           fn->getReturnType()->isBooleanType()) {
+                    bool inverted = false;
+                    if (flag && boolean(ret->getRetValue(), inverted) == flag && choice == inverted)
+                        continue;
+                    bool value;
+                    if (!ret->getRetValue()->EvaluateAsBooleanCondition(value, gate.context) ||
+                        value)
+                        publish(ret->getReturnLoc(), state);
+                }
+            }
+        }
+
+        void run() {
+            CFG::BuildOptions options;
+            options.setAllAlwaysAdd();
+            auto graph = CFG::buildCFG(fn, fn->getBody(), &gate.context, options);
+            if (!graph || graph->getNumBlockIDs() > 4096) {
+                gate.report(fn->getLocation(), "cannot build bounded acquisition CFG");
+                return;
+            }
+            select_flag(*graph);
+            solve(*graph);
+            if (flag) {
+                choice = true;
+                solve(*graph);
+            }
+        }
+
+        void solve(const CFG& graph) {
+            std::map<const CFGBlock*, State> incoming;
+            incoming.emplace(&graph.getEntry(), State(record.fields.size()));
+            std::deque<const CFGBlock*> work{&graph.getEntry()};
+            while (!work.empty()) {
+                auto* block = work.front();
+                work.pop_front();
+                auto out = incoming.at(block);
+                transfer(block, out, false);
+                const auto* branch = dyn_cast_or_null<IfStmt>(block->getTerminatorStmt());
+                bool inverted = false;
+                const bool known = flag && branch && block->succ_size() == 2 &&
+                                   boolean(branch->getCond(), inverted) == flag;
+                unsigned successor = 0;
+                for (const auto& edge : block->succs()) {
+                    const bool first = successor++ == 0;
+                    if (known && first != (choice != inverted)) continue;
+                    const auto* next = edge.getReachableBlock();
+                    if (!next) continue;
+                    if (next == &graph.getExit() &&
+                        (block->hasNoReturnElement() ||
+                         (!block->empty() && block->back().getAs<CFGStmt>() &&
+                          isa<CXXThrowExpr>(block->back().castAs<CFGStmt>().getStmt()))))
+                        continue;
+                    auto [it, fresh] = incoming.try_emplace(next, out);
+                    if (!fresh) {
+                        auto joined = it->second;
+                        joined &= out;
+                        if (joined == it->second) continue;
+                        it->second = std::move(joined);
+                    }
+                    work.push_back(next);
+                }
+            }
+            for (const auto& [block, start] : incoming) {
+                auto state = start;
+                transfer(block, state, true);
+            }
+            auto exit = incoming.find(&graph.getExit());
+            if (exit != incoming.end() && fn->getReturnType()->isVoidType())
+                publish(fn->getBody()->getEndLoc(), exit->second);
+        }
+    };
+
+public:
+    static constexpr llvm::StringLiteral gate_name = "reset";
+    UafWarnings warnings;
+    CompleteResetVisitor(ASTContext& context, std::string checkout)
+        : context(context), checkout(std::move(checkout)) {}
+
+    bool shouldVisitTemplateInstantiations() const { return true; }
+
+    bool VisitCXXRecordDecl(const CXXRecordDecl* decl) {
+        if (decl->isThisDeclarationADefinition() && !decl->isDependentContext() &&
+            in_scope(decl->getLocation()))
+            schema(decl);
+        return true;
+    }
+
+    bool VisitFunctionDecl(const FunctionDecl* fn) {
+        if (!fn->hasAttrs() || fn->isDependentContext() || !in_scope(fn->getLocation()))
+            return true;
+        const bool acquire = has(fn, "safecpp.acquire");
+        const bool publish = has(fn, "safecpp.publish");
+        bool helper = false;
+        for (const auto* attr : fn->specific_attrs<AnnotateAttr>()) {
+            auto name = attr->getAnnotation();
+            if (effect(name) != Policy::Invalid) helper = true;
+        }
+        if (!acquire && !publish && !helper) return true;
+        auto* record = schema(receiver(fn, acquire || helper));
+        if (!record || unsigned(acquire) + publish + helper != 1 ||
+            (helper && !fn->getReturnType()->isVoidType()) ||
+            (acquire && !fn->getReturnType()->isBooleanType() &&
+             !fn->getReturnType()->isVoidType())) {
+            report(fn->getLocation(), "invalid reset contract or receiver");
+            return true;
+        }
+        if (!record->valid) return true;
+        for (const auto* attr : fn->specific_attrs<AnnotateAttr>()) {
+            auto name = attr->getAnnotation();
+            auto policy = effect(name);
+            if (policy != Policy::Invalid && !matches(record->find(name), policy))
+                report(fn->getLocation(),
+                       "helper effect does not match field '" + name.str() + "'");
+        }
+        if (acquire && fn->doesThisDeclarationHaveABody() && analyzed.insert(fn).second)
+            Flow{*this, fn, *record}.run();
+        return true;
+    }
+};

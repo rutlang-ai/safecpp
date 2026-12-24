@@ -21,13 +21,14 @@ build/safecpp/safecpp check example.cc -- -Iinclude -DDEBUG
 build/safecpp/safecpp check --checks cfg,heap example.cc
 ```
 
-By default all four Clang visitors run in one compiler invocation per
+By default all Clang visitors run in one compiler invocation per
 command. Use `--checks` to select a comma-separated subset.
 
 | Check | What it covers |
 | --- | --- |
 | `cfg`, `borrow` | Resource lifetime, view sources, borrow escapes and Clang typestate diagnostics. These share one visitor and always run together. |
 | `pointer` | Persistent fields containing restricted raw pointer types or borrowed spans. |
+| `reset` | Field policies and complete reset before publishing a reusable object. |
 | `heap` | Raw heap operations such as `malloc`, `free`, `new` and `delete`. |
 | `allocator` | Direct calls to restricted Rut pool methods and lease ownership operations. |
 
@@ -66,6 +67,77 @@ file inventory and runs platform-specific builds.
 
 To reuse an existing plugin build directly, run
 `scripts/safecpp check --plugin PATH --clang CLANG++ FILE`.
+
+### Complete reset of reusable objects
+
+Mark a record with `SAFECPP_REUSABLE` and its acquisition functions with
+`SAFECPP_ACQUIRE`. Run `build/safecpp/safecpp check --checks reset example.cc`
+or use the default checks. The CLI defines `SAFECPP_ANALYZE_RESET` only
+during analysis. All [annotations](include/safecpp/complete_reset.h)
+expand to nothing in ordinary builds.
+
+```cpp
+#include "safecpp/complete_reset.h"
+
+struct SAFECPP_REUSABLE Job {
+    SAFECPP_PRESERVE const unsigned id;
+    SAFECPP_GENERATION unsigned generation;
+    SAFECPP_RESET_FIELD int priority;
+    SAFECPP_RETIRE_FIELD int file;
+
+    SAFECPP_RETIRES(file) void retire_file();
+    SAFECPP_PUBLISH void enqueue() const;
+
+    SAFECPP_ACQUIRE bool acquire(bool available, int next_priority) {
+        if (!available) return false;
+        retire_file();
+        ++generation;
+        priority = next_priority;
+        enqueue();
+        return true;
+    }
+};
+
+bool submit(Job& job, int priority) { return job.acquire(true, priority); }
+```
+
+Removing the priority assignment leaves the previous job's priority
+visible at `enqueue()` and on success. The unavailable path can return
+`false` immediately. Default member initializers run at construction
+and do not establish a reset when an existing job is reused.
+
+Every named instance field needs exactly one policy, including fields
+added later.
+
+| Field policy | Obligation before publication |
+| --- | --- |
+| `SAFECPP_RESET_FIELD` | Assign a fresh value or call a trusted `SAFECPP_RESETS(name)` helper. |
+| `SAFECPP_PRESERVE` | Keep this field. Direct writes during acquisition are diagnosed. Use this for immutable IDs. |
+| `SAFECPP_GENERATION` | Advance an unsigned counter with `++`, `+= 1` or a trusted `SAFECPP_ADVANCES(name)` helper. |
+| `SAFECPP_RETIRE_FIELD` | Call a trusted `SAFECPP_RETIRES(name)` helper before overwriting or publishing the resource. |
+| `SAFECPP_RESET_CALLBACK(ctx)` | Reset the function pointer and its distinct context pointer. Declare `ctx` with `SAFECPP_RESET_FIELD`. |
+
+Acquisitions and helpers act on their receiver or on the first parameter
+of a free function taking the record by mutable reference. A normal
+`void` exit or a potentially true `bool` return requires all obligations.
+A call to a `SAFECPP_PUBLISH` function on the same object also checks
+them immediately, even if the caller subsequently returns false. A
+publisher may take a const reference. The analysis follows direct local
+references, intersects paths at joins, iterates loops to a fixed point
+and can split on one stable boolean success flag.
+
+Only annotated `void` helpers establish field effects. Their declarations
+are trusted contracts. A completion means that the helper has carried out
+the named operation on every normal return. The checker does not discover
+unmarked acquisition or publication sites, infer general pointer aliases,
+or trace stale data through arbitrary temporaries and callees. It rejects
+unions, base classes, nested records and arrays in the marked schema.
+Generation exhaustion, safe resource retirement with outstanding work,
+and cleanup after failure remain application responsibilities.
+
+See the [reset fixtures](clang/fixtures/complete_reset_cases.cc) and
+[branch combinations](tests/test_complete_reset.py). SARIF uses
+`safecpp/reset`.
 
 ### Parallel checks, incremental runs and SARIF
 

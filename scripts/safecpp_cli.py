@@ -13,7 +13,7 @@ import sys
 from safecpp_results import Result, SuccessCache, write_sarif
 
 INCLUDE = Path(__file__).resolve().parents[1] / 'include'
-GATES = ('cfg', 'pointer', 'heap', 'allocator')
+GATES = ('cfg', 'pointer', 'heap', 'allocator', 'reset')
 COMPLETION = 'safecpp-uaf-complete: '
 
 
@@ -23,7 +23,7 @@ def selected_gates(value):
         return GATES
     for name in names:
         if name not in (*GATES, 'borrow'):
-            raise argparse.ArgumentTypeError(f'unknown check {name!r}, use cfg, borrow, pointer, heap or allocator')
+            raise argparse.ArgumentTypeError(f'unknown check {name!r}, use cfg, borrow, pointer, heap, allocator or reset')
     if 'borrow' in names:
         names.append('cfg')
     return tuple(gate for gate in GATES if gate in names)
@@ -141,6 +141,8 @@ def commands(database, files):
 
 def check(compiler, plugin, gates, checkout, cwd, source, flags, cache):
     flags = [*flags, '-I', str(INCLUDE)]
+    if 'reset' in gates:
+        flags.append('-DSAFECPP_ANALYZE_RESET')
     command = [compiler, *flags, '-fsyntax-only', '-fno-color-diagnostics',
                '-Xclang', '-load', '-Xclang', plugin, *gate_flags(gates, checkout)]
     receipt = None
@@ -185,7 +187,7 @@ def main(argv, *, cfg_only=False):
         parser = commands_parser.add_parser('check', help='check C++ lifetimes',
                                             description='Check C++ lifetimes with Clang.')
         parser.add_argument('--checks', type=selected_gates, default=GATES, metavar='LIST',
-                            help='comma-separated cfg, borrow, pointer, heap, allocator '
+                            help='comma-separated cfg, borrow, pointer, heap, allocator, reset '
                                  '(default: all). CFG and borrow always run together.')
     parser.usage = '%(prog)s [options] [FILE ...] [-- CLANG_FLAGS ...]'
     parser.add_argument('files', nargs='*', metavar='FILE', help='C++ source files')

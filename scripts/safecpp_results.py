@@ -110,6 +110,8 @@ def findings(result):
             continue
         filename, row, column, severity, message = match.groups()
         gate = UAF_MESSAGE_GATE.get(message)
+        if message.startswith('[reset] '):
+            gate = 'reset'
         if gate:
             seen[gate] += 1
         elif severity == 'warning':

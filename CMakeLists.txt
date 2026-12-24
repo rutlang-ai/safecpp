@@ -71,6 +71,13 @@ if(SAFECPP_BUILD_TESTS)
 
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         if(SAFECPP_BUILD_CLANG_PLUGIN)
+            add_test(NAME test_safecpp_complete_reset
+                COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0
+                    -DSAFECPP_ANALYZE_RESET -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                    -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
+                    -Xclang -add-plugin -Xclang safecpp-uaf-reset-gate
+                    -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/complete_reset_cases.cc
+            )
             foreach(suite IN ITEMS contract resource)
                 add_test(NAME test_safecpp_uaf_${suite}s
                     COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0 -Werror=thread-safety
@@ -92,6 +99,10 @@ if(SAFECPP_BUILD_TESTS)
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         if(SAFECPP_BUILD_CLANG_PLUGIN)
+            add_test(NAME test_safecpp_reset_branches COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_complete_reset.py
+                "${_safecpp_clang}" $<TARGET_FILE:safecpp_clang_plugin>
+                ${CMAKE_CURRENT_SOURCE_DIR}/include)
             add_test(NAME test_safecpp_check_cli COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_check_cli.py
                 "${_safecpp_bin}/safecpp" check)

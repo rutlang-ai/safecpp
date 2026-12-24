@@ -869,8 +869,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             llvm::function_ref<void(const llvm::BitVector&)> on_throw = {},
             bool* stops = nullptr) {
             const auto it = default_member_inits.find(expr);
-            if (!context && it == default_member_inits.end()) return;
-            const Path base = context ? *context : it->second;
+            const Path base = context ? *context
+                                      : (it == default_member_inits.end() ? Path{} : it->second);
             Path expression_base = base;
             Path destination_base = base;
             const Expr* destination_root = expr->getExpr();
@@ -1116,6 +1116,45 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         choose && !choose->isConditionDependent()) {
                         recurse(choose->getChosenSubExpr(), facts, read_before_write, suffix, leaf,
                                 recurse);
+                        return;
+                    }
+                    if (const auto* conditional = dyn_cast<BinaryConditionalOperator>(target)) {
+                        self(conditional->getCommon(), facts, false, self);
+                        if (cannot_complete_normally(conditional->getCommon())) return;
+                        self(conditional->getCond(), facts, true, self);
+                        if (cannot_complete_normally(conditional->getCond())) return;
+                        const auto pending_condition = pending_temporary_cleanup;
+                        bool condition;
+                        if (gnu_condition(conditional, condition)) {
+                            if (condition) {
+                                auto path = contextualize(conditional->getCommon(), suffix);
+                                leaf(facts, path, conditional->getCommon(), read_before_write);
+                            } else {
+                                pending_temporary_cleanup = pending_condition;
+                                recurse(conditional->getFalseExpr(), facts, read_before_write,
+                                         suffix, leaf, recurse);
+                            }
+                            return;
+                        }
+                        auto on_true = facts;
+                        auto on_false = facts;
+                        pending_temporary_cleanup = pending_condition;
+                        auto path = contextualize(conditional->getCommon(), suffix);
+                        leaf(on_true, path, conditional->getCommon(), read_before_write);
+                        const auto pending_true = pending_temporary_cleanup;
+                        pending_temporary_cleanup = pending_condition;
+                        recurse(conditional->getFalseExpr(), on_false, read_before_write, suffix,
+                                 leaf, recurse);
+                        const auto pending_false = pending_temporary_cleanup;
+                        if (cannot_complete_normally(conditional->getFalseExpr())) {
+                            facts = std::move(on_true);
+                            pending_temporary_cleanup = pending_true;
+                        } else {
+                            pending_temporary_cleanup = merge_cleanup(
+                                pending_true, pending_false, on_true, on_false);
+                            on_true &= on_false;
+                            facts = std::move(on_true);
+                        }
                         return;
                     }
                     if (const auto* comma = dyn_cast<BinaryOperator>(target);
@@ -1944,7 +1983,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     if (const auto* child_expr = dyn_cast_or_null<Expr>(child))
                         self(child_expr, state, false, self);
             };
-            eval(expr->getExpr(), facts, !expr->getField()->getType()->isReferenceType(), eval);
+            const auto* field = expr->getField();
+            eval(expr->getExpr(), facts, !field || !field->getType()->isReferenceType(), eval);
             if (stops) *stops = pending_temporary_cleanup.stops;
             if (pending_temporary_cleanup.may_throw && on_throw &&
                 !cannot_complete_normally(expr->getExpr())) {
@@ -2305,7 +2345,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             const CFGBlock* block, llvm::BitVector& facts, bool diagnose,
             const Stmt* stop_before = nullptr,
             llvm::function_ref<void(const CFGImplicitDtor&, const llvm::BitVector&)> on_dtor = {},
-            llvm::function_ref<void(const ValueDecl*, const llvm::BitVector&)> on_dmi_throw = {}) {
+            llvm::function_ref<void(const ValueDecl*, const CXXDefaultInitExpr*,
+                                    const llvm::BitVector&)> on_dmi_throw = {}) {
             for (const auto& element : *block) {
                 if (const auto dtor = element.getAs<CFGImplicitDtor>();
                     dtor && on_dtor && potentially_throwing_dtor(*dtor))
@@ -2331,14 +2372,13 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             if (it != default_member_inits.end()) dmi_root = it->second.root;
                         }
                         bool dmi_stops = false;
-                        if (dmi_root) {
+                        if (on_dmi_throw) {
                             read_default_member(
                                 facts, default_init, diagnose, nullptr,
                                 [&](const llvm::BitVector& at_throw) {
-                                    on_dmi_throw(dmi_root, at_throw);
+                                    on_dmi_throw(dmi_root, default_init, at_throw);
                                 },
                                 &dmi_stops);
-                            if (dmi_stops) return false;
                         } else {
                             read_default_member(facts, default_init, diagnose, nullptr, {},
                                                 &dmi_stops);
@@ -2746,10 +2786,13 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     propagate_handlers(enclosing_tries, at_dtor);
                 };
                 auto propagate_dmi_throw = [&](const ValueDecl* root,
+                                               const CXXDefaultInitExpr* init,
                                                const llvm::BitVector& at_throw) {
-                    if (!root) return;
                     llvm::SmallVector<const CXXTryStmt*, 4> tries;
-                    this->enclosing_tries(DynTypedNode::create(*root), tries);
+                    if (root)
+                        this->enclosing_tries(DynTypedNode::create(*root), tries);
+                    else if (init)
+                        this->enclosing_tries(DynTypedNode::create(*init), tries);
                     propagate_handlers(tries, at_throw);
                 };
                 const bool completes = transfer(block, facts, false, nullptr, propagate_dtor,

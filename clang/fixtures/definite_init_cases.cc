@@ -4457,4 +4457,114 @@ void tracked_pointer_dmi_cases() {
     (void)arrow;
     (void)noreturn;
 }
+
+namespace tracked_temporary_and_assignment {
+struct DirectThrowing {
+    int value = (may_throw(), 0);
+};
+struct NestedThrowingInner {
+    int value = (may_throw(), 0);
+};
+struct NestedThrowingOuter {
+    NestedThrowingInner inner{};
+};
+struct NoexceptDmi {
+    int value = 1;
+};
+
+int direct_catch_read() {
+    int x;
+    try {
+        (void)DirectThrowing{};
+        x = 1;
+    } catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+int nested_catch_read() {
+    int x;
+    try {
+        (void)NestedThrowingOuter{};
+        x = 1;
+    } catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+int noexcept_catch_read() {
+    int x;
+    try {
+        (void)NoexceptDmi{};
+        x = 1;
+    } catch (...) {}
+    return x;
+}
+
+struct GnuFalse {
+    int x;
+    constexpr explicit operator bool() const noexcept { return false; }
+};
+struct GnuTrue {
+    int x;
+    constexpr explicit operator bool() const noexcept { return true; }
+};
+struct GnuDynamic {
+    int x;
+    explicit operator bool() const;
+};
+struct GnuFalseDestination {
+    GnuFalse a{};
+    int first = ((a ?: b).x = 1);
+    int second = b.x;
+    GnuFalse b;
+};
+struct GnuTrueDestination {
+    GnuTrue a{};
+    int first = ((a ?: b).x = 1);
+    // expected-warning@+1 {{read before definite initialization of 'true_value.b.x'}}
+    int second = b.x;
+    GnuTrue b;
+};
+struct GnuDynamicDestination {
+    GnuDynamic a{};
+    int first = ((a ?: b).x = 1);
+    // expected-warning@+1 {{read before definite initialization of 'dynamic_value.b.x'}}
+    int second = b.x;
+    GnuDynamic b;
+};
+struct GnuCompoundDestination {
+    GnuFalse a{};
+    // expected-warning@+1 {{read before definite initialization of 'compound_value.b.x'}}
+    int first = ((a ?: b).x += 1);
+    GnuFalse b;
+};
+
+void gnu_destination_cases() {
+    GnuFalseDestination false_value{};
+    GnuTrueDestination true_value{};
+    GnuDynamicDestination dynamic_value{};
+    GnuCompoundDestination compound_value{};
+    (void)false_value;
+    (void)true_value;
+    (void)dynamic_value;
+    (void)compound_value;
+}
+
+int named_stop_handler() {
+    int x;
+    try {
+        TrackedNoReturnMayThrowMember value{};
+        x = 1;
+    } catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+int unnamed_stop_handler() {
+    int x;
+    try {
+        (void)TrackedNoReturnDestructorMember{};
+        x = 1;
+    } catch (...) {}
+    return x;
+}
+}  // namespace tracked_temporary_and_assignment
 }  // namespace definite_init

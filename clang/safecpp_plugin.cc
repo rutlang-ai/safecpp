@@ -8353,6 +8353,8 @@ public:
     }
 };
 
+#include "definite_init.inc"
+
 // In coverage mode the driver needs positive evidence from each visitor,
 // even when the translation unit produces no diagnostics.
 template <typename Visitor, bool (Visitor::*Finish)() = nullptr>
@@ -8490,3 +8492,5 @@ static FrontendPluginRegistry::Add<UafHeapGateAction> safecpp_uaf_heap_gate_regi
 static FrontendPluginRegistry::Add<UafCfgGateAction> safecpp_uaf_cfg_gate_registration(
     "safecpp-uaf-cfg-gate",
     "Detect intraprocedural use-after-release of lease/slot aliases and use-after-close/free via Clang CFG");
+static FrontendPluginRegistry::Add<UafGateAction<DefiniteInitVisitor>> init_registration(
+    "safecpp-uaf-init-gate", "Check definite initialization of scalar locals and fields");

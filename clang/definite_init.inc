@@ -1,0 +1,374 @@
+// Definite assignment of scalar subobjects in a single function. A path
+// names an object and the sequence of fields from that object to a leaf.
+class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
+    ASTContext& context;
+    std::string checkout;
+    llvm::DenseSet<const FunctionDecl*> visited;
+
+    bool in_scope(SourceLocation loc) const {
+        const auto& source = context.getSourceManager();
+        loc = source.getExpansionLoc(loc);
+        if (loc.isInvalid() || source.isInSystemHeader(loc)) return false;
+        const auto file = source.getFileEntryRefForID(source.getFileID(loc));
+        if (!file) return false;
+        if (checkout.empty()) return true;
+        auto runtime = [&](llvm::StringRef path) {
+            return path.consume_front(checkout) && path.consume_front("/") &&
+                   (path.starts_with("src/runtime/") || path.starts_with("include/rut/runtime/"));
+        };
+        return runtime(file->getName()) || runtime(file->getFileEntry().tryGetRealPathName());
+    }
+
+    struct Path {
+        const ValueDecl* root = nullptr;
+        llvm::SmallVector<const FieldDecl*, 3> fields;
+
+        bool includes(const Path& leaf) const {
+            return root == leaf.root && fields.size() <= leaf.fields.size() &&
+                   std::equal(fields.begin(), fields.end(), leaf.fields.begin());
+        }
+
+        std::string name() const {
+            std::string result = isa<FunctionDecl>(root) ? "this" : root->getNameAsString();
+            for (auto* field : fields)
+                result += "." + field->getNameAsString();
+            return result;
+        }
+    };
+
+    struct Analysis {
+        Analysis(DefiniteInitVisitor& visitor, const FunctionDecl* fn) : visitor(visitor), fn(fn) {}
+        DefiniteInitVisitor& visitor;
+        const FunctionDecl* fn;
+        struct Leaf {
+            Path path;
+            bool has_default;
+        };
+        llvm::SmallVector<Leaf, 16> leaves;
+        // Leaves of each object occupy consecutive bits.
+        llvm::DenseMap<const ValueDecl*, std::pair<unsigned, unsigned>> slots;
+        llvm::DenseSet<const Stmt*> diagnosed;
+        llvm::DenseSet<const Expr*> branch_reads;
+        llvm::DenseSet<const VarDecl*> unstable;
+        unsigned objects = 0;
+        static constexpr unsigned object_limit = 16384;
+
+        void report(SourceRange range, const std::string& message) {
+            auto& context = visitor.context;
+            const auto& sm = context.getSourceManager();
+            visitor.warnings.report(context, sm.getExpansionLoc(range.getBegin()), message.c_str(),
+                                    sm.getExpansionRange(range));
+        }
+
+        void add_leaves(QualType type, Path& path, bool initialized) {
+            if (++objects > object_limit) return;
+            if (type->isScalarType()) {
+                leaves.push_back({path, initialized});
+                return;
+            }
+            const auto* record = type->getAsCXXRecordDecl();
+            if (!record || !record->hasDefinition() || record->isUnion() || record->isLambda() ||
+                !visitor.in_scope(record->getLocation()))
+                return;
+            for (const auto* field : record->getDefinition()->fields()) {
+                if (objects > object_limit) break;
+                if (!field->getIdentifier()) continue;
+                path.fields.push_back(field);
+                const auto* nested = field->getType()->getAsCXXRecordDecl();
+                add_leaves(field->getType(), path,
+                           initialized || field->hasInClassInitializer() ||
+                               (nested && nested->hasDefinition() &&
+                                nested->getDefinition()->hasUserProvidedDefaultConstructor()));
+                path.fields.pop_back();
+            }
+        }
+
+        void track(const ValueDecl* root, QualType type) {
+            if (slots.count(root)) return;
+            unsigned begin = leaves.size();
+            Path path{root, {}};
+            add_leaves(type, path, false);
+            slots[root] = {begin, leaves.size()};
+        }
+
+        Path location(const Expr* e, unsigned depth = 0) const {
+            if (!e || depth > 64) return {};
+            e = e->IgnoreParenImpCasts();
+            if (isa<CXXThisExpr>(e)) return {fn, {}};
+            if (const auto* op = dyn_cast<BinaryOperator>(e); op && op->getOpcode() == BO_Comma)
+                return location(op->getRHS(), depth + 1);
+            if (const auto* cast = dyn_cast<ExplicitCastExpr>(e);
+                cast && cast->getCastKind() == CK_NoOp)
+                return location(cast->getSubExpr(), depth + 1);
+            if (const auto* v = variable(e)) {
+                if (v->getType()->isReferenceType() && v->hasLocalStorage())
+                    return location(v->getInit(), depth + 1);
+                return {v, {}};
+            }
+            if (const auto* field = dyn_cast<MemberExpr>(e)) {
+                const auto* f = dyn_cast<FieldDecl>(field->getMemberDecl());
+                if (!f) return {};
+                auto p = field->isArrow() ? pointee(field->getBase(), depth + 1)
+                                          : location(field->getBase(), depth + 1);
+                p.fields.push_back(f);
+                return p;
+            }
+            if (const auto* op = dyn_cast<UnaryOperator>(e); op && op->getOpcode() == UO_Deref)
+                return pointee(op->getSubExpr(), depth + 1);
+            return {};
+        }
+
+        Path pointee(const Expr* e, unsigned depth) const {
+            if (depth > 64) return {};
+            e = e->IgnoreParenImpCasts();
+            if (isa<CXXThisExpr>(e)) return {fn, {}};
+            if (const auto* op = dyn_cast<UnaryOperator>(e); op && op->getOpcode() == UO_AddrOf)
+                return location(op->getSubExpr(), depth + 1);
+            if (const auto* v = variable(e);
+                v && v->hasLocalStorage() && !unstable.contains(v) && v->hasInit())
+                return pointee(v->getInit(), depth + 1);
+            return {};
+        }
+
+        // Default initialization calls an implicit/defaulted constructor
+        // without zeroing its scalar fields. Value initialization may zero them.
+        static bool defaults_only(const Expr* init) {
+            if (!init) return true;
+            const auto* ctor = dyn_cast<CXXConstructExpr>(init->IgnoreParenImpCasts());
+            return ctor && ctor->getConstructor()->isDefaultConstructor() &&
+                   !ctor->getConstructor()->isUserProvided() && !ctor->requiresZeroInitialization();
+        }
+
+        void write(llvm::BitVector& facts, const Path& path, bool defaults = false) const {
+            auto [begin, end] = slots.lookup(path.root);
+            for (unsigned i = begin; i < end; ++i) {
+                if (!path.includes(leaves[i].path)) continue;
+                if (defaults && !leaves[i].has_default)
+                    facts.reset(i);
+                else
+                    facts.set(i);
+            }
+        }
+
+        void read(const llvm::BitVector& facts, const Expr* expr, bool diagnose) {
+            if (!diagnose) return;
+            const auto path = location(expr);
+            auto [begin, end] = slots.lookup(path.root);
+            for (unsigned i = begin; i < end; ++i) {
+                const auto& leaf = leaves[i].path;
+                if (facts.test(i) || !path.includes(leaf)) continue;
+                if (diagnosed.insert(expr).second)
+                    report(expr->getSourceRange(),
+                           "read before definite initialization of '" + leaf.name() + "'");
+                break;
+            }
+        }
+
+        static bool overflow_builtin(const CallExpr* call) {
+            switch (call->getBuiltinCallee()) {
+            case Builtin::BI__builtin_add_overflow:
+            case Builtin::BI__builtin_sub_overflow:
+            case Builtin::BI__builtin_mul_overflow:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        // Overflow affects the return value, but the output bits are
+        // always stored. Recognize a single direct forwarding return too.
+        static const Expr* overflow_output(const CallExpr* call) {
+            if (overflow_builtin(call)) return call->getArg(2);
+            const auto* target = call->getDirectCallee();
+            const auto* def = target ? target->getDefinition() : nullptr;
+            if (!def || isa<CXXMethodDecl>(def)) return nullptr;
+            const auto* body = dyn_cast_or_null<CompoundStmt>(def->getBody());
+            if (!body || body->size() != 1) return nullptr;
+            const auto* ret = dyn_cast<ReturnStmt>(body->body_front());
+            if (!ret || !ret->getRetValue()) return nullptr;
+            const auto* inner = dyn_cast<CallExpr>(ret->getRetValue()->IgnoreParenImpCasts());
+            if (!inner || !overflow_builtin(inner)) return nullptr;
+            const auto* out = variable(inner->getArg(2));
+            for (unsigned i = 0; i < def->getNumParams() && i < call->getNumArgs(); ++i)
+                if (def->getParamDecl(i) == out) return call->getArg(i);
+            return nullptr;
+        }
+
+        void transfer(const CFGBlock* block, llvm::BitVector& facts, bool diagnose) {
+            for (const auto& element : *block) {
+                if (auto item = element.getAs<CFGInitializer>()) {
+                    const auto* init = item->getInitializer();
+                    if (init->isDelegatingInitializer())
+                        write(facts, {fn, {}});
+                    else if (init->isMemberInitializer())
+                        write(facts, {fn, {init->getMember()}}, defaults_only(init->getInit()));
+                    continue;
+                }
+                auto item = element.getAs<CFGStmt>();
+                if (!item) continue;
+                const auto* stmt = item->getStmt();
+                if (const auto* expr = dyn_cast<Expr>(stmt); expr && branch_reads.contains(expr))
+                    read(facts, expr, diagnose);
+                if (const auto* decl = dyn_cast<DeclStmt>(stmt)) {
+                    for (const auto* d : decl->decls())
+                        if (const auto* v = dyn_cast<VarDecl>(d))
+                            write(facts, {v, {}}, defaults_only(v->getInit()));
+                } else if (const auto* cast = dyn_cast<ImplicitCastExpr>(stmt)) {
+                    if (cast->getCastKind() == CK_LValueToRValue)
+                        read(facts, cast->getSubExpr(), diagnose);
+                } else if (const auto* op = dyn_cast<BinaryOperator>(stmt)) {
+                    if (!op->isAssignmentOp()) continue;
+                    if (op->isCompoundAssignmentOp()) read(facts, op->getLHS(), diagnose);
+                    write(facts, location(op->getLHS()));
+                } else if (const auto* op = dyn_cast<UnaryOperator>(stmt)) {
+                    if (!op->isIncrementDecrementOp()) continue;
+                    read(facts, op->getSubExpr(), diagnose);
+                    write(facts, location(op->getSubExpr()));
+                } else if (const auto* ctor = dyn_cast<CXXConstructExpr>(stmt)) {
+                    const auto* c = ctor->getConstructor();
+                    if (c->isCopyOrMoveConstructor() && c->isDefaulted() && ctor->getNumArgs())
+                        read(facts, ctor->getArg(0), diagnose);
+                } else if (const auto* call = dyn_cast<CXXOperatorCallExpr>(stmt)) {
+                    const auto* method = call->getDirectCallee();
+                    if (call->getOperator() == OO_Equal && call->getNumArgs() == 2 && method &&
+                        method->isDefaulted()) {
+                        read(facts, call->getArg(1), diagnose);
+                        write(facts, location(call->getArg(0)));
+                    }
+                } else if (const auto* call = dyn_cast<CallExpr>(stmt)) {
+                    if (const auto* out = overflow_output(call)) write(facts, pointee(out, 0));
+                }
+            }
+        }
+
+        // For an lvalue conditional Clang emits a single conversion at
+        // the join. Check the selected operand in its own predecessor so
+        // writes on that path and unreachable arms are handled correctly.
+        void collect_read(const Expr* expr, bool arm = false) {
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+                collect_read(cond->getTrueExpr(), true);
+                collect_read(cond->getFalseExpr(), true);
+            } else if (const auto* op = dyn_cast<BinaryOperator>(expr);
+                       op && op->getOpcode() == BO_Comma) {
+                collect_read(op->getRHS(), arm);
+            } else if (arm) {
+                branch_reads.insert(expr);
+            }
+        }
+
+        void collect(const Stmt* stmt) {
+            if (const auto* cast = dyn_cast<ImplicitCastExpr>(stmt);
+                cast && cast->getCastKind() == CK_LValueToRValue)
+                collect_read(cast->getSubExpr());
+            if (const auto* decl = dyn_cast<DeclStmt>(stmt)) {
+                for (const auto* d : decl->decls())
+                    if (const auto* v = dyn_cast<VarDecl>(d);
+                        v && v->hasLocalStorage() && !v->isImplicit())
+                        track(v, v->getType());
+            }
+            // Any use other than reading the pointer value may rebind it
+            // or allow a reference to the pointer itself to escape.
+            const auto* ref = dyn_cast<DeclRefExpr>(stmt);
+            if (!ref || !ref->getType()->isPointerType()) return;
+            const auto* v = dyn_cast<VarDecl>(ref->getDecl());
+            if (!v || !v->hasLocalStorage() || v->getType().isConstQualified()) return;
+            const auto parents = visitor.context.getParents(*ref);
+            const auto* cast = parents.size() == 1 ? parents[0].get<ImplicitCastExpr>() : nullptr;
+            if (!cast || cast->getCastKind() != CK_LValueToRValue) unstable.insert(v);
+        }
+
+        void run(const CFG& cfg) {
+            const auto* ctor = dyn_cast<CXXConstructorDecl>(fn);
+            if (ctor) track(fn, ctor->getThisType()->getPointeeType());
+            for (const auto* block : cfg)
+                for (const auto& element : *block)
+                    if (auto item = element.getAs<CFGStmt>()) collect(item->getStmt());
+            if (objects > object_limit) {
+                report(fn->getSourceRange(), "incomplete definite initialization analysis");
+                return;
+            }
+            if (leaves.empty()) return;
+            // Start with the first reachable predecessor. Subsequent paths
+            // can only remove facts, including back edges from later iterations.
+            std::map<const CFGBlock*, llvm::BitVector> incoming;
+            incoming.emplace(&cfg.getEntry(), llvm::BitVector(leaves.size()));
+            std::deque<const CFGBlock*> work{&cfg.getEntry()};
+            while (!work.empty()) {
+                const auto* block = work.front();
+                work.pop_front();
+                auto facts = incoming.at(block);
+                transfer(block, facts, false);
+                for (const auto& edge : block->succs()) {
+                    const auto* next = edge.getReachableBlock();
+                    if (!next) continue;
+                    if (next == &cfg.getExit() &&
+                        (block->hasNoReturnElement() ||
+                         (!block->empty() && block->back().getAs<CFGStmt>() &&
+                          isa<CXXThrowExpr>(block->back().castAs<CFGStmt>().getStmt()))))
+                        continue;
+                    auto [it, fresh] = incoming.try_emplace(next, facts);
+                    if (!fresh) {
+                        auto joined = it->second;
+                        joined &= facts;
+                        if (joined == it->second) continue;
+                        it->second = std::move(joined);
+                    }
+                    work.push_back(next);
+                }
+            }
+            for (const auto& [block, start] : incoming) {
+                auto facts = start;
+                transfer(block, facts, true);
+            }
+            const auto exit = incoming.find(&cfg.getExit());
+            if (!ctor || !ctor->isUserProvided() || exit == incoming.end()) return;
+            auto [begin, end] = slots.lookup(fn);
+            for (unsigned i = begin; i < end; ++i)
+                if (!exit->second.test(i))
+                    report(ctor->getLocation(), "constructor may leave field '" +
+                                                    leaves[i].path.name() + "' uninitialized");
+        }
+    };
+
+public:
+    static constexpr llvm::StringLiteral gate_name = "init";
+    UafWarnings warnings;
+    DefiniteInitVisitor(ASTContext& context, std::string checkout)
+        : context(context), checkout(std::move(checkout)) {}
+
+    bool shouldVisitTemplateInstantiations() const { return true; }
+
+    bool analyze(const FunctionDecl* fn) {
+        if (!fn->doesThisDeclarationHaveABody() || fn->isDependentContext() ||
+            !in_scope(fn->getLocation()) || !fn->getBody() || !visited.insert(fn).second)
+            return true;
+        CFG::BuildOptions options;
+        options.setAllAlwaysAdd();
+        options.AddInitializers = true;
+        options.AddCXXDefaultInitExprInCtors = true;
+        auto graph = CFG::buildCFG(fn, fn->getBody(), &context, options);
+        Analysis check{*this, fn};
+        if (!graph || graph->getNumBlockIDs() > 4096)
+            check.report(fn->getSourceRange(), "incomplete definite initialization analysis");
+        else
+            check.run(*graph);
+        return true;
+    }
+
+    bool VisitFunctionDecl(const FunctionDecl* fn) {
+        return fn->isImplicit() || fn->isDefaulted() || analyze(fn);
+    }
+
+    bool VisitCXXConstructExpr(const CXXConstructExpr* expr) {
+        const auto* ctor = expr->getConstructor();
+        // An implicit default constructor can evaluate a default member
+        // initializer that reads an earlier, still indeterminate member.
+        if (ctor->isDefaulted() && ctor->isDefaultConstructor() &&
+            !expr->requiresZeroInitialization())
+            return analyze(ctor);
+        return true;
+    }
+
+    bool VisitLambdaExpr(const LambdaExpr* lambda) { return analyze(lambda->getCallOperator()); }
+};

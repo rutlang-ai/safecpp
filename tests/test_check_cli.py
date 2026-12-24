@@ -32,6 +32,13 @@ char read(Cell& cell) {
 void defer(const char* data SAFECPP_ASYNC_RETAINED);
 void submit() { char data[2]{}; defer(data); }
 #endif
+#ifdef TEST_INIT
+int select(bool valid) {
+    int result;
+    if (valid) result = 1;
+    return result;
+}
+#endif
 #ifdef TEST_POINTER
 struct Storage { void* context; };
 #endif
@@ -109,8 +116,8 @@ void encode(bool flag) {
         self.run_cli(0, '--checks', 'cfg', self.source)
 
     def test_default_and_individual_checks(self):
-        self.assertIn('[cfg+borrow, pointer, heap, allocator]', self.run_cli(0, self.source))
-        for name in ('cfg', 'pointer', 'heap', 'allocator', 'borrow'):
+        self.assertIn('[cfg+borrow, pointer, heap, allocator, init]', self.run_cli(0, self.source))
+        for name in ('cfg', 'pointer', 'heap', 'allocator', 'borrow', 'init'):
             with self.subTest(name=name):
                 flags = [self.source, '--', '-DTEST_' + name.upper()]
                 diagnostic = 'asynchronous operation retains stack storage' if name == 'borrow' else name + '=1'
@@ -118,6 +125,17 @@ void encode(bool flag) {
                 self.assertIn(diagnostic, self.run_cli(1, '--checks', name, *flags))
                 other = 'cfg' if name == 'heap' else 'heap'
                 self.run_cli(0, '--checks', other, *flags)
+
+    def test_init_report(self):
+        self.source.write_text('struct Pair { int x, y; };\n'
+                               'int f() { Pair p; p.x = 1; return p.y; }\n')
+        report = self.root / 'init.sarif'
+        args = ['--checks', 'init', '--sarif', report, self.source]
+        self.assertIn("read before definite initialization of 'p.y'", self.run_cli(1, *args))
+        results = json.loads(report.read_text())['runs'][0]['results']
+        self.assertEqual([r['ruleId'] for r in results], ['safecpp/init'])
+        self.assertEqual(results[0]['locations'][0]['physicalLocation']['region']['startLine'], 2)
+        self.assertIn('init=1', self.run_cli(1, *args, '--', '-w'))
 
     def test_combined_checks(self):
         result = self.run_cli(1, '--checks', 'heap,cfg,borrow,heap', self.source, '--',

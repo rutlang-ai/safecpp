@@ -2,7 +2,7 @@
 
 `safecpp` is a standalone, freestanding C++23 safety toolkit combining compile-time safe types, Clang AST / UAF / CFG static enforcement plugins, and TLA+ formal verification helpers.
 
-## Check C++ lifetimes with `safecpp check`
+## Check C++ lifetimes and initialization with `safecpp check`
 
 Use Python 3, CMake and a Clang compiler matching the LLVM and Clang
 development packages. From the repository root, build the plugin once.
@@ -21,12 +21,13 @@ build/safecpp/safecpp check example.cc -- -Iinclude -DDEBUG
 build/safecpp/safecpp check --checks cfg,heap example.cc
 ```
 
-By default all four Clang visitors run in one compiler invocation per
+By default all five Clang visitors run in one compiler invocation per
 command. Use `--checks` to select a comma-separated subset.
 
 | Check | What it covers |
 | --- | --- |
 | `cfg`, `borrow` | Resource lifetime, view sources, borrow escapes, initialized byte ranges and Clang typestate diagnostics. These share one visitor and always run together. |
+| `init` | Reads of uninitialized scalar locals and fields, plus missing constructor writes. |
 | `pointer` | Persistent fields containing restricted raw pointer types or borrowed spans. |
 | `heap` | Raw heap operations such as `malloc`, `free`, `new` and `delete`. |
 | `allocator` | Direct calls to restricted Rut pool methods and lease ownership operations. |
@@ -66,6 +67,20 @@ file inventory and runs platform-specific builds.
 
 To reuse an existing plugin build directly, run
 `scripts/safecpp check --plugin PATH --clang CLANG++ FILE`.
+
+### Definite initialization of locals and fields
+
+Run `build/safecpp/safecpp check --checks init example.cc` to select this
+check alone. It follows scalar automatic variables and named scalar fields,
+including nested fields, pointers, enums and bit-fields. Assignments,
+in-class defaults and value initialization establish facts; branch joins
+retain only facts established on every reachable predecessor. User-provided
+constructors must initialize tracked fields on every normal exit.
+
+The analysis is intraprocedural and conservative. It does not cover arrays,
+unions, arbitrary aliases or reads hidden inside callees. See the
+[initialization cases](clang/fixtures/definite_init_cases.cc) and
+[branch combinations](tests/test_definite_init.py).
 
 ### Parallel checks, incremental runs and SARIF
 

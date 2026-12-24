@@ -1633,6 +1633,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     for (const auto* arg : ctor->arguments()) {
                         self(arg, state, false, self);
                         argument_terminates |= cannot_complete_normally(arg);
+                        if (ctor->isListInitialization() && argument_terminates) break;
                     }
                     if (on_throw && potentially_throwing_constructor(ctor) && !argument_terminates)
                         on_throw(state);

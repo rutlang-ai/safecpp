@@ -3536,6 +3536,27 @@ struct TrackedTemporaryPair {
     int a;
     int b;
 };
+struct TrackedListConstructor {
+    TrackedListConstructor(int, int);
+};
+struct TrackedListConstructorThrow {
+    int first = (TrackedListConstructor{(throw 1, 0), later}, 0);
+    int second = later;
+    int later = 1;
+};
+struct TrackedParenConstructorThrow {
+    // expected-warning@+1 {{read before definite initialization of 'paren_ctor.later'}}
+    int first = (TrackedListConstructor((throw 1, 0), later), 0);
+    int second = later;
+    int later = 1;
+};
+struct TrackedListConstructorReachable {
+    // expected-warning@+1 {{read before definite initialization of 'list_ctor.later'}}
+    int first = (TrackedListConstructor{0, later}, 0);
+    // expected-warning@+1 {{read before definite initialization of 'list_ctor.later'}}
+    int second = later;
+    int later = 1;
+};
 struct TrackedTemporaryInitializerList {
     int first = (TrackedTemporaryPair{(throw 1, 0), later}, 0);
     int second = later;
@@ -3612,6 +3633,18 @@ void tracked_array_and_subscript_termination_cases(unsigned count) {
     (void)ordinary;
 }
 int tracked_temporary_and_projection_cases(bool flag) {
+    try {
+        TrackedListConstructorThrow list_ctor_throw{};
+        (void)list_ctor_throw;
+    } catch (...) {}
+    try {
+        TrackedParenConstructorThrow paren_ctor{};
+        (void)paren_ctor;
+    } catch (...) {}
+    try {
+        TrackedListConstructorReachable list_ctor{};
+        (void)list_ctor;
+    } catch (...) {}
     try {
         TrackedTemporaryInitializerList temporary{};
         (void)temporary;

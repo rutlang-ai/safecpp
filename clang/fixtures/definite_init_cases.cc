@@ -3790,6 +3790,79 @@ struct TrackedOperatorCommaTermination {
 struct TrackedOperatorLiveCall {
     int first = (tracked_operator_explicit(TrackedOperatorToken{}, 1), 0);
 };
+struct TrackedGnuProjectionI {
+    int x;
+    explicit operator bool() const { return false; }
+};
+struct TrackedGnuProjectionS {
+    TrackedGnuProjectionI a{};
+    // expected-warning@+1 {{read before definite initialization of 'value.b.x'}}
+    int out = (a ?: b).x;
+    TrackedGnuProjectionI b;
+    explicit operator bool() const { return false; }
+};
+struct TrackedGnuProjectionNested {
+    TrackedGnuProjectionS a{};
+    // expected-warning@+1 {{read before definite initialization of 'nested.b.a.x'}}
+    int out = (a ?: b).a.x;
+    TrackedGnuProjectionS b;
+};
+struct TrackedGnuProjectionTerminating {
+    TrackedGnuProjectionI a{};
+    int out = ((throw 1, a) ?: b).x;
+    TrackedGnuProjectionI b;
+};
+struct TrackedGnuProjectionCleanI {
+    int x = 1;
+    constexpr explicit operator bool() const noexcept { return true; }
+};
+struct TrackedGnuProjectionClean {
+    TrackedGnuProjectionCleanI a{}, b{};
+    int out = (a ?: b).x;
+};
+struct TrackedGnuProjectionThrowI {
+    int x = 1;
+    explicit operator bool() const;
+};
+struct TrackedGnuProjectionThrow {
+    TrackedGnuProjectionThrowI a{}, b{};
+    int out = (a ?: b).x;
+};
+struct TrackedGnuProjectionFalse {
+    int x;
+    constexpr explicit operator bool() const noexcept { return false; }
+};
+struct TrackedGnuProjectionVirtual {
+    int x;
+    virtual constexpr explicit operator bool() const noexcept { return true; }
+};
+struct TrackedGnuProjectionNonliteral {
+    int x;
+    constexpr explicit operator bool() const noexcept { return x > 0; }
+};
+struct TrackedGnuProjectionOverloadedBool {
+    int x;
+    constexpr explicit operator bool() const noexcept { return true; }
+    constexpr explicit operator bool() noexcept { return false; }
+};
+struct TrackedGnuProjectionBoolControls {
+    TrackedGnuProjectionFalse a{};
+    // expected-warning@+1 {{read before definite initialization of 'controls.b.x'}}
+    int false_out = (a ?: b).x;
+    TrackedGnuProjectionFalse b;
+    TrackedGnuProjectionVirtual va{};
+    // expected-warning@+1 {{read before definite initialization of 'controls.vb.x'}}
+    int virtual_out = (va ?: vb).x;
+    TrackedGnuProjectionVirtual vb;
+    TrackedGnuProjectionNonliteral na{};
+    // expected-warning@+1 {{read before definite initialization of 'controls.nb.x'}}
+    int nonliteral_out = (na ?: nb).x;
+    TrackedGnuProjectionNonliteral nb;
+    TrackedGnuProjectionOverloadedBool oa{};
+    // expected-warning@+1 {{read before definite initialization of 'controls.ob.x'}}
+    int overloaded_out = (oa ?: ob).x;
+    TrackedGnuProjectionOverloadedBool ob;
+};
 struct TrackedOperatorShiftLeft {
     int first = (((throw 1, TrackedOperatorToken{}) << later), 0);
     int later = 1;
@@ -4157,6 +4230,29 @@ void tracked_operator_comma_case() {
         TrackedOperatorCommaTermination value{};
         (void)value;
     } catch (...) {}
+}
+void tracked_gnu_projection_cases() {
+    TrackedGnuProjectionS value{};
+    TrackedGnuProjectionNested nested{};
+    try {
+        TrackedGnuProjectionTerminating terminating{};
+        (void)terminating;
+    } catch (...) {}
+    (void)value;
+    (void)nested;
+    TrackedGnuProjectionClean clean{};
+    (void)clean;
+    TrackedGnuProjectionBoolControls controls{};
+    (void)controls;
+}
+int tracked_gnu_projection_eh_case() {
+    int x;
+    try {
+        TrackedGnuProjectionThrow value{};
+        x = 1;
+    } catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
 }
 int tracked_pointer_write_through_case(bool flag) {
     int x, y;

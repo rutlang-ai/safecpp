@@ -701,6 +701,27 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             return result.Val.getInt().isZero() ? InitExecution::Never : InitExecution::Always;
         }
 
+        bool gnu_condition(const BinaryConditionalOperator* conditional, bool& result) const {
+            if (conditional->getCond()->EvaluateAsBooleanCondition(result, visitor.context))
+                return true;
+            const auto* call = dyn_cast<CXXMemberCallExpr>(
+                conditional->getCond()->IgnoreParenImpCasts());
+            const auto* conversion =
+                call ? dyn_cast_or_null<CXXConversionDecl>(call->getDirectCallee()) : nullptr;
+            if (!conversion || conversion->getNumParams() != 0 || conversion->isVirtual() ||
+                !conversion->isConstexpr() || !conversion->getReturnType()->isBooleanType())
+                return false;
+            const auto* compound = dyn_cast_or_null<CompoundStmt>(conversion->getBody());
+            if (!compound || compound->size() != 1) return false;
+            const auto* ret = dyn_cast<ReturnStmt>(*compound->body_begin());
+            const auto* literal = ret ? dyn_cast_or_null<CXXBoolLiteralExpr>(
+                                               ret->getRetValue()->IgnoreParenImpCasts())
+                                      : nullptr;
+            if (!literal) return false;
+            result = literal->getValue();
+            return true;
+        }
+
         bool cannot_complete_normally(const Expr* expr) const {
             expr = expr ? expr->IgnoreParenImpCasts() : nullptr;
             if (!expr) return false;
@@ -1385,6 +1406,46 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             recurse(member->getBase(), target_facts, next, recurse);
                             return;
                         }
+                    }
+                    if (const auto* conditional = dyn_cast<BinaryConditionalOperator>(target)) {
+                        self(conditional->getCommon(), target_facts, false, self);
+                        if (cannot_complete_normally(conditional->getCommon())) return;
+                        self(conditional->getCond(), target_facts, true, self);
+                        if (cannot_complete_normally(conditional->getCond())) return;
+                        const auto pending_condition = pending_temporary_cleanup;
+                        bool condition;
+                        const bool known_condition = gnu_condition(conditional, condition);
+                        if (known_condition) {
+                            pending_temporary_cleanup = pending_condition;
+                            if (condition) {
+                                auto path = contextualize(conditional->getCommon(), suffix);
+                                if (path.root)
+                                    read_path(target_facts, path, conditional->getCommon(), diagnose);
+                            } else {
+                                recurse(conditional->getFalseExpr(), target_facts, suffix, recurse);
+                            }
+                            return;
+                        }
+                        auto on_true = target_facts;
+                        auto on_false = target_facts;
+                        pending_temporary_cleanup = pending_condition;
+                        auto common_path = contextualize(conditional->getCommon(), suffix);
+                        if (common_path.root)
+                            read_path(on_true, common_path, conditional->getCommon(), diagnose);
+                        const auto pending_true = pending_temporary_cleanup;
+                        pending_temporary_cleanup = pending_condition;
+                        recurse(conditional->getFalseExpr(), on_false, suffix, recurse);
+                        const auto pending_false = pending_temporary_cleanup;
+                        if (cannot_complete_normally(conditional->getFalseExpr())) {
+                            target_facts = std::move(on_true);
+                            pending_temporary_cleanup = pending_true;
+                        } else {
+                            pending_temporary_cleanup = merge_cleanup(
+                                pending_true, pending_false, on_true, on_false);
+                            on_true &= on_false;
+                            target_facts = std::move(on_true);
+                        }
+                        return;
                     }
                     self(target, target_facts, false, self);
                     auto path = contextualize(target, suffix);

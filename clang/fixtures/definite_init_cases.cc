@@ -2727,6 +2727,37 @@ int throwing_new_dmi_test() {
     // expected-warning@+1 {{read before definite initialization of 'x'}}
     return x;
 }
+struct ConditionalConditionThrowHolder {
+    int first = ((throw 1, false) ? 0 : 1);
+    int second = later;
+    int later = 1;
+};
+int conditional_condition_throw_test() {
+    try { ConditionalConditionThrowHolder value{}; }
+    catch (...) { return 1; }
+    return 1;
+}
+[[noreturn]] bool conditional_condition_stop() noexcept;
+struct ConditionalConditionNoexceptHolder {
+    int first = conditional_condition_stop() ? 0 : 1;
+    int second = later;
+    int later = 1;
+};
+int conditional_condition_noexcept_test() {
+    ConditionalConditionNoexceptHolder value{};
+    return value.second;
+}
+bool conditional_condition_reachable() noexcept;
+struct ConditionalConditionReachableHolder {
+    int first = conditional_condition_reachable() ? 0 : 1;
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int second = later + 1;
+    int later;
+};
+int conditional_condition_reachable_test() {
+    ConditionalConditionReachableHolder value{};
+    return value.second;
+}
 struct ConditionalPointerWrite { int x; };
 int conditional_pointer_write_same(bool b) {
     ConditionalPointerWrite value;

@@ -544,6 +544,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 }
             }
             if (const auto* conditional = dyn_cast<ConditionalOperator>(expr)) {
+                if (cannot_complete_normally(conditional->getCond())) return true;
                 bool condition;
                 if (conditional->getCond()->EvaluateAsBooleanCondition(condition,
                                                                        visitor.context))

@@ -1030,8 +1030,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 const unsigned element_index = list ? child_index++ : index;
                 auto child_path = path;
                 bool descend = true;
-                if (list && record && record->isAggregate() &&
-                    (isa<InitListExpr>(child_expr) || isa<CXXParenListInitExpr>(child_expr))) {
+                const auto* child_aggregate = destination_aggregate(child_expr);
+                if (list && record && record->isAggregate() && child_aggregate) {
                     unsigned field_index = record->getNumBases();
                     if (element_index < field_index) {
                         descend = false;
@@ -1050,9 +1050,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 }
                 if (!descend) continue;
                 const unsigned child_init_index =
-                    isa<InitListExpr>(child_expr) || isa<CXXParenListInitExpr>(child_expr)
-                        ? 0
-                        : element_index;
+                    child_aggregate ? 0 : element_index;
                 register_aggregate_expr(child_expr, std::move(child_path), child_init_index,
                                         destination);
             }
@@ -1342,11 +1340,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         const auto* init = v->getInit();
                         const auto* aggregate = destination_aggregate(init);
                         const auto* record = v->getType()->getAsCXXRecordDecl();
-                        if (aggregate && record && record->isAggregate()) {
-                            if (isa_and_nonnull<InitListExpr>(aggregate) ||
-                                isa_and_nonnull<CXXParenListInitExpr>(aggregate))
-                                register_aggregate_expr(init, {v, {}}, 0);
-                        }
+                        if (aggregate && record && record->isAggregate())
+                            register_aggregate_expr(init, {v, {}}, 0);
                     }
             }
             // Any use other than reading the pointer value may rebind it
@@ -1386,8 +1381,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                                  ? aggregate->getType().getNonReferenceType()
                                                        ->getAsCXXRecordDecl()
                                                  : nullptr;
-                        if (record && record->isAggregate() &&
-                            (isa<InitListExpr>(aggregate) || isa<CXXParenListInitExpr>(aggregate)))
+                        if (record && record->isAggregate())
                             register_aggregate_expr(expr, {fn, {initializer->getMember()}}, 0);
                     }
             if (objects > object_limit) {

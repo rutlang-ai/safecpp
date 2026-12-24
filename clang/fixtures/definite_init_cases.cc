@@ -1066,6 +1066,36 @@ int aggregate_initializer_reads_prior_member_expression() {
     AggregateOrder value{1, value.a + 1};
     return value.b;
 }
+struct NestedAggregateInit {
+    int a;
+    int b;
+};
+struct WrappedNestedAggregate {
+    int head;
+    NestedAggregateInit inner;
+};
+int wrapped_nested_aggregate_destination() {
+    WrappedNestedAggregate value{0, (void(), NestedAggregateInit{1, value.inner.a})};
+    return value.inner.b;
+}
+struct WrappedNestedAggregateForward {
+    int head;
+    NestedAggregateInit inner;
+};
+int wrapped_nested_aggregate_forward() {
+    // expected-warning@+1 {{read before definite initialization of 'value.inner.a'}}
+    WrappedNestedAggregate value{0, (void(), NestedAggregateInit{value.inner.a, 1})};
+    return value.inner.b;
+}
+struct ConstructorAggregateMember {
+    WrappedNestedAggregate outer;
+    ConstructorAggregateMember()
+        : outer{1, (void(), NestedAggregateInit{outer.head, outer.inner.a})} {}
+};
+int constructor_aggregate_member_destination() {
+    ConstructorAggregateMember value;
+    return value.outer.inner.b;
+}
 int aggregate_initializer_reads_later_member() {
     // expected-warning@+1 {{read before definite initialization of 'value.b'}}
     AggregateOrder value{value.b, 1};

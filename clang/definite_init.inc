@@ -923,23 +923,35 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             return expr;
         }
 
-        void register_aggregate_expr(const Expr* expr, Path path, unsigned index) {
+        void register_aggregate_expr(const Expr* expr, Path path, unsigned index,
+                                     bool destination = true) {
             if (!expr) return;
             aggregate_inits[expr] = {path, index};
             if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr)) {
-                register_aggregate_expr(cleanups->getSubExpr(), std::move(path), index);
+                register_aggregate_expr(cleanups->getSubExpr(), std::move(path), index,
+                                        destination);
                 return;
             }
-            if (const auto* default_init = dyn_cast<CXXDefaultInitExpr>(expr))
+            if (destination)
+                if (const auto* default_init = dyn_cast<CXXDefaultInitExpr>(expr))
                 default_member_inits[default_init] = path;
-            const bool list = isa<InitListExpr>(expr) || isa<CXXParenListInitExpr>(expr);
+            const bool list = destination &&
+                              (isa<InitListExpr>(expr) || isa<CXXParenListInitExpr>(expr));
+            if (!list) {
+                for (const auto* child : expr->children()) {
+                    const auto* child_expr = dyn_cast_or_null<Expr>(child);
+                    if (!child_expr) continue;
+                    register_aggregate_expr(child_expr, path, index, false);
+                }
+                return;
+            }
             const auto* record = expr->getType()->getAsCXXRecordDecl();
             unsigned child_index = 0;
             for (const auto* child : expr->children()) {
                 const auto* child_expr = dyn_cast_or_null<Expr>(child);
                 if (!child_expr) continue;
-                auto child_path = path;
                 const unsigned element_index = list ? child_index++ : index;
+                auto child_path = path;
                 bool descend = true;
                 if (list && record && record->isAggregate() &&
                     (isa<InitListExpr>(child_expr) || isa<CXXParenListInitExpr>(child_expr))) {
@@ -964,7 +976,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     isa<InitListExpr>(child_expr) || isa<CXXParenListInitExpr>(child_expr)
                         ? 0
                         : element_index;
-                register_aggregate_expr(child_expr, std::move(child_path), child_init_index);
+                register_aggregate_expr(child_expr, std::move(child_path), child_init_index,
+                                        destination);
             }
         }
 

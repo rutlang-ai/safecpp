@@ -559,6 +559,51 @@ int cleanup_aggregate_member_constructor_forward() {
     CleanupAggregateMemberConstructorForward value;
     return value.pair.b;
 }
+struct P {
+    int a;
+    int b;
+    int c;
+};
+int ordinary_temporary_aggregate_destination() {
+    // expected-warning@+1 {{read before definite initialization of 'p.b'}}
+    P p{(static_cast<void>(P{1, 2, 3}), p.b), 0, 0};
+    return p.b;
+}
+int ordinary_unrelated_temporary_reads_prior() {
+    P p{1, (static_cast<void>(P{p.a, 2, 3}), 0), 0};
+    return p.b;
+}
+int ordinary_nested_ordered_aggregate_destination() {
+    P p{1, p.a, p.b};
+    return p.c;
+}
+int ordinary_nested_forward_aggregate_destination() {
+    // expected-warning@+1 {{read before definite initialization of 'p.b'}}
+    P p{p.b, 1, 0};
+    return p.c;
+}
+struct ConstructorTemporaryAggregateDestination {
+    int a;
+    int b;
+    int c;
+    ConstructorTemporaryAggregateDestination()
+        // expected-warning@+1 {{read before definite initialization of 'this.b'}}
+        : a((static_cast<void>(P{1, 2, 3}), b)), b(0), c(0) {}
+};
+struct ConstructorForwardAggregateDestination {
+    int a;
+    int b;
+    int c;
+    ConstructorForwardAggregateDestination()
+        // expected-warning@+1 {{read before definite initialization of 'this.b'}}
+        : a(b), b(0), c(0) {}
+};
+struct C {
+    P p;
+    C()
+        // expected-warning@+1 {{read before definite initialization of 'this.p.b'}}
+        : p{(static_cast<void>(P{1, 2, 3}), p.b), 0, 0} {}
+};
 struct TemporaryAggregateDefaultMember {
     // expected-warning@+1 {{read before definite initialization of 'value.inner.b'}}
     Pair inner = (static_cast<void>(CleanupAggregateTemporary{}), Pair{inner.b, 0});

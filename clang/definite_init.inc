@@ -1853,10 +1853,19 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             on_throw(state);
                         return;
                     }
+                    bool left_first = false;
+                    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call)) {
+                        const auto kind = op->getOperator();
+                        left_first = kind == OO_LessLess || kind == OO_GreaterGreater ||
+                                     kind == OO_AmpAmp || kind == OO_PipePipe ||
+                                     kind == OO_ArrowStar || kind == OO_Subscript ||
+                                     kind == OO_Comma || kind == OO_Call;
+                    }
                     bool argument_terminates = false;
                     for (const auto* arg : call->arguments()) {
                         self(arg, state, false, self);
                         argument_terminates |= cannot_complete_normally(arg);
+                        if (left_first && arg == call->getArg(0) && argument_terminates) return;
                     }
                     if (on_throw && potentially_throwing_call(call) && !argument_terminates)
                         on_throw(state);

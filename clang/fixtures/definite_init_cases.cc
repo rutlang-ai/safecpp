@@ -3771,6 +3771,51 @@ TrackedOverloadedBox& tracked_choose_box_noexcept(int) noexcept;
 struct TrackedOverloadedHandler {
     int first = (tracked_choose_box_noexcept(1) = 1, 0);
 };
+struct TrackedOperatorToken {
+    int operator[](int);
+    int operator()(int);
+};
+struct TrackedOperatorCommaToken {};
+int operator,(TrackedOperatorCommaToken, int);
+TrackedOperatorCommaToken operator<<(TrackedOperatorCommaToken, int);
+TrackedOperatorToken operator<<(TrackedOperatorToken, int);
+TrackedOperatorToken operator>>(TrackedOperatorToken, int);
+TrackedOperatorToken operator&&(TrackedOperatorToken, int);
+TrackedOperatorToken operator||(TrackedOperatorToken, int);
+TrackedOperatorToken tracked_operator_explicit(TrackedOperatorToken, int);
+struct TrackedOperatorCommaTermination {
+    int first = ((throw 1, TrackedOperatorCommaToken{}), later);
+    int later = 1;
+};
+struct TrackedOperatorLiveCall {
+    int first = (tracked_operator_explicit(TrackedOperatorToken{}, 1), 0);
+};
+struct TrackedOperatorShiftLeft {
+    int first = (((throw 1, TrackedOperatorToken{}) << later), 0);
+    int later = 1;
+};
+struct TrackedOperatorShiftRight {
+    int first = (((throw 1, TrackedOperatorToken{}) >> later), 0);
+    int later = 1;
+};
+struct TrackedOperatorSubscript {
+    int first = ((throw 1, TrackedOperatorToken{})[later]);
+    int later = 1;
+};
+struct TrackedOperatorCall {
+    int first = (throw 1, TrackedOperatorToken{})(later);
+    int later = 1;
+};
+struct TrackedOperatorLogical {
+    // expected-warning@+1 {{read before definite initialization of 'logical.later'}}
+    int first = ((TrackedOperatorToken{} && later), 0);
+    int later;
+};
+struct TrackedOperatorExplicit {
+    // expected-warning@+1 {{read before definite initialization of 'explicit_call.later'}}
+    int first = (operator<<((throw 1, TrackedOperatorToken{}), later), 0);
+    int later = 1;
+};
 struct TrackedNestedThrowDestructor {
     [[noreturn]] ~TrackedNestedThrowDestructor() noexcept(false);
 };
@@ -4075,6 +4120,43 @@ int tracked_overloaded_handler_case() {
     } catch (...) {}
     // expected-warning@+1 {{read before definite initialization of 'x'}}
     return x;
+}
+void tracked_operator_ordering_cases() {
+    try {
+        TrackedOperatorShiftLeft left{};
+        (void)left;
+    } catch (...) {}
+    try {
+        TrackedOperatorShiftRight right{};
+        (void)right;
+    } catch (...) {}
+    try {
+        TrackedOperatorSubscript subscript{};
+        (void)subscript;
+    } catch (...) {}
+    try {
+        TrackedOperatorCall call{};
+        (void)call;
+    } catch (...) {}
+    TrackedOperatorLogical logical{};
+    TrackedOperatorExplicit explicit_call{};
+    (void)logical;
+    (void)explicit_call;
+}
+int tracked_operator_eh_case() {
+    int x;
+    try {
+        TrackedOperatorLiveCall value{};
+        x = 1;
+    } catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+void tracked_operator_comma_case() {
+    try {
+        TrackedOperatorCommaTermination value{};
+        (void)value;
+    } catch (...) {}
 }
 int tracked_pointer_write_through_case(bool flag) {
     int x, y;

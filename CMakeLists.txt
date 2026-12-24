@@ -61,6 +61,11 @@ if(SAFECPP_BUILD_CLANG_PLUGIN)
 endif()
 
 if(SAFECPP_BUILD_TESTS)
+    add_executable(test_safecpp_range_int tests/test_range_int.cc)
+    target_link_libraries(test_safecpp_range_int PRIVATE safecpp::headers)
+    target_compile_options(test_safecpp_range_int PRIVATE -fno-exceptions -fno-rtti)
+    add_test(NAME test_safecpp_range_int COMMAND test_safecpp_range_int)
+
     add_executable(test_safecpp_headers tests/test_safecpp_headers.cc)
     target_link_libraries(test_safecpp_headers PRIVATE safecpp::headers)
     target_compile_options(test_safecpp_headers PRIVATE
@@ -71,6 +76,7 @@ if(SAFECPP_BUILD_TESTS)
 
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         if(SAFECPP_BUILD_CLANG_PLUGIN)
+            include(tests/gates.cmake)
             foreach(suite IN ITEMS contract resource)
                 add_test(NAME test_safecpp_uaf_${suite}s
                     COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0 -Werror=thread-safety
@@ -92,6 +98,15 @@ if(SAFECPP_BUILD_TESTS)
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         if(SAFECPP_BUILD_CLANG_PLUGIN)
+            add_test(NAME test_gate_pairs COMMAND ${Python3_EXECUTABLE}
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gate_pairs.py"
+                "${_safecpp_clang}" $<TARGET_FILE:safecpp_clang_plugin>)
+            foreach(gate IN ITEMS functional_cast integer_step mixed_sign_compare numeric_storage
+                                  str_bound uaf_allocator uaf_cfg uaf_heap uaf_pointer)
+                add_test(NAME test_driver_${gate} COMMAND ${Python3_EXECUTABLE}
+                    "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_${gate}_gate.py"
+                    $<TARGET_FILE:safecpp_clang_plugin> --clang "${_safecpp_clang}")
+            endforeach()
             add_test(NAME test_safecpp_check_cli COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_check_cli.py
                 "${_safecpp_bin}/safecpp" check)
@@ -105,6 +120,11 @@ if(SAFECPP_BUILD_TESTS)
                 -p "test_tlc_runner.py"
         )
         if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+                add_test(NAME test_safecpp_range_int_loop COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/bench_range_int_loop.py
+                    --compiler ${CMAKE_CXX_COMPILER} --objcopy ${CMAKE_OBJCOPY})
+            endif()
             add_test(NAME test_safecpp_range_int_codegen
                 COMMAND ${Python3_EXECUTABLE}
                     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_range_int_codegen.py

@@ -923,6 +923,27 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             return expr;
         }
 
+        static const Expr* destination_aggregate(const Expr* expr) {
+            expr = unwrap_cleanups(expr);
+            if (!expr) return nullptr;
+            if (isa<InitListExpr>(expr) || isa<CXXParenListInitExpr>(expr)) return expr;
+            if (const auto* comma = dyn_cast<BinaryOperator>(expr);
+                comma && comma->getOpcode() == BO_Comma)
+                return destination_aggregate(comma->getRHS());
+            if (const auto* conditional = dyn_cast<ConditionalOperator>(expr)) {
+                if (const auto* result = destination_aggregate(conditional->getTrueExpr())) {
+                    return result;
+                } else {
+                    return destination_aggregate(conditional->getFalseExpr());
+                }
+            }
+            if (const auto* paren = dyn_cast<ParenExpr>(expr))
+                return destination_aggregate(paren->getSubExpr());
+            if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr))
+                return destination_aggregate(cast->getSubExpr());
+            return nullptr;
+        }
+
         void register_aggregate_expr(const Expr* expr, Path path, unsigned index,
                                      bool destination = true) {
             if (!expr) return;
@@ -938,6 +959,25 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             const bool list = destination &&
                               (isa<InitListExpr>(expr) || isa<CXXParenListInitExpr>(expr));
             if (!list) {
+                if (const auto* comma = dyn_cast<BinaryOperator>(expr);
+                    comma && comma->getOpcode() == BO_Comma) {
+                    register_aggregate_expr(comma->getLHS(), path, index, false);
+                    register_aggregate_expr(comma->getRHS(), path, index, destination);
+                    return;
+                }
+                if (isa<ParenExpr>(expr) || isa<ImplicitCastExpr>(expr) ||
+                    isa<ExplicitCastExpr>(expr)) {
+                    for (const auto* child : expr->children())
+                        if (const auto* child_expr = dyn_cast_or_null<Expr>(child))
+                            register_aggregate_expr(child_expr, path, index, destination);
+                    return;
+                }
+                if (const auto* conditional = dyn_cast<ConditionalOperator>(expr)) {
+                    register_aggregate_expr(conditional->getCond(), path, index, false);
+                    register_aggregate_expr(conditional->getTrueExpr(), path, index, destination);
+                    register_aggregate_expr(conditional->getFalseExpr(), path, index, destination);
+                    return;
+                }
                 for (const auto* child : expr->children()) {
                     const auto* child_expr = dyn_cast_or_null<Expr>(child);
                     if (!child_expr) continue;
@@ -1263,9 +1303,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         v && v->hasLocalStorage() && !v->isImplicit()) {
                         track(v, v->getType());
                         const auto* init = v->getInit();
-                        const auto* aggregate = unwrap_cleanups(init);
+                        const auto* aggregate = destination_aggregate(init);
                         const auto* record = v->getType()->getAsCXXRecordDecl();
-                        if (record && record->isAggregate()) {
+                        if (aggregate && record && record->isAggregate()) {
                             if (isa_and_nonnull<InitListExpr>(aggregate) ||
                                 isa_and_nonnull<CXXParenListInitExpr>(aggregate))
                                 register_aggregate_expr(init, {v, {}}, 0);
@@ -1278,8 +1318,18 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             if (!ref || !ref->getType()->isPointerType()) return;
             const auto* v = dyn_cast<VarDecl>(ref->getDecl());
             if (!v || !v->hasLocalStorage() || v->getType().isConstQualified()) return;
-            const auto parents = visitor.context.getParents(*ref);
-            const auto* cast = parents.size() == 1 ? parents[0].get<ImplicitCastExpr>() : nullptr;
+            const Expr* use = ref;
+            const ImplicitCastExpr* cast = nullptr;
+            for (;;) {
+                const auto parents = visitor.context.getParents(*use);
+                if (parents.size() != 1) break;
+                if (const auto* paren = parents[0].get<ParenExpr>()) {
+                    use = paren;
+                    continue;
+                }
+                cast = parents[0].get<ImplicitCastExpr>();
+                break;
+            }
             if (!cast || cast->getCastKind() != CK_LValueToRValue) unstable.insert(v);
         }
 
@@ -1294,9 +1344,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         const auto* initializer = item->getInitializer();
                         if (!initializer->isMemberInitializer()) continue;
                         const auto* expr = initializer->getInit();
-                        const auto* aggregate = unwrap_cleanups(expr);
-                        const auto* record = aggregate->getType().getNonReferenceType()
-                                                 ->getAsCXXRecordDecl();
+                        const auto* aggregate = destination_aggregate(expr);
+                        const auto* record = aggregate
+                                                 ? aggregate->getType().getNonReferenceType()
+                                                       ->getAsCXXRecordDecl()
+                                                 : nullptr;
                         if (record && record->isAggregate() &&
                             (isa<InitListExpr>(aggregate) || isa<CXXParenListInitExpr>(aggregate)))
                             register_aggregate_expr(expr, {fn, {initializer->getMember()}}, 0);

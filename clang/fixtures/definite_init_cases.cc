@@ -573,6 +573,42 @@ int ordinary_unrelated_temporary_reads_prior() {
     P p{1, (static_cast<void>(P{p.a, 2, 3}), 0), 0};
     return p.b;
 }
+int comma_aggregate_destination() {
+    P value = (0, P{1, value.a, 0});
+    return value.b;
+}
+struct CommaAggregateMember {
+    P value;
+    CommaAggregateMember() : value((0, P{1, value.a, 0})) {}
+};
+int comma_aggregate_member_destination() {
+    CommaAggregateMember value;
+    return value.value.b;
+}
+int parenthesized_pointer_alias() {
+    P s;
+    auto* p = &s;
+    (p)->a = 1;
+    return s.a;
+}
+P make_aggregate_for_default();
+int conditional_factory_aggregate_destination(bool flag) {
+    P p = flag ? make_aggregate_for_default() : P{1, p.a, 0};
+    return p.b;
+}
+int pointer_rebind_not_alias() {
+    P s, t;
+    auto* p = &s;
+    (p) = &t;
+    (p)->a = 1;
+    // expected-warning@+1 {{read before definite initialization of 's.a'}}
+    return s.a;
+}
+int unrelated_temporary_cast_forward() {
+    // expected-warning@+1 {{read before definite initialization of 'value.b'}}
+    P value = ((void)P{1, 2, 3}, P{value.b, 0, 0});
+    return value.a;
+}
 int ordinary_nested_ordered_aggregate_destination() {
     P p{1, p.a, p.b};
     return p.c;

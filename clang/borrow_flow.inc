@@ -213,7 +213,7 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
             auto type = field->getType();
             if (type->isReferenceType()) {
                 ViewPath reference_path;
-                if (const auto* root = view_location(init, reference_path, false)) {
+                if (const auto* root = view_location(init, reference_path)) {
                     ViewFact deferred;
                     deferred.references.emplace(root, std::move(reference_path));
                     result[ViewPath{field}].merge(deferred);
@@ -355,6 +355,7 @@ static bool view_var_has_local_owner(const VarDecl* var, const ViewPath& prefix,
                                      const CfgState& state,
                                      std::set<ViewLocation>& visiting) {
     if (!var) return false;
+    if (var->hasLocalStorage() && !var->getType()->isReferenceType()) return true;
     if (auto aliases = state.aliases.find(var); aliases != state.aliases.end())
         for (const auto& owner : aliases->second) {
             if (local_view_owner(owner))

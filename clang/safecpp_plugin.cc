@@ -6885,6 +6885,18 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                     return;
                 }
             }
+            const auto* location_expr = strip_wrappers(init);
+            if (isa_and_nonnull<MemberExpr>(location_expr)) {
+                ViewFact deferred;
+                for (const auto& [root, reference_path] : resolved_view_locations(init, state))
+                    deferred.references.emplace(root, reference_path);
+                if (!deferred.references.empty()) {
+                    ViewTree deferred_tree;
+                    deferred_tree[ViewPath{}].merge(deferred);
+                    state.views[var] = std::move(deferred_tree);
+                    return;
+                }
+            }
             std::set<const VarDecl*> ptr_targets = derive_ptr_ref_targets(init, state);
             if (!ptr_targets.empty()) {
                 state.dead_aliases.erase(var);

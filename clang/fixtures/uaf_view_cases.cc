@@ -419,6 +419,26 @@ char tracked_reference_field_assignment_alias(Store& a, Store& b) {
     // expected-warning@+1 {{after owning lease/slot}}
     return *p;
 }
+char tracked_reference_field_null_write(Store& a) {
+    const char* pointer = nullptr;
+    PointerReferenceField ref{pointer};
+    ref.value = a.data();
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *pointer;
+}
+char tracked_record_reference_alias(Store& a) {
+    Slice source{a.data(), 1};
+    struct LocalRecordReference {
+        Slice& value;
+    };
+    LocalRecordReference first{source};
+    Slice& alias = first.value;
+    LocalRecordReference second{alias};
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *second.value.data;
+}
 struct TrackedInheritedViewBase {
     const char* data;
 };

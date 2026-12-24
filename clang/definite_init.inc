@@ -529,6 +529,17 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 return cannot_complete_normally(unary->getSubExpr());
             if (const auto* deletion = dyn_cast<CXXDeleteExpr>(expr))
                 return cannot_complete_normally(deletion->getArgument());
+            if (const auto* allocation = dyn_cast<CXXNewExpr>(expr)) {
+                for (const auto* arg : allocation->placement_arguments())
+                    if (cannot_complete_normally(arg)) return true;
+                if (const auto size = allocation->getArraySize())
+                    if (cannot_complete_normally(*size)) return true;
+                if (const auto* alloc = allocation->getOperatorNew(); alloc && alloc->isNoReturn())
+                    return true;
+                const auto* init = allocation->getInitializer();
+                return init && !allocation->shouldNullCheckAllocation() &&
+                       cannot_complete_normally(init);
+            }
             if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
                 for (const auto* arg : ctor->arguments())
                     if (cannot_complete_normally(arg)) return true;
@@ -1326,14 +1337,23 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     return;
                 }
                 if (const auto* allocation = dyn_cast<CXXNewExpr>(current)) {
-                    for (const auto* arg : allocation->placement_arguments())
+                    for (const auto* arg : allocation->placement_arguments()) {
                         self(arg, state, true, self);
-                    if (const auto size = allocation->getArraySize())
+                        if (cannot_complete_normally(arg)) return;
+                    }
+                    if (const auto size = allocation->getArraySize()) {
                         self(*size, state, true, self);
+                        if (cannot_complete_normally(*size)) return;
+                    }
                     if (on_throw && potentially_throwing_new(allocation)) on_throw(state);
+                    if (const auto* alloc = allocation->getOperatorNew(); alloc && alloc->isNoReturn())
+                        return;
                     const auto before_initializer = state;
                     if (const auto* init = allocation->getInitializer()) {
                         self(init, state, true, self);
+                        if (!allocation->shouldNullCheckAllocation() &&
+                            cannot_complete_normally(init))
+                            return;
                         if (allocation->shouldNullCheckAllocation()) state &= before_initializer;
                     }
                     return;

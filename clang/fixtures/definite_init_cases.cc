@@ -2698,6 +2698,85 @@ int new_dmi_noexcept_test() {
     catch (...) {}
     return x;
 }
+struct NewDmiInitializerThrowHolder {
+    int* first = new int((throw 1, 0));
+    int second = later;
+    int later = 1;
+};
+int new_dmi_initializer_throw_test() {
+    try { NewDmiInitializerThrowHolder value{}; }
+    catch (...) { return 1; }
+    return 1;
+}
+struct NullableNewInitializerThrowObject {
+    static void* operator new(__SIZE_TYPE__) noexcept;
+    NullableNewInitializerThrowObject(int);
+};
+struct NullableNewInitializerThrowHolder {
+    int first = (new NullableNewInitializerThrowObject((throw 1, 0)), 0);
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int second = later;
+    int later = 1;
+};
+int nullable_new_initializer_throw_test() {
+    NullableNewInitializerThrowHolder value{};
+    return value.later;
+}
+struct NewDmiBoundThrowHolder {
+    int* first = new int[(throw 1, 1)]{later};
+    int second = later;
+    int later = 1;
+};
+int new_dmi_bound_throw_test() {
+    try { NewDmiBoundThrowHolder value{}; }
+    catch (...) { return 1; }
+    return 1;
+}
+struct PlacementThrowNewObject {
+    static void* operator new(__SIZE_TYPE__, int);
+    PlacementThrowNewObject(int) noexcept;
+};
+struct NewDmiPlacementThrowHolder {
+    int* first = (int*)new ((throw 1, 0)) PlacementThrowNewObject(later);
+    int second = later;
+    int later = 1;
+};
+int new_dmi_placement_throw_test() {
+    try { NewDmiPlacementThrowHolder value{}; }
+    catch (...) { return 1; }
+    return 1;
+}
+struct NoreturnNewDmiObject {
+    [[noreturn]] static void* operator new(__SIZE_TYPE__);
+    NoreturnNewDmiObject(int) noexcept;
+};
+struct NewDmiNoreturnAllocatorHolder {
+    NoreturnNewDmiObject* first = new NoreturnNewDmiObject(later);
+    int second = later;
+    int later = 1;
+};
+int new_dmi_noreturn_allocator_test() {
+    int x;
+    try { NewDmiNoreturnAllocatorHolder value{}; x = 1; }
+    catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+struct NoreturnNoexceptNewDmiObject {
+    [[noreturn]] static void* operator new(__SIZE_TYPE__) noexcept;
+    NoreturnNoexceptNewDmiObject(int) noexcept;
+};
+struct NewDmiNoreturnNoexceptHolder {
+    NoreturnNoexceptNewDmiObject* first = new NoreturnNoexceptNewDmiObject(later);
+    int second = later;
+    int later = 1;
+};
+int new_dmi_noreturn_noexcept_control() {
+    int x;
+    try { NewDmiNoreturnNoexceptHolder value{}; x = 1; }
+    catch (...) {}
+    return x;
+}
 int conditional_deref_scalar(bool b) {
     int first, second;
     auto* p = &first;

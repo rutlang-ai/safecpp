@@ -669,6 +669,50 @@ int parenthesized_aggregate_forward_read() {
     ParenthesizedAggregate value(value.b, 1);
     return value.a;
 }
+struct NoexceptDefaultMember {
+    bool first = noexcept(later + 1);
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int second = later;
+    int later = 2;
+};
+int noexcept_default_member_control() {
+    NoexceptDefaultMember value{};
+    return value.first;
+}
+struct AddressDefaultMember {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int* first = &*later;
+    int* later = nullptr;
+};
+int address_default_member_read() {
+    AddressDefaultMember value{};
+    return *value.first;
+}
+struct AddressBindingDefaultMember {
+    int** first = &later;
+    int* later = nullptr;
+};
+int address_default_member_control() {
+    AddressBindingDefaultMember value{};
+    return **value.first;
+}
+struct StructuredBindingPair {
+    int x;
+    int y;
+};
+int structured_binding_read() {
+    StructuredBindingPair pair;
+    auto& [x, y] = pair;
+    // expected-warning@+1 {{read before definite initialization of 'pair.x'}}
+    return x;
+}
+int structured_binding_write_sibling() {
+    StructuredBindingPair pair;
+    auto& [x, y] = pair;
+    x = 1;
+    // expected-warning@+1 {{read before definite initialization of 'pair.y'}}
+    return y;
+}
 struct TemporaryThrowingDestructor {
     TemporaryThrowingDestructor() noexcept = default;
     ~TemporaryThrowingDestructor() noexcept(false) { throw 1; }

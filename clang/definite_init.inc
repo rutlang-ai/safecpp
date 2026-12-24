@@ -111,6 +111,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             if (const auto* cast = dyn_cast<ExplicitCastExpr>(e);
                 cast && cast->getCastKind() == CK_NoOp)
                 return location(cast->getSubExpr(), depth + 1);
+            if (const auto* ref = dyn_cast<DeclRefExpr>(e))
+                if (const auto* binding = dyn_cast<BindingDecl>(ref->getDecl());
+                    binding && binding->getBinding())
+                    return location(binding->getBinding(), depth + 1);
             if (const auto* v = variable(e)) {
                 if (v->getType()->isReferenceType() && v->hasLocalStorage())
                     return location(v->getInit(), depth + 1);
@@ -310,11 +314,19 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     return;
                 }
                 current = current->IgnoreParenImpCasts();
+                if (isa<CXXNoexceptExpr>(current)) return;
                 if (const auto* trait = dyn_cast<UnaryExprOrTypeTraitExpr>(current);
                     trait && trait->getKind() == UETT_SizeOf)
                     return;
                 if (const auto* unary = dyn_cast<UnaryOperator>(current)) {
-                    if (unary->getOpcode() == UO_AddrOf) return;
+                    if (unary->getOpcode() == UO_AddrOf) {
+                        self(unary->getSubExpr(), state, false, self);
+                        return;
+                    }
+                    if (unary->getOpcode() == UO_Deref) {
+                        self(unary->getSubExpr(), state, true, self);
+                        return;
+                    }
                     if (unary->isIncrementDecrementOp()) {
                         auto path = contextualize(unary->getSubExpr());
                         if (path.root) read_path(state, path, unary->getSubExpr(), diagnose);

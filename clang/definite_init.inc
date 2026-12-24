@@ -165,6 +165,31 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             }
         }
 
+        void write_lvalue(llvm::BitVector& facts, const Expr* expr) const {
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* conditional = dyn_cast<ConditionalOperator>(expr)) {
+                bool condition;
+                if (conditional->getCond()->EvaluateAsBooleanCondition(condition, visitor.context)) {
+                    write_lvalue(facts, condition ? conditional->getTrueExpr()
+                                                   : conditional->getFalseExpr());
+                } else {
+                    auto on_true = facts;
+                    auto on_false = facts;
+                    write_lvalue(on_true, conditional->getTrueExpr());
+                    write_lvalue(on_false, conditional->getFalseExpr());
+                    on_true &= on_false;
+                    facts = std::move(on_true);
+                }
+                return;
+            }
+            if (const auto* comma = dyn_cast<BinaryOperator>(expr);
+                comma && comma->getOpcode() == BO_Comma) {
+                write_lvalue(facts, comma->getRHS());
+                return;
+            }
+            write(facts, location(expr));
+        }
+
         void read_path(const llvm::BitVector& facts, Path path, const Expr* expr, bool diagnose) {
             if (!diagnose) return;
             auto [begin, end] = slots.lookup(path.root);
@@ -417,6 +442,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 if (const auto* cast = dyn_cast<ImplicitCastExpr>(current)) {
                     self(cast->getSubExpr(), state,
                          need_value || cast->getCastKind() == CK_LValueToRValue, self);
+                    return;
+                }
+                if (const auto* cast = dyn_cast<ExplicitCastExpr>(current)) {
+                    self(cast->getSubExpr(), state, need_value, self);
                     return;
                 }
                 current = current->IgnoreParenImpCasts();
@@ -732,11 +761,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 } else if (const auto* op = dyn_cast<BinaryOperator>(stmt)) {
                     if (!op->isAssignmentOp()) continue;
                     if (op->isCompoundAssignmentOp()) read(facts, op->getLHS(), diagnose);
-                    write(facts, location(op->getLHS()));
+                    write_lvalue(facts, op->getLHS());
                 } else if (const auto* op = dyn_cast<UnaryOperator>(stmt)) {
                     if (!op->isIncrementDecrementOp()) continue;
                     read(facts, op->getSubExpr(), diagnose);
-                    write(facts, location(op->getSubExpr()));
+                    write_lvalue(facts, op->getSubExpr());
                 } else if (const auto* ctor = dyn_cast<CXXConstructExpr>(stmt)) {
                     const auto* c = ctor->getConstructor();
                     if (c->isCopyOrMoveConstructor() && c->isDefaulted() && ctor->getNumArgs())

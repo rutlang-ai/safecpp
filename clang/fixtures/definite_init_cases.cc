@@ -307,6 +307,28 @@ struct ConstructorCallNoInit {
     ConstructorCallNoInit() { may_throw(); }
 };
 
+struct ConditionalConstructorWrite {
+    int value;
+    ConditionalConstructorWrite() { (true ? value : value) = 1; }
+};
+struct DynamicSameConstructorWrite {
+    int value;
+    DynamicSameConstructorWrite(bool flag) { (flag ? value : value) = 1; }
+};
+struct DynamicDistinctConstructorWrite {
+    int first;
+    int second;
+    // expected-warning@+2 {{constructor may leave field 'this.first' uninitialized}}
+    // expected-warning@+1 {{constructor may leave field 'this.second' uninitialized}}
+    DynamicDistinctConstructorWrite(bool flag) { (flag ? first : second) = 1; }
+};
+int conditional_constructor_writes(bool flag) {
+    ConditionalConstructorWrite a;
+    DynamicSameConstructorWrite b(flag);
+    DynamicDistinctConstructorWrite c(flag);
+    return a.value + b.value + c.first + c.second;
+}
+
 struct ConditionalCopySource {
     int value;
 };
@@ -848,6 +870,17 @@ struct ConditionalAssignmentTargetDefault {
     int later = 2;
     int other = 3;
 };
+
+struct ExplicitReferenceCastDefault {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = static_cast<int&>(later);
+    int later = 1;
+};
+int explicit_reference_cast_default() {
+    ExplicitReferenceCastDefault value{};
+    return value.first;
+}
+
 int conditional_assignment_target_default() {
     ConditionalAssignmentTargetDefault value{};
     return value.first;

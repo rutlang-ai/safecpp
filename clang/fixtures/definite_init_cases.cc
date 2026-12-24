@@ -564,6 +564,40 @@ struct P {
     int b;
     int c;
 };
+int conditional_arrow_member_projection(bool flag) {
+    P first, second;
+    auto* first_ptr = &first;
+    auto* second_ptr = &second;
+    // expected-warning@+2 {{read before definite initialization of 'first.a'}}
+    // expected-warning@+1 {{read before definite initialization of 'second.a'}}
+    return flag ? first_ptr->a : second_ptr->a;
+}
+int conditional_arrow_member_projection_initialized(bool flag) {
+    P first{1, 2, 3}, second{4, 5, 6};
+    auto* first_ptr = &first;
+    auto* second_ptr = &second;
+    return flag ? first_ptr->a : second_ptr->a;
+}
+struct ArrowNestedProjection {
+    NestedProjectionPair inner;
+};
+int conditional_arrow_nested_projection(bool flag) {
+    ArrowNestedProjection first, second;
+    auto* first_ptr = &first;
+    auto* second_ptr = &second;
+    // expected-warning@+2 {{read before definite initialization of 'first.inner.inner.a'}}
+    // expected-warning@+1 {{read before definite initialization of 'second.inner.inner.a'}}
+    return flag ? first_ptr->inner.inner.a : second_ptr->inner.inner.a;
+}
+int conditional_arrow_defaulted_copy(bool flag) {
+    ArrowNestedProjection first, second;
+    auto* first_ptr = &first;
+    auto* second_ptr = &second;
+    // expected-warning@+2 {{read before definite initialization of 'first.inner.inner.a'}}
+    // expected-warning@+1 {{read before definite initialization of 'second.inner.inner.a'}}
+    Pair result = flag ? first_ptr->inner.inner : second_ptr->inner.inner;
+    return result.a;
+}
 int ordinary_temporary_aggregate_destination() {
     // expected-warning@+1 {{read before definite initialization of 'p.b'}}
     P p{(static_cast<void>(P{1, 2, 3}), p.b), 0, 0};

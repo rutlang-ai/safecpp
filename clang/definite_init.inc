@@ -1299,6 +1299,11 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             }
             if (const auto* member = dyn_cast<MemberExpr>(expr)) {
                 if (const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl())) {
+                    if (member->isArrow()) {
+                        if (arm)
+                            branch_reads[expr] = {suffix.begin(), suffix.end()};
+                        return;
+                    }
                     llvm::SmallVector<const FieldDecl*, 4> next(suffix.begin(), suffix.end());
                     next.insert(next.begin(), field);
                     collect_read(member->getBase(), arm, next);
@@ -1333,6 +1338,12 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 collect_copy_read(materialized->getSubExpr(), move, assignment, arm, suffix);
             } else if (const auto* member = dyn_cast<MemberExpr>(expr)) {
                 if (const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl())) {
+                    if (member->isArrow()) {
+                        if (arm)
+                            copy_branch_reads[expr] = {move, assignment,
+                                                       llvm::SmallVector<const FieldDecl*, 4>(suffix)};
+                        return;
+                    }
                     llvm::SmallVector<const FieldDecl*, 4> next(suffix.begin(), suffix.end());
                     next.insert(next.begin(), field);
                     collect_copy_read(member->getBase(), move, assignment, arm, next);

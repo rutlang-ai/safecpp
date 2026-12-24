@@ -3337,6 +3337,72 @@ void tracked_terminating_member_cases() {
     } catch (...) {}
     TrackedLiveMember value{};
 }
+struct TrackedGNUCopyI {
+    int x;
+    explicit operator bool() const { return false; }
+};
+struct TrackedGNUCopySource {
+    TrackedGNUCopyI a{};
+    // expected-warning@+1 {{read before definite initialization of 'value.b.x'}}
+    TrackedGNUCopyI out = a ?: b;
+    TrackedGNUCopyI b;
+};
+struct TrackedGNUCopyInitialized {
+    TrackedGNUCopyI a{}, b{};
+    TrackedGNUCopyI out = a ?: b;
+};
+struct TrackedGNUAssignDeadTrue {
+    bool flag;
+    int first = ((flag ? (throw 1, later) : later) = 1);
+    int second = later;
+    int later;
+};
+struct TrackedGNUAssignDeadFalse {
+    bool flag;
+    int first = ((flag ? later : (throw 1, later)) = 1);
+    int second = later;
+    int later;
+};
+struct TrackedGNUAssignDistinct {
+    bool flag;
+    int first = ((flag ? other : later) = 1);
+    // expected-warning@+1 {{read before definite initialization of 'value2.later'}}
+    int second = later;
+    int later, other;
+};
+void tracked_gnu_copy_assignment_cases(bool flag) {
+    TrackedGNUCopySource value{};
+    TrackedGNUCopyInitialized initialized{};
+    try { TrackedGNUAssignDeadTrue dead_true{flag}; } catch (...) {}
+    try { TrackedGNUAssignDeadFalse dead_false{flag}; } catch (...) {}
+    TrackedGNUAssignDistinct value2{flag};
+}
+struct TrackedPendingDeadArm {
+    bool flag;
+    int first = ((flag ? (DtorTemporaryTest{}, tracked_pointer_cleanup_stop(), later)
+                       : later) = 1);
+    int second = later;
+    int later;
+};
+struct TrackedPendingBothDead {
+    bool flag;
+    int first = ((flag ? (DtorTemporaryTest{}, tracked_pointer_cleanup_stop(), later)
+                       : (tracked_pointer_cleanup_stop(), later)) = 1);
+    int second = later;
+    int later;
+};
+void tracked_pending_assignment_cases(bool flag) {
+    try { TrackedPendingDeadArm value{flag}; } catch (...) {}
+    try { TrackedPendingBothDead value{flag}; } catch (...) {}
+}
+int tracked_pending_assignment_handler(bool flag) {
+    int x;
+    try {
+        TrackedPendingDeadArm value{flag};
+        x = 1;
+    } catch (...) {}
+    return x;
+}
 void tracked_pointer_dmi_cases() {
     TrackedPointerDmiDirect direct{};
     TrackedPointerDmiNegative negative{};

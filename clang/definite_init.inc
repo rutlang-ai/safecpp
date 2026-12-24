@@ -227,8 +227,19 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     auto on_false = facts;
                     visit_lvalue_targets(on_true, conditional->getTrueExpr(), leaf);
                     visit_lvalue_targets(on_false, conditional->getFalseExpr(), leaf);
-                    on_true &= on_false;
-                    facts = std::move(on_true);
+                    const bool true_terminates =
+                        cannot_complete_normally(conditional->getTrueExpr());
+                    const bool false_terminates =
+                        cannot_complete_normally(conditional->getFalseExpr());
+                    if (true_terminates && false_terminates) return;
+                    if (true_terminates)
+                        facts = std::move(on_false);
+                    else if (false_terminates)
+                        facts = std::move(on_true);
+                    else {
+                        on_true &= on_false;
+                        facts = std::move(on_true);
+                    }
                 }
                 return;
             }
@@ -245,13 +256,18 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     auto on_false = facts;
                     visit_lvalue_targets(on_true, conditional->getCommon(), leaf);
                     visit_lvalue_targets(on_false, conditional->getFalseExpr(), leaf);
-                    on_true &= on_false;
-                    facts = std::move(on_true);
+                    if (cannot_complete_normally(conditional->getFalseExpr()))
+                        facts = std::move(on_true);
+                    else {
+                        on_true &= on_false;
+                        facts = std::move(on_true);
+                    }
                 }
                 return;
             }
             if (const auto* comma = dyn_cast<BinaryOperator>(expr);
                 comma && comma->getOpcode() == BO_Comma) {
+                if (cannot_complete_normally(comma->getLHS())) return;
                 visit_lvalue_targets(facts, comma->getRHS(), leaf);
                 return;
             }
@@ -270,6 +286,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             }
             if (const auto* comma = dyn_cast<BinaryOperator>(expr);
                 comma && comma->getOpcode() == BO_Comma) {
+                if (cannot_complete_normally(comma->getLHS())) return;
                 visit_projected_lvalue_targets_impl(facts, comma->getRHS(), suffix, leaf);
                 return;
             }
@@ -302,8 +319,19 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                                         leaf);
                     visit_projected_lvalue_targets_impl(on_false, conditional->getFalseExpr(), suffix,
                                                         leaf);
-                    on_true &= on_false;
-                    facts = std::move(on_true);
+                    const bool true_terminates =
+                        cannot_complete_normally(conditional->getTrueExpr());
+                    const bool false_terminates =
+                        cannot_complete_normally(conditional->getFalseExpr());
+                    if (true_terminates && false_terminates) return;
+                    if (true_terminates)
+                        facts = std::move(on_false);
+                    else if (false_terminates)
+                        facts = std::move(on_true);
+                    else {
+                        on_true &= on_false;
+                        facts = std::move(on_true);
+                    }
                 }
                 return;
             }
@@ -321,8 +349,12 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                                         leaf);
                     visit_projected_lvalue_targets_impl(on_false, conditional->getFalseExpr(), suffix,
                                                         leaf);
-                    on_true &= on_false;
-                    facts = std::move(on_true);
+                    if (cannot_complete_normally(conditional->getFalseExpr()))
+                        facts = std::move(on_true);
+                    else {
+                        on_true &= on_false;
+                        facts = std::move(on_true);
+                    }
                 }
                 return;
             }
@@ -835,23 +867,47 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return;
                     }
                     if (const auto* conditional = dyn_cast<ConditionalOperator>(target)) {
+                        const bool pending_before = pending_temporary_cleanup;
                         self(conditional->getCond(), facts, true, self);
                         if (cannot_complete_normally(conditional->getCond())) return;
+                        const bool pending_condition = pending_temporary_cleanup;
                         bool condition;
                         if (conditional->getCond()->EvaluateAsBooleanCondition(condition,
                                                                               visitor.context)) {
+                            pending_temporary_cleanup = pending_condition;
                             recurse(condition ? conditional->getTrueExpr()
                                               : conditional->getFalseExpr(), facts,
                                      read_before_write, suffix, leaf, recurse);
                         } else {
                             auto on_true = facts;
                             auto on_false = facts;
+                            pending_temporary_cleanup = pending_condition;
                             recurse(conditional->getTrueExpr(), on_true, read_before_write, suffix,
                                     leaf, recurse);
+                            const bool pending_true = pending_temporary_cleanup;
+                            pending_temporary_cleanup = pending_condition;
                             recurse(conditional->getFalseExpr(), on_false, read_before_write,
                                     suffix, leaf, recurse);
-                            on_true &= on_false;
-                            facts = std::move(on_true);
+                            const bool pending_false = pending_temporary_cleanup;
+                            const bool true_terminates =
+                                cannot_complete_normally(conditional->getTrueExpr());
+                            const bool false_terminates =
+                                cannot_complete_normally(conditional->getFalseExpr());
+                            if (true_terminates && false_terminates) {
+                                pending_temporary_cleanup = pending_before;
+                                return;
+                            }
+                            if (true_terminates) {
+                                facts = std::move(on_false);
+                                pending_temporary_cleanup = pending_false;
+                            } else if (false_terminates) {
+                                facts = std::move(on_true);
+                                pending_temporary_cleanup = pending_true;
+                            } else {
+                                on_true &= on_false;
+                                facts = std::move(on_true);
+                                pending_temporary_cleanup = pending_true || pending_false;
+                            }
                         }
                         return;
                     }
@@ -897,6 +953,13 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                             bool assignment, llvm::ArrayRef<const FieldDecl*> suffix,
                                             auto&& recurse) -> void {
                     source = source->IgnoreParenImpCasts();
+                    auto emit_copy = [&](llvm::BitVector& facts, const Expr* value) {
+                        auto path = contextualize(value, suffix);
+                        if (path.root)
+                            read_defaulted_copy_path(facts, path, value,
+                                                     value->getType().getNonReferenceType(), diagnose,
+                                                     move, assignment);
+                    };
                     if (const auto* cast = dyn_cast<ImplicitCastExpr>(source)) {
                         recurse(cast->getSubExpr(), target, move, assignment, suffix, recurse);
                         return;
@@ -994,6 +1057,41 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         }
                         return;
                     }
+                    if (const auto* conditional = dyn_cast<BinaryConditionalOperator>(source)) {
+                        self(conditional->getCommon(), target, true, self);
+                        if (cannot_complete_normally(conditional->getCommon())) return;
+                        const bool pending_common = pending_temporary_cleanup;
+                        bool condition;
+                        if (conditional->getCommon()->EvaluateAsBooleanCondition(condition,
+                                                                                 visitor.context)) {
+                            if (condition) {
+                                emit_copy(target, conditional->getCommon());
+                            } else {
+                                pending_temporary_cleanup = pending_common;
+                                recurse(conditional->getFalseExpr(), target, move, assignment,
+                                         suffix, recurse);
+                            }
+                        } else {
+                            auto on_true = target;
+                            auto on_false = target;
+                            pending_temporary_cleanup = pending_common;
+                            emit_copy(on_true, conditional->getCommon());
+                            const bool pending_true = pending_temporary_cleanup;
+                            pending_temporary_cleanup = pending_common;
+                            recurse(conditional->getFalseExpr(), on_false, move, assignment,
+                                     suffix, recurse);
+                            const bool pending_false = pending_temporary_cleanup;
+                            if (cannot_complete_normally(conditional->getFalseExpr())) {
+                                target = std::move(on_true);
+                                pending_temporary_cleanup = pending_true;
+                            } else {
+                                on_true &= on_false;
+                                target = std::move(on_true);
+                                pending_temporary_cleanup = pending_true || pending_false;
+                            }
+                        }
+                        return;
+                    }
                     if (const auto* choose = dyn_cast<ChooseExpr>(source);
                         choose && !choose->isConditionDependent()) {
                         recurse(choose->getChosenSubExpr(), target, move, assignment, suffix,
@@ -1001,12 +1099,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return;
                     }
                     self(source, target, false, self);
-                    auto path = contextualize(source, suffix);
-                    if (path.root) {
-                        read_defaulted_copy_path(target, path, source,
-                                                 source->getType().getNonReferenceType(), diagnose,
-                                                 move, assignment);
-                    }
+                    emit_copy(target, source);
                 };
                 auto eval_member_projection = [&](const Expr* target, llvm::BitVector& target_facts,
                                                   llvm::ArrayRef<const FieldDecl*> suffix,

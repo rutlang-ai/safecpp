@@ -516,6 +516,55 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                                  source->getType().getNonReferenceType(), diagnose,
                                                  move, assignment);
                 };
+                auto eval_member_projection = [&](const Expr* target, llvm::BitVector& target_facts,
+                                                  llvm::ArrayRef<const FieldDecl*> suffix,
+                                                  auto&& recurse) -> void {
+                    target = target->IgnoreParenImpCasts();
+                    if (const auto* cast = dyn_cast<ExplicitCastExpr>(target);
+                        cast && cast->getCastKind() == CK_NoOp) {
+                        recurse(cast->getSubExpr(), target_facts, suffix, recurse);
+                        return;
+                    }
+                    if (const auto* comma = dyn_cast<BinaryOperator>(target);
+                        comma && comma->getOpcode() == BO_Comma) {
+                        self(comma->getLHS(), target_facts, false, self);
+                        recurse(comma->getRHS(), target_facts, suffix, recurse);
+                        return;
+                    }
+                    if (const auto* conditional = dyn_cast<ConditionalOperator>(target)) {
+                        self(conditional->getCond(), target_facts, true, self);
+                        bool condition;
+                        if (conditional->getCond()->EvaluateAsBooleanCondition(condition,
+                                                                              visitor.context)) {
+                            recurse(condition ? conditional->getTrueExpr()
+                                              : conditional->getFalseExpr(),
+                                     target_facts, suffix, recurse);
+                        } else {
+                            auto on_true = target_facts;
+                            auto on_false = target_facts;
+                            recurse(conditional->getTrueExpr(), on_true, suffix, recurse);
+                            recurse(conditional->getFalseExpr(), on_false, suffix, recurse);
+                            on_true &= on_false;
+                            target_facts = std::move(on_true);
+                        }
+                        return;
+                    }
+                    if (const auto* member = dyn_cast<MemberExpr>(target);
+                        member && !member->isArrow()) {
+                        if (const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl())) {
+                            llvm::SmallVector<const FieldDecl*, 4> next(suffix.begin(), suffix.end());
+                            next.insert(next.begin(), field);
+                            recurse(member->getBase(), target_facts, next, recurse);
+                            return;
+                        }
+                    }
+                    self(target, target_facts, false, self);
+                    auto path = contextualize(target);
+                    if (path.root) {
+                        path.fields.append(suffix.begin(), suffix.end());
+                        read_path(target_facts, path, target, diagnose);
+                    }
+                };
                 if (const auto* cast = dyn_cast<ImplicitCastExpr>(current)) {
                     self(cast->getSubExpr(), state,
                          need_value || cast->getCastKind() == CK_LValueToRValue, self);
@@ -528,7 +577,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 current = current->IgnoreParenImpCasts();
                 if (isa<CXXNoexceptExpr>(current)) return;
                 if (const auto* trait = dyn_cast<UnaryExprOrTypeTraitExpr>(current);
-                    trait && trait->getKind() == UETT_SizeOf)
+                    trait && (trait->getKind() == UETT_SizeOf || trait->getKind() == UETT_AlignOf ||
+                              trait->getKind() == UETT_PreferredAlignOf))
                     return;
                 if (const auto* typeid_expr = dyn_cast<CXXTypeidExpr>(current);
                     typeid_expr && !typeid_expr->isTypeOperand() &&
@@ -694,9 +744,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     }
                 }
                 if (const auto* member = dyn_cast<MemberExpr>(current); need_value && member) {
-                    self(member->getBase(), state, member->isArrow(), self);
-                    auto path = contextualize(member);
-                    if (path.root) read_path(state, path, member, diagnose);
+                    eval_member_projection(member, state, {}, eval_member_projection);
                     return;
                 }
                 if (const auto* ctor = dyn_cast<CXXConstructExpr>(current)) {

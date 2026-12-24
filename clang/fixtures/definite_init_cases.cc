@@ -481,6 +481,51 @@ int overflow_default_member_projection() {
     OverflowDefaultMember value{};
     return value.first;
 }
+struct ConditionalProjectionDefaultMember {
+    // expected-warning@+1 {{read before definite initialization of 'value.a.a'}}
+    int first = (true ? a : b).a;
+    Pair a;
+    Pair b;
+};
+int conditional_projection_default_member() {
+    ConditionalProjectionDefaultMember value{};
+    return value.first;
+}
+struct ConditionalProjectionDefaultMemberInitialized {
+    int a = 1;
+    int b = 2;
+    int first = (true ? a : b);
+};
+int conditional_projection_default_member_initialized() {
+    ConditionalProjectionDefaultMemberInitialized value{};
+    return value.first;
+}
+struct AlignmentDefaultMember {
+    // expected-warning@+1 {{'alignof' applied to an expression is a GNU extension}}
+    unsigned long first = alignof(later + 1);
+    int later = 1;
+};
+int alignment_default_member() {
+    AlignmentDefaultMember value{};
+    return value.first;
+}
+struct PreferredAlignmentDefaultMember {
+    unsigned long first = __alignof__(later + 1);
+    int later = 1;
+};
+int preferred_alignment_default_member() {
+    PreferredAlignmentDefaultMember value{};
+    return value.first;
+}
+struct AlignmentAssignmentDefaultMember {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = (__alignof__(later = 1), later);
+    int later;
+};
+int alignment_assignment_default_member() {
+    AlignmentAssignmentDefaultMember value{};
+    return value.first;
+}
 int forward_overflow(int* output) {
     return __builtin_add_overflow(1, 2, output);
 }

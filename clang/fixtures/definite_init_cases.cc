@@ -3745,6 +3745,32 @@ struct TrackedDeleteArrayDynamic {
     int second = later;
     int later;
 };
+struct TrackedOverloadedBox {
+    TrackedOverloadedBox& operator=(int);
+    TrackedOverloadedBox& operator+=(int);
+};
+TrackedOverloadedBox& tracked_choose_box(int);
+struct TrackedOverloadedAssignment {
+    int first = (tracked_choose_box(later) = (later = 1), 0);
+    int later;
+};
+struct TrackedOverloadedCompound {
+    int first = (tracked_choose_box(later) += (later = 1), 0);
+    int later;
+};
+struct TrackedOverloadedExplicit {
+    // expected-warning@+1 {{read before definite initialization of 'explicit_call.later'}}
+    int first = (tracked_choose_box(later).operator=(later = 1), 0);
+    int later;
+};
+struct TrackedOverloadedTerminating {
+    int first = (tracked_choose_box(later) = (throw 1, 0), 0);
+    int later;
+};
+TrackedOverloadedBox& tracked_choose_box_noexcept(int) noexcept;
+struct TrackedOverloadedHandler {
+    int first = (tracked_choose_box_noexcept(1) = 1, 0);
+};
 struct TrackedNestedThrowDestructor {
     [[noreturn]] ~TrackedNestedThrowDestructor() noexcept(false);
 };
@@ -4008,6 +4034,119 @@ void tracked_delete_array_dynamic_case(unsigned count) {
         (void)value;
     } catch (...) {}
 }
+int tracked_address_conditional_case(bool flag) {
+    int x, y = 0;
+    auto* const pointer = &(flag ? x : y);
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return *pointer;
+}
+int tracked_address_initialized_between_case(bool flag) {
+    int x, y = 0;
+    auto* const pointer = &(flag ? x : y);
+    x = 1;
+    return *pointer;
+}
+struct TrackedAddressRecord {
+    int value;
+};
+int tracked_address_field_case(bool flag) {
+    TrackedAddressRecord x, y{};
+    auto* const pointer = &(flag ? x : y);
+    // expected-warning@+1 {{read before definite initialization of 'x.value'}}
+    return pointer->value;
+}
+void tracked_overloaded_assignment_cases() {
+    TrackedOverloadedAssignment assignment{};
+    TrackedOverloadedCompound compound{};
+    TrackedOverloadedExplicit explicit_call{};
+    try {
+        TrackedOverloadedTerminating terminating{};
+        (void)terminating;
+    } catch (...) {}
+    (void)assignment;
+    (void)compound;
+    (void)explicit_call;
+}
+int tracked_overloaded_handler_case() {
+    int x;
+    try {
+        TrackedOverloadedHandler value{};
+        x = 1;
+    } catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+int tracked_pointer_write_through_case(bool flag) {
+    int x, y;
+    auto* const pointer = &(flag ? x : y);
+    *pointer = 1;
+    return *pointer;
+}
+int tracked_pointer_distinct_write_case(bool flag) {
+    int x, y;
+    auto* const pointer = &(flag ? x : y);
+    *pointer = 1;
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+namespace tracked_conditional_pointer_review {
+int one_branch(bool b, bool c) {
+    int x, y = 0;
+    auto* const pointer = &(b ? x : y);
+    if (c) *pointer = 1;
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return *pointer;
+}
+int read_before_write(bool b) {
+    int x, y = 0;
+    auto* const pointer = &(b ? x : y);
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    int value = *pointer;
+    *pointer = 1;
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return value + x;
+}
+int both_branches(bool b, bool c) {
+    int x, y = 0;
+    auto* const pointer = &(b ? x : y);
+    if (c) *pointer = 1;
+    else *pointer = 2;
+    return *pointer;
+}
+int rebound(bool b) {
+    int x, y = 0;
+    auto* pointer = &(b ? x : y);
+    pointer = &y;
+    return *pointer;
+}
+struct Pair { int x, y; };
+Pair whole_write(bool b) {
+    Pair x, y;
+    auto* const pointer = &(b ? x : y);
+    *pointer = Pair{};
+    return *pointer;
+}
+int projected_write(bool b) {
+    Pair x, y;
+    auto* const pointer = &(b ? x : y);
+    pointer->x = 1;
+    return (*pointer).x;
+}
+int sibling_read(bool b) {
+    Pair x, y;
+    auto* const pointer = &(b ? x : y);
+    pointer->x = 1;
+    // expected-warning@+1 {{read before definite initialization of 'x.y'}}
+    return pointer->y;
+}
+int direct_read(bool b) {
+    Pair x, y;
+    auto* const pointer = &(b ? x : y);
+    pointer->x = 1;
+    // expected-warning@+1 {{read before definite initialization of 'x.x'}}
+    return x.x;
+}
+} // namespace tracked_conditional_pointer_review
 int tracked_nested_throw_handler() {
     int x;
     try {

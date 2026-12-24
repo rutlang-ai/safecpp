@@ -50,6 +50,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         llvm::DenseSet<const Stmt*> diagnosed;
         llvm::DenseMap<const Expr*, llvm::SmallVector<const FieldDecl*, 4>> branch_reads;
         llvm::SmallPtrSet<const Expr*, 32> pointer_read_arms;
+        llvm::DenseMap<const ValueDecl*, std::pair<unsigned, unsigned>>
+            conditional_pointer_indices;
 
         const Expr* normalize_pointer_arm(const Expr* expr) const {
             expr = expr ? expr->IgnoreParenImpCasts() : nullptr;
@@ -401,7 +403,18 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             visit_projected_lvalue_targets_impl(facts, expr, {}, callback);
         }
 
-        void write_lvalue(llvm::BitVector& facts, const Expr* expr) const {
+        void write_lvalue(llvm::BitVector& facts, const Expr* expr) {
+            if (visit_addressed_read(
+                    facts, expr,
+                    [&](const ValueDecl* pointer, const Path&, const Path& relative, const Expr*) {
+                        const auto pointer_fact = conditional_pointer_indices.find(pointer);
+                        if (pointer_fact != conditional_pointer_indices.end())
+                            for (unsigned i = pointer_fact->second.first;
+                                 i < pointer_fact->second.second; ++i)
+                                if (relative.fields.empty() || relative.includes(leaves[i].path))
+                                    facts.set(i);
+                    }))
+                return;
             visit_projected_lvalue_targets(
                 facts, expr,
                 [&](llvm::BitVector& state, const Path& path, const Expr*) { write(state, path); });
@@ -420,7 +433,72 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             }
         }
 
+        template <typename Callback>
+        bool visit_addressed_read(const llvm::BitVector& facts, const Expr* expr,
+                                  Callback&& callback) const {
+            const auto* value = expr ? expr->IgnoreParenImpCasts() : nullptr;
+            const Expr* pointer = nullptr;
+            llvm::SmallVector<const FieldDecl*, 4> suffix;
+            if (const auto* dereference = dyn_cast_or_null<UnaryOperator>(value);
+                dereference && dereference->getOpcode() == UO_Deref) {
+                pointer = dereference->getSubExpr()->IgnoreParenImpCasts();
+            } else if (const auto* member = dyn_cast_or_null<MemberExpr>(value)) {
+                const Expr* base = member;
+                while (const auto* projected = dyn_cast<MemberExpr>(base)) {
+                    const auto* field = dyn_cast<FieldDecl>(projected->getMemberDecl());
+                    if (!field) break;
+                    suffix.insert(suffix.begin(), field);
+                    base = projected->getBase()->IgnoreParenImpCasts();
+                    if (projected->isArrow()) {
+                        pointer = base;
+                        break;
+                    }
+                }
+                if (!pointer) {
+                    if (const auto* dereference = dyn_cast<UnaryOperator>(base);
+                        dereference && dereference->getOpcode() == UO_Deref)
+                        pointer = dereference->getSubExpr()->IgnoreParenImpCasts();
+                }
+            }
+            if (!pointer) return false;
+            const auto* pointer_var = variable(pointer);
+            if (!pointer_var || !pointer_var->hasLocalStorage() ||
+                unstable.contains(pointer_var) || !pointer_var->hasInit() ||
+                conditional_pointer_indices.find(pointer_var) == conditional_pointer_indices.end())
+                return false;
+            const auto* address =
+                dyn_cast<UnaryOperator>(pointer_var->getInit()->IgnoreParenImpCasts());
+            if (!address || address->getOpcode() != UO_AddrOf) return false;
+            const auto* addressed = address->getSubExpr()->IgnoreParenImpCasts();
+            if (!isa<ConditionalOperator>(addressed) &&
+                !isa<BinaryConditionalOperator>(addressed))
+                return false;
+            auto target_facts = facts;
+            auto visit_target = [&](llvm::BitVector&, const Path& path, const Expr* target) {
+                Path relative{pointer_var, {}};
+                relative.fields.append(suffix.begin(), suffix.end());
+                callback(pointer_var, path, relative, target);
+            };
+            visit_projected_lvalue_targets_impl(target_facts, addressed, suffix, visit_target);
+            return true;
+        }
+
         void read(const llvm::BitVector& facts, const Expr* expr, bool diagnose) {
+            if (visit_addressed_read(
+                    facts, expr,
+                    [&](const ValueDecl* pointer, const Path& path, const Path& relative,
+                        const Expr*) {
+                        const auto range = conditional_pointer_indices.lookup(pointer);
+                        bool initialized = true;
+                        bool matched = false;
+                        for (unsigned i = range.first; i < range.second; ++i)
+                            if (relative.fields.empty() || relative.includes(leaves[i].path)) {
+                                matched = true;
+                                if (!facts.test(i)) initialized = false;
+                            }
+                        if (matched && !initialized) read_path(facts, path, expr, diagnose);
+                    }))
+                return;
             read_path(facts, location(expr), expr, diagnose);
         }
 
@@ -488,6 +566,24 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         void read_defaulted_copy(const llvm::BitVector& facts, const Expr* expr, bool diagnose,
                                  bool move, bool assignment) {
             if (!diagnose) return;
+            if (visit_addressed_read(
+                    facts, expr,
+                    [&](const ValueDecl* pointer, const Path& path, const Path& relative,
+                        const Expr*) {
+                        const auto range = conditional_pointer_indices.lookup(pointer);
+                        bool initialized = true;
+                        bool matched = false;
+                        for (unsigned i = range.first; i < range.second; ++i)
+                            if (relative.fields.empty() || relative.includes(leaves[i].path)) {
+                                matched = true;
+                                if (!facts.test(i)) initialized = false;
+                            }
+                        if (matched && !initialized)
+                            read_defaulted_copy_path(facts, path, expr,
+                                                     expr->getType().getNonReferenceType(), diagnose,
+                                                     move, assignment);
+                    }))
+                return;
             const auto path = location(expr);
             read_defaulted_copy_path(facts, path, expr, expr->getType().getNonReferenceType(),
                                      diagnose, move, assignment);
@@ -505,6 +601,17 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         }
 
         void write_defaulted_assignment(llvm::BitVector& facts, const Expr* expr, bool move) const {
+            if (visit_addressed_read(
+                    facts, expr,
+                    [&](const ValueDecl* pointer, const Path&, const Path& relative, const Expr*) {
+                        const auto range = conditional_pointer_indices.lookup(pointer);
+                        const auto type = expr->getType().getNonReferenceType();
+                        for (unsigned i = range.first; i < range.second; ++i)
+                            if ((relative.fields.empty() || relative.includes(leaves[i].path)) &&
+                                !delegated(relative, leaves[i].path, type, move, true))
+                                facts.set(i);
+                    }))
+                return;
             visit_projected_lvalue_targets(
                 facts, expr,
                 [&](llvm::BitVector& state, const Path& path, const Expr*) {
@@ -1736,6 +1843,16 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             eval_lvalue_target);
                         return;
                     }
+                    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
+                        op && op->isAssignmentOp() && op->getNumArgs() == 2) {
+                        self(op->getArg(1), state, false, self);
+                        if (cannot_complete_normally(op->getArg(1))) return;
+                        self(op->getArg(0), state, false, self);
+                        if (on_throw && !cannot_complete_normally(op->getArg(0)) &&
+                            potentially_throwing_call(call))
+                            on_throw(state);
+                        return;
+                    }
                     bool argument_terminates = false;
                     for (const auto* arg : call->arguments()) {
                         self(arg, state, false, self);
@@ -2172,7 +2289,14 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 if (const auto* decl = dyn_cast<DeclStmt>(stmt)) {
                     for (const auto* d : decl->decls())
                         if (const auto* v = dyn_cast<VarDecl>(d))
-                            write(facts, {v, {}}, defaults_only(v->getInit()));
+                            {
+                                write(facts, {v, {}}, defaults_only(v->getInit()));
+                                if (const auto pointer_fact = conditional_pointer_indices.find(v);
+                                    pointer_fact != conditional_pointer_indices.end())
+                                    for (unsigned i = pointer_fact->second.first;
+                                         i < pointer_fact->second.second; ++i)
+                                        facts.reset(i);
+                            }
                 } else if (const auto* cast = dyn_cast<CastExpr>(stmt)) {
                     if (cast->getCastKind() == CK_LValueToRValue ||
                         cast->getCastKind() == CK_LValueToRValueBitCast)
@@ -2397,6 +2521,16 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         v && v->hasLocalStorage() && !v->isImplicit()) {
                         track(v, v->getType());
                         const auto* init = v->getInit();
+                        if (v->getType()->isPointerType() && init) {
+                            const auto* address = dyn_cast<UnaryOperator>(
+                                init->IgnoreParenImpCasts());
+                            if (address && address->getOpcode() == UO_AddrOf) {
+                                const auto* addressed = address->getSubExpr()->IgnoreParenImpCasts();
+                                if (isa<ConditionalOperator>(addressed) ||
+                                    isa<BinaryConditionalOperator>(addressed))
+                                    conditional_pointer_indices.try_emplace(v, std::make_pair(0u, 0u));
+                            }
+                        }
                         const auto* aggregate = destination_aggregate(init);
                         const auto* record = v->getType()->getAsCXXRecordDecl();
                         if (aggregate && record && record->isAggregate())
@@ -2452,6 +2586,12 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         if (record && record->isAggregate())
                             register_aggregate_expr(expr, {fn, {initializer->getMember()}}, 0);
                     }
+            for (auto& [pointer, range] : conditional_pointer_indices) {
+                range.first = leaves.size();
+                Path pointer_path{pointer, {}};
+                add_leaves(pointer->getType()->getPointeeType(), pointer_path, false);
+                range.second = leaves.size();
+            }
             if (objects > object_limit) {
                 report(fn->getSourceRange(), "incomplete definite initialization analysis");
                 return;

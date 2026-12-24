@@ -139,7 +139,7 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
             if (!type->isPointerType() && !type->isReferenceType() && !type->isRecordType())
                 continue;
             auto child_views = recurse(init);
-            if (type->isPointerType()) {
+            if (type->isPointerType() || is_std_view(type)) {
                 for (auto& [child_path, child_fact] : child_views) {
                     std::set<ViewLocation> visiting;
                     materialize_view_fact(child_fact, state, visiting);
@@ -150,7 +150,8 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
         return result;
     }
     auto stored = stored_views(expr, state);
-    if (expr->getType()->isPointerType() && isa<MemberExpr>(expr)) {
+    if (is_std_view(expr->getType()) ||
+        (expr->getType()->isPointerType() && isa<MemberExpr>(expr))) {
         for (auto& [path, fact] : stored) {
             std::set<ViewLocation> visiting;
             materialize_view_fact(fact, state, visiting);
@@ -171,7 +172,8 @@ static ViewTree projected_views(const Expr* expr, const CfgState& state) {
         return {};
     }
     auto stored = stored_views(expr, state);
-    if (expr->getType()->isPointerType() && isa<MemberExpr>(expr)) {
+    if (is_std_view(expr->getType()) ||
+        (expr->getType()->isPointerType() && isa<MemberExpr>(expr))) {
         for (auto& [path, fact] : stored) {
             std::set<ViewLocation> visiting;
             materialize_view_fact(fact, state, visiting);

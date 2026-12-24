@@ -364,4 +364,54 @@ char tracked_reference_field_reassign(Store& a, Store& b) {
     // expected-warning@+1 {{after owning lease/slot}}
     return *p;
 }
+struct SpanReferenceField {
+    Bytes& value;
+};
+char tracked_span_reference_snapshot(Store& a, Store& b) {
+    Bytes source(a.data(), 2);
+    SpanReferenceField ref{source};
+    Bytes copy = ref.value;
+    source = Bytes(b.data(), 2);
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return copy[0];
+}
+char tracked_span_reference_refresh(Store& a, Store& b) {
+    Bytes source(a.data(), 2);
+    SpanReferenceField ref{source};
+    source = Bytes(b.data(), 2);
+    a.reset();
+    return ref.value[0];
+}
+char tracked_span_reference_alias_snapshot(Store& a, Store& b) {
+    Bytes source(a.data(), 2);
+    SpanReferenceField ref{source};
+    Bytes& alias = ref.value;
+    Bytes copy = alias;
+    source = Bytes(b.data(), 2);
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return copy[0];
+}
+struct StringReferenceField {
+    std::string_view& value;
+};
+char tracked_string_reference_snapshot(Store& a, Store& b) {
+    std::string_view source(a.data(), 2);
+    StringReferenceField ref{source};
+    std::string_view copy = ref.value;
+    source = std::string_view(b.data(), 2);
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return copy[0];
+}
+char tracked_nested_reference_assignment(Store& a, Store& b) {
+    auto p = a.data();
+    PointerReferenceField first{p};
+    PointerReferenceField second{first.value};
+    second.value = b.data();
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *p;
+}
 } // namespace view_tests

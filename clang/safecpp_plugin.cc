@@ -6979,6 +6979,46 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         }
     }
 
+    bool assign_view_reference_field(const VarDecl* root, const ViewPath& path,
+                                    const Expr* rhs, const Stmt* origin, CfgState& state) {
+        auto views = state.views.find(root);
+        if (views == state.views.end()) return false;
+        auto field = views->second.find(path);
+        if (field == views->second.end() || field->second.references.empty()) return false;
+        const auto references = field->second.references;
+        std::set<const VarDecl*> targets;
+        std::set<ViewLocation> visiting;
+        auto resolve = [&](auto&& self, const VarDecl* target,
+                           const ViewPath& reference_path) -> void {
+            if (!target || !visiting.insert({target, reference_path}).second) return;
+            if (!reference_path.empty()) {
+                auto nested = state.views.find(target);
+                if (nested != state.views.end()) {
+                    auto nested_field = nested->second.find(reference_path);
+                    if (nested_field != nested->second.end() &&
+                        !nested_field->second.references.empty()) {
+                        const auto next = nested_field->second.references;
+                        for (const auto& [next_target, next_path] : next)
+                            self(self, next_target, next_path);
+                        return;
+                    }
+                }
+                bind_views(target, reference_path, rhs, state);
+            } else if (auto aliases = state.ptr_ref_targets.find(target);
+                       aliases != state.ptr_ref_targets.end()) {
+                for (const auto* next : aliases->second) self(self, next, {});
+            } else if (is_std_view(target->getType())) {
+                bind_views(target, {}, rhs, state);
+            } else {
+                targets.insert(target);
+            }
+        };
+        for (const auto& [target, reference_path] : references)
+            resolve(resolve, target, reference_path);
+        if (!targets.empty()) rebind_or_merge_targets(targets, rhs, origin, state);
+        return true;
+    }
+
     void invalidate_conn_destroy_call(const FunctionDecl* callee,
                                       llvm::ArrayRef<const Expr*> args,
                                       CfgState& state) {
@@ -7160,31 +7200,13 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             if (bop->getOpcode() == BO_Assign) {
                 eval_expr(bop->getRHS(), state, report_diagnostics, cfg_stmts, unevaluated_stmts);
                 const Expr* lhs = strip_wrappers(bop->getLHS());
-                if (isa_and_nonnull<MemberExpr>(lhs) && lhs->getType()->isPointerType()) {
+                if (isa_and_nonnull<MemberExpr>(lhs) &&
+                    (lhs->getType()->isPointerType() || is_std_view(lhs->getType()))) {
                     ViewPath path;
                     if (const auto* root = view_location(lhs, path);
                         root && !root->getType()->isReferenceType()) {
-                        if (auto views = state.views.find(root); views != state.views.end()) {
-                            if (auto field = views->second.find(path); field != views->second.end() &&
-                                !field->second.references.empty()) {
-                                const auto references = field->second.references;
-                                std::set<const VarDecl*> targets;
-                                for (const auto& [target, reference_path] : references) {
-                                    if (!target) continue;
-                                    if (!reference_path.empty()) {
-                                        bind_views(target, reference_path, bop->getRHS(), state);
-                                    } else if (auto aliases = state.ptr_ref_targets.find(target);
-                                               aliases != state.ptr_ref_targets.end()) {
-                                        targets.insert(aliases->second.begin(), aliases->second.end());
-                                    } else {
-                                        targets.insert(target);
-                                    }
-                                }
-                                if (!targets.empty())
-                                    rebind_or_merge_targets(targets, bop->getRHS(), bop, state);
+                        if (assign_view_reference_field(root, path, bop->getRHS(), bop, state))
                                 return;
-                            }
-                        }
                         bind_views(root, path, bop->getRHS(), state);
                         return;
                     }
@@ -7236,6 +7258,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 (is_std_view(lhs->getType()) || (method->isDefaulted() &&
                  (method->isCopyAssignmentOperator() || method->isMoveAssignmentOperator())))) {
                 eval_expr(op->getArg(1), state, report_diagnostics, cfg_stmts, unevaluated_stmts);
+                if (assign_view_reference_field(root, path, op->getArg(1), op, state)) return;
                 bind_views(root, path, op->getArg(1), state);
                 return;
             }

@@ -291,8 +291,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             }
         }
 
-        void read_default_member(const llvm::BitVector& facts,
-                                 const CXXDefaultInitExpr* expr, bool diagnose) {
+        void read_default_member(llvm::BitVector& facts, const CXXDefaultInitExpr* expr,
+                                 bool diagnose) {
             const auto it = default_member_inits.find(expr);
             if (it == default_member_inits.end()) return;
             auto contextualize = [&](const Expr* value) {
@@ -302,71 +302,96 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 aggregate.fields.append(path.fields.begin(), path.fields.end());
                 return aggregate;
             };
-            auto read_expr = [&](const Expr* current, auto&& read_expr_ref) -> void {
-                if (const auto* cast = dyn_cast<ImplicitCastExpr>(current);
-                    cast && cast->getCastKind() == CK_LValueToRValue) {
-                    auto path = contextualize(cast->getSubExpr());
-                    if (path.root) {
-                        read_path(facts, path, cast->getSubExpr(), diagnose);
-                    } else {
-                        read_expr_ref(cast->getSubExpr(), read_expr_ref);
-                    }
-                    return;
-                }
+            auto eval = [&](const Expr* current, llvm::BitVector& state, bool need_value,
+                            auto&& self) -> void {
                 if (const auto* cast = dyn_cast<ImplicitCastExpr>(current)) {
-                    read_expr_ref(cast->getSubExpr(), read_expr_ref);
-                    return;
-                }
-                if (const auto* unary = dyn_cast<UnaryOperator>(current);
-                    unary && unary->isIncrementDecrementOp()) {
-                    auto path = contextualize(unary->getSubExpr());
-                    if (path.root) {
-                        read_path(facts, path, unary->getSubExpr(), diagnose);
-                    }
+                    self(cast->getSubExpr(), state,
+                         need_value || cast->getCastKind() == CK_LValueToRValue, self);
                     return;
                 }
                 current = current->IgnoreParenImpCasts();
-                if (const auto* op = dyn_cast<CompoundAssignOperator>(current)) {
-                    auto path = contextualize(op->getLHS());
-                    if (path.root) read_path(facts, path, op->getLHS(), diagnose);
-                    read_expr_ref(op->getRHS(), read_expr_ref);
-                    return;
-                }
-                if (const auto* conditional = dyn_cast<ConditionalOperator>(current)) {
-                    bool condition;
-                    if (conditional->getCond()->EvaluateAsBooleanCondition(condition,
-                                                                          visitor.context))
-                        read_expr_ref(condition ? conditional->getTrueExpr()
-                                                : conditional->getFalseExpr(), read_expr_ref);
-                    else {
-                        read_expr_ref(conditional->getCond(), read_expr_ref);
-                        read_expr_ref(conditional->getTrueExpr(), read_expr_ref);
-                        read_expr_ref(conditional->getFalseExpr(), read_expr_ref);
-                    }
-                    return;
-                }
-                if (const auto* logical = dyn_cast<BinaryOperator>(current);
-                    logical && (logical->getOpcode() == BO_LAnd || logical->getOpcode() == BO_LOr)) {
-                    bool lhs;
-                    const bool short_circuit =
-                        logical->getLHS()->EvaluateAsBooleanCondition(lhs, visitor.context) &&
-                        ((logical->getOpcode() == BO_LAnd && !lhs) ||
-                         (logical->getOpcode() == BO_LOr && lhs));
-                    read_expr_ref(logical->getLHS(), read_expr_ref);
-                    if (!short_circuit) read_expr_ref(logical->getRHS(), read_expr_ref);
-                    return;
-                }
                 if (const auto* trait = dyn_cast<UnaryExprOrTypeTraitExpr>(current);
                     trait && trait->getKind() == UETT_SizeOf)
                     return;
-                if (const auto* unary = dyn_cast<UnaryOperator>(current);
-                    unary && unary->getOpcode() == UO_AddrOf)
+                if (const auto* unary = dyn_cast<UnaryOperator>(current)) {
+                    if (unary->getOpcode() == UO_AddrOf) return;
+                    if (unary->isIncrementDecrementOp()) {
+                        auto path = contextualize(unary->getSubExpr());
+                        if (path.root) read_path(state, path, unary->getSubExpr(), diagnose);
+                        if (path.root) write(state, path);
+                        return;
+                    }
+                }
+                if (const auto* conditional = dyn_cast<ConditionalOperator>(current)) {
+                    self(conditional->getCond(), state, true, self);
+                    bool condition;
+                    if (conditional->getCond()->EvaluateAsBooleanCondition(condition,
+                                                                          visitor.context)) {
+                        self(condition ? conditional->getTrueExpr() : conditional->getFalseExpr(),
+                             state, need_value, self);
+                    } else {
+                        auto on_true = state;
+                        auto on_false = state;
+                        self(conditional->getTrueExpr(), on_true, need_value, self);
+                        self(conditional->getFalseExpr(), on_false, need_value, self);
+                        on_true &= on_false;
+                        state = std::move(on_true);
+                    }
                     return;
+                }
+                if (const auto* binary = dyn_cast<BinaryOperator>(current)) {
+                    if (binary->getOpcode() == BO_Comma) {
+                        self(binary->getLHS(), state, true, self);
+                        self(binary->getRHS(), state, need_value, self);
+                        return;
+                    }
+                    if (const auto* compound = dyn_cast<CompoundAssignOperator>(binary)) {
+                        auto path = contextualize(compound->getLHS());
+                        self(compound->getRHS(), state, true, self);
+                        if (path.root) read_path(state, path, compound->getLHS(), diagnose);
+                        if (path.root) write(state, path);
+                        return;
+                    }
+                    if (binary->isAssignmentOp()) {
+                        self(binary->getRHS(), state, true, self);
+                        auto path = contextualize(binary->getLHS());
+                        if (path.root) write(state, path);
+                        return;
+                    }
+                    if (binary->getOpcode() == BO_LAnd || binary->getOpcode() == BO_LOr) {
+                        self(binary->getLHS(), state, true, self);
+                        bool lhs;
+                        if (binary->getLHS()->EvaluateAsBooleanCondition(lhs, visitor.context) &&
+                            ((binary->getOpcode() == BO_LAnd && !lhs) ||
+                             (binary->getOpcode() == BO_LOr && lhs)))
+                            return;
+                        auto eval_rhs = [&](llvm::BitVector& target) {
+                            auto rhs_path = contextualize(binary->getRHS());
+                            if (rhs_path.root)
+                                read_path(target, rhs_path, binary->getRHS(), diagnose);
+                            else
+                                self(binary->getRHS(), target, true, self);
+                        };
+                        if (binary->getLHS()->EvaluateAsBooleanCondition(lhs, visitor.context)) {
+                            eval_rhs(state);
+                            return;
+                        }
+                        auto rhs = state;
+                        eval_rhs(rhs);
+                        state &= rhs;
+                        return;
+                    }
+                }
+                if (const auto* member = dyn_cast<MemberExpr>(current); need_value && member) {
+                    auto path = contextualize(member);
+                    if (path.root) read_path(state, path, member, diagnose);
+                    return;
+                }
                 for (const auto* child : current->children())
                     if (const auto* child_expr = dyn_cast_or_null<Expr>(child))
-                        read_expr_ref(child_expr, read_expr_ref);
+                        self(child_expr, state, false, self);
             };
-            read_expr(expr->getExpr(), read_expr);
+            eval(expr->getExpr(), facts, !expr->getField()->getType()->isReferenceType(), eval);
         }
 
         void register_aggregate_expr(const Expr* expr, Path path, unsigned index) {
@@ -374,7 +399,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             aggregate_inits[expr] = {path, index};
             if (const auto* default_init = dyn_cast<CXXDefaultInitExpr>(expr))
                 default_member_inits[default_init] = path;
-            const auto* list = dyn_cast<InitListExpr>(expr);
+            const bool list = isa<InitListExpr>(expr) || isa<CXXParenListInitExpr>(expr);
             const auto* record = expr->getType()->getAsCXXRecordDecl();
             unsigned child_index = 0;
             for (const auto* child : expr->children()) {
@@ -383,7 +408,8 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 auto child_path = path;
                 const unsigned element_index = list ? child_index++ : index;
                 bool descend = true;
-                if (list && record && record->isAggregate() && isa<InitListExpr>(child_expr)) {
+                if (list && record && record->isAggregate() &&
+                    (isa<InitListExpr>(child_expr) || isa<CXXParenListInitExpr>(child_expr))) {
                     unsigned field_index = record->getNumBases();
                     if (element_index < field_index) {
                         descend = false;
@@ -648,8 +674,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         track(v, v->getType());
                         const auto* record = v->getType()->getAsCXXRecordDecl();
                         if (record && record->isAggregate()) {
-                            if (const auto* list = dyn_cast_or_null<InitListExpr>(v->getInit()))
-                                register_aggregate_expr(list, {v, {}}, 0);
+                            if (isa_and_nonnull<InitListExpr>(v->getInit()) ||
+                                isa_and_nonnull<CXXParenListInitExpr>(v->getInit()))
+                                register_aggregate_expr(v->getInit(), {v, {}}, 0);
                         }
                     }
             }

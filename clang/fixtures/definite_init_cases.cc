@@ -450,6 +450,7 @@ int aggregate_default_member_rmw_warning() {
     return value.first;
 }
 bool aggregate_default_member_condition();
+void aggregate_default_member_by_ref(int&);
 struct AggregateDefaultMemberControlFlow {
     int false_conditional = false ? later : 0;
     int false_short_circuit = false && later;
@@ -609,6 +610,64 @@ struct ReferenceDefaultMemberBinding {
 int reference_default_member_binding() {
     ReferenceDefaultMemberBinding value{};
     return value.assigned;
+}
+struct LvalueConditionalDefaultMember {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = true ? later : other;
+    int later = 1;
+    int other = 2;
+};
+struct SequencedDefaultMemberWrite {
+    int first = (later = 1, later);
+    int later = 2;
+};
+struct DefaultMemberReferenceArgument {
+    int first = (aggregate_default_member_by_ref(later), 0);
+    int later = 1;
+};
+struct DefaultMemberSequencedBranches {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int one_arm = (aggregate_default_member_condition() ? (later = 1) : 0, later);
+    int both_arms = (aggregate_default_member_condition() ? (later = 1) : (later = 2), later);
+    int later = 3;
+};
+struct DiscardedLogicalDefaultMember {
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = (false || later, 0);
+    int later = 3;
+};
+int discarded_logical_default_member() {
+    DiscardedLogicalDefaultMember value{};
+    return value.first;
+}
+int lvalue_conditional_default_member() {
+    LvalueConditionalDefaultMember value{};
+    return value.first;
+}
+int sequenced_default_member_write() {
+    SequencedDefaultMemberWrite value{};
+    return value.first;
+}
+int default_member_reference_argument() {
+    DefaultMemberReferenceArgument value{};
+    return value.first;
+}
+int default_member_sequenced_branches() {
+    DefaultMemberSequencedBranches value{};
+    return value.both_arms;
+}
+struct ParenthesizedAggregate {
+    int a;
+    int b;
+};
+int parenthesized_aggregate_prior_member() {
+    ParenthesizedAggregate value(1, value.a);
+    return value.b;
+}
+int parenthesized_aggregate_forward_read() {
+    // expected-warning@+1 {{read before definite initialization of 'value.b'}}
+    ParenthesizedAggregate value(value.b, 1);
+    return value.a;
 }
 struct TemporaryThrowingDestructor {
     TemporaryThrowingDestructor() noexcept = default;

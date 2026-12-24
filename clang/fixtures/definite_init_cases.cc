@@ -558,6 +558,84 @@ int nested_catch_all_destructor_handler_control() {
     }
     return value;
 }
+struct NestedDefaultMemberInner {
+    // expected-warning@+1 {{read before definite initialization of 'value.inner.later'}}
+    int first = later;
+    int later = 1;
+};
+struct NestedDefaultMemberOuter {
+    NestedDefaultMemberInner inner;
+};
+int nested_default_member_read() {
+    NestedDefaultMemberOuter value{};
+    return value.inner.first;
+}
+struct NestedAggregatePlainInner {
+    int first;
+    int later;
+};
+struct NestedAggregatePlainOuter {
+    NestedAggregatePlainInner inner;
+};
+int nested_aggregate_prior_member() {
+    NestedAggregatePlainOuter value{{1, value.inner.first}};
+    return value.inner.later;
+}
+struct NestedAggregateBase {
+    int base;
+};
+struct NestedAggregateDerived : NestedAggregateBase {
+    int first;
+    int later;
+};
+struct NestedAggregateDerivedOuter {
+    NestedAggregateDerived inner;
+};
+int nested_aggregate_derived_prior_member() {
+    NestedAggregateDerivedOuter value{{{1}, 1, value.inner.first}};
+    return value.inner.later;
+}
+int nested_aggregate_derived_forward_read() {
+    // expected-warning@+1 {{read before definite initialization of 'value.inner.later'}}
+    NestedAggregateDerivedOuter value{{{1}, 1, value.inner.later}};
+    return value.inner.first;
+}
+struct ReferenceDefaultMemberBinding {
+    int& ref = later;
+    int* ptr = &later;
+    int assigned = (later = 2);
+    int later = 1;
+};
+int reference_default_member_binding() {
+    ReferenceDefaultMemberBinding value{};
+    return value.assigned;
+}
+struct TemporaryThrowingDestructor {
+    TemporaryThrowingDestructor() noexcept = default;
+    ~TemporaryThrowingDestructor() noexcept(false) { throw 1; }
+};
+int temporary_destructor_exception_path() {
+    int value;
+    try {
+        TemporaryThrowingDestructor{};
+        value = 1;
+    } catch (...) {
+    }
+    // expected-warning@+1 {{read before definite initialization of 'value'}}
+    return value;
+}
+struct TemporaryNonthrowingDestructor {
+    ~TemporaryNonthrowingDestructor() noexcept {}
+};
+int temporary_nonthrowing_destructor_control() {
+    int value;
+    try {
+        TemporaryNonthrowingDestructor{};
+        value = 1;
+    } catch (...) {
+    }
+    return value;
+}
 
 struct ExplicitDefaultAssignment {
     int value;

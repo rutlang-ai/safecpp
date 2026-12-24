@@ -54,12 +54,12 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             bool assignment;
         };
         struct AggregateInit {
-            const VarDecl* root;
+            Path path;
             unsigned index;
         };
         llvm::DenseMap<const Expr*, CopyRead> copy_branch_reads;
         llvm::DenseMap<const Expr*, AggregateInit> aggregate_inits;
-        llvm::DenseMap<const CXXDefaultInitExpr*, const VarDecl*> default_member_inits;
+        llvm::DenseMap<const CXXDefaultInitExpr*, Path> default_member_inits;
         llvm::DenseSet<const VarDecl*> unstable;
         unsigned objects = 0;
         static constexpr unsigned object_limit = 16384;
@@ -253,13 +253,20 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         void write_aggregate_prefix(llvm::BitVector& facts, const Expr* expr) const {
             const auto it = aggregate_inits.find(expr);
             if (it == aggregate_inits.end()) return;
-            const auto* record = it->second.root->getType()->getAsCXXRecordDecl();
+            QualType type = it->second.path.fields.empty()
+                                ? it->second.path.root->getType()
+                                : it->second.path.fields.back()->getType();
+            const auto* record = type->getAsCXXRecordDecl();
             if (!record || !record->hasDefinition() || !record->isAggregate()) return;
             unsigned index = record->getNumBases();
             for (const auto* field : record->getDefinition()->fields()) {
                 if (field->isUnnamedBitField()) continue;
                 if (index >= it->second.index) break;
-                if (field->getIdentifier()) write(facts, {it->second.root, {field}}, false);
+                if (field->getIdentifier()) {
+                    auto path = it->second.path;
+                    path.fields.push_back(field);
+                    write(facts, path, false);
+                }
                 ++index;
             }
         }
@@ -268,12 +275,19 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                          const CXXDefaultInitExpr* expr) const {
             const auto it = default_member_inits.find(expr);
             if (it == default_member_inits.end()) return;
-            const auto* record = it->second->getType()->getAsCXXRecordDecl();
+            QualType type = it->second.fields.empty()
+                                ? it->second.root->getType()
+                                : it->second.fields.back()->getType();
+            const auto* record = type->getAsCXXRecordDecl();
             if (!record || !record->hasDefinition() || !record->isAggregate()) return;
             for (const auto* field : record->getDefinition()->fields()) {
                 if (field->isUnnamedBitField()) continue;
                 if (field == expr->getField()) break;
-                if (field->getIdentifier()) write(facts, {it->second, {field}}, false);
+                if (field->getIdentifier()) {
+                    auto path = it->second;
+                    path.fields.push_back(field);
+                    write(facts, path, false);
+                }
             }
         }
 
@@ -281,38 +295,43 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                  const CXXDefaultInitExpr* expr, bool diagnose) {
             const auto it = default_member_inits.find(expr);
             if (it == default_member_inits.end()) return;
+            auto contextualize = [&](const Expr* value) {
+                auto path = location(value);
+                if (path.root != fn || path.fields.empty()) return Path{};
+                auto aggregate = it->second;
+                aggregate.fields.append(path.fields.begin(), path.fields.end());
+                return aggregate;
+            };
             auto read_expr = [&](const Expr* current, auto&& read_expr_ref) -> void {
                 if (const auto* cast = dyn_cast<ImplicitCastExpr>(current);
                     cast && cast->getCastKind() == CK_LValueToRValue) {
-                    auto path = location(cast->getSubExpr());
-                    if (path.root == fn && !path.fields.empty()) {
-                        path.root = it->second;
+                    auto path = contextualize(cast->getSubExpr());
+                    if (path.root) {
                         read_path(facts, path, cast->getSubExpr(), diagnose);
                     } else {
                         read_expr_ref(cast->getSubExpr(), read_expr_ref);
                     }
                     return;
                 }
+                if (const auto* cast = dyn_cast<ImplicitCastExpr>(current)) {
+                    read_expr_ref(cast->getSubExpr(), read_expr_ref);
+                    return;
+                }
                 if (const auto* unary = dyn_cast<UnaryOperator>(current);
                     unary && unary->isIncrementDecrementOp()) {
-                    auto path = location(unary->getSubExpr());
-                    if (path.root == fn && !path.fields.empty()) {
-                        path.root = it->second;
+                    auto path = contextualize(unary->getSubExpr());
+                    if (path.root) {
                         read_path(facts, path, unary->getSubExpr(), diagnose);
                     }
                     return;
                 }
-                if (const auto* op = dyn_cast<BinaryOperator>(current);
-                    op && op->isCompoundAssignmentOp()) {
-                    auto path = location(op->getLHS());
-                    if (path.root == fn && !path.fields.empty()) {
-                        path.root = it->second;
-                        read_path(facts, path, op->getLHS(), diagnose);
-                    }
+                current = current->IgnoreParenImpCasts();
+                if (const auto* op = dyn_cast<CompoundAssignOperator>(current)) {
+                    auto path = contextualize(op->getLHS());
+                    if (path.root) read_path(facts, path, op->getLHS(), diagnose);
                     read_expr_ref(op->getRHS(), read_expr_ref);
                     return;
                 }
-                current = current->IgnoreParenImpCasts();
                 if (const auto* conditional = dyn_cast<ConditionalOperator>(current)) {
                     bool condition;
                     if (conditional->getCond()->EvaluateAsBooleanCondition(condition,
@@ -343,13 +362,6 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 if (const auto* unary = dyn_cast<UnaryOperator>(current);
                     unary && unary->getOpcode() == UO_AddrOf)
                     return;
-                if (const auto* member = dyn_cast<MemberExpr>(current)) {
-                    auto path = location(member);
-                    if (path.root == fn && !path.fields.empty()) {
-                        path.root = it->second;
-                        read_path(facts, path, member, diagnose);
-                    }
-                }
                 for (const auto* child : current->children())
                     if (const auto* child_expr = dyn_cast_or_null<Expr>(child))
                         read_expr_ref(child_expr, read_expr_ref);
@@ -357,14 +369,40 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             read_expr(expr->getExpr(), read_expr);
         }
 
-        void register_aggregate_expr(const Expr* expr, const VarDecl* root, unsigned index) {
+        void register_aggregate_expr(const Expr* expr, Path path, unsigned index) {
             if (!expr) return;
-            aggregate_inits[expr] = {root, index};
+            aggregate_inits[expr] = {path, index};
             if (const auto* default_init = dyn_cast<CXXDefaultInitExpr>(expr))
-                default_member_inits[default_init] = root;
-            for (const auto* child : expr->children())
-                if (const auto* child_expr = dyn_cast_or_null<Expr>(child))
-                    register_aggregate_expr(child_expr, root, index);
+                default_member_inits[default_init] = path;
+            const auto* list = dyn_cast<InitListExpr>(expr);
+            const auto* record = expr->getType()->getAsCXXRecordDecl();
+            unsigned child_index = 0;
+            for (const auto* child : expr->children()) {
+                const auto* child_expr = dyn_cast_or_null<Expr>(child);
+                if (!child_expr) continue;
+                auto child_path = path;
+                const unsigned element_index = list ? child_index++ : index;
+                bool descend = true;
+                if (list && record && record->isAggregate() && isa<InitListExpr>(child_expr)) {
+                    unsigned field_index = record->getNumBases();
+                    if (element_index < field_index) {
+                        descend = false;
+                    } else {
+                        for (const auto* field : record->getDefinition()->fields()) {
+                            if (field->isUnnamedBitField()) continue;
+                            if (field_index++ == element_index) {
+                                if (field->getIdentifier())
+                                    child_path.fields.push_back(field);
+                                else
+                                    descend = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!descend) continue;
+                register_aggregate_expr(child_expr, std::move(child_path), element_index);
+            }
         }
 
         static bool overflow_builtin(const CallExpr* call) {
@@ -419,17 +457,25 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             return false;
         }
 
-        bool potentially_throwing_dtor(const CFGAutomaticObjDtor& dtor) const {
+        bool potentially_throwing_dtor(const CFGImplicitDtor& dtor) const {
             const auto* destructor = dtor.getDestructorDecl(visitor.context);
             if (!destructor) return true;
             const auto spec = destructor->getExceptionSpecType();
             return spec != EST_BasicNoexcept && spec != EST_NoexceptTrue;
         }
 
-        void enclosing_tries_for_dtor(const CFGAutomaticObjDtor& dtor,
+        const Stmt* dtor_trigger(const CFGImplicitDtor& dtor) const {
+            if (dtor.getKind() == CFGElement::AutomaticObjectDtor)
+                return static_cast<const CFGAutomaticObjDtor&>(dtor).getTriggerStmt();
+            if (dtor.getKind() == CFGElement::TemporaryDtor)
+                return static_cast<const CFGTemporaryDtor&>(dtor).getBindTemporaryExpr();
+            return nullptr;
+        }
+
+        void enclosing_tries_for_dtor(const CFGImplicitDtor& dtor,
                                       llvm::SmallVectorImpl<const CXXTryStmt*>& tries) const {
             const CXXCatchStmt* active_catch = nullptr;
-            const Stmt* current = dtor.getTriggerStmt();
+            const Stmt* current = dtor_trigger(dtor);
             for (unsigned depth = 0; current && depth < 32; ++depth) {
                 const auto parents = visitor.context.getParents(*current);
                 if (parents.empty()) break;
@@ -482,9 +528,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
         void transfer(
             const CFGBlock* block, llvm::BitVector& facts, bool diagnose,
             const Stmt* stop_before = nullptr,
-            llvm::function_ref<void(const CFGAutomaticObjDtor&, const llvm::BitVector&)> on_dtor = {}) {
+            llvm::function_ref<void(const CFGImplicitDtor&, const llvm::BitVector&)> on_dtor = {}) {
             for (const auto& element : *block) {
-                if (const auto dtor = element.getAs<CFGAutomaticObjDtor>();
+                if (const auto dtor = element.getAs<CFGImplicitDtor>();
                     dtor && on_dtor && potentially_throwing_dtor(*dtor))
                     on_dtor(*dtor, facts);
                 if (auto item = element.getAs<CFGInitializer>()) {
@@ -603,8 +649,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         const auto* record = v->getType()->getAsCXXRecordDecl();
                         if (record && record->isAggregate()) {
                             if (const auto* list = dyn_cast_or_null<InitListExpr>(v->getInit()))
-                                for (unsigned i = 0; i < list->getNumInits(); ++i)
-                                    register_aggregate_expr(list->getInit(i), v, i);
+                                register_aggregate_expr(list, {v, {}}, 0);
                         }
                     }
             }
@@ -651,7 +696,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         tail_stmt = item->getStmt();
                     if (tail_stmt) transfer(block, pre_exception, false, tail_stmt);
                 }
-                auto propagate_dtor = [&](const CFGAutomaticObjDtor& dtor,
+                auto propagate_dtor = [&](const CFGImplicitDtor& dtor,
                                           const llvm::BitVector& at_dtor) {
                     llvm::SmallVector<const CXXTryStmt*, 4> enclosing_tries;
                     enclosing_tries_for_dtor(dtor, enclosing_tries);
@@ -730,6 +775,7 @@ public:
         options.AddInitializers = true;
         options.AddCXXDefaultInitExprInCtors = true;
         options.AddImplicitDtors = true;
+        options.AddTemporaryDtors = true;
         options.AddEHEdges = true;
         auto graph = CFG::buildCFG(fn, fn->getBody(), &context, options);
         Analysis check{*this, fn};

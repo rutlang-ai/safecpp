@@ -473,6 +473,48 @@ int conditional_nested_member_projection(bool flag) {
     // expected-warning@+1 {{read before definite initialization of 'second.inner.a'}}
     return (flag ? first : second).inner.a;
 }
+bool aggregate_default_member_condition();
+struct DefaultMemberProjectedAssignment {
+    Pair source{};
+    int first = ((true ? a : a).inner = source, a.inner.a);
+    NestedProjectionPair a;
+    NestedProjectionPair b;
+};
+int default_member_projected_assignment() {
+    DefaultMemberProjectedAssignment value{};
+    return value.first;
+}
+struct DefaultMemberDistinctProjectedAssignment {
+    Pair source{};
+    // expected-warning@+1 {{read before definite initialization of 'value.a.inner.a'}}
+    int first = ((aggregate_default_member_condition() ? a : b).inner = source, a.inner.a);
+    NestedProjectionPair a;
+    NestedProjectionPair b;
+};
+int default_member_distinct_projected_assignment() {
+    DefaultMemberDistinctProjectedAssignment value{};
+    return value.first;
+}
+struct DefaultMemberScalarProjectedAssignment {
+    int source = 1;
+    int first = ((true ? a : a).inner.a = source, a.inner.a);
+    NestedProjectionPair a;
+};
+int default_member_scalar_projected_assignment() {
+    DefaultMemberScalarProjectedAssignment value{};
+    return value.first;
+}
+struct DefaultMemberScalarDistinctAssignment {
+    int source = 1;
+    // expected-warning@+1 {{read before definite initialization of 'value.a.inner.a'}}
+    int first = ((aggregate_default_member_condition() ? a : b).inner.a = source, a.inner.a);
+    NestedProjectionPair a;
+    NestedProjectionPair b;
+};
+int default_member_scalar_distinct_assignment() {
+    DefaultMemberScalarDistinctAssignment value{};
+    return value.first;
+}
 struct OverflowDefaultMember {
     int first = (__builtin_add_overflow(1, 2, &later), later);
     int later;

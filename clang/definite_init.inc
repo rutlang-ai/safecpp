@@ -445,8 +445,16 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             auto eval = [&](const Expr* current, llvm::BitVector& state, bool need_value,
                             auto&& self) -> void {
                 auto eval_lvalue_target = [&](const Expr* target, llvm::BitVector& facts,
-                                              bool read_before_write, auto&& recurse) -> void {
+                                              bool read_before_write,
+                                              llvm::ArrayRef<const FieldDecl*> suffix,
+                                              auto&& leaf,
+                                              auto&& recurse) -> void {
                     target = target->IgnoreParenImpCasts();
+                    if (const auto* cast = dyn_cast<ExplicitCastExpr>(target);
+                        cast && cast->getCastKind() == CK_NoOp) {
+                        recurse(cast->getSubExpr(), facts, read_before_write, suffix, leaf, recurse);
+                        return;
+                    }
                     if (const auto* conditional = dyn_cast<ConditionalOperator>(target)) {
                         self(conditional->getCond(), facts, true, self);
                         bool condition;
@@ -454,13 +462,14 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                                                                               visitor.context)) {
                             recurse(condition ? conditional->getTrueExpr()
                                               : conditional->getFalseExpr(), facts,
-                                     read_before_write, recurse);
+                                     read_before_write, suffix, leaf, recurse);
                         } else {
                             auto on_true = facts;
                             auto on_false = facts;
-                            recurse(conditional->getTrueExpr(), on_true, read_before_write, recurse);
+                            recurse(conditional->getTrueExpr(), on_true, read_before_write, suffix,
+                                    leaf, recurse);
                             recurse(conditional->getFalseExpr(), on_false, read_before_write,
-                                    recurse);
+                                    suffix, leaf, recurse);
                             on_true &= on_false;
                             facts = std::move(on_true);
                         }
@@ -469,14 +478,23 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     if (const auto* comma = dyn_cast<BinaryOperator>(target);
                         comma && comma->getOpcode() == BO_Comma) {
                         self(comma->getLHS(), facts, false, self);
-                        recurse(comma->getRHS(), facts, read_before_write, recurse);
+                        recurse(comma->getRHS(), facts, read_before_write, suffix, leaf, recurse);
                         return;
                     }
+                    if (const auto* member = dyn_cast<MemberExpr>(target);
+                        member && !member->isArrow()) {
+                        if (const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl())) {
+                            llvm::SmallVector<const FieldDecl*, 4> next(suffix.begin(), suffix.end());
+                            next.insert(next.begin(), field);
+                            recurse(member->getBase(), facts, read_before_write, next, leaf,
+                                    recurse);
+                            return;
+                        }
+                    }
                     self(target, facts, false, self);
-                    auto path = contextualize(target);
+                    auto path = contextualize(target, suffix);
                     if (path.root) {
-                        if (read_before_write) read_path(facts, path, target, diagnose);
-                        write(facts, path);
+                        leaf(facts, path, target, read_before_write);
                     }
                 };
                 auto eval_copy_source = [&](const Expr* source, llvm::BitVector& target, bool move,
@@ -703,7 +721,13 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return;
                     }
                     if (unary->isIncrementDecrementOp()) {
-                        eval_lvalue_target(unary->getSubExpr(), state, true, eval_lvalue_target);
+                        eval_lvalue_target(
+                            unary->getSubExpr(), state, true, {},
+                            [&](llvm::BitVector& facts, const Path& path, const Expr* target, bool) {
+                                read_path(facts, path, target, diagnose);
+                                write(facts, path);
+                            },
+                            eval_lvalue_target);
                         return;
                     }
                 }
@@ -732,12 +756,23 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     }
                     if (const auto* compound = dyn_cast<CompoundAssignOperator>(binary)) {
                         self(compound->getRHS(), state, true, self);
-                        eval_lvalue_target(compound->getLHS(), state, true, eval_lvalue_target);
+                        eval_lvalue_target(
+                            compound->getLHS(), state, true, {},
+                            [&](llvm::BitVector& facts, const Path& path, const Expr* target, bool) {
+                                read_path(facts, path, target, diagnose);
+                                write(facts, path);
+                            },
+                            eval_lvalue_target);
                         return;
                     }
                     if (binary->isAssignmentOp()) {
                         self(binary->getRHS(), state, true, self);
-                        eval_lvalue_target(binary->getLHS(), state, false, eval_lvalue_target);
+                        eval_lvalue_target(
+                            binary->getLHS(), state, false, {},
+                            [&](llvm::BitVector& facts, const Path& path, const Expr*, bool) {
+                                write(facts, path);
+                            },
+                            eval_lvalue_target);
                         return;
                     }
                     if (binary->getOpcode() == BO_LAnd || binary->getOpcode() == BO_LOr) {
@@ -790,16 +825,14 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     bool move = false;
                     if (defaulted_assignment_call(call, destination, source, move)) {
                         eval_copy_source(source, state, move, true, {}, eval_copy_source);
-                        self(destination, state, false, self);
-                        visit_lvalue_targets(
-                            state, destination,
-                            [&](llvm::BitVector& target_state, const Expr* target) {
-                                const auto destination_path = contextualize(target);
-                                if (destination_path.root)
-                                    write_defaulted_assignment_path(
-                                        target_state, destination_path, move,
-                                        target->getType().getNonReferenceType());
-                            });
+                        const auto destination_type = destination->getType().getNonReferenceType();
+                        eval_lvalue_target(
+                            destination, state, false, {},
+                            [&](llvm::BitVector& facts, const Path& path, const Expr*, bool) {
+                                write_defaulted_assignment_path(facts, path, move,
+                                                                destination_type);
+                            },
+                            eval_lvalue_target);
                         return;
                     }
                 }

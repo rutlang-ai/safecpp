@@ -2558,4 +2558,101 @@ int triple_gnu_distinct_target() {
     // expected-warning@+1 {{read before definite initialization of 'p.x'}}
     return p.x;
 }
+struct DtorTemporaryTest { DtorTemporaryTest() noexcept {} ~DtorTemporaryTest() noexcept(false); };
+struct DtorTemporaryHolder { int a = (DtorTemporaryTest{}, 0); };
+int dtor_temporary_throw_test() {
+    int x;
+    try { DtorTemporaryHolder value{}; x = 1; }
+    catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+struct DtorTemporarySkipped { int a = true ? 1 : (DtorTemporaryTest{}, 0); };
+int dtor_temporary_skipped_test() {
+    int x;
+    try { DtorTemporarySkipped value{}; x = 1; }
+    catch (...) {}
+    return x;
+}
+struct DtorTemporaryElided { DtorTemporaryTest t = DtorTemporaryTest(); };
+int dtor_temporary_elided_test() {
+    int x;
+    try { DtorTemporaryElided value{}; x = 1; }
+    catch (...) {}
+    return x;
+}
+struct DtorTemporaryArgument { DtorTemporaryArgument(const DtorTemporaryTest&) noexcept; };
+struct DtorTemporaryArgumentHolder {
+    DtorTemporaryArgument a = DtorTemporaryArgument(DtorTemporaryTest{});
+};
+int dtor_temporary_argument_test() {
+    int x;
+    try { DtorTemporaryArgumentHolder value{}; x = 1; }
+    catch (...) {}
+    // expected-warning@+1 {{read before definite initialization of 'x'}}
+    return x;
+}
+[[noreturn]] void dtor_temporary_stop() noexcept;
+struct DtorTemporaryStopHolder { int a = (DtorTemporaryTest{}, dtor_temporary_stop(), 0); };
+int dtor_temporary_stop_test() {
+    int x;
+    try { DtorTemporaryStopHolder value{}; }
+    catch (...) { return x; }
+    return 1;
+}
+bool dtor_temporary_branch_flag() noexcept;
+struct DtorTemporaryBranchHolder {
+    int a = dtor_temporary_branch_flag() ? (DtorTemporaryTest{}, dtor_temporary_stop(), 0) : 1;
+};
+int dtor_temporary_branch_test() {
+    int x;
+    try { DtorTemporaryBranchHolder value{}; x = 1; }
+    catch (...) { return x; }
+    return 1;
+}
+struct DtorTemporaryShortCircuitHolder {
+    int a = dtor_temporary_branch_flag() && (DtorTemporaryTest{}, dtor_temporary_stop(), true);
+};
+int dtor_temporary_short_circuit_test() {
+    int x;
+    try { DtorTemporaryShortCircuitHolder value{}; }
+    catch (...) { return x; }
+    return 1;
+}
+struct DtorTemporaryGNUConditionalHolder {
+    int a = dtor_temporary_branch_flag() ?: (DtorTemporaryTest{}, dtor_temporary_stop(), true);
+};
+int dtor_temporary_gnu_conditional_test() {
+    int x;
+    try { DtorTemporaryGNUConditionalHolder value{}; }
+    catch (...) { return x; }
+    return 1;
+}
+[[noreturn]] int dtor_noreturn_throw();
+struct DtorNoreturnThrowHolder { int a = dtor_noreturn_throw(); };
+int dtor_noreturn_throw_test() {
+    int x;
+    try { DtorNoreturnThrowHolder value{}; }
+    catch (...) {
+        // expected-warning@+1 {{read before definite initialization of 'x'}}
+        return x;
+    }
+    return 1;
+}
+struct ConditionalPointerWrite { int x; };
+int conditional_pointer_write_same(bool b) {
+    ConditionalPointerWrite value;
+    auto* p = &value;
+    auto* q = &value;
+    (b ? p : q)->x = 1;
+    return value.x;
+}
+int conditional_pointer_write_distinct(bool b) {
+    ConditionalPointerWrite first, second;
+    auto* p = &first;
+    auto* q = &second;
+    (b ? p : q)->x = 1;
+    // expected-warning@+1 {{read before definite initialization of 'first.x'}}
+    return first.x;
+}
 }  // namespace definite_init

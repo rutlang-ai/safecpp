@@ -286,6 +286,19 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     return;
                 }
             }
+            if (const auto* member = dyn_cast<MemberExpr>(expr); member && member->isArrow()) {
+                if (const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl())) {
+                    llvm::SmallVector<const FieldDecl*, 4> next(suffix.begin(), suffix.end());
+                    next.insert(next.begin(), field);
+                    visit_lvalue_targets(
+                        facts, member->getBase(), [&](llvm::BitVector& state, const Expr* arm) {
+                            auto path = pointee(arm, 0);
+                            path.fields.append(next.begin(), next.end());
+                            leaf(state, path, expr);
+                        });
+                    return;
+                }
+            }
             auto path = location(expr);
             path.fields.append(suffix.begin(), suffix.end());
             leaf(facts, path, expr);
@@ -571,6 +584,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             Path expression_base = base;
             Path destination_base = base;
             const Expr* destination_root = expr->getExpr();
+            bool pending_temporary_cleanup = false;
             auto contextualize = [&](const Expr* value,
                                      llvm::ArrayRef<const FieldDecl*> suffix = {}) {
                 auto path = location(value);
@@ -586,8 +600,21 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     self(cleanups->getSubExpr(), state, need_value, self);
                     return;
                 }
+                if (const auto* materialized = dyn_cast<MaterializeTemporaryExpr>(current)) {
+                    self(materialized->getSubExpr(), state, need_value, self);
+                    return;
+                }
                 if (const auto* temporary = dyn_cast<CXXBindTemporaryExpr>(current)) {
                     self(temporary->getSubExpr(), state, need_value, self);
+                    if (on_throw) {
+                        const auto* destructor = temporary->getTemporary()->getDestructor();
+                        if (destructor && !flows_to_initializer(temporary, destination_root)) {
+                            const auto spec = destructor->getExceptionSpecType();
+                            if (spec != EST_BasicNoexcept && spec != EST_NoexceptTrue &&
+                                spec != EST_DynamicNone)
+                                pending_temporary_cleanup = true;
+                        }
+                    }
                     return;
                 }
                 if (const auto* paren = dyn_cast<ParenExpr>(current)) {
@@ -936,28 +963,42 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     } else {
                         auto on_true = state;
                         auto on_false = state;
+                        const bool pending_before = pending_temporary_cleanup;
+                        pending_temporary_cleanup = pending_before;
                         self(conditional->getTrueExpr(), on_true, need_value, self);
+                        const bool pending_true = pending_temporary_cleanup;
+                        pending_temporary_cleanup = pending_before;
                         self(conditional->getFalseExpr(), on_false, need_value, self);
+                        const bool pending_false = pending_temporary_cleanup;
                         const bool true_terminates =
                             cannot_complete_normally(conditional->getTrueExpr());
                         const bool false_terminates =
                             cannot_complete_normally(conditional->getFalseExpr());
-                        if (true_terminates && false_terminates)
+                        if (true_terminates && false_terminates) {
                             state.reset();
-                        else if (true_terminates)
+                            pending_temporary_cleanup = pending_before;
+                        } else if (true_terminates) {
                             state = std::move(on_false);
-                        else if (false_terminates)
+                            pending_temporary_cleanup = pending_false;
+                        } else if (false_terminates) {
                             state = std::move(on_true);
-                        else {
+                            pending_temporary_cleanup = pending_true;
+                        } else {
                             on_true &= on_false;
                             state = std::move(on_true);
+                            pending_temporary_cleanup = pending_true || pending_false;
                         }
                     }
                     return;
                 }
                 if (const auto* conditional = dyn_cast<BinaryConditionalOperator>(current)) {
+                    const bool pending_before = pending_temporary_cleanup;
                     self(conditional->getCommon(), state, true, self);
-                    if (cannot_complete_normally(conditional->getCommon())) return;
+                    const bool pending_common = pending_temporary_cleanup;
+                    if (cannot_complete_normally(conditional->getCommon())) {
+                        pending_temporary_cleanup = pending_before;
+                        return;
+                    }
                     bool condition;
                     if (conditional->getCommon()->EvaluateAsBooleanCondition(condition,
                                                                              visitor.context)) {
@@ -966,9 +1007,15 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return;
                     }
                     auto on_false = state;
+                    pending_temporary_cleanup = pending_common;
                     self(conditional->getFalseExpr(), on_false, need_value, self);
-                    if (cannot_complete_normally(conditional->getFalseExpr())) return;
+                    const bool pending_false = pending_temporary_cleanup;
+                    if (cannot_complete_normally(conditional->getFalseExpr())) {
+                        pending_temporary_cleanup = pending_common;
+                        return;
+                    }
                     state &= on_false;
+                    pending_temporary_cleanup = pending_common || pending_false;
                     return;
                 }
                 if (const auto* binary = dyn_cast<BinaryOperator>(current)) {
@@ -1000,13 +1047,20 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         return;
                     }
                     if (binary->getOpcode() == BO_LAnd || binary->getOpcode() == BO_LOr) {
+                        const bool pending_before = pending_temporary_cleanup;
                         self(binary->getLHS(), state, true, self);
+                        const bool pending_lhs = pending_temporary_cleanup;
+                        if (cannot_complete_normally(binary->getLHS())) {
+                            pending_temporary_cleanup = pending_before;
+                            return;
+                        }
                         bool lhs;
                         if (binary->getLHS()->EvaluateAsBooleanCondition(lhs, visitor.context) &&
                             ((binary->getOpcode() == BO_LAnd && !lhs) ||
                              (binary->getOpcode() == BO_LOr && lhs)))
                             return;
                         auto eval_rhs = [&](llvm::BitVector& target) {
+                            pending_temporary_cleanup = pending_lhs;
                             self(binary->getRHS(), target, true, self);
                         };
                         if (binary->getLHS()->EvaluateAsBooleanCondition(lhs, visitor.context)) {
@@ -1015,7 +1069,13 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         }
                         auto rhs = state;
                         eval_rhs(rhs);
+                        const bool pending_rhs = pending_temporary_cleanup;
+                        if (cannot_complete_normally(binary->getRHS())) {
+                            pending_temporary_cleanup = pending_lhs;
+                            return;
+                        }
                         state &= rhs;
+                        pending_temporary_cleanup = pending_lhs || pending_rhs;
                         return;
                     }
                 }
@@ -1076,6 +1136,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                         self(child_expr, state, false, self);
             };
             eval(expr->getExpr(), facts, !expr->getField()->getType()->isReferenceType(), eval);
+            if (pending_temporary_cleanup && on_throw &&
+                !cannot_complete_normally(expr->getExpr()))
+                on_throw(facts);
         }
 
         static const Expr* unwrap_cleanups(const Expr* expr) {

@@ -2861,4 +2861,71 @@ int conditional_pointer_write_distinct(bool b) {
     // expected-warning@+1 {{read before definite initialization of 'first.x'}}
     return first.x;
 }
+
+bool tracked_pointer_dmi_flag();
+[[noreturn]] int* tracked_pointer_dmi_stop() noexcept;
+struct TrackedPointerDmiDirect {
+    // expected-warning@+1 {{read before definite initialization of 'direct.later'}}
+    int first = *(true ? &later : &later);
+    int later = 1;
+};
+struct TrackedPointerDmiNegative {
+    int a = 1;
+    int first = *(false ? &later : &a);
+    int later = 1;
+};
+struct TrackedPointerDmiDynamic {
+    int a = 1;
+    // expected-warning@+1 {{read before definite initialization of 'value.later'}}
+    int first = *(tracked_pointer_dmi_flag() ? &later : &a);
+    int later = 1;
+};
+struct TrackedPointerDmiNested {
+    struct Item { int x; } a{};
+    // expected-warning@+1 {{read before definite initialization of 'nested.z.x'}}
+    int first = (*(tracked_pointer_dmi_flag() ? &a : &z)).x;
+    Item z;
+};
+struct TrackedPointerDmiArrow {
+    struct Item { int x; } a{};
+    // expected-warning@+1 {{read before definite initialization of 'arrow.z.x'}}
+    int first = (tracked_pointer_dmi_flag() ? &a : &z)->x;
+    Item z;
+};
+struct TrackedPointerDmiNoreturn {
+    int first = (*(tracked_pointer_dmi_flag() ? &a : tracked_pointer_dmi_stop()) = 1, a);
+    int a;
+};
+bool tracked_pointer_cleanup_flag() noexcept;
+[[noreturn]] int* tracked_pointer_cleanup_stop() noexcept;
+struct TrackedPointerCleanupConditional {
+    int a = 1;
+    int b = *(tracked_pointer_cleanup_flag()
+                 ? (DtorTemporaryTest{}, tracked_pointer_cleanup_stop())
+                 : &a);
+};
+int tracked_pointer_cleanup_conditional_test() {
+    int x;
+    try {
+        TrackedPointerCleanupConditional value{};
+        x = 1;
+    } catch (...) {
+        return x;
+    }
+    return 1;
+}
+void tracked_pointer_dmi_cases() {
+    TrackedPointerDmiDirect direct{};
+    TrackedPointerDmiNegative negative{};
+    TrackedPointerDmiDynamic value{};
+    TrackedPointerDmiNested nested{};
+    TrackedPointerDmiArrow arrow{};
+    TrackedPointerDmiNoreturn noreturn{};
+    (void)direct;
+    (void)negative;
+    (void)value;
+    (void)nested;
+    (void)arrow;
+    (void)noreturn;
+}
 }  // namespace definite_init

@@ -231,4 +231,116 @@ int capture() {
     auto read = [value] { return value; };
     return read();
 }
+
+struct CustomCopy {
+    int value;
+    CustomCopy() = default;
+    CustomCopy(const CustomCopy&) : value(0) {}
+};
+struct DefaultOuterCopy {
+    CustomCopy child;
+    DefaultOuterCopy() = default;
+    DefaultOuterCopy(const DefaultOuterCopy&) = default;
+};
+int custom_copy_does_not_read_nested_source() {
+    DefaultOuterCopy source;
+    DefaultOuterCopy target = source;
+    return target.child.value;
+}
+
+struct CustomAssign {
+    int value;
+    int untouched;
+    CustomAssign& operator=(const CustomAssign&) {
+        value = 0;
+        return *this;
+    }
+};
+struct DefaultOuterAssign {
+    CustomAssign child;
+    DefaultOuterAssign() = default;
+    DefaultOuterAssign& operator=(const DefaultOuterAssign&) = default;
+};
+int custom_assign_does_not_read_nested_source() {
+    DefaultOuterAssign source, target;
+    target = source;
+    // expected-warning@+1 {{read before definite initialization of 'target.child.untouched'}}
+    return target.child.untouched;
+}
+
+struct CustomMove {
+    int value;
+    CustomMove() = default;
+    CustomMove(CustomMove&&) : value(0) {}
+};
+struct DefaultOuterMove {
+    CustomMove child;
+    DefaultOuterMove() = default;
+    DefaultOuterMove(DefaultOuterMove&&) = default;
+};
+int custom_move_does_not_read_nested_source() {
+    DefaultOuterMove source;
+    DefaultOuterMove target = static_cast<DefaultOuterMove&&>(source);
+    return target.child.value;
+}
+
+struct CustomCopyWithDefaultMove {
+    int value;
+    CustomCopyWithDefaultMove() = default;
+    CustomCopyWithDefaultMove(const CustomCopyWithDefaultMove&) : value(0) {}
+    CustomCopyWithDefaultMove(CustomCopyWithDefaultMove&&) = default;
+};
+struct DefaultOuterMoveWithCustomCopy {
+    CustomCopyWithDefaultMove child;
+    DefaultOuterMoveWithCustomCopy() = default;
+    DefaultOuterMoveWithCustomCopy(DefaultOuterMoveWithCustomCopy&&) = default;
+};
+int default_move_must_read_nested_source() {
+    DefaultOuterMoveWithCustomCopy source;
+    // expected-warning@+2 {{read before definite initialization of 'source.child.value'}}
+    DefaultOuterMoveWithCustomCopy target =
+        static_cast<DefaultOuterMoveWithCustomCopy&&>(source);
+    return target.child.value;
+}
+
+struct CustomCopyAssignWithDefaultMove {
+    int value;
+    CustomCopyAssignWithDefaultMove() = default;
+    CustomCopyAssignWithDefaultMove& operator=(const CustomCopyAssignWithDefaultMove&) {
+        value = 0;
+        return *this;
+    }
+    CustomCopyAssignWithDefaultMove& operator=(CustomCopyAssignWithDefaultMove&&) = default;
+};
+struct DefaultOuterMoveAssignWithCustomCopy {
+    CustomCopyAssignWithDefaultMove child;
+    DefaultOuterMoveAssignWithCustomCopy() = default;
+    DefaultOuterMoveAssignWithCustomCopy& operator=(DefaultOuterMoveAssignWithCustomCopy&&) =
+        default;
+};
+int default_move_assignment_must_read_nested_source() {
+    DefaultOuterMoveAssignWithCustomCopy source, target;
+    // expected-warning@+1 {{read before definite initialization of 'source.child.value'}}
+    target = static_cast<DefaultOuterMoveAssignWithCustomCopy&&>(source);
+    return target.child.value;
+}
+
+int conditional_read_modify_write(bool flag) {
+    int initialized_a = 1;
+    int initialized_b = 2;
+    (flag ? initialized_a : initialized_b) += 1;
+    ++(flag ? initialized_a : initialized_b);
+    return initialized_a + initialized_b;
+}
+
+int conditional_read_modify_write_uninitialized(bool flag) {
+    int uninitialized_a, uninitialized_b;
+    // expected-warning@+2 {{read before definite initialization of 'uninitialized_a'}}
+    // expected-warning@+1 {{read before definite initialization of 'uninitialized_b'}}
+    (flag ? uninitialized_a : uninitialized_b) += 1;
+    // expected-warning@+2 {{read before definite initialization of 'uninitialized_a'}}
+    // expected-warning@+1 {{read before definite initialization of 'uninitialized_b'}}
+    ++(flag ? uninitialized_a : uninitialized_b);
+    return 0;
+}
 }  // namespace definite_init

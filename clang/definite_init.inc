@@ -164,6 +164,78 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             }
         }
 
+        static bool has_user_special(QualType type, bool move, bool assignment) {
+            const auto* record = type->getAsCXXRecordDecl();
+            if (!record || !record->hasDefinition()) return false;
+            if (assignment) {
+                bool has_move = false;
+                for (const auto* method : record->methods())
+                    if (method->isMoveAssignmentOperator()) {
+                        has_move = true;
+                        if (move && method->isUserProvided()) return true;
+                    } else if (!move && method->isCopyAssignmentOperator() &&
+                               method->isUserProvided())
+                        return true;
+                if (move && has_move) return false;
+                if (move)
+                    for (const auto* method : record->methods())
+                        if (method->isCopyAssignmentOperator() && method->isUserProvided())
+                            return true;
+            } else {
+                bool has_move = false;
+                for (const auto* ctor : record->ctors())
+                    if (ctor->isMoveConstructor()) {
+                        has_move = true;
+                        if (move && ctor->isUserProvided()) return true;
+                    } else if (!move && ctor->isCopyConstructor() && ctor->isUserProvided())
+                        return true;
+                if (move && has_move) return false;
+                if (move)
+                    for (const auto* ctor : record->ctors())
+                        if (ctor->isCopyConstructor() && ctor->isUserProvided()) return true;
+            }
+            return false;
+        }
+
+        bool delegated(const Path& path, const Path& leaf, QualType type, bool move,
+                       bool assignment) const {
+            bool first = true;
+            for (unsigned i = path.fields.size(); i < leaf.fields.size(); ++i) {
+                if (!first && has_user_special(type, move, assignment)) return true;
+                first = false;
+                type = leaf.fields[i]->getType().getNonReferenceType();
+            }
+            return false;
+        }
+
+        void read_defaulted_copy(const llvm::BitVector& facts, const Expr* expr, bool diagnose,
+                                 bool move, bool assignment) {
+            if (!diagnose) return;
+            const auto path = location(expr);
+            auto [begin, end] = slots.lookup(path.root);
+            for (unsigned i = begin; i < end; ++i) {
+                const auto& leaf = leaves[i].path;
+                if (facts.test(i) || !path.includes(leaf)) continue;
+                if (delegated(path, leaf, expr->getType().getNonReferenceType(), move, assignment))
+                    continue;
+                if (diagnosed.insert(expr).second)
+                    report(expr->getSourceRange(),
+                           "read before definite initialization of '" + leaf.name() + "'");
+                break;
+            }
+        }
+
+        void write_defaulted_assignment(llvm::BitVector& facts, const Expr* expr, bool move) const {
+            const auto path = location(expr);
+            auto [begin, end] = slots.lookup(path.root);
+            for (unsigned i = begin; i < end; ++i) {
+                const auto& leaf = leaves[i].path;
+                if (!path.includes(leaf)) continue;
+                if (!delegated(path, leaf, expr->getType().getNonReferenceType(), move, true))
+                    facts.set(i);
+            }
+        }
+
         static bool overflow_builtin(const CallExpr* call) {
             switch (call->getBuiltinCallee()) {
             case Builtin::BI__builtin_add_overflow:
@@ -227,13 +299,15 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 } else if (const auto* ctor = dyn_cast<CXXConstructExpr>(stmt)) {
                     const auto* c = ctor->getConstructor();
                     if (c->isCopyOrMoveConstructor() && c->isDefaulted() && ctor->getNumArgs())
-                        read(facts, ctor->getArg(0), diagnose);
+                        read_defaulted_copy(facts, ctor->getArg(0), diagnose,
+                                            c->isMoveConstructor(), false);
                 } else if (const auto* call = dyn_cast<CXXOperatorCallExpr>(stmt)) {
-                    const auto* method = call->getDirectCallee();
+                    const auto* method = dyn_cast_or_null<CXXMethodDecl>(call->getDirectCallee());
                     if (call->getOperator() == OO_Equal && call->getNumArgs() == 2 && method &&
                         method->isDefaulted()) {
-                        read(facts, call->getArg(1), diagnose);
-                        write(facts, location(call->getArg(0)));
+                        const bool move = method->isMoveAssignmentOperator();
+                        read_defaulted_copy(facts, call->getArg(1), diagnose, move, true);
+                        write_defaulted_assignment(facts, call->getArg(0), move);
                     }
                 } else if (const auto* call = dyn_cast<CallExpr>(stmt)) {
                     if (const auto* out = overflow_output(call)) write(facts, pointee(out, 0));
@@ -261,6 +335,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             if (const auto* cast = dyn_cast<ImplicitCastExpr>(stmt);
                 cast && cast->getCastKind() == CK_LValueToRValue)
                 collect_read(cast->getSubExpr());
+            if (const auto* op = dyn_cast<BinaryOperator>(stmt); op && op->isCompoundAssignmentOp())
+                collect_read(op->getLHS());
+            if (const auto* op = dyn_cast<UnaryOperator>(stmt); op && op->isIncrementDecrementOp())
+                collect_read(op->getSubExpr());
             if (const auto* decl = dyn_cast<DeclStmt>(stmt)) {
                 for (const auto* d : decl->decls())
                     if (const auto* v = dyn_cast<VarDecl>(d);

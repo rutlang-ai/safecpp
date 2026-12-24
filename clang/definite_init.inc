@@ -477,6 +477,14 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 return cannot_complete_normally(conditional->getTrueExpr()) &&
                        cannot_complete_normally(conditional->getFalseExpr());
             }
+            if (const auto* conditional = dyn_cast<BinaryConditionalOperator>(expr)) {
+                if (cannot_complete_normally(conditional->getCommon())) return true;
+                bool condition;
+                if (conditional->getCommon()->EvaluateAsBooleanCondition(condition,
+                                                                         visitor.context))
+                    return condition ? false
+                                     : cannot_complete_normally(conditional->getFalseExpr());
+            }
             return false;
         }
 
@@ -521,6 +529,10 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             };
             auto eval = [&](const Expr* current, llvm::BitVector& state, bool need_value,
                             auto&& self) -> void {
+                if (const auto* cleanups = dyn_cast<ExprWithCleanups>(current)) {
+                    self(cleanups->getSubExpr(), state, need_value, self);
+                    return;
+                }
                 if (const auto* paren = dyn_cast<ParenExpr>(current)) {
                     self(paren->getSubExpr(), state, need_value, self);
                     return;
@@ -877,6 +889,22 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                             state = std::move(on_true);
                         }
                     }
+                    return;
+                }
+                if (const auto* conditional = dyn_cast<BinaryConditionalOperator>(current)) {
+                    self(conditional->getCommon(), state, true, self);
+                    if (cannot_complete_normally(conditional->getCommon())) return;
+                    bool condition;
+                    if (conditional->getCommon()->EvaluateAsBooleanCondition(condition,
+                                                                             visitor.context)) {
+                        if (condition) return;
+                        self(conditional->getFalseExpr(), state, need_value, self);
+                        return;
+                    }
+                    auto on_false = state;
+                    self(conditional->getFalseExpr(), on_false, need_value, self);
+                    if (cannot_complete_normally(conditional->getFalseExpr())) return;
+                    state &= on_false;
                     return;
                 }
                 if (const auto* binary = dyn_cast<BinaryOperator>(current)) {

@@ -609,6 +609,51 @@ void bit_cast_default_member_controls() {
     BitCastDefaultMemberComma comma{};
     BitCastToVoidControl control{};
 }
+struct CleanupDmiInner {
+    int a;
+    int b;
+};
+struct CleanupDmiToken {
+    ~CleanupDmiToken() {}
+};
+struct CleanupDmiValid {
+    CleanupDmiInner inner = CleanupDmiInner{(CleanupDmiToken{}, 1), inner.a};
+};
+int cleanup_dmi_valid() {
+    CleanupDmiValid value{};
+    return value.inner.b;
+}
+bool binary_conditional_flag();
+[[noreturn]] int binary_conditional_die();
+struct BinaryConditionalTrue {
+    int first = (true ?: later);
+    int later = 1;
+};
+struct BinaryConditionalForward {
+    // expected-warning@+1 {{read before definite initialization of 'forward.later'}}
+    int first = (binary_conditional_flag() ?: later);
+    int later = 1;
+};
+struct BinaryConditionalWrite {
+    int first = (binary_conditional_flag() ?: (later = 1));
+    int later;
+};
+struct BinaryConditionalNoreturnConstant {
+    int first = ((0 ?: binary_conditional_die()), later);
+    int later;
+};
+struct BinaryConditionalNoreturnDynamic {
+    // expected-warning@+1 {{read before definite initialization of 'dynamic.later'}}
+    int first = ((binary_conditional_flag() ?: binary_conditional_die()), later);
+    int later;
+};
+void binary_conditional_controls() {
+    BinaryConditionalTrue value{};
+    BinaryConditionalForward forward{};
+    BinaryConditionalWrite written{};
+    BinaryConditionalNoreturnConstant constant{};
+    BinaryConditionalNoreturnDynamic dynamic{};
+}
 int conditional_arrow_member_projection(bool flag) {
     P first, second;
     auto* first_ptr = &first;

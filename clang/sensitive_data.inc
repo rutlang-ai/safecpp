@@ -1949,6 +1949,78 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         }
     }
 
+    void propagate_mutating_method_args(const CallExpr* call, const FunctionDecl* callee,
+                                        SourceRange range, TaintState& state, bool diagnose) {
+        const auto* mcall = dyn_cast<CXXMemberCallExpr>(call);
+        if (!mcall) return;
+        const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
+        if (!method || method->isStatic() || method->isConst()) return;
+        if (has_annot(method, "safecpp.redacted") || has_annot(method, "safecpp.log_sink")) return;
+
+        bool has_sensitive_arg = false;
+        const unsigned num_params = method->getNumParams();
+        const unsigned num_args = mcall->getNumArgs();
+        for (unsigned i = 0; i < num_args; ++i) {
+            if (i < num_params && has_annot(method->getParamDecl(i), "safecpp.log_sink")) continue;
+            if (expr_is_sensitive(mcall->getArg(i), state)) {
+                has_sensitive_arg = true;
+                break;
+            }
+        }
+        if (!has_sensitive_arg) return;
+
+        // Peel fluent chained calls returning a reference to the same record type
+        // (e.g., `text.append(pub).append(token)` or `sp->append(pub).append(token)`).
+        const CXXMemberCallExpr* cur_mcall = mcall;
+        const Expr* recv = mcall->getImplicitObjectArgument();
+        for (unsigned step = 0; recv && step < 16; ++step) {
+            const Expr* peeled = unwrap_value_wrappers(recv);
+            const auto* inner_call = dyn_cast_or_null<CXXMemberCallExpr>(peeled);
+            if (!inner_call) break;
+            const auto* inner_method = inner_call->getMethodDecl();
+            if (!inner_method || inner_method->isStatic() || inner_method->isConst()) break;
+            const QualType ret = inner_method->getReturnType().getCanonicalType();
+            const QualType obj =
+                inner_call->getObjectType().getCanonicalType().getUnqualifiedType();
+            const CXXRecordDecl* ret_rec =
+                ret->isLValueReferenceType() ? ret->getPointeeType()
+                                                   .getCanonicalType()
+                                                   .getUnqualifiedType()
+                                                   ->getAsCXXRecordDecl()
+                                             : nullptr;
+            const CXXRecordDecl* obj_rec = obj->getAsCXXRecordDecl();
+            if (!ret_rec || !obj_rec || ret_rec->getCanonicalDecl() != obj_rec->getCanonicalDecl())
+                break;
+            cur_mcall = inner_call;
+            recv = inner_call->getImplicitObjectArgument();
+        }
+        if (!recv) return;
+
+        llvm::SmallVector<WriteTarget, 4> targets;
+        const auto* mem = dyn_cast_or_null<MemberExpr>(cur_mcall->getCallee()->IgnoreParenImpCasts());
+        if (mem && mem->isArrow() && !isa<CXXThisExpr>(recv->IgnoreParenImpCasts())) {
+            std::set<WriteTarget> ptr_targets;
+            const bool all_resolved = collect_pointer_expr_targets(recv, state, ptr_targets);
+            for (const WriteTarget& t : ptr_targets) targets.push_back(t);
+            if (!all_resolved || targets.empty()) collect_write_targets(recv, state, targets);
+        } else {
+            collect_write_targets(recv, state, targets);
+        }
+        if (diagnose) {
+            bool is_sink = lhs_has_log_sink(recv, state);
+            if (!is_sink) {
+                for (const WriteTarget& t : targets) {
+                    if (target_has_log_sink(t)) {
+                        is_sink = true;
+                        break;
+                    }
+                }
+            }
+            if (is_sink) report(range, "unredacted sensitive value assigned to log sink field");
+        }
+        taint_write_targets(targets, state);
+    }
+
     static bool is_compound_assign_op(OverloadedOperatorKind op) {
         switch (op) {
             case OO_PlusEqual:
@@ -2046,6 +2118,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             refresh_lambda_calls_in_stmt(call, state);
             const auto* callee = call->getDirectCallee();
             propagate_call_out_params(call, callee, state);
+            propagate_mutating_method_args(call, callee, active_diag_range, state, diagnose);
             if (diagnose && callee) {
                 const unsigned offset = isa<CXXOperatorCallExpr>(call) &&
                                                 isa<CXXMethodDecl>(callee) &&
@@ -2279,6 +2352,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             refresh_lambda_calls_in_stmt(call, state);
             const auto* callee = call->getDirectCallee();
             propagate_call_out_params(call, callee, state);
+            propagate_mutating_method_args(call, callee, call->getSourceRange(), state, diagnose);
 
             if (diagnose && callee) {
                 const unsigned offset = isa<CXXOperatorCallExpr>(call) &&

@@ -2567,4 +2567,98 @@ void bad_ref_snapshot_after_rebind(const RequestSecrets& req, const char** unkno
     csr2 = req.bearer_token;
 }
 
+struct MiniString {
+    MiniString& append(const char*);
+    MiniString& assign(const char*);
+    void push_back(char);
+    const char* c_str() const;
+};
+
+struct MiniStringBox {
+    MiniString text;
+    const char* safe;
+};
+
+void good_mutating_string_methods(const RequestSecrets& req) {
+    MiniString text;
+    text.append(req.public_path);
+    log_entry("str-append-clean", text.c_str());
+
+    MiniString redacted;
+    redacted.append(redact_raw(req.bearer_token));
+    log_entry("str-append-redacted", redacted.c_str());
+
+    MiniStringBox box{{}, req.public_path};
+    box.text.append(req.bearer_token);
+    log_entry("str-box-sibling-clean", box.safe);
+
+    MiniString s1;
+    MiniString s2;
+    MiniString* sp = &s1;
+    MiniString& r = *sp;
+    sp = &s2;
+    r.append(req.bearer_token);
+    log_entry("str-ref-snap-s2-clean", s2.c_str());
+}
+
+void bad_mutating_string_methods(const RequestSecrets& req) {
+    MiniString text;
+    text.append(req.bearer_token);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("str-append-bad", text.c_str());
+
+    MiniString pushed;
+    pushed.push_back(req.bearer_token[0]);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("str-push-back-bad", pushed.c_str());
+
+    MiniString assigned;
+    assigned.assign(req.bearer_token);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("str-assign-bad", assigned.c_str());
+
+    MiniString chained;
+    chained.append(req.public_path).append(req.bearer_token);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("str-chained-bad", chained.c_str());
+
+    MiniString target;
+    MiniString* tp = &target;
+    tp->append(req.bearer_token);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("str-arrow-bad", target.c_str());
+
+    MiniString target2;
+    MiniString* tp2 = &target2;
+    tp2->append(req.public_path).append(req.bearer_token);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("str-arrow-chained-bad", target2.c_str());
+
+    MiniString s1;
+    MiniString s2;
+    MiniString* sp = &s1;
+    MiniString& r = *sp;
+    sp = &s2;
+    r.append(req.bearer_token);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("str-ref-snap-s1-bad", s1.c_str());
+
+    MiniStringBox box{{}, req.public_path};
+    box.text.append(req.bearer_token);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("str-box-text-bad", box.text.c_str());
+
+    SAFECPP_LOG_SINK MiniString sink_text;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    sink_text.append(req.bearer_token);
+
+    MiniString eh_text;
+    try {
+        eh_text.append(req.bearer_token);
+    } catch (...) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("str-eh-append-bad", eh_text.c_str());
+    }
+}
+
 }  // namespace sensitive_cases

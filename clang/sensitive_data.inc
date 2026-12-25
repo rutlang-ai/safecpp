@@ -271,18 +271,30 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         return false;
     }
 
+    static const Expr* unwrap_value_wrappers(const Expr* expr) {
+        while (expr) {
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr)) {
+                expr = cleanups->getSubExpr();
+            } else if (const auto* bind = dyn_cast<CXXBindTemporaryExpr>(expr)) {
+                expr = bind->getSubExpr();
+            } else if (const auto* mat = dyn_cast<MaterializeTemporaryExpr>(expr)) {
+                expr = mat->getSubExpr();
+            } else if (const auto* constant = dyn_cast<ConstantExpr>(expr)) {
+                expr = constant->getSubExpr();
+            } else if (const auto* subst = dyn_cast<SubstNonTypeTemplateParmExpr>(expr)) {
+                expr = subst->getReplacement();
+            } else {
+                break;
+            }
+        }
+        return expr;
+    }
+
     static const VarDecl* unwrap_capture_init_var(const Expr* init) {
         while (init) {
-            init = init->IgnoreParenImpCasts();
-            if (const auto* cleanups = dyn_cast<ExprWithCleanups>(init)) {
-                init = cleanups->getSubExpr();
-                continue;
-            }
-            if (const auto* mat = dyn_cast<MaterializeTemporaryExpr>(init)) {
-                init = mat->getSubExpr();
-                continue;
-            }
-            if (const auto* ctor = dyn_cast<CXXConstructExpr>(init);
+            init = unwrap_value_wrappers(init);
+            if (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(init);
                 ctor && ctor->getNumArgs() == 1) {
                 init = ctor->getArg(0);
                 continue;
@@ -294,11 +306,8 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
 
     static bool expr_is_sensitive(const Expr* expr, const TaintState& tainted, unsigned depth = 0) {
         if (!expr || depth > 24) return false;
-        expr = expr->IgnoreParenImpCasts();
-        if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr))
-            return expr_is_sensitive(cleanups->getSubExpr(), tainted, depth + 1);
-        if (const auto* mat = dyn_cast<MaterializeTemporaryExpr>(expr))
-            return expr_is_sensitive(mat->getSubExpr(), tainted, depth + 1);
+        expr = unwrap_value_wrappers(expr);
+        if (!expr) return false;
         if (const auto* def_arg = dyn_cast<CXXDefaultArgExpr>(expr))
             return expr_is_sensitive(def_arg->getExpr(), tainted, depth + 1);
         if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(expr))
@@ -378,20 +387,12 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
 
     static const InitListExpr* unwrap_init_list(const Expr* expr) {
         while (expr) {
-            expr = expr->IgnoreParenImpCasts();
-            if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(expr)) {
+            expr = unwrap_value_wrappers(expr);
+            if (const auto* def_init = dyn_cast_or_null<CXXDefaultInitExpr>(expr)) {
                 expr = def_init->getExpr();
                 continue;
             }
-            if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr)) {
-                expr = cleanups->getSubExpr();
-                continue;
-            }
-            if (const auto* mat = dyn_cast<MaterializeTemporaryExpr>(expr)) {
-                expr = mat->getSubExpr();
-                continue;
-            }
-            return dyn_cast<InitListExpr>(expr);
+            return dyn_cast_or_null<InitListExpr>(expr);
         }
         return nullptr;
     }
@@ -458,21 +459,13 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
 
     static const LambdaExpr* unwrap_lambda(const Expr* expr) {
         while (expr) {
-            expr = expr->IgnoreParenImpCasts();
-            if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr)) {
-                expr = cleanups->getSubExpr();
-                continue;
-            }
-            if (const auto* mat = dyn_cast<MaterializeTemporaryExpr>(expr)) {
-                expr = mat->getSubExpr();
-                continue;
-            }
-            if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr);
+            expr = unwrap_value_wrappers(expr);
+            if (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(expr);
                 ctor && ctor->getNumArgs() == 1) {
                 expr = ctor->getArg(0);
                 continue;
             }
-            return dyn_cast<LambdaExpr>(expr);
+            return dyn_cast_or_null<LambdaExpr>(expr);
         }
         return nullptr;
     }
@@ -829,7 +822,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                         state.vars.erase(var);
                         state.erase_all_fields_for(var);
                     }
-                    if (const auto* list = dyn_cast<InitListExpr>(init->IgnoreParenImpCasts()))
+                    if (const auto* list = unwrap_init_list(init))
                         check_init_list(list, state, diagnose);
                 } else if (is_intrinsically_sensitive_decl(var)) {
                     state.vars.insert(var);

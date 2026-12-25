@@ -864,4 +864,68 @@ void bad_default_arg_nested_sinks() {
     (void)s;
 }
 
+struct NonTrivialBox {
+    const char* ptr;
+    NonTrivialBox(const char* p) : ptr(p) {}
+    NonTrivialBox(const char* p, int) : ptr(p) {}
+    ~NonTrivialBox() {}
+};
+
+NonTrivialBox make_nontrivial_box(const char* p);
+
+void good_nontrivial_temporaries(const RequestSecrets& req) {
+    auto clean = NonTrivialBox(req.public_path);
+    log_entry("nt-clean", clean.ptr);
+
+    auto overwritten = NonTrivialBox(req.bearer_token);
+    overwritten = NonTrivialBox(req.public_path);
+    log_entry("nt-overwritten", overwritten.ptr);
+}
+
+void bad_nontrivial_temporaries(const RequestSecrets& req) {
+    auto b1 = NonTrivialBox(req.bearer_token);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("nt-func-cast", b1.ptr);
+
+    auto b2 = NonTrivialBox{req.bearer_token};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("nt-brace-temp", b2.ptr);
+
+    auto b3 = NonTrivialBox(req.bearer_token, 1);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("nt-multi-arg-temp", b3.ptr);
+
+    NonTrivialBox b4 = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("nt-implicit-conv", b4.ptr);
+
+    NonTrivialBox b5(req.public_path);
+    b5 = NonTrivialBox(req.bearer_token);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("nt-assigned-temp", b5.ptr);
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("nt-direct-temp-member", NonTrivialBox(req.bearer_token).ptr);
+
+    auto b6 = make_nontrivial_box(req.bearer_token);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("nt-factory-temp", b6.ptr);
+
+    NonTrivialBox arr[1] = {NonTrivialBox(req.bearer_token)};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("nt-array-temp", arr[0].ptr);
+
+    auto fn_init = [b = NonTrivialBox(req.bearer_token)]() {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("nt-init-capture", b.ptr);
+    };
+    fn_init();
+
+    auto fn_cap = [b1]() {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("nt-lambda-temp-wrapper", b1.ptr);
+    };
+    fn_cap();
+}
+
 }  // namespace sensitive_cases

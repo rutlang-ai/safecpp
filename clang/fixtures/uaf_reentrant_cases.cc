@@ -1634,4 +1634,30 @@ char bad_moved_pin_released(ConnSlot& conn) {
     return *h;
 }
 
+int helper_builtin_constant_p_reentrant() { return __builtin_constant_p(reentrant_int()); }
+
+char good_helper_builtin_constant_p_preserves_view(ConnSlot& conn) {
+    const char* h = conn.header();
+    (void)helper_builtin_constant_p_reentrant();
+    (void)__builtin_constant_p(reentrant_int());
+    return *h;
+}
+
+SAFECPP_NO_REENTER int good_no_reenter_builtin_constant_p() {
+    (void)helper_builtin_constant_p_reentrant();
+    return __builtin_constant_p(reentrant_int());
+}
+
+int helper_real_reentrant_after_builtin() {
+    (void)__builtin_constant_p(0);
+    return reentrant_int();
+}
+
+char bad_real_reentrant_after_builtin(ConnSlot& conn) {
+    const char* h = conn.header();
+    (void)helper_real_reentrant_after_builtin();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
 }  // namespace reentrant_cases

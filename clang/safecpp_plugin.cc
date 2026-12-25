@@ -6765,6 +6765,11 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 callees.insert(op_del->getCanonicalDecl());
             return true;
         }
+        bool TraverseCallExpr(CallExpr* call) {
+            if (!call) return true;
+            if (call->isUnevaluatedBuiltinCall(ctx)) return true;
+            return RecursiveASTVisitor<DirectCallCollector>::TraverseCallExpr(call);
+        }
         bool VisitCallExpr(const CallExpr* call) {
             if (const auto* callee = call->getDirectCallee()) {
                 callees.insert(callee->getCanonicalDecl());
@@ -7574,27 +7579,33 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         }
     }
 
-    static bool is_unevaluated_expr(const Stmt* stmt) {
+    static bool is_unevaluated_expr(const Stmt* stmt, const ASTContext* ctx = nullptr) {
         if (!stmt) return false;
         if (isa<CXXNoexceptExpr>(stmt) || isa<UnaryExprOrTypeTraitExpr>(stmt) ||
             isa<RequiresExpr>(stmt))
             return true;
         if (const auto* tid = dyn_cast<CXXTypeidExpr>(stmt)) return !tid->isPotentiallyEvaluated();
+        if (ctx) {
+            if (const auto* call = dyn_cast<CallExpr>(stmt))
+                return call->isUnevaluatedBuiltinCall(*ctx);
+        }
         return false;
     }
 
     class UnevaluatedStmtCollector : public RecursiveASTVisitor<UnevaluatedStmtCollector> {
+        const ASTContext& ctx;
         llvm::DenseSet<const Stmt*>& out;
         bool inside_unevaluated = false;
 
     public:
-        explicit UnevaluatedStmtCollector(llvm::DenseSet<const Stmt*>& out) : out(out) {}
+        UnevaluatedStmtCollector(const ASTContext& ctx, llvm::DenseSet<const Stmt*>& out)
+            : ctx(ctx), out(out) {}
 
         bool shouldVisitTemplateInstantiations() const { return true; }
 
         bool TraverseStmt(Stmt* stmt) {
             if (!stmt) return true;
-            if (inside_unevaluated || is_unevaluated_expr(stmt)) {
+            if (inside_unevaluated || is_unevaluated_expr(stmt, &ctx)) {
                 out.insert(stmt);
                 llvm::SaveAndRestore<bool> guard(inside_unevaluated, true);
                 return RecursiveASTVisitor<UnevaluatedStmtCollector>::TraverseStmt(stmt);
@@ -8054,7 +8065,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                    bool is_top_cfg_stmt = false) {
         if (!stmt) return;
         if (!is_top_cfg_stmt && cfg_stmts.count(stmt)) return;
-        if (is_unevaluated_expr(stmt) || unevaluated_stmts.count(stmt)) return;
+        if (is_unevaluated_expr(stmt, &context) || unevaluated_stmts.count(stmt)) return;
 
         // Short-circuit and ternary operators have their sub-expressions placed in
         // predecessor CFG blocks; do not re-evaluate them at the join node.
@@ -8606,7 +8617,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         llvm::SaveAndRestore<const FunctionDecl*> active_fn(current_function, fn);
 
         llvm::DenseSet<const Stmt*> unevaluated_stmts;
-        if (!UnevaluatedStmtCollector(unevaluated_stmts).TraverseStmt(body))
+        if (!UnevaluatedStmtCollector(context, unevaluated_stmts).TraverseStmt(body))
             return incomplete("statement traversal failed");
 
         CFG::BuildOptions opts;

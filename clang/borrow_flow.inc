@@ -106,6 +106,8 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
     if (!expr || depth > 24) return {};
     expr = strip_wrappers(expr);
     auto recurse = [&](const Expr* child) { return collect_views(child, state, depth + 1); };
+    if (const auto* materialized = dyn_cast<MaterializeTemporaryExpr>(expr))
+        return recurse(materialized->getSubExpr());
     if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr);
         cast && (cast->getCastKind() == CK_NoOp || cast->getCastKind() == CK_ConstructorConversion))
         return recurse(cast->getSubExpr());
@@ -212,10 +214,10 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
             const auto* init = dyn_cast_or_null<Expr>(*child++);
             auto type = field->getType();
             if (type->isReferenceType()) {
-                ViewPath reference_path;
-                if (const auto* root = view_location(init, reference_path)) {
-                    ViewFact deferred;
-                    deferred.references.emplace(root, std::move(reference_path));
+                ViewFact deferred;
+                for (const auto& [root, reference_path] : resolved_view_locations(init, state))
+                    deferred.references.emplace(root, reference_path);
+                if (!deferred.references.empty()) {
                     result[ViewPath{field}].merge(deferred);
                     continue;
                 }

@@ -7199,6 +7199,11 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 }
                 if (var->getType()->isRecordType() && !is_tracked_owner_type(var->getType()))
                     bind_views(var, {}, init, state);
+                if (var->getType()->isReferenceType() &&
+                    var->getType().getNonReferenceType()->isRecordType() && init) {
+                    if (extends_view_temporary(var))
+                        bind_views(var, {}, init, state);
+                }
                 rebind_var_aliases(var, init, decl_stmt, state);
             }
             return;

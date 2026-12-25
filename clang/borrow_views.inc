@@ -51,7 +51,7 @@ static bool view_metadata(const CXXMemberCallExpr* call) {
     if (name != "size" && name != "size_bytes" && name != "length" && name != "empty") return false;
     ViewPath path;
     const auto* root = view_location(obj, path, false);
-    return root && !root->getType()->isReferenceType();
+    return root && (!root->getType()->isReferenceType() || extends_view_temporary(root));
 }
 
 static const Expr* view_receiver(const CallExpr* call) {
@@ -74,6 +74,15 @@ static const Expr* view_receiver(const CallExpr* call) {
     return nullptr;
 }
 
+static bool extends_view_temporary(const VarDecl* var) {
+    if (!var || !var->getType()->isReferenceType() || !var->hasInit()) return false;
+    const Expr* expr = var->getInit();
+    while (const auto* cleanup = dyn_cast<ExprWithCleanups>(expr)) expr = cleanup->getSubExpr();
+    while (const auto* paren = dyn_cast<ParenExpr>(expr)) expr = paren->getSubExpr();
+    const auto* materialized = dyn_cast<MaterializeTemporaryExpr>(expr);
+    return materialized && materialized->getExtendingDecl() == var;
+}
+
 static const VarDecl* view_location(const Expr* expr, ViewPath& path, bool follow_refs = true) {
     for (unsigned depth = 0; depth < 32; ++depth) {
         expr = strip_wrappers(expr);
@@ -87,7 +96,8 @@ static const VarDecl* view_location(const Expr* expr, ViewPath& path, bool follo
         const auto* ref = dyn_cast_or_null<DeclRefExpr>(expr);
         const auto* var = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
         if (follow_refs && var && var->getType()->isReferenceType() && var->hasInit() &&
-            var->getType().getNonReferenceType()->isRecordType()) {
+            var->getType().getNonReferenceType()->isRecordType() &&
+            !extends_view_temporary(var)) {
             expr = var->getInit();
             continue;
         }

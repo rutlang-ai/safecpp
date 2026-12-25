@@ -557,6 +557,17 @@ char tracked_span_reference_nested_assignment(Store& a, Store& b) {
     // expected-warning@+1 {{after owning lease/slot}}
     return source[0];
 }
+char tracked_lifetime_extended_span(Store& a) {
+    const auto& bytes = Bytes(a.data(), 1);
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return bytes[0];
+}
+int tracked_lifetime_extended_span_size(Store& a) {
+    const auto& bytes = Bytes(a.data(), 1);
+    a.reset();
+    return static_cast<int>(bytes.size());
+}
 struct StringReferenceField {
     std::string_view& value;
 };
@@ -572,6 +583,24 @@ char tracked_string_reference_snapshot(Store& a, Store& b) {
 struct TrackedRecordReference {
     Slice& value;
 };
+char tracked_ancestor_reference_snapshot(Store& a) {
+    Slice source{a.data(), 1};
+    TrackedRecordReference record{source};
+    PointerReferenceField pointer{record.value.data};
+    const char* copy = pointer.value;
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *copy;
+}
+char tracked_ancestor_reference_snapshot_clean(Store& a, Store& b) {
+    Slice source{a.data(), 1};
+    TrackedRecordReference record{source};
+    PointerReferenceField pointer{record.value.data};
+    source.data = b.data();
+    const char* copy = pointer.value;
+    a.reset();
+    return *copy;
+}
 char tracked_record_reference_copy(Store& a, Store& b) {
     Slice source{a.data(), 1};
     TrackedRecordReference ref{source};

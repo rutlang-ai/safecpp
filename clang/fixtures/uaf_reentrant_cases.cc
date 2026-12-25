@@ -1022,4 +1022,87 @@ SAFECPP_NO_REENTER void bad_no_reenter_local_class_method() {
     helper_used_local_class_method();
 }
 
+char good_unrelated_pin_alias_released(ConnSlot& conn1, ConnSlot& conn2) {
+    ConnPin pin1(conn1);
+    ConnPin pin2(conn2);
+    auto& alias2 = pin2;
+    const char* h1 = conn1.header();
+    alias2.release();
+    dispatch_conn_events();
+    return *h1;
+}
+
+char bad_pin_ref_alias_released_early(ConnSlot& conn) {
+    ConnPin pin(conn);
+    auto& alias = pin;
+    const char* h = conn.header();
+    alias.release();
+    dispatch_conn_events();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_pin_chained_ref_alias_released_early(ConnSlot& conn) {
+    ConnPin pin(conn);
+    auto& alias1 = pin;
+    auto& alias2 = alias1;
+    const char* h = conn.header();
+    alias2.release();
+    dispatch_conn_events();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_pin_ptr_alias_released_early(ConnSlot& conn) {
+    ConnPin pin(conn);
+    ConnPin* p = &pin;
+    const char* h = conn.header();
+    p->release();
+    dispatch_conn_events();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_pin_ptr_deref_alias_released_early(ConnSlot& conn) {
+    ConnPin pin(conn);
+    ConnPin* p = &pin;
+    const char* h = conn.header();
+    (*p).release();
+    dispatch_conn_events();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_pin_conditional_ptr_alias_released_early(ConnSlot& conn1, ConnSlot& conn2, bool first) {
+    ConnPin pin1(conn1);
+    ConnPin pin2(conn2);
+    ConnPin* p = first ? &pin1 : &pin2;
+    const char* h1 = conn1.header();
+    p->release();
+    dispatch_conn_events();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h1;
+}
+
+char bad_pin_ptr_to_ptr_released_early(ConnSlot& conn) {
+    ConnPin pin(conn);
+    ConnPin* p = &pin;
+    ConnPin** pp = &p;
+    const char* h = conn.header();
+    (*pp)->release();
+    dispatch_conn_events();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_pin_ref_alias_conditionally_released(ConnSlot& conn, bool drop) {
+    ConnPin pin(conn);
+    auto& alias = pin;
+    const char* h = conn.header();
+    if (drop) alias.release();
+    dispatch_conn_events();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
 }  // namespace reentrant_cases

@@ -1471,4 +1471,121 @@ void bad_pointer_member_writes(const RequestSecrets& req,
     sink_ptr->summary = req.bearer_token;
 }
 
+struct NestedRefOuter {
+    FieldBox inner;
+};
+
+void good_field_bound_references(const RequestSecrets& req) {
+    FieldBox cleared{req.public_path, req.public_path};
+    const char*& alias = cleared.ptr;
+    cleared.ptr = req.bearer_token;
+    cleared.ptr = req.public_path;
+    log_entry("ref-field-cleared", alias);
+
+    FieldBox via_ref{req.public_path, req.public_path};
+    via_ref.ptr = req.bearer_token;
+    const char*& r = via_ref.ptr;
+    r = req.public_path;
+    log_entry("ref-field-cleared-via-ref", via_ref.ptr);
+
+    FieldBox sib{req.public_path, req.public_path};
+    const char*& safe_alias = sib.safe;
+    sib.ptr = req.bearer_token;
+    log_entry("ref-field-sibling", safe_alias);
+
+    FieldBox cap_box{req.public_path, req.public_path};
+    const char*& cap_alias = cap_box.ptr;
+    auto by_val = [cap_alias] { log_entry("ref-field-by-val-clean", cap_alias); };
+    cap_box.ptr = req.bearer_token;
+    by_val();
+
+    const char* const& tmp_ref = may_throw_safe();
+    log_entry("ref-temp-clean", tmp_ref);
+}
+
+void bad_field_bound_references(const RequestSecrets& req,
+                                SAFECPP_SENSITIVE const ThrowingSecretReader& secret) {
+    FieldBox box{req.public_path, req.public_path};
+    const char*& alias = box.ptr;
+    const char* const& calias = box.ptr;
+    box.ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-field-read", alias);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-field-const-read", calias);
+
+    FieldBox chain{req.public_path, req.public_path};
+    const char*& a1 = chain.ptr;
+    const char*& a2 = a1;
+    chain.ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-field-chain", a2);
+
+    FieldBox wr{req.public_path, req.public_path};
+    const char*& walias = wr.ptr;
+    walias = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-field-write", wr.ptr);
+    log_entry("ref-field-write-safe", wr.safe);
+
+    FieldBox outb{req.public_path, req.public_path};
+    const char*& oalias = outb.ptr;
+    secret.read(&oalias);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-field-out-param", outb.ptr);
+
+    const char* arr[2]{req.public_path, req.public_path};
+    const char*& elem = arr[0];
+    arr[0] = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-elem-read", elem);
+
+    const char* arr2[2]{req.public_path, req.public_path};
+    const char*& elem2 = arr2[0];
+    elem2 = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-elem-write", arr2[0]);
+
+    auto pbox = new FieldBox{};
+    const char*& palias = pbox->ptr;
+    pbox->ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-arrow-read", palias);
+
+    NestedRefOuter outer{};
+    FieldBox& iref = outer.inner;
+    iref.ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-nested-write", outer.inner.ptr);
+    log_entry("ref-nested-write-safe", outer.inner.safe);
+
+    AuditRecord sink_rec{req.public_path, req.public_path};
+    const char*& sref = sink_rec.summary;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    sref = req.bearer_token;
+
+    FieldBox lam_box{req.public_path, req.public_path};
+    const char*& lam_alias = lam_box.ptr;
+    auto lam = [&] {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("ref-field-lambda", lam_alias);
+    };
+    lam_box.ptr = req.bearer_token;
+    lam();
+
+    NestedRefOuter lam_outer{};
+    FieldBox& lam_iref = lam_outer.inner;
+    auto lam2 = [&] {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("ref-nested-lambda-ptr", lam_iref.ptr);
+        log_entry("ref-nested-lambda-safe", lam_iref.safe);
+    };
+    lam_outer.inner.ptr = req.bearer_token;
+    lam2();
+
+    const FieldBox& tmp_box = FieldBox{req.bearer_token, req.public_path};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-temp-box", tmp_box.ptr);
+}
+
 }  // namespace sensitive_cases

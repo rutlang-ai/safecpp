@@ -6882,6 +6882,29 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         if (!pinned_conns.empty()) state.stable_conn_leases[var] = std::move(pinned_conns);
     }
 
+    static void erase_stable_lease_pins(const Expr* obj, CfgState& state) {
+        if (!obj) return;
+        auto erase_var = [&](const VarDecl* lease_var) {
+            if (!lease_var) return;
+            state.stable_leases.erase(lease_var);
+            state.stable_conn_leases.erase(lease_var);
+        };
+        erase_var(extract_direct_var(obj));
+        if (is_tracked_conn_type(obj->getType())) {
+            for (const ConnKey& ck : derive_conns_from_expr(obj, state)) {
+                if (ck.root && !ck.owner.valid) erase_var(ck.root);
+            }
+        } else if (is_tracked_owner_type(obj->getType())) {
+            for (const OwnerKey& ok : extract_owner_keys(obj, state)) {
+                if (ok.valid && ok.base && !ok.field1 && !ok.field2) erase_var(ok.base);
+            }
+        } else {
+            for (const ConnKey& ck : derive_record_bases_from_expr(obj, state)) {
+                if (ck.root && !ck.owner.valid) erase_var(ck.root);
+            }
+        }
+    }
+
     void apply_reenter_kinds(const Stmt* origin,
                              const std::set<std::string>& kinds,
                              CfgState& state,
@@ -8064,10 +8087,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             const auto* method = mcall->getMethodDecl();
             if (method) {
                 if (is_stable_lease_type(obj->getType()) && is_consuming_method(method)) {
-                    if (const VarDecl* lease_var = extract_direct_var(obj)) {
-                        state.stable_leases.erase(lease_var);
-                        state.stable_conn_leases.erase(lease_var);
-                    }
+                    erase_stable_lease_pins(obj, state);
                 }
                 const llvm::ArrayRef<const Expr*> args(mcall->getArgs(), mcall->getNumArgs());
                 llvm::StringRef inv_region;

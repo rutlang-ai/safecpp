@@ -107,7 +107,7 @@ static_assert(sizeof(range_u32<0>) == 4);
 static_assert(sizeof(range_i32<INT32_MIN>) == 4);
 static_assert(sizeof(range_int<0, 16, u8>) == 1);
 static_assert(__is_trivially_copyable(range_u32<0, (i64{1} << 31)>));
-static_assert(__is_trivially_destructible(range_u32<0, (i64{1} << 31)>));
+static_assert(__is_trivially_copyable(range_i32<0, (i64{1} << 31)>));
 
 constexpr bool compact_range_int_checks() {
     constexpr i64 kMaxLen = (i64{1} << 31) - 1;

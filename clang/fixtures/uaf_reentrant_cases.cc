@@ -1,6 +1,7 @@
 #include "safecpp/linear_type.h"
 
 #include <span>
+#include <typeinfo>
 
 namespace reentrant_cases {
 
@@ -282,6 +283,153 @@ SAFECPP_NO_REENTER void bad_no_reenter_reentrant_capture_init() {
     // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
     auto cb = make_lambda_with_reentrant_capture();
     (void)cb;
+}
+
+struct Pump {
+    Pump() { dispatch_conn_events(); }
+};
+
+struct AnnotatedPump {
+    SAFECPP_MAY_REENTER(Conn) AnnotatedPump();
+};
+
+struct WrapperPump {
+    Pump p;
+    WrapperPump() {}
+};
+
+struct DefaultedWrapperPump {
+    Pump p;
+};
+
+struct DerivedPump : Pump {
+    DerivedPump() {}
+};
+
+void helper_constructs_pump() {
+    Pump p;
+    (void)p;
+}
+
+void helper_constructs_annotated_pump() {
+    AnnotatedPump p;
+    (void)p;
+}
+
+void helper_constructs_wrapper_pump() {
+    WrapperPump w;
+    (void)w;
+}
+
+void helper_constructs_defaulted_wrapper() {
+    DefaultedWrapperPump w;
+    (void)w;
+}
+
+void helper_constructs_derived_pump() {
+    DerivedPump d;
+    (void)d;
+}
+
+char good_pinned_across_pump(ConnSlot& conn) {
+    ConnPin pin(conn);
+    const char* h = conn.header();
+    Pump p;
+    (void)p;
+    return *h;
+}
+
+char bad_helper_constructs_pump(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_constructs_pump();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_direct_constructs_pump(ConnSlot& conn) {
+    const char* h = conn.header();
+    Pump p;
+    (void)p;
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_direct_constructs_annotated_pump(ConnSlot& conn) {
+    const char* h = conn.header();
+    AnnotatedPump p;
+    (void)p;
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_temp_constructs_pump(ConnSlot& conn) {
+    const char* h = conn.header();
+    (void)Pump();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_constructs_annotated_pump(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_constructs_annotated_pump();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_constructs_wrapper_pump(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_constructs_wrapper_pump();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_constructs_defaulted_wrapper(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_constructs_defaulted_wrapper();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_constructs_derived_pump(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_constructs_derived_pump();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_constructs_pump() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    Pump p;
+    (void)p;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_calls_pump_helper() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    helper_constructs_pump();
+}
+
+SAFECPP_MAY_REENTER(Conn) int reentrant_int();
+
+void helper_unevaluated_ops() {
+    (void)sizeof(reentrant_int());
+    (void)sizeof(Pump{});
+    (void)alignof(decltype(reentrant_int()));
+    (void)noexcept(reentrant_int());
+    (void)noexcept(Pump{});
+    (void)typeid(reentrant_int());
+    decltype(reentrant_int()) x = 0;
+    (void)x;
+    (void)requires { reentrant_int(); };
+}
+
+char good_unevaluated_helper_preserves_view(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_unevaluated_ops();
+    return *h;
+}
+
+SAFECPP_NO_REENTER void good_no_reenter_calls_unevaluated_helper() {
+    helper_unevaluated_ops();
 }
 
 }  // namespace reentrant_cases

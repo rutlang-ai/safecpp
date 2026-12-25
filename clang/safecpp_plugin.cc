@@ -6540,6 +6540,22 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 }
                 return true;
             }
+            bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
+            bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+            bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+            bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
+            bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
+            bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc, bool = true) { return true; }
+            bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
+            bool TraverseCXXTypeidExpr(CXXTypeidExpr* expr) {
+                if (!expr || expr->isTypeOperand() || !expr->isPotentiallyEvaluated()) return true;
+                return TraverseStmt(expr->getExprOperand());
+            }
+            bool VisitCXXConstructExpr(const CXXConstructExpr* ctor) {
+                if (const CXXConstructorDecl* decl = ctor->getConstructor())
+                    callees.insert(decl->getCanonicalDecl());
+                return true;
+            }
             bool VisitCallExpr(const CallExpr* call) {
                 if (const auto* callee = call->getDirectCallee()) {
                     callees.insert(callee->getCanonicalDecl());
@@ -6568,6 +6584,15 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             std::set<const FunctionDecl*> callees;
             DirectCallCollector collector(callees, kinds);
             collector.TraverseStmt(def->getBody());
+            if (const auto* ctor = dyn_cast<CXXConstructorDecl>(def)) {
+                for (const CXXCtorInitializer* init : ctor->inits()) {
+                    if (!init || !init->getInit()) continue;
+                    if (const auto* die = dyn_cast<CXXDefaultInitExpr>(init->getInit()))
+                        collector.TraverseStmt(const_cast<Expr*>(die->getExpr()));
+                    else
+                        collector.TraverseStmt(init->getInit());
+                }
+            }
             for (const FunctionDecl* target : callees) {
                 if (auto cached = reenter_summary_cache.find(target);
                     cached != reenter_summary_cache.end()) {
@@ -6658,12 +6683,12 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         if (scope_parents.empty()) return false;
         const Stmt* scope = scope_parents[0].get<Stmt>();
         if (!scope) return false;
-        const Stmt* cur = stmt;
-        for (unsigned depth = 0; cur && depth < 128; ++depth) {
-            if (cur == scope) return true;
-            const auto parents = context.getParents(*cur);
+        DynTypedNode cur = DynTypedNode::create(*stmt);
+        for (unsigned depth = 0; depth < 128; ++depth) {
+            if (cur.get<Stmt>() == scope) return true;
+            const auto parents = context.getParents(cur);
             if (parents.empty()) break;
-            cur = parents[0].get<Stmt>();
+            cur = parents[0];
         }
         return false;
     }
@@ -6712,20 +6737,22 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         if (!pinned_conns.empty()) state.stable_conn_leases[var] = std::move(pinned_conns);
     }
 
-    void apply_reentrant_call(const CallExpr* call, CfgState& state, bool report_diagnostics) {
-        const auto kinds = call_reenter_kinds(call);
-        if (kinds.empty()) return;
+    void apply_reenter_kinds(const Expr* origin,
+                             const std::set<std::string>& kinds,
+                             CfgState& state,
+                             bool report_diagnostics) {
+        if (!origin || kinds.empty()) return;
         if (report_diagnostics && current_function &&
             annotated(current_function, "safecpp.no_reenter")) {
-            report_uaf(call->getExprLoc(),
-                       call->getSourceRange(),
+            report_uaf(origin->getExprLoc(),
+                       origin->getSourceRange(),
                        4,
                        "SAFECPP_NO_REENTER function invokes reentrant call");
         }
         for (const auto& [var, owners] : state.aliases) {
             for (const OwnerKey& held : owners) {
                 if (record_matches_reenter(record_for_owner_key(held, current_function), kinds) &&
-                    !owner_pinned_by_stable_lease(held, state, call)) {
+                    !owner_pinned_by_stable_lease(held, state, origin)) {
                     state.dead_aliases.insert(var);
                     break;
                 }
@@ -6733,7 +6760,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         }
         invalidate_views(state, [&](const OwnerKey& owner) {
             return record_matches_reenter(record_for_owner_key(owner, current_function), kinds) &&
-                   !owner_pinned_by_stable_lease(owner, state, call);
+                   !owner_pinned_by_stable_lease(owner, state, origin);
         });
         for (const auto& [var, targets] : state.conn_aliases) {
             for (const ConnKey& ck : targets) {
@@ -6746,12 +6773,24 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                     rec = record_for_owner_key(ck.owner, current_function);
                 }
                 if (record_matches_reenter(rec, kinds) &&
-                    !conn_pinned_by_stable_lease(ck, state, call)) {
+                    !conn_pinned_by_stable_lease(ck, state, origin)) {
                     state.dead_conns.insert(var);
                     break;
                 }
             }
         }
+    }
+
+    void apply_reentrant_call(const CallExpr* call, CfgState& state, bool report_diagnostics) {
+        apply_reenter_kinds(call, call_reenter_kinds(call), state, report_diagnostics);
+    }
+
+    void apply_reentrant_ctor(const CXXConstructExpr* ctor_expr,
+                              CfgState& state,
+                              bool report_diagnostics) {
+        if (!ctor_expr) return;
+        if (const CXXConstructorDecl* ctor = ctor_expr->getConstructor())
+            apply_reenter_kinds(ctor_expr, function_reenter_kinds(ctor), state, report_diagnostics);
     }
 
     void invalidate_owner(const OwnerKey& key,
@@ -7884,6 +7923,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                     0,
                     state,
                     ctor_expr);
+                apply_reentrant_ctor(ctor_expr, state, report_diagnostics);
             }
             return;
         }

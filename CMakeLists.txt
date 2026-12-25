@@ -97,6 +97,24 @@ if(SAFECPP_BUILD_TESTS)
     )
     add_test(NAME test_safecpp_async_ownership COMMAND test_safecpp_async_ownership)
 
+    add_executable(test_safecpp_shard_affinity tests/test_shard_affinity.cc)
+    target_link_libraries(test_safecpp_shard_affinity PRIVATE safecpp::headers)
+    target_compile_options(test_safecpp_shard_affinity PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+    add_test(NAME test_safecpp_shard_affinity COMMAND test_safecpp_shard_affinity)
+
+    add_executable(test_safecpp_validated_view tests/test_validated_view.cc)
+    target_link_libraries(test_safecpp_validated_view PRIVATE safecpp::headers)
+    target_compile_options(test_safecpp_validated_view PRIVATE
+        -fno-exceptions -fno-rtti -Wall -Wextra
+        $<$<CXX_COMPILER_ID:Clang>:-Wconsumed;-Werror=consumed>
+    )
+    add_test(NAME test_safecpp_validated_view COMMAND test_safecpp_validated_view)
+
+    add_executable(test_safecpp_sensitive_context tests/test_sensitive_context.cc)
+    target_link_libraries(test_safecpp_sensitive_context PRIVATE safecpp::headers)
+    target_compile_options(test_safecpp_sensitive_context PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+    add_test(NAME test_safecpp_sensitive_context COMMAND test_safecpp_sensitive_context)
+
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         add_test(NAME test_safecpp_bounded_io_codegen
             COMMAND ${CMAKE_COMMAND}
@@ -134,6 +152,30 @@ if(SAFECPP_BUILD_TESTS)
                 -I${CMAKE_CURRENT_SOURCE_DIR}/include
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_async_ownership_compile_fail.cc
         )
+        add_test(NAME test_safecpp_shard_affinity_compile_fail
+            COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only
+                -Xclang -verify -Xclang -verify-ignore-unexpected=note
+                -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shard_affinity_compile_fail.cc
+        )
+        add_test(NAME test_safecpp_validated_view_compile_fail
+            COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only
+                -Wconsumed -Werror=consumed -Xclang -verify -Xclang -verify-ignore-unexpected=note
+                -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_validated_view_compile_fail.cc
+        )
+        add_test(NAME test_safecpp_validated_view_codegen
+            COMMAND ${CMAKE_COMMAND}
+                -DCOMPILER=${CMAKE_CXX_COMPILER}
+                -DINCLUDE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/include
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_validated_view_codegen.cmake
+        )
+        add_test(NAME test_safecpp_sensitive_context_compile_fail
+            COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only
+                -Xclang -verify -Xclang -verify-ignore-unexpected=note
+                -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sensitive_context_compile_fail.cc
+        )
         if(SAFECPP_BUILD_CLANG_PLUGIN)
             include(tests/gates.cmake)
             add_test(NAME test_safecpp_definite_init
@@ -157,6 +199,20 @@ if(SAFECPP_BUILD_TESTS)
                     -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
                     -Xclang -add-plugin -Xclang safecpp-uaf-lifetime-gate
                     -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/object_lifetime_cases.cc
+            )
+            add_test(NAME test_safecpp_shard_affinity_gate
+                COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0
+                    -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                    -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
+                    -Xclang -add-plugin -Xclang safecpp-uaf-shard-gate
+                    -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/shard_affinity_cases.cc
+            )
+            add_test(NAME test_safecpp_sensitive_data_gate
+                COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0
+                    -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                    -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
+                    -Xclang -add-plugin -Xclang safecpp-uaf-sensitive-gate
+                    -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/sensitive_data_cases.cc
             )
             foreach(suite IN ITEMS contract resource view init_contract span loop interval input callback storage_invalidation reentrant)
                 add_test(NAME test_safecpp_uaf_${suite}s

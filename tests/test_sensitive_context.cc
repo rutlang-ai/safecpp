@@ -1,0 +1,107 @@
+#include "safecpp/sensitive_context.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+
+using namespace safecpp;
+
+namespace {
+
+void expect(bool cond, const char* expr, int line) {
+    if (!cond) {
+        ::fprintf(stderr, "FAIL line %d: %s\n", line, expr);
+        ::exit(1);
+    }
+}
+
+#define EXPECT(expr) expect((expr), #expr, __LINE__)
+
+struct AuthorizationTag {};
+
+void test_reuse_keys() {
+    origin_authority api_origin{2, 0x1111222233334444ULL, 443};
+    origin_authority other_origin{2, 0x9999888877776666ULL, 443};
+    identity_digest alice, bob;
+    policy_digest strict_tls, relaxed_tls;
+    EXPECT(identity_digest::try_from(0xA11CEULL, &alice));
+    EXPECT(identity_digest::try_from(0xB0BULL, &bob));
+    EXPECT(policy_digest::try_from(100, &strict_tls));
+    EXPECT(policy_digest::try_from(200, &relaxed_tls));
+
+    reuse_key pooled_alice, req_alice, req_bob, req_other_policy, req_other_host, req_unverified;
+    EXPECT(reuse_key::try_make(api_origin, alice, strict_tls, true, &pooled_alice));
+    EXPECT(reuse_key::try_make(api_origin, alice, strict_tls, true, &req_alice));
+    EXPECT(reuse_key::try_make(api_origin, bob, strict_tls, true, &req_bob));
+    EXPECT(reuse_key::try_make(api_origin, alice, relaxed_tls, true, &req_other_policy));
+    EXPECT(reuse_key::try_make(other_origin, alice, strict_tls, true, &req_other_host));
+    EXPECT(reuse_key::try_make(api_origin, alice, strict_tls, false, &req_unverified));
+
+    // Exact destination + credential identity + policy + verification match succeeds.
+    EXPECT(try_reuse_connection(pooled_alice, req_alice));
+    // Credential change (CVE-2026-3784) must fail closed!
+    EXPECT(!try_reuse_connection(pooled_alice, req_bob));
+    // TLS verification policy change (CVE-2024-0853) must fail closed!
+    EXPECT(!try_reuse_connection(pooled_alice, req_other_policy));
+    EXPECT(!try_reuse_connection(pooled_alice, req_unverified));
+    // Destination change must fail closed!
+    EXPECT(!try_reuse_connection(pooled_alice, req_other_host));
+    // Invalid key must fail closed!
+    EXPECT(!try_reuse_connection(reuse_key{}, req_alice));
+}
+
+void test_destination_aware_forwarding_and_redaction() {
+    origin_authority orig{2, 0xAAAABBBBULL, 443};
+    origin_authority redirect{2, 0xCCCCDDDDULL, 443};
+    const u8 token[] = {'B', 'e', 'a', 'r', 'e', 'r', ' ', 'X'};
+    sensitive_value<AuthorizationTag> auth(token);
+
+    // Redaction never exposes secret bytes.
+    redacted_log_view log = auth.redact();
+    EXPECT(log.text[0] == '[' && log.original_size == sizeof(token));
+
+    const u8* out_ptr = nullptr;
+    size_t out_len = 0;
+
+    // Same-origin forwarding succeeds.
+    EXPECT(auth.try_forward(orig, orig, forward_policy::SameOriginOnly, &out_ptr, &out_len) ==
+           forward_outcome::Forwarded);
+    EXPECT(out_ptr == token && out_len == sizeof(token));
+
+    // Cross-origin redirect denied under SameOriginOnly (CVE-2018-1000007).
+    EXPECT(auth.try_forward(orig, redirect, forward_policy::SameOriginOnly, &out_ptr, &out_len) ==
+           forward_outcome::Denied);
+    EXPECT(out_ptr == nullptr && out_len == 0);
+
+    // Cross-origin redirect stripped under StripOnRedirect.
+    EXPECT(auth.try_forward(orig, redirect, forward_policy::StripOnRedirect, &out_ptr, &out_len) ==
+           forward_outcome::Stripped);
+    EXPECT(out_ptr == nullptr && out_len == 0);
+
+    // Cross-origin redirect allowed only with ExplicitCrossOriginAllow.
+    EXPECT(auth.try_forward(orig, redirect, forward_policy::ExplicitCrossOriginAllow, &out_ptr,
+                            &out_len) == forward_outcome::Forwarded);
+    EXPECT(out_ptr == token && out_len == sizeof(token));
+}
+
+void test_secret_buffer_wipe() {
+    u8 raw[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    explicit_zero(raw, sizeof(raw));
+    for (u8 b : raw) EXPECT(b == 0);
+
+    secret_buffer<16> buf;
+    const u8 key[] = {'s', 'e', 'c', 'r', 'e', 't'};
+    EXPECT(buf.try_assign(key, sizeof(key)));
+    EXPECT(buf.size() == sizeof(key));
+    EXPECT(buf.redact().original_size == sizeof(key));
+    buf.wipe();
+    EXPECT(buf.size() == 0);
+}
+
+}  // namespace
+
+int main() {
+    test_reuse_keys();
+    test_destination_aware_forwarding_and_redaction();
+    test_secret_buffer_wipe();
+    return 0;
+}

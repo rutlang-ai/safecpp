@@ -13,7 +13,7 @@ import sys
 from safecpp_results import Result, SuccessCache, write_sarif
 
 INCLUDE = Path(__file__).resolve().parents[1] / 'include'
-GATES = ('cfg', 'pointer', 'heap', 'allocator', 'init', 'reset', 'lifetime')
+GATES = ('cfg', 'pointer', 'heap', 'allocator', 'init', 'reset', 'lifetime', 'shard', 'sensitive')
 COMPLETION = 'safecpp-uaf-complete: '
 
 
@@ -24,7 +24,8 @@ def selected_gates(value):
     for name in names:
         if name not in (*GATES, 'borrow'):
             raise argparse.ArgumentTypeError(
-                f'unknown check {name!r}, use cfg, borrow, pointer, heap, allocator, init, reset or lifetime')
+                f'unknown check {name!r}, use cfg, borrow, pointer, heap, allocator, init, reset, '
+                'lifetime, shard or sensitive')
     if 'borrow' in names:
         names.append('cfg')
     return tuple(gate for gate in GATES if gate in names)
@@ -191,8 +192,9 @@ def main(argv, *, cfg_only=False):
         parser = commands_parser.add_parser('check', help='check C++ lifetimes and initialization',
                                             description='Check C++ lifetimes and initialization with Clang.')
         parser.add_argument('--checks', type=selected_gates, default=GATES, metavar='LIST',
-                            help='comma-separated cfg, borrow, pointer, heap, allocator, init, reset, lifetime '
-                                 '(default: all). CFG and borrow always run together.')
+                            help='comma-separated cfg, borrow, pointer, heap, allocator, init, '
+                                 'reset, lifetime, shard, sensitive (default: all). '
+                                 'CFG and borrow always run together.')
     parser.usage = '%(prog)s [options] [FILE ...] [-- CLANG_FLAGS ...]'
     parser.add_argument('files', nargs='*', metavar='FILE', help='C++ source files')
     parser.add_argument('-p', '--build-path', type=Path,

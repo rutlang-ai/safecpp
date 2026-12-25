@@ -1,11 +1,19 @@
+#include "safecpp/async_ownership.h"
 #include "safecpp/bounded_io.h"
 #include "safecpp/byte_span.h"
 #include "safecpp/checked_arithmetic.h"
 #include "safecpp/checked_index_range.h"
+#include "safecpp/complete_reset.h"
+#include "safecpp/initialized_memory.h"
 #include "safecpp/integer_conversion.h"
 #include "safecpp/linear_type.h"
 #include "safecpp/modular_int.h"
+#include "safecpp/object_lifetime.h"
 #include "safecpp/range_int.h"
+#include "safecpp/semantic_int.h"
+#include "safecpp/sensitive_context.h"
+#include "safecpp/shard_affinity.h"
+#include "safecpp/validated_view.h"
 
 #include <stdio.h>
 #include <stdlib.h>

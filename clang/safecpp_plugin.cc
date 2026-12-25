@@ -4458,6 +4458,31 @@ class UafPointerGateVisitor : public RecursiveASTVisitor<UafPointerGateVisitor> 
                record->getDeclContext()->getRedeclContext()->isTranslationUnit();
     }
 
+    // Narrow TCB for reviewed safecpp view primitives whose private pointer is
+    // bound to an explicit extent, input_version, or redaction contract.
+    bool is_safecpp_reviewed_view_field(const DeclaratorDecl& member,
+                                        const CXXRecordDecl& owner) const {
+        if (!isa<FieldDecl>(member) || !member.getIdentifier()) return false;
+        const auto& source = context.getSourceManager();
+        const auto loc = source.getExpansionLoc(member.getLocation());
+        const auto file = source.getFileEntryRefForID(source.getFileID(loc));
+        if (!file) return false;
+        const llvm::StringRef path = file->getFileEntry().tryGetRealPathName();
+        const std::string qname = owner.getQualifiedNameAsString();
+        const llvm::StringRef fname = member.getName();
+        if (path.ends_with("/safecpp/validated_view.h") && member.getAccess() == AS_private &&
+            fname == "data_" &&
+            (qname == "safecpp::raw_view" || qname == "safecpp::parsed_view" ||
+             qname == "safecpp::normalized_view" || qname == "safecpp::authorized_view"))
+            return true;
+        if (path.ends_with("/safecpp/sensitive_context.h") &&
+            ((member.getAccess() == AS_private && fname == "data_" &&
+              qname == "safecpp::sensitive_value") ||
+             (fname == "text" && qname == "safecpp::redacted_log_view")))
+            return true;
+        return false;
+    }
+
     // The cursor advances this private pointer together with its remaining extent.
     // Do not exempt the rest of the record or similarly named application types.
     bool is_byte_cursor_address(const DeclaratorDecl& member, const CXXRecordDecl& owner) const {
@@ -4734,7 +4759,8 @@ class UafPointerGateVisitor : public RecursiveASTVisitor<UafPointerGateVisitor> 
         const auto& source = context.getSourceManager();
         const auto loc = source.getExpansionLoc(member.getLocation());
         if (!is_runtime_location(loc) || is_crypto_span_data(member, *owner) ||
-            is_byte_cursor_address(member, *owner))
+            is_byte_cursor_address(member, *owner) ||
+            is_safecpp_reviewed_view_field(member, *owner))
             return;
         OriginInfo origins;
         TemplateFrames frames;
@@ -8958,6 +8984,8 @@ public:
 #include "definite_init.inc"
 #include "complete_reset.inc"
 #include "object_lifetime.inc"
+#include "shard_affinity.inc"
+#include "sensitive_data.inc"
 
 // In coverage mode the driver needs positive evidence from each visitor,
 // even when the translation unit produces no diagnostics.
@@ -9103,3 +9131,9 @@ static FrontendPluginRegistry::Add<UafGateAction<CompleteResetVisitor>> reset_re
 static FrontendPluginRegistry::Add<UafGateAction<ObjectLifetimeVisitor>> lifetime_registration(
     "safecpp-uaf-lifetime-gate",
     "Check object lifetime, alignment, and bytewise operations on nontrivial owners");
+static FrontendPluginRegistry::Add<UafGateAction<ShardAffinityVisitor>> shard_registration(
+    "safecpp-uaf-shard-gate",
+    "Check cross-shard message transferability and shard-local storage affinity");
+static FrontendPluginRegistry::Add<UafGateAction<SensitiveDataVisitor>> sensitive_registration(
+    "safecpp-uaf-sensitive-gate",
+    "Check explicit redaction of sensitive values before log sinks");

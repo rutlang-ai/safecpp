@@ -84,7 +84,7 @@ template <TriviallyCopyableObject T, size_t N>
 
 template <TriviallyCopyableObject T>
 [[nodiscard]] inline T load_exact_bytes(const u8 (&src)[sizeof(T)]) noexcept {
-    T out;
+    T out{};
     __builtin_memcpy(&out, src, sizeof(T));
     return out;
 }

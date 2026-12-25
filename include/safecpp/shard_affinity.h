@@ -124,11 +124,11 @@ public:
     }
 
     [[nodiscard]] constexpr T* try_access(shard_id current) noexcept {
-        return belongs_to(current) ? &value_ : nullptr;
+        return belongs_to(current) ? __builtin_addressof(value_) : nullptr;
     }
 
     [[nodiscard]] constexpr const T* try_access(shard_id current) const noexcept {
-        return belongs_to(current) ? &value_ : nullptr;
+        return belongs_to(current) ? __builtin_addressof(value_) : nullptr;
     }
 
     [[nodiscard]] inline T& access_or_trap(shard_id current) noexcept {
@@ -178,12 +178,12 @@ public:
 
     [[nodiscard]] constexpr const Payload* try_open(shard_id current_shard) const noexcept {
         if (!target_.is_valid() || current_shard != target_) return nullptr;
-        return &payload_;
+        return __builtin_addressof(payload_);
     }
 
     [[nodiscard]] constexpr Payload* try_open_mut(shard_id current_shard) noexcept {
         if (!target_.is_valid() || current_shard != target_) return nullptr;
-        return &payload_;
+        return __builtin_addressof(payload_);
     }
 };
 

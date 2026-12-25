@@ -442,6 +442,13 @@ void indirect_lvalue_storage_capacity_cases(unsigned char* dst, unsigned char* d
     __builtin_memcpy(&(cond ? *arr : *a4), src, 16);
     // Valid size within max of branches is not falsely rejected.
     __builtin_memcpy(&(cond ? *arr : *a4), src, 8);
+
+    // `__builtin_addressof` follows the same capacity rules as `&`.
+    __builtin_memcpy(__builtin_addressof(*dst), src, 16);
+    // expected-warning@+1 {{[lifetime] bytewise operation size exceeds destination storage}}
+    __builtin_memcpy(__builtin_addressof(hdr_ref), src, sizeof(TrivialHeader) + 4);
+    // expected-warning@+1 {{[lifetime] bytewise operation size exceeds destination storage}}
+    __builtin_memcpy(__builtin_addressof(*arr), src, 16);
 }
 
 }  // namespace lifetime_cases

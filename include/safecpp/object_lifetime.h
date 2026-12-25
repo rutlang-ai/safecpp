@@ -132,14 +132,14 @@ template <TriviallyCopyableObject T, size_t N>
 template <TriviallyCopyableObject T>
 [[nodiscard]] inline T load_exact_bytes(const u8 (&src)[sizeof(T)]) noexcept {
     T out{};
-    __builtin_memcpy(&out, src, sizeof(T));
+    __builtin_memcpy(__builtin_addressof(out), src, sizeof(T));
     return out;
 }
 
 template <TriviallyCopyableObject T>
 [[nodiscard]] inline bool try_store_bytes(u8* dst, size_t len, const T& value) noexcept {
     if (dst == nullptr || len < sizeof(T)) return false;
-    __builtin_memcpy(dst, &value, sizeof(T));
+    __builtin_memcpy(dst, __builtin_addressof(value), sizeof(T));
     return true;
 }
 
@@ -156,7 +156,7 @@ template <TriviallyCopyableObject T, size_t N>
 
 template <TriviallyCopyableObject T>
 inline void store_exact_bytes(u8 (&dst)[sizeof(T)], const T& value) noexcept {
-    __builtin_memcpy(dst, &value, sizeof(T));
+    __builtin_memcpy(dst, __builtin_addressof(value), sizeof(T));
 }
 
 // Reinterpret raw storage as an implicit-lifetime object only after verifying
@@ -227,10 +227,12 @@ public:
         return true;
     }
 
-    [[nodiscard]] T* try_get() noexcept { return constructed_ ? &raw_holder()->value : nullptr; }
+    [[nodiscard]] T* try_get() noexcept {
+        return constructed_ ? __builtin_addressof(raw_holder()->value) : nullptr;
+    }
 
     [[nodiscard]] const T* try_get() const noexcept {
-        return constructed_ ? &raw_holder()->value : nullptr;
+        return constructed_ ? __builtin_addressof(raw_holder()->value) : nullptr;
     }
 
     [[nodiscard]] T& get_or_trap() noexcept {

@@ -143,6 +143,17 @@ class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> 
     // explicit byte-pointer casts like `(char*)int_arr + k` are never misread as
     // element-scaled offsets. Returns false for raw pointers, nested subscripts
     // (e.g., `&m[0][0]`), dynamic indices, negative offsets, or indices > N.
+    static const Expr* addr_of_operand(const Expr* expr) {
+        if (!expr) return nullptr;
+        if (const auto* op = dyn_cast<UnaryOperator>(expr); op && op->getOpcode() == UO_AddrOf)
+            return op->getSubExpr();
+        if (const auto* call = dyn_cast<CallExpr>(expr);
+            call && call->getBuiltinCallee() == Builtin::BI__builtin_addressof &&
+            call->getNumArgs() == 1)
+            return call->getArg(0);
+        return nullptr;
+    }
+
     bool resolve_constant_array_slice(const Expr* expr, uint64_t& elem_bytes, uint64_t& elem_count,
                                       uint64_t& offset_elems, unsigned depth = 0) const {
         if (!expr || depth > 32) return false;
@@ -167,8 +178,8 @@ class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> 
             return false;
         }
 
-        if (const auto* op = dyn_cast<UnaryOperator>(expr); op && op->getOpcode() == UO_AddrOf) {
-            const Expr* sub = op->getSubExpr()->IgnoreParens();
+        if (const Expr* addr_sub = addr_of_operand(expr)) {
+            const Expr* sub = addr_sub->IgnoreParens();
             const auto* arr_sub = dyn_cast<ArraySubscriptExpr>(sub);
             if (!arr_sub) return false;
             const Expr* base = arr_sub->getBase()->IgnoreParenImpCasts();
@@ -262,8 +273,8 @@ class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> 
             bytes = remaining * elem_bytes;
             return true;
         }
-        if (const auto* op = dyn_cast<UnaryOperator>(inner); op && op->getOpcode() == UO_AddrOf)
-            return known_lvalue_storage_size(op->getSubExpr(), bytes, depth + 1);
+        if (const Expr* addr_sub = addr_of_operand(inner))
+            return known_lvalue_storage_size(addr_sub, bytes, depth + 1);
         return false;
     }
 
@@ -426,8 +437,7 @@ class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> 
             return nullptr;
         }
 
-        if (const auto* op = dyn_cast<UnaryOperator>(expr); op && op->getOpcode() == UO_AddrOf)
-            expr = op->getSubExpr()->IgnoreParens();
+        if (const Expr* addr_sub = addr_of_operand(expr)) expr = addr_sub->IgnoreParens();
         if (const auto* arr = dyn_cast<ArraySubscriptExpr>(expr)) {
             int64_t idx = 0;
             if (eval_signed_i64(arr->getIdx(), idx)) {

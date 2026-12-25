@@ -66,10 +66,40 @@ void test_shard_message() {
     EXPECT(msg.try_open(dst)->bytes == 256);
 }
 
+struct OverloadedAddrPayload {
+    int v = 0;
+
+    OverloadedAddrPayload* operator&() noexcept { return __builtin_addressof(decoy()); }
+    const OverloadedAddrPayload* operator&() const noexcept {
+        return __builtin_addressof(decoy());
+    }
+
+    static OverloadedAddrPayload& decoy() noexcept {
+        static OverloadedAddrPayload d{99};
+        return d;
+    }
+};
+
+void test_overloaded_address_of() {
+    shard_id s0 = shard_id::constant<0>();
+    shard_id s1 = shard_id::constant<1>();
+    shard_local<OverloadedAddrPayload> local(s0, OverloadedAddrPayload{42});
+    EXPECT(local.try_access(s0) != nullptr && local.try_access(s0)->v == 42);
+    const shard_local<OverloadedAddrPayload>& clocal = local;
+    EXPECT(clocal.try_access(s0) != nullptr && clocal.try_access(s0)->v == 42);
+
+    shard_message<OverloadedAddrPayload> msg;
+    EXPECT(shard_message<OverloadedAddrPayload>::try_make(s0, s1, OverloadedAddrPayload{42}, &msg));
+    EXPECT(msg.try_open(s1) != nullptr && msg.try_open(s1)->v == 42);
+    EXPECT(msg.try_open_mut(s1) != nullptr && msg.try_open_mut(s1)->v == 42);
+    EXPECT(OverloadedAddrPayload::decoy().v == 99);
+}
+
 }  // namespace
 
 int main() {
     test_shard_id_and_local();
     test_shard_message();
+    test_overloaded_address_of();
     return 0;
 }

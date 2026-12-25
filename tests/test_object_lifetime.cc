@@ -223,11 +223,53 @@ void test_typed_slot() {
     EXPECT(destroyed == 2);
 }
 
+struct OverloadedAddrOf {
+    int v = 0;
+
+    OverloadedAddrOf* operator&() noexcept { return __builtin_addressof(decoy()); }
+    const OverloadedAddrOf* operator&() const noexcept { return __builtin_addressof(decoy()); }
+
+    static OverloadedAddrOf& decoy() noexcept {
+        static OverloadedAddrOf d{99};
+        return d;
+    }
+};
+
+static_assert(TriviallyCopyableObject<OverloadedAddrOf>);
+
+void test_overloaded_address_of() {
+    OverloadedAddrOf::decoy().v = 99;
+    OverloadedAddrOf in{42};
+    EXPECT((&in)->v == 99);
+
+    u8 exact[sizeof(OverloadedAddrOf)]{};
+    store_exact_bytes(exact, in);
+    OverloadedAddrOf out = load_exact_bytes<OverloadedAddrOf>(exact);
+    EXPECT(out.v == 42);
+    EXPECT(OverloadedAddrOf::decoy().v == 99);
+
+    u8 dyn[sizeof(OverloadedAddrOf)]{};
+    EXPECT(try_store_bytes(dyn, sizeof(dyn), in));
+    OverloadedAddrOf dyn_out{0};
+    EXPECT(try_load_bytes(dyn, sizeof(dyn), __builtin_addressof(dyn_out)));
+    EXPECT(dyn_out.v == 42);
+    EXPECT(OverloadedAddrOf::decoy().v == 99);
+
+    typed_slot<OverloadedAddrOf> slot;
+    EXPECT(slot.try_emplace(OverloadedAddrOf{42}));
+    EXPECT(slot.try_get() != nullptr);
+    EXPECT(slot.try_get()->v == 42);
+    const typed_slot<OverloadedAddrOf>& cslot = slot;
+    EXPECT(cslot.try_get() != nullptr);
+    EXPECT(cslot.try_get()->v == 42);
+}
+
 }  // namespace
 
 int main() {
     test_byte_load_store();
     test_start_lifetime_as();
     test_typed_slot();
+    test_overloaded_address_of();
     return 0;
 }

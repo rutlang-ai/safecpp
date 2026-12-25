@@ -1660,4 +1660,127 @@ char bad_real_reentrant_after_builtin(ConnSlot& conn) {
     return *h;
 }
 
+int may_throw_filler_init();
+int no_throw_filler_init() noexcept;
+
+struct ThrowingFillerArray {
+    int x = may_throw_filler_init();
+    static void* operator new[](decltype(sizeof(0))) noexcept;
+    SAFECPP_MAY_REENTER(Conn) static void operator delete[](void*) noexcept;
+};
+
+struct NoThrowFillerArray {
+    int x = no_throw_filler_init();
+    static void* operator new[](decltype(sizeof(0))) noexcept;
+    SAFECPP_MAY_REENTER(Conn) static void operator delete[](void*) noexcept;
+};
+
+struct ThrowingFillerDtor {
+    int x = may_throw_filler_init();
+    ~ThrowingFillerDtor() { dispatch_conn_events(); }
+};
+
+void helper_new_throwing_filler_array() {
+    auto* p = new ThrowingFillerArray[2]{};
+    (void)p;
+}
+
+void helper_new_partial_throwing_filler_array() {
+    auto* p = new ThrowingFillerArray[2]{{0}};
+    (void)p;
+}
+
+void helper_new_nothrow_filler_array() {
+    auto* p = new NoThrowFillerArray[2]{};
+    (void)p;
+}
+
+void helper_agg_throwing_filler_dtor() {
+    ThrowingFillerDtor arr[2]{};
+    (void)arr;
+}
+
+void helper_agg_partial_throwing_filler_dtor() {
+    ThrowingFillerDtor arr[2]{{0}};
+    (void)arr;
+}
+
+char bad_new_throwing_filler_array(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_new_throwing_filler_array();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_new_throwing_filler_array() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    helper_new_throwing_filler_array();
+}
+
+char bad_new_partial_throwing_filler_array(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_new_partial_throwing_filler_array();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char good_new_nothrow_filler_array(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_new_nothrow_filler_array();
+    return *h;
+}
+
+SAFECPP_NO_REENTER void good_no_reenter_new_nothrow_filler_array() {
+    helper_new_nothrow_filler_array();
+}
+
+char bad_agg_throwing_filler_dtor(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_agg_throwing_filler_dtor();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_agg_partial_throwing_filler_dtor(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_agg_partial_throwing_filler_dtor();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+struct FillerReentrantCall {
+    int x = reentrant_int();
+};
+
+char bad_direct_agg_throwing_filler_dtor(ConnSlot& conn) {
+    const char* h = conn.header();
+    ThrowingFillerDtor arr[2]{};
+    (void)arr;
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_direct_agg_partial_throwing_filler_dtor(ConnSlot& conn) {
+    const char* h = conn.header();
+    ThrowingFillerDtor arr[2]{{0}};
+    (void)arr;
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char good_direct_agg_single_throwing_filler(ConnSlot& conn) {
+    const char* h = conn.header();
+    ThrowingFillerDtor arr[1]{};
+    (void)arr;
+    return *h;
+}
+
+char bad_direct_agg_filler_call_reentrant(ConnSlot& conn) {
+    const char* h = conn.header();
+    FillerReentrantCall arr[2]{};
+    (void)arr;
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
 }  // namespace reentrant_cases

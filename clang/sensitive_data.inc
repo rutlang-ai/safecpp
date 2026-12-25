@@ -215,24 +215,54 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             return true;
         }
 
-        // Peel subscripts (and outer dot accesses like `boxes[0].ptr`) to find the
-        // backing local array or member array for a conservative weak update.
+        // Peel subscripts, arrow member accesses, and dereferences (plus outer dot accesses
+        // like `boxes[0].ptr` or `(*box).ptr`) to find the backing local variable or member
+        // path for a conservative weak update.
         const Expr* cur = expr->IgnoreParenImpCasts();
-        bool saw_subscript = false;
-        for (unsigned depth = 0; cur && depth < 16; ++depth) {
+        bool saw_indirection = false;
+        for (unsigned step = 0; cur && step < 16; ++step) {
+            if (const auto* ref = dyn_cast<DeclRefExpr>(cur)) {
+                if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl());
+                    bd && bd->getBinding()) {
+                    cur = bd->getBinding()->IgnoreParenImpCasts();
+                    continue;
+                }
+            }
             if (const auto* sub = dyn_cast<ArraySubscriptExpr>(cur)) {
-                saw_subscript = true;
+                saw_indirection = true;
                 cur = sub->getBase()->IgnoreParenImpCasts();
                 continue;
             }
+            if (const auto* uop = dyn_cast<UnaryOperator>(cur);
+                uop && uop->getOpcode() == UO_Deref) {
+                saw_indirection = true;
+                cur = uop->getSubExpr()->IgnoreParenImpCasts();
+                if (const auto* bin = dyn_cast<BinaryOperator>(cur);
+                    bin && (bin->getOpcode() == BO_Add || bin->getOpcode() == BO_Sub)) {
+                    const Expr* lhs = bin->getLHS()->IgnoreParenImpCasts();
+                    const Expr* rhs = bin->getRHS()->IgnoreParenImpCasts();
+                    if (lhs->getType()->isPointerType())
+                        cur = lhs;
+                    else if (rhs->getType()->isPointerType())
+                        cur = rhs;
+                }
+                continue;
+            }
             if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(cur);
-                op_call && op_call->getOperator() == OO_Subscript && op_call->getNumArgs() >= 1) {
-                saw_subscript = true;
+                op_call && op_call->getNumArgs() >= 1 &&
+                (op_call->getOperator() == OO_Subscript || op_call->getOperator() == OO_Arrow ||
+                 (op_call->getOperator() == OO_Star && op_call->getNumArgs() == 1))) {
+                saw_indirection = true;
                 cur = op_call->getArg(0)->IgnoreParenImpCasts();
                 continue;
             }
-            if (const auto* mem = dyn_cast<MemberExpr>(cur); mem && !mem->isArrow()) {
-                if (saw_subscript) {
+            if (const auto* mem = dyn_cast<MemberExpr>(cur)) {
+                if (mem->isArrow()) {
+                    saw_indirection = true;
+                    cur = mem->getBase()->IgnoreParenImpCasts();
+                    continue;
+                }
+                if (saw_indirection) {
                     if (member_path(cur, out_field)) {
                         is_field = true;
                         is_weak = true;
@@ -249,7 +279,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             }
             break;
         }
-        if (!saw_subscript) return false;
+        if (!saw_indirection) return false;
         if (member_path(cur, out_field)) {
             is_field = true;
             is_weak = true;

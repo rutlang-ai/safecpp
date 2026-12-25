@@ -1386,4 +1386,89 @@ void bad_heap_initializers(const RequestSecrets& req) {
     log_entry("new-placement-ptr", slot_ptr->ptr);
 }
 
+struct SmartFieldBoxPtr {
+    FieldBox* p = nullptr;
+    FieldBox* operator->() const { return p; }
+    FieldBox& operator*() const { return *p; }
+};
+
+struct PtrFieldHolder {
+    FieldBox* box_ptr = nullptr;
+    const char* safe = nullptr;
+};
+
+void good_pointer_member_writes(const RequestSecrets& req) {
+    auto clean = new FieldBox{};
+    clean->ptr = req.public_path;
+    log_entry("ptr-clean", clean->ptr);
+
+    auto reset = new FieldBox{};
+    reset->ptr = req.bearer_token;
+    reset = new FieldBox{req.public_path, req.public_path};
+    log_entry("ptr-reset", reset->ptr);
+}
+
+void bad_pointer_member_writes(const RequestSecrets& req,
+                               SAFECPP_SENSITIVE const ThrowingSecretReader& secret) {
+    auto box = new FieldBox{};
+    box->ptr = req.bearer_token;
+    // Weak update: writing clean data to another field must not clear taint.
+    box->safe = req.public_path;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-arrow-write", box->ptr);
+
+    auto deref_box = new FieldBox{};
+    (*deref_box).ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-deref-member", deref_box->ptr);
+
+    const char* slot = req.public_path;
+    const char** slot_pp = &slot;
+    *slot_pp = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-deref-scalar", *slot_pp);
+
+    const char* arr[2]{req.public_path, req.public_path};
+    const char** arr_p = arr;
+    *(arr_p + 1) = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-arith-deref", *(arr_p + 1));
+
+    PtrFieldHolder holder{new FieldBox{}, req.public_path};
+    holder.box_ptr->ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-holder-field", holder.box_ptr->ptr);
+    log_entry("ptr-holder-safe", holder.safe);
+
+    SmartFieldBoxPtr sp{new FieldBox{}};
+    sp->ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-smart-arrow", sp->ptr);
+
+    SmartFieldBoxPtr sp2{new FieldBox{}};
+    (*sp2).ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-smart-deref", sp2->ptr);
+
+    FieldBox* ptrs[2]{new FieldBox{}, new FieldBox{}};
+    ptrs[0]->ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-array-arrow", ptrs[0]->ptr);
+
+    auto out_box = new FieldBox{};
+    secret.read(&out_box->ptr);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-out-param", out_box->ptr);
+
+    auto tbox = new TextBufBox{};
+    tbox->buf += req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-compound-assign", tbox->buf);
+
+    AuditRecord sink_storage{req.public_path, req.public_path};
+    AuditRecord* sink_ptr = &sink_storage;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    sink_ptr->summary = req.bearer_token;
+}
+
 }  // namespace sensitive_cases

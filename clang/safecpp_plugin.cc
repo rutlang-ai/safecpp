@@ -5094,16 +5094,72 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         const FieldDecl* field1 = nullptr;
         const FieldDecl* field2 = nullptr;
         bool valid = false;
+        // Empty region represents the whole owner ("*"). A non-empty region
+        // represents a proven disjoint sub-region (e.g. "head" vs "tail").
+        llvm::StringRef region;
 
-        bool operator==(const OwnerKey& other) const {
+        OwnerKey without_region() const {
+            OwnerKey copy = *this;
+            copy.region = {};
+            return copy;
+        }
+
+        bool same_base(const OwnerKey& other) const {
             return std::tie(valid, base, base_origin, field1, field2) ==
                    std::tie(other.valid, other.base, other.base_origin, other.field1, other.field2);
         }
+
+        bool operator==(const OwnerKey& other) const {
+            return std::tie(valid, base, base_origin, field1, field2, region) ==
+                   std::tie(other.valid, other.base, other.base_origin, other.field1, other.field2,
+                            other.region);
+        }
         bool operator<(const OwnerKey& other) const {
-            return std::tie(valid, base, base_origin, field1, field2) <
-                   std::tie(other.valid, other.base, other.base_origin, other.field1, other.field2);
+            return std::tie(valid, base, base_origin, field1, field2, region) <
+                   std::tie(other.valid, other.base, other.base_origin, other.field1, other.field2,
+                            other.region);
         }
     };
+
+    static bool owner_matches_invalidation(const OwnerKey& held,
+                                           const OwnerKey& target,
+                                           llvm::StringRef inv_region) {
+        if (!held.same_base(target)) return false;
+        if (inv_region.empty() || inv_region == "all") return true;
+        if (held.region.empty() || held.region == "all") return true;
+        return held.region == inv_region;
+    }
+
+    static llvm::StringRef annotation_suffix(const Decl* decl, llvm::StringRef prefix) {
+        if (!decl) return {};
+        for (const auto* attr : decl->specific_attrs<AnnotateAttr>()) {
+            llvm::StringRef name = attr->getAnnotation();
+            if (name.consume_front(prefix)) return name;
+        }
+        return {};
+    }
+
+    static bool has_view_attr(const Decl* decl) {
+        return annotated(decl, "safecpp.view") ||
+               !annotation_suffix(decl, "safecpp.view_region.").empty();
+    }
+
+    static llvm::StringRef view_region_attr(const Decl* decl) {
+        llvm::StringRef r = annotation_suffix(decl, "safecpp.view_region.");
+        return r == "all" ? llvm::StringRef{} : r;
+    }
+
+    static bool has_invalidation_attr(const Decl* decl) {
+        return annotated(decl, "safecpp.invalidates") || annotated(decl, "safecpp.rebinds") ||
+               !annotation_suffix(decl, "safecpp.invalidates_region.").empty();
+    }
+
+    static llvm::StringRef invalidation_region_attr(const Decl* decl) {
+        if (annotated(decl, "safecpp.invalidates") || annotated(decl, "safecpp.rebinds"))
+            return {};
+        llvm::StringRef r = annotation_suffix(decl, "safecpp.invalidates_region.");
+        return r == "all" ? llvm::StringRef{} : r;
+    }
 
     struct ConnKey {
         const VarDecl* root = nullptr;
@@ -5363,18 +5419,25 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         return nullptr;
     }
 
-    // Recover all possible owners of a returned view from the visible declaration.
-    // An operator call can carry an implicit receiver in its argument list.
-    static llvm::SmallVector<const Expr*, 2> view_sources(const CallExpr* call) {
-        llvm::SmallVector<const Expr*, 2> sources;
+    // Recover all possible owners of a returned view from the visible declaration,
+    // together with any proven disjoint region tag.
+    static llvm::SmallVector<std::pair<const Expr*, llvm::StringRef>, 2> view_region_sources(
+        const CallExpr* call) {
+        llvm::SmallVector<std::pair<const Expr*, llvm::StringRef>, 2> sources;
         const auto* callee = call->getDirectCallee();
         if (!callee) return sources;
-        auto add = [&](const Expr* source) {
-            if (source && is_tracked_owner_type(source->getType())) sources.push_back(source);
+        auto add = [&](const Expr* source, llvm::StringRef region) {
+            if (source && is_tracked_owner_type(source->getType()))
+                sources.emplace_back(source, region);
         };
         const unsigned offset = call_arg_offset(call, callee);
         for (unsigned i = 0; i < callee->getNumParams() && i + offset < call->getNumArgs(); ++i) {
-            if (annotated(callee->getParamDecl(i), "safecpp.view")) add(call->getArg(i + offset));
+            const auto* param = callee->getParamDecl(i);
+            if (has_view_attr(param)) {
+                llvm::StringRef r = view_region_attr(param);
+                if (r.empty()) r = view_region_attr(callee);
+                add(call->getArg(i + offset), r);
+            }
         }
 
         // An explicit parameter contract takes precedence over legacy getter names.
@@ -5382,19 +5445,25 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
         const auto name = callee->getIdentifier() ? callee->getName() : llvm::StringRef();
         if (member) {
-            if (annotated(callee, "safecpp.view") ||
+            if (has_view_attr(callee) ||
                 (sources.empty() &&
                  (name == "data" || name == "as" || name == "get" || name == "resolve" ||
                   name == "config_ptr" || name == "config")))
-                add(member->getImplicitObjectArgument());
+                add(member->getImplicitObjectArgument(), view_region_attr(callee));
         } else if (op && op->getNumArgs()) {
-            if ((offset && annotated(callee, "safecpp.view")) ||
+            if ((offset && has_view_attr(callee)) ||
                 (sources.empty() &&
                  (op->getOperator() == OO_Star || op->getOperator() == OO_Arrow)))
-                add(op->getArg(0));
+                add(op->getArg(0), view_region_attr(callee));
         } else if (sources.empty() && name == "pinned_config_ptr" && call->getNumArgs() == 1) {
-            add(call->getArg(0));
+            add(call->getArg(0), {});
         }
+        return sources;
+    }
+
+    static llvm::SmallVector<const Expr*, 2> view_sources(const CallExpr* call) {
+        llvm::SmallVector<const Expr*, 2> sources;
+        for (const auto& [expr, _] : view_region_sources(call)) sources.push_back(expr);
         return sources;
     }
 
@@ -5884,10 +5953,14 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         }
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
             std::set<OwnerKey> keys;
-            for (const auto* source : view_sources(call)) {
+            for (const auto& [source, region] : view_region_sources(call)) {
+                const auto direct = extract_owner_keys(source, state);
                 const auto owners = owner_keys_with_enclosing(
                     source, state, source->getType()->isPointerType(), depth);
-                keys.insert(owners.begin(), owners.end());
+                for (OwnerKey k : owners) {
+                    if (!region.empty() && direct.count(k)) k.region = region;
+                    keys.insert(k);
+                }
             }
             if (const auto* member = dyn_cast<CXXMemberCallExpr>(call);
                 member && is_conn_buffer_getter_call(member)) {
@@ -6348,23 +6421,40 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         }
     }
 
-    void invalidate_owner(const OwnerKey& key, CfgState& state, const Stmt* origin) {
+    void invalidate_owner(const OwnerKey& key,
+                          CfgState& state,
+                          const Stmt* origin,
+                          llvm::StringRef inv_region = {}) {
         if (!key.valid) return;
         for (const auto& [var, owners] : state.aliases) {
-            if (owners.count(key)) state.dead_aliases.insert(var);
+            for (const OwnerKey& held : owners) {
+                if (owner_matches_invalidation(held, key, inv_region)) {
+                    state.dead_aliases.insert(var);
+                    break;
+                }
+            }
         }
-        invalidate_views(state, [&](const OwnerKey& owner) { return key == owner; });
-        if (origin) {
-            state.owner_epochs[key].clear();
-            state.owner_epochs[key].insert(origin);
+        invalidate_views(state, [&](const OwnerKey& owner) {
+            return owner_matches_invalidation(owner, key, inv_region);
+        });
+        if (origin && (inv_region.empty() || inv_region == "all")) {
+            const OwnerKey base_key = key.without_region();
+            state.owner_epochs[base_key].clear();
+            state.owner_epochs[base_key].insert(origin);
         }
     }
 
-    void invalidate_owners(const std::set<OwnerKey>& keys, CfgState& state, const Stmt* origin) {
-        for (const OwnerKey& key : keys) invalidate_owner(key, state, origin);
+    void invalidate_owners(const std::set<OwnerKey>& keys,
+                           CfgState& state,
+                           const Stmt* origin,
+                           llvm::StringRef inv_region = {}) {
+        for (const OwnerKey& key : keys) invalidate_owner(key, state, origin, inv_region);
     }
 
-    void invalidate_owners_from_expr(const Expr* expr, CfgState& state, const Stmt* origin) {
+    void invalidate_owners_from_expr(const Expr* expr,
+                                     CfgState& state,
+                                     const Stmt* origin,
+                                     llvm::StringRef inv_region = {}) {
         if (!expr) return;
         // A view depends on both an embedded slot and its enclosing storage.
         // Releasing the slot only ends the lifetime of the slot's contents.
@@ -6375,7 +6465,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             auto sources = derive_owners_from_expr(expr, state, expr->getType()->isPointerType(), 1);
             keys.insert(sources.begin(), sources.end());
         }
-        invalidate_owners(keys, state, origin);
+        invalidate_owners(keys, state, origin, inv_region);
     }
 
     static bool owner_belongs_to_conn(const OwnerKey& owner, const ConnKey& key) {
@@ -6437,13 +6527,13 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         if (const auto* set = method->getAttr<SetTypestateAttr>()) {
             if (set->getNewState() == SetTypestateAttr::Consumed) return true;
         }
-        return annotated(method, "safecpp.invalidates") ||
+        return has_invalidation_attr(method) ||
                (method->getIdentifier() && is_invalidation_method(method->getName()));
     }
 
     static bool is_consuming_param(const ParmVarDecl* param) {
         if (!param) return false;
-        if (annotated(param, "safecpp.invalidates")) return true;
+        if (has_invalidation_attr(param)) return true;
         if (const auto* ret = param->getAttr<ReturnTypestateAttr>()) {
             if (ret->getState() == ReturnTypestateAttr::Consumed) return true;
         }
@@ -6519,7 +6609,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
     // Return the receiver only when its call contract invalidates it. Clang
     // stores an implicit operator receiver at the same offset used by call
     // argument forwarding; keep this recognition shared by both paths.
-    static const Expr* invalidated_receiver(const CallExpr* call) {
+    static const Expr* invalidated_receiver(const CallExpr* call,
+                                            llvm::StringRef* out_region = nullptr) {
         const CXXMethodDecl* method = nullptr;
         const Expr* receiver = nullptr;
         if (const auto* member = dyn_cast<CXXMemberCallExpr>(call)) {
@@ -6532,11 +6623,16 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             receiver = op->getArg(offset - 1);
         }
         if (!method || !receiver) return nullptr;
-        if (is_tracked_owner_type(receiver->getType()))
-            return is_consuming_method(method) ? receiver : nullptr;
-        return annotated(method, "safecpp.invalidates") && is_tracked_conn_type(receiver->getType())
-                   ? receiver
-                   : nullptr;
+        if (is_tracked_owner_type(receiver->getType())) {
+            if (!is_consuming_method(method)) return nullptr;
+            if (out_region) *out_region = invalidation_region_attr(method);
+            return receiver;
+        }
+        if (has_invalidation_attr(method) && is_tracked_conn_type(receiver->getType())) {
+            if (out_region) *out_region = invalidation_region_attr(method);
+            return receiver;
+        }
+        return nullptr;
     }
 
     // Preserve a bool parameter through reordered calls and negation. An
@@ -6689,9 +6785,10 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             const auto* param = callee->getParamDecl(i);
             if (!is_consuming_param(param)) continue;
             const Expr* raw_arg = unwrap_consuming_arg(args[i + arg_offset]);
+            const llvm::StringRef region = invalidation_region_attr(param);
             if (raw_arg && is_tracked_owner_type(raw_arg->getType())) {
-                invalidate_owners_from_expr(raw_arg, state, origin);
-            } else if (raw_arg && annotated(param, "safecpp.invalidates") &&
+                invalidate_owners_from_expr(raw_arg, state, origin, region);
+            } else if (raw_arg && has_invalidation_attr(param) &&
                        is_tracked_conn_type(raw_arg->getType())) {
                 invalidate_conns_from_expr(raw_arg, state);
             }
@@ -7393,11 +7490,12 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             const auto* method = mcall->getMethodDecl();
             if (method) {
                 const llvm::ArrayRef<const Expr*> args(mcall->getArgs(), mcall->getNumArgs());
-                if (const Expr* receiver = invalidated_receiver(mcall)) {
+                llvm::StringRef inv_region;
+                if (const Expr* receiver = invalidated_receiver(mcall, &inv_region)) {
                     if (is_tracked_conn_type(receiver->getType()))
                         invalidate_conns_from_expr(receiver, state);
                     else
-                        invalidate_owners_from_expr(receiver, state, mcall);
+                        invalidate_owners_from_expr(receiver, state, mcall, inv_region);
                 } else {
                     invalidate_conn_destroy_call(method, args, state);
                 }
@@ -7412,11 +7510,12 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 eval_expr(arg, state, report_diagnostics, cfg_stmts, unevaluated_stmts);
             const FunctionDecl* callee = call->getDirectCallee();
             const unsigned arg_offset = call_arg_offset(call, callee);
-            if (const Expr* receiver = invalidated_receiver(call)) {
+            llvm::StringRef inv_region;
+            if (const Expr* receiver = invalidated_receiver(call, &inv_region)) {
                 if (is_tracked_conn_type(receiver->getType()))
                     invalidate_conns_from_expr(receiver, state);
                 else
-                    invalidate_owners_from_expr(receiver, state, call);
+                    invalidate_owners_from_expr(receiver, state, call, inv_region);
             } else if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(call);
                        ocall && ocall->getOperator() == OO_Equal && ocall->getNumArgs() >= 1 &&
                        is_tracked_owner_type(ocall->getArg(0)->getType())) {
@@ -7461,9 +7560,9 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
     }
 
     static bool has_view_contract(const FunctionDecl* fn) {
-        if (annotated(fn, "safecpp.view")) return true;
+        if (has_view_attr(fn)) return true;
         for (const auto* param : fn->parameters())
-            if (annotated(param, "safecpp.view")) return true;
+            if (has_view_attr(param)) return true;
         return false;
     }
 
@@ -7547,9 +7646,9 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         for (const auto& key : owners) {
             if (!key.valid) continue;
             const auto* param = dyn_cast_or_null<ParmVarDecl>(key.base);
-            if (param && (param->getDeclContext() != fn || annotated(param, "safecpp.view")))
+            if (param && (param->getDeclContext() != fn || has_view_attr(param)))
                 continue;
-            if (!key.base && annotated(fn, "safecpp.view")) continue;
+            if (!key.base && has_view_attr(fn)) continue;
             if (key.base && !param &&
                 (!key.base->hasLocalStorage() || key.base->getType()->isPointerType() ||
                  key.base->getType()->isReferenceType()))
@@ -7774,13 +7873,17 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
     void check_resource_contract(const FunctionDecl* fn,
                                  const Decl* subject,
                                  const Decl* original) {
-        const bool view = annotated(subject, "safecpp.view");
-        const bool invalidates = annotated(subject, "safecpp.invalidates");
+        const bool view = has_view_attr(subject);
+        const bool invalidates = has_invalidation_attr(subject);
         if (!view && !invalidates) return;
         auto& diagnostics = context.getDiagnostics();
         const auto* first = fn->getFirstDecl();
-        if (first != fn && ((view && !annotated(original, "safecpp.view")) ||
-                            (invalidates && !annotated(original, "safecpp.invalidates")))) {
+        if (first != fn &&
+            ((view && (!has_view_attr(original) ||
+                       view_region_attr(subject) != view_region_attr(original))) ||
+             (invalidates &&
+              (!has_invalidation_attr(original) ||
+               invalidation_region_attr(subject) != invalidation_region_attr(original))))) {
             const auto id = diagnostics.getCustomDiagID(
                 DiagnosticsEngine::Error,
                 "resource contract must be declared on the first declaration of %0");
@@ -7813,7 +7916,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         }
         const auto result = fn->getReturnType();
         if (view && !result->isDependentType() && !result->isUndeducedType() &&
-            !result->isPointerType() && !result->isReferenceType()) {
+            !result->isPointerType() && !result->isReferenceType() && !is_std_view(result)) {
             const auto id = diagnostics.getCustomDiagID(
                 DiagnosticsEngine::Error, "view requires a pointer or reference return type");
             diagnostics.Report(subject->getLocation(), id);

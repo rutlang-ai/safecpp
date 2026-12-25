@@ -33,7 +33,11 @@
 #define SAFECPP_POOLED_OBJECT [[clang::annotate("safecpp.pooled_object")]]
 // Mark the member for a view of its receiver, or each parameter supplying the view.
 #define SAFECPP_VIEW [[clang::annotate("safecpp.view")]]
+#define SAFECPP_VIEW_REGION(region) [[clang::annotate("safecpp.view_region." #region)]]
 #define SAFECPP_INVALIDATES [[clang::annotate("safecpp.invalidates")]]
+#define SAFECPP_INVALIDATES_REGION(region) \
+    [[clang::annotate("safecpp.invalidates_region." #region)]]
+#define SAFECPP_REBINDS [[clang::annotate("safecpp.rebinds")]]
 #else
 #define SAFECPP_CONSUMABLE(state)
 #define SAFECPP_RETURN_TYPESTATE(state)
@@ -49,7 +53,10 @@
 #define SAFECPP_SLOT
 #define SAFECPP_POOLED_OBJECT
 #define SAFECPP_VIEW
+#define SAFECPP_VIEW_REGION(region)
 #define SAFECPP_INVALIDATES
+#define SAFECPP_INVALIDATES_REGION(region)
+#define SAFECPP_REBINDS
 #endif
 
 // The CFG plugin recognizes the guard independently of Clang's support

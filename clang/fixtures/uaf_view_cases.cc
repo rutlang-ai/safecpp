@@ -732,6 +732,15 @@ char tracked_conditional_reference_copy(Store& a, Store& b, Store& c, bool flag)
     // expected-warning@+1 {{after owning lease/slot}}
     return *copy.data;
 }
+char tracked_conditional_record_reference_field(Store& a, Store& b, Store& c, bool flag) {
+    Slice first{a.data(), 1}, second{b.data(), 2};
+    TrackedRecordReference ref{flag ? first : second};
+    first.data = c.data();
+    second.data = c.data();
+    c.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *ref.value.data;
+}
 int tracked_conditional_reference_size(Store& a, Store& b, bool flag) {
     Slice x{a.data(), 1}, y{b.data(), 2};
     TrackedRecordReference first{x};

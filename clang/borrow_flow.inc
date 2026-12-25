@@ -4,13 +4,39 @@ template <class Matches> static void invalidate_views(CfgState& state, Matches m
             if (llvm::any_of(fact.owners, matches)) fact.dead = true;
 }
 
+template <class Visit>
+static void visit_reference_leaves(const Expr* source, Visit&& visit) {
+    ViewPath path;
+    if (const auto* root = view_location(source, path)) {
+        visit(source, root, std::move(path));
+        return;
+    }
+    source = strip_wrappers(source);
+    if (const auto* cast = dyn_cast<ExplicitCastExpr>(source);
+        cast && cast->getCastKind() == CK_NoOp) {
+        visit_reference_leaves(cast->getSubExpr(), std::forward<Visit>(visit));
+        return;
+    }
+    if (const auto* cond = dyn_cast<AbstractConditionalOperator>(source)) {
+        visit_reference_leaves(cond->getTrueExpr(), visit);
+        visit_reference_leaves(cond->getFalseExpr(), std::forward<Visit>(visit));
+        return;
+    }
+    if (const auto* comma = dyn_cast<BinaryOperator>(source);
+        comma && comma->getOpcode() == BO_Comma) {
+        visit_reference_leaves(comma->getRHS(), std::forward<Visit>(visit));
+        return;
+    }
+    visit(source, nullptr, {});
+}
+
 static std::set<ViewLocation> resolved_view_locations(const Expr* expr, const CfgState& state) {
-    ViewPath initial;
-    const auto* root = view_location(expr, initial);
     std::set<ViewLocation> result;
     std::set<ViewLocation> seen;
     std::deque<ViewLocation> work;
-    if (root) work.emplace_back(root, initial);
+    visit_reference_leaves(expr, [&](const Expr*, const VarDecl* root, ViewPath path) {
+        if (root) work.emplace_back(root, std::move(path));
+    });
     while (!work.empty()) {
         auto current = std::move(work.front());
         work.pop_front();
@@ -185,42 +211,28 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
                     all.merge(projected);
                 }
             };
-            auto collect_reference = [&](auto&& self, const Expr* source,
-                                         const ViewPath& prefix, bool metadata) -> void {
-                ViewPath path;
-                if (const auto* root = view_location(source, path)) {
-                    path.insert(path.end(), prefix.begin(), prefix.end());
+            auto collect_reference = [&](const Expr* source, const ViewPath& prefix,
+                                         bool metadata) {
+                visit_reference_leaves(source, [&](const Expr* leaf, const VarDecl* root,
+                                                  ViewPath path) {
+                    if (root) {
+                        path.insert(path.end(), prefix.begin(), prefix.end());
+                        if (metadata)
+                            all.lifetime_references.emplace(root, std::move(path));
+                        else
+                            all.references.emplace(root, std::move(path));
+                        return;
+                    }
                     if (metadata)
-                        all.lifetime_references.emplace(root, std::move(path));
+                        merge_metadata(recurse(leaf), prefix);
                     else
-                        all.references.emplace(root, std::move(path));
-                    return;
-                }
-                source = strip_wrappers(source);
-                if (const auto* cast = dyn_cast<ExplicitCastExpr>(source);
-                    cast && cast->getCastKind() == CK_NoOp) {
-                    self(self, cast->getSubExpr(), prefix, metadata);
-                    return;
-                }
-                if (const auto* cond = dyn_cast<AbstractConditionalOperator>(source)) {
-                    self(self, cond->getTrueExpr(), prefix, metadata);
-                    self(self, cond->getFalseExpr(), prefix, metadata);
-                    return;
-                }
-                if (const auto* comma = dyn_cast<BinaryOperator>(source);
-                    comma && comma->getOpcode() == BO_Comma) {
-                    self(self, comma->getRHS(), prefix, metadata);
-                    return;
-                }
-                if (metadata)
-                    merge_metadata(recurse(source), prefix);
-                else
-                    merge_captured(recurse(source), prefix);
+                        merge_captured(recurse(leaf), prefix);
+                });
             };
             for (const auto& [used, prefix] : accesses) {
                 if (used != var) continue;
                 if (capture.getCaptureKind() == LCK_ByRef) {
-                    collect_reference(collect_reference, value, prefix, false);
+                    collect_reference(value, prefix, false);
                         continue;
                 }
                 merge_captured(captured, prefix);
@@ -228,7 +240,7 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
             for (const auto& [used, prefix] : metadata_accesses) {
                 if (used != var || accesses.count({used, prefix})) continue;
                 if (capture.getCaptureKind() == LCK_ByRef) {
-                    collect_reference(collect_reference, value, prefix, true);
+                    collect_reference(value, prefix, true);
                         continue;
                 }
                 merge_metadata(captured, prefix);
@@ -264,8 +276,15 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
             auto type = field->getType();
             if (type->isReferenceType()) {
                 ViewFact deferred;
-                for (const auto& [root, reference_path] : resolved_view_locations(init, state))
-                    deferred.references.emplace(root, reference_path);
+                visit_reference_leaves(init, [&](const Expr* leaf, const VarDecl* root,
+                                                ViewPath) {
+                    if (root) {
+                        for (const auto& [target, path] : resolved_view_locations(leaf, state))
+                            deferred.references.emplace(target, path);
+                    } else {
+                        merge_views(result, recurse(leaf), {field});
+                    }
+                });
                 if (!deferred.references.empty()) {
                     result[ViewPath{field}].merge(deferred);
                     continue;

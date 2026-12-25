@@ -4457,6 +4457,22 @@ class UafPointerGateVisitor : public RecursiveASTVisitor<UafPointerGateVisitor> 
                record->getDeclContext()->getRedeclContext()->isTranslationUnit();
     }
 
+    // The cursor advances this private pointer together with its remaining extent.
+    // Do not exempt the rest of the record or similarly named application types.
+    bool is_byte_cursor_address(const DeclaratorDecl& member, const CXXRecordDecl& owner) const {
+        if (!isa<FieldDecl>(member) || member.getAccess() != AS_private ||
+            !member.getIdentifier() || member.getName() != "next_" ||
+            owner.getQualifiedNameAsString() != "safecpp::detail::byte_cursor")
+            return false;
+        const auto* ptr = member.getType()->getAs<PointerType>();
+        if (!ptr || !ptr->getPointeeType()->isSpecificBuiltinType(BuiltinType::UChar))
+            return false;
+        const auto& source = context.getSourceManager();
+        const auto loc = source.getExpansionLoc(member.getLocation());
+        const auto file = source.getFileEntryRefForID(source.getFileID(loc));
+        return file && file->getFileEntry().tryGetRealPathName().ends_with("/safecpp/bounded_io.h");
+    }
+
     bool is_crypto_span_data(const DeclaratorDecl& member, const CXXRecordDecl& owner) const {
         if (!isa<FieldDecl>(member) || !member.getIdentifier() || member.getName() != "data" ||
             !is_crypto_span(&owner) ||
@@ -4716,7 +4732,9 @@ class UafPointerGateVisitor : public RecursiveASTVisitor<UafPointerGateVisitor> 
         if (!owner || member.isImplicit() || record_in_tcb_or_local(owner)) return;
         const auto& source = context.getSourceManager();
         const auto loc = source.getExpansionLoc(member.getLocation());
-        if (!is_runtime_location(loc) || is_crypto_span_data(member, *owner)) return;
+        if (!is_runtime_location(loc) || is_crypto_span_data(member, *owner) ||
+            is_byte_cursor_address(member, *owner))
+            return;
         OriginInfo origins;
         TemplateFrames frames;
         bool substituted = false;

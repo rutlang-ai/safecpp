@@ -239,6 +239,24 @@ int capture() {
 void may_throw();
 void does_not_throw() noexcept {}
 
+struct CursorSource {
+    int* data() const noexcept;
+    int size() const noexcept;
+};
+
+struct CompleteCursor {
+    int* data;
+    int size;
+    explicit CompleteCursor(CursorSource src) : data(src.data()), size(src.size()) {}
+};
+
+struct PartialCursor {
+    int* data;
+    int size;
+    // expected-warning@+1 {{constructor may leave field 'this.size' uninitialized}}
+    explicit PartialCursor(CursorSource src) : data(src.data()) {}
+};
+
 int caught_exception_leaves_value_uninitialized() {
     int value;
     try {

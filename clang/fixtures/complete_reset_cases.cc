@@ -818,4 +818,240 @@ struct SAFECPP_REUSABLE StructuredBindingReset {
         return true;
     }
 };
+
+struct SAFECPP_REUSABLE ConditionalAndRefReset {
+    struct Saved {
+        int v;
+    };
+
+    struct Accum {
+        int v;
+        Accum& operator+=(int x) {
+            v += x;
+            return *this;
+        }
+    };
+
+    SAFECPP_RESET_FIELD int value;
+    SAFECPP_RETIRE_FIELD int res;
+
+    SAFECPP_RETIRES(res) void retire_res();
+    void side_effect();
+
+    SAFECPP_ACQUIRE bool cond_write_clean(bool which) {
+        retire_res();
+        int a = 0, b = 0;
+        (which ? a : b) = 7;
+        value = a;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool cond_write_cleared_clean(bool which) {
+        retire_res();
+        int a = 0, b = 0;
+        (which ? a : b) = value;
+        a = 7;
+        value = a;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ref_alias_cleared_clean() {
+        retire_res();
+        int saved = 0;
+        int& r = saved;
+        saved = value;
+        saved = 7;
+        value = r;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ref_to_field_reset_clean() {
+        retire_res();
+        int& rv = value;
+        value = 7;
+        value = rv;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool cond_write_stale(bool which) {
+        retire_res();
+        int saved = 0, other = 0;
+        (which ? saved : other) = value;
+        // Weak update: writing clean data to a conditional lvalue must not clear prior staleness.
+        (which ? saved : other) = 7;
+        value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool cond_nested_stale(bool c1, bool c2) {
+        retire_res();
+        int a = 0, b = 0, c = 0;
+        (c1 ? a : (c2 ? b : c)) = value;
+        value = c;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool cond_subobject_stale(bool which) {
+        retire_res();
+        Saved s1{}, s2{};
+        (which ? s1.v : s2.v) = value;
+        value = s1.v;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool cond_dot_stale(bool which) {
+        retire_res();
+        Saved s1{}, s2{};
+        (which ? s1 : s2).v = value;
+        value = s2.v;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool comma_lvalue_stale() {
+        retire_res();
+        int saved = 0;
+        (side_effect(), saved) = value;
+        value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool cond_deref_stale(bool which) {
+        retire_res();
+        int a = 0, b = 0;
+        *(which ? &a : &b) = value;
+        value = a;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_arrow_write_stale() {
+        retire_res();
+        Saved s{};
+        Saved* sp = &s;
+        sp->v = value;
+        value = sp->v;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ref_alias_read_stale() {
+        retire_res();
+        int saved = 0;
+        int& r = saved;
+        saved = value;
+        value = r;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ref_alias_write_stale() {
+        retire_res();
+        int saved = 0;
+        int& r = saved;
+        r = value;
+        value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ref_field_alias_read_stale() {
+        retire_res();
+        Saved s{};
+        int& r = s.v;
+        s.v = value;
+        value = r;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ref_to_field_stale() {
+        retire_res();
+        int& rv = value;
+        value = rv;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool temp_ref_stale() {
+        retire_res();
+        const int& tr = value + 0;
+        value = 7;
+        value = tr;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool overloaded_compound_assign_stale(bool which) {
+        retire_res();
+        Accum a{}, b{};
+        (which ? a : b) += value;
+        value = a.v;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool cond_ref_alias_clean(bool which) {
+        retire_res();
+        int saved = 0, other = 0;
+        int& r = which ? saved : other;
+        r = 7;
+        value = r;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool cond_ref_alias_cleared_clean(bool which) {
+        retire_res();
+        int saved = 0, other = 0;
+        int& r = which ? saved : other;
+        saved = value;
+        saved = 7;
+        value = r;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool cond_ref_alias_write_stale(bool which) {
+        retire_res();
+        int saved = 0, other = 0;
+        int& r = which ? saved : other;
+        r = value;
+        // Weak update: writing fresh data via conditional ref must not clear saved.
+        r = 7;
+        value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool cond_ref_alias_read_stale(bool which) {
+        retire_res();
+        int saved = 0, other = 0;
+        int& r = which ? saved : other;
+        saved = value;
+        value = r;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool mixed_cond_deref_stale(bool which, int* p) {
+        retire_res();
+        int a = 0;
+        *(which ? &a : p) = value;
+        value = *p;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool mixed_cond_deref_addr_stale(bool which, int* p) {
+        retire_res();
+        int a = 0;
+        *(which ? &a : p) = value;
+        value = a;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+};
 }  // namespace reset_cases

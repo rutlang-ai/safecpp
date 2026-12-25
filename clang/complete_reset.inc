@@ -262,55 +262,163 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
             return it == record.indices.end() ? nullptr : &record.fields[it->second];
         }
 
+        struct LocalWriteTarget {
+            const VarDecl* var = nullptr;
+            bool is_weak = false;
+        };
+
+        static bool is_compound_assign_op(OverloadedOperatorKind op) {
+            switch (op) {
+                case OO_PlusEqual:
+                case OO_MinusEqual:
+                case OO_StarEqual:
+                case OO_SlashEqual:
+                case OO_PercentEqual:
+                case OO_CaretEqual:
+                case OO_AmpEqual:
+                case OO_PipeEqual:
+                case OO_LessLessEqual:
+                case OO_GreaterGreaterEqual:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        const Expr* lvalue_local_ref_target(const VarDecl* v, unsigned depth = 0) const {
+            if (!v || depth > 16 || v->getDeclContext() != fn || !v->hasLocalStorage() ||
+                !v->getType()->isReferenceType() || !v->hasInit())
+                return nullptr;
+            const Expr* init = v->getInit()->IgnoreParenImpCasts();
+            if (!init || !init->isLValue()) return nullptr;
+            if (isa<ExprWithCleanups, MaterializeTemporaryExpr, CXXBindTemporaryExpr>(init))
+                return nullptr;
+            const Expr* base = init;
+            for (unsigned step = 0; base && step < 16; ++step) {
+                base = base->IgnoreParenImpCasts();
+                if (isa<ExprWithCleanups, MaterializeTemporaryExpr, CXXBindTemporaryExpr>(base))
+                    return nullptr;
+                if (const auto* mem = dyn_cast<MemberExpr>(base)) {
+                    if (mem->isArrow()) break;
+                    base = mem->getBase();
+                } else if (const auto* sub = dyn_cast<ArraySubscriptExpr>(base)) {
+                    base = sub->getBase();
+                } else {
+                    break;
+                }
+            }
+            if (member(init, depth + 1)) return init;
+            llvm::SmallVector<LocalWriteTarget, 2> probe;
+            if (!collect_local_write_targets(init, probe, false, depth + 1)) return nullptr;
+            return init;
+        }
+
         const VarDecl* value_local(const Expr* expr, unsigned depth = 0) const {
             if (!expr || depth > 32) return nullptr;
             const auto* v = variable(expr);
             if (!v || v->getDeclContext() != fn || !v->hasLocalStorage()) return nullptr;
             if (v->getType()->isReferenceType()) {
-                if (!v->hasInit()) return nullptr;
-                return value_local(v->getInit(), depth + 1);
+                if (const Expr* target = lvalue_local_ref_target(v, depth + 1))
+                    return value_local(target, depth + 1);
+                return v;
             }
             return v;
         }
 
-        const VarDecl* local_write_target(const Expr* expr, bool& is_weak) const {
-            is_weak = false;
-            if (!expr) return nullptr;
-            if (const auto* direct = value_local(expr)) return direct;
-            const Expr* cur = expr->IgnoreParenImpCasts();
-            bool saw_subobject = false;
-            for (unsigned depth = 0; cur && depth < 16; ++depth) {
-                if (const auto* ref = dyn_cast<DeclRefExpr>(cur)) {
-                    if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl());
-                        bd && bd->getBinding()) {
-                        cur = bd->getBinding()->IgnoreParenImpCasts();
-                        continue;
+        bool collect_local_address_targets(const Expr* expr,
+                                           llvm::SmallVectorImpl<LocalWriteTarget>& out,
+                                           bool force_weak = false, unsigned depth = 0) const {
+            if (!expr || depth > 16 || out.size() >= 64) return false;
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+                const size_t before = out.size();
+                collect_local_address_targets(cond->getTrueExpr(), out, true, depth + 1);
+                collect_local_address_targets(cond->getFalseExpr(), out, true, depth + 1);
+                return out.size() > before;
+            }
+            if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr)) {
+                const size_t before = out.size();
+                collect_local_address_targets(bcond->getCommon(), out, true, depth + 1);
+                collect_local_address_targets(bcond->getFalseExpr(), out, true, depth + 1);
+                return out.size() > before;
+            }
+            if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+                bin && bin->getOpcode() == BO_Comma) {
+                return collect_local_address_targets(bin->getRHS(), out, force_weak, depth + 1);
+            }
+            const auto* uop = dyn_cast<UnaryOperator>(expr);
+            if (!uop || uop->getOpcode() != UO_AddrOf) return false;
+            return collect_local_write_targets(uop->getSubExpr(), out, force_weak, depth + 1);
+        }
+
+        bool collect_local_write_targets(const Expr* expr,
+                                         llvm::SmallVectorImpl<LocalWriteTarget>& out,
+                                         bool force_weak = false, unsigned depth = 0) const {
+            if (!expr || depth > 16 || out.size() >= 64) return false;
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+                const size_t before = out.size();
+                collect_local_write_targets(cond->getTrueExpr(), out, true, depth + 1);
+                collect_local_write_targets(cond->getFalseExpr(), out, true, depth + 1);
+                return out.size() > before;
+            }
+            if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr)) {
+                const size_t before = out.size();
+                collect_local_write_targets(bcond->getCommon(), out, true, depth + 1);
+                collect_local_write_targets(bcond->getFalseExpr(), out, true, depth + 1);
+                return out.size() > before;
+            }
+            if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+                bin && bin->getOpcode() == BO_Comma) {
+                return collect_local_write_targets(bin->getRHS(), out, force_weak, depth + 1);
+            }
+            if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+                if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl());
+                    bd && bd->getBinding()) {
+                    return collect_local_write_targets(bd->getBinding(), out, force_weak,
+                                                       depth + 1);
+                }
+                if (const auto* v = dyn_cast<VarDecl>(ref->getDecl());
+                    v && v->getDeclContext() == fn && v->hasLocalStorage()) {
+                    if (v->getType()->isReferenceType()) {
+                        if (const Expr* target = lvalue_local_ref_target(v, depth + 1)) {
+                            return collect_local_write_targets(target, out, force_weak,
+                                                               depth + 1);
+                        }
+                        return false;
                     }
+                    out.push_back({v, force_weak});
+                    return true;
                 }
-                if (const auto* sub = dyn_cast<ArraySubscriptExpr>(cur)) {
-                    saw_subobject = true;
-                    cur = sub->getBase()->IgnoreParenImpCasts();
-                    continue;
-                }
-                if (const auto* op = dyn_cast<CXXOperatorCallExpr>(cur);
-                    op && op->getOperator() == OO_Subscript && op->getNumArgs() >= 1) {
-                    saw_subobject = true;
-                    cur = op->getArg(0)->IgnoreParenImpCasts();
-                    continue;
-                }
-                if (const auto* mem = dyn_cast<MemberExpr>(cur); mem && !mem->isArrow()) {
-                    saw_subobject = true;
-                    cur = mem->getBase()->IgnoreParenImpCasts();
-                    continue;
-                }
-                break;
+                return false;
             }
-            if (!saw_subobject) return nullptr;
-            if (const auto* base = value_local(cur)) {
-                is_weak = true;
-                return base;
+            if (const auto* sub = dyn_cast<ArraySubscriptExpr>(expr))
+                return collect_local_write_targets(sub->getBase(), out, true, depth + 1);
+            if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
+                op && op->getNumArgs() >= 1 &&
+                (op->getOperator() == OO_Subscript || op->getOperator() == OO_Arrow ||
+                 (op->getOperator() == OO_Star && op->getNumArgs() == 1))) {
+                return collect_local_write_targets(op->getArg(0), out, true, depth + 1);
             }
-            return nullptr;
+            if (const auto* mem = dyn_cast<MemberExpr>(expr))
+                return collect_local_write_targets(mem->getBase(), out, true, depth + 1);
+            if (const auto* uop = dyn_cast<UnaryOperator>(expr);
+                uop && uop->getOpcode() == UO_Deref) {
+                const Expr* sub = uop->getSubExpr()->IgnoreParenImpCasts();
+                if (const auto* bin = dyn_cast<BinaryOperator>(sub);
+                    bin && (bin->getOpcode() == BO_Add || bin->getOpcode() == BO_Sub)) {
+                    const Expr* lhs = bin->getLHS()->IgnoreParenImpCasts();
+                    const Expr* rhs = bin->getRHS()->IgnoreParenImpCasts();
+                    if (lhs->getType()->isPointerType())
+                        sub = lhs;
+                    else if (rhs->getType()->isPointerType())
+                        sub = rhs;
+                }
+                const bool addr_ok = collect_local_address_targets(sub, out, true, depth + 1);
+                const bool ptr_ok = collect_local_write_targets(sub, out, true, depth + 1);
+                return addr_ok || ptr_ok;
+            }
+            return false;
         }
 
         bool stale(const Stmt* stmt, const State& state, unsigned depth = 0) const {
@@ -336,6 +444,10 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                     if (const auto* decomp = dyn_cast_or_null<VarDecl>(bd->getDecomposedDecl()))
                         return state.stale_locals.count(decomp) != 0;
                     return false;
+                }
+                if (const auto* v = dyn_cast<VarDecl>(ref->getDecl())) {
+                    if (const Expr* target = lvalue_local_ref_target(v, depth + 1))
+                        return stale(target, state, depth + 1);
                 }
             }
             if (const auto* expr = dyn_cast<Expr>(stmt);
@@ -368,13 +480,17 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                    bool diagnose) {
             const auto* f = member(dst);
             if (!f) {
-                bool is_weak = false;
-                if (const auto* v = local_write_target(dst, is_weak); v && rhs) {
-                    const bool rhs_stale = stale(rhs, state);
-                    if (rhs_stale || (compound && state.stale_locals.count(v) != 0))
-                        state.stale_locals.insert(v);
-                    else if (!is_weak)
-                        state.stale_locals.erase(v);
+                if (!rhs) return;
+                llvm::SmallVector<LocalWriteTarget, 4> targets;
+                if (!collect_local_write_targets(dst, targets)) return;
+                const bool rhs_stale = stale(rhs, state);
+                const bool multi_target = targets.size() > 1;
+                for (const LocalWriteTarget& target : targets) {
+                    const bool weak = target.is_weak || multi_target;
+                    if (rhs_stale || (compound && state.stale_locals.count(target.var) != 0))
+                        state.stale_locals.insert(target.var);
+                    else if (!weak)
+                        state.stale_locals.erase(target.var);
                 }
                 return;
             }
@@ -414,8 +530,10 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                 return;
             }
             if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
-                op && op->getOperator() == OO_Equal && op->getNumArgs() == 2) {
-                store(op->getArg(0), op->getArg(1), false, false, state, diagnose);
+                op && op->getNumArgs() == 2 && !owner(op->getArg(0)) &&
+                (op->getOperator() == OO_Equal || is_compound_assign_op(op->getOperator()))) {
+                store(op->getArg(0), op->getArg(1), op->getOperator() != OO_Equal, false, state,
+                      diagnose);
                 return;
             }
             if (method(target)) {
@@ -448,11 +566,19 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                         if (!v || v->getDeclContext() != fn || !v->hasLocalStorage() ||
                             !v->hasInit())
                             continue;
-                        if (!v->getType()->isReferenceType()) {
-                            if (stale(v->getInit(), state))
-                                state.stale_locals.insert(v);
-                            else
+                        if (v->getType()->isReferenceType()) {
+                            if (lvalue_local_ref_target(v)) {
+                                // Live alias: reads and writes follow the target directly.
                                 state.stale_locals.erase(v);
+                            } else if (stale(v->getInit(), state)) {
+                                state.stale_locals.insert(v);
+                            } else {
+                                state.stale_locals.erase(v);
+                            }
+                        } else if (stale(v->getInit(), state)) {
+                            state.stale_locals.insert(v);
+                        } else {
+                            state.stale_locals.erase(v);
                         }
                         if (const auto* decomp = dyn_cast<DecompositionDecl>(v)) {
                             for (const auto* bd : decomp->bindings()) {

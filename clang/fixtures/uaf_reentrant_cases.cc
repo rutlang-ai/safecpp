@@ -915,4 +915,111 @@ SAFECPP_NO_REENTER void bad_no_reenter_not_consteval_pump() {
     not_consteval_pump();
 }
 
+void helper_unused_local_class_method() {
+    struct Local {
+        void unused() { (void)reentrant_int(); }
+        void used() {}
+    };
+    Local l;
+    l.used();
+}
+
+void helper_unused_local_class_default_init() {
+    struct Local {
+        int x = reentrant_int();
+    };
+    (void)sizeof(Local);
+}
+
+void helper_used_local_class_method() {
+    struct Local {
+        void run() { (void)reentrant_int(); }
+    };
+    Local l;
+    l.run();
+}
+
+void helper_used_local_class_static_method() {
+    struct Local {
+        static void run() { (void)reentrant_int(); }
+    };
+    Local::run();
+}
+
+void helper_used_local_class_ctor() {
+    struct Local {
+        Local() { (void)reentrant_int(); }
+    };
+    Local l;
+    (void)l;
+}
+
+void helper_used_local_class_dtor() {
+    struct Local {
+        ~Local() { (void)reentrant_int(); }
+    };
+    Local l;
+    (void)l;
+}
+
+void helper_used_local_class_default_init() {
+    struct Local {
+        int x = reentrant_int();
+    };
+    Local l{};
+    (void)l;
+}
+
+char good_unused_local_class_helpers(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_unused_local_class_method();
+    helper_unused_local_class_default_init();
+    return *h;
+}
+
+SAFECPP_NO_REENTER void good_no_reenter_unused_local_class_helpers() {
+    helper_unused_local_class_method();
+    helper_unused_local_class_default_init();
+}
+
+char bad_used_local_class_method(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_used_local_class_method();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_used_local_class_static(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_used_local_class_static_method();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_used_local_class_ctor(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_used_local_class_ctor();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_used_local_class_dtor(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_used_local_class_dtor();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_used_local_class_default_init(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_used_local_class_default_init();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_local_class_method() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    helper_used_local_class_method();
+}
+
 }  // namespace reentrant_cases

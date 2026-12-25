@@ -6536,6 +6536,9 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                     callees.insert(dtor->getCanonicalDecl());
             }
         }
+        bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
+        bool TraverseRecordDecl(RecordDecl*) { return true; }
+        bool TraverseFunctionDecl(FunctionDecl*) { return true; }
         bool TraverseLambdaExpr(LambdaExpr* lambda) {
             if (!lambda) return true;
             // Capture initializers execute when constructing the lambda, whereas

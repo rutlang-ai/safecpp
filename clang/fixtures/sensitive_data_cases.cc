@@ -2157,4 +2157,153 @@ void bad_decayed_array_pointer_arith(const RequestSecrets& req) {
     log_entry("ptr-alias-decayed-arr-deref-add", arr2[1]);
 }
 
+struct InitBase {
+    const char* ptr;
+    explicit InitBase(const char* p) : ptr(p) {}
+};
+
+struct InitGrandBase {
+    const char* gp;
+    explicit InitGrandBase(const char* p) : gp(p) {}
+};
+
+struct InitMidBase : InitGrandBase {
+    explicit InitMidBase(const char* p) : InitGrandBase(p) {}
+};
+
+struct InitSafeBase {
+    const char* safe;
+    explicit InitSafeBase(const char* p) : safe(p) {}
+};
+
+struct InitAggBase {
+    const char* a;
+    const char* b;
+};
+
+struct DerivedBaseInitBad : InitBase {
+    explicit DerivedBaseInitBad(SAFECPP_SENSITIVE const char* token) : InitBase(token) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("base-init-bad", ptr);
+    }
+};
+
+struct DerivedBaseInitClean : InitBase {
+    explicit DerivedBaseInitClean(const RequestSecrets& req) : InitBase(req.public_path) {
+        log_entry("base-init-clean", ptr);
+    }
+};
+
+struct DerivedBaseInitOverwriteClean : InitBase {
+    DerivedBaseInitOverwriteClean(SAFECPP_SENSITIVE const char* token, const RequestSecrets& req)
+        : InitBase(token) {
+        ptr = req.public_path;
+        log_entry("base-init-overwrite-clean", ptr);
+    }
+};
+
+struct DerivedMultiLevelBaseInitBad : InitMidBase {
+    explicit DerivedMultiLevelBaseInitBad(SAFECPP_SENSITIVE const char* token)
+        : InitMidBase(token) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("grand-base-init-bad", gp);
+    }
+};
+
+struct DerivedMultiBaseInitSelective : InitBase, InitSafeBase {
+    DerivedMultiBaseInitSelective(SAFECPP_SENSITIVE const char* token, const RequestSecrets& req)
+        : InitBase(token), InitSafeBase(req.public_path) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("multi-base-tainted", ptr);
+        log_entry("multi-base-safe", safe);
+    }
+};
+
+struct DerivedAggBasePositional : InitAggBase {
+    DerivedAggBasePositional(SAFECPP_SENSITIVE const char* token, const RequestSecrets& req)
+        : InitAggBase{token, req.public_path} {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("agg-base-a", a);
+        log_entry("agg-base-b", b);
+    }
+};
+
+struct DerivedDelegatingCtorBad {
+    const char* ptr;
+    DerivedDelegatingCtorBad(const char* p, int) : ptr(p) {}
+    explicit DerivedDelegatingCtorBad(SAFECPP_SENSITIVE const char* token)
+        : DerivedDelegatingCtorBad(token, 0) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("delegating-ctor-bad", ptr);
+    }
+};
+
+struct DerivedBaseInitLambdaBad : InitBase {
+    explicit DerivedBaseInitLambdaBad(SAFECPP_SENSITIVE const char* token) : InitBase(token) {
+        auto fn = [this]() {
+            // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+            log_entry("base-init-lambda-bad", ptr);
+        };
+        fn();
+    }
+};
+
+struct DerivedBaseInitCallSinkBad : InitBase {
+    explicit DerivedBaseInitCallSinkBad(SAFECPP_SENSITIVE const char* token)
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        : InitBase(log_entry_int(token) ? "" : "") {}
+};
+
+struct SecretDefaultBase {
+    const char* ptr = default_secret_token;
+    const char* safe = "ok";
+    SecretDefaultBase() = default;
+};
+
+struct DerivedFromDefaultSecretBase : SecretDefaultBase {
+    DerivedFromDefaultSecretBase() {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("default-base-ptr", ptr);
+        log_entry("default-base-safe", safe);
+    }
+};
+
+struct GrandDefaultSecretBase {
+    const char* gp = default_secret_token;
+    const char* gsafe = "ok";
+};
+
+struct MidDefaultBase : GrandDefaultSecretBase {};
+
+struct DerivedFromNestedDefaultBase : MidDefaultBase {
+    DerivedFromNestedDefaultBase() {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("nested-default-base-gp", gp);
+        log_entry("nested-default-base-gsafe", gsafe);
+    }
+};
+
+struct CleanDefaultBase {
+    const char* ptr = "ok";
+    CleanDefaultBase() = default;
+};
+
+struct DerivedFromCleanDefaultBase : CleanDefaultBase {
+    DerivedFromCleanDefaultBase() { log_entry("clean-default-base", ptr); }
+};
+
+struct ParenOmitSecretBase {
+    const char* a;
+    const char* b = default_secret_token;
+};
+
+struct DerivedParenOmitSecretBase : ParenOmitSecretBase {
+    explicit DerivedParenOmitSecretBase(const RequestSecrets& req)
+        : ParenOmitSecretBase(req.public_path) {
+        log_entry("paren-omit-a", a);
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("paren-omit-b", b);
+    }
+};
+
 }  // namespace sensitive_cases

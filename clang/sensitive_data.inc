@@ -2034,6 +2034,197 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         refresh_lambda_calls_in_stmt(stmt, state);
     }
 
+    static bool has_defaulted_default_ctor(const CXXRecordDecl* rec) {
+        const auto* def = rec ? rec->getDefinition() : nullptr;
+        if (!def) return false;
+        for (const auto* ctor : def->ctors()) {
+            if (ctor->isDefaultConstructor()) return ctor->isDefaulted();
+        }
+        return def->needsImplicitDefaultConstructor();
+    }
+
+    static bool is_defaulted_default_ctor_expr(const Expr* expr) {
+        const auto* ctor_expr = dyn_cast_or_null<CXXConstructExpr>(unwrap_value_wrappers(expr));
+        return ctor_expr && ctor_expr->getConstructor() &&
+               ctor_expr->getConstructor()->isDefaultConstructor() &&
+               ctor_expr->getConstructor()->isDefaulted();
+    }
+
+    void taint_default_field_init(const FieldDecl* field, const TaintState& src_state,
+                                  TaintState& dst_state,
+                                  llvm::SmallVectorImpl<const FieldDecl*>& prefix,
+                                  llvm::SmallPtrSetImpl<const CXXRecordDecl*>& seen,
+                                  unsigned depth) const {
+        if (!field || field->isUnnamedBitField() || depth > 16) return;
+        const FieldDecl* canon = field->getCanonicalDecl();
+        prefix.push_back(canon);
+        if (is_intrinsically_sensitive_decl(canon)) {
+            dst_state.fields.emplace(nullptr, std::vector<const FieldDecl*>(prefix.begin(), prefix.end()));
+        } else if (field->hasInClassInitializer()) {
+            const Expr* in_class = field->getInClassInitializer();
+            if (const Expr* nested = unwrap_agg_init_expr(in_class)) {
+                if (const auto* nested_rec = nested->getType()->getAsCXXRecordDecl()) {
+                    taint_agg_record_fields(nested, nested_rec, src_state, dst_state, prefix,
+                                            depth + 1);
+                } else if (expr_is_sensitive(nested, src_state)) {
+                    dst_state.fields.emplace(
+                        nullptr, std::vector<const FieldDecl*>(prefix.begin(), prefix.end()));
+                }
+            } else if (is_defaulted_default_ctor_expr(in_class)) {
+                const QualType base_type = context.getBaseElementType(canon->getType());
+                taint_default_record_fields(base_type->getAsCXXRecordDecl(), src_state, dst_state,
+                                            prefix, seen, depth + 1);
+            } else if (expr_is_sensitive(in_class, src_state)) {
+                dst_state.fields.emplace(nullptr,
+                                         std::vector<const FieldDecl*>(prefix.begin(), prefix.end()));
+            }
+        } else {
+            const QualType base_type = context.getBaseElementType(canon->getType());
+            if (const auto* field_rec = base_type->getAsCXXRecordDecl();
+                field_rec && has_defaulted_default_ctor(field_rec)) {
+                taint_default_record_fields(field_rec, src_state, dst_state, prefix, seen,
+                                            depth + 1);
+            }
+        }
+        prefix.pop_back();
+    }
+
+    void taint_default_record_fields(const CXXRecordDecl* rec, const TaintState& src_state,
+                                     TaintState& dst_state,
+                                     llvm::SmallVectorImpl<const FieldDecl*>& prefix,
+                                     llvm::SmallPtrSetImpl<const CXXRecordDecl*>& seen,
+                                     unsigned depth = 0) const {
+        if (!rec || depth > 16) return;
+        const auto* def = rec->getDefinition();
+        if (!def || !seen.insert(def).second) return;
+        for (const auto& base : def->bases()) {
+            const auto* base_rec = base.getType()->getAsCXXRecordDecl();
+            if (has_defaulted_default_ctor(base_rec)) {
+                taint_default_record_fields(base_rec, src_state, dst_state, prefix, seen,
+                                            depth + 1);
+            }
+        }
+        for (const auto* field : def->fields()) {
+            taint_default_field_init(field, src_state, dst_state, prefix, seen, depth + 1);
+        }
+        seen.erase(def);
+    }
+
+    static void taint_all_record_fields(const CXXRecordDecl* rec, TaintState& state,
+                                        llvm::SmallPtrSetImpl<const CXXRecordDecl*>& seen) {
+        const auto* def = rec ? rec->getDefinition() : nullptr;
+        if (!def || !seen.insert(def).second) return;
+        for (const auto& base : def->bases()) {
+            taint_all_record_fields(base.getType()->getAsCXXRecordDecl(), state, seen);
+        }
+        for (const auto* field : def->fields()) {
+            if (field->isUnnamedBitField()) continue;
+            state.fields.insert({nullptr, {field->getCanonicalDecl()}});
+        }
+    }
+
+    void taint_agg_record_fields(const Expr* expr, const CXXRecordDecl* rec,
+                                 const TaintState& src_state, TaintState& dst_state,
+                                 llvm::SmallVectorImpl<const FieldDecl*>& prefix,
+                                 unsigned depth = 0) const {
+        if (!expr || !rec || depth > 16) return;
+        const auto* def = rec->getDefinition();
+        if (!def) return;
+        QualType agg_type;
+        llvm::SmallVector<const Expr*, 8> inits;
+        const FieldDecl* union_field = nullptr;
+        SourceRange target_range;
+        if (!agg_init_view(expr, agg_type, inits, union_field, target_range)) {
+            if (expr_is_sensitive(expr, src_state)) {
+                if (prefix.empty()) {
+                    llvm::SmallPtrSet<const CXXRecordDecl*, 8> seen;
+                    taint_all_record_fields(def, dst_state, seen);
+                } else {
+                    std::vector<const FieldDecl*> path(prefix.begin(), prefix.end());
+                    dst_state.fields.emplace(nullptr, std::move(path));
+                }
+            }
+            return;
+        }
+        if (def->isUnion()) {
+            if (union_field && !inits.empty()) {
+                const FieldDecl* canon = union_field->getCanonicalDecl();
+                prefix.push_back(canon);
+                if (const Expr* nested = unwrap_agg_init_expr(inits[0])) {
+                    if (const auto* nested_rec = nested->getType()->getAsCXXRecordDecl()) {
+                        taint_agg_record_fields(nested, nested_rec, src_state, dst_state, prefix,
+                                                depth + 1);
+                    } else if (expr_is_sensitive(nested, src_state)) {
+                        std::vector<const FieldDecl*> path(prefix.begin(), prefix.end());
+                        dst_state.fields.emplace(nullptr, std::move(path));
+                    }
+                } else if (is_intrinsically_sensitive_decl(canon) ||
+                           expr_is_sensitive(inits[0], src_state)) {
+                    std::vector<const FieldDecl*> path(prefix.begin(), prefix.end());
+                    dst_state.fields.emplace(nullptr, std::move(path));
+                }
+                prefix.pop_back();
+            }
+            return;
+        }
+        unsigned idx = 0;
+        llvm::SmallPtrSet<const CXXRecordDecl*, 8> seen;
+        for (const auto& base : def->bases()) {
+            const auto* base_rec = base.getType()->getAsCXXRecordDecl();
+            if (idx >= inits.size()) {
+                if (has_defaulted_default_ctor(base_rec)) {
+                    taint_default_record_fields(base_rec, src_state, dst_state, prefix, seen,
+                                                depth + 1);
+                }
+                continue;
+            }
+            const Expr* base_init = inits[idx++];
+            if (!base_rec) continue;
+            if (const Expr* nested = unwrap_agg_init_expr(base_init)) {
+                taint_agg_record_fields(nested, base_rec, src_state, dst_state, prefix, depth + 1);
+            } else if (is_defaulted_default_ctor_expr(base_init)) {
+                taint_default_record_fields(base_rec, src_state, dst_state, prefix, seen,
+                                            depth + 1);
+            } else if (expr_is_sensitive(base_init, src_state)) {
+                if (prefix.empty()) {
+                    llvm::SmallPtrSet<const CXXRecordDecl*, 8> all_seen;
+                    taint_all_record_fields(base_rec, dst_state, all_seen);
+                } else {
+                    std::vector<const FieldDecl*> path(prefix.begin(), prefix.end());
+                    dst_state.fields.emplace(nullptr, std::move(path));
+                }
+            }
+        }
+        for (const auto* field : def->fields()) {
+            if (field->isUnnamedBitField()) continue;
+            if (idx >= inits.size()) {
+                taint_default_field_init(field, src_state, dst_state, prefix, seen, depth + 1);
+                continue;
+            }
+            const Expr* field_init = inits[idx++];
+            const FieldDecl* canon = field->getCanonicalDecl();
+            prefix.push_back(canon);
+            if (const Expr* nested = unwrap_agg_init_expr(field_init)) {
+                if (const auto* nested_rec = nested->getType()->getAsCXXRecordDecl()) {
+                    taint_agg_record_fields(nested, nested_rec, src_state, dst_state, prefix,
+                                            depth + 1);
+                } else if (expr_is_sensitive(nested, src_state)) {
+                    std::vector<const FieldDecl*> path(prefix.begin(), prefix.end());
+                    dst_state.fields.emplace(nullptr, std::move(path));
+                }
+            } else if (is_defaulted_default_ctor_expr(field_init)) {
+                const QualType base_type = context.getBaseElementType(canon->getType());
+                taint_default_record_fields(base_type->getAsCXXRecordDecl(), src_state, dst_state,
+                                            prefix, seen, depth + 1);
+            } else if (is_intrinsically_sensitive_decl(canon) ||
+                       expr_is_sensitive(field_init, src_state)) {
+                std::vector<const FieldDecl*> path(prefix.begin(), prefix.end());
+                dst_state.fields.emplace(nullptr, std::move(path));
+            }
+            prefix.pop_back();
+        }
+    }
+
     void transfer_initializer(const CFGInitializer& cfg_init, const FunctionDecl* fn,
                               TaintState& state, bool diagnose) {
         const CXXCtorInitializer* init = cfg_init.getInitializer();
@@ -2084,6 +2275,37 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                 state.set_ptr_targets(dst_path, init_ptr_targets, init_ptr_ok);
             } else {
                 state.erase_ptr_targets_subtree(dst_path);
+            }
+        } else if (init->isBaseInitializer()) {
+            const Type* base_type = init->getBaseClass();
+            const CXXRecordDecl* base_rec = base_type ? base_type->getAsCXXRecordDecl() : nullptr;
+            if (base_rec) {
+                const TaintState src_state = state;
+                if (const Expr* agg = unwrap_agg_init_expr(expr)) {
+                    llvm::SmallVector<const FieldDecl*, 4> prefix;
+                    taint_agg_record_fields(agg, base_rec, src_state, state, prefix);
+                } else if (is_defaulted_default_ctor_expr(expr)) {
+                    llvm::SmallVector<const FieldDecl*, 4> prefix;
+                    llvm::SmallPtrSet<const CXXRecordDecl*, 8> seen;
+                    taint_default_record_fields(base_rec, src_state, state, prefix, seen);
+                } else if (expr_is_sensitive(expr, src_state)) {
+                    llvm::SmallPtrSet<const CXXRecordDecl*, 8> seen;
+                    taint_all_record_fields(base_rec, state, seen);
+                }
+            }
+        } else if (init->isDelegatingInitializer()) {
+            const auto* ctor = dyn_cast<CXXConstructorDecl>(fn);
+            const CXXRecordDecl* self_rec = ctor ? ctor->getParent() : nullptr;
+            if (self_rec) {
+                const TaintState src_state = state;
+                if (is_defaulted_default_ctor_expr(expr)) {
+                    llvm::SmallVector<const FieldDecl*, 4> prefix;
+                    llvm::SmallPtrSet<const CXXRecordDecl*, 8> seen;
+                    taint_default_record_fields(self_rec, src_state, state, prefix, seen);
+                } else if (expr_is_sensitive(expr, src_state)) {
+                    llvm::SmallPtrSet<const CXXRecordDecl*, 8> seen;
+                    taint_all_record_fields(self_rec, state, seen);
+                }
             }
         }
     }

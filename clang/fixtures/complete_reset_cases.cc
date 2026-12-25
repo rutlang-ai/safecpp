@@ -1544,4 +1544,199 @@ struct SAFECPP_REUSABLE PointerAliasTargets {
         return true;
     }
 };
+
+struct SAFECPP_REUSABLE FieldPointerAliasTargets {
+    SAFECPP_RESET_FIELD int value;
+    SAFECPP_PRESERVE int preserved;
+    SAFECPP_GENERATION unsigned gen;
+
+    int* unknown_ptr();
+
+    SAFECPP_ACQUIRE bool field_const_ptr_alias_stale() {
+        gen += 1;
+        int saved = value;
+        value = 0;
+        int* const alias = &value;
+        *alias = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool field_ptr_alias_preserved_write() {
+        gen += 1;
+        value = 0;
+        int* const alias = &preserved;
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        *alias = 1;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool field_ptr_alias_generation_non_increment() {
+        value = 0;
+        unsigned* const alias = &gen;
+        // expected-warning@+1 {{generation requires an increment}}
+        *alias = 7;
+        // expected-warning@+1 {{publication may not advance field 'gen'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool field_ptr_alias_cond_value_and_preserved(bool cond) {
+        gen += 1;
+        int saved = value;
+        value = 0;
+        int* p = cond ? &value : &preserved;
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        *p = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool field_ptr_alias_cond_value_and_local(bool cond) {
+        gen += 1;
+        int saved = value;
+        value = 0;
+        int local = 0;
+        int* p = cond ? &value : &local;
+        *p = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool field_ptr_alias_addr_of_cond_value_and_local(bool cond) {
+        gen += 1;
+        int saved = value;
+        value = 0;
+        int local = 0;
+        int* p = &(cond ? value : local);
+        *p = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool field_ptr_alias_reassigned_to_local_clean() {
+        gen += 1;
+        int saved = value;
+        value = 0;
+        int local = 0;
+        int* p = &value;
+        p = &local;
+        *p = saved;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool field_ptr_alias_reassigned_to_field_stale() {
+        gen += 1;
+        int saved = value;
+        value = 0;
+        int local = 0;
+        int* p = &local;
+        p = &value;
+        *p = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool field_ptr_alias_ptr_to_ptr_stale() {
+        gen += 1;
+        int saved = value;
+        value = 0;
+        int local = 0;
+        int* p = &local;
+        int** pp = &p;
+        *pp = &value;
+        *p = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool field_ptr_alias_chained_double_deref_stale() {
+        gen += 1;
+        int saved = value;
+        value = 0;
+        int* p1 = &value;
+        int* p2 = p1;
+        int** pp = &p2;
+        **pp = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool field_ptr_alias_ref_snapshot_survives_rebind_stale() {
+        gen += 1;
+        int saved = value;
+        value = 0;
+        int local = 0;
+        int* alias = &value;
+        int& r = *alias;
+        alias = &local;
+        r = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool field_ptr_alias_compound_assign_stale() {
+        gen += 1;
+        int saved = value;
+        value = 0;
+        int* const alias = &value;
+        *alias += saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool field_ptr_alias_fresh_write_without_direct_reset() {
+        gen += 1;
+        int* const alias = &value;
+        *alias = 0;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool field_ptr_alias_fresh_write_after_direct_reset_clean() {
+        gen += 1;
+        value = 0;
+        int* const alias = &value;
+        *alias = 0;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool field_ptr_alias_read_before_reset_stale() {
+        gen += 1;
+        int* const p = &value;
+        int saved = *p;
+        value = 0;
+        value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool field_ptr_alias_read_after_reset_clean() {
+        gen += 1;
+        value = 0;
+        int* const p = &value;
+        int saved = *p;
+        value = saved;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool field_ptr_alias_cond_unknown_write_stale(bool cond) {
+        gen += 1;
+        int saved = value;
+        value = 0;
+        int* p = cond ? &value : unknown_ptr();
+        *p = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_ptr_alias_clean_after_direct_reset() {
+        gen += 1;
+        int saved = value;
+        value = 0;
+        int local = 0;
+        int* p = &local;
+        *p = saved;
+        return true;
+    }
+};
 }  // namespace reset_cases

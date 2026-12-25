@@ -58,6 +58,23 @@ void acquire(SlicePool& pool) { pool.alloc(); }
         self.assertEqual(result.returncode, status, result.stderr)
         return result.stderr
 
+    def test_bounded_io_pointer_policy(self):
+        self.source.write_text('''#include "safecpp/bounded_io_span.h"
+bool transfer(const safecpp::u8 (&input)[8], std::span<safecpp::u8> output) {
+    safecpp::bounded_reader reader(input);
+    safecpp::bounded_writer writer(output);
+    safecpp::u8 bytes[4];
+    return reader.try_read(bytes) && writer.try_write(bytes);
+}
+''')
+        self.run_cli(0, self.source)
+        self.source.write_text('''namespace safecpp::detail {
+class byte_cursor { unsigned char* next_; };
+}
+''')
+        result = self.run_cli(1, self.source)
+        self.assertIn('persistent runtime field stores raw byte-slice pointer', result)
+
     def test_tracked_pointer_gate(self):
         self.source.write_text('''#include "safecpp/initialized_memory.h"
 #include <span>

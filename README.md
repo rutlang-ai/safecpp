@@ -157,6 +157,7 @@ Zero C++ standard library runtime dependencies, no exceptions, no RTTI, no heap 
 - `checked_index_range.h`: Checked half-open `[0, Cap)` loop iterator.
 - `linear_type.h`: Clang `-Wconsumed` linear typestate and lifetime annotations (`SAFECPP_CONSUMABLE`, `SAFECPP_CONSUME_PARAM`, `SAFECPP_LIFETIMEBOUND`, ...).
 - `byte_span.h`: Overflow-safe byte-span containment and interval helpers.
+- [Bounded I/O](#bounded-reads-and-writes) for byte arrays and optional span views.
 
 ### 2. Clang AST & UAF Policy Plugin (`clang/safecpp_plugin.cc` & `scripts/`)
 - Unified Clang AST plugin (`safecpp_plugin.cc`) enforcing:
@@ -171,6 +172,50 @@ Zero C++ standard library runtime dependencies, no exceptions, no RTTI, no heap 
 ### 3. TLA+ Formal Verification Tooling (`tla/`)
 - `acquire_tla2tools.py`: Pinned, SHA-256 verified, atomic downloader for `tla2tools.jar`.
 - `tlc_runner.py`: Reusable TLC model-checking runner and verdict classifier (`success`, `safety`, `liveness`, `error`).
+
+## Bounded reads and writes
+
+[bounded_io.h](include/safecpp/bounded_io.h) provides non-owning, noncopyable
+cursors for `safecpp::u8` arrays. Include
+[bounded_io_span.h](include/safecpp/bounded_io_span.h) to use fixed or dynamic
+`std::span` views of the same byte type, including subviews. Each cursor
+carries the next address and the remaining byte count. Keep the underlying
+storage live and stable while using it.
+
+For example, decode a length-prefixed binary record after a short file read.
+The file API returned `received` bytes into a larger scratch array. The first
+byte gives the payload length.
+
+```cpp
+#include "safecpp/bounded_io_span.h"
+
+bool decode(const safecpp::u8 (&scratch)[256], safecpp::i64 received,
+            std::span<safecpp::u8> output) {
+    safecpp::bounded_reader input(scratch);
+    safecpp::u8 length[1];
+    if (!input.try_limit(received) || !input.try_read(length)) return false;
+    return input.try_read(output, length[0]);
+}
+
+bool append(safecpp::bounded_writer& output, std::span<const safecpp::u8> payload) {
+    return output.try_write(payload);
+}
+```
+
+- `try_limit(n)` only shrinks the unread or unwritten suffix. The caller
+  supplies the actual initialized input length. Capacity alone cannot
+  establish which bytes an external writer initialized.
+- With no count, a transfer uses the whole peer array or span. With a count,
+  both ranges must fit. Negative or oversized requests return `false` before
+  changing memory or advancing the cursor. Exact fits and zero bytes succeed.
+  Transfers support overlap. A failure does not roll back earlier operations.
+- Use `-Werror=unused-result` to reject discarded `[[nodiscard]]` results.
+  Explicitly discarding a result can bypass this diagnostic. Clang lifetime
+  annotations catch direct returns of cursors over local arrays.
+- There is no allocation or separate written-byte counter. Dynamic lengths
+  require bounds checks. The [code generation test](tests/test_bounded_io_codegen.cmake)
+  compares an exact write and a dynamic read against hand-checked copies at
+  `-O2`. The array API builds without C++ standard library headers.
 
 ## Check initialized byte ranges at compile time
 

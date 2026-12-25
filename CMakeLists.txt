@@ -74,7 +74,24 @@ if(SAFECPP_BUILD_TESTS)
     )
     add_test(NAME test_safecpp_headers COMMAND test_safecpp_headers)
 
+    add_executable(test_safecpp_bounded_io tests/test_bounded_io.cc)
+    target_link_libraries(test_safecpp_bounded_io PRIVATE safecpp::headers)
+    target_compile_options(test_safecpp_bounded_io PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+    add_test(NAME test_safecpp_bounded_io COMMAND test_safecpp_bounded_io)
+
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        add_test(NAME test_safecpp_bounded_io_codegen
+            COMMAND ${CMAKE_COMMAND}
+                -DCOMPILER=${CMAKE_CXX_COMPILER}
+                -DINCLUDE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/include
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bounded_io_codegen.cmake
+        )
+        add_test(NAME test_safecpp_bounded_io_compile_fail
+            COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only
+                -Werror=unused-result -Werror=return-stack-address -Xclang -verify
+                -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bounded_io_compile_fail.cc
+        )
         if(SAFECPP_BUILD_CLANG_PLUGIN)
             include(tests/gates.cmake)
             add_test(NAME test_safecpp_definite_init

@@ -8581,6 +8581,7 @@ public:
 
 #include "definite_init.inc"
 #include "complete_reset.inc"
+#include "object_lifetime.inc"
 
 // In coverage mode the driver needs positive evidence from each visitor,
 // even when the translation unit produces no diagnostics.
@@ -8723,3 +8724,6 @@ static FrontendPluginRegistry::Add<UafGateAction<DefiniteInitVisitor>> init_regi
     "safecpp-uaf-init-gate", "Check definite initialization of scalar locals and fields");
 static FrontendPluginRegistry::Add<UafGateAction<CompleteResetVisitor>> reset_registration(
     "safecpp-uaf-reset-gate", "Check complete reset of reusable objects before publication");
+static FrontendPluginRegistry::Add<UafGateAction<ObjectLifetimeVisitor>> lifetime_registration(
+    "safecpp-uaf-lifetime-gate",
+    "Check object lifetime, alignment, and bytewise operations on nontrivial owners");

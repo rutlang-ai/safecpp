@@ -116,6 +116,8 @@ def findings(result):
             gate = 'init'
         elif message.startswith('[reset] '):
             gate = 'reset'
+        elif message.startswith('[lifetime] '):
+            gate = 'lifetime'
         if gate:
             seen[gate] += 1
         elif severity == 'warning':

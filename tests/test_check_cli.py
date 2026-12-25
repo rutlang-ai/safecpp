@@ -46,6 +46,11 @@ struct SAFECPP_REUSABLE ResetEntry {
     SAFECPP_ACQUIRE bool acquire() { return true; }
 };
 #endif
+#ifdef TEST_LIFETIME
+extern "C" void* memcpy(void*, const void*, unsigned long);
+struct NonTrivial { int x; ~NonTrivial() {} };
+void copy_bad(NonTrivial& a, NonTrivial& b) { memcpy(&a, &b, sizeof(NonTrivial)); }
+#endif
 #ifdef TEST_POINTER
 struct Storage { void* context; };
 #endif
@@ -140,8 +145,8 @@ void encode(bool flag) {
         self.run_cli(0, '--checks', 'cfg', self.source)
 
     def test_default_and_individual_checks(self):
-        self.assertIn('[cfg+borrow, pointer, heap, allocator, init, reset]', self.run_cli(0, self.source))
-        for name in ('cfg', 'pointer', 'heap', 'allocator', 'borrow', 'init', 'reset'):
+        self.assertIn('[cfg+borrow, pointer, heap, allocator, init, reset, lifetime]', self.run_cli(0, self.source))
+        for name in ('cfg', 'pointer', 'heap', 'allocator', 'borrow', 'init', 'reset', 'lifetime'):
             with self.subTest(name=name):
                 flags = [self.source, '--', '-DTEST_' + name.upper()]
                 diagnostic = 'asynchronous operation retains stack storage' if name == 'borrow' else name + '=1'

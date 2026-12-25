@@ -79,6 +79,11 @@ if(SAFECPP_BUILD_TESTS)
     target_compile_options(test_safecpp_bounded_io PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
     add_test(NAME test_safecpp_bounded_io COMMAND test_safecpp_bounded_io)
 
+    add_executable(test_safecpp_object_lifetime tests/test_object_lifetime.cc)
+    target_link_libraries(test_safecpp_object_lifetime PRIVATE safecpp::headers)
+    target_compile_options(test_safecpp_object_lifetime PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+    add_test(NAME test_safecpp_object_lifetime COMMAND test_safecpp_object_lifetime)
+
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         add_test(NAME test_safecpp_bounded_io_codegen
             COMMAND ${CMAKE_COMMAND}
@@ -91,6 +96,12 @@ if(SAFECPP_BUILD_TESTS)
                 -Werror=unused-result -Werror=return-stack-address -Xclang -verify
                 -I${CMAKE_CURRENT_SOURCE_DIR}/include
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bounded_io_compile_fail.cc
+        )
+        add_test(NAME test_safecpp_object_lifetime_compile_fail
+            COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only
+                -Xclang -verify -Xclang -verify-ignore-unexpected=note
+                -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_object_lifetime_compile_fail.cc
         )
         if(SAFECPP_BUILD_CLANG_PLUGIN)
             include(tests/gates.cmake)
@@ -107,6 +118,14 @@ if(SAFECPP_BUILD_TESTS)
                     -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
                     -Xclang -add-plugin -Xclang safecpp-uaf-reset-gate
                     -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/complete_reset_cases.cc
+            )
+            add_test(NAME test_safecpp_object_lifetime_gate
+                COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0
+                    -Wno-nontrivial-memcall -Wno-dynamic-class-memaccess -Wno-fortify-source
+                    -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                    -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
+                    -Xclang -add-plugin -Xclang safecpp-uaf-lifetime-gate
+                    -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/object_lifetime_cases.cc
             )
             foreach(suite IN ITEMS contract resource view init_contract span loop interval input callback)
                 add_test(NAME test_safecpp_uaf_${suite}s

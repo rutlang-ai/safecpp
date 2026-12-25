@@ -28,6 +28,7 @@
 #include <map>
 #include <set>
 #include <tuple>
+#include <vector>
 
 using namespace clang;
 
@@ -5101,7 +5102,10 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         }
     };
 
+#include "borrow_views.inc"
+
     struct CfgState {
+        std::map<const VarDecl*, ViewTree> views;
         bool initialized = false;
         std::map<const VarDecl*, std::set<OwnerKey>> aliases;
         std::map<const VarDecl*, std::set<OwnerKey>> owner_aliases;
@@ -5163,6 +5167,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 return true;
             }
             bool changed = join_owner_map(aliases, pred.aliases);
+            for (const auto& [var, tree] : pred.views)
+                changed |= merge_views(views[var], tree);
             if (join_owner_map(owner_aliases, pred.owner_aliases)) changed = true;
             if (join_owner_map(buffer_slot_aliases, pred.buffer_slot_aliases)) changed = true;
             if (join_conn_map(conn_aliases, pred.conn_aliases)) changed = true;
@@ -5774,6 +5780,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         return keys;
     }
 
+#include "borrow_flow.inc"
+
     static std::set<OwnerKey> derive_owners_from_expr(const Expr* expr,
                                                       const CfgState& state,
                                                       bool require_address = false,
@@ -5781,6 +5789,11 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         if (!expr || depth > 8) return {};
         expr = strip_syntax_wrappers(expr);
         if (!expr) return {};
+        if (isa<MemberExpr>(expr) || isa<CallExpr>(expr) ||
+            (isa<DeclRefExpr>(expr) && expr->getType()->isPointerType())) {
+            auto tree = projected_views(expr, state);
+            if (auto it = tree.find({}); it != tree.end()) return it->second.owners;
+        }
         if (const auto* cast = dyn_cast<CastExpr>(expr)) {
             const bool next_require =
                 (cast->getCastKind() == CK_ArrayToPointerDecay)
@@ -6153,6 +6166,11 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         if (!expr || depth > 8) return flags;
         expr = strip_syntax_wrappers(expr);
         if (!expr) return flags;
+        if (isa<MemberExpr>(expr) || isa<CallExpr>(expr) ||
+            (isa<DeclRefExpr>(expr) && expr->getType()->isPointerType())) {
+            auto tree = projected_views(expr, state);
+            if (auto it = tree.find({}); it != tree.end()) return {it->second.dead, false};
+        }
         if (const auto* cast = dyn_cast<CastExpr>(expr)) {
             const bool next_require =
                 (cast->getCastKind() == CK_ArrayToPointerDecay)
@@ -6316,6 +6334,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         for (const auto& [var, owners] : state.aliases) {
             if (owners.count(key)) state.dead_aliases.insert(var);
         }
+        invalidate_views(state, [&](const OwnerKey& owner) { return key == owner; });
         if (origin) {
             state.owner_epochs[key].clear();
             state.owner_epochs[key].insert(origin);
@@ -6369,6 +6388,9 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 }
             }
         }
+        invalidate_views(state, [&](const OwnerKey& owner) {
+            return owner_belongs_to_conn(owner, key);
+        });
         // Any slice/slab/config aliases anchored on fields of this connection also dangle.
         for (const auto& [var, owners] : state.aliases) {
             for (const OwnerKey& owner : owners) {
@@ -6855,6 +6877,26 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                                    CfgState& state) {
         if (origin && isa<DeclStmt>(origin) && var->getType()->isReferenceType() &&
             var->getType().getNonReferenceType()->isPointerType()) {
+            auto tree = stored_views(init, state);
+            if (!tree.empty()) {
+                auto it = tree.find({});
+                if (it != tree.end() && !it->second.references.empty()) {
+                    state.views[var] = std::move(tree);
+                    return;
+                }
+            }
+            ViewFact deferred;
+            bool has_field_path = false;
+            for (const auto& [root, reference_path] : resolved_view_locations(init, state)) {
+                deferred.references.emplace(root, reference_path);
+                has_field_path |= !reference_path.empty();
+            }
+            if (has_field_path) {
+                ViewTree deferred_tree;
+                deferred_tree[ViewPath{}].merge(deferred);
+                state.views[var] = std::move(deferred_tree);
+                return;
+            }
             std::set<const VarDecl*> ptr_targets = derive_ptr_ref_targets(init, state);
             if (!ptr_targets.empty()) {
                 state.dead_aliases.erase(var);
@@ -6959,6 +7001,89 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         }
     }
 
+    bool assign_view_reference_field(const VarDecl* root, const ViewPath& path,
+                                    const Expr* rhs, const Stmt* origin, CfgState& state) {
+        auto views = state.views.find(root);
+        if (views == state.views.end()) return false;
+        auto field = views->second.find(path);
+        if (field == views->second.end() || field->second.references.empty()) return false;
+        const auto references = field->second.references;
+        std::set<ViewLocation> terminals;
+        std::set<ViewLocation> visiting;
+        auto resolve = [&](auto&& self, const VarDecl* target,
+                           const ViewPath& reference_path) -> void {
+            if (!target || !visiting.insert({target, reference_path}).second) return;
+            if (reference_path.size() > 64) return;
+            auto nested = state.views.find(target);
+            if (nested != state.views.end()) {
+                for (const auto& [nested_path, nested_value] : nested->second) {
+                    if (!under_path(reference_path, nested_path) ||
+                        nested_value.references.empty())
+                        continue;
+                    const ViewPath suffix(reference_path.begin() + nested_path.size(),
+                                          reference_path.end());
+                    const auto next = nested_value.references;
+                    for (const auto& [next_target, next_path] : next) {
+                        auto combined = next_path;
+                        combined.insert(combined.end(), suffix.begin(), suffix.end());
+                        self(self, next_target, std::move(combined));
+                    }
+                    return;
+                }
+            }
+            if (!reference_path.empty()) {
+                terminals.emplace(target, reference_path);
+            } else if (auto aliases = state.ptr_ref_targets.find(target);
+                       aliases != state.ptr_ref_targets.end()) {
+                for (const auto* next : aliases->second) self(self, next, {});
+            } else {
+                terminals.emplace(target, ViewPath{});
+            }
+        };
+        for (const auto& [target, reference_path] : references)
+            resolve(resolve, target, reference_path);
+        auto apply = [&](const ViewLocation& location, CfgState& dest) {
+            if (!location.first) return;
+            if (!location.second.empty() || is_std_view(location.first->getType()))
+                bind_views(location.first, location.second, rhs, dest);
+            else
+                rebind_var_aliases(location.first, rhs, origin, dest);
+        };
+        if (terminals.empty()) return true;
+        if (terminals.size() == 1) {
+            apply(*terminals.begin(), state);
+            return true;
+        }
+        CfgState joined;
+        for (const auto& terminal : terminals) {
+            CfgState branch = state;
+            apply(terminal, branch);
+            joined.join_from(branch);
+        }
+        state = std::move(joined);
+        return true;
+    }
+
+    void bind_resolved(const Expr* lhs, const Expr* rhs, const Stmt* origin, CfgState& state) {
+        const auto targets = resolved_view_locations(lhs, state);
+        auto apply = [&](const ViewLocation& location, CfgState& dest) {
+            if (!assign_view_reference_field(location.first, location.second, rhs, origin, dest))
+                bind_views(location.first, location.second, rhs, dest);
+        };
+        if (targets.empty()) return;
+        if (targets.size() == 1) {
+            apply(*targets.begin(), state);
+            return;
+        }
+        CfgState joined;
+        for (const auto& location : targets) {
+            auto branch = state;
+            apply(location, branch);
+            joined.join_from(branch);
+        }
+        state = std::move(joined);
+    }
+
     void invalidate_conn_destroy_call(const FunctionDecl* callee,
                                       llvm::ArrayRef<const Expr*> args,
                                       CfgState& state) {
@@ -7047,6 +7172,19 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             if (isa<ConditionalOperator>(stmt) || isa<BinaryConditionalOperator>(stmt)) return;
         }
 
+        if (report_diagnostics) {
+            if (const auto* ret = dyn_cast<ReturnStmt>(stmt))
+                check_view_escape(ret->getRetValue(), state);
+            if (const auto* call = dyn_cast<CallExpr>(stmt)) {
+                if (const auto* target = call->getDirectCallee()) {
+                    const unsigned offset = call_arg_offset(call, target);
+                    for (unsigned i = 0; i < target->getNumParams() && i + offset < call->getNumArgs(); ++i)
+                        if (retained_async(target->getParamDecl(i)))
+                            check_view_escape(call->getArg(i + offset), state);
+                }
+            }
+        }
+
         if (const auto* decl_stmt = dyn_cast<DeclStmt>(stmt)) {
             for (const Decl* d : decl_stmt->decls()) {
                 const auto* var = dyn_cast<VarDecl>(d);
@@ -7058,6 +7196,21 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                     !derive_ptr_ref_targets(init, state).empty();
                 if (init && !is_local_ptr_ref) {
                     eval_expr(init, state, report_diagnostics, cfg_stmts, unevaluated_stmts);
+                }
+                if (var->getType()->isRecordType() && !is_tracked_owner_type(var->getType()))
+                    bind_views(var, {}, init, state);
+                if (var->getType()->isReferenceType() &&
+                    var->getType().getNonReferenceType()->isRecordType() && init) {
+                    ViewFact deferred;
+                    for (const auto& [root, reference_path] : resolved_view_locations(init, state))
+                        deferred.references.emplace(root, reference_path);
+                    if (!deferred.references.empty()) {
+                        ViewTree tree;
+                        tree[ViewPath{}].merge(deferred);
+                        state.views[var] = std::move(tree);
+                    } else if (extends_view_temporary(var)) {
+                        bind_views(var, {}, init, state);
+                    }
                 }
                 rebind_var_aliases(var, init, decl_stmt, state);
             }
@@ -7080,6 +7233,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         }
 
         if (const auto* mem = dyn_cast<MemberExpr>(stmt)) {
+            if (report_diagnostics) check_view_use(mem, state);
             eval_expr(mem->getBase(), state, report_diagnostics, cfg_stmts, unevaluated_stmts);
             if (mem->isArrow()) {
                 check_direct_owner_conn_deref(
@@ -7124,8 +7278,22 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             if (bop->getOpcode() == BO_Assign) {
                 eval_expr(bop->getRHS(), state, report_diagnostics, cfg_stmts, unevaluated_stmts);
                 const Expr* lhs = strip_wrappers(bop->getLHS());
+                if (isa_and_nonnull<MemberExpr>(lhs) &&
+                    (lhs->getType()->isPointerType() || is_std_view(lhs->getType()))) {
+                    ViewPath path;
+                    const auto* root = view_location(lhs, path);
+                    if ((root && (!root->getType()->isReferenceType() ||
+                                  extends_view_temporary(root))) ||
+                        (!root && !resolved_view_locations(lhs, state).empty())) {
+                        bind_resolved(lhs, bop->getRHS(), bop, state);
+                        return;
+                    }
+                }
                 if (const auto* ref = dyn_cast_or_null<DeclRefExpr>(lhs)) {
                     if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
+                        if (var->getType()->isReferenceType() &&
+                            assign_view_reference_field(var, {}, bop->getRHS(), bop, state))
+                            return;
                         if (var->getType()->isPointerType()) {
                             rebind_var_aliases(var, bop->getRHS(), bop, state);
                             return;
@@ -7160,7 +7328,45 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             return;
         }
 
+        auto bind_view_assignment = [&](const Expr* lhs, const Expr* rhs,
+                                        const CXXMethodDecl* method,
+                                        const Stmt* origin) -> bool {
+            ViewPath path;
+            const auto* root = view_location(lhs, path);
+            const auto resolved = root ? std::set<ViewLocation>{}
+                                       : resolved_view_locations(lhs, state);
+            if (root && method && method->getOverloadedOperator() == OO_Equal &&
+                (!root->getType()->isReferenceType() || extends_view_temporary(root)) &&
+                !is_tracked_conn_type(lhs->getType()) && !is_tracked_owner_type(lhs->getType()) &&
+                (is_std_view(lhs->getType()) || (method->isDefaulted() &&
+                 (method->isCopyAssignmentOperator() || method->isMoveAssignmentOperator())))) {
+                eval_expr(rhs, state, report_diagnostics, cfg_stmts, unevaluated_stmts);
+                bind_resolved(lhs, rhs, origin, state);
+                return true;
+            }
+            if (!root && method && method->getOverloadedOperator() == OO_Equal &&
+                !resolved.empty() && !is_tracked_conn_type(lhs->getType()) &&
+                !is_tracked_owner_type(lhs->getType()) && method->isDefaulted() &&
+                (method->isCopyAssignmentOperator() || method->isMoveAssignmentOperator())) {
+                eval_expr(rhs, state, report_diagnostics, cfg_stmts, unevaluated_stmts);
+                bind_resolved(lhs, rhs, origin, state);
+                return true;
+            }
+            return false;
+        };
+
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(stmt);
+            op && op->getOperator() == OO_Equal && op->getNumArgs() == 2) {
+            const auto* method = dyn_cast_or_null<CXXMethodDecl>(op->getDirectCallee());
+            if (bind_view_assignment(op->getArg(0), op->getArg(1), method, op)) return;
+        }
+
         if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(stmt)) {
+            if (mcall->getNumArgs() == 1 &&
+                bind_view_assignment(mcall->getImplicitObjectArgument(), mcall->getArg(0),
+                                     mcall->getMethodDecl(), mcall))
+                return;
+            if (view_metadata(mcall)) return;
             const Expr* obj = mcall->getImplicitObjectArgument();
             eval_expr(obj, state, report_diagnostics, cfg_stmts, unevaluated_stmts);
             for (const Expr* arg : mcall->arguments())
@@ -7222,6 +7428,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         }
 
         if (const auto* ref = dyn_cast<DeclRefExpr>(stmt)) {
+            if (report_diagnostics) check_view_use(ref, state);
             check_var_use(ref, state, report_diagnostics);
             return;
         }

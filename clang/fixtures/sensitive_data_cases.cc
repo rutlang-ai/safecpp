@@ -104,6 +104,110 @@ void bad_lambda_capture_leak(const RequestSecrets& req) {
     by_init();
 }
 
+template <typename F>
+void run_callback(F&& fn) {
+    fn();
+}
+
+void good_lambda_capture_not_tainted_at_use(const RequestSecrets& req) {
+    const char* p = req.public_path;
+    auto by_val = [p] {
+        log_entry("val-before-taint", p);
+    };
+    auto by_init_val = [copy = p] {
+        log_entry("init-val-before-taint", copy);
+    };
+    auto early_ref = [&] {
+        log_entry("ref-called-before-taint", p);
+    };
+    early_ref();
+    p = req.bearer_token;
+    by_val();
+    by_init_val();
+}
+
+void bad_lambda_ref_tainted_after_creation(const RequestSecrets& req, bool branch) {
+    const char* p = req.public_path;
+    auto implicit_ref = [&] {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("late-implicit-ref", p);
+    };
+    auto explicit_ref = [&p] {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("late-explicit-ref", p);
+    };
+    auto init_ref = [&r = p] {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("late-init-ref", r);
+    };
+    auto branch_ref = [&] {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("late-branch-ref", p);
+    };
+    auto copied_ref = implicit_ref;
+    auto passed_ref = [&] {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("late-passed-ref", p);
+    };
+    auto nested_outer = [&] {
+        auto nested_inner = [&] {
+            // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+            log_entry("late-nested-ref", p);
+        };
+        nested_inner();
+    };
+    auto called_twice = [&] {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("late-twice-ref", p);
+    };
+    called_twice();
+    if (branch) p = req.bearer_token;
+    branch_ref();
+    p = req.bearer_token;
+    implicit_ref();
+    explicit_ref();
+    init_ref();
+    copied_ref();
+    run_callback(passed_ref);
+    nested_outer();
+    called_twice();
+}
+
+void bad_lambda_ref_in_nested_exprs(const RequestSecrets& req) {
+    struct Pair {
+        int a;
+        int b;
+    };
+    const char* p = req.public_path;
+    auto assign_ref = [&] {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("late-assign-ref", p);
+        return 1;
+    };
+    auto unary_ref = [&] {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("late-unary-ref", p);
+        return false;
+    };
+    auto init_list_ref = [&] {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("late-init-list-ref", p);
+        return 2;
+    };
+    auto compare_ref = [&] {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("late-compare-ref", p);
+        return 3;
+    };
+    int r = 0;
+    p = req.bearer_token;
+    r = assign_ref();
+    (void)!unary_ref();
+    (void)(compare_ref() == 3);
+    Pair pair{init_list_ref(), r};
+    (void)pair;
+}
+
 void bad_conditional_leak(const RequestSecrets& req, bool use_secret) {
     // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
     audit_field("field", use_secret ? req.bearer_token : req.public_path);

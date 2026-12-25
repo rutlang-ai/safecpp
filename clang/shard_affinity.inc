@@ -175,7 +175,7 @@ public:
         if (!var || var->isImplicit() || var->getType()->isDependentType()) return true;
         if (!in_scope(var->getLocation())) return true;
         if (var->hasGlobalStorage() && var->getTLSKind() == VarDecl::TLS_None) {
-            const QualType t = var->getType().getCanonicalType();
+            const QualType t = context.getBaseElementType(var->getType()).getCanonicalType();
             const bool local_type =
                 has_annot(var, "safecpp.shard_local") ||
                 is_shard_local_record(t->getAsCXXRecordDecl());

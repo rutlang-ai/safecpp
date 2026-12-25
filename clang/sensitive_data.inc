@@ -10,9 +10,15 @@
 class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
     ASTContext& context;
     std::string checkout;
+    struct RefCapture {
+        const VarDecl* captured;
+        const Expr* init;
+    };
+
     std::set<std::pair<unsigned, std::string>> reported;
-    llvm::DenseSet<const FunctionDecl*> analyzed_functions;
+    std::map<const FunctionDecl*, std::set<const VarDecl*>> analyzed_entry_taint;
     std::map<const CXXRecordDecl*, std::set<const VarDecl*>> lambda_captured_taint;
+    std::map<const CXXRecordDecl*, llvm::SmallVector<RefCapture, 4>> lambda_ref_captures;
 
     using TaintSet = std::set<const VarDecl*>;
 
@@ -191,18 +197,62 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         if (!lambda) return;
         const auto* closure = lambda->getLambdaClass();
         if (!closure) return;
+        auto [ref_it, record_refs] = lambda_ref_captures.try_emplace(closure);
         auto init_it = lambda->capture_init_begin();
         for (const auto& cap : lambda->captures()) {
             const Expr* init = init_it != lambda->capture_init_end() ? *init_it++ : nullptr;
             if (!cap.capturesVariable()) continue;
             const auto* captured = dyn_cast<VarDecl>(cap.getCapturedVar());
             if (!captured) continue;
+            if (record_refs && cap.getCaptureKind() == LCK_ByRef) {
+                ref_it->second.push_back({captured, init});
+            }
             const bool tainted =
                 (init && expr_is_sensitive(init, state)) || state.count(captured) ||
                 is_intrinsically_sensitive_decl(captured);
             if (tainted) lambda_captured_taint[closure].insert(captured);
         }
         if (const auto* call_op = lambda->getCallOperator()) analyze_function(call_op);
+    }
+
+    void refresh_lambda_ref_taint(const CXXRecordDecl* closure, const TaintSet& state,
+                                  const FunctionDecl* call_op = nullptr) {
+        if (!closure || !closure->isLambda()) return;
+        auto ref_it = lambda_ref_captures.find(closure);
+        if (ref_it == lambda_ref_captures.end()) return;
+        bool changed = false;
+        auto& taint = lambda_captured_taint[closure];
+        for (const auto& rc : ref_it->second) {
+            const bool now_tainted =
+                (rc.init && expr_is_sensitive(rc.init, state)) || state.count(rc.captured);
+            if (now_tainted && taint.insert(rc.captured).second) changed = true;
+        }
+        if (!changed) return;
+        if (call_op)
+            analyze_function(call_op);
+        else if (const auto* op = closure->getLambdaCallOperator())
+            analyze_function(op);
+    }
+
+    void refresh_lambda_calls_in_stmt(const Stmt* stmt, const TaintSet& state,
+                                      unsigned depth = 0) {
+        if (!stmt || depth > 24 || isa<LambdaExpr>(stmt)) return;
+        if (const auto* call = dyn_cast<CallExpr>(stmt)) {
+            if (const auto* callee = call->getDirectCallee()) {
+                if (const auto* m = dyn_cast<CXXMethodDecl>(callee);
+                    m && m->getParent() && m->getParent()->isLambda()) {
+                    refresh_lambda_ref_taint(m->getParent(), state, m);
+                }
+            }
+            for (const Expr* arg : call->arguments()) {
+                const QualType t = arg->getType().getNonReferenceType().getCanonicalType();
+                if (const auto* rec = t->getAsCXXRecordDecl(); rec && rec->isLambda()) {
+                    refresh_lambda_ref_taint(rec, state);
+                }
+            }
+        }
+        for (const Stmt* child : stmt->children())
+            refresh_lambda_calls_in_stmt(child, state, depth + 1);
     }
 
     void transfer_stmt(const Stmt* stmt, TaintSet& state, bool diagnose) {
@@ -212,7 +262,10 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                 const auto* var = dyn_cast<VarDecl>(d);
                 if (!var) continue;
                 if (const Expr* init = var->getInit()) {
-                    if (const auto* lambda = unwrap_lambda(init)) process_lambda(lambda, state);
+                    if (const auto* lambda = unwrap_lambda(init))
+                        process_lambda(lambda, state);
+                    else
+                        refresh_lambda_calls_in_stmt(init, state);
                     if (is_intrinsically_sensitive_decl(var)) {
                         state.insert(var);
                     } else if (expr_is_sensitive(init, state)) {
@@ -230,6 +283,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         }
 
         if (const auto* list = dyn_cast<InitListExpr>(stmt)) {
+            refresh_lambda_calls_in_stmt(list, state);
             check_init_list(list, state, diagnose);
             return;
         }
@@ -240,6 +294,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         }
 
         if (const auto* op = dyn_cast<BinaryOperator>(stmt); op && op->isAssignmentOp()) {
+            refresh_lambda_calls_in_stmt(op, state);
             const Expr* lhs = op->getLHS()->IgnoreParenImpCasts();
             const bool rhs_sensitive = expr_is_sensitive(op->getRHS(), state);
             bool lhs_sink = false;
@@ -261,6 +316,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         }
 
         if (const auto* call = dyn_cast<CallExpr>(stmt)) {
+            refresh_lambda_calls_in_stmt(call, state);
             const auto* callee = call->getDirectCallee();
             // Extracting raw pointers from a sensitive receiver (e.g. try_forward(&out, &len))
             // taints the pointer out-parameter variable.
@@ -301,12 +357,12 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             }
             return;
         }
+        refresh_lambda_calls_in_stmt(stmt, state);
     }
 
     void analyze_function(const FunctionDecl* fn) {
         if (!fn || !fn->doesThisDeclarationHaveABody() || fn->isDependentContext()) return;
         if (!in_scope(fn->getLocation())) return;
-        if (!analyzed_functions.insert(fn).second) return;
 
         CFG::BuildOptions opts;
         opts.AddImplicitDtors = false;
@@ -325,6 +381,16 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                     entry_taint.insert(it->second.begin(), it->second.end());
                 }
             }
+        }
+
+        // Re-analyze only when a function's merged entry taint strictly grows
+        // (e.g. a lambda's by-reference capture becomes tainted before invocation).
+        auto [entry_it, fresh_fn] = analyzed_entry_taint.try_emplace(fn, entry_taint);
+        if (!fresh_fn) {
+            const size_t before = entry_it->second.size();
+            entry_it->second.insert(entry_taint.begin(), entry_taint.end());
+            if (entry_it->second.size() == before) return;
+            entry_taint = entry_it->second;
         }
 
         std::map<const CFGBlock*, TaintSet> incoming;

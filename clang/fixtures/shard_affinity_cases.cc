@@ -113,15 +113,41 @@ void instantiate_bad_envelopes() {
 // expected-warning@+1 {{[shard] shard-local object 'shared_cache' cannot have shared global or static storage}}
 LocalCache shared_cache;
 
-// thread_local shard-local state is allowed.
+// expected-warning@+1 {{[shard] shard-local object 'shared_cache_array' cannot have shared global or static storage}}
+LocalCache shared_cache_array[4];
+
+// expected-warning@+1 {{[shard] shard-local object 'shared_cache_matrix' cannot have shared global or static storage}}
+LocalCache shared_cache_matrix[2][3];
+
+using LocalCacheArray = LocalCache[2];
+// expected-warning@+1 {{[shard] shard-local object 'shared_cache_alias_array' cannot have shared global or static storage}}
+LocalCacheArray shared_cache_alias_array;
+
+// expected-warning@+1 {{[shard] shard-local object 'shared_cache_extern_array' cannot have shared global or static storage}}
+extern LocalCache shared_cache_extern_array[];
+
+// thread_local shard-local state (including arrays) is allowed.
 thread_local LocalCache per_thread_cache;
+thread_local LocalCache per_thread_cache_array[4];
+thread_local LocalCache per_thread_cache_matrix[2][2];
 
 void function_local_static() {
     // expected-warning@+1 {{[shard] shard-local object 'local_static' cannot have shared global or static storage}}
     static LocalCache local_static;
+    // expected-warning@+1 {{[shard] shard-local object 'local_static_array' cannot have shared global or static storage}}
+    static LocalCache local_static_array[4];
+    // expected-warning@+1 {{[shard] shard-local object 'local_static_matrix' cannot have shared global or static storage}}
+    static LocalCache local_static_matrix[2][2];
+    // expected-warning@+1 {{[shard] shard-local object 'local_derived_array' cannot have shared global or static storage}}
+    static DerivedLocalBase local_derived_array[2];
     thread_local LocalCache local_tls;
+    thread_local LocalCache local_tls_array[4];
     (void)local_static;
+    (void)local_static_array;
+    (void)local_static_matrix;
+    (void)local_derived_array;
     (void)local_tls;
+    (void)local_tls_array;
 }
 
 void good_local_and_envelope() {

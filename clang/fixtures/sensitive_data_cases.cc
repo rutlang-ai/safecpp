@@ -1025,4 +1025,56 @@ void bad_paren_agg_inits(const RequestSecrets& req) {
     consume_paren_default();
 }
 
+struct ThrowingSecretReader {
+    void read(const char** out) const;
+    void clear_or_throw(const char** out) const;
+};
+
+void bad_eh_out_param_taint(SAFECPP_SENSITIVE const ThrowingSecretReader& secret,
+                            const RequestSecrets& req) {
+    const char* p = req.public_path;
+    try {
+        secret.read(&p);
+    } catch (...) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("eh-out-param", p);
+    }
+
+    FieldBox box{req.public_path, req.public_path};
+    try {
+        secret.read(&box.ptr);
+    } catch (...) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("eh-field-out-param", box.ptr);
+        log_entry("eh-field-safe", box.safe);
+    }
+
+    const char* q = req.bearer_token;
+    try {
+        q = may_throw_safe();
+    } catch (...) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("eh-pre-call-kept", q);
+    }
+}
+
+void good_eh_out_param_clean(SAFECPP_SENSITIVE const ThrowingSecretReader& secret,
+                             const RequestSecrets& req) {
+    const char* clean = req.public_path;
+    try {
+        may_throw();
+    } catch (...) {
+        log_entry("eh-clean", clean);
+    }
+
+    const char* p = req.public_path;
+    try {
+        secret.read(&p);
+    } catch (...) {
+        p = req.public_path;
+    }
+    p = req.public_path;
+    log_entry("eh-overwritten-after-try", p);
+}
+
 }  // namespace sensitive_cases

@@ -853,4 +853,66 @@ SAFECPP_NO_REENTER void bad_no_reenter_direct_agg_default_init() {
     (void)a;
 }
 
+constexpr void consteval_pump_only() {
+    if consteval {
+        (void)reentrant_int();
+    }
+}
+
+constexpr void not_consteval_safe_else_pump() {
+    if !consteval {
+    } else {
+        (void)reentrant_int();
+    }
+}
+
+constexpr void consteval_safe_else_pump() {
+    if consteval {
+    } else {
+        (void)reentrant_int();
+    }
+}
+
+constexpr void not_consteval_pump() {
+    if !consteval {
+        (void)reentrant_int();
+    }
+}
+
+char good_consteval_only_helpers(ConnSlot& conn) {
+    const char* h = conn.header();
+    consteval_pump_only();
+    not_consteval_safe_else_pump();
+    return *h;
+}
+
+SAFECPP_NO_REENTER void good_no_reenter_consteval_only_helpers() {
+    consteval_pump_only();
+    not_consteval_safe_else_pump();
+}
+
+char bad_consteval_else_runtime_pump(ConnSlot& conn) {
+    const char* h = conn.header();
+    consteval_safe_else_pump();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_not_consteval_runtime_pump(ConnSlot& conn) {
+    const char* h = conn.header();
+    not_consteval_pump();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_consteval_else_pump() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    consteval_safe_else_pump();
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_not_consteval_pump() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    not_consteval_pump();
+}
+
 }  // namespace reentrant_cases

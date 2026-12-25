@@ -6575,6 +6575,11 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         }
         bool TraverseIfStmt(IfStmt* stmt) {
             if (!stmt) return true;
+            if (stmt->isConsteval()) {
+                Stmt* runtime_branch =
+                    stmt->isNonNegatedConsteval() ? stmt->getElse() : stmt->getThen();
+                return !runtime_branch || TraverseStmt(runtime_branch);
+            }
             if (stmt->isConstexpr()) {
                 if (auto selected = stmt->getNondiscardedCase(ctx)) {
                     if (stmt->getInit() && !TraverseStmt(stmt->getInit())) return false;

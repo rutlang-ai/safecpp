@@ -1027,22 +1027,26 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             TaintState out = incoming.at(block);
             const bool has_eh_edges =
                 !block->getTerminator().isValid() && block->succ_size() > 1 && !block->empty();
-            TaintState pre_eh = out;
+            TaintState eh_state = out;
             const size_t n = block->size();
             for (size_t i = 0; i < n; ++i) {
-                if (has_eh_edges && i + 1 == n) pre_eh = out;
+                const bool is_tail = has_eh_edges && i + 1 == n;
+                if (is_tail) eh_state = out;
                 const auto& elem = (*block)[i];
                 if (auto item = elem.getAs<CFGStmt>())
                     transfer_stmt(item->getStmt(), out, false);
                 else if (auto cfg_init = elem.getAs<CFGInitializer>())
                     transfer_initializer(*cfg_init, fn, out, false);
+                // Preserve both pre-call taint (cleared on normal return) and taint
+                // added by side effects such as out-parameter writes before throwing.
+                if (is_tail) eh_state.merge_from(out);
             }
             size_t succ_idx = 0;
             for (const auto& edge : block->succs()) {
                 const auto* next = edge.getReachableBlock();
                 const size_t idx = succ_idx++;
                 if (!next) continue;
-                const TaintState& propagated = (has_eh_edges && idx > 0) ? pre_eh : out;
+                const TaintState& propagated = (has_eh_edges && idx > 0) ? eh_state : out;
                 auto [it, fresh] = incoming.try_emplace(next, propagated);
                 if (fresh) {
                     work.push_back(next);

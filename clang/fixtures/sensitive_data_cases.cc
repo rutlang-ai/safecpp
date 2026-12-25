@@ -687,4 +687,64 @@ CtorSinkParam bad_assign_and_ctor_sinks(const RequestSecrets& req) {
     return CtorSinkParam(req.bearer_token);
 }
 
+struct MemberInitLogger {
+    SAFECPP_LOG_SINK const char* text;
+
+    explicit MemberInitLogger(const char* ok) : text(ok) {}
+    MemberInitLogger(SAFECPP_SENSITIVE const char* token, int) : text(redact_raw(token)) {}
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    MemberInitLogger(SAFECPP_SENSITIVE const char* token, bool) : text(token) {}
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    explicit MemberInitLogger(const RequestSecrets& req) : text(req.bearer_token) {}
+};
+
+struct DefaultMemberInitLogger {
+    SAFECPP_LOG_SINK const char* text = default_secret_token;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    DefaultMemberInitLogger() {}
+    explicit DefaultMemberInitLogger(const char* ok) : text(ok) {}
+};
+
+struct NestedMemberInitLogger {
+    AuditRecord audit;
+
+    explicit NestedMemberInitLogger(const char* ok) : audit{ok, ok} {}
+    // expected-warning@+2 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    explicit NestedMemberInitLogger(const RequestSecrets& req)
+        : audit{req.bearer_token, req.public_path} {}
+};
+
+struct MemberCtorSinkInitLogger {
+    CtorSinkParam sink_member;
+
+    explicit MemberCtorSinkInitLogger(const char* ok) : sink_member(ok) {}
+    // expected-warning@+2 {{[sensitive] unredacted sensitive value passed to log sink}}
+    explicit MemberCtorSinkInitLogger(const RequestSecrets& req)
+        : sink_member(req.bearer_token) {}
+};
+
+struct DerivedCtorSinkInitLogger : CtorSinkParam {
+    explicit DerivedCtorSinkInitLogger(const char* ok) : CtorSinkParam(ok) {}
+    // expected-warning@+2 {{[sensitive] unredacted sensitive value passed to log sink}}
+    explicit DerivedCtorSinkInitLogger(const RequestSecrets& req)
+        : CtorSinkParam(req.bearer_token) {}
+};
+
+struct DelegatingCtorSinkLogger {
+    explicit DelegatingCtorSinkLogger(const char* value SAFECPP_LOG_SINK) { (void)value; }
+    DelegatingCtorSinkLogger(const RequestSecrets& req, int)
+        : DelegatingCtorSinkLogger(req.public_path) {}
+    // expected-warning@+2 {{[sensitive] unredacted sensitive value passed to log sink}}
+    explicit DelegatingCtorSinkLogger(const RequestSecrets& req)
+        : DelegatingCtorSinkLogger(req.bearer_token) {}
+};
+
+struct DerivedAggBaseCtorLogger : SinkBase {
+    explicit DerivedAggBaseCtorLogger(const char* ok) : SinkBase{ok} {}
+    // expected-warning@+2 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    explicit DerivedAggBaseCtorLogger(const RequestSecrets& req)
+        : SinkBase{req.bearer_token} {}
+};
+
 }  // namespace sensitive_cases

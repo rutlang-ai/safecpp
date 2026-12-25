@@ -433,6 +433,8 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                 if (expr_is_sensitive(filler, tainted, depth + 1)) return true;
             return false;
         }
+        if (const auto* new_expr = dyn_cast<CXXNewExpr>(expr))
+            return expr_is_sensitive(new_expr->getInitializer(), tainted, depth + 1);
         return false;
     }
 
@@ -777,6 +779,51 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         }
     }
 
+    void handle_new_expr(const CXXNewExpr* new_expr, TaintState& state, bool diagnose,
+                         SourceRange fallback_range) {
+        if (!new_expr) return;
+        const Expr* init = new_expr->getInitializer();
+        if (!init) return;
+        const SourceRange range =
+            new_expr->getBeginLoc().isValid() ? new_expr->getSourceRange() : fallback_range;
+        if (const auto* agg = unwrap_agg_init_expr(init))
+            check_init_list(agg, state, diagnose, range);
+        if (new_expr->getNumPlacementArgs() >= 1 && expr_is_sensitive(init, state)) {
+            const Expr* place = new_expr->getPlacementArg(0);
+            const VarDecl* out_var = nullptr;
+            FieldPath out_field;
+            bool is_field = false;
+            QualType pointee_type;
+            if (address_of_var_or_field(place, out_var, out_field, is_field, pointee_type)) {
+                if (is_field)
+                    state.fields.insert(std::move(out_field));
+                else if (out_var)
+                    state.vars.insert(out_var);
+            } else {
+                FieldPath path;
+                bool is_weak = false;
+                if (resolve_write_target(place, path, out_var, is_field, is_weak)) {
+                    if (is_field)
+                        state.fields.insert(std::move(path));
+                    else if (out_var)
+                        state.vars.insert(out_var);
+                }
+            }
+        }
+    }
+
+    void handle_new_exprs_in_stmt(const Stmt* stmt, TaintState& state, bool diagnose,
+                                  SourceRange fallback_range, unsigned depth = 0) {
+        if (!stmt || depth > 24) return;
+        if (isa<LambdaExpr>(stmt) || isa<UnaryExprOrTypeTraitExpr>(stmt) ||
+            isa<CXXNoexceptExpr>(stmt) || isa<RequiresExpr>(stmt))
+            return;
+        if (const auto* new_expr = dyn_cast<CXXNewExpr>(stmt))
+            handle_new_expr(new_expr, state, diagnose, fallback_range);
+        for (const Stmt* child : stmt->children())
+            handle_new_exprs_in_stmt(child, state, diagnose, fallback_range, depth + 1);
+    }
+
     void check_ctor_sinks_in_stmt(const Stmt* stmt, const TaintState& state, bool diagnose,
                                   unsigned depth = 0) {
         if (!diagnose || !stmt || depth > 24) return;
@@ -898,6 +945,8 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(stmt)) {
             check_callee_arg_sinks(ctor->getConstructor(), {ctor->getArgs(), ctor->getNumArgs()},
                                    0, active_diag_range, state, diagnose);
+        } else if (const auto* new_expr = dyn_cast<CXXNewExpr>(stmt)) {
+            handle_new_expr(new_expr, state, diagnose, active_diag_range);
         } else if (const auto* op = dyn_cast<BinaryOperator>(stmt); op && op->isAssignmentOp()) {
             apply_assignment(op->getLHS(), op->getRHS(), op->getOpcode() == BO_Assign, state,
                              diagnose);
@@ -988,6 +1037,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                     else
                         refresh_lambda_calls_in_stmt(init, state);
                     process_default_exprs_in_stmt(init, state, diagnose, var->getSourceRange());
+                    handle_new_exprs_in_stmt(init, state, diagnose, var->getSourceRange());
                     check_ctor_sinks_in_stmt(init, state, diagnose);
                     if (var->getType()->isReferenceType()) {
                         const auto* base = canonical_local_var(var);
@@ -1052,6 +1102,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         }
 
         process_default_exprs_in_stmt(stmt, state, diagnose, stmt->getSourceRange());
+        handle_new_exprs_in_stmt(stmt, state, diagnose, stmt->getSourceRange());
         check_ctor_sinks_in_stmt(stmt, state, diagnose);
 
         if (const auto* agg = dyn_cast<InitListExpr>(stmt)) {
@@ -1107,6 +1158,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             init->getSourceRange().isValid() ? init->getSourceRange() : fn->getSourceRange();
         refresh_lambda_calls_in_stmt(expr, state);
         process_default_exprs_in_stmt(expr, state, diagnose, fallback);
+        handle_new_exprs_in_stmt(expr, state, diagnose, fallback);
         if (!diagnose) return;
         const SourceRange expr_range =
             expr->getBeginLoc().isValid() ? expr->getSourceRange() : fallback;

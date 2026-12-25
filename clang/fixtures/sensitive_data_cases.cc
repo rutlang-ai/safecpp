@@ -1315,3 +1315,75 @@ void bad_structured_bindings(const RequestSecrets& req,
 }
 
 }  // namespace sensitive_cases
+
+inline void* operator new(decltype(sizeof(0)), void* p) noexcept { return p; }
+
+namespace sensitive_cases {
+
+void good_heap_initializers(const RequestSecrets& req) {
+    auto clean = new FieldBox{req.public_path, req.public_path};
+    log_entry("new-clean", clean->ptr);
+
+    auto overwritten = new FieldBox{req.bearer_token, req.public_path};
+    overwritten = new FieldBox{req.public_path, req.public_path};
+    log_entry("new-overwritten", overwritten->ptr);
+
+    auto sink_ok = new ParenSinkAgg{req.public_path};
+    (void)sink_ok;
+
+    auto ctor_ok = new CtorSinkParam(req.public_path);
+    (void)ctor_ok;
+
+    // expected-warning@+1 {{expression with side effects has no effect in an unevaluated context}}
+    (void)sizeof(new ParenSinkAgg{req.bearer_token});
+}
+
+void bad_heap_initializers(const RequestSecrets& req) {
+    auto b1 = new FieldBox{req.bearer_token, req.public_path};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("new-brace-agg", b1->ptr);
+
+    auto b2 = new FieldBox(req.bearer_token, req.public_path);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("new-paren-agg", b2->ptr);
+
+    auto b3 = new NonTrivialBox(req.bearer_token);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("new-ctor-obj", b3->ptr);
+
+    auto scalar = new const char*(req.bearer_token);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("new-scalar", *scalar);
+
+    auto arr = new const char*[1]{req.bearer_token};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("new-array", arr[0]);
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("new-direct-member", (new FieldBox{req.bearer_token, req.public_path})->ptr);
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    auto sink_brace = new ParenSinkAgg{req.bearer_token};
+    (void)sink_brace;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    auto sink_paren = new ParenSinkAgg(req.bearer_token);
+    (void)sink_paren;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    auto sink_ctor = new CtorSinkParam(req.bearer_token);
+    (void)sink_ctor;
+
+    FieldBox slot{req.public_path, req.public_path};
+    new (&slot) FieldBox{req.bearer_token, req.public_path};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("new-placement-addr", slot.ptr);
+
+    FieldBox slot2{req.public_path, req.public_path};
+    FieldBox* slot_ptr = &slot2;
+    new (slot_ptr) FieldBox{req.bearer_token, req.public_path};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("new-placement-ptr", slot_ptr->ptr);
+}
+
+}  // namespace sensitive_cases

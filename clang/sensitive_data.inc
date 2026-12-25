@@ -721,6 +721,41 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         }
     }
 
+    static bool is_compound_assign_op(OverloadedOperatorKind op) {
+        switch (op) {
+            case OO_PlusEqual:
+            case OO_MinusEqual:
+            case OO_StarEqual:
+            case OO_SlashEqual:
+            case OO_PercentEqual:
+            case OO_CaretEqual:
+            case OO_AmpEqual:
+            case OO_PipeEqual:
+            case OO_LessLessEqual:
+            case OO_GreaterGreaterEqual:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    bool handle_overloaded_assign(const CXXOperatorCallExpr* op_call, SourceRange fallback_range,
+                                  TaintState& state, bool diagnose) {
+        if (!op_call || op_call->getNumArgs() != 2) return false;
+        const auto kind = op_call->getOperator();
+        const bool is_plain = kind == OO_Equal;
+        if (!is_plain && !is_compound_assign_op(kind)) return false;
+        refresh_lambda_calls_in_stmt(op_call, state);
+        if (const auto* callee = op_call->getDirectCallee()) {
+            const unsigned offset =
+                isa<CXXMethodDecl>(callee) && !cast<CXXMethodDecl>(callee)->isStatic() ? 1 : 0;
+            check_callee_arg_sinks(callee, {op_call->getArgs(), op_call->getNumArgs()}, offset,
+                                   fallback_range, state, diagnose);
+        }
+        apply_assignment(op_call->getArg(0), op_call->getArg(1), is_plain, state, diagnose);
+        return true;
+    }
+
     void eval_default_subexpr(const Stmt* stmt, TaintState& state, bool diagnose,
                               llvm::SmallPtrSetImpl<const Expr*>& active, unsigned depth) {
         if (!stmt || depth > 24) return;
@@ -773,17 +808,8 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             apply_assignment(op->getLHS(), op->getRHS(), op->getOpcode() == BO_Assign, state,
                              diagnose);
         } else if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(stmt);
-                   op_call && op_call->getOperator() == OO_Equal && op_call->getNumArgs() == 2) {
-            refresh_lambda_calls_in_stmt(op_call, state);
-            if (const auto* callee = op_call->getDirectCallee()) {
-                const unsigned offset = isa<CXXMethodDecl>(callee) &&
-                                                !cast<CXXMethodDecl>(callee)->isStatic()
-                                            ? 1
-                                            : 0;
-                check_callee_arg_sinks(callee, {op_call->getArgs(), op_call->getNumArgs()}, offset,
-                                       active_diag_range, state, diagnose);
-            }
-            apply_assignment(op_call->getArg(0), op_call->getArg(1), true, state, diagnose);
+                   op_call && handle_overloaded_assign(op_call, active_diag_range, state,
+                                                       diagnose)) {
         } else if (const auto* call = dyn_cast<CallExpr>(stmt)) {
             refresh_lambda_calls_in_stmt(call, state);
             const auto* callee = call->getDirectCallee();
@@ -926,17 +952,8 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         }
 
         if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(stmt);
-            op_call && op_call->getOperator() == OO_Equal && op_call->getNumArgs() == 2) {
-            refresh_lambda_calls_in_stmt(op_call, state);
-            if (const auto* callee = op_call->getDirectCallee()) {
-                const unsigned offset = isa<CXXMethodDecl>(callee) &&
-                                                !cast<CXXMethodDecl>(callee)->isStatic()
-                                            ? 1
-                                            : 0;
-                check_callee_arg_sinks(callee, {op_call->getArgs(), op_call->getNumArgs()}, offset,
-                                       op_call->getSourceRange(), state, diagnose);
-            }
-            apply_assignment(op_call->getArg(0), op_call->getArg(1), true, state, diagnose);
+            op_call &&
+            handle_overloaded_assign(op_call, op_call->getSourceRange(), state, diagnose)) {
             return;
         }
 

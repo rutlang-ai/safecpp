@@ -1077,4 +1077,76 @@ void good_eh_out_param_clean(SAFECPP_SENSITIVE const ThrowingSecretReader& secre
     log_entry("eh-overwritten-after-try", p);
 }
 
+struct TextBuf {
+    TextBuf& operator=(const char* s);
+    TextBuf& operator+=(const char* s);
+    TextBuf& operator<<=(const char* s);
+};
+
+TextBuf& operator-=(TextBuf& buf, const char* s);
+
+struct TextBufBox {
+    TextBuf buf{};
+    const char* safe = nullptr;
+};
+
+struct SinkTextField {
+    SAFECPP_LOG_SINK TextBuf buf{};
+};
+
+extern TextBuf g_default_text_buf;
+int consume_compound_in_default(int = (g_default_text_buf += default_secret_token, 0));
+
+void good_overloaded_compound_assign(const RequestSecrets& req) {
+    TextBuf clean{};
+    clean += req.public_path;
+    clean -= req.public_path;
+    log_entry("compound-clean", clean);
+
+    TextBuf reset{};
+    reset += req.bearer_token;
+    reset = req.public_path;
+    log_entry("compound-reset", reset);
+
+    consume_compound_in_default(0);
+}
+
+void bad_overloaded_compound_assign(const RequestSecrets& req) {
+    TextBuf text{};
+    text += req.bearer_token;
+    // Weak update: appending clean data must not clear existing taint.
+    text += req.public_path;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("compound-member-plus", text);
+
+    TextBuf shifted{};
+    shifted <<= req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("compound-shift", shifted);
+
+    TextBuf free_op{};
+    free_op -= req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("compound-free-minus", free_op);
+
+    TextBufBox box{};
+    box.buf += req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("compound-field", box.buf);
+    log_entry("compound-field-safe", box.safe);
+
+    TextBuf arr[2]{};
+    arr[0] += req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("compound-array", arr[0]);
+
+    SinkTextField sink{};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    sink.buf += req.bearer_token;
+
+    consume_compound_in_default();
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("compound-default-arg", g_default_text_buf);
+}
+
 }  // namespace sensitive_cases

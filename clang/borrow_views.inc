@@ -51,8 +51,10 @@ static bool view_metadata(const CXXMemberCallExpr* call) {
     if (name != "size" && name != "size_bytes" && name != "length" && name != "empty") return false;
     ViewPath path;
     const auto* root = view_location(obj, path, false);
+    const bool named_reference =
+        root && root->getType()->isReferenceType() && root->hasLocalStorage() && root->hasInit();
     return root && (!root->getType()->isReferenceType() || extends_view_temporary(root) ||
-                    root->isInitCapture());
+                    root->isInitCapture() || named_reference);
 }
 
 static const Expr* view_receiver(const CallExpr* call) {

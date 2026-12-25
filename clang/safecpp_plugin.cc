@@ -7274,7 +7274,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                     (lhs->getType()->isPointerType() || is_std_view(lhs->getType()))) {
                     ViewPath path;
                     if (const auto* root = view_location(lhs, path);
-                        root && !root->getType()->isReferenceType()) {
+                        root && (!root->getType()->isReferenceType() ||
+                                 extends_view_temporary(root))) {
                         bind_resolved(lhs, bop->getRHS(), bop, state);
                         return;
                     }
@@ -7324,7 +7325,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             const auto* lhs = op->getArg(0);
             ViewPath path;
             const auto* root = view_location(lhs, path);
-            if (root && method && !root->getType()->isReferenceType() &&
+            if (root && method &&
+                (!root->getType()->isReferenceType() || extends_view_temporary(root)) &&
                 !is_tracked_conn_type(lhs->getType()) && !is_tracked_owner_type(lhs->getType()) &&
                 (is_std_view(lhs->getType()) || (method->isDefaulted() &&
                  (method->isCopyAssignmentOperator() || method->isMoveAssignmentOperator())))) {

@@ -790,6 +790,19 @@ int tracked_init_capture_conditional_metadata_clean(Store& a, bool flag) {
     a.reset();
     return read();
 }
+char tracked_lifetime_view_assignment(Store& a, Store& b) {
+    auto&& bytes = Bytes(a.data(), 1);
+    bytes = Bytes(b.data(), 1);
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return bytes[0];
+}
+int tracked_named_view_metadata_alias(Store& a) {
+    Bytes bytes(a.data(), 1);
+    Bytes& alias = bytes;
+    a.reset();
+    return static_cast<int>(alias.size());
+}
 int tracked_capture_metadata_immediate(Store& a) {
     Bytes bytes(a.data(), 1);
     auto read = [&bytes] { return bytes.size(); };

@@ -374,22 +374,83 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         return false;
     }
 
-    void check_init_list(const InitListExpr* list, const TaintState& state, bool diagnose) {
-        if (!diagnose || !list) return;
+    static const InitListExpr* unwrap_init_list(const Expr* expr) {
+        while (expr) {
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(expr)) {
+                expr = def_init->getExpr();
+                continue;
+            }
+            if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr)) {
+                expr = cleanups->getSubExpr();
+                continue;
+            }
+            if (const auto* mat = dyn_cast<MaterializeTemporaryExpr>(expr)) {
+                expr = mat->getSubExpr();
+                continue;
+            }
+            return dyn_cast<InitListExpr>(expr);
+        }
+        return nullptr;
+    }
+
+    void check_init_list(const InitListExpr* list, const TaintState& state, bool diagnose,
+                         SourceRange fallback_range = SourceRange(), unsigned depth = 0) {
+        if (!diagnose || !list || depth > 16) return;
         const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
         const InitListExpr* target = sem ? sem : list;
+        const SourceRange base_fallback =
+            target->getBeginLoc().isValid()
+                ? target->getSourceRange()
+                : (list->getBeginLoc().isValid() ? list->getSourceRange() : fallback_range);
+        auto report_range = [&](const Expr* init) {
+            return (init && init->getBeginLoc().isValid()) ? init->getSourceRange() : base_fallback;
+        };
+
+        if (target->getType()->isArrayType()) {
+            for (const Expr* elem : target->inits()) {
+                if (const auto* nested = unwrap_init_list(elem))
+                    check_init_list(nested, state, diagnose, base_fallback, depth + 1);
+            }
+            return;
+        }
+
         const auto* rec = target->getType()->getAsCXXRecordDecl();
         if (!rec || !rec->hasDefinition()) return;
+        const auto* def = rec->getDefinition();
+
+        if (def->isUnion()) {
+            if (const auto* field = target->getInitializedFieldInUnion();
+                field && target->getNumInits() > 0) {
+                const Expr* init = target->getInit(0);
+                if (has_annot(field, "safecpp.log_sink") && expr_is_sensitive(init, state)) {
+                    report(report_range(init),
+                           "unredacted sensitive value assigned to log sink field");
+                }
+                if (const auto* nested = unwrap_init_list(init))
+                    check_init_list(nested, state, diagnose, base_fallback, depth + 1);
+            }
+            return;
+        }
+
         unsigned idx = 0;
-        for (const auto* field : rec->getDefinition()->fields()) {
+        for (const auto& base : def->bases()) {
+            (void)base;
+            if (idx >= target->getNumInits()) return;
+            const Expr* base_init = target->getInit(idx++);
+            if (const auto* nested = unwrap_init_list(base_init))
+                check_init_list(nested, state, diagnose, base_fallback, depth + 1);
+        }
+        for (const auto* field : def->fields()) {
             if (field->isUnnamedBitField()) continue;
             if (idx >= target->getNumInits()) break;
             const Expr* init = target->getInit(idx++);
             if (has_annot(field, "safecpp.log_sink") && expr_is_sensitive(init, state)) {
-                const SourceRange range =
-                    init->getBeginLoc().isValid() ? init->getSourceRange() : target->getSourceRange();
-                report(range, "unredacted sensitive value assigned to log sink field");
+                report(report_range(init),
+                       "unredacted sensitive value assigned to log sink field");
             }
+            if (const auto* nested = unwrap_init_list(init))
+                check_init_list(nested, state, diagnose, base_fallback, depth + 1);
         }
     }
 

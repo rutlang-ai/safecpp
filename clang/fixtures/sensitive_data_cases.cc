@@ -542,4 +542,75 @@ void bad_default_arg_and_init() {
     log_entry("default-init-box", box.ptr);
 }
 
+struct PlainBase {
+    const char* tag;
+};
+
+struct EmptyBase {};
+
+struct SinkBase {
+    SAFECPP_LOG_SINK const char* base_msg;
+};
+
+struct DerivedLogRecord : PlainBase {
+    SAFECPP_LOG_SINK const char* text;
+};
+
+struct MultiBaseLogRecord : PlainBase, EmptyBase {
+    SAFECPP_LOG_SINK const char* text;
+};
+
+struct DerivedWithSinkBase : SinkBase {
+    const char* note;
+};
+
+struct OuterAuditRecord {
+    AuditRecord inner;
+};
+
+union LogUnion {
+    int id;
+    SAFECPP_LOG_SINK const char* msg;
+};
+
+void good_aggregate_base_and_union_inits(const RequestSecrets& req) {
+    // Base carries a sensitive non-sink value; derived sink field is public.
+    DerivedLogRecord ok{{req.bearer_token}, req.public_path};
+    (void)ok;
+    DerivedLogRecord desig_ok{.text = req.public_path};
+    (void)desig_ok;
+    LogUnion u_ok{.id = 1};
+    (void)u_ok;
+}
+
+void bad_aggregate_base_nested_array_union_inits(const RequestSecrets& req) {
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    DerivedLogRecord derived{{nullptr}, req.bearer_token};
+    (void)derived;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    MultiBaseLogRecord multi{{nullptr}, {}, req.bearer_token};
+    (void)multi;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    DerivedWithSinkBase sink_base{{req.bearer_token}, "ok"};
+    (void)sink_base;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    DerivedLogRecord desig_bad{.text = req.bearer_token};
+    (void)desig_bad;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    OuterAuditRecord outer{{req.bearer_token, req.public_path}};
+    (void)outer;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    AuditRecord arr[1] = {{req.bearer_token, req.public_path}};
+    (void)arr;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    LogUnion u_bad{.msg = req.bearer_token};
+    (void)u_bad;
+}
+
 }  // namespace sensitive_cases

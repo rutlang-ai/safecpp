@@ -6592,6 +6592,19 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 if (!expr || expr->isTypeOperand() || !expr->isPotentiallyEvaluated()) return true;
                 return TraverseStmt(expr->getExprOperand());
             }
+            bool TraverseIfStmt(IfStmt* stmt) {
+                if (!stmt) return true;
+                if (stmt->isConstexpr()) {
+                    if (auto selected = stmt->getNondiscardedCase(ctx)) {
+                        if (stmt->getInit() && !TraverseStmt(stmt->getInit())) return false;
+                        if (stmt->getConditionVariableDeclStmt() &&
+                            !TraverseStmt(stmt->getConditionVariableDeclStmt()))
+                            return false;
+                        return !*selected || TraverseStmt(*selected);
+                    }
+                }
+                return RecursiveASTVisitor<DirectCallCollector>::TraverseIfStmt(stmt);
+            }
             bool VisitCXXConstructExpr(const CXXConstructExpr* ctor) {
                 if (const CXXConstructorDecl* decl = ctor->getConstructor())
                     callees.insert(decl->getCanonicalDecl());

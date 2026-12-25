@@ -617,4 +617,138 @@ char bad_scoped_pin_destroyed_before_dtor_pump(ConnSlot& conn) {
     return *h;
 }
 
+void helper_constexpr_false() {
+    if constexpr (false) {
+        dispatch_conn_events();
+    }
+}
+
+void helper_constexpr_true_else_discarded() {
+    if constexpr (true) {
+    } else {
+        dispatch_conn_events();
+    }
+}
+
+void helper_constexpr_false_then_discarded() {
+    if constexpr (false) {
+        dispatch_conn_events();
+    } else {
+    }
+}
+
+void helper_constexpr_nested_clean() {
+    if constexpr (false) {
+        dispatch_conn_events();
+    } else if constexpr (true) {
+    } else {
+        dispatch_conn_events();
+    }
+}
+
+void helper_constexpr_discarded_dtor() {
+    if constexpr (false) {
+        DtorPump p;
+        (void)p;
+    }
+}
+
+void helper_constexpr_true_taken() {
+    if constexpr (true) {
+        dispatch_conn_events();
+    }
+}
+
+void helper_constexpr_false_else_taken() {
+    if constexpr (false) {
+    } else {
+        dispatch_conn_events();
+    }
+}
+
+void helper_constexpr_nested_taken() {
+    if constexpr (false) {
+    } else if constexpr (true) {
+        dispatch_conn_events();
+    }
+}
+
+template <bool B>
+void helper_constexpr_template() {
+    if constexpr (B) {
+        dispatch_conn_events();
+    }
+}
+
+void helper_constexpr_init_reentrant() {
+    if constexpr (int x = reentrant_int(); false) {
+        (void)x;
+    }
+}
+
+char good_constexpr_discarded_preserves_view(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_constexpr_false();
+    helper_constexpr_true_else_discarded();
+    helper_constexpr_false_then_discarded();
+    helper_constexpr_nested_clean();
+    helper_constexpr_discarded_dtor();
+    helper_constexpr_template<false>();
+    return *h;
+}
+
+SAFECPP_NO_REENTER void good_no_reenter_calls_constexpr_discarded() {
+    helper_constexpr_false();
+    helper_constexpr_true_else_discarded();
+    helper_constexpr_false_then_discarded();
+    helper_constexpr_nested_clean();
+    helper_constexpr_discarded_dtor();
+    helper_constexpr_template<false>();
+}
+
+char bad_constexpr_true_taken(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_constexpr_true_taken();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_constexpr_false_else_taken(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_constexpr_false_else_taken();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_constexpr_nested_taken(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_constexpr_nested_taken();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_constexpr_template_true(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_constexpr_template<true>();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_constexpr_init_reentrant(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_constexpr_init_reentrant();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_calls_constexpr_true() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    helper_constexpr_true_taken();
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_calls_constexpr_init_reentrant() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    helper_constexpr_init_reentrant();
+}
+
 }  // namespace reentrant_cases

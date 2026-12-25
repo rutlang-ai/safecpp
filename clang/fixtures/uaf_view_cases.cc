@@ -7,6 +7,10 @@ struct SAFECPP_SLOT Store {
     SAFECPP_VIEW const char* data() const;
     SAFECPP_INVALIDATES void reset();
 };
+Store tracked_default_source;
+struct TrackedDefaultView {
+    const char* data = tracked_default_source.data();
+};
 struct Slice {
     const char* data;
     int size;
@@ -572,6 +576,20 @@ char tracked_diamond_sliced(Store& a, Store& b) {
     // expected-warning@+1 {{after owning lease/slot}}
     return *copy.data;
 }
+char tracked_conditional_diamond_capture(Store& a, Store& b, Store& c, bool flag) {
+    TrackedDiamondBoth value{{{a.data()}}, {{b.data()}}};
+    auto read = [&base = flag ? static_cast<TrackedDiamondBase&>(
+                                   static_cast<TrackedDiamondLeft&>(value))
+                             : static_cast<TrackedDiamondBase&>(
+                                   static_cast<TrackedDiamondRight&>(value))] {
+        return *base.data;
+    };
+    value.TrackedDiamondLeft::data = c.data();
+    value.TrackedDiamondRight::data = c.data();
+    c.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return read();
+}
 struct SpanReferenceField {
     Bytes& value;
 };
@@ -784,6 +802,16 @@ char tracked_init_capture_clean(Store& a, Store& b) {
     b.reset();
     return read();
 }
+char tracked_conditional_init_capture_escape(Store& a, Store& b, Store& c, bool flag) {
+    auto first = a.data();
+    auto second = b.data();
+    auto read = [&value = flag ? first : second] { return *value; };
+    first = c.data();
+    second = c.data();
+    c.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return read();
+}
 int tracked_init_capture_conditional_metadata_clean(Store& a, bool flag) {
     Bytes first(a.data(), 1), second(a.data(), 2);
     auto read = [&view = flag ? first : second] { return view.size(); };
@@ -808,5 +836,11 @@ int tracked_capture_metadata_immediate(Store& a) {
     auto read = [&bytes] { return bytes.size(); };
     a.reset();
     return read();
+}
+char tracked_default_member_view_escape() {
+    TrackedDefaultView value{};
+    tracked_default_source.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *value.data;
 }
 } // namespace view_tests

@@ -124,6 +124,8 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
     auto recurse = [&](const Expr* child) { return collect_views(child, state, depth + 1); };
     if (const auto* materialized = dyn_cast<MaterializeTemporaryExpr>(expr))
         return recurse(materialized->getSubExpr());
+    if (const auto* default_init = dyn_cast<CXXDefaultInitExpr>(expr))
+        return recurse(default_init->getExpr());
     if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr);
         cast && (cast->getCastKind() == CK_NoOp || cast->getCastKind() == CK_ConstructorConversion))
         return recurse(cast->getSubExpr());
@@ -166,40 +168,70 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
             const bool scalar_reference = capture.getCaptureKind() == LCK_ByRef &&
                                           var->getType()->isReferenceType();
             if (!type->isPointerType() && !type->isRecordType() && !scalar_reference) continue;
-            const auto captured = recurse(value);
-            for (const auto& [used, prefix] : accesses) {
-                if (used != var) continue;
-                if (capture.getCaptureKind() == LCK_ByRef) {
-                    ViewPath path;
-                    if (const auto* root = view_location(value, path)) {
-                        path.insert(path.end(), prefix.begin(), prefix.end());
-                        all.references.emplace(root, std::move(path));
-                        continue;
-                    }
-                }
-                for (const auto& [path, fact] : captured)
+            const auto captured = capture.getCaptureKind() == LCK_ByRef ? ViewTree{} : recurse(value);
+            auto merge_captured = [&](const ViewTree& facts, const ViewPath& prefix) {
+                for (const auto& [path, fact] : facts)
                     if (under_path(path, prefix)) {
                         all.merge(fact);
                     } else if (under_path(prefix, path) && !fact.references.empty()) {
                         ViewFact projected = project_reference(fact, path, prefix);
                         all.merge(projected);
                     }
-            }
-            for (const auto& [used, prefix] : metadata_accesses) {
-                if (used != var || accesses.count({used, prefix})) continue;
-                if (capture.getCaptureKind() == LCK_ByRef) {
-                    ViewPath path;
-                    if (const auto* root = view_location(value, path)) {
-                        path.insert(path.end(), prefix.begin(), prefix.end());
-                        all.lifetime_references.emplace(root, std::move(path));
-                        continue;
-                    }
-                }
-                for (const auto& [path, fact] : captured) {
+            };
+            auto merge_metadata = [&](const ViewTree& facts, const ViewPath& prefix) {
+                for (const auto& [path, fact] : facts) {
                     if (!under_path(prefix, path) || fact.references.empty()) continue;
                     ViewFact projected = project_reference(fact, path, prefix, true);
                     all.merge(projected);
                 }
+            };
+            auto collect_reference = [&](auto&& self, const Expr* source,
+                                         const ViewPath& prefix, bool metadata) -> void {
+                ViewPath path;
+                if (const auto* root = view_location(source, path)) {
+                    path.insert(path.end(), prefix.begin(), prefix.end());
+                    if (metadata)
+                        all.lifetime_references.emplace(root, std::move(path));
+                    else
+                        all.references.emplace(root, std::move(path));
+                    return;
+                }
+                source = strip_wrappers(source);
+                if (const auto* cast = dyn_cast<ExplicitCastExpr>(source);
+                    cast && cast->getCastKind() == CK_NoOp) {
+                    self(self, cast->getSubExpr(), prefix, metadata);
+                    return;
+                }
+                if (const auto* cond = dyn_cast<AbstractConditionalOperator>(source)) {
+                    self(self, cond->getTrueExpr(), prefix, metadata);
+                    self(self, cond->getFalseExpr(), prefix, metadata);
+                    return;
+                }
+                if (const auto* comma = dyn_cast<BinaryOperator>(source);
+                    comma && comma->getOpcode() == BO_Comma) {
+                    self(self, comma->getRHS(), prefix, metadata);
+                    return;
+                }
+                if (metadata)
+                    merge_metadata(recurse(source), prefix);
+                else
+                    merge_captured(recurse(source), prefix);
+            };
+            for (const auto& [used, prefix] : accesses) {
+                if (used != var) continue;
+                if (capture.getCaptureKind() == LCK_ByRef) {
+                    collect_reference(collect_reference, value, prefix, false);
+                        continue;
+                }
+                merge_captured(captured, prefix);
+            }
+            for (const auto& [used, prefix] : metadata_accesses) {
+                if (used != var || accesses.count({used, prefix})) continue;
+                if (capture.getCaptureKind() == LCK_ByRef) {
+                    collect_reference(collect_reference, value, prefix, true);
+                        continue;
+                }
+                merge_metadata(captured, prefix);
             }
         }
         if (all.owners.empty() && all.references.empty() && all.lifetime_references.empty()) return {};

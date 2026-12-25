@@ -1792,4 +1792,70 @@ void bad_conditional_lvalue_and_local_sink(const RequestSecrets& req,
     if (SAFECPP_LOG_SINK const char* cond_sink = req.bearer_token) (void)cond_sink;
 }
 
+struct CtorInitTaintBox {
+    const char* ptr;
+    const char* safe;
+
+    CtorInitTaintBox(const char* ok) : ptr(ok), safe(ok) {
+        log_entry("ctor-init-clean", ptr);
+        log_entry("ctor-init-clean-safe", safe);
+    }
+
+    CtorInitTaintBox(SAFECPP_SENSITIVE const char* token, int) : ptr(token), safe("ok") {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("ctor-init-leak", ptr);
+        log_entry("ctor-init-safe", safe);
+    }
+
+    CtorInitTaintBox(SAFECPP_SENSITIVE const char* token, long) : ptr(token), safe("ok") {
+        ptr = "ok";
+        log_entry("ctor-init-overwritten", ptr);
+    }
+
+    CtorInitTaintBox(SAFECPP_SENSITIVE const char* token, short) : ptr(token), safe("ok") {
+        const char*& alias = ptr;
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("ctor-init-ref-alias", alias);
+    }
+
+    CtorInitTaintBox(SAFECPP_SENSITIVE const char* token, char) : ptr(token), safe("ok") {
+        auto lam = [this] {
+            // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+            log_entry("ctor-init-this-lambda", ptr);
+            log_entry("ctor-init-this-lambda-safe", safe);
+        };
+        lam();
+    }
+
+    CtorInitTaintBox(SAFECPP_SENSITIVE const char* token, bool) : ptr(redact_raw(token)), safe("ok") {
+        log_entry("ctor-init-redacted", ptr);
+    }
+
+    CtorInitTaintBox() : ptr("ok"), safe("ok") {
+        auto lam = [this] {
+            // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+            log_entry("ctor-late-this-lambda", ptr);
+        };
+        ptr = default_secret_token;
+        lam();
+    }
+
+    CtorInitTaintBox(int) : ptr("ok"), safe("ok") {
+        auto lam = [*this] { log_entry("ctor-star-this-lambda", ptr); };
+        ptr = default_secret_token;
+        lam();
+    }
+};
+
+struct CtorDefaultMemberTaintBox {
+    const char* ptr = default_secret_token;
+    const char* safe = "ok";
+
+    CtorDefaultMemberTaintBox() {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("ctor-default-member-leak", this->ptr);
+        log_entry("ctor-default-member-safe", this->safe);
+    }
+};
+
 }  // namespace sensitive_cases

@@ -1054,4 +1054,90 @@ struct SAFECPP_REUSABLE ConditionalAndRefReset {
         return true;
     }
 };
+
+struct SAFECPP_REUSABLE ConditionalMemberTargets {
+    SAFECPP_RESET_FIELD int value;
+    SAFECPP_RESET_FIELD int reset2;
+    SAFECPP_PRESERVE int other;
+    SAFECPP_GENERATION unsigned gen;
+
+    void side_effect();
+
+    SAFECPP_ACQUIRE bool cond_both_already_reset_clean(bool which) {
+        value = 0;
+        reset2 = 0;
+        ++gen;
+        (which ? value : reset2) = 7;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool comma_member_reset_clean() {
+        reset2 = 0;
+        ++gen;
+        (side_effect(), value) = 7;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool cond_reset_and_preserve_stale(bool which) {
+        int saved = value;
+        value = 0;
+        reset2 = 0;
+        ++gen;
+        // expected-warning@+1 {{write to preserved field 'other'}}
+        (which ? value : other) = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool cond_reset_does_not_establish_reset(bool which) {
+        reset2 = 0;
+        ++gen;
+        (which ? value : reset2) = 7;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool cond_ref_member_stale_and_preserve(bool which) {
+        int saved = value;
+        value = 0;
+        reset2 = 0;
+        ++gen;
+        int& r = which ? value : other;
+        // expected-warning@+1 {{write to preserved field 'other'}}
+        r = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool cond_deref_member_stale_and_preserve(bool which) {
+        int saved = value;
+        value = 0;
+        reset2 = 0;
+        ++gen;
+        // expected-warning@+1 {{write to preserved field 'other'}}
+        *(which ? &value : &other) = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool cond_mixed_member_and_local(bool which) {
+        int saved = 0;
+        reset2 = 0;
+        ++gen;
+        (which ? value : saved) = value;
+        value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool cond_generation_non_increment(bool which) {
+        value = 0;
+        reset2 = 0;
+        unsigned local_gen = 0;
+        // expected-warning@+1 {{generation requires an increment}}
+        (which ? gen : local_gen) = 7;
+        // expected-warning@+1 {{publication may not advance field 'gen'}}
+        return true;
+    }
+};
 }  // namespace reset_cases

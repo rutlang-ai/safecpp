@@ -308,6 +308,9 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                 }
             }
             if (member(init, depth + 1)) return init;
+            llvm::SmallVector<const Field*, 2> member_probe;
+            bool dummy_cond = false;
+            if (collect_member_targets(init, member_probe, dummy_cond, depth + 1)) return init;
             llvm::SmallVector<LocalWriteTarget, 2> probe;
             if (!collect_local_write_targets(init, probe, false, depth + 1)) return nullptr;
             return init;
@@ -476,24 +479,88 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
             }
         }
 
-        void store(const Expr* dst, const Expr* rhs, bool compound, bool increment, State& state,
-                   bool diagnose) {
-            const auto* f = member(dst);
-            if (!f) {
-                if (!rhs) return;
-                llvm::SmallVector<LocalWriteTarget, 4> targets;
-                if (!collect_local_write_targets(dst, targets)) return;
-                const bool rhs_stale = stale(rhs, state);
-                const bool multi_target = targets.size() > 1;
-                for (const LocalWriteTarget& target : targets) {
-                    const bool weak = target.is_weak || multi_target;
-                    if (rhs_stale || (compound && state.stale_locals.count(target.var) != 0))
-                        state.stale_locals.insert(target.var);
-                    else if (!weak)
-                        state.stale_locals.erase(target.var);
-                }
-                return;
+        void add_unique_field(llvm::SmallVectorImpl<const Field*>& out, const Field* f) const {
+            if (!f || out.size() >= 64) return;
+            for (const Field* existing : out) {
+                if (existing == f) return;
             }
+            out.push_back(f);
+        }
+
+        bool collect_member_address_targets(const Expr* expr,
+                                            llvm::SmallVectorImpl<const Field*>& out,
+                                            bool& is_conditional, unsigned depth = 0) const {
+            if (!expr || depth > 16 || out.size() >= 64) return false;
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+                is_conditional = true;
+                const size_t before = out.size();
+                collect_member_address_targets(cond->getTrueExpr(), out, is_conditional, depth + 1);
+                collect_member_address_targets(cond->getFalseExpr(), out, is_conditional,
+                                               depth + 1);
+                return out.size() > before;
+            }
+            if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr)) {
+                is_conditional = true;
+                const size_t before = out.size();
+                collect_member_address_targets(bcond->getCommon(), out, is_conditional, depth + 1);
+                collect_member_address_targets(bcond->getFalseExpr(), out, is_conditional,
+                                               depth + 1);
+                return out.size() > before;
+            }
+            if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+                bin && bin->getOpcode() == BO_Comma) {
+                return collect_member_address_targets(bin->getRHS(), out, is_conditional,
+                                                      depth + 1);
+            }
+            const auto* uop = dyn_cast<UnaryOperator>(expr);
+            if (!uop || uop->getOpcode() != UO_AddrOf) return false;
+            return collect_member_targets(uop->getSubExpr(), out, is_conditional, depth + 1);
+        }
+
+        bool collect_member_targets(const Expr* expr, llvm::SmallVectorImpl<const Field*>& out,
+                                    bool& is_conditional, unsigned depth = 0) const {
+            if (!expr || depth > 16 || out.size() >= 64) return false;
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* f = member(expr)) {
+                add_unique_field(out, f);
+                return true;
+            }
+            if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+                is_conditional = true;
+                const size_t before = out.size();
+                collect_member_targets(cond->getTrueExpr(), out, is_conditional, depth + 1);
+                collect_member_targets(cond->getFalseExpr(), out, is_conditional, depth + 1);
+                return out.size() > before;
+            }
+            if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr)) {
+                is_conditional = true;
+                const size_t before = out.size();
+                collect_member_targets(bcond->getCommon(), out, is_conditional, depth + 1);
+                collect_member_targets(bcond->getFalseExpr(), out, is_conditional, depth + 1);
+                return out.size() > before;
+            }
+            if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+                bin && bin->getOpcode() == BO_Comma) {
+                return collect_member_targets(bin->getRHS(), out, is_conditional, depth + 1);
+            }
+            if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+                if (const auto* v = dyn_cast<VarDecl>(ref->getDecl())) {
+                    if (const Expr* target = lvalue_local_ref_target(v, depth + 1))
+                        return collect_member_targets(target, out, is_conditional, depth + 1);
+                }
+            }
+            if (const auto* uop = dyn_cast<UnaryOperator>(expr);
+                uop && uop->getOpcode() == UO_Deref) {
+                return collect_member_address_targets(uop->getSubExpr()->IgnoreParenImpCasts(),
+                                                      out, is_conditional, depth + 1);
+            }
+            return false;
+        }
+
+        void apply_member_store(const Field* f, const Expr* dst, const Expr* rhs, bool compound,
+                                bool increment, bool is_conditional, bool rhs_stale, State& state,
+                                bool diagnose) {
             const auto bit = record.indices.lookup(f->decl);
             if (f->policy == Policy::Preserve ||
                 (f->policy == Policy::Resource && !state.fields.test(bit))) {
@@ -504,18 +571,48 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                                                 : "overwrite before retirement of field '") +
                                     f->decl->getNameAsString() + "'");
             } else if (f->policy == Policy::Generation) {
-                if (increment)
-                    state.fields.set(bit);
-                else {
+                if (increment) {
+                    if (!is_conditional) state.fields.set(bit);
+                } else {
                     state.fields.reset(bit);
                     if (diagnose)
                         gate.report(dst->getSourceRange(), "generation requires an increment");
                 }
             } else if (matches(f, Policy::Reset) && rhs) {
-                if ((compound && stale(dst, state)) || stale(rhs, state))
+                if (rhs_stale || (compound && !state.fields.test(bit)))
                     state.fields.reset(bit);
-                else
+                else if (!is_conditional)
                     state.fields.set(bit);
+            }
+        }
+
+        void store(const Expr* dst, const Expr* rhs, bool compound, bool increment, State& state,
+                   bool diagnose) {
+            const bool rhs_stale = rhs ? stale(rhs, state) : false;
+            if (const auto* f = member(dst)) {
+                apply_member_store(f, dst, rhs, compound, increment, false, rhs_stale, state,
+                                   diagnose);
+                return;
+            }
+            llvm::SmallVector<const Field*, 4> member_targets;
+            bool is_conditional = false;
+            collect_member_targets(dst, member_targets, is_conditional);
+            llvm::SmallVector<LocalWriteTarget, 4> local_targets;
+            if (rhs) collect_local_write_targets(dst, local_targets);
+            const bool cond_member =
+                is_conditional || member_targets.size() > 1 || !local_targets.empty();
+            for (const Field* f : member_targets) {
+                apply_member_store(f, dst, rhs, compound, increment, cond_member, rhs_stale, state,
+                                   diagnose);
+            }
+            if (!rhs || local_targets.empty()) return;
+            const bool multi_local = local_targets.size() > 1 || !member_targets.empty();
+            for (const LocalWriteTarget& target : local_targets) {
+                const bool weak = target.is_weak || multi_local;
+                if (rhs_stale || (compound && state.stale_locals.count(target.var) != 0))
+                    state.stale_locals.insert(target.var);
+                else if (!weak)
+                    state.stale_locals.erase(target.var);
             }
         }
 

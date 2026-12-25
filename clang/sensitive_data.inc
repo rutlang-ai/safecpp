@@ -75,11 +75,29 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         return has_annot(decl, "safecpp.sensitive") || is_sensitive_type(decl->getType());
     }
 
+    static const VarDecl* canonical_local_var(const VarDecl* var) {
+        if (!var) return nullptr;
+        llvm::SmallPtrSet<const VarDecl*, 8> seen;
+        const VarDecl* cur = var;
+        for (unsigned depth = 0; cur && depth < 16; ++depth) {
+            if (!seen.insert(cur).second) return cur;
+            if (!cur->getType()->isReferenceType() || !cur->hasLocalStorage() || !cur->hasInit())
+                return cur;
+            const Expr* init = cur->getInit()->IgnoreParenImpCasts();
+            const auto* ref = dyn_cast<DeclRefExpr>(init);
+            if (!ref) return cur;
+            const auto* target = dyn_cast<VarDecl>(ref->getDecl());
+            if (!target) return cur;
+            cur = target;
+        }
+        return cur;
+    }
+
     static const VarDecl* direct_var(const Expr* expr) {
         if (!expr) return nullptr;
         expr = expr->IgnoreParenImpCasts();
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr))
-            return dyn_cast<VarDecl>(ref->getDecl());
+            return canonical_local_var(dyn_cast<VarDecl>(ref->getDecl()));
         return nullptr;
     }
 
@@ -120,8 +138,10 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
 
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
             if (has_annot(ref->getDecl(), "safecpp.sensitive")) return true;
-            if (const auto* var = dyn_cast<VarDecl>(ref->getDecl()); var && tainted.count(var))
-                return true;
+            if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
+                const auto* canonical = canonical_local_var(var);
+                if (tainted.count(var) || (canonical && tainted.count(canonical))) return true;
+            }
             return false;
         }
         if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
@@ -207,10 +227,15 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             if (record_refs && cap.getCaptureKind() == LCK_ByRef) {
                 ref_it->second.push_back({captured, init});
             }
+            const auto* canonical = canonical_local_var(captured);
             const bool tainted =
                 (init && expr_is_sensitive(init, state)) || state.count(captured) ||
+                (canonical && state.count(canonical)) ||
                 is_intrinsically_sensitive_decl(captured);
-            if (tainted) lambda_captured_taint[closure].insert(captured);
+            if (tainted) {
+                lambda_captured_taint[closure].insert(captured);
+                if (canonical) lambda_captured_taint[closure].insert(canonical);
+            }
         }
         if (const auto* call_op = lambda->getCallOperator()) analyze_function(call_op);
     }
@@ -223,9 +248,14 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         bool changed = false;
         auto& taint = lambda_captured_taint[closure];
         for (const auto& rc : ref_it->second) {
-            const bool now_tainted =
-                (rc.init && expr_is_sensitive(rc.init, state)) || state.count(rc.captured);
-            if (now_tainted && taint.insert(rc.captured).second) changed = true;
+            const auto* canonical = canonical_local_var(rc.captured);
+            const bool now_tainted = (rc.init && expr_is_sensitive(rc.init, state)) ||
+                                     state.count(rc.captured) ||
+                                     (canonical && state.count(canonical));
+            if (now_tainted) {
+                if (taint.insert(rc.captured).second) changed = true;
+                if (canonical && taint.insert(canonical).second) changed = true;
+            }
         }
         if (!changed) return;
         if (call_op)
@@ -266,7 +296,18 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                         process_lambda(lambda, state);
                     else
                         refresh_lambda_calls_in_stmt(init, state);
-                    if (is_intrinsically_sensitive_decl(var)) {
+                    if (var->getType()->isReferenceType()) {
+                        const auto* base = canonical_local_var(var);
+                        if (base && base != var) {
+                            // Reference alias shares its referent's taint; do not overwrite base.
+                            if (is_intrinsically_sensitive_decl(var)) state.insert(base);
+                        } else if (is_intrinsically_sensitive_decl(var) ||
+                                   expr_is_sensitive(init, state)) {
+                            state.insert(var);
+                        } else {
+                            state.erase(var);
+                        }
+                    } else if (is_intrinsically_sensitive_decl(var)) {
                         state.insert(var);
                     } else if (expr_is_sensitive(init, state)) {
                         state.insert(var);

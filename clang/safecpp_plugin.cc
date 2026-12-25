@@ -6511,6 +6511,147 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         }
     }
 
+    struct DirectCallCollector : RecursiveASTVisitor<DirectCallCollector> {
+        ASTContext& ctx;
+        std::set<const FunctionDecl*>& callees;
+        std::set<std::string>& direct_kinds;
+        unsigned default_depth = 0;
+        DirectCallCollector(ASTContext& ctx,
+                            std::set<const FunctionDecl*>& callees,
+                            std::set<std::string>& direct_kinds)
+            : ctx(ctx), callees(callees), direct_kinds(direct_kinds) {}
+        static bool collector_dtor_may_matter(const CXXDestructorDecl* dtor) {
+            if (!dtor) return false;
+            if (!dtor->isTrivial()) return true;
+            std::set<std::string> probe;
+            for (const FunctionDecl* redecl : dtor->redecls())
+                collect_direct_reenter_kinds(redecl, probe);
+            return !probe.empty();
+        }
+        void add_record_dtor(QualType type) {
+            if (type.isNull() || type->isReferenceType() || type->isDependentType()) return;
+            type = ctx.getBaseElementType(type);
+            if (const auto* rec = type->getAsCXXRecordDecl(); rec && rec->hasDefinition()) {
+                if (const auto* dtor = rec->getDestructor(); collector_dtor_may_matter(dtor))
+                    callees.insert(dtor->getCanonicalDecl());
+            }
+        }
+        bool TraverseLambdaExpr(LambdaExpr* lambda) {
+            if (!lambda) return true;
+            // Capture initializers execute when constructing the lambda, whereas
+            // the lambda body only runs when its call operator is invoked.
+            for (Expr* init : lambda->capture_inits()) {
+                if (init && !TraverseStmt(init)) return false;
+            }
+            return true;
+        }
+        bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
+        bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+        bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+        bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
+        bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
+        bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc, bool = true) { return true; }
+        bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
+        bool TraverseCXXTypeidExpr(CXXTypeidExpr* expr) {
+            if (!expr || expr->isTypeOperand() || !expr->isPotentiallyEvaluated()) return true;
+            return TraverseStmt(expr->getExprOperand());
+        }
+        bool TraverseCXXDefaultArgExpr(CXXDefaultArgExpr* expr) {
+            if (!expr || !expr->getExpr() || default_depth > 16) return true;
+            llvm::SaveAndRestore<unsigned> guard(default_depth, default_depth + 1);
+            return TraverseStmt(const_cast<Expr*>(expr->getExpr()));
+        }
+        bool TraverseCXXDefaultInitExpr(CXXDefaultInitExpr* expr) {
+            if (!expr || !expr->getExpr() || default_depth > 16) return true;
+            llvm::SaveAndRestore<unsigned> guard(default_depth, default_depth + 1);
+            return TraverseStmt(const_cast<Expr*>(expr->getExpr()));
+        }
+        bool TraverseInitListExpr(InitListExpr* list, DataRecursionQueue* queue = nullptr) {
+            if (!list) return true;
+            // Visit the semantic form so compiler-synthesized CXXDefaultInitExpr
+            // elements in aggregate initializers like `Agg a{};` are collected.
+            InitListExpr* semantic = list->isSemanticForm() ? list : list->getSemanticForm();
+            return TraverseSynOrSemInitListExpr(semantic ? semantic : list, queue);
+        }
+        bool TraverseIfStmt(IfStmt* stmt) {
+            if (!stmt) return true;
+            if (stmt->isConstexpr()) {
+                if (auto selected = stmt->getNondiscardedCase(ctx)) {
+                    if (stmt->getInit() && !TraverseStmt(stmt->getInit())) return false;
+                    if (stmt->getConditionVariableDeclStmt() &&
+                        !TraverseStmt(stmt->getConditionVariableDeclStmt()))
+                        return false;
+                    return !*selected || TraverseStmt(*selected);
+                }
+            }
+            return RecursiveASTVisitor<DirectCallCollector>::TraverseIfStmt(stmt);
+        }
+        bool VisitCXXConstructExpr(const CXXConstructExpr* ctor) {
+            if (const CXXConstructorDecl* decl = ctor->getConstructor())
+                callees.insert(decl->getCanonicalDecl());
+            return true;
+        }
+        bool VisitVarDecl(const VarDecl* var) {
+            if (var && !var->hasGlobalStorage() && !var->isImplicit() && !isa<ParmVarDecl>(var))
+                add_record_dtor(var->getType());
+            return true;
+        }
+        bool VisitCXXBindTemporaryExpr(const CXXBindTemporaryExpr* expr) {
+            if (expr && expr->getTemporary()) {
+                if (const auto* dtor = expr->getTemporary()->getDestructor();
+                    collector_dtor_may_matter(dtor))
+                    callees.insert(dtor->getCanonicalDecl());
+            }
+            return true;
+        }
+        bool VisitCXXDeleteExpr(const CXXDeleteExpr* expr) {
+            if (expr) add_record_dtor(expr->getDestroyedType());
+            return true;
+        }
+        bool VisitCallExpr(const CallExpr* call) {
+            if (const auto* callee = call->getDirectCallee()) {
+                callees.insert(callee->getCanonicalDecl());
+            } else if (const auto* callee_expr = call->getCallee()) {
+                const Expr* base = strip_wrappers(callee_expr);
+                if (const auto* uop = dyn_cast_or_null<UnaryOperator>(base);
+                    uop && uop->getOpcode() == UO_Deref)
+                    base = strip_wrappers(uop->getSubExpr());
+                if (const auto* ref = dyn_cast_or_null<DeclRefExpr>(base))
+                    collect_direct_reenter_kinds(ref->getDecl(), direct_kinds);
+                else if (const auto* mem = dyn_cast_or_null<MemberExpr>(base))
+                    collect_direct_reenter_kinds(mem->getMemberDecl(), direct_kinds);
+            }
+            return true;
+        }
+    };
+
+    void collect_default_reenter_kinds(const Expr* expr, std::set<std::string>& kinds) {
+        if (!expr) return;
+        std::set<const FunctionDecl*> callees;
+        DirectCallCollector collector(context, callees, kinds);
+        collector.TraverseStmt(const_cast<Expr*>(expr));
+        for (const FunctionDecl* target : callees) {
+            const auto& sub = function_reenter_kinds(target);
+            kinds.insert(sub.begin(), sub.end());
+        }
+    }
+
+    static const CXXDefaultArgExpr* unwrap_default_arg(const Expr* arg) {
+        while (arg) {
+            arg = arg->IgnoreParenImpCasts();
+            if (const auto* mat = dyn_cast<MaterializeTemporaryExpr>(arg)) {
+                arg = mat->getSubExpr();
+            } else if (const auto* bind = dyn_cast<CXXBindTemporaryExpr>(arg)) {
+                arg = bind->getSubExpr();
+            } else if (const auto* cleanups = dyn_cast<ExprWithCleanups>(arg)) {
+                arg = cleanups->getSubExpr();
+            } else {
+                break;
+            }
+        }
+        return dyn_cast_or_null<CXXDefaultArgExpr>(arg);
+    }
+
     const std::set<std::string>& function_reenter_kinds(const FunctionDecl* fn) {
         static const std::set<std::string> empty;
         if (!fn) return empty;
@@ -6545,103 +6686,6 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             } else {
                 edges[caller].insert(target);
                 if (local_kinds.try_emplace(target).second) queue.push_back(target);
-            }
-        };
-
-        struct DirectCallCollector : RecursiveASTVisitor<DirectCallCollector> {
-            ASTContext& ctx;
-            std::set<const FunctionDecl*>& callees;
-            std::set<std::string>& direct_kinds;
-            DirectCallCollector(ASTContext& ctx,
-                                std::set<const FunctionDecl*>& callees,
-                                std::set<std::string>& direct_kinds)
-                : ctx(ctx), callees(callees), direct_kinds(direct_kinds) {}
-            static bool collector_dtor_may_matter(const CXXDestructorDecl* dtor) {
-                if (!dtor) return false;
-                if (!dtor->isTrivial()) return true;
-                std::set<std::string> probe;
-                for (const FunctionDecl* redecl : dtor->redecls())
-                    collect_direct_reenter_kinds(redecl, probe);
-                return !probe.empty();
-            }
-            void add_record_dtor(QualType type) {
-                if (type.isNull() || type->isReferenceType() || type->isDependentType()) return;
-                type = ctx.getBaseElementType(type);
-                if (const auto* rec = type->getAsCXXRecordDecl(); rec && rec->hasDefinition()) {
-                    if (const auto* dtor = rec->getDestructor(); collector_dtor_may_matter(dtor))
-                        callees.insert(dtor->getCanonicalDecl());
-                }
-            }
-            bool TraverseLambdaExpr(LambdaExpr* lambda) {
-                if (!lambda) return true;
-                // Capture initializers execute when constructing the lambda, whereas
-                // the lambda body only runs when its call operator is invoked.
-                for (Expr* init : lambda->capture_inits()) {
-                    if (init && !TraverseStmt(init)) return false;
-                }
-                return true;
-            }
-            bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
-            bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
-            bool TraverseRequiresExpr(RequiresExpr*) { return true; }
-            bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
-            bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
-            bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc, bool = true) { return true; }
-            bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
-            bool TraverseCXXTypeidExpr(CXXTypeidExpr* expr) {
-                if (!expr || expr->isTypeOperand() || !expr->isPotentiallyEvaluated()) return true;
-                return TraverseStmt(expr->getExprOperand());
-            }
-            bool TraverseIfStmt(IfStmt* stmt) {
-                if (!stmt) return true;
-                if (stmt->isConstexpr()) {
-                    if (auto selected = stmt->getNondiscardedCase(ctx)) {
-                        if (stmt->getInit() && !TraverseStmt(stmt->getInit())) return false;
-                        if (stmt->getConditionVariableDeclStmt() &&
-                            !TraverseStmt(stmt->getConditionVariableDeclStmt()))
-                            return false;
-                        return !*selected || TraverseStmt(*selected);
-                    }
-                }
-                return RecursiveASTVisitor<DirectCallCollector>::TraverseIfStmt(stmt);
-            }
-            bool VisitCXXConstructExpr(const CXXConstructExpr* ctor) {
-                if (const CXXConstructorDecl* decl = ctor->getConstructor())
-                    callees.insert(decl->getCanonicalDecl());
-                return true;
-            }
-            bool VisitVarDecl(const VarDecl* var) {
-                if (var && !var->hasGlobalStorage() && !var->isImplicit() &&
-                    !isa<ParmVarDecl>(var))
-                    add_record_dtor(var->getType());
-                return true;
-            }
-            bool VisitCXXBindTemporaryExpr(const CXXBindTemporaryExpr* expr) {
-                if (expr && expr->getTemporary()) {
-                    if (const auto* dtor = expr->getTemporary()->getDestructor();
-                        collector_dtor_may_matter(dtor))
-                        callees.insert(dtor->getCanonicalDecl());
-                }
-                return true;
-            }
-            bool VisitCXXDeleteExpr(const CXXDeleteExpr* expr) {
-                if (expr) add_record_dtor(expr->getDestroyedType());
-                return true;
-            }
-            bool VisitCallExpr(const CallExpr* call) {
-                if (const auto* callee = call->getDirectCallee()) {
-                    callees.insert(callee->getCanonicalDecl());
-                } else if (const auto* callee_expr = call->getCallee()) {
-                    const Expr* base = strip_wrappers(callee_expr);
-                    if (const auto* uop = dyn_cast_or_null<UnaryOperator>(base);
-                        uop && uop->getOpcode() == UO_Deref)
-                        base = strip_wrappers(uop->getSubExpr());
-                    if (const auto* ref = dyn_cast_or_null<DeclRefExpr>(base))
-                        collect_direct_reenter_kinds(ref->getDecl(), direct_kinds);
-                    else if (const auto* mem = dyn_cast_or_null<MemberExpr>(base))
-                        collect_direct_reenter_kinds(mem->getMemberDecl(), direct_kinds);
-                }
-                return true;
             }
         };
 
@@ -6717,6 +6761,10 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         if (const auto* callee = call->getDirectCallee()) {
             const auto& sub = function_reenter_kinds(callee);
             kinds.insert(sub.begin(), sub.end());
+        }
+        for (const Expr* arg : call->arguments()) {
+            if (const auto* def_arg = unwrap_default_arg(arg))
+                collect_default_reenter_kinds(def_arg->getExpr(), kinds);
         }
         if (const Expr* callee_expr = call->getCallee()) {
             const Expr* base = strip_wrappers(callee_expr);
@@ -6887,8 +6935,16 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                               CfgState& state,
                               bool report_diagnostics) {
         if (!ctor_expr) return;
-        if (const CXXConstructorDecl* ctor = ctor_expr->getConstructor())
-            apply_reenter_kinds(ctor_expr, function_reenter_kinds(ctor), state, report_diagnostics);
+        std::set<std::string> kinds;
+        if (const CXXConstructorDecl* ctor = ctor_expr->getConstructor()) {
+            const auto& sub = function_reenter_kinds(ctor);
+            kinds.insert(sub.begin(), sub.end());
+        }
+        for (const Expr* arg : ctor_expr->arguments()) {
+            if (const auto* def_arg = unwrap_default_arg(arg))
+                collect_default_reenter_kinds(def_arg->getExpr(), kinds);
+        }
+        apply_reenter_kinds(ctor_expr, kinds, state, report_diagnostics);
     }
 
     void apply_reentrant_implicit_dtor(const CFGElement& elem,
@@ -8061,6 +8117,13 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                     ctor_expr);
                 apply_reentrant_ctor(ctor_expr, state, report_diagnostics);
             }
+            return;
+        }
+
+        if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(stmt)) {
+            std::set<std::string> kinds;
+            collect_default_reenter_kinds(def_init->getExpr(), kinds);
+            apply_reenter_kinds(def_init, kinds, state, report_diagnostics);
             return;
         }
 

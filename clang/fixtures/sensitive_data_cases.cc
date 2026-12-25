@@ -213,4 +213,45 @@ void bad_conditional_leak(const RequestSecrets& req, bool use_secret) {
     audit_field("field", use_secret ? req.bearer_token : req.public_path);
 }
 
+void good_ref_alias_sanitized(const RequestSecrets& req) {
+    const char* p = req.bearer_token;
+    const char*& alias = p;
+    alias = req.public_path;
+    log_entry("safe-p", p);
+    log_entry("safe-alias", alias);
+}
+
+void bad_ref_alias_propagation(const RequestSecrets& req) {
+    const char* p = req.public_path;
+    const char*& alias = p;
+    const char*& alias2 = alias;
+    const char* const& cref = p;
+    p = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-alias", alias);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-alias2", alias2);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("const-ref-alias", cref);
+
+    const char* q = req.public_path;
+    const char*& qref = q;
+    qref = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("written-via-ref", q);
+
+    const char* const& mref = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("direct-member-ref", mref);
+
+    const char* late = req.public_path;
+    const char*& late_alias = late;
+    auto fn = [&] {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("lambda-ref-alias", late_alias);
+    };
+    late = req.bearer_token;
+    fn();
+}
+
 }  // namespace sensitive_cases

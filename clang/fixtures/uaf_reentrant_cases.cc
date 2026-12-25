@@ -751,4 +751,106 @@ SAFECPP_NO_REENTER void bad_no_reenter_calls_constexpr_init_reentrant() {
     helper_constexpr_init_reentrant();
 }
 
+int consume_default_reentrant(int = reentrant_int()) { return 0; }
+
+struct CtorDefaultReentrant {
+    explicit CtorDefaultReentrant(int = reentrant_int()) {}
+};
+
+struct AggDefaultReentrant {
+    int x = reentrant_int();
+};
+
+void helper_calls_default_arg() { consume_default_reentrant(); }
+void helper_calls_explicit_arg() { consume_default_reentrant(0); }
+void helper_constructs_default_arg_ctor() {
+    CtorDefaultReentrant c;
+    (void)c;
+}
+void helper_constructs_agg_default_init() {
+    AggDefaultReentrant a{};
+    (void)a;
+}
+void helper_constructs_agg_explicit_init() {
+    AggDefaultReentrant a{0};
+    (void)a;
+}
+void helper_sizeof_default_arg() { (void)sizeof(consume_default_reentrant()); }
+
+char good_explicit_arg_and_unevaluated_default_arg(ConnSlot& conn) {
+    const char* h = conn.header();
+    consume_default_reentrant(0);
+    helper_calls_explicit_arg();
+    helper_constructs_agg_explicit_init();
+    helper_sizeof_default_arg();
+    return *h;
+}
+
+SAFECPP_NO_REENTER void good_no_reenter_explicit_arg_and_unevaluated_default() {
+    consume_default_reentrant(0);
+    helper_calls_explicit_arg();
+    helper_constructs_agg_explicit_init();
+    helper_sizeof_default_arg();
+}
+
+char bad_helper_default_arg(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_calls_default_arg();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_direct_default_arg(ConnSlot& conn) {
+    const char* h = conn.header();
+    consume_default_reentrant();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_ctor_default_arg(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_constructs_default_arg_ctor();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_direct_ctor_default_arg(ConnSlot& conn) {
+    const char* h = conn.header();
+    CtorDefaultReentrant c;
+    (void)c;
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_agg_default_init(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_constructs_agg_default_init();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_direct_agg_default_init(ConnSlot& conn) {
+    const char* h = conn.header();
+    AggDefaultReentrant a{};
+    (void)a;
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_direct_default_arg() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    consume_default_reentrant();
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_helper_default_arg() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    helper_calls_default_arg();
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_direct_agg_default_init() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    AggDefaultReentrant a{};
+    (void)a;
+}
+
 }  // namespace reentrant_cases

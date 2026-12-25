@@ -773,6 +773,23 @@ void tracked_capture_extended_temporary_read_escape(Store& a) {
 void tracked_capture_caller_view_clean(const Bytes& bytes) {
     submit([&bytes] { return bytes.size(); });
 }
+char tracked_init_capture_escape(Store& a) {
+    auto read = [&c = *a.data()] { return c; };
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return read();
+}
+char tracked_init_capture_clean(Store& a, Store& b) {
+    auto read = [&c = *a.data()] { return c; };
+    b.reset();
+    return read();
+}
+int tracked_init_capture_conditional_metadata_clean(Store& a, bool flag) {
+    Bytes first(a.data(), 1), second(a.data(), 2);
+    auto read = [&view = flag ? first : second] { return view.size(); };
+    a.reset();
+    return read();
+}
 int tracked_capture_metadata_immediate(Store& a) {
     Bytes bytes(a.data(), 1);
     auto read = [&bytes] { return bytes.size(); };

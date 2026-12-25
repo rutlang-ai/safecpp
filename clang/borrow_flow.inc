@@ -174,35 +174,31 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
                     if (const auto* root = view_location(value, path)) {
                         path.insert(path.end(), prefix.begin(), prefix.end());
                         all.references.emplace(root, std::move(path));
+                        continue;
                     }
-                } else {
-                    for (const auto& [path, fact] : captured)
-                        if (under_path(path, prefix)) {
-                            all.merge(fact);
-                        } else if (under_path(prefix, path) && !fact.references.empty()) {
-                            ViewFact projected = project_reference(fact, path, prefix);
-                            all.merge(projected);
-                        }
                 }
-            }
-            if (capture.getCaptureKind() != LCK_ByRef) {
-                for (const auto& [used, prefix] : metadata_accesses) {
-                    if (used != var || accesses.count({used, prefix})) continue;
-                    for (const auto& [path, fact] : captured) {
-                        if (!under_path(prefix, path) || fact.references.empty()) continue;
-                        ViewFact projected = project_reference(fact, path, prefix, true);
+                for (const auto& [path, fact] : captured)
+                    if (under_path(path, prefix)) {
+                        all.merge(fact);
+                    } else if (under_path(prefix, path) && !fact.references.empty()) {
+                        ViewFact projected = project_reference(fact, path, prefix);
                         all.merge(projected);
                     }
-                }
             }
-            if (capture.getCaptureKind() == LCK_ByRef) {
-                for (const auto& [used, prefix] : metadata_accesses) {
-                    if (used != var || accesses.count({used, prefix})) continue;
+            for (const auto& [used, prefix] : metadata_accesses) {
+                if (used != var || accesses.count({used, prefix})) continue;
+                if (capture.getCaptureKind() == LCK_ByRef) {
                     ViewPath path;
                     if (const auto* root = view_location(value, path)) {
                         path.insert(path.end(), prefix.begin(), prefix.end());
                         all.lifetime_references.emplace(root, std::move(path));
+                        continue;
                     }
+                }
+                for (const auto& [path, fact] : captured) {
+                    if (!under_path(prefix, path) || fact.references.empty()) continue;
+                    ViewFact projected = project_reference(fact, path, prefix, true);
+                    all.merge(projected);
                 }
             }
         }

@@ -397,4 +397,51 @@ void bad_raw_storage_casts(BufferHolder& holder) {
     (void)member_static_small;
 }
 
+struct ByteContainer {
+    unsigned char& operator[](size_t);
+};
+
+unsigned char& get_byte_ref();
+void side_effect();
+
+void indirect_lvalue_storage_capacity_cases(unsigned char* dst, unsigned char* dst2,
+                                            unsigned char& byte_ref, TrivialHeader& hdr_ref,
+                                            const unsigned char* src, ByteContainer& buf,
+                                            bool cond) {
+    // Unknown capacities through indirect lvalues must not falsely fall back to sizeof(elem).
+    __builtin_memcpy(&*dst, src, 16);
+    __builtin_memcpy(&buf[0], src, 16);
+    __builtin_memcpy(&get_byte_ref(), src, 16);
+    __builtin_memcpy(&byte_ref, src, 16);
+    unsigned char& bound_ptr_ref = *dst;
+    __builtin_memcpy(&bound_ptr_ref, src, 16);
+    __builtin_memcpy(&(cond ? *dst : *dst2), src, 16);
+    __builtin_memcpy(&(side_effect(), *dst), src, 16);
+    __builtin_memcpy(&const_cast<unsigned char&>(*dst), src, 16);
+
+    // Known array/object capacities through `&*` or non-byte refs must still catch overruns.
+    unsigned char arr[8]{};
+    __builtin_memcpy(&*(arr + 4), src, 4);
+    // expected-warning@+1 {{[lifetime] bytewise operation size exceeds destination storage}}
+    __builtin_memcpy(&*arr, src, 16);
+    // expected-warning@+1 {{[lifetime] bytewise operation size exceeds destination storage}}
+    __builtin_memcpy(&*(arr + 4), src, 8);
+    // expected-warning@+1 {{[lifetime] bytewise operation size exceeds destination storage}}
+    __builtin_memcpy(&(cond ? *arr : *arr), src, 16);
+    // expected-warning@+1 {{[lifetime] bytewise operation size exceeds destination storage}}
+    __builtin_memcpy(&(side_effect(), *arr), src, 16);
+    unsigned char small_byte = 0;
+    unsigned char& bound_local_ref = small_byte;
+    // expected-warning@+1 {{[lifetime] bytewise operation size exceeds destination storage}}
+    __builtin_memcpy(&bound_local_ref, src, 4);
+    // expected-warning@+1 {{[lifetime] bytewise operation size exceeds destination storage}}
+    __builtin_memcpy(&hdr_ref, src, sizeof(TrivialHeader) + 4);
+    unsigned char a4[4]{};
+    __builtin_memcpy(&(cond ? *dst : *a4), src, 16);
+    // expected-warning@+1 {{[lifetime] bytewise operation size exceeds destination storage}}
+    __builtin_memcpy(&(cond ? *arr : *a4), src, 16);
+    // Valid size within max of branches is not falsely rejected.
+    __builtin_memcpy(&(cond ? *arr : *a4), src, 8);
+}
+
 }  // namespace lifetime_cases

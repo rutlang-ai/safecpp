@@ -200,7 +200,56 @@ class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> 
         return false;
     }
 
-    bool known_storage_size(const Expr* expr, uint64_t& bytes) const {
+    bool known_lvalue_storage_size(const Expr* lvalue, uint64_t& bytes, unsigned depth) const {
+        if (!lvalue || depth > 32) return false;
+        lvalue = lvalue->IgnoreParenImpCasts();
+        // Do not fall back to sizeof(elem) for unresolved array subscripts
+        // (e.g., `&p[0]`, `&m[0][0]`, `&arr[dynamic]`, or out-of-range indices).
+        if (isa<ArraySubscriptExpr, CallExpr>(lvalue)) return false;
+        if (const auto* deref = dyn_cast<UnaryOperator>(lvalue);
+            deref && deref->getOpcode() == UO_Deref)
+            return known_storage_size(deref->getSubExpr(), bytes, depth + 1);
+        if (const auto* bin = dyn_cast<BinaryOperator>(lvalue);
+            bin && bin->getOpcode() == BO_Comma)
+            return known_lvalue_storage_size(bin->getRHS(), bytes, depth + 1);
+        if (const auto* cond = dyn_cast<ConditionalOperator>(lvalue)) {
+            uint64_t t_bytes = 0, f_bytes = 0;
+            if (!known_lvalue_storage_size(cond->getTrueExpr(), t_bytes, depth + 1) ||
+                !known_lvalue_storage_size(cond->getFalseExpr(), f_bytes, depth + 1))
+                return false;
+            bytes = t_bytes > f_bytes ? t_bytes : f_bytes;
+            return true;
+        }
+        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(lvalue)) {
+            uint64_t t_bytes = 0, f_bytes = 0;
+            if (!known_lvalue_storage_size(bcond->getCommon(), t_bytes, depth + 1) ||
+                !known_lvalue_storage_size(bcond->getFalseExpr(), f_bytes, depth + 1))
+                return false;
+            bytes = t_bytes > f_bytes ? t_bytes : f_bytes;
+            return true;
+        }
+        if (const auto* cast = dyn_cast<ExplicitCastExpr>(lvalue))
+            return known_lvalue_storage_size(cast->getSubExpr(), bytes, depth + 1);
+        if (const auto* ref = dyn_cast<DeclRefExpr>(lvalue)) {
+            if (const auto* v = dyn_cast<VarDecl>(ref->getDecl());
+                v && v->getType()->isReferenceType()) {
+                if (v->hasLocalStorage() && v->hasInit())
+                    return known_lvalue_storage_size(v->getInit(), bytes, depth + 1);
+                if (is_strict_byte_type(v->getType().getNonReferenceType())) return false;
+            }
+        }
+        QualType sub = lvalue->getType().getCanonicalType();
+        if (!sub->isDependentType() && !sub->isIncompleteType() && !sub->isVoidType()) {
+            const int64_t qty = context.getTypeSizeInChars(sub).getQuantity();
+            if (qty < 0) return false;
+            bytes = static_cast<uint64_t>(qty);
+            return true;
+        }
+        return false;
+    }
+
+    bool known_storage_size(const Expr* expr, uint64_t& bytes, unsigned depth = 0) const {
+        if (depth > 32) return false;
         const Expr* inner = unwrap_to_pre_void_ptr(expr);
         if (!inner) return false;
         uint64_t elem_bytes = 0;
@@ -213,19 +262,8 @@ class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> 
             bytes = remaining * elem_bytes;
             return true;
         }
-        if (const auto* op = dyn_cast<UnaryOperator>(inner); op && op->getOpcode() == UO_AddrOf) {
-            const Expr* sub_expr = op->getSubExpr()->IgnoreParens();
-            // Do not fall back to sizeof(elem) for unresolved array subscripts
-            // (e.g., `&p[0]`, `&m[0][0]`, `&arr[dynamic]`, or out-of-range indices).
-            if (isa<ArraySubscriptExpr>(sub_expr)) return false;
-            QualType sub = sub_expr->getType().getCanonicalType();
-            if (!sub->isDependentType() && !sub->isIncompleteType() && !sub->isVoidType()) {
-                const int64_t qty = context.getTypeSizeInChars(sub).getQuantity();
-                if (qty < 0) return false;
-                bytes = static_cast<uint64_t>(qty);
-                return true;
-            }
-        }
+        if (const auto* op = dyn_cast<UnaryOperator>(inner); op && op->getOpcode() == UO_AddrOf)
+            return known_lvalue_storage_size(op->getSubExpr(), bytes, depth + 1);
         return false;
     }
 

@@ -7008,36 +7008,59 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         auto field = views->second.find(path);
         if (field == views->second.end() || field->second.references.empty()) return false;
         const auto references = field->second.references;
-        std::set<const VarDecl*> targets;
+        std::set<ViewLocation> terminals;
         std::set<ViewLocation> visiting;
         auto resolve = [&](auto&& self, const VarDecl* target,
                            const ViewPath& reference_path) -> void {
             if (!target || !visiting.insert({target, reference_path}).second) return;
-            if (!reference_path.empty()) {
-                auto nested = state.views.find(target);
-                if (nested != state.views.end()) {
-                    auto nested_field = nested->second.find(reference_path);
-                    if (nested_field != nested->second.end() &&
-                        !nested_field->second.references.empty()) {
-                        const auto next = nested_field->second.references;
-                        for (const auto& [next_target, next_path] : next)
-                            self(self, next_target, next_path);
-                        return;
+            if (reference_path.size() > 64) return;
+            auto nested = state.views.find(target);
+            if (nested != state.views.end()) {
+                for (const auto& [nested_path, nested_value] : nested->second) {
+                    if (!under_path(reference_path, nested_path) ||
+                        nested_value.references.empty())
+                        continue;
+                    const ViewPath suffix(reference_path.begin() + nested_path.size(),
+                                          reference_path.end());
+                    const auto next = nested_value.references;
+                    for (const auto& [next_target, next_path] : next) {
+                        auto combined = next_path;
+                        combined.insert(combined.end(), suffix.begin(), suffix.end());
+                        self(self, next_target, std::move(combined));
                     }
+                    return;
                 }
-                bind_views(target, reference_path, rhs, state);
+            }
+            if (!reference_path.empty()) {
+                terminals.emplace(target, reference_path);
             } else if (auto aliases = state.ptr_ref_targets.find(target);
                        aliases != state.ptr_ref_targets.end()) {
                 for (const auto* next : aliases->second) self(self, next, {});
-            } else if (is_std_view(target->getType())) {
-                bind_views(target, {}, rhs, state);
             } else {
-                targets.insert(target);
+                terminals.emplace(target, ViewPath{});
             }
         };
         for (const auto& [target, reference_path] : references)
             resolve(resolve, target, reference_path);
-        if (!targets.empty()) rebind_or_merge_targets(targets, rhs, origin, state);
+        auto apply = [&](const ViewLocation& location, CfgState& dest) {
+            if (!location.first) return;
+            if (!location.second.empty() || is_std_view(location.first->getType()))
+                bind_views(location.first, location.second, rhs, dest);
+            else
+                rebind_var_aliases(location.first, rhs, origin, dest);
+        };
+        if (terminals.empty()) return true;
+        if (terminals.size() == 1) {
+            apply(*terminals.begin(), state);
+            return true;
+        }
+        CfgState joined;
+        for (const auto& terminal : terminals) {
+            CfgState branch = state;
+            apply(terminal, branch);
+            joined.join_from(branch);
+        }
+        state = std::move(joined);
         return true;
     }
 

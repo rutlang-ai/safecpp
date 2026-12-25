@@ -427,6 +427,51 @@ char tracked_reference_field_null_write(Store& a) {
     // expected-warning@+1 {{after owning lease/slot}}
     return *pointer;
 }
+char tracked_deferred_alias_field_write(Store& a, Store& b) {
+    Slice source{a.data(), 1};
+    auto& pointer = source.data;
+    PointerReferenceField ref{pointer};
+    ref.value = b.data();
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *source.data;
+}
+char tracked_deferred_alias_field_write_clean(Store& a, Store& b) {
+    Slice source{a.data(), 1};
+    auto& pointer = source.data;
+    PointerReferenceField ref{pointer};
+    ref.value = b.data();
+    a.reset();
+    return *source.data;
+}
+char tracked_nested_deferred_alias_field_write(Store& a, Store& b) {
+    Slice source{a.data(), 1};
+    auto& pointer = source.data;
+    PointerReferenceField first{pointer};
+    PointerReferenceField second{first.value};
+    second.value = b.data();
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *source.data;
+}
+char tracked_weak_deferred_alias_old_owner(Store& a, Store& b, Store& c, bool flag) {
+    Slice first{a.data(), 1}, second{b.data(), 1};
+    PointerReferenceField selected{flag ? first.data : second.data};
+    PointerReferenceField nested{selected.value};
+    nested.value = c.data();
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *first.data;
+}
+char tracked_weak_deferred_alias_new_owner(Store& a, Store& b, Store& c) {
+    Slice first{a.data(), 1}, second{b.data(), 1};
+    PointerReferenceField selected{first.data};
+    PointerReferenceField nested{selected.value};
+    nested.value = c.data();
+    c.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *first.data;
+}
 char tracked_record_reference_alias(Store& a) {
     Slice source{a.data(), 1};
     struct LocalRecordReference {
@@ -502,6 +547,15 @@ char tracked_span_reference_alias_snapshot(Store& a, Store& b) {
     a.reset();
     // expected-warning@+1 {{after owning lease/slot}}
     return copy[0];
+}
+char tracked_span_reference_nested_assignment(Store& a, Store& b) {
+    Bytes source(a.data(), 2);
+    SpanReferenceField first{source};
+    SpanReferenceField second{first.value};
+    second.value = Bytes(b.data(), 2);
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return source[0];
 }
 struct StringReferenceField {
     std::string_view& value;

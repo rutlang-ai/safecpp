@@ -209,4 +209,79 @@ SAFECPP_NO_REENTER void bad_no_reenter_calls_indirect(ReenterCallback cb SAFECPP
     cb();
 }
 
+auto make_uninvoked_reentrant_lambda() {
+    return [] { dispatch_conn_events(); };
+}
+
+auto make_nested_uninvoked_lambda() {
+    return [inner = [] { dispatch_conn_events(); }] { return inner; };
+}
+
+int reentrant_capture_value() {
+    dispatch_conn_events();
+    return 1;
+}
+
+auto make_lambda_with_reentrant_capture() {
+    return [x = reentrant_capture_value()] { return x; };
+}
+
+char good_uninvoked_lambda_helper_preserves_view(ConnSlot& conn) {
+    const char* h = conn.header();
+    auto cb = make_uninvoked_reentrant_lambda();
+    auto unused = [] { dispatch_conn_events(); };
+    (void)cb;
+    (void)unused;
+    return *h;
+}
+
+char good_nested_uninvoked_lambda_preserves_view(ConnSlot& conn) {
+    const char* h = conn.header();
+    auto cb = make_nested_uninvoked_lambda();
+    (void)cb;
+    return *h;
+}
+
+SAFECPP_NO_REENTER void good_no_reenter_builds_uninvoked_lambda() {
+    auto cb = make_uninvoked_reentrant_lambda();
+    auto unused = [] { dispatch_conn_events(); };
+    (void)cb;
+    (void)unused;
+}
+
+char bad_invoked_returned_lambda(ConnSlot& conn) {
+    const char* h = conn.header();
+    auto cb = make_uninvoked_reentrant_lambda();
+    cb();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_iife_reentrant_lambda(ConnSlot& conn) {
+    const char* h = conn.header();
+    [&] { dispatch_conn_events(); }();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_lambda_reentrant_capture_init(ConnSlot& conn) {
+    const char* h = conn.header();
+    auto cb = make_lambda_with_reentrant_capture();
+    (void)cb;
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_invokes_lambda() {
+    auto cb = make_uninvoked_reentrant_lambda();
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    cb();
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_reentrant_capture_init() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    auto cb = make_lambda_with_reentrant_capture();
+    (void)cb;
+}
+
 }  // namespace reentrant_cases

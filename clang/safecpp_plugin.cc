@@ -6531,6 +6531,15 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             DirectCallCollector(std::set<const FunctionDecl*>& callees,
                                 std::set<std::string>& direct_kinds)
                 : callees(callees), direct_kinds(direct_kinds) {}
+            bool TraverseLambdaExpr(LambdaExpr* lambda) {
+                if (!lambda) return true;
+                // Capture initializers execute when constructing the lambda, whereas
+                // the lambda body only runs when its call operator is invoked.
+                for (Expr* init : lambda->capture_inits()) {
+                    if (init && !TraverseStmt(init)) return false;
+                }
+                return true;
+            }
             bool VisitCallExpr(const CallExpr* call) {
                 if (const auto* callee = call->getDirectCallee()) {
                     callees.insert(callee->getCanonicalDecl());

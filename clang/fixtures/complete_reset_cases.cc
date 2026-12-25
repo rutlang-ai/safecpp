@@ -539,4 +539,87 @@ struct SAFECPP_REUSABLE CatchAndLocalFlow {
         return true;
     }
 };
+
+int reset_throwing_arg();
+
+struct SAFECPP_REUSABLE NoexceptReset {
+    SAFECPP_RESET_FIELD int value;
+    SAFECPP_RESET_FIELD int other;
+
+    SAFECPP_RESETS(value) void reset_value_noexcept() noexcept;
+    SAFECPP_RESETS(value) void reset_value_noexcept_arg(int) noexcept;
+    SAFECPP_RESETS(value) void reset_value_default_throwing(int = reset_throwing_arg()) noexcept;
+    SAFECPP_RESETS(value) void reset_value_throwing();
+    SAFECPP_RESETS(other) void reset_other_noexcept() noexcept;
+    void throwing_helper();
+
+    SAFECPP_ACQUIRE bool noexcept_reset_clean() {
+        other = 0;
+        try {
+            reset_value_noexcept();
+        } catch (...) {
+        }
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool noexcept_reset_with_throwing_arg() {
+        other = 0;
+        try {
+            reset_value_noexcept_arg(reset_throwing_arg());
+        } catch (...) {
+        }
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool noexcept_reset_with_throwing_arg_catch_publish() {
+        other = 0;
+        try {
+            reset_value_noexcept_arg(reset_throwing_arg());
+        } catch (...) {
+            // expected-warning@+1 {{publication may not reset field 'value'}}
+            return true;
+        }
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool noexcept_reset_with_throwing_default_arg() {
+        other = 0;
+        try {
+            reset_value_default_throwing();
+        } catch (...) {
+        }
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool throwing_reset_rejected() {
+        other = 0;
+        try {
+            reset_value_throwing();
+        } catch (...) {
+        }
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool assign_then_other_noexcept_clean() {
+        try {
+            value = 0;
+            reset_other_noexcept();
+        } catch (...) {
+        }
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool noexcept_reset_then_throwing_helper_clean() {
+        other = 0;
+        try {
+            reset_value_noexcept();
+            throwing_helper();
+        } catch (...) {
+        }
+        return true;
+    }
+};
 }  // namespace reset_cases

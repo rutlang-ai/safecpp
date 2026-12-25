@@ -412,17 +412,113 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
             }
         }
 
-        static bool has_call_eh_edge(const CFGBlock* block) {
-            if (block->succ_size() <= 1 || block->getTerminator().isValid() || block->empty())
+        enum class TailEhKind { None, NonThrowing, PotentiallyThrowing };
+
+        static bool is_nonthrowing_spec(ExceptionSpecificationType spec) {
+            return spec == EST_BasicNoexcept || spec == EST_NoexceptTrue ||
+                   spec == EST_DynamicNone;
+        }
+
+        bool potentially_throwing_call(const CallExpr* call) const {
+            const FunctionDecl* callee = call->getDirectCallee();
+            QualType type = callee ? callee->getType() : call->getCallee()->getType();
+            while (type->isPointerType() || type->isReferenceType()) type = type->getPointeeType();
+            const auto* proto = type->getAs<FunctionProtoType>();
+            return !proto || !is_nonthrowing_spec(proto->getExceptionSpecType());
+        }
+
+        bool potentially_throwing_constructor(const CXXConstructExpr* ctor) const {
+            return !is_nonthrowing_spec(ctor->getConstructor()->getExceptionSpecType());
+        }
+
+        bool potentially_throwing_new(const CXXNewExpr* expr) const {
+            const auto* alloc = expr->getOperatorNew();
+            return !alloc || !is_nonthrowing_spec(alloc->getExceptionSpecType());
+        }
+
+        bool potentially_throwing_delete(const CXXDeleteExpr* expr) const {
+            const auto destroyed = expr->getDestroyedType();
+            if (destroyed.isNull()) return false;
+            const auto* record = destroyed->getAsCXXRecordDecl();
+            if (!record || !record->hasDefinition()) return false;
+            const auto* destructor = record->getDestructor();
+            if (!destructor || destructor->isTrivial()) return false;
+            return !is_nonthrowing_spec(destructor->getExceptionSpecType());
+        }
+
+        bool potentially_throwing_typeid(const CXXTypeidExpr* expr) const {
+            const auto* operand = expr->getExprOperand()->IgnoreParenImpCasts();
+            const auto* dereference = dyn_cast<UnaryOperator>(operand);
+            if (!dereference || dereference->getOpcode() != UO_Deref) return false;
+            const auto* record = dereference->getType().getNonReferenceType()->getAsCXXRecordDecl();
+            if (!record || !record->isPolymorphic()) return false;
+            const auto* pointer = dereference->getSubExpr()->IgnoreParenImpCasts();
+            if (const auto* unary = dyn_cast<UnaryOperator>(pointer);
+                unary && unary->getOpcode() == UO_AddrOf)
                 return false;
-            auto item = block->back().getAs<CFGStmt>();
-            if (!item) return false;
-            const auto* expr = dyn_cast<Expr>(item->getStmt());
+            return !isa<CXXThisExpr>(pointer);
+        }
+
+        bool expr_may_throw(const Expr* expr, unsigned depth = 0) const {
             if (!expr) return false;
+            if (depth > 32) return true;
+            if (isa<CXXThrowExpr>(expr)) return true;
+            if (isa<CXXNoexceptExpr>(expr) || isa<UnaryExprOrTypeTraitExpr>(expr)) return false;
+            if (const auto* dc = dyn_cast<CXXDynamicCastExpr>(expr);
+                dc && dc->getTypeAsWritten()->isReferenceType())
+                return true;
+            if (const auto* call = dyn_cast<CallExpr>(expr)) {
+                if (call->isUnevaluatedBuiltinCall(gate.context)) return false;
+                if (potentially_throwing_call(call)) return true;
+            } else if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+                if (potentially_throwing_constructor(ctor)) return true;
+            } else if (const auto* alloc = dyn_cast<CXXNewExpr>(expr)) {
+                if (potentially_throwing_new(alloc)) return true;
+            } else if (const auto* del = dyn_cast<CXXDeleteExpr>(expr)) {
+                if (potentially_throwing_delete(del)) return true;
+            } else if (const auto* ti = dyn_cast<CXXTypeidExpr>(expr);
+                       ti && !ti->isTypeOperand() && ti->isPotentiallyEvaluated()) {
+                if (potentially_throwing_typeid(ti)) return true;
+            } else if (const auto* bind = dyn_cast<CXXBindTemporaryExpr>(expr)) {
+                if (const auto* dtor = bind->getTemporary()->getDestructor();
+                    dtor && !is_nonthrowing_spec(dtor->getExceptionSpecType()))
+                    return true;
+            } else if (const auto* default_arg = dyn_cast<CXXDefaultArgExpr>(expr)) {
+                return expr_may_throw(default_arg->getExpr(), depth + 1);
+            } else if (const auto* default_init = dyn_cast<CXXDefaultInitExpr>(expr)) {
+                return expr_may_throw(default_init->getExpr(), depth + 1);
+            }
+            for (const auto* child : expr->children())
+                if (const auto* child_expr = dyn_cast_or_null<Expr>(child);
+                    child_expr && expr_may_throw(child_expr, depth + 1))
+                    return true;
+            return false;
+        }
+
+        TailEhKind tail_eh_kind(const CFGBlock* block) const {
+            if (block->succ_size() <= 1 || block->getTerminator().isValid() || block->empty())
+                return TailEhKind::None;
+            auto item = block->back().getAs<CFGStmt>();
+            if (!item) return TailEhKind::None;
+            const auto* expr = dyn_cast<Expr>(item->getStmt());
+            if (!expr) return TailEhKind::None;
             expr = expr->IgnoreParenImpCasts();
             if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr))
                 expr = cleanups->getSubExpr()->IgnoreParenImpCasts();
-            return isa<CallExpr, CXXConstructExpr>(expr);
+            if (isa<CallExpr, CXXConstructExpr>(expr)) {
+                if (const auto* call = dyn_cast<CallExpr>(expr);
+                    call && potentially_throwing_call(call))
+                    return TailEhKind::PotentiallyThrowing;
+                if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr);
+                    ctor && potentially_throwing_constructor(ctor))
+                    return TailEhKind::PotentiallyThrowing;
+                for (const auto* child : expr->children())
+                    if (const auto* child_expr = dyn_cast_or_null<Expr>(child);
+                        child_expr && expr_may_throw(child_expr))
+                        return TailEhKind::PotentiallyThrowing;
+                return TailEhKind::NonThrowing;
+            }
+            return TailEhKind::None;
         }
 
         void run() {
@@ -450,9 +546,11 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                 auto* block = work.front();
                 work.pop_front();
                 auto out = incoming.at(block);
-                const bool call_eh = has_call_eh_edge(block);
+                const TailEhKind tail_kind = tail_eh_kind(block);
+                const bool nonthrowing_eh_tail = tail_kind == TailEhKind::NonThrowing;
+                const bool throwing_eh_tail = tail_kind == TailEhKind::PotentiallyThrowing;
                 State pre_eh(record.fields.size());
-                transfer(block, out, false, call_eh ? &pre_eh : nullptr);
+                transfer(block, out, false, throwing_eh_tail ? &pre_eh : nullptr);
                 const auto* branch = dyn_cast_or_null<IfStmt>(block->getTerminatorStmt());
                 bool inverted = false;
                 const bool known = flag && branch && block->succ_size() == 2 &&
@@ -462,18 +560,20 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                     const unsigned index = successor++;
                     const bool first = index == 0;
                     if (known && first != (choice != inverted)) continue;
+                    // Prune unreachable exceptional edges from nonthrowing tail calls.
+                    if (nonthrowing_eh_tail && index > 0) continue;
                     const auto* next = edge.getReachableBlock();
                     if (!next) continue;
                     // Skip exceptional exits to EXIT (throws, noreturn, and call EH edges)
                     // because abnormal termination does not publish the acquired slot.
                     if (next == &graph.getExit() &&
-                        (block->hasNoReturnElement() || (call_eh && index > 0) ||
+                        (block->hasNoReturnElement() || (throwing_eh_tail && index > 0) ||
                          (!block->empty() && block->back().getAs<CFGStmt>() &&
                           isa<CXXThrowExpr>(block->back().castAs<CFGStmt>().getStmt()))))
                         continue;
                     // Exceptional edges from the final call must not observe that call's
                     // postconditions, while preserving effects from earlier statements.
-                    const State& propagated = (call_eh && index > 0) ? pre_eh : out;
+                    const State& propagated = (throwing_eh_tail && index > 0) ? pre_eh : out;
                     auto [it, fresh] = incoming.try_emplace(next, propagated);
                     if (!fresh) {
                         auto joined = it->second;

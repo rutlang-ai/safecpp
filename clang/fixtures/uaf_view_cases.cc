@@ -674,6 +674,17 @@ char tracked_string_reference_snapshot(Store& a, Store& b) {
 struct TrackedRecordReference {
     Slice& value;
 };
+struct TrackedCustomCopy {
+    const char* data;
+    explicit TrackedCustomCopy(const char* value) : data(value) {}
+    TrackedCustomCopy(const TrackedCustomCopy& other) : data("safe") { (void)other; }
+};
+char tracked_custom_copy_does_not_propagate(Store& a) {
+    TrackedCustomCopy first{a.data()};
+    TrackedCustomCopy second = first;
+    a.reset();
+    return *second.data;
+}
 char tracked_ancestor_reference_snapshot(Store& a) {
     Slice source{a.data(), 1};
     TrackedRecordReference record{source};
@@ -772,6 +783,15 @@ char tracked_conditional_local_record_weak_write(Store& a, Store& b, bool flag) 
     b.reset();
     // expected-warning@+1 {{after owning lease/slot}}
     return *first.data;
+}
+char tracked_conditional_pointer_field_alias(Store& a, Store& b, Store& c, bool flag) {
+    Slice first{a.data(), 1}, second{b.data(), 2};
+    const char*& pointer = flag ? first.data : second.data;
+    first.data = c.data();
+    second.data = c.data();
+    c.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *pointer;
 }
 int tracked_conditional_reference_size(Store& a, Store& b, bool flag) {
     Slice x{a.data(), 1}, y{b.data(), 2};

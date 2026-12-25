@@ -187,7 +187,9 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
         return recurse(binary->getRHS());
     if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
         if (!ctor->getNumArgs()) return {};
-        if (is_std_view(ctor->getType()) || ctor->getConstructor()->isCopyOrMoveConstructor())
+        if (is_std_view(ctor->getType()) ||
+            (ctor->getConstructor()->isDefaulted() &&
+             ctor->getConstructor()->isCopyOrMoveConstructor()))
             return recurse(ctor->getArg(0));
         return {};
     }

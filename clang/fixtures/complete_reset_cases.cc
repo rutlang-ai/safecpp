@@ -538,6 +538,123 @@ struct SAFECPP_REUSABLE CatchAndLocalFlow {
         value = sz;
         return true;
     }
+
+    struct Saved {
+        int v = 0;
+    };
+
+    struct SmallIntArray {
+        int data[2]{};
+        int& operator[](int i) { return data[i]; }
+        int operator[](int i) const { return data[i]; }
+    };
+
+    SAFECPP_ACQUIRE bool local_subobject_clean() {
+        retire_res();
+        int fresh[1]{};
+        fresh[0] = 7;
+        value = fresh[0];
+
+        Saved saved{value};
+        saved = Saved{7};
+        value = saved.v;
+
+        int after_reset[1]{};
+        after_reset[0] = value;
+        value = after_reset[0];
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_array_saved_stale() {
+        retire_res();
+        int saved[1]{};
+        saved[0] = value;
+        value = saved[0];
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_array_weak_update_keeps_stale() {
+        retire_res();
+        int saved[2]{};
+        saved[0] = value;
+        saved[1] = 0;
+        value = saved[0];
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_2d_array_saved_stale() {
+        retire_res();
+        int saved[1][1]{};
+        saved[0][0] = value;
+        value = saved[0][0];
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_member_saved_stale() {
+        retire_res();
+        Saved s{};
+        s.v = value;
+        value = s.v;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_brace_init_saved_stale() {
+        retire_res();
+        Saved s{value};
+        value = s.v;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_array_brace_init_saved_stale() {
+        retire_res();
+        int saved[1]{value};
+        value = saved[0];
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_struct_copy_saved_stale() {
+        retire_res();
+        Saved s1{};
+        s1.v = value;
+        Saved s2{};
+        s2 = s1;
+        value = s2.v;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_struct_array_member_saved_stale() {
+        retire_res();
+        Saved arr[1]{};
+        arr[0].v = value;
+        value = arr[0].v;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_custom_subscript_saved_stale() {
+        retire_res();
+        SmallIntArray arr{};
+        arr[0] = value;
+        value = arr[0];
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_array_compound_assign_stale() {
+        retire_res();
+        int saved[1]{};
+        saved[0] += value;
+        value = saved[0];
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
 };
 
 int reset_throwing_arg();

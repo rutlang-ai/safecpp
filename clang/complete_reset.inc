@@ -273,8 +273,48 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
             return v;
         }
 
+        const VarDecl* local_write_target(const Expr* expr, bool& is_weak) const {
+            is_weak = false;
+            if (!expr) return nullptr;
+            if (const auto* direct = value_local(expr)) return direct;
+            const Expr* cur = expr->IgnoreParenImpCasts();
+            bool saw_subobject = false;
+            for (unsigned depth = 0; cur && depth < 16; ++depth) {
+                if (const auto* sub = dyn_cast<ArraySubscriptExpr>(cur)) {
+                    saw_subobject = true;
+                    cur = sub->getBase()->IgnoreParenImpCasts();
+                    continue;
+                }
+                if (const auto* op = dyn_cast<CXXOperatorCallExpr>(cur);
+                    op && op->getOperator() == OO_Subscript && op->getNumArgs() >= 1) {
+                    saw_subobject = true;
+                    cur = op->getArg(0)->IgnoreParenImpCasts();
+                    continue;
+                }
+                if (const auto* mem = dyn_cast<MemberExpr>(cur); mem && !mem->isArrow()) {
+                    saw_subobject = true;
+                    cur = mem->getBase()->IgnoreParenImpCasts();
+                    continue;
+                }
+                break;
+            }
+            if (!saw_subobject) return nullptr;
+            if (const auto* base = value_local(cur)) {
+                is_weak = true;
+                return base;
+            }
+            return nullptr;
+        }
+
         bool stale(const Stmt* stmt, const State& state) const {
             if (!stmt || isa<UnaryExprOrTypeTraitExpr>(stmt)) return false;
+            if (const auto* list = dyn_cast<InitListExpr>(stmt)) {
+                const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+                const InitListExpr* target = sem ? sem : list;
+                for (const Expr* init : target->inits())
+                    if (stale(init, state)) return true;
+                return false;
+            }
             if (const auto* expr = dyn_cast<Expr>(stmt);
                 expr && isa<MemberExpr, DeclRefExpr>(expr)) {
                 const auto* f = member(expr);
@@ -305,11 +345,12 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                    bool diagnose) {
             const auto* f = member(dst);
             if (!f) {
-                if (const auto* v = value_local(dst); v && rhs) {
+                bool is_weak = false;
+                if (const auto* v = local_write_target(dst, is_weak); v && rhs) {
                     const bool rhs_stale = stale(rhs, state);
                     if (rhs_stale || (compound && state.stale_locals.count(v) != 0))
                         state.stale_locals.insert(v);
-                    else
+                    else if (!is_weak)
                         state.stale_locals.erase(v);
                 }
                 return;
@@ -347,6 +388,11 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                 if (diagnose)
                     gate.report(call->getSourceRange(),
                                 "whole-object overwrite bypasses field policies");
+                return;
+            }
+            if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
+                op && op->getOperator() == OO_Equal && op->getNumArgs() == 2) {
+                store(op->getArg(0), op->getArg(1), false, false, state, diagnose);
                 return;
             }
             if (method(target)) {

@@ -142,10 +142,13 @@ protected:
 struct OuterProtBaseIL : private ProtectedBaseOK {};
 
 // Opaque C callback void* context casts must NOT trigger false positives.
-NonTrivialOwner* good_c_callback_void_ctx(void* user_ctx) {
+NonTrivialOwner* good_c_callback_void_ctx(void* user_ctx, const void* cuser_ctx) {
     auto* a = reinterpret_cast<NonTrivialOwner*>(user_ctx);
     auto* b = (NonTrivialOwner*)user_ctx;
-    return a ? a : b;
+    auto* c = static_cast<NonTrivialOwner*>(user_ctx);
+    const auto* d = static_cast<const NonTrivialOwner*>(cuser_ctx);
+    (void)d;
+    return a ? a : (b ? b : c);
 }
 
 void good_implicit_lifetime_casts() {
@@ -246,14 +249,21 @@ void good_trivial_byte_ops(BufferHolder& holder) {
 
     alignas(TrivialHeader) safecpp::u8 aligned_buf[sizeof(TrivialHeader)]{};
     auto* p = reinterpret_cast<TrivialHeader*>(aligned_buf);
+    auto* p_static = static_cast<TrivialHeader*>(static_cast<void*>(aligned_buf));
+    auto* typed_via_void = static_cast<TrivialHeader*>(static_cast<void*>(&a));
     (void)p;
+    (void)p_static;
+    (void)typed_via_void;
 
     // Aligned offset inside an aligned byte buffer is accepted.
     alignas(8) std::byte std_bytes[24]{};
     auto* at_zero = reinterpret_cast<AlignedHeader*>(std_bytes);
     auto* at_eight = reinterpret_cast<AlignedHeader*>(std_bytes + 8);
+    const auto* cat_eight =
+        static_cast<const AlignedHeader*>(static_cast<const void*>(std_bytes + 8));
     (void)at_zero;
     (void)at_eight;
+    (void)cat_eight;
 
     auto* holder_hdr = reinterpret_cast<AlignedHeader*>(holder.aligned);
     (void)holder_hdr;
@@ -330,17 +340,30 @@ void bad_raw_storage_casts(BufferHolder& holder) {
     // expected-warning@+1 {{[lifetime] raw storage cast to non-implicit-lifetime type}}
     auto* owner_via_void = reinterpret_cast<NonTrivialOwner*>(static_cast<void*>(raw_owner));
     (void)owner_via_void;
+    // expected-warning@+1 {{[lifetime] raw storage cast to non-implicit-lifetime type}}
+    auto* owner_static_void = static_cast<NonTrivialOwner*>(static_cast<void*>(raw_owner));
+    (void)owner_static_void;
+    // expected-warning@+2 {{[lifetime] raw storage cast to non-implicit-lifetime type}}
+    const auto* cowner_static_void =
+        static_cast<const NonTrivialOwner*>(static_cast<const void*>(raw_owner));
+    (void)cowner_static_void;
 
     unsigned char unaligned[sizeof(TrivialHeader)]{};
     // expected-warning@+1 {{[lifetime] raw storage cast from under-aligned storage to}}
     auto* hdr = reinterpret_cast<TrivialHeader*>(unaligned);
     (void)hdr;
+    // expected-warning@+1 {{[lifetime] raw storage cast from under-aligned storage to}}
+    auto* hdr_static_void = static_cast<TrivialHeader*>(static_cast<void*>(unaligned));
+    (void)hdr_static_void;
 
     // Unaligned constant offset inside an aligned buffer.
     alignas(8) unsigned char aligned_big[32]{};
     // expected-warning@+1 {{[lifetime] raw storage cast from under-aligned storage to}}
     auto* misaligned_off = reinterpret_cast<AlignedHeader*>(aligned_big + 1);
     (void)misaligned_off;
+    // expected-warning@+1 {{[lifetime] raw storage cast from under-aligned storage to}}
+    auto* misaligned_static_off = static_cast<AlignedHeader*>(static_cast<void*>(aligned_big + 1));
+    (void)misaligned_static_off;
     // expected-warning@+1 {{[lifetime] raw storage cast from under-aligned storage to}}
     auto* misaligned_sub = reinterpret_cast<AlignedHeader*>(&aligned_big[2]);
     (void)misaligned_sub;
@@ -349,16 +372,29 @@ void bad_raw_storage_casts(BufferHolder& holder) {
     // expected-warning@+1 {{[lifetime] raw storage cast from undersized storage to}}
     auto* tail_too_small = reinterpret_cast<AlignedHeader*>(aligned_big + 24);
     (void)tail_too_small;
+    // expected-warning@+1 {{[lifetime] raw storage cast from undersized storage to}}
+    auto* tail_static_small = static_cast<AlignedHeader*>(static_cast<void*>(aligned_big + 24));
+    (void)tail_static_small;
 
     alignas(TrivialHeader) unsigned char undersized[sizeof(TrivialHeader) - 1]{};
     // expected-warning@+1 {{[lifetime] raw storage cast from undersized storage to}}
     auto* small_hdr = (TrivialHeader*)undersized;
     (void)small_hdr;
+    // expected-warning@+1 {{[lifetime] raw storage cast from undersized storage to}}
+    auto* small_static_hdr = static_cast<TrivialHeader*>(static_cast<void*>(undersized));
+    (void)small_static_hdr;
+    // expected-warning@+2 {{[lifetime] raw storage cast from undersized storage to}}
+    const auto* csmall_static_hdr =
+        static_cast<const TrivialHeader*>(static_cast<const void*>(undersized));
+    (void)csmall_static_hdr;
 
     // Member byte array undersized.
     // expected-warning@+1 {{[lifetime] raw storage cast from undersized storage to}}
     auto* member_small = reinterpret_cast<TrivialHeader*>(holder.small);
     (void)member_small;
+    // expected-warning@+1 {{[lifetime] raw storage cast from undersized storage to}}
+    auto* member_static_small = static_cast<TrivialHeader*>(static_cast<void*>(holder.small));
+    (void)member_static_small;
 }
 
 }  // namespace lifetime_cases

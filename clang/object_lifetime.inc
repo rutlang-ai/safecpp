@@ -571,6 +571,11 @@ public:
         return true;
     }
 
+    bool VisitCXXStaticCastExpr(const CXXStaticCastExpr* cast) {
+        if (in_scope(cast->getExprLoc())) check_raw_storage_cast(cast);
+        return true;
+    }
+
     bool VisitCStyleCastExpr(const CStyleCastExpr* cast) {
         if (in_scope(cast->getExprLoc())) check_raw_storage_cast(cast);
         return true;

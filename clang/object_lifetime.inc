@@ -109,23 +109,233 @@ class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> 
         return {};
     }
 
+    static bool checked_add_i64(int64_t a, int64_t b, int64_t& out) {
+        if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return false;
+        out = a + b;
+        return true;
+    }
+
+    bool eval_nonneg_u64(const Expr* expr, uint64_t& out) const {
+        if (!expr) return false;
+        auto val = expr->getIntegerConstantExpr(context);
+        if (!val || val->isNegative() || val->getActiveBits() > 64) return false;
+        out = val->getZExtValue();
+        return true;
+    }
+
+    bool eval_signed_i64(const Expr* expr, int64_t& out) const {
+        if (!expr) return false;
+        auto val = expr->getIntegerConstantExpr(context);
+        if (!val) return false;
+        if (val->isNegative()) {
+            if (!val->isSignedIntN(64)) return false;
+            out = val->getSExtValue();
+            return true;
+        }
+        if (val->getActiveBits() > 63) return false;
+        out = static_cast<int64_t>(val->getZExtValue());
+        return true;
+    }
+
+    // Resolve a constant-array object with optional element subscript (`&arr[k]`)
+    // and constant element pointer addition (`arr + k`, `k + arr`, `&arr[0] + k`).
+    // Deliberately uses IgnoreParenImpCasts rather than unwrap_to_pre_void_ptr so
+    // explicit byte-pointer casts like `(char*)int_arr + k` are never misread as
+    // element-scaled offsets. Returns false for raw pointers, nested subscripts
+    // (e.g., `&m[0][0]`), dynamic indices, negative offsets, or indices > N.
+    bool resolve_constant_array_slice(const Expr* expr, uint64_t& elem_bytes, uint64_t& elem_count,
+                                      uint64_t& offset_elems, unsigned depth = 0) const {
+        if (!expr || depth > 32) return false;
+        expr = expr->IgnoreParenImpCasts();
+
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr); bin && bin->getOpcode() == BO_Add) {
+            uint64_t k = 0;
+            if (eval_nonneg_u64(bin->getRHS(), k) &&
+                resolve_constant_array_slice(bin->getLHS(), elem_bytes, elem_count, offset_elems,
+                                             depth + 1)) {
+                if (offset_elems > elem_count || k > elem_count - offset_elems) return false;
+                offset_elems += k;
+                return true;
+            }
+            if (eval_nonneg_u64(bin->getLHS(), k) &&
+                resolve_constant_array_slice(bin->getRHS(), elem_bytes, elem_count, offset_elems,
+                                             depth + 1)) {
+                if (offset_elems > elem_count || k > elem_count - offset_elems) return false;
+                offset_elems += k;
+                return true;
+            }
+            return false;
+        }
+
+        if (const auto* op = dyn_cast<UnaryOperator>(expr); op && op->getOpcode() == UO_AddrOf) {
+            const Expr* sub = op->getSubExpr()->IgnoreParens();
+            const auto* arr_sub = dyn_cast<ArraySubscriptExpr>(sub);
+            if (!arr_sub) return false;
+            const Expr* base = arr_sub->getBase()->IgnoreParenImpCasts();
+            if (isa<ArraySubscriptExpr>(base)) return false;
+            uint64_t idx = 0;
+            if (!eval_nonneg_u64(arr_sub->getIdx(), idx)) return false;
+            if (!resolve_constant_array_slice(base, elem_bytes, elem_count, offset_elems,
+                                              depth + 1))
+                return false;
+            if (offset_elems > elem_count || idx > elem_count - offset_elems) return false;
+            offset_elems += idx;
+            return true;
+        }
+
+        QualType t = expr->getType().getCanonicalType();
+        if (const auto* cat = context.getAsConstantArrayType(t)) {
+            if (cat->isDependentType()) return false;
+            QualType elem = cat->getElementType();
+            if (elem->isDependentType() || elem->isIncompleteType() || elem->isVoidType())
+                return false;
+            if (cat->getSize().getActiveBits() > 64) return false;
+            const int64_t qty = context.getTypeSizeInChars(elem).getQuantity();
+            if (qty < 0) return false;
+            elem_bytes = static_cast<uint64_t>(qty);
+            elem_count = cat->getSize().getZExtValue();
+            offset_elems = 0;
+            return true;
+        }
+        return false;
+    }
+
     bool known_storage_size(const Expr* expr, uint64_t& bytes) const {
         const Expr* inner = unwrap_to_pre_void_ptr(expr);
         if (!inner) return false;
-        QualType t = inner->getType().getCanonicalType();
-        if (t->isConstantArrayType()) {
-            if (t->isDependentType()) return false;
-            bytes = context.getTypeSizeInChars(t).getQuantity();
+        uint64_t elem_bytes = 0;
+        uint64_t elem_count = 0;
+        uint64_t offset_elems = 0;
+        if (resolve_constant_array_slice(inner, elem_bytes, elem_count, offset_elems)) {
+            if (offset_elems > elem_count) return false;
+            const uint64_t remaining = elem_count - offset_elems;
+            if (elem_bytes > 0 && remaining > UINT64_MAX / elem_bytes) return false;
+            bytes = remaining * elem_bytes;
             return true;
         }
         if (const auto* op = dyn_cast<UnaryOperator>(inner); op && op->getOpcode() == UO_AddrOf) {
-            QualType sub = op->getSubExpr()->getType().getCanonicalType();
+            const Expr* sub_expr = op->getSubExpr()->IgnoreParens();
+            // Do not fall back to sizeof(elem) for unresolved array subscripts
+            // (e.g., `&p[0]`, `&m[0][0]`, `&arr[dynamic]`, or out-of-range indices).
+            if (isa<ArraySubscriptExpr>(sub_expr)) return false;
+            QualType sub = sub_expr->getType().getCanonicalType();
             if (!sub->isDependentType() && !sub->isIncompleteType() && !sub->isVoidType()) {
-                bytes = context.getTypeSizeInChars(sub).getQuantity();
+                const int64_t qty = context.getTypeSizeInChars(sub).getQuantity();
+                if (qty < 0) return false;
+                bytes = static_cast<uint64_t>(qty);
                 return true;
             }
         }
         return false;
+    }
+
+    bool implicit_default_ctor_not_deleted(const CXXRecordDecl* rd, unsigned depth = 0) const {
+        if (!rd || !rd->hasDefinition() || depth > 32) return false;
+        for (const auto* field : rd->fields()) {
+            QualType ft = field->getType().getCanonicalType();
+            if (ft->isReferenceType()) return false;
+            QualType base = context.getBaseElementType(ft);
+            if (base.isConstQualified()) return false;
+            if (const auto* frd = base->getAsCXXRecordDecl()) {
+                if (!frd->hasDefinition()) return false;
+                if (frd->hasDefaultConstructor() && !frd->hasTrivialDefaultConstructor())
+                    return false;
+                bool has_non_deleted_default = false;
+                bool saw_default = false;
+                for (const auto* ctor : frd->ctors()) {
+                    if (!ctor->isDefaultConstructor()) continue;
+                    saw_default = true;
+                    if (!ctor->isDeleted() && !ctor->isIneligibleOrNotSelected() &&
+                        ctor->getAccess() == AS_public) {
+                        has_non_deleted_default = true;
+                        break;
+                    }
+                }
+                if (saw_default && !has_non_deleted_default) return false;
+                if (!saw_default && (!frd->needsImplicitDefaultConstructor() ||
+                                     !implicit_default_ctor_not_deleted(frd, depth + 1)))
+                    return false;
+            }
+        }
+        for (const auto& base_spec : rd->bases()) {
+            const auto* brd = base_spec.getType()->getAsCXXRecordDecl();
+            if (!brd || !brd->hasDefinition()) return false;
+            bool saw_default = false;
+            bool has_non_deleted_default = false;
+            for (const auto* ctor : brd->ctors()) {
+                if (!ctor->isDefaultConstructor()) continue;
+                saw_default = true;
+                if (!ctor->isDeleted() && !ctor->isIneligibleOrNotSelected() &&
+                    ctor->getAccess() != AS_private) {
+                    has_non_deleted_default = true;
+                    break;
+                }
+            }
+            if (saw_default && !has_non_deleted_default) return false;
+            if (!saw_default && (!brd->needsImplicitDefaultConstructor() ||
+                                 !implicit_default_ctor_not_deleted(brd, depth + 1)))
+                return false;
+        }
+        return true;
+    }
+
+    bool has_trivial_eligible_ctor(const CXXRecordDecl* rd) const {
+        bool has_declared_default = false;
+        bool has_declared_copy = false;
+        bool has_declared_move = false;
+        for (const auto* ctor : rd->ctors()) {
+            const bool is_def = ctor->isDefaultConstructor();
+            const bool is_copy = ctor->isCopyConstructor();
+            const bool is_move = ctor->isMoveConstructor();
+            has_declared_default |= is_def;
+            has_declared_copy |= is_copy;
+            has_declared_move |= is_move;
+            if ((is_def || is_copy || is_move) && ctor->isTrivial() && !ctor->isDeleted() &&
+                !ctor->isUserProvided() && !ctor->isIneligibleOrNotSelected()) {
+                return true;
+            }
+        }
+        // Account for implicitly-declared special constructors not yet materialized
+        // in ctors(). Guard overload-resolution queries to avoid Clang assertions.
+        if (!has_declared_default && rd->needsImplicitDefaultConstructor() &&
+            rd->hasTrivialDefaultConstructor() && implicit_default_ctor_not_deleted(rd))
+            return true;
+        if (!has_declared_copy && rd->needsImplicitCopyConstructor() &&
+            rd->hasTrivialCopyConstructor() && !rd->needsOverloadResolutionForCopyConstructor() &&
+            rd->hasSimpleCopyConstructor())
+            return true;
+        if (!has_declared_move && rd->needsImplicitMoveConstructor() &&
+            rd->hasTrivialMoveConstructor() && !rd->needsOverloadResolutionForMoveConstructor() &&
+            rd->hasSimpleMoveConstructor())
+            return true;
+        return false;
+    }
+
+    bool is_implicit_lifetime_type(QualType type) const {
+        type = type.getCanonicalType().getUnqualifiedType();
+        if (type.isNull() || type->isDependentType() || type->isIncompleteType()) return false;
+        if (type->isScalarType()) return true;
+        if (const auto* arr = context.getAsArrayType(type)) {
+            return arr->isConstantArrayType() && is_implicit_lifetime_type(arr->getElementType());
+        }
+        const auto* rd = type->getAsCXXRecordDecl();
+        if (!rd || !rd->hasDefinition()) return false;
+
+        const CXXDestructorDecl* dtor = rd->getDestructor();
+        // C++23 [class.prop]/14: an aggregate whose destructor is not user-provided
+        // (implicit, defaulted, or deleted) is an implicit-lifetime class.
+        if (rd->isAggregate() && (!dtor || !dtor->isUserProvided())) return true;
+
+        // Otherwise require a trivial, non-deleted destructor and at least one
+        // trivial eligible constructor.
+        if (!rd->hasTrivialDestructor()) return false;
+        if (dtor) {
+            if (dtor->isDeleted() || dtor->isUserProvided()) return false;
+        } else if (rd->needsOverloadResolutionForDestructor() ||
+                   rd->defaultedDestructorIsDeleted()) {
+            return false;
+        }
+        return has_trivial_eligible_ctor(rd);
     }
 
     static bool is_nontrivial_or_polymorphic(const ASTContext& ctx, QualType type,
@@ -155,19 +365,22 @@ class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> 
             const Expr* lhs = bin->getLHS()->IgnoreParenImpCasts();
             const Expr* rhs = bin->getRHS()->IgnoreParenImpCasts();
             if (bin->getOpcode() == BO_Add) {
-                if (auto val = rhs->getIntegerConstantExpr(context);
-                    val && val->isSignedIntN(63)) {
+                int64_t delta = 0;
+                if (eval_signed_i64(rhs, delta)) {
                     int64_t base_off = 0;
+                    int64_t total_off = 0;
                     if (const auto* decl = direct_storage_decl(lhs, base_off)) {
-                        byte_offset = base_off + val->getSExtValue();
+                        if (!checked_add_i64(base_off, delta, total_off)) return nullptr;
+                        byte_offset = total_off;
                         return decl;
                     }
                 }
-                if (auto val = lhs->getIntegerConstantExpr(context);
-                    val && val->isSignedIntN(63)) {
+                if (eval_signed_i64(lhs, delta)) {
                     int64_t base_off = 0;
+                    int64_t total_off = 0;
                     if (const auto* decl = direct_storage_decl(rhs, base_off)) {
-                        byte_offset = base_off + val->getSExtValue();
+                        if (!checked_add_i64(base_off, delta, total_off)) return nullptr;
+                        byte_offset = total_off;
                         return decl;
                     }
                 }
@@ -178,14 +391,12 @@ class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> 
         if (const auto* op = dyn_cast<UnaryOperator>(expr); op && op->getOpcode() == UO_AddrOf)
             expr = op->getSubExpr()->IgnoreParens();
         if (const auto* arr = dyn_cast<ArraySubscriptExpr>(expr)) {
-            if (const auto* idx = arr->getIdx()) {
-                if (auto val = idx->getIntegerConstantExpr(context);
-                    val && val->isSignedIntN(63)) {
-                    byte_offset = val->getSExtValue();
-                    expr = arr->getBase()->IgnoreParenImpCasts();
-                } else {
-                    return nullptr;
-                }
+            int64_t idx = 0;
+            if (eval_signed_i64(arr->getIdx(), idx)) {
+                byte_offset = idx;
+                expr = arr->getBase()->IgnoreParenImpCasts();
+            } else {
+                return nullptr;
             }
         }
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr))
@@ -258,11 +469,7 @@ class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> 
                 : src_ptr_type->getAsArrayTypeUnsafe()->getElementType();
         if (!is_strict_byte_type(src_pointee)) return;
 
-        const bool is_implicit_lifetime =
-            target.isTriviallyCopyableType(context) &&
-            (!target->getAsCXXRecordDecl() ||
-             !target->getAsCXXRecordDecl()->hasDefinition() ||
-             target->getAsCXXRecordDecl()->hasTrivialDestructor());
+        const bool is_implicit_lifetime = is_implicit_lifetime_type(target);
 
         if (!is_implicit_lifetime) {
             report(cast->getSourceRange(),

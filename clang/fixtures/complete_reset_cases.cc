@@ -294,4 +294,85 @@ void instantiate_templated_slot(TemplatedSlot<int>& s) {
     (void)s.ok(7);
     (void)s.bad();
 }
+
+struct SAFECPP_REUSABLE CompoundAssign {
+    SAFECPP_RESET_FIELD int value;
+    SAFECPP_RESET_FIELD int limit;
+    SAFECPP_PRESERVE int preserved_field;
+    SAFECPP_GENERATION unsigned generation;
+
+    SAFECPP_ACQUIRE bool stale_rhs_add_assign() {
+        value = 0;
+        value += limit;
+        limit = 0;
+        ++generation;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool stale_rhs_bit_or_assign() {
+        value = 0;
+        value |= limit;
+        limit = 0;
+        ++generation;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool stale_rhs_shift_assign() {
+        value = 0;
+        value <<= limit;
+        limit = 0;
+        ++generation;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool stale_dst_add_assign() {
+        value += 1;
+        limit = 0;
+        ++generation;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool stale_xor_self() {
+        value ^= value;
+        limit = 0;
+        ++generation;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool reset_add_constant() {
+        value = 0;
+        value += 1;
+        limit = 0;
+        ++generation;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool reset_add_reset_limit() {
+        limit = 0;
+        value = 0;
+        value += limit;
+        ++generation;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool reset_add_preserved() {
+        value = 0;
+        value += preserved_field;
+        limit = 0;
+        ++generation;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool generation_add_assign_one() {
+        value = 0;
+        limit = 0;
+        generation += 1;
+        return true;
+    }
+};
 }  // namespace reset_cases

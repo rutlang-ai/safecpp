@@ -275,7 +275,8 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
             }
         }
 
-        void store(const Expr* dst, const Expr* rhs, bool increment, State& state, bool diagnose) {
+        void store(const Expr* dst, const Expr* rhs, bool compound, bool increment, State& state,
+                   bool diagnose) {
             const auto* f = member(dst);
             if (!f) return;
             const auto bit = record.indices.lookup(f->decl);
@@ -296,7 +297,7 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                         gate.report(dst->getSourceRange(), "generation requires an increment");
                 }
             } else if (matches(f, Policy::Reset) && rhs) {
-                if (stale(rhs, state))
+                if ((compound && stale(dst, state)) || stale(rhs, state))
                     state.reset(bit);
                 else
                     state.set(bit);
@@ -340,11 +341,11 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                         auto value = op->getRHS()->getIntegerConstantExpr(gate.context);
                         increment = value && *value == 1;
                     }
-                    store(op->getLHS(), op->getOpcode() == BO_Assign ? op->getRHS() : nullptr,
-                          increment, state, diagnose);
+                    store(op->getLHS(), op->getRHS(), op->isCompoundAssignmentOp(), increment, state,
+                          diagnose);
                 } else if (const auto* op = dyn_cast<UnaryOperator>(stmt);
                            op && op->isIncrementDecrementOp()) {
-                    store(op->getSubExpr(), nullptr, op->isIncrementOp(), state, diagnose);
+                    store(op->getSubExpr(), nullptr, false, op->isIncrementOp(), state, diagnose);
                 } else if (const auto* call = dyn_cast<CallExpr>(stmt)) {
                     apply(call, state, diagnose);
                 } else if (const auto* ret = dyn_cast<ReturnStmt>(stmt);

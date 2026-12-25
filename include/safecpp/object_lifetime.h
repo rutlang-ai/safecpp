@@ -31,11 +31,59 @@ inline constexpr bool is_void_v =
     __is_same(T, const volatile void);
 
 template <typename T>
+inline constexpr bool is_array_v = false;
+template <typename T, size_t N>
+inline constexpr bool is_array_v<T[N]> = true;
+template <typename T>
+inline constexpr bool is_array_v<T[]> = true;
+
+template <typename T>
 inline constexpr bool is_trivially_destructible_v =
-#if defined(__clang__)
+#if defined(__has_builtin) && __has_builtin(__is_trivially_destructible)
+    __is_trivially_destructible(T);
+#elif defined(__clang__)
     __is_trivially_destructible(T);
 #else
     __has_trivial_destructor(T);
+#endif
+
+// Freestanding fallback for compilers without __builtin_is_implicit_lifetime
+// (e.g., GCC 14 / Clang 22). Approximates C++23 [basic.types.general]/9 and
+// [class.prop]/14 conservatively without requiring the C++ standard library:
+// - scalars (non-void, non-reference, non-array, non-class, non-union, non-function)
+// - bounded arrays recursively by element type
+// - aggregates with a trivial, non-deleted destructor (conservative when no
+//   builtin exists to distinguish deleted vs user-provided destructors)
+// - classes/unions with a trivial, non-deleted destructor and at least one
+//   accessible trivial constructor
+template <typename T>
+inline constexpr bool is_scalar_or_enum_v =
+    !is_void_v<T> && !is_reference_v<T> && !is_array_v<T> && !__is_class(T) && !__is_union(T) &&
+    is_const_v<const T>;
+
+template <typename T>
+inline constexpr bool is_implicit_lifetime_fallback_v =
+    is_scalar_or_enum_v<T> ||
+    ((__is_class(T) || __is_union(T)) && is_trivially_destructible_v<T> &&
+     (__is_aggregate(T) || __is_trivially_constructible(T) ||
+      __is_trivially_constructible(T, const T&) || __is_trivially_constructible(T, T&) ||
+      __is_trivially_constructible(T, T&&)));
+
+template <typename T, size_t N>
+inline constexpr bool is_implicit_lifetime_fallback_v<T[N]> = is_implicit_lifetime_fallback_v<T>;
+
+template <typename T>
+inline constexpr bool is_implicit_lifetime_v =
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_is_implicit_lifetime)
+    __builtin_is_implicit_lifetime(T);
+#elif __has_builtin(__is_implicit_lifetime)
+    __is_implicit_lifetime(T);
+#else
+    is_implicit_lifetime_fallback_v<T>;
+#endif
+#else
+    is_implicit_lifetime_fallback_v<T>;
 #endif
 
 }  // namespace detail
@@ -48,8 +96,7 @@ concept TriviallyCopyableObject =
     !detail::is_void_v<T> && __is_trivially_copyable(T) && (sizeof(T) > 0);
 
 template <typename T>
-concept ImplicitLifetimeObject =
-    TriviallyCopyableObject<T> && detail::is_trivially_destructible_v<T>;
+concept ImplicitLifetimeObject = TriviallyCopyableObject<T> && detail::is_implicit_lifetime_v<T>;
 
 template <size_t Align>
 [[nodiscard]] inline bool is_aligned_to(const void* ptr) noexcept {

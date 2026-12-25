@@ -31,6 +31,118 @@ struct TrackedOwner {
     ~TrackedOwner() noexcept { ++(*destroy_count); }
 };
 
+enum class SampleTag : u8 { A = 1, B = 2 };
+
+struct Agg {
+    int x;
+};
+
+struct DefaultedDtorAgg {
+    int x;
+    ~DefaultedDtorAgg() = default;
+};
+
+struct UserDtorAgg {
+    int x;
+    ~UserDtorAgg() {}
+};
+
+struct DelDtorAgg {
+    int x;
+    ~DelDtorAgg() = delete;
+};
+
+struct NonAggCodex {
+    int x;
+    NonAggCodex(int v) : x(v) {}
+    NonAggCodex(const NonAggCodex&) = delete;
+    NonAggCodex(NonAggCodex&&) = delete;
+    NonAggCodex& operator=(const NonAggCodex&) = default;
+};
+
+struct NonAggTrivDefault {
+    int x;
+    NonAggTrivDefault() = default;
+    NonAggTrivDefault(int v) : x(v) {}
+    NonAggTrivDefault(const NonAggTrivDefault&) = delete;
+    NonAggTrivDefault(NonAggTrivDefault&&) = delete;
+};
+
+struct NonAggTrivCopy {
+    int x;
+    NonAggTrivCopy(int v) : x(v) {}
+    NonAggTrivCopy(const NonAggTrivCopy&) = default;
+    NonAggTrivCopy(NonAggTrivCopy&&) = delete;
+};
+
+struct NonAggTrivMove {
+    int x;
+    NonAggTrivMove(int v) : x(v) {}
+    NonAggTrivMove(const NonAggTrivMove&) = delete;
+    NonAggTrivMove(NonAggTrivMove&&) = default;
+};
+
+struct NonAggDelDtor {
+    int x;
+    NonAggDelDtor() = default;
+    ~NonAggDelDtor() = delete;
+};
+
+struct NonAggUserDtor {
+    int x;
+    NonAggUserDtor() = default;
+    ~NonAggUserDtor() {}
+};
+
+struct NonAggUserDefault {
+    int x;
+    NonAggUserDefault() : x(0) {}
+    NonAggUserDefault(const NonAggUserDefault&) = delete;
+    NonAggUserDefault(NonAggUserDefault&&) = delete;
+};
+
+// Verify ImplicitLifetimeObject concept accuracy.
+static_assert(ImplicitLifetimeObject<int>);
+static_assert(ImplicitLifetimeObject<int*>);
+static_assert(ImplicitLifetimeObject<SampleTag>);
+static_assert(ImplicitLifetimeObject<int[4]>);
+static_assert(ImplicitLifetimeObject<Agg>);
+static_assert(ImplicitLifetimeObject<Agg[2]>);
+static_assert(ImplicitLifetimeObject<DefaultedDtorAgg>);
+static_assert(ImplicitLifetimeObject<NonAggTrivDefault>);
+static_assert(ImplicitLifetimeObject<NonAggTrivCopy>);
+static_assert(ImplicitLifetimeObject<NonAggTrivMove>);
+
+static_assert(TriviallyCopyableObject<NonAggCodex>);
+static_assert(!ImplicitLifetimeObject<NonAggCodex>);
+static_assert(!ImplicitLifetimeObject<NonAggDelDtor>);
+static_assert(!ImplicitLifetimeObject<UserDtorAgg>);
+static_assert(!ImplicitLifetimeObject<NonAggUserDtor>);
+static_assert(!ImplicitLifetimeObject<NonAggUserDefault>);
+#if defined(__has_builtin) && __has_builtin(__builtin_is_implicit_lifetime)
+static_assert(detail::is_implicit_lifetime_v<DelDtorAgg>);
+#endif
+
+// Directly exercise the freestanding fallback used on GCC 14 / Clang 22.
+static_assert(detail::is_implicit_lifetime_fallback_v<int>);
+static_assert(detail::is_implicit_lifetime_fallback_v<int*>);
+static_assert(detail::is_implicit_lifetime_fallback_v<SampleTag>);
+static_assert(detail::is_implicit_lifetime_fallback_v<int[4]>);
+static_assert(detail::is_implicit_lifetime_fallback_v<Agg>);
+static_assert(detail::is_implicit_lifetime_fallback_v<Agg[2]>);
+static_assert(detail::is_implicit_lifetime_fallback_v<DefaultedDtorAgg>);
+static_assert(detail::is_implicit_lifetime_fallback_v<NonAggTrivDefault>);
+static_assert(detail::is_implicit_lifetime_fallback_v<NonAggTrivCopy>);
+static_assert(detail::is_implicit_lifetime_fallback_v<NonAggTrivMove>);
+static_assert(!detail::is_implicit_lifetime_fallback_v<NonAggCodex>);
+static_assert(!detail::is_implicit_lifetime_fallback_v<NonAggCodex[2]>);
+static_assert(!detail::is_implicit_lifetime_fallback_v<NonAggDelDtor>);
+static_assert(!detail::is_implicit_lifetime_fallback_v<UserDtorAgg>);
+static_assert(!detail::is_implicit_lifetime_fallback_v<NonAggUserDtor>);
+static_assert(!detail::is_implicit_lifetime_fallback_v<NonAggUserDefault>);
+static_assert(!detail::is_implicit_lifetime_fallback_v<int[]>);
+static_assert(!detail::is_implicit_lifetime_fallback_v<void()>);
+
 void test_byte_load_store() {
     PacketHeader in{0x12345678u, 64u};
     u8 exact[sizeof(PacketHeader)]{};
@@ -72,6 +184,14 @@ void test_start_lifetime_as() {
     const PacketHeader* clive =
         try_start_lifetime_as<PacketHeader>(static_cast<const void*>(buf), sizeof(buf));
     EXPECT(clive != nullptr && clive->length == 128u);
+
+    alignas(NonAggTrivCopy) u8 copy_buf[sizeof(NonAggTrivCopy)]{};
+    auto* copy_live = try_start_lifetime_as<NonAggTrivCopy>(copy_buf, sizeof(copy_buf));
+    EXPECT(copy_live != nullptr);
+
+    alignas(Agg) u8 agg_buf[sizeof(Agg)]{};
+    auto* agg_live = try_start_lifetime_as<Agg>(agg_buf, sizeof(agg_buf));
+    EXPECT(agg_live != nullptr);
 }
 
 void test_typed_slot() {

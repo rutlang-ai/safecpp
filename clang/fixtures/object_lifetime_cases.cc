@@ -35,11 +35,204 @@ struct BufferHolder {
     unsigned char small[4];
 };
 
+struct ArrayHolder {
+    int arr[4];
+    int scalar;
+};
+
+struct Agg {
+    int x;
+};
+
+struct DefaultedDtorAgg {
+    int x;
+    ~DefaultedDtorAgg() = default;
+};
+
+struct UserDtorAgg {
+    int x;
+    ~UserDtorAgg() {}
+};
+
+struct DelDtorAgg {
+    int x;
+    ~DelDtorAgg() = delete;
+};
+
+struct NonAggCodex {
+    int x;
+    NonAggCodex(int v) : x(v) {}
+    NonAggCodex(const NonAggCodex&) = delete;
+    NonAggCodex(NonAggCodex&&) = delete;
+    NonAggCodex& operator=(const NonAggCodex&) = default;
+};
+
+struct NonAggTrivDefault {
+    int x;
+    NonAggTrivDefault() = default;
+    NonAggTrivDefault(int v) : x(v) {}
+    NonAggTrivDefault(const NonAggTrivDefault&) = delete;
+    NonAggTrivDefault(NonAggTrivDefault&&) = delete;
+};
+
+struct NonAggTrivCopy {
+    int x;
+    NonAggTrivCopy(int v) : x(v) {}
+    NonAggTrivCopy(const NonAggTrivCopy&) = default;
+    NonAggTrivCopy(NonAggTrivCopy&&) = delete;
+};
+
+struct NonAggTrivMove {
+    int x;
+    NonAggTrivMove(int v) : x(v) {}
+    NonAggTrivMove(const NonAggTrivMove&) = delete;
+    NonAggTrivMove(NonAggTrivMove&&) = default;
+};
+
+struct NonAggDelDtor {
+    int x;
+    NonAggDelDtor() = default;
+    ~NonAggDelDtor() = delete;
+};
+
+struct NonAggUserDtor {
+    int x;
+    NonAggUserDtor() = default;
+    ~NonAggUserDtor() {}
+};
+
+struct NonAggUserDefault {
+    int x;
+    NonAggUserDefault() : x(0) {}
+    NonAggUserDefault(const NonAggUserDefault&) = delete;
+    NonAggUserDefault(NonAggUserDefault&&) = delete;
+};
+
+template <typename T>
+struct ConstrainedCtor {
+    int x;
+    ConstrainedCtor(int v) : x(v) {}
+    ConstrainedCtor() requires (sizeof(T) > 100) = default;
+    ConstrainedCtor(const ConstrainedCtor&) = delete;
+    ConstrainedCtor(ConstrainedCtor&&) = delete;
+};
+
+struct PrivDefaultNonCopy {
+    int x;
+    PrivDefaultNonCopy(const PrivDefaultNonCopy&) = delete;
+    PrivDefaultNonCopy(PrivDefaultNonCopy&&) = delete;
+private:
+    PrivDefaultNonCopy() = default;
+};
+
+class OuterNotIL {
+    PrivDefaultNonCopy p;
+};
+
+struct OuterBaseNotIL : private PrivDefaultNonCopy {};
+
+struct ProtectedBaseOK {
+    int x;
+    ProtectedBaseOK(const ProtectedBaseOK&) = delete;
+    ProtectedBaseOK(ProtectedBaseOK&&) = delete;
+protected:
+    ProtectedBaseOK() = default;
+};
+
+struct OuterProtBaseIL : private ProtectedBaseOK {};
+
 // Opaque C callback void* context casts must NOT trigger false positives.
 NonTrivialOwner* good_c_callback_void_ctx(void* user_ctx) {
     auto* a = reinterpret_cast<NonTrivialOwner*>(user_ctx);
     auto* b = (NonTrivialOwner*)user_ctx;
     return a ? a : b;
+}
+
+void good_implicit_lifetime_casts() {
+    alignas(16) unsigned char buf[64]{};
+    using AggPair = Agg[2];
+    using IntPair = int[2];
+
+    (void)reinterpret_cast<int*>(buf);
+    (void)reinterpret_cast<IntPair*>(buf);
+    (void)reinterpret_cast<Agg*>(buf);
+    (void)reinterpret_cast<AggPair*>(buf);
+    (void)reinterpret_cast<DefaultedDtorAgg*>(buf);
+    (void)reinterpret_cast<DelDtorAgg*>(buf);
+    (void)reinterpret_cast<NonAggTrivDefault*>(buf);
+    (void)reinterpret_cast<NonAggTrivCopy*>(buf);
+    (void)reinterpret_cast<NonAggTrivMove*>(buf);
+    (void)reinterpret_cast<OuterProtBaseIL*>(buf);
+}
+
+void bad_implicit_lifetime_casts() {
+    alignas(16) unsigned char buf[64]{};
+    using BadPair = NonAggCodex[2];
+
+    // expected-warning@+1 {{[lifetime] raw storage cast to non-implicit-lifetime type}}
+    (void)reinterpret_cast<NonAggCodex*>(buf);
+    // expected-warning@+1 {{[lifetime] raw storage cast to non-implicit-lifetime type}}
+    (void)reinterpret_cast<BadPair*>(buf);
+    // expected-warning@+1 {{[lifetime] raw storage cast to non-implicit-lifetime type}}
+    (void)reinterpret_cast<NonAggDelDtor*>(buf);
+    // expected-warning@+1 {{[lifetime] raw storage cast to non-implicit-lifetime type}}
+    (void)reinterpret_cast<UserDtorAgg*>(buf);
+    // expected-warning@+1 {{[lifetime] raw storage cast to non-implicit-lifetime type}}
+    (void)reinterpret_cast<NonAggUserDtor*>(buf);
+    // expected-warning@+1 {{[lifetime] raw storage cast to non-implicit-lifetime type}}
+    (void)reinterpret_cast<NonAggUserDefault*>(buf);
+    (void)sizeof(ConstrainedCtor<int>);
+    // expected-warning@+1 {{[lifetime] raw storage cast to non-implicit-lifetime type}}
+    (void)reinterpret_cast<ConstrainedCtor<int>*>(buf);
+    // expected-warning@+1 {{[lifetime] raw storage cast to non-implicit-lifetime type}}
+    (void)reinterpret_cast<OuterNotIL*>(buf);
+    // expected-warning@+1 {{[lifetime] raw storage cast to non-implicit-lifetime type}}
+    (void)reinterpret_cast<OuterBaseNotIL*>(buf);
+}
+
+void array_subscript_and_pointer_offset_cases(ArrayHolder& ah, int* raw_ptr, int dyn_idx) {
+    int dst[4]{};  // expected-note 2 {{array 'dst' declared here}}
+    int src[4]{1, 2, 3, 4};
+
+    // Valid remaining-extent copies via &arr[k], arr + k, k + arr, &s.arr[k], &s.arr, &s.scalar.
+    std::memcpy(&dst[0], &src[0], sizeof(dst));
+    std::memcpy(&dst[2], &src[0], 2 * sizeof(int));
+    std::memcpy(dst + 2, 2 + src, 2 * sizeof(int));
+    std::memcpy(&dst[0] + 2, src + 2, 2 * sizeof(int));
+    std::memcpy(&dst[4], &src[0], 0);
+    std::memcpy(&ah.arr[0], &src[0], sizeof(ah.arr));
+    std::memcpy(&ah.arr, &src[0], sizeof(ah.arr));
+    std::memcpy(&ah.scalar, &src[0], sizeof(int));
+
+    // Unknown capacities must not falsely trigger sizeof(elem) warnings.
+    std::memcpy(&raw_ptr[0], &src[0], sizeof(src));
+    std::memcpy(&dst[dyn_idx], &src[0], sizeof(int));
+    // expected-warning@+1 {{array index 5 is past the end of the array}}
+    std::memcpy(&dst[5], &src[0], sizeof(int));
+    // expected-warning@+1 {{array index -1 is before the beginning of the array}}
+    std::memcpy(&dst[-1], &src[0], sizeof(int));
+    int matrix[2][4]{};
+    std::memcpy(&matrix[0][0], &src[0], sizeof(src));
+    std::memcpy(reinterpret_cast<unsigned char*>(dst) + 2, src, 14);
+
+    // Exact overruns past remaining constant-array extent or scalar size.
+    // expected-warning@+1 {{[lifetime] bytewise operation size exceeds destination storage}}
+    std::memcpy(&dst[2], &src[0], 3 * sizeof(int));
+    // expected-warning@+1 {{[lifetime] bytewise operation size exceeds source storage}}
+    std::memcpy(&dst[0], &src[2], 3 * sizeof(int));
+    // expected-warning@+1 {{[lifetime] bytewise operation size exceeds destination storage}}
+    std::memcpy(dst + 2, src, 3 * sizeof(int));
+    // expected-warning@+1 {{[lifetime] bytewise operation size exceeds destination storage}}
+    std::memcpy(2 + dst, src, 3 * sizeof(int));
+    // expected-warning@+1 {{[lifetime] bytewise operation size exceeds destination storage}}
+    std::memcpy(&dst[4], src, 1);
+    // expected-warning@+2 {{[lifetime] bytewise operation size exceeds destination storage}}
+    // expected-warning@+1 {{[lifetime] bytewise operation size exceeds source storage}}
+    std::memcpy(&dst[0], &src[0], sizeof(dst) + sizeof(int));
+    // expected-warning@+1 {{[lifetime] bytewise operation size exceeds destination storage}}
+    std::memcpy(&ah.arr[2], &src[0], 3 * sizeof(int));
+    // expected-warning@+1 {{[lifetime] bytewise operation size exceeds destination storage}}
+    std::memcpy(&ah.scalar, &src[0], 2 * sizeof(int));
 }
 
 void good_trivial_byte_ops(BufferHolder& holder) {

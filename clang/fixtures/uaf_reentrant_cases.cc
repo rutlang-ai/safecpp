@@ -1105,4 +1105,150 @@ char bad_pin_ref_alias_conditionally_released(ConnSlot& conn, bool drop) {
     return *h;
 }
 
+struct CleanCustomAlloc {
+    static void* operator new(decltype(sizeof(0)));
+    static void operator delete(void*) noexcept;
+};
+
+struct ReentrantNew {
+    SAFECPP_MAY_REENTER(Conn) static void* operator new(decltype(sizeof(0)));
+    static void operator delete(void*) noexcept;
+};
+
+struct ReentrantDelete {
+    static void* operator new(decltype(sizeof(0)));
+    SAFECPP_MAY_REENTER(Conn) static void operator delete(void*) noexcept;
+};
+
+struct ReentrantDeleteBody {
+    static void operator delete(void*) noexcept { dispatch_conn_events(); }
+};
+
+struct ReentrantArrayAlloc {
+    SAFECPP_MAY_REENTER(Conn) static void* operator new[](decltype(sizeof(0)));
+    SAFECPP_MAY_REENTER(Conn) static void operator delete[](void*) noexcept;
+};
+
+struct ReentrantPlacementTag {};
+struct ReentrantPlacementDelete {
+    ReentrantPlacementDelete();
+    static void* operator new(decltype(sizeof(0)), ReentrantPlacementTag);
+    SAFECPP_MAY_REENTER(Conn) static void operator delete(void*, ReentrantPlacementTag) noexcept;
+};
+
+void helper_clean_new_delete(CleanCustomAlloc* p) {
+    auto* q = new CleanCustomAlloc();
+    delete p;
+    delete q;
+}
+
+void helper_reentrant_new() {
+    auto* p = new ReentrantNew();
+    (void)p;
+}
+
+void helper_reentrant_delete(ReentrantDelete* p) { delete p; }
+
+void helper_reentrant_delete_body(ReentrantDeleteBody* p) { delete p; }
+
+void helper_reentrant_array_new() {
+    auto* p = new ReentrantArrayAlloc[2];
+    (void)p;
+}
+
+void helper_reentrant_array_delete(ReentrantArrayAlloc* p) { delete[] p; }
+
+void helper_reentrant_placement_new() {
+    auto* p = new (ReentrantPlacementTag{}) ReentrantPlacementDelete();
+    (void)p;
+}
+
+char good_clean_custom_new_delete(ConnSlot& conn, CleanCustomAlloc* p) {
+    const char* h = conn.header();
+    helper_clean_new_delete(p);
+    auto* q = new CleanCustomAlloc();
+    delete q;
+    return *h;
+}
+
+char bad_direct_reentrant_new(ConnSlot& conn) {
+    const char* h = conn.header();
+    auto* p = new ReentrantNew();
+    (void)p;
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_reentrant_new(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_reentrant_new();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_direct_reentrant_delete(ConnSlot& conn, ReentrantDelete* p) {
+    const char* h = conn.header();
+    delete p;
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_reentrant_delete(ConnSlot& conn, ReentrantDelete* p) {
+    const char* h = conn.header();
+    helper_reentrant_delete(p);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_reentrant_delete_body(ConnSlot& conn, ReentrantDeleteBody* p) {
+    const char* h = conn.header();
+    helper_reentrant_delete_body(p);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_direct_reentrant_array_new(ConnSlot& conn) {
+    const char* h = conn.header();
+    auto* p = new ReentrantArrayAlloc[2];
+    (void)p;
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_reentrant_array_new(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_reentrant_array_new();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_direct_reentrant_array_delete(ConnSlot& conn, ReentrantArrayAlloc* p) {
+    const char* h = conn.header();
+    delete[] p;
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_reentrant_array_delete(ConnSlot& conn, ReentrantArrayAlloc* p) {
+    const char* h = conn.header();
+    helper_reentrant_array_delete(p);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_reentrant_placement_new(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_reentrant_placement_new();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_custom_new_delete(ReentrantDelete* p) {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    auto* q = new ReentrantNew();
+    (void)q;
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    delete p;
+}
+
 }  // namespace reentrant_cases

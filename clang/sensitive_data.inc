@@ -962,21 +962,36 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
 
     void propagate_call_out_params(const CallExpr* call, const FunctionDecl* callee,
                                    TaintState& state) {
-        // Extracting raw pointers from a sensitive receiver (e.g. try_forward(&out, &len))
-        // taints the pointer out-parameter variable or field.
+        // Extracting raw pointers from a sensitive receiver (e.g. try_forward(&out, &len)
+        // or read(out)) taints the pointer out-parameter variable or field.
         const auto* mcall = dyn_cast<CXXMemberCallExpr>(call);
         if (!mcall) return;
         const bool recv_sensitive = expr_is_sensitive(mcall->getImplicitObjectArgument(), state);
         const bool redacted = callee && has_annot(callee, "safecpp.redacted");
         if (!recv_sensitive || redacted) return;
-        for (const Expr* arg : mcall->arguments()) {
+        const unsigned num_params = callee ? callee->getNumParams() : 0;
+        const unsigned num_args = mcall->getNumArgs();
+        for (unsigned i = 0; i < num_args; ++i) {
+            const Expr* arg = mcall->getArg(i);
             const VarDecl* out_var = nullptr;
             FieldPath out_field;
             bool is_field = false;
             QualType pointee_type;
-            if (!address_of_var_or_field(arg, out_var, out_field, is_field, pointee_type))
+            if (address_of_var_or_field(arg, out_var, out_field, is_field, pointee_type)) {
+                if (pointee_type.isNull() || !pointee_type->isPointerType()) continue;
+                if (is_field)
+                    state.fields.insert(std::move(out_field));
+                else if (out_var)
+                    state.vars.insert(out_var);
                 continue;
-            if (pointee_type.isNull() || !pointee_type->isPointerType()) continue;
+            }
+            if (!callee || i >= num_params) continue;
+            const QualType param_type = callee->getParamDecl(i)->getType();
+            if (!param_type->isLValueReferenceType()) continue;
+            const QualType ref_type = param_type.getNonReferenceType();
+            if (ref_type.isConstQualified() || !ref_type->isPointerType()) continue;
+            bool is_weak = false;
+            if (!resolve_write_target(arg, out_field, out_var, is_field, is_weak)) continue;
             if (is_field)
                 state.fields.insert(std::move(out_field));
             else if (out_var)

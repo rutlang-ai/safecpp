@@ -6612,8 +6612,19 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             }
             return true;
         }
+        bool VisitCXXNewExpr(const CXXNewExpr* expr) {
+            if (!expr) return true;
+            if (const FunctionDecl* op_new = expr->getOperatorNew())
+                callees.insert(op_new->getCanonicalDecl());
+            if (const FunctionDecl* op_del = expr->getOperatorDelete())
+                callees.insert(op_del->getCanonicalDecl());
+            return true;
+        }
         bool VisitCXXDeleteExpr(const CXXDeleteExpr* expr) {
-            if (expr) add_record_dtor(expr->getDestroyedType());
+            if (!expr) return true;
+            add_record_dtor(expr->getDestroyedType());
+            if (const FunctionDecl* op_del = expr->getOperatorDelete())
+                callees.insert(op_del->getCanonicalDecl());
             return true;
         }
         bool VisitCallExpr(const CallExpr* call) {
@@ -8144,6 +8155,33 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                     state,
                     ctor_expr);
                 apply_reentrant_ctor(ctor_expr, state, report_diagnostics);
+            }
+            return;
+        }
+
+        if (const auto* new_expr = dyn_cast<CXXNewExpr>(stmt)) {
+            for (const Stmt* child : new_expr->children()) {
+                if (child) eval_expr(child, state, report_diagnostics, cfg_stmts, unevaluated_stmts);
+            }
+            std::set<std::string> kinds;
+            if (const FunctionDecl* op_new = new_expr->getOperatorNew()) {
+                const auto& sub = function_reenter_kinds(op_new);
+                kinds.insert(sub.begin(), sub.end());
+            }
+            if (const FunctionDecl* op_del = new_expr->getOperatorDelete()) {
+                const auto& sub = function_reenter_kinds(op_del);
+                kinds.insert(sub.begin(), sub.end());
+            }
+            apply_reenter_kinds(new_expr, kinds, state, report_diagnostics);
+            return;
+        }
+
+        if (const auto* del_expr = dyn_cast<CXXDeleteExpr>(stmt)) {
+            if (const Expr* arg = del_expr->getArgument())
+                eval_expr(arg, state, report_diagnostics, cfg_stmts, unevaluated_stmts);
+            if (const FunctionDecl* op_del = del_expr->getOperatorDelete()) {
+                apply_reenter_kinds(
+                    del_expr, function_reenter_kinds(op_del), state, report_diagnostics);
             }
             return;
         }

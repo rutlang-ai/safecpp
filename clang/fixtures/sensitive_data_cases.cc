@@ -1588,4 +1588,71 @@ void bad_field_bound_references(const RequestSecrets& req,
     log_entry("ref-temp-box", tmp_box.ptr);
 }
 
+struct RefOutParamReader {
+    void read_ref(const char*& out) const;
+    void inspect_const_ref(const char* const& in) const;
+    void read_len(size_t& out_len) const;
+};
+
+void good_ref_out_params(SAFECPP_SENSITIVE const RefOutParamReader& secret,
+                         const RefOutParamReader& clean_reader,
+                         const RequestSecrets& req) {
+    const char* clean = req.public_path;
+    secret.inspect_const_ref(clean);
+    log_entry("ref-out-const-in", clean);
+
+    size_t len = 0;
+    secret.read_len(len);
+    log_entry("ref-out-size", len);
+
+    const char* other = req.public_path;
+    clean_reader.read_ref(other);
+    log_entry("ref-out-clean-recv", other);
+}
+
+void bad_ref_out_params(SAFECPP_SENSITIVE const RefOutParamReader& secret,
+                        const RequestSecrets& req) {
+    const char* p = req.public_path;
+    secret.read_ref(p);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-out-var", p);
+
+    FieldBox box{req.public_path, req.public_path};
+    secret.read_ref(box.ptr);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-out-field", box.ptr);
+    log_entry("ref-out-field-safe", box.safe);
+
+    const char* arr[2]{req.public_path, req.public_path};
+    secret.read_ref(arr[0]);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-out-array", arr[0]);
+
+    auto pbox = new FieldBox{};
+    secret.read_ref(pbox->ptr);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-out-arrow", pbox->ptr);
+
+    FieldBox alias_box{req.public_path, req.public_path};
+    const char*& alias = alias_box.ptr;
+    secret.read_ref(alias);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-out-field-alias", alias_box.ptr);
+
+    FieldBox sb_box{req.public_path, req.public_path};
+    auto& [sb_ptr, sb_safe] = sb_box;
+    secret.read_ref(sb_ptr);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-out-sb", sb_box.ptr);
+    log_entry("ref-out-sb-safe", sb_safe);
+
+    const char* eh_p = req.public_path;
+    try {
+        secret.read_ref(eh_p);
+    } catch (...) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("ref-out-eh", eh_p);
+    }
+}
+
 }  // namespace sensitive_cases

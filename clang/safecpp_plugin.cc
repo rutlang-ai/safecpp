@@ -5087,6 +5087,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
     std::string checkout;
     llvm::DenseSet<std::pair<unsigned, unsigned>> reported;
     llvm::DenseSet<const FunctionDecl*> analyzed_functions;
+    const FunctionDecl* current_function = nullptr;
+    std::map<const FunctionDecl*, std::set<std::string>> reenter_summary_cache;
 
     struct OwnerKey {
         const VarDecl* base = nullptr;
@@ -5191,6 +5193,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         std::map<const VarDecl*, std::set<const VarDecl*>> ptr_ref_targets;
         std::map<const VarDecl*, std::set<const VarDecl*>> ptr_storage_targets;
         std::map<OwnerKey, std::set<const Stmt*>> owner_epochs;
+        std::map<const VarDecl*, std::set<OwnerKey>> stable_leases;
+        std::map<const VarDecl*, std::set<ConnKey>> stable_conn_leases;
         std::set<ConnKey> dead_owner_conns;
         std::set<const VarDecl*> dead_aliases;
         std::set<const VarDecl*> dead_conns;
@@ -5251,6 +5255,51 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             if (join_conn_map(record_aliases, pred.record_aliases)) changed = true;
             if (join_var_set_map(ptr_ref_targets, pred.ptr_ref_targets)) changed = true;
             if (join_var_set_map(ptr_storage_targets, pred.ptr_storage_targets)) changed = true;
+            // Stable leases must hold on ALL incoming paths (intersection).
+            for (auto it = stable_leases.begin(); it != stable_leases.end();) {
+                auto pit = pred.stable_leases.find(it->first);
+                if (pit == pred.stable_leases.end()) {
+                    it = stable_leases.erase(it);
+                    changed = true;
+                } else {
+                    for (auto oit = it->second.begin(); oit != it->second.end();) {
+                        if (!pit->second.count(*oit)) {
+                            oit = it->second.erase(oit);
+                            changed = true;
+                        } else {
+                            ++oit;
+                        }
+                    }
+                    if (it->second.empty()) {
+                        it = stable_leases.erase(it);
+                        changed = true;
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            for (auto it = stable_conn_leases.begin(); it != stable_conn_leases.end();) {
+                auto pit = pred.stable_conn_leases.find(it->first);
+                if (pit == pred.stable_conn_leases.end()) {
+                    it = stable_conn_leases.erase(it);
+                    changed = true;
+                } else {
+                    for (auto cit = it->second.begin(); cit != it->second.end();) {
+                        if (!pit->second.count(*cit)) {
+                            cit = it->second.erase(cit);
+                            changed = true;
+                        } else {
+                            ++cit;
+                        }
+                    }
+                    if (it->second.empty()) {
+                        it = stable_conn_leases.erase(it);
+                        changed = true;
+                    } else {
+                        ++it;
+                    }
+                }
+            }
             for (auto& [key, epochs] : owner_epochs) {
                 if (!pred.owner_epochs.count(key) && epochs.insert(nullptr).second) changed = true;
             }
@@ -6421,6 +6470,219 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         }
     }
 
+    static bool is_stable_lease_type(QualType type) {
+        type = type.getNonReferenceType();
+        if (type->isPointerType()) type = type->getPointeeType();
+        const auto* rec = type->getAsCXXRecordDecl();
+        return rec && annotated_record(rec, "safecpp.stable_lease");
+    }
+
+    static void collect_direct_reenter_kinds(const Decl* decl, std::set<std::string>& out) {
+        if (!decl) return;
+        for (const auto* attr : decl->specific_attrs<AnnotateAttr>()) {
+            llvm::StringRef name = attr->getAnnotation();
+            if (name.consume_front("safecpp.may_reenter.")) out.insert(name.str());
+        }
+    }
+
+    const std::set<std::string>& function_reenter_kinds(const FunctionDecl* fn) {
+        static const std::set<std::string> empty;
+        if (!fn) return empty;
+        fn = fn->getCanonicalDecl();
+        if (auto it = reenter_summary_cache.find(fn); it != reenter_summary_cache.end())
+            return it->second;
+        // Insert empty entry first to break recursion cycles cleanly.
+        auto [it, _] = reenter_summary_cache.try_emplace(fn);
+        std::set<std::string> kinds;
+        for (const FunctionDecl* redecl : fn->redecls()) collect_direct_reenter_kinds(redecl, kinds);
+        const FunctionDecl* def = nullptr;
+        if (fn->hasBody(def) && def && def->getBody()) {
+            struct CalleeCollector : RecursiveASTVisitor<CalleeCollector> {
+                UafCfgGateVisitor& self;
+                std::set<std::string>& kinds;
+                CalleeCollector(UafCfgGateVisitor& self, std::set<std::string>& kinds)
+                    : self(self), kinds(kinds) {}
+                bool VisitCallExpr(const CallExpr* call) {
+                    if (const auto* callee = call->getDirectCallee()) {
+                        const auto& sub = self.function_reenter_kinds(callee);
+                        kinds.insert(sub.begin(), sub.end());
+                    } else if (const auto* callee_expr = call->getCallee()) {
+                        const Expr* base = strip_wrappers(callee_expr);
+                        if (const auto* uop = dyn_cast_or_null<UnaryOperator>(base);
+                            uop && uop->getOpcode() == UO_Deref)
+                            base = strip_wrappers(uop->getSubExpr());
+                        if (const auto* ref = dyn_cast_or_null<DeclRefExpr>(base))
+                            collect_direct_reenter_kinds(ref->getDecl(), kinds);
+                        else if (const auto* mem = dyn_cast_or_null<MemberExpr>(base))
+                            collect_direct_reenter_kinds(mem->getMemberDecl(), kinds);
+                    }
+                    return true;
+                }
+            };
+            CalleeCollector collector{*this, kinds};
+            collector.TraverseStmt(def->getBody());
+        }
+        it->second = std::move(kinds);
+        return it->second;
+    }
+
+    std::set<std::string> call_reenter_kinds(const CallExpr* call) {
+        std::set<std::string> kinds;
+        if (!call) return kinds;
+        if (const auto* callee = call->getDirectCallee()) {
+            const auto& sub = function_reenter_kinds(callee);
+            kinds.insert(sub.begin(), sub.end());
+        }
+        if (const Expr* callee_expr = call->getCallee()) {
+            const Expr* base = strip_wrappers(callee_expr);
+            if (const auto* uop = dyn_cast_or_null<UnaryOperator>(base);
+                uop && uop->getOpcode() == UO_Deref)
+                base = strip_wrappers(uop->getSubExpr());
+            if (const auto* ref = dyn_cast_or_null<DeclRefExpr>(base))
+                collect_direct_reenter_kinds(ref->getDecl(), kinds);
+            else if (const auto* mem = dyn_cast_or_null<MemberExpr>(base))
+                collect_direct_reenter_kinds(mem->getMemberDecl(), kinds);
+        }
+        return kinds;
+    }
+
+    static const CXXRecordDecl* record_for_owner_key(const OwnerKey& key,
+                                                     const FunctionDecl* current_fn) {
+        QualType t;
+        if (key.field2)
+            t = key.field2->getType();
+        else if (key.field1)
+            t = key.field1->getType();
+        else if (key.base)
+            t = key.base->getType();
+        else if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(current_fn))
+            return method->getParent();
+        if (t.isNull()) return nullptr;
+        t = t.getNonReferenceType();
+        if (t->isPointerType()) t = t->getPointeeType();
+        return t->getAsCXXRecordDecl();
+    }
+
+    static bool record_matches_reenter(const CXXRecordDecl* rec,
+                                       const std::set<std::string>& kinds) {
+        if (kinds.count("all")) return true;
+        if (!rec) return false;
+        const auto* def = rec->getDefinition();
+        const auto* target = def ? def : rec;
+        for (const auto* attr : target->specific_attrs<AnnotateAttr>()) {
+            llvm::StringRef name = attr->getAnnotation();
+            if (name.consume_front("safecpp.owner_kind.") && kinds.count(name.str())) return true;
+        }
+        return false;
+    }
+
+    bool var_in_lexical_scope_of(const VarDecl* var, const Stmt* stmt) const {
+        if (!var || !stmt) return false;
+        if (isa<ParmVarDecl>(var)) return true;
+        const auto decl_parents = context.getParents(*var);
+        if (decl_parents.empty()) return false;
+        const Stmt* decl_stmt = decl_parents[0].get<DeclStmt>();
+        if (!decl_stmt) return false;
+        const auto scope_parents = context.getParents(*decl_stmt);
+        if (scope_parents.empty()) return false;
+        const Stmt* scope = scope_parents[0].get<Stmt>();
+        if (!scope) return false;
+        const Stmt* cur = stmt;
+        for (unsigned depth = 0; cur && depth < 128; ++depth) {
+            if (cur == scope) return true;
+            const auto parents = context.getParents(*cur);
+            if (parents.empty()) break;
+            cur = parents[0].get<Stmt>();
+        }
+        return false;
+    }
+
+    bool owner_pinned_by_stable_lease(const OwnerKey& owner,
+                                      const CfgState& state,
+                                      const Stmt* site) const {
+        for (const auto& [lease_var, pinned] : state.stable_leases) {
+            if (!var_in_lexical_scope_of(lease_var, site)) continue;
+            for (const OwnerKey& p : pinned) {
+                if (owner.same_base(p)) return true;
+            }
+        }
+        return false;
+    }
+
+    bool conn_pinned_by_stable_lease(const ConnKey& ck,
+                                     const CfgState& state,
+                                     const Stmt* site) const {
+        for (const auto& [lease_var, pinned] : state.stable_conn_leases) {
+            if (!var_in_lexical_scope_of(lease_var, site)) continue;
+            if (pinned.count(ck)) return true;
+        }
+        return false;
+    }
+
+    void bind_stable_lease_from_init(const VarDecl* var, const Expr* init, CfgState& state) const {
+        if (!var || !init || !is_stable_lease_type(var->getType())) return;
+        std::set<OwnerKey> pinned_owners;
+        std::set<ConnKey> pinned_conns;
+        auto inspect_arg = [&](const Expr* arg) {
+            if (!arg) return;
+            for (OwnerKey k : extract_owner_keys(arg, state)) pinned_owners.insert(k.without_region());
+            for (const ConnKey& ck : derive_conns_from_expr(arg, state)) pinned_conns.insert(ck);
+        };
+        const Expr* e = strip_wrappers(init);
+        if (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(e)) {
+            for (const Expr* arg : ctor->arguments()) inspect_arg(arg);
+        } else if (const auto* mcall = dyn_cast_or_null<CXXMemberCallExpr>(e)) {
+            inspect_arg(mcall->getImplicitObjectArgument());
+            for (const Expr* arg : mcall->arguments()) inspect_arg(arg);
+        } else if (const auto* call = dyn_cast_or_null<CallExpr>(e)) {
+            for (const Expr* arg : call->arguments()) inspect_arg(arg);
+        }
+        if (!pinned_owners.empty()) state.stable_leases[var] = std::move(pinned_owners);
+        if (!pinned_conns.empty()) state.stable_conn_leases[var] = std::move(pinned_conns);
+    }
+
+    void apply_reentrant_call(const CallExpr* call, CfgState& state, bool report_diagnostics) {
+        const auto kinds = call_reenter_kinds(call);
+        if (kinds.empty()) return;
+        if (report_diagnostics && current_function &&
+            annotated(current_function, "safecpp.no_reenter")) {
+            report_uaf(call->getExprLoc(),
+                       call->getSourceRange(),
+                       4,
+                       "SAFECPP_NO_REENTER function invokes reentrant call");
+        }
+        for (const auto& [var, owners] : state.aliases) {
+            for (const OwnerKey& held : owners) {
+                if (record_matches_reenter(record_for_owner_key(held, current_function), kinds) &&
+                    !owner_pinned_by_stable_lease(held, state, call)) {
+                    state.dead_aliases.insert(var);
+                    break;
+                }
+            }
+        }
+        invalidate_views(state, [&](const OwnerKey& owner) {
+            return record_matches_reenter(record_for_owner_key(owner, current_function), kinds) &&
+                   !owner_pinned_by_stable_lease(owner, state, call);
+        });
+        for (const auto& [var, targets] : state.conn_aliases) {
+            for (const ConnKey& ck : targets) {
+                const CXXRecordDecl* rec = nullptr;
+                if (ck.root) {
+                    QualType t = ck.root->getType().getNonReferenceType();
+                    if (t->isPointerType()) t = t->getPointeeType();
+                    rec = t->getAsCXXRecordDecl();
+                } else if (ck.owner.valid) {
+                    rec = record_for_owner_key(ck.owner, current_function);
+                }
+                if (record_matches_reenter(rec, kinds) &&
+                    !conn_pinned_by_stable_lease(ck, state, call)) {
+                    state.dead_conns.insert(var);
+                    break;
+                }
+            }
+        }
+    }
+
     void invalidate_owner(const OwnerKey& key,
                           CfgState& state,
                           const Stmt* origin,
@@ -7329,6 +7591,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                     }
                 }
                 rebind_var_aliases(var, init, decl_stmt, state);
+                if (init && is_stable_lease_type(var->getType()))
+                    bind_stable_lease_from_init(var, init, state);
             }
             return;
         }
@@ -7489,6 +7753,12 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 eval_expr(arg, state, report_diagnostics, cfg_stmts, unevaluated_stmts);
             const auto* method = mcall->getMethodDecl();
             if (method) {
+                if (is_stable_lease_type(obj->getType()) && is_consuming_method(method)) {
+                    if (const VarDecl* lease_var = extract_direct_var(obj)) {
+                        state.stable_leases.erase(lease_var);
+                        state.stable_conn_leases.erase(lease_var);
+                    }
+                }
                 const llvm::ArrayRef<const Expr*> args(mcall->getArgs(), mcall->getNumArgs());
                 llvm::StringRef inv_region;
                 if (const Expr* receiver = invalidated_receiver(mcall, &inv_region)) {
@@ -7500,6 +7770,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                     invalidate_conn_destroy_call(method, args, state);
                 }
                 invalidate_consumed_args(method, args, 0, state, mcall);
+                apply_reentrant_call(mcall, state, report_diagnostics);
             }
             return;
         }
@@ -7528,6 +7799,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 invalidate_consumed_args(callee, args, arg_offset, state, call);
                 invalidate_conn_destroy_call(callee, args, state);
             }
+            apply_reentrant_call(call, state, report_diagnostics);
             return;
         }
 
@@ -7692,6 +7964,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         };
         Stmt* body = fn->getBody();
         if (!body) return incomplete("missing function body");
+        llvm::SaveAndRestore<const FunctionDecl*> active_fn(current_function, fn);
 
         llvm::DenseSet<const Stmt*> unevaluated_stmts;
         if (!UnevaluatedStmtCollector(unevaluated_stmts).TraverseStmt(body))

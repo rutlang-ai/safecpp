@@ -1032,7 +1032,8 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         return false;
     }
 
-    static bool expr_is_sensitive(const Expr* expr, const TaintState& tainted, unsigned depth = 0) {
+    static bool expr_is_sensitive(const Expr* expr, const TaintState& tainted, unsigned depth = 0,
+                                  bool check_pointees = true) {
         if (!expr || depth > 24) return false;
         expr = unwrap_value_wrappers(expr);
         if (!expr) return false;
@@ -1064,6 +1065,13 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         }
 
         if (is_sensitive_type(expr->getType())) return true;
+        if (check_pointees && expr->getType()->isPointerType()) {
+            std::set<WriteTarget> ptr_targets;
+            collect_pointer_expr_targets(expr, tainted, ptr_targets, depth + 1);
+            for (const WriteTarget& t : ptr_targets) {
+                if (target_is_tainted(t, tainted)) return true;
+            }
+        }
 
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
             if (has_annot(ref->getDecl(), "safecpp.sensitive")) return true;
@@ -1158,7 +1166,9 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                     for (const WriteTarget& t : resolved) {
                         if (target_is_tainted(t, tainted)) return true;
                     }
-                    if (all_resolved && !expr_is_sensitive(ptr_base, tainted, depth + 1))
+                    if (all_resolved &&
+                        !expr_is_sensitive(ptr_base, tainted, depth + 1,
+                                           /*check_pointees=*/false))
                         return false;
                 }
             }

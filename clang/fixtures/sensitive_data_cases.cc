@@ -2306,4 +2306,62 @@ struct DerivedParenOmitSecretBase : ParenOmitSecretBase {
     }
 };
 
+void good_pointer_alias_log_sink(const RequestSecrets& req) {
+    char clean_buf[2]{};
+    char* calias = clean_buf;
+    clean_buf[0] = req.public_path[0];
+    log_entry("ptr-alias-clean-buf", calias);
+
+    const char* cleared = req.public_path;
+    const char** cp = &cleared;
+    cleared = req.bearer_token;
+    cleared = req.public_path;
+    log_entry("ptr-alias-cleared-target", cp);
+
+    FieldBox fbox{req.public_path, req.public_path};
+    fbox.ptr = req.bearer_token;
+    const char** safe_fp = &fbox.safe;
+    log_entry("ptr-alias-clean-sibling-field", safe_fp);
+}
+
+void bad_pointer_alias_log_sink(const RequestSecrets& req) {
+    char buf[2]{};
+    char* alias = buf;
+    buf[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-direct-buf", alias);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-arith-buf", alias + 1);
+
+    char buf2[2]{};
+    char* p1 = buf2;
+    char* p2 = p1;
+    buf2[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-chained-buf", p2);
+
+    char buf3[2]{};
+    struct CharPtrHolder {
+        char* p;
+    };
+    CharPtrHolder holder{nullptr};
+    holder.p = buf3;
+    buf3[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-field-buf", holder.p);
+
+    FieldBox fbox{req.public_path, req.public_path};
+    const char** fp = &fbox.ptr;
+    fbox.ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-tainted-field", fp);
+
+    char buf4[2]{};
+    char* p4 = buf4;
+    char** pp4 = &p4;
+    buf4[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-double-deref", *pp4);
+}
+
 }  // namespace sensitive_cases

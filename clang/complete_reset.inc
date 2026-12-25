@@ -1437,6 +1437,11 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                 const bool throwing_eh_tail = tail_kind == TailEhKind::PotentiallyThrowing;
                 State pre_eh(record.fields.size());
                 transfer(block, out, false, throwing_eh_tail ? &pre_eh : nullptr);
+                // Exceptional edges from a throwing call must exclude successful-return
+                // helper postconditions while preserving possible stale writes and
+                // reset-proof invalidations (e.g., from throwing overloaded assignments).
+                State eh_out = pre_eh;
+                if (throwing_eh_tail) eh_out.join(out);
                 const auto* branch = dyn_cast_or_null<IfStmt>(block->getTerminatorStmt());
                 bool inverted = false;
                 const bool known = flag && branch && block->succ_size() == 2 &&
@@ -1457,9 +1462,7 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                          (!block->empty() && block->back().getAs<CFGStmt>() &&
                           isa<CXXThrowExpr>(block->back().castAs<CFGStmt>().getStmt()))))
                         continue;
-                    // Exceptional edges from the final call must not observe that call's
-                    // postconditions, while preserving effects from earlier statements.
-                    const State& propagated = (throwing_eh_tail && index > 0) ? pre_eh : out;
+                    const State& propagated = (throwing_eh_tail && index > 0) ? eh_out : out;
                     auto [it, fresh] = incoming.try_emplace(next, propagated);
                     if (!fresh) {
                         auto joined = it->second;

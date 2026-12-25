@@ -1739,4 +1739,98 @@ struct SAFECPP_REUSABLE FieldPointerAliasTargets {
         return true;
     }
 };
+
+struct SAFECPP_REUSABLE ThrowingAssignEhCases {
+    struct Saved {
+        int old = 0;
+        Saved& operator=(int n) {
+            old = n;
+            throw 1;
+        }
+        Saved& operator+=(int n) {
+            old = n;
+            throw 1;
+        }
+        void clear_throwing() {
+            old = 0;
+            throw 1;
+        }
+    };
+
+    SAFECPP_RESET_FIELD int value;
+    SAFECPP_GENERATION unsigned gen;
+
+    SAFECPP_RESETS(value) void reset_value_throwing();
+    void may_throw_clean();
+
+    SAFECPP_ACQUIRE bool throwing_operator_assign_preserves_stale() {
+        gen += 1;
+        Saved saved;
+        try {
+            saved = value;
+        } catch (...) {
+            value = saved.old;
+            // expected-warning@+1 {{publication may not reset field 'value'}}
+            return true;
+        }
+        value = 0;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool throwing_compound_assign_preserves_stale() {
+        gen += 1;
+        Saved saved;
+        try {
+            saved += value;
+        } catch (...) {
+            value = saved.old;
+            // expected-warning@+1 {{publication may not reset field 'value'}}
+            return true;
+        }
+        value = 0;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool throwing_clear_does_not_erase_stale() {
+        gen += 1;
+        Saved saved;
+        try {
+            saved = value;
+        } catch (...) {
+            try {
+                saved = 0;
+            } catch (...) {
+                value = saved.old;
+                // expected-warning@+1 {{publication may not reset field 'value'}}
+                return true;
+            }
+            value = 0;
+            return true;
+        }
+        value = 0;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool throwing_reset_helper_still_excluded() {
+        gen += 1;
+        try {
+            reset_value_throwing();
+        } catch (...) {
+            // expected-warning@+1 {{publication may not reset field 'value'}}
+            return true;
+        }
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool clean_catch_after_direct_reset() {
+        gen += 1;
+        value = 0;
+        try {
+            may_throw_clean();
+        } catch (...) {
+            return true;
+        }
+        return true;
+    }
+};
 }  // namespace reset_cases

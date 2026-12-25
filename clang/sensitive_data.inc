@@ -600,6 +600,41 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         }
     }
 
+    void check_callee_arg_sinks(const FunctionDecl* callee, llvm::ArrayRef<const Expr*> args,
+                                unsigned arg_offset, SourceRange fallback_range,
+                                const TaintState& state, bool diagnose) {
+        if (!diagnose || !callee) return;
+        const bool whole_sink = has_annot(callee, "safecpp.log_sink");
+        const unsigned num_params = callee->getNumParams();
+        for (unsigned i = arg_offset; i < args.size(); ++i) {
+            const unsigned param_idx = i - arg_offset;
+            const bool param_sink =
+                whole_sink ||
+                (param_idx < num_params &&
+                 has_annot(callee->getParamDecl(param_idx), "safecpp.log_sink"));
+            if (!param_sink) continue;
+            if (expr_is_sensitive(args[i], state)) {
+                const SourceRange range =
+                    args[i]->getBeginLoc().isValid() ? args[i]->getSourceRange() : fallback_range;
+                report(range, "unredacted sensitive value passed to log sink");
+            }
+        }
+    }
+
+    void check_ctor_sinks_in_stmt(const Stmt* stmt, const TaintState& state, bool diagnose,
+                                  unsigned depth = 0) {
+        if (!diagnose || !stmt || depth > 24) return;
+        if (isa<LambdaExpr>(stmt) || isa<UnaryExprOrTypeTraitExpr>(stmt) ||
+            isa<CXXNoexceptExpr>(stmt) || isa<RequiresExpr>(stmt))
+            return;
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(stmt)) {
+            check_callee_arg_sinks(ctor->getConstructor(), {ctor->getArgs(), ctor->getNumArgs()},
+                                   0, ctor->getSourceRange(), state, diagnose);
+        }
+        for (const Stmt* child : stmt->children())
+            check_ctor_sinks_in_stmt(child, state, diagnose, depth + 1);
+    }
+
     void transfer_stmt(const Stmt* stmt, TaintState& state, bool diagnose) {
         if (!stmt) return;
         if (const auto* decl_stmt = dyn_cast<DeclStmt>(stmt)) {
@@ -611,6 +646,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                         process_lambda(lambda, state);
                     else
                         refresh_lambda_calls_in_stmt(init, state);
+                    check_ctor_sinks_in_stmt(init, state, diagnose);
                     if (var->getType()->isReferenceType()) {
                         const auto* base = canonical_local_var(var);
                         if (base && base != var) {
@@ -641,14 +677,16 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             return;
         }
 
-        if (const auto* list = dyn_cast<InitListExpr>(stmt)) {
-            refresh_lambda_calls_in_stmt(list, state);
-            check_init_list(list, state, diagnose);
+        if (const auto* lambda = dyn_cast<LambdaExpr>(stmt)) {
+            process_lambda(lambda, state);
             return;
         }
 
-        if (const auto* lambda = dyn_cast<LambdaExpr>(stmt)) {
-            process_lambda(lambda, state);
+        check_ctor_sinks_in_stmt(stmt, state, diagnose);
+
+        if (const auto* list = dyn_cast<InitListExpr>(stmt)) {
+            refresh_lambda_calls_in_stmt(list, state);
+            check_init_list(list, state, diagnose);
             return;
         }
 
@@ -662,6 +700,14 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(stmt);
             op_call && op_call->getOperator() == OO_Equal && op_call->getNumArgs() == 2) {
             refresh_lambda_calls_in_stmt(op_call, state);
+            if (const auto* callee = op_call->getDirectCallee()) {
+                const unsigned offset = isa<CXXMethodDecl>(callee) &&
+                                                !cast<CXXMethodDecl>(callee)->isStatic()
+                                            ? 1
+                                            : 0;
+                check_callee_arg_sinks(callee, {op_call->getArgs(), op_call->getNumArgs()}, offset,
+                                       op_call->getSourceRange(), state, diagnose);
+            }
             apply_assignment(op_call->getArg(0), op_call->getArg(1), true, state, diagnose);
             return;
         }
@@ -695,27 +741,13 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             }
 
             if (diagnose && callee) {
-                const bool whole_sink = has_annot(callee, "safecpp.log_sink");
-                const unsigned num_params = callee->getNumParams();
                 const unsigned offset = isa<CXXOperatorCallExpr>(call) &&
                                                 isa<CXXMethodDecl>(callee) &&
                                                 !cast<CXXMethodDecl>(callee)->isStatic()
                                             ? 1
                                             : 0;
-                for (unsigned i = offset; i < call->getNumArgs(); ++i) {
-                    const unsigned param_idx = i - offset;
-                    const bool param_sink =
-                        whole_sink ||
-                        (param_idx < num_params &&
-                         has_annot(callee->getParamDecl(param_idx), "safecpp.log_sink"));
-                    if (!param_sink) continue;
-                    if (expr_is_sensitive(call->getArg(i), state)) {
-                        const SourceRange range = call->getArg(i)->getBeginLoc().isValid()
-                                                      ? call->getArg(i)->getSourceRange()
-                                                      : call->getSourceRange();
-                        report(range, "unredacted sensitive value passed to log sink");
-                    }
-                }
+                check_callee_arg_sinks(callee, {call->getArgs(), call->getNumArgs()}, offset,
+                                       call->getSourceRange(), state, diagnose);
             }
             return;
         }

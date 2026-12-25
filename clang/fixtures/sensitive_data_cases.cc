@@ -613,4 +613,78 @@ void bad_aggregate_base_nested_array_union_inits(const RequestSecrets& req) {
     (void)u_bad;
 }
 
+struct AssignSinkFn {
+    SAFECPP_LOG_SINK AssignSinkFn& operator=(const char* value);
+    AssignSinkFn& operator+=(const char* value SAFECPP_LOG_SINK);
+};
+
+struct AssignSinkParam {
+    AssignSinkParam& operator=(const char* value SAFECPP_LOG_SINK);
+};
+
+struct CtorSinkFn {
+    SAFECPP_LOG_SINK explicit CtorSinkFn(const char* value);
+};
+
+struct CtorSinkParam {
+    explicit CtorSinkParam(const char* value SAFECPP_LOG_SINK);
+};
+
+struct CtorSinkDefault {
+    explicit CtorSinkDefault(const char* value SAFECPP_LOG_SINK = default_secret_token);
+};
+
+void consume_ctor_sink(const CtorSinkParam& rec);
+
+CtorSinkParam good_assign_and_ctor_sinks(const RequestSecrets& req) {
+    AssignSinkFn fn_sink{};
+    fn_sink = req.public_path;
+    fn_sink += req.public_path;
+    AssignSinkParam param_sink{};
+    param_sink = req.public_path;
+
+    // Previously tainted receiver must not trigger on a clean RHS assignment.
+    fn_sink = req.bearer_token;  // expected-warning {{[sensitive] unredacted sensitive value passed to log sink}}
+    fn_sink = req.public_path;
+
+    CtorSinkFn ctor_fn(req.public_path);
+    (void)ctor_fn;
+    CtorSinkParam ctor_param(req.public_path);
+    (void)ctor_param;
+    CtorSinkDefault ctor_default(req.public_path);
+    (void)ctor_default;
+    (void)sizeof(CtorSinkParam(req.bearer_token));
+    return CtorSinkParam(req.public_path);
+}
+
+CtorSinkParam bad_assign_and_ctor_sinks(const RequestSecrets& req) {
+    AssignSinkFn fn_sink{};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    fn_sink = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    fn_sink += req.bearer_token;
+
+    AssignSinkParam param_sink{};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    param_sink = req.bearer_token;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    CtorSinkFn ctor_fn(req.bearer_token);
+    (void)ctor_fn;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    CtorSinkParam ctor_param{req.bearer_token};
+    (void)ctor_param;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    CtorSinkDefault ctor_default;
+    (void)ctor_default;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    consume_ctor_sink(CtorSinkParam(req.bearer_token));
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    return CtorSinkParam(req.bearer_token);
+}
+
 }  // namespace sensitive_cases

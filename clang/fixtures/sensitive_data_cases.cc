@@ -2087,4 +2087,61 @@ void bad_local_pointer_alias_unknown_and_refs(
     log_entry("ptr-alias-arrow-ptr-field-safe", holder.safe);
 }
 
+SAFECPP_LOG_SINK int log_entry_int(const char* value);
+
+struct CleanFillerBox {
+    const char* ptr = nullptr;
+};
+
+struct SecretFillerBox {
+    const char* ptr = default_secret_token;
+};
+
+struct SinkFillerBox {
+    SAFECPP_LOG_SINK const char* text = default_secret_token;
+};
+
+struct CallInFillerBox {
+    int rc = log_entry_int(default_secret_token);
+};
+
+struct OuterSecretArrayFiller {
+    SecretFillerBox values[2]{};
+};
+
+void good_array_filler_defaults() {
+    CleanFillerBox clean[2]{};
+    log_entry("filler-clean", clean[1].ptr);
+}
+
+void bad_array_filler_defaults(const RequestSecrets& req) {
+    SecretFillerBox values[2]{};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("filler-default", values[1].ptr);
+
+    SecretFillerBox partial[2]{{req.public_path}};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("filler-partial", partial[1].ptr);
+
+    SecretFillerBox grid[2][2]{};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("filler-2d", grid[1][1].ptr);
+
+    OuterSecretArrayFiller outer{};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("filler-member-array", outer.values[1].ptr);
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    SinkFillerBox sink_arr[2]{};
+    (void)sink_arr;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    SinkFillerBox sink_partial[2]{{req.public_path}};
+    (void)sink_partial;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    CallInFillerBox call_arr[2]{};
+    (void)call_arr;
+}
+
 }  // namespace sensitive_cases

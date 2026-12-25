@@ -1207,6 +1207,8 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             const InitListExpr* target = sem ? sem : list;
             for (const Expr* init : target->inits())
                 if (expr_is_sensitive(init, tainted, depth + 1)) return true;
+            if (const Expr* filler = target->getArrayFiller())
+                if (expr_is_sensitive(filler, tainted, depth + 1)) return true;
             return false;
         }
         if (const auto* paren = dyn_cast<CXXParenListInitExpr>(expr)) {
@@ -1255,6 +1257,9 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             const InitListExpr* target = sem ? sem : list;
             out_type = target->getType();
             for (const Expr* init : target->inits()) out_inits.push_back(init);
+            if (out_type->isArrayType()) {
+                if (const Expr* filler = target->getArrayFiller()) out_inits.push_back(filler);
+            }
             out_union_field = target->getInitializedFieldInUnion();
             out_range = target->getBeginLoc().isValid() ? target->getSourceRange()
                                                         : list->getSourceRange();
@@ -1263,6 +1268,9 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         if (const auto* paren = dyn_cast<CXXParenListInitExpr>(expr)) {
             out_type = paren->getType();
             for (const Expr* init : paren->getInitExprs()) out_inits.push_back(init);
+            if (out_type->isArrayType()) {
+                if (const Expr* filler = paren->getArrayFiller()) out_inits.push_back(filler);
+            }
             if (const auto* rec = out_type->getAsCXXRecordDecl();
                 rec && rec->hasDefinition() && rec->getDefinition()->isUnion()) {
                 for (const auto* f : rec->getDefinition()->fields()) {
@@ -1776,6 +1784,8 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             const InitListExpr* target = sem ? sem : list;
             for (const Expr* init : target->inits())
                 eval_default_subexpr(init, state, diagnose, active, depth + 1);
+            if (const Expr* filler = target->getArrayFiller())
+                eval_default_subexpr(filler, state, diagnose, active, depth + 1);
             check_init_list(target, state, diagnose, active_diag_range);
             return;
         }
@@ -1860,6 +1870,8 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             const InitListExpr* target = sem ? sem : list;
             for (const Expr* init : target->inits())
                 process_default_exprs_in_stmt(init, state, diagnose, next_fallback, depth + 1);
+            if (const Expr* filler = target->getArrayFiller())
+                process_default_exprs_in_stmt(filler, state, diagnose, next_fallback, depth + 1);
             return;
         }
         if (const auto* paren = dyn_cast<CXXParenListInitExpr>(stmt)) {

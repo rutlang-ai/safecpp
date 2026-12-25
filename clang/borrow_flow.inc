@@ -359,6 +359,11 @@ static bool local_view_owner(const OwnerKey& owner) {
            !var->getType()->isReferenceType();
 }
 
+static bool local_view_storage(const VarDecl* var) {
+    return var && var->hasLocalStorage() &&
+           (!var->getType()->isReferenceType() || extends_view_temporary(var));
+}
+
 static bool view_fact_has_local_owner(const ViewFact& fact, const CfgState& state,
                                       std::set<ViewLocation>& visiting) {
     for (const auto& owner : fact.owners) {
@@ -378,7 +383,7 @@ static bool view_var_has_local_owner(const VarDecl* var, const ViewPath& prefix,
                                      const CfgState& state,
                                      std::set<ViewLocation>& visiting) {
     if (!var) return false;
-    if (var->hasLocalStorage() && !var->getType()->isReferenceType()) return true;
+    if (local_view_storage(var)) return true;
     if (auto aliases = state.aliases.find(var); aliases != state.aliases.end())
         for (const auto& owner : aliases->second) {
             if (local_view_owner(owner))
@@ -413,14 +418,14 @@ void check_view_escape(const Expr* value, const CfgState& state) {
     for (const auto& [path, fact] : collect_views(value, state)) {
         std::set<ViewLocation> visiting;
         for (const auto& [root, prefix] : fact.references) {
-            if (root->hasLocalStorage() && !root->getType()->isReferenceType()) {
+            if (local_view_storage(root)) {
                 report_uaf(value->getExprLoc(), value->getSourceRange(), 3,
                            "borrowed view escapes via a reference capture of local storage");
                 return;
             }
         }
         for (const auto& [root, prefix] : fact.lifetime_references) {
-            if (root->hasLocalStorage() && !root->getType()->isReferenceType()) {
+            if (local_view_storage(root)) {
                 report_uaf(value->getExprLoc(), value->getSourceRange(), 3,
                            "borrowed view escapes via a reference capture of local storage");
                 return;

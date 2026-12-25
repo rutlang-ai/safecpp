@@ -760,6 +760,19 @@ void tracked_capture_metadata_wrapper_escape(Store& a) {
     // expected-warning@+1 {{borrowed view escapes}}
     submit([ref] { return ref.value.size(); });
 }
+void tracked_capture_extended_temporary_metadata_escape(Store& a) {
+    const auto& bytes = Bytes(a.data(), 1);
+    // expected-warning@+1 {{borrowed view escapes}}
+    submit([&bytes] { return bytes.size(); });
+}
+void tracked_capture_extended_temporary_read_escape(Store& a) {
+    const auto& bytes = Bytes(a.data(), 1);
+    // expected-warning@+1 {{borrowed view escapes}}
+    submit([&bytes] { return bytes.front(); });
+}
+void tracked_capture_caller_view_clean(const Bytes& bytes) {
+    submit([&bytes] { return bytes.size(); });
+}
 int tracked_capture_metadata_immediate(Store& a) {
     Bytes bytes(a.data(), 1);
     auto read = [&bytes] { return bytes.size(); };

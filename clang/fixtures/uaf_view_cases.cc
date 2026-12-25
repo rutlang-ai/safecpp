@@ -752,6 +752,27 @@ char tracked_conditional_record_reference_field(Store& a, Store& b, Store& c, bo
     // expected-warning@+1 {{after owning lease/slot}}
     return *ref.value.data;
 }
+char tracked_conditional_local_record_read(Store& a, bool flag) {
+    Slice first{a.data(), 1}, second{a.data(), 2};
+    Slice& ref = flag ? first : second;
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *ref.data;
+}
+int tracked_conditional_local_record_clean(Store& a, bool flag) {
+    Slice first{a.data(), 1}, second{a.data(), 2};
+    Slice& ref = flag ? first : second;
+    a.reset();
+    return ref.size;
+}
+char tracked_conditional_local_record_weak_write(Store& a, Store& b, bool flag) {
+    Slice first{a.data(), 1}, second{a.data(), 2};
+    Slice& ref = flag ? first : second;
+    ref = Slice{b.data(), 1};
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *first.data;
+}
 int tracked_conditional_reference_size(Store& a, Store& b, bool flag) {
     Slice x{a.data(), 1}, y{b.data(), 2};
     TrackedRecordReference first{x};

@@ -7201,8 +7201,16 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                     bind_views(var, {}, init, state);
                 if (var->getType()->isReferenceType() &&
                     var->getType().getNonReferenceType()->isRecordType() && init) {
-                    if (extends_view_temporary(var))
+                    ViewFact deferred;
+                    for (const auto& [root, reference_path] : resolved_view_locations(init, state))
+                        deferred.references.emplace(root, reference_path);
+                    if (!deferred.references.empty()) {
+                        ViewTree tree;
+                        tree[ViewPath{}].merge(deferred);
+                        state.views[var] = std::move(tree);
+                    } else if (extends_view_temporary(var)) {
                         bind_views(var, {}, init, state);
+                    }
                 }
                 rebind_var_aliases(var, init, decl_stmt, state);
             }
@@ -7273,9 +7281,10 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 if (isa_and_nonnull<MemberExpr>(lhs) &&
                     (lhs->getType()->isPointerType() || is_std_view(lhs->getType()))) {
                     ViewPath path;
-                    if (const auto* root = view_location(lhs, path);
-                        root && (!root->getType()->isReferenceType() ||
-                                 extends_view_temporary(root))) {
+                    const auto* root = view_location(lhs, path);
+                    if ((root && (!root->getType()->isReferenceType() ||
+                                  extends_view_temporary(root))) ||
+                        (!root && !resolved_view_locations(lhs, state).empty())) {
                         bind_resolved(lhs, bop->getRHS(), bop, state);
                         return;
                     }
@@ -7324,11 +7333,21 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                                         const Stmt* origin) -> bool {
             ViewPath path;
             const auto* root = view_location(lhs, path);
+            const auto resolved = root ? std::set<ViewLocation>{}
+                                       : resolved_view_locations(lhs, state);
             if (root && method && method->getOverloadedOperator() == OO_Equal &&
                 (!root->getType()->isReferenceType() || extends_view_temporary(root)) &&
                 !is_tracked_conn_type(lhs->getType()) && !is_tracked_owner_type(lhs->getType()) &&
                 (is_std_view(lhs->getType()) || (method->isDefaulted() &&
                  (method->isCopyAssignmentOperator() || method->isMoveAssignmentOperator())))) {
+                eval_expr(rhs, state, report_diagnostics, cfg_stmts, unevaluated_stmts);
+                bind_resolved(lhs, rhs, origin, state);
+                return true;
+            }
+            if (!root && method && method->getOverloadedOperator() == OO_Equal &&
+                !resolved.empty() && !is_tracked_conn_type(lhs->getType()) &&
+                !is_tracked_owner_type(lhs->getType()) && method->isDefaulted() &&
+                (method->isCopyAssignmentOperator() || method->isMoveAssignmentOperator())) {
                 eval_expr(rhs, state, report_diagnostics, cfg_stmts, unevaluated_stmts);
                 bind_resolved(lhs, rhs, origin, state);
                 return true;

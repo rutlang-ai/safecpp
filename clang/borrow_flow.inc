@@ -41,6 +41,11 @@ static std::set<ViewLocation> resolved_view_locations(const Expr* expr, const Cf
     visit_reference_leaves(expr, [&](const Expr*, const VarDecl* root, ViewPath path) {
         if (root) work.emplace_back(root, std::move(path));
     });
+    if (work.empty()) {
+        ViewPath path;
+        if (const auto* root = view_location(expr, path, false))
+            work.emplace_back(root, std::move(path));
+    }
     while (!work.empty()) {
         auto current = std::move(work.front());
         work.pop_front();
@@ -51,7 +56,20 @@ static std::set<ViewLocation> resolved_view_locations(const Expr* expr, const Cf
         if (it == state.views.end()) continue;
         bool expanded = false;
         for (const auto& [prefix, fact] : it->second) {
-            if (prefix.empty() || !under_path(current.second, prefix)) continue;
+            if (prefix.empty()) {
+                if (!current.first->getType()->isReferenceType() ||
+                    !current.first->getType().getNonReferenceType()->isRecordType() ||
+                    extends_view_temporary(current.first))
+                    continue;
+                for (const auto& [next, next_path] : fact.references) {
+                    ViewPath combined = next_path;
+                    combined.insert(combined.end(), current.second.begin(), current.second.end());
+                    work.emplace_back(next, std::move(combined));
+                }
+                expanded |= !fact.references.empty();
+                continue;
+            }
+            if (!under_path(current.second, prefix)) continue;
             const auto* field = dyn_cast<FieldDecl>(prefix.back());
             if (!field) continue;
             const auto type = field->getType();
@@ -225,6 +243,18 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
                             all.lifetime_references.emplace(root, std::move(path));
                         else
                             all.references.emplace(root, std::move(path));
+                        return;
+                    }
+                    const auto locations = resolved_view_locations(leaf, state);
+                    if (!locations.empty()) {
+                        for (const auto& [target, target_path] : locations) {
+                            auto combined = target_path;
+                            combined.insert(combined.end(), prefix.begin(), prefix.end());
+                            if (metadata)
+                                all.lifetime_references.emplace(target, std::move(combined));
+                            else
+                                all.references.emplace(target, std::move(combined));
+                        }
                         return;
                     }
                     if (metadata)
@@ -482,7 +512,8 @@ void check_view_escape(const Expr* value, const CfgState& state) {
                 return;
             }
         }
-        if (!fact.references.empty() && view_fact_has_local_owner(fact, state, visiting)) {
+        if ((!fact.references.empty() || !fact.lifetime_references.empty()) &&
+            view_fact_has_local_owner(fact, state, visiting)) {
             report_uaf(value->getExprLoc(), value->getSourceRange(), 3,
                        "borrowed view escapes via a reference capture of local storage");
             return;

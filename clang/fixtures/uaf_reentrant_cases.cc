@@ -432,4 +432,189 @@ SAFECPP_NO_REENTER void good_no_reenter_calls_unevaluated_helper() {
     helper_unevaluated_ops();
 }
 
+struct DtorPump {
+    ~DtorPump() { dispatch_conn_events(); }
+};
+
+struct AnnotatedDtorPump {
+    SAFECPP_MAY_REENTER(Conn) ~AnnotatedDtorPump();
+};
+
+struct DefaultedDtorWrapper {
+    DtorPump p;
+};
+
+struct DerivedDtorWrapper : DtorPump {};
+
+void helper_destroys_dtor_pump() {
+    DtorPump p;
+    (void)p;
+}
+
+void helper_destroys_annotated_dtor_pump() {
+    AnnotatedDtorPump p;
+    (void)p;
+}
+
+void helper_destroys_defaulted_dtor_wrapper() {
+    DefaultedDtorWrapper w;
+    (void)w;
+}
+
+void helper_destroys_derived_dtor_wrapper() {
+    DerivedDtorWrapper d;
+    (void)d;
+}
+
+void helper_destroys_dtor_pump_array() {
+    DtorPump arr[2];
+    (void)arr;
+}
+
+void helper_destroys_temp_dtor_pump() {
+    (void)DtorPump{};
+}
+
+void helper_deletes_dtor_pump(DtorPump* p) {
+    delete p;
+}
+
+void helper_unevaluated_dtor_ops() {
+    (void)sizeof(DtorPump{});
+    (void)noexcept(DtorPump{});
+}
+
+char good_unevaluated_dtor_preserves_view(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_unevaluated_dtor_ops();
+    return *h;
+}
+
+char good_dtor_after_return_value(ConnSlot& conn) {
+    const char* h = conn.header();
+    DtorPump p;
+    (void)p;
+    return *h;
+}
+
+char good_pinned_across_dtor_pump(ConnSlot& conn) {
+    const char* h = conn.header();
+    {
+        ConnPin pin(conn);
+        DtorPump p;
+        (void)p;
+    }
+    return *h;
+}
+
+char bad_helper_destroys_dtor_pump(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_destroys_dtor_pump();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_destroys_annotated_dtor_pump(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_destroys_annotated_dtor_pump();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_destroys_defaulted_dtor_wrapper(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_destroys_defaulted_dtor_wrapper();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_destroys_derived_dtor_wrapper(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_destroys_derived_dtor_wrapper();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_destroys_dtor_pump_array(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_destroys_dtor_pump_array();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_destroys_temp_dtor_pump(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_destroys_temp_dtor_pump();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_deletes_dtor_pump(ConnSlot& conn, DtorPump* p) {
+    const char* h = conn.header();
+    helper_deletes_dtor_pump(p);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_direct_scope_exit_dtor_pump(ConnSlot& conn) {
+    const char* h = conn.header();
+    {
+        DtorPump p;
+        (void)p;
+    }
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_direct_temp_dtor_pump(ConnSlot& conn) {
+    const char* h = conn.header();
+    (void)DtorPump{};
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_direct_delete_dtor_pump(ConnSlot& conn, DtorPump* p) {
+    const char* h = conn.header();
+    delete p;
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_destroys_dtor_pump() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    DtorPump p;
+    (void)p;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_calls_dtor_pump_helper() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    helper_destroys_dtor_pump();
+}
+
+struct SAFECPP_STABLE_LEASE ScopedConnPin {
+    explicit ScopedConnPin(ConnSlot&);
+    ~ScopedConnPin() {}
+};
+
+char good_scoped_pin_outlives_dtor_pump(ConnSlot& conn) {
+    const char* h = conn.header();
+    {
+        ScopedConnPin pin(conn);
+        DtorPump p;
+        (void)p;
+    }
+    return *h;
+}
+
+char bad_scoped_pin_destroyed_before_dtor_pump(ConnSlot& conn) {
+    const char* h = conn.header();
+    {
+        DtorPump p;
+        ScopedConnPin pin(conn);
+        (void)p;
+    }
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
 }  // namespace reentrant_cases

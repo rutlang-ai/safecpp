@@ -93,6 +93,52 @@ void test_secret_buffer_wipe() {
     EXPECT(buf.try_assign(key, sizeof(key)));
     EXPECT(buf.size() == sizeof(key));
     EXPECT(buf.redact().original_size == sizeof(key));
+
+    // Self-aliasing slices obtained via as_sensitive().try_forward() must preserve
+    // source bytes and zero the unused tail.
+    origin_authority origin{2, 0x1111ULL, 443};
+    const u8* secret_ptr = nullptr;
+    size_t secret_len = 0;
+    EXPECT(buf.as_sensitive<AuthorizationTag>().try_forward(
+               origin, origin, forward_policy::SameOriginOnly, &secret_ptr, &secret_len) ==
+           forward_outcome::Forwarded);
+    EXPECT(secret_ptr != nullptr && secret_len == sizeof(key));
+
+    // Full self-alias.
+    EXPECT(buf.try_assign(secret_ptr, secret_len));
+    EXPECT(buf.size() == 6);
+    EXPECT(secret_ptr[0] == 's' && secret_ptr[5] == 't');
+    for (size_t i = 6; i < 16; ++i) EXPECT(secret_ptr[i] == 0);
+
+    // Suffix slice ("cret").
+    EXPECT(buf.try_assign(secret_ptr + 2, 4));
+    EXPECT(buf.size() == 4);
+    EXPECT(secret_ptr[0] == 'c' && secret_ptr[1] == 'r' && secret_ptr[2] == 'e' &&
+           secret_ptr[3] == 't');
+    for (size_t i = 4; i < 16; ++i) EXPECT(secret_ptr[i] == 0);
+
+    // Interior slice ("re").
+    EXPECT(buf.try_assign(secret_ptr + 1, 2));
+    EXPECT(buf.size() == 2);
+    EXPECT(secret_ptr[0] == 'r' && secret_ptr[1] == 'e');
+    for (size_t i = 2; i < 16; ++i) EXPECT(secret_ptr[i] == 0);
+
+    // Prefix slice ("r").
+    EXPECT(buf.try_assign(secret_ptr, 1));
+    EXPECT(buf.size() == 1);
+    EXPECT(secret_ptr[0] == 'r');
+    for (size_t i = 1; i < 16; ++i) EXPECT(secret_ptr[i] == 0);
+
+    // Over-capacity or null non-empty input must fail without modifying buffer.
+    EXPECT(!buf.try_assign(nullptr, 1));
+    EXPECT(!buf.try_assign(key, 17));
+    EXPECT(buf.size() == 1 && secret_ptr[0] == 'r');
+
+    // Zero-length aliased slice clears the entire buffer.
+    EXPECT(buf.try_assign(secret_ptr, 0));
+    EXPECT(buf.size() == 0);
+    for (size_t i = 0; i < 16; ++i) EXPECT(secret_ptr[i] == 0);
+
     buf.wipe();
     EXPECT(buf.size() == 0);
 }

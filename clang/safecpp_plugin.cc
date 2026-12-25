@@ -6525,12 +6525,53 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         std::deque<const FunctionDecl*> queue{fn};
         local_kinds.try_emplace(fn);
 
+        auto dtor_may_matter = [](const CXXDestructorDecl* dtor) {
+            if (!dtor) return false;
+            if (!dtor->isTrivial()) return true;
+            std::set<std::string> probe;
+            for (const FunctionDecl* redecl : dtor->redecls())
+                collect_direct_reenter_kinds(redecl, probe);
+            return !probe.empty();
+        };
+
+        auto record_edge = [&](const FunctionDecl* caller,
+                               const FunctionDecl* target,
+                               std::set<std::string>& kinds) {
+            if (!target) return;
+            target = target->getCanonicalDecl();
+            if (auto cached = reenter_summary_cache.find(target);
+                cached != reenter_summary_cache.end()) {
+                kinds.insert(cached->second.begin(), cached->second.end());
+            } else {
+                edges[caller].insert(target);
+                if (local_kinds.try_emplace(target).second) queue.push_back(target);
+            }
+        };
+
         struct DirectCallCollector : RecursiveASTVisitor<DirectCallCollector> {
+            ASTContext& ctx;
             std::set<const FunctionDecl*>& callees;
             std::set<std::string>& direct_kinds;
-            DirectCallCollector(std::set<const FunctionDecl*>& callees,
+            DirectCallCollector(ASTContext& ctx,
+                                std::set<const FunctionDecl*>& callees,
                                 std::set<std::string>& direct_kinds)
-                : callees(callees), direct_kinds(direct_kinds) {}
+                : ctx(ctx), callees(callees), direct_kinds(direct_kinds) {}
+            static bool collector_dtor_may_matter(const CXXDestructorDecl* dtor) {
+                if (!dtor) return false;
+                if (!dtor->isTrivial()) return true;
+                std::set<std::string> probe;
+                for (const FunctionDecl* redecl : dtor->redecls())
+                    collect_direct_reenter_kinds(redecl, probe);
+                return !probe.empty();
+            }
+            void add_record_dtor(QualType type) {
+                if (type.isNull() || type->isReferenceType() || type->isDependentType()) return;
+                type = ctx.getBaseElementType(type);
+                if (const auto* rec = type->getAsCXXRecordDecl(); rec && rec->hasDefinition()) {
+                    if (const auto* dtor = rec->getDestructor(); collector_dtor_may_matter(dtor))
+                        callees.insert(dtor->getCanonicalDecl());
+                }
+            }
             bool TraverseLambdaExpr(LambdaExpr* lambda) {
                 if (!lambda) return true;
                 // Capture initializers execute when constructing the lambda, whereas
@@ -6556,6 +6597,24 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                     callees.insert(decl->getCanonicalDecl());
                 return true;
             }
+            bool VisitVarDecl(const VarDecl* var) {
+                if (var && !var->hasGlobalStorage() && !var->isImplicit() &&
+                    !isa<ParmVarDecl>(var))
+                    add_record_dtor(var->getType());
+                return true;
+            }
+            bool VisitCXXBindTemporaryExpr(const CXXBindTemporaryExpr* expr) {
+                if (expr && expr->getTemporary()) {
+                    if (const auto* dtor = expr->getTemporary()->getDestructor();
+                        collector_dtor_may_matter(dtor))
+                        callees.insert(dtor->getCanonicalDecl());
+                }
+                return true;
+            }
+            bool VisitCXXDeleteExpr(const CXXDeleteExpr* expr) {
+                if (expr) add_record_dtor(expr->getDestroyedType());
+                return true;
+            }
             bool VisitCallExpr(const CallExpr* call) {
                 if (const auto* callee = call->getDirectCallee()) {
                     callees.insert(callee->getCanonicalDecl());
@@ -6579,10 +6638,35 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             auto& kinds = local_kinds[cur];
             for (const FunctionDecl* redecl : cur->redecls())
                 collect_direct_reenter_kinds(redecl, kinds);
+            if (const auto* dtor = dyn_cast<CXXDestructorDecl>(cur)) {
+                if (const auto* rec = dtor->getParent(); rec && rec->hasDefinition()) {
+                    for (const auto& base : rec->bases()) {
+                        QualType bt = context.getBaseElementType(base.getType());
+                        if (const auto* brec = bt->getAsCXXRecordDecl();
+                            brec && brec->hasDefinition()) {
+                            if (const auto* bdtor = brec->getDestructor(); dtor_may_matter(bdtor))
+                                record_edge(cur, bdtor, kinds);
+                        }
+                    }
+                    if (!rec->isUnion()) {
+                        for (const auto* field : rec->fields()) {
+                            QualType ft = field->getType();
+                            if (ft->isReferenceType() || ft->isDependentType()) continue;
+                            ft = context.getBaseElementType(ft);
+                            if (const auto* frec = ft->getAsCXXRecordDecl();
+                                frec && frec->hasDefinition()) {
+                                if (const auto* fdtor = frec->getDestructor();
+                                    dtor_may_matter(fdtor))
+                                    record_edge(cur, fdtor, kinds);
+                            }
+                        }
+                    }
+                }
+            }
             const FunctionDecl* def = nullptr;
             if (!cur->hasBody(def) || !def || !def->getBody()) continue;
             std::set<const FunctionDecl*> callees;
-            DirectCallCollector collector(callees, kinds);
+            DirectCallCollector collector(context, callees, kinds);
             collector.TraverseStmt(def->getBody());
             if (const auto* ctor = dyn_cast<CXXConstructorDecl>(def)) {
                 for (const CXXCtorInitializer* init : ctor->inits()) {
@@ -6593,15 +6677,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                         collector.TraverseStmt(init->getInit());
                 }
             }
-            for (const FunctionDecl* target : callees) {
-                if (auto cached = reenter_summary_cache.find(target);
-                    cached != reenter_summary_cache.end()) {
-                    kinds.insert(cached->second.begin(), cached->second.end());
-                } else {
-                    edges[cur].insert(target);
-                    if (local_kinds.try_emplace(target).second) queue.push_back(target);
-                }
-            }
+            for (const FunctionDecl* target : callees) record_edge(cur, target, kinds);
         }
 
         bool changed = true;
@@ -6737,15 +6813,24 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         if (!pinned_conns.empty()) state.stable_conn_leases[var] = std::move(pinned_conns);
     }
 
-    void apply_reenter_kinds(const Expr* origin,
+    void apply_reenter_kinds(const Stmt* origin,
                              const std::set<std::string>& kinds,
                              CfgState& state,
-                             bool report_diagnostics) {
+                             bool report_diagnostics,
+                             SourceLocation diag_loc = {},
+                             SourceRange diag_range = {}) {
         if (!origin || kinds.empty()) return;
         if (report_diagnostics && current_function &&
             annotated(current_function, "safecpp.no_reenter")) {
-            report_uaf(origin->getExprLoc(),
-                       origin->getSourceRange(),
+            if (diag_loc.isInvalid()) {
+                if (const auto* expr = dyn_cast<Expr>(origin))
+                    diag_loc = expr->getExprLoc();
+                else
+                    diag_loc = origin->getBeginLoc();
+            }
+            if (diag_range.isInvalid()) diag_range = origin->getSourceRange();
+            report_uaf(diag_loc,
+                       diag_range,
                        4,
                        "SAFECPP_NO_REENTER function invokes reentrant call");
         }
@@ -6791,6 +6876,44 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         if (!ctor_expr) return;
         if (const CXXConstructorDecl* ctor = ctor_expr->getConstructor())
             apply_reenter_kinds(ctor_expr, function_reenter_kinds(ctor), state, report_diagnostics);
+    }
+
+    void apply_reentrant_implicit_dtor(const CFGElement& elem,
+                                       const llvm::DenseSet<const Stmt*>& unevaluated_stmts,
+                                       CfgState& state,
+                                       bool report_diagnostics) {
+        if (const auto auto_dtor = elem.getAs<CFGAutomaticObjDtor>()) {
+            const VarDecl* var = auto_dtor->getVarDecl();
+            const Stmt* trigger = auto_dtor->getTriggerStmt();
+            if (!trigger || unevaluated_stmts.count(trigger)) return;
+            // End stable-lease pins in LIFO destruction order so later destructors
+            // in the same scope exit do not observe an already-destroyed pin.
+            if (var && is_stable_lease_type(var->getType())) {
+                state.stable_leases.erase(var);
+                state.stable_conn_leases.erase(var);
+            }
+            const CXXDestructorDecl* dtor = auto_dtor->getDestructorDecl(context);
+            if (!dtor) return;
+            const SourceLocation loc = var ? var->getLocation() : trigger->getEndLoc();
+            const SourceRange range = var ? var->getSourceRange() : trigger->getSourceRange();
+            apply_reenter_kinds(
+                trigger, function_reenter_kinds(dtor), state, report_diagnostics, loc, range);
+            return;
+        }
+        if (const auto temp_dtor = elem.getAs<CFGTemporaryDtor>()) {
+            const CXXDestructorDecl* dtor = temp_dtor->getDestructorDecl(context);
+            const CXXBindTemporaryExpr* bind = temp_dtor->getBindTemporaryExpr();
+            if (!dtor || !bind || unevaluated_stmts.count(bind)) return;
+            apply_reenter_kinds(bind, function_reenter_kinds(dtor), state, report_diagnostics);
+            return;
+        }
+        if (const auto del_dtor = elem.getAs<CFGDeleteDtor>()) {
+            const CXXDestructorDecl* dtor = del_dtor->getDestructorDecl(context);
+            const CXXDeleteExpr* del = del_dtor->getDeleteExpr();
+            if (!dtor || !del || unevaluated_stmts.count(del)) return;
+            apply_reenter_kinds(del, function_reenter_kinds(dtor), state, report_diagnostics);
+            return;
+        }
     }
 
     void invalidate_owner(const OwnerKey& key,
@@ -8082,8 +8205,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             return incomplete("statement traversal failed");
 
         CFG::BuildOptions opts;
-        opts.AddImplicitDtors = false;
-        opts.AddTemporaryDtors = false;
+        opts.AddImplicitDtors = true;
+        opts.AddTemporaryDtors = true;
         const std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, body, &context, opts);
         if (!cfg) return incomplete("CFG construction failed");
 
@@ -8153,6 +8276,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                     if (!unevaluated_stmts.count(cfg_s)) {
                         eval_expr(cfg_s, cur, false, cfg_stmts, unevaluated_stmts, true);
                     }
+                } else {
+                    apply_reentrant_implicit_dtor(elem, unevaluated_stmts, cur, false);
                 }
             }
             out_states[bid] = std::move(cur);
@@ -8189,6 +8314,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                         }
                         eval_expr(cfg_s, cur, true, cfg_stmts, unevaluated_stmts, true);
                     }
+                } else {
+                    apply_reentrant_implicit_dtor(elem, unevaluated_stmts, cur, true);
                 }
             }
             if (const Stmt* term = b->getTerminatorCondition()) {

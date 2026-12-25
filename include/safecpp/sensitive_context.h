@@ -239,8 +239,9 @@ public:
 
     [[nodiscard]] bool try_assign(const u8* src, size_t len) noexcept {
         if (len > Capacity || (len > 0 && src == nullptr)) return false;
-        wipe();
-        if (len > 0) __builtin_memcpy(bytes_, src, len);
+        // Copy before wiping so slices aliasing bytes_ are preserved without UB.
+        if (len > 0 && src != bytes_) __builtin_memmove(bytes_, src, len);
+        if (len < Capacity) explicit_zero(bytes_ + len, Capacity - len);
         len_ = len;
         return true;
     }

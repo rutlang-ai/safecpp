@@ -39,6 +39,13 @@ int select(bool valid) {
     return result;
 }
 #endif
+#ifdef TEST_RESET
+#include "safecpp/complete_reset.h"
+struct SAFECPP_REUSABLE ResetEntry {
+    SAFECPP_RESET_FIELD int size;
+    SAFECPP_ACQUIRE bool acquire() { return true; }
+};
+#endif
 #ifdef TEST_POINTER
 struct Storage { void* context; };
 #endif
@@ -133,8 +140,8 @@ void encode(bool flag) {
         self.run_cli(0, '--checks', 'cfg', self.source)
 
     def test_default_and_individual_checks(self):
-        self.assertIn('[cfg+borrow, pointer, heap, allocator, init]', self.run_cli(0, self.source))
-        for name in ('cfg', 'pointer', 'heap', 'allocator', 'borrow', 'init'):
+        self.assertIn('[cfg+borrow, pointer, heap, allocator, init, reset]', self.run_cli(0, self.source))
+        for name in ('cfg', 'pointer', 'heap', 'allocator', 'borrow', 'init', 'reset'):
             with self.subTest(name=name):
                 flags = [self.source, '--', '-DTEST_' + name.upper()]
                 diagnostic = 'asynchronous operation retains stack storage' if name == 'borrow' else name + '=1'
@@ -153,6 +160,15 @@ void encode(bool flag) {
         self.assertEqual([r['ruleId'] for r in results], ['safecpp/init'])
         self.assertEqual(results[0]['locations'][0]['physicalLocation']['region']['startLine'], 2)
         self.assertIn('init=1', self.run_cli(1, *args, '--', '-w'))
+
+    def test_reset_sarif(self):
+        report = self.root / 'reset.sarif'
+        args = ['--checks', 'reset', '--sarif', report, self.source, '--', '-DTEST_RESET']
+        self.assertIn("publication may not reset field 'size'", self.run_cli(1, *args))
+        results = json.loads(report.read_text())['runs'][0]['results']
+        self.assertEqual([r['ruleId'] for r in results], ['safecpp/reset'])
+        self.assertIn('startLine', results[0]['locations'][0]['physicalLocation']['region'])
+        self.assertIn('reset=1', self.run_cli(1, *args, '-w'))
 
     def test_combined_checks(self):
         result = self.run_cli(1, '--checks', 'heap,cfg,borrow,heap', self.source, '--',

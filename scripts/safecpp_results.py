@@ -114,6 +114,8 @@ def findings(result):
                                "constructor may leave field '",
                                "incomplete definite initialization analysis")):
             gate = 'init'
+        elif message.startswith('[reset] '):
+            gate = 'reset'
         if gate:
             seen[gate] += 1
         elif severity == 'warning':

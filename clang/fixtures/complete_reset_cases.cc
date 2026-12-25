@@ -1,0 +1,224 @@
+#include "safecpp/complete_reset.h"
+
+namespace reset_cases {
+using Callback = void (*)(void*);
+
+struct SAFECPP_REUSABLE Entry {
+    SAFECPP_PRESERVE const int id;
+    SAFECPP_GENERATION unsigned generation;
+    SAFECPP_RESET_FIELD int size = 0;
+    SAFECPP_RESET_CALLBACK(context) Callback callback;
+    SAFECPP_RESET_FIELD void* context;
+    SAFECPP_RETIRE_FIELD int fd;
+
+    SAFECPP_RETIRES(fd) void close_old();
+    SAFECPP_RETIRES(fd) void close_old_noexcept() noexcept;
+    SAFECPP_RESETS(callback) SAFECPP_RESETS(context) void clear_callback();
+    SAFECPP_PUBLISH void publish() const;
+    void release();
+
+    SAFECPP_ACQUIRE bool good(bool available, int length) {
+        if (!available) {
+            release();
+            return false;
+        }
+        close_old();
+        fd = -1;
+        ++generation;
+        if (length > 0) size = length;
+        else size = 0;
+        callback = nullptr;
+        context = nullptr;
+        publish();
+        return true;
+    }
+
+    SAFECPP_ACQUIRE void good_void_with_noexcept_helper() {
+        close_old_noexcept();
+        ++generation;
+        size = 0;
+        clear_callback();
+    }
+
+    SAFECPP_ACQUIRE bool missing_context() {
+        close_old();
+        generation++;
+        callback = nullptr;
+        size = 0;
+        // expected-warning@+1 {{publication may not reset field 'context'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool partial(bool overwrite) {
+        close_old();
+        clear_callback();
+        generation += 1;
+        if (overwrite) size = 1;
+        // expected-warning@+1 {{publication may not reset field 'size'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool premature() {
+        close_old();
+        clear_callback();
+        size = 0;
+        // expected-warning@+1 {{publication may not advance field 'generation'}}
+        publish();
+        return false;
+    }
+
+    SAFECPP_ACQUIRE bool overwrite() {
+        // expected-warning@+1 {{overwrite before retirement of field 'fd'}}
+        fd = -1;
+        clear_callback();
+        ++generation;
+        size = 1;
+        // expected-warning@+1 {{publication may not retire field 'fd'}}
+        return true;
+    }
+};
+
+struct SAFECPP_REUSABLE Item {
+    SAFECPP_RESET_FIELD int value;
+    SAFECPP_PRESERVE int shard;
+    void unknown();
+    SAFECPP_RESETS(value) void reset_value();
+
+    SAFECPP_ACQUIRE void other_instance(Item& other) {
+        other.reset_value();
+        other.value = 1;
+        unknown();
+    } // expected-warning {{publication may not reset field 'value'}}
+
+    SAFECPP_ACQUIRE void preserve() {
+        reset_value();
+        // expected-warning@+1 {{write to preserved field 'shard'}}
+        shard = 1;
+    }
+
+    SAFECPP_ACQUIRE void loop(bool again) {
+        while (again) value = 1;
+    } // expected-warning {{publication may not reset field 'value'}}
+
+    SAFECPP_ACQUIRE void once(bool again) {
+        do { value = 1; } while (again);
+    }
+
+    SAFECPP_ACQUIRE void failure(bool bad) {
+        if (bad) throw 1;
+        value = 42;
+    }
+};
+
+SAFECPP_RESETS(value) void refill(Item&);
+SAFECPP_PUBLISH void enqueue(const Item&);
+SAFECPP_ACQUIRE bool acquire(Item& item, bool ok) {
+    if (!ok) return false;
+    refill(item);
+    enqueue(item);
+    return true;
+}
+
+SAFECPP_ACQUIRE bool stale(Item& item, bool ok) {
+    item.value = item.value + 1;
+    // expected-warning@+1 {{publication may not reset field 'value'}}
+    return ok;
+}
+
+SAFECPP_ACQUIRE bool wrong_owner(Item& item, Item& other) {
+    refill(other);
+    // expected-warning@+1 {{publication may not reset field 'value'}}
+    enqueue(item);
+    return false;
+}
+
+struct SAFECPP_REUSABLE Incomplete {
+    // expected-warning@+1 {{expected exactly one policy for field 'new_field'}}
+    int new_field;
+    // expected-warning@+1 {{expected exactly one policy for field 'conflict'}}
+    SAFECPP_RESET_FIELD SAFECPP_PRESERVE int conflict;
+    // expected-warning@+1 {{generation must be an unsigned integer}}
+    SAFECPP_GENERATION int serial;
+    // expected-warning@+1 {{callback requires a distinct reset context pointer}}
+    SAFECPP_RESET_CALLBACK(missing) Callback cb;
+    // expected-warning@+1 {{callback must be a paired function pointer}}
+    SAFECPP_RESET_FIELD Callback raw;
+    // expected-warning@+1 {{unsupported non-scalar}}
+    SAFECPP_RESET_FIELD Item nested;
+};
+
+// expected-warning@+1 {{reusable records cannot be unions}}
+union SAFECPP_REUSABLE BadUnion { int data; };
+
+// expected-warning@+1 {{helper effect does not match field 'shard'}}
+SAFECPP_RESETS(shard) void bad_effect(Item&);
+// expected-warning@+1 {{invalid reset contract or receiver}}
+SAFECPP_RESETS(value) bool conditional(Item&);
+// expected-warning@+1 {{invalid reset contract or receiver}}
+SAFECPP_ACQUIRE int wrong_result(Item&);
+
+struct Plain { int ignored; };
+
+struct SAFECPP_REUSABLE Status {
+    SAFECPP_RESET_FIELD int value;
+    SAFECPP_RESET_FIELD int limit;
+    SAFECPP_GENERATION unsigned generation;
+
+    SAFECPP_PUBLISH void expose();
+    SAFECPP_ADVANCES(generation) void bump();
+    SAFECPP_ACQUIRE bool correlated(bool ok) {
+        if (ok) {
+            value = limit = 0;
+            ++generation;
+        }
+        return ok;
+    }
+    SAFECPP_ACQUIRE bool negative(int result) {
+        bool failed = result < 0;
+        if (!failed) {
+            value = 1;
+            limit = value;
+            bump();
+        }
+        return !failed;
+    }
+    SAFECPP_ACQUIRE bool changed(bool ok) {
+        ++generation;
+        limit = 0;
+        if (ok) value = 1;
+        ok = !ok;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return ok;
+    }
+    SAFECPP_ACQUIRE bool stale_copy() {
+        ++generation;
+        value = 1;
+        value = limit;
+        limit = 2;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+    SAFECPP_ACQUIRE bool through_alias() {
+        auto& ref = *this;
+        ref.limit = 1;
+        ref.value = 2;
+        // expected-warning@+1 {{publication may not advance field 'generation'}}
+        ref.expose();
+        return false;
+    }
+    SAFECPP_ACQUIRE bool invalid_generation() {
+        // expected-warning@+1 {{generation requires an increment}}
+        generation = 0;
+        return false;
+    }
+};
+
+struct SAFECPP_REUSABLE Overwrite {
+    SAFECPP_RESET_FIELD int value;
+    SAFECPP_ACQUIRE bool all() {
+        // expected-warning@+1 {{whole-object overwrite bypasses field policies}}
+        *this = {};
+        return false;
+    }
+};
+}  // namespace reset_cases

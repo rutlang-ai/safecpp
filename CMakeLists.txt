@@ -84,6 +84,11 @@ if(SAFECPP_BUILD_TESTS)
     target_compile_options(test_safecpp_object_lifetime PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
     add_test(NAME test_safecpp_object_lifetime COMMAND test_safecpp_object_lifetime)
 
+    add_executable(test_safecpp_semantic_int tests/test_semantic_int.cc)
+    target_link_libraries(test_safecpp_semantic_int PRIVATE safecpp::headers)
+    target_compile_options(test_safecpp_semantic_int PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+    add_test(NAME test_safecpp_semantic_int COMMAND test_safecpp_semantic_int)
+
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         add_test(NAME test_safecpp_bounded_io_codegen
             COMMAND ${CMAKE_COMMAND}
@@ -102,6 +107,18 @@ if(SAFECPP_BUILD_TESTS)
                 -Xclang -verify -Xclang -verify-ignore-unexpected=note
                 -I${CMAKE_CURRENT_SOURCE_DIR}/include
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_object_lifetime_compile_fail.cc
+        )
+        add_test(NAME test_safecpp_semantic_int_compile_fail
+            COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only
+                -Xclang -verify -Xclang -verify-ignore-unexpected=note
+                -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_semantic_int_compile_fail.cc
+        )
+        add_test(NAME test_safecpp_semantic_int_codegen
+            COMMAND ${CMAKE_COMMAND}
+                -DCOMPILER=${CMAKE_CXX_COMPILER}
+                -DINCLUDE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/include
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_semantic_int_codegen.cmake
         )
         if(SAFECPP_BUILD_CLANG_PLUGIN)
             include(tests/gates.cmake)

@@ -1,12 +1,20 @@
 // Sensitive data and log-redaction gate (roadmap #12):
-// - Flags passing unredacted `SAFECPP_SENSITIVE` values, fields, or expressions
-//   directly to `SAFECPP_LOG_SINK` functions/methods/parameters without going
-//   through a `SAFECPP_REDACTED` wrapper.
-// - Flags assigning unredacted `SAFECPP_SENSITIVE` data into a `SAFECPP_LOG_SINK` field.
+// - Intraprocedural CFG may-taint dataflow over local variables and parameters
+//   initialized or assigned from `SAFECPP_SENSITIVE` values, fields, or out-params
+//   of sensitive receivers (e.g. `sensitive_value::try_forward`).
+// - Flags unredacted sensitive expressions passed to `SAFECPP_LOG_SINK` functions,
+//   member methods, or parameters, assigned to `SAFECPP_LOG_SINK` fields, or used
+//   in aggregate initializers targeting `SAFECPP_LOG_SINK` fields.
+// - Propagates taint into nested lambda captures and clears taint when a plain
+//   local variable is overwritten with non-sensitive data.
 class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
     ASTContext& context;
     std::string checkout;
     std::set<std::pair<unsigned, std::string>> reported;
+    llvm::DenseSet<const FunctionDecl*> analyzed_functions;
+    std::map<const CXXRecordDecl*, std::set<const VarDecl*>> lambda_captured_taint;
+
+    using TaintSet = std::set<const VarDecl*>;
 
     static bool has_annot(const Decl* decl, llvm::StringRef tag) {
         if (!decl) return false;
@@ -56,13 +64,34 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         return record_has_annot(type->getAsCXXRecordDecl(), "safecpp.sensitive");
     }
 
-    static bool expr_is_sensitive(const Expr* expr, unsigned depth = 0) {
+    static bool is_intrinsically_sensitive_decl(const ValueDecl* decl) {
+        if (!decl) return false;
+        return has_annot(decl, "safecpp.sensitive") || is_sensitive_type(decl->getType());
+    }
+
+    static const VarDecl* direct_var(const Expr* expr) {
+        if (!expr) return nullptr;
+        expr = expr->IgnoreParenImpCasts();
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr))
+            return dyn_cast<VarDecl>(ref->getDecl());
+        return nullptr;
+    }
+
+    static const VarDecl* address_of_var(const Expr* expr) {
+        if (!expr) return nullptr;
+        expr = expr->IgnoreParenImpCasts();
+        if (const auto* uop = dyn_cast<UnaryOperator>(expr); uop && uop->getOpcode() == UO_AddrOf)
+            return direct_var(uop->getSubExpr());
+        return nullptr;
+    }
+
+    static bool expr_is_sensitive(const Expr* expr, const TaintSet& tainted, unsigned depth = 0) {
         if (!expr || depth > 24) return false;
         expr = expr->IgnoreParenImpCasts();
         if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr))
-            return expr_is_sensitive(cleanups->getSubExpr(), depth + 1);
+            return expr_is_sensitive(cleanups->getSubExpr(), tainted, depth + 1);
         if (const auto* mat = dyn_cast<MaterializeTemporaryExpr>(expr))
-            return expr_is_sensitive(mat->getSubExpr(), depth + 1);
+            return expr_is_sensitive(mat->getSubExpr(), tainted, depth + 1);
 
         // An explicit SAFECPP_REDACTED call sanitizes its subexpressions for logging.
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
@@ -72,10 +101,11 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             }
             if (is_sensitive_type(call->getType())) return true;
             if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
-                if (expr_is_sensitive(mcall->getImplicitObjectArgument(), depth + 1)) return true;
+                if (expr_is_sensitive(mcall->getImplicitObjectArgument(), tainted, depth + 1))
+                    return true;
             }
             for (const Expr* arg : call->arguments()) {
-                if (expr_is_sensitive(arg, depth + 1)) return true;
+                if (expr_is_sensitive(arg, tainted, depth + 1)) return true;
             }
             return false;
         }
@@ -84,27 +114,252 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
 
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
             if (has_annot(ref->getDecl(), "safecpp.sensitive")) return true;
+            if (const auto* var = dyn_cast<VarDecl>(ref->getDecl()); var && tainted.count(var))
+                return true;
             return false;
         }
         if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
             if (has_annot(mem->getMemberDecl(), "safecpp.sensitive")) return true;
-            return expr_is_sensitive(mem->getBase(), depth + 1);
+            return expr_is_sensitive(mem->getBase(), tainted, depth + 1);
         }
         if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr))
-            return expr_is_sensitive(cast->getSubExpr(), depth + 1);
+            return expr_is_sensitive(cast->getSubExpr(), tainted, depth + 1);
         if (const auto* cond = dyn_cast<AbstractConditionalOperator>(expr))
-            return expr_is_sensitive(cond->getTrueExpr(), depth + 1) ||
-                   expr_is_sensitive(cond->getFalseExpr(), depth + 1);
+            return expr_is_sensitive(cond->getTrueExpr(), tainted, depth + 1) ||
+                   expr_is_sensitive(cond->getFalseExpr(), tainted, depth + 1);
         if (const auto* uop = dyn_cast<UnaryOperator>(expr))
-            return expr_is_sensitive(uop->getSubExpr(), depth + 1);
+            return expr_is_sensitive(uop->getSubExpr(), tainted, depth + 1);
         if (const auto* sub = dyn_cast<ArraySubscriptExpr>(expr))
-            return expr_is_sensitive(sub->getBase(), depth + 1);
+            return expr_is_sensitive(sub->getBase(), tainted, depth + 1);
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
-            if (bin->getOpcode() == BO_Comma) return expr_is_sensitive(bin->getRHS(), depth + 1);
-            return expr_is_sensitive(bin->getLHS(), depth + 1) ||
-                   expr_is_sensitive(bin->getRHS(), depth + 1);
+            if (bin->getOpcode() == BO_Comma)
+                return expr_is_sensitive(bin->getRHS(), tainted, depth + 1);
+            return expr_is_sensitive(bin->getLHS(), tainted, depth + 1) ||
+                   expr_is_sensitive(bin->getRHS(), tainted, depth + 1);
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            for (const Expr* arg : ctor->arguments())
+                if (expr_is_sensitive(arg, tainted, depth + 1)) return true;
+            return false;
+        }
+        if (const auto* list = dyn_cast<InitListExpr>(expr)) {
+            for (const Expr* init : list->inits())
+                if (expr_is_sensitive(init, tainted, depth + 1)) return true;
+            return false;
         }
         return false;
+    }
+
+    void check_init_list(const InitListExpr* list, const TaintSet& state, bool diagnose) {
+        if (!diagnose || !list) return;
+        const auto* rec = list->getType()->getAsCXXRecordDecl();
+        if (!rec || !rec->hasDefinition()) return;
+        unsigned idx = 0;
+        for (const auto* field : rec->getDefinition()->fields()) {
+            if (field->isUnnamedBitField()) continue;
+            if (idx >= list->getNumInits()) break;
+            const Expr* init = list->getInit(idx++);
+            if (has_annot(field, "safecpp.log_sink") && expr_is_sensitive(init, state)) {
+                report(init->getSourceRange(),
+                       "unredacted sensitive value assigned to log sink field");
+            }
+        }
+    }
+
+    static const LambdaExpr* unwrap_lambda(const Expr* expr) {
+        while (expr) {
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr)) {
+                expr = cleanups->getSubExpr();
+                continue;
+            }
+            if (const auto* mat = dyn_cast<MaterializeTemporaryExpr>(expr)) {
+                expr = mat->getSubExpr();
+                continue;
+            }
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr);
+                ctor && ctor->getNumArgs() == 1) {
+                expr = ctor->getArg(0);
+                continue;
+            }
+            return dyn_cast<LambdaExpr>(expr);
+        }
+        return nullptr;
+    }
+
+    void process_lambda(const LambdaExpr* lambda, const TaintSet& state) {
+        if (!lambda) return;
+        const auto* closure = lambda->getLambdaClass();
+        if (!closure) return;
+        auto init_it = lambda->capture_init_begin();
+        for (const auto& cap : lambda->captures()) {
+            const Expr* init = init_it != lambda->capture_init_end() ? *init_it++ : nullptr;
+            if (!cap.capturesVariable()) continue;
+            const auto* captured = dyn_cast<VarDecl>(cap.getCapturedVar());
+            if (!captured) continue;
+            const bool tainted =
+                (init && expr_is_sensitive(init, state)) || state.count(captured) ||
+                is_intrinsically_sensitive_decl(captured);
+            if (tainted) lambda_captured_taint[closure].insert(captured);
+        }
+        if (const auto* call_op = lambda->getCallOperator()) analyze_function(call_op);
+    }
+
+    void transfer_stmt(const Stmt* stmt, TaintSet& state, bool diagnose) {
+        if (!stmt) return;
+        if (const auto* decl_stmt = dyn_cast<DeclStmt>(stmt)) {
+            for (const Decl* d : decl_stmt->decls()) {
+                const auto* var = dyn_cast<VarDecl>(d);
+                if (!var) continue;
+                if (const Expr* init = var->getInit()) {
+                    if (const auto* lambda = unwrap_lambda(init)) process_lambda(lambda, state);
+                    if (is_intrinsically_sensitive_decl(var)) {
+                        state.insert(var);
+                    } else if (expr_is_sensitive(init, state)) {
+                        state.insert(var);
+                    } else {
+                        state.erase(var);
+                    }
+                    if (const auto* list = dyn_cast<InitListExpr>(init->IgnoreParenImpCasts()))
+                        check_init_list(list, state, diagnose);
+                } else if (is_intrinsically_sensitive_decl(var)) {
+                    state.insert(var);
+                }
+            }
+            return;
+        }
+
+        if (const auto* list = dyn_cast<InitListExpr>(stmt)) {
+            check_init_list(list, state, diagnose);
+            return;
+        }
+
+        if (const auto* lambda = dyn_cast<LambdaExpr>(stmt)) {
+            process_lambda(lambda, state);
+            return;
+        }
+
+        if (const auto* op = dyn_cast<BinaryOperator>(stmt); op && op->isAssignmentOp()) {
+            const Expr* lhs = op->getLHS()->IgnoreParenImpCasts();
+            const bool rhs_sensitive = expr_is_sensitive(op->getRHS(), state);
+            bool lhs_sink = false;
+            if (const auto* mem = dyn_cast<MemberExpr>(lhs))
+                lhs_sink = has_annot(mem->getMemberDecl(), "safecpp.log_sink");
+            else if (const auto* ref = dyn_cast<DeclRefExpr>(lhs))
+                lhs_sink = has_annot(ref->getDecl(), "safecpp.log_sink");
+            if (diagnose && lhs_sink && rhs_sensitive) {
+                report(op->getRHS()->getSourceRange(),
+                       "unredacted sensitive value assigned to log sink field");
+            }
+            if (const auto* var = direct_var(lhs)) {
+                if (rhs_sensitive || is_intrinsically_sensitive_decl(var))
+                    state.insert(var);
+                else if (op->getOpcode() == BO_Assign)
+                    state.erase(var);
+            }
+            return;
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(stmt)) {
+            const auto* callee = call->getDirectCallee();
+            // Extracting raw pointers from a sensitive receiver (e.g. try_forward(&out, &len))
+            // taints the pointer out-parameter variable.
+            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                const bool recv_sensitive =
+                    expr_is_sensitive(mcall->getImplicitObjectArgument(), state);
+                const bool redacted = callee && has_annot(callee, "safecpp.redacted");
+                if (recv_sensitive && !redacted) {
+                    for (const Expr* arg : mcall->arguments()) {
+                        if (const auto* out_var = address_of_var(arg)) {
+                            const QualType t = out_var->getType().getCanonicalType();
+                            if (t->isPointerType()) state.insert(out_var);
+                        }
+                    }
+                }
+            }
+
+            if (diagnose && callee) {
+                const bool whole_sink = has_annot(callee, "safecpp.log_sink");
+                const unsigned num_params = callee->getNumParams();
+                const unsigned offset = isa<CXXOperatorCallExpr>(call) &&
+                                                isa<CXXMethodDecl>(callee) &&
+                                                !cast<CXXMethodDecl>(callee)->isStatic()
+                                            ? 1
+                                            : 0;
+                for (unsigned i = offset; i < call->getNumArgs(); ++i) {
+                    const unsigned param_idx = i - offset;
+                    const bool param_sink =
+                        whole_sink ||
+                        (param_idx < num_params &&
+                         has_annot(callee->getParamDecl(param_idx), "safecpp.log_sink"));
+                    if (!param_sink) continue;
+                    if (expr_is_sensitive(call->getArg(i), state)) {
+                        report(call->getArg(i)->getSourceRange(),
+                               "unredacted sensitive value passed to log sink");
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    void analyze_function(const FunctionDecl* fn) {
+        if (!fn || !fn->doesThisDeclarationHaveABody() || fn->isDependentContext()) return;
+        if (!in_scope(fn->getLocation())) return;
+        if (!analyzed_functions.insert(fn).second) return;
+
+        CFG::BuildOptions opts;
+        opts.AddImplicitDtors = false;
+        opts.AddTemporaryDtors = false;
+        auto graph = CFG::buildCFG(fn, fn->getBody(), &context, opts);
+        if (!graph || graph->getNumBlockIDs() > 4096) return;
+
+        TaintSet entry_taint;
+        for (const auto* param : fn->parameters()) {
+            if (is_intrinsically_sensitive_decl(param)) entry_taint.insert(param);
+        }
+        if (const auto* method = dyn_cast<CXXMethodDecl>(fn)) {
+            if (const auto* parent = method->getParent(); parent && parent->isLambda()) {
+                if (auto it = lambda_captured_taint.find(parent);
+                    it != lambda_captured_taint.end()) {
+                    entry_taint.insert(it->second.begin(), it->second.end());
+                }
+            }
+        }
+
+        std::map<const CFGBlock*, TaintSet> incoming;
+        incoming.emplace(&graph->getEntry(), entry_taint);
+        std::deque<const CFGBlock*> work{&graph->getEntry()};
+        unsigned steps = 0;
+        const unsigned max_steps = graph->getNumBlockIDs() * 16 + 64;
+
+        while (!work.empty() && steps++ < max_steps) {
+            const auto* block = work.front();
+            work.pop_front();
+            TaintSet out = incoming.at(block);
+            for (const auto& elem : *block) {
+                if (auto item = elem.getAs<CFGStmt>()) transfer_stmt(item->getStmt(), out, false);
+            }
+            for (const auto& edge : block->succs()) {
+                const auto* next = edge.getReachableBlock();
+                if (!next) continue;
+                auto [it, fresh] = incoming.try_emplace(next, out);
+                if (fresh) {
+                    work.push_back(next);
+                } else {
+                    const size_t before = it->second.size();
+                    it->second.insert(out.begin(), out.end());
+                    if (it->second.size() != before) work.push_back(next);
+                }
+            }
+        }
+
+        for (const auto& [block, start] : incoming) {
+            TaintSet state = start;
+            for (const auto& elem : *block) {
+                if (auto item = elem.getAs<CFGStmt>()) transfer_stmt(item->getStmt(), state, true);
+            }
+        }
     }
 
 public:
@@ -116,36 +371,11 @@ public:
 
     bool shouldVisitTemplateInstantiations() const { return true; }
 
-    bool VisitCallExpr(const CallExpr* call) {
-        if (!in_scope(call->getExprLoc())) return true;
-        const auto* callee = call->getDirectCallee();
-        if (!callee) return true;
-        const bool whole_sink = has_annot(callee, "safecpp.log_sink");
-        const unsigned num_params = callee->getNumParams();
-        for (unsigned i = 0; i < call->getNumArgs(); ++i) {
-            const bool param_sink =
-                whole_sink || (i < num_params && has_annot(callee->getParamDecl(i), "safecpp.log_sink"));
-            if (!param_sink) continue;
-            if (expr_is_sensitive(call->getArg(i))) {
-                report(call->getArg(i)->getSourceRange(),
-                       "unredacted sensitive value passed to log sink");
-            }
-        }
-        return true;
-    }
-
-    bool VisitBinaryOperator(const BinaryOperator* op) {
-        if (!op->isAssignmentOp() || !in_scope(op->getOperatorLoc())) return true;
-        const Expr* lhs = op->getLHS()->IgnoreParenImpCasts();
-        bool lhs_sink = false;
-        if (const auto* mem = dyn_cast<MemberExpr>(lhs))
-            lhs_sink = has_annot(mem->getMemberDecl(), "safecpp.log_sink");
-        else if (const auto* ref = dyn_cast<DeclRefExpr>(lhs))
-            lhs_sink = has_annot(ref->getDecl(), "safecpp.log_sink");
-        if (lhs_sink && expr_is_sensitive(op->getRHS())) {
-            report(op->getRHS()->getSourceRange(),
-                   "unredacted sensitive value assigned to log sink field");
-        }
+    bool VisitFunctionDecl(const FunctionDecl* fn) {
+        // Defer lambda call operators until the enclosing LambdaExpr propagates captures.
+        if (const auto* m = dyn_cast<CXXMethodDecl>(fn); m && m->getParent()->isLambda())
+            return true;
+        analyze_function(fn);
         return true;
     }
 };

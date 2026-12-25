@@ -377,6 +377,7 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
         void run() {
             CFG::BuildOptions options;
             options.setAllAlwaysAdd();
+            options.AddEHEdges = true;
             auto graph = CFG::buildCFG(fn, fn->getBody(), &gate.context, options);
             if (!graph || graph->getNumBlockIDs() > 4096) {
                 gate.report(fn->getLocation(), "cannot build bounded acquisition CFG");

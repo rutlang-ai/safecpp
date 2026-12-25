@@ -17,8 +17,21 @@ struct SAFECPP_SLOT SplitBuffer {
     SAFECPP_INVALIDATES_REGION(all) void arena_reset();
 };
 
+struct SAFECPP_POOLED_OBJECT ConnWithSplitBuf {
+    SplitBuffer buf;
+};
+void close_conn(ConnWithSplitBuf* c SAFECPP_INVALIDATES);
+
 void consume_head_free(SplitBuffer& buf SAFECPP_INVALIDATES_REGION(head));
 void rebind_free(SplitBuffer& buf SAFECPP_REBINDS);
+std::span<const char> free_head_view(const SplitBuffer& buf SAFECPP_VIEW_REGION(head));
+std::span<const char> free_tail_view(const SplitBuffer& buf SAFECPP_VIEW_REGION(tail));
+
+// Redeclaration mismatch on region contract must be rejected.
+// expected-note@+1 {{first declaration is here}}
+const char* mismatched_region(const SplitBuffer& buf SAFECPP_VIEW_REGION(head));
+// expected-error@+1 {{resource contract must be declared on the first declaration}}
+const char* mismatched_region(const SplitBuffer& buf SAFECPP_VIEW_REGION(tail));
 
 struct PairView {
     std::span<const char> header;
@@ -31,6 +44,18 @@ char good_disjoint_tail_preserved(SplitBuffer& buf) {
     (void)h;
     buf.consume_head(4);
     // Tail has a proven disjoint region and survives consuming head.
+    return t.front();
+}
+
+char good_free_function_region_preserved(SplitBuffer& buf) {
+    auto t = free_tail_view(buf);
+    consume_head_free(buf);
+    return t.front();
+}
+
+char good_nested_conn_slot_disjoint_preserved(ConnWithSplitBuf* conn) {
+    auto t = conn->buf.tail();
+    conn->buf.consume_head(4);
     return t.front();
 }
 
@@ -56,11 +81,51 @@ char good_fresh_lookup_after_consume(SplitBuffer& buf) {
     return h.front();
 }
 
+char good_lambda_disjoint_tail(SplitBuffer& buf) {
+    auto t = buf.tail();
+    auto read_tail = [t] { return t.front(); };
+    buf.consume_head(2);
+    return read_tail();
+}
+
 char bad_head_used_after_consume_head(SplitBuffer& buf) {
     auto h = buf.head();
     buf.consume_head(4);
     // expected-warning@+1 {{after owning lease/slot}}
     return h.front();
+}
+
+char bad_free_head_view_invalidated(SplitBuffer& buf) {
+    auto h = free_head_view(buf);
+    buf.consume_head(4);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return h.front();
+}
+
+char bad_nested_conn_close_kills_disjoint_tail(ConnWithSplitBuf* conn) {
+    auto t = conn->buf.tail();
+    close_conn(conn);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return t.front();
+}
+
+char bad_lambda_captures_consumed_head(SplitBuffer& buf) {
+    auto h = buf.head();
+    auto read_head = [h] { return h.front(); };
+    buf.consume_head(2);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return read_head();
+}
+
+char bad_loop_carried_head_invalidation(SplitBuffer& buf, int n) {
+    auto h = buf.head();
+    char acc = 0;
+    for (int i = 0; i < n; ++i) {
+        // expected-warning@+1 {{after owning lease/slot}}
+        acc += h.front();
+        buf.consume_head(1);
+    }
+    return acc;
 }
 
 char bad_head_subspan_used_after_consume(SplitBuffer& buf) {

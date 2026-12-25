@@ -6517,39 +6517,75 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         fn = fn->getCanonicalDecl();
         if (auto it = reenter_summary_cache.find(fn); it != reenter_summary_cache.end())
             return it->second;
-        // Insert empty entry first to break recursion cycles cleanly.
-        auto [it, _] = reenter_summary_cache.try_emplace(fn);
-        std::set<std::string> kinds;
-        for (const FunctionDecl* redecl : fn->redecls()) collect_direct_reenter_kinds(redecl, kinds);
-        const FunctionDecl* def = nullptr;
-        if (fn->hasBody(def) && def && def->getBody()) {
-            struct CalleeCollector : RecursiveASTVisitor<CalleeCollector> {
-                UafCfgGateVisitor& self;
-                std::set<std::string>& kinds;
-                CalleeCollector(UafCfgGateVisitor& self, std::set<std::string>& kinds)
-                    : self(self), kinds(kinds) {}
-                bool VisitCallExpr(const CallExpr* call) {
-                    if (const auto* callee = call->getDirectCallee()) {
-                        const auto& sub = self.function_reenter_kinds(callee);
-                        kinds.insert(sub.begin(), sub.end());
-                    } else if (const auto* callee_expr = call->getCallee()) {
-                        const Expr* base = strip_wrappers(callee_expr);
-                        if (const auto* uop = dyn_cast_or_null<UnaryOperator>(base);
-                            uop && uop->getOpcode() == UO_Deref)
-                            base = strip_wrappers(uop->getSubExpr());
-                        if (const auto* ref = dyn_cast_or_null<DeclRefExpr>(base))
-                            collect_direct_reenter_kinds(ref->getDecl(), kinds);
-                        else if (const auto* mem = dyn_cast_or_null<MemberExpr>(base))
-                            collect_direct_reenter_kinds(mem->getMemberDecl(), kinds);
-                    }
-                    return true;
+
+        // Collect reachable uncached call-graph component and solve to fixed point
+        // so mutual recursion cycles (a <-> b) always receive identical summaries.
+        std::map<const FunctionDecl*, std::set<std::string>> local_kinds;
+        std::map<const FunctionDecl*, std::set<const FunctionDecl*>> edges;
+        std::deque<const FunctionDecl*> queue{fn};
+        local_kinds.try_emplace(fn);
+
+        struct DirectCallCollector : RecursiveASTVisitor<DirectCallCollector> {
+            std::set<const FunctionDecl*>& callees;
+            std::set<std::string>& direct_kinds;
+            DirectCallCollector(std::set<const FunctionDecl*>& callees,
+                                std::set<std::string>& direct_kinds)
+                : callees(callees), direct_kinds(direct_kinds) {}
+            bool VisitCallExpr(const CallExpr* call) {
+                if (const auto* callee = call->getDirectCallee()) {
+                    callees.insert(callee->getCanonicalDecl());
+                } else if (const auto* callee_expr = call->getCallee()) {
+                    const Expr* base = strip_wrappers(callee_expr);
+                    if (const auto* uop = dyn_cast_or_null<UnaryOperator>(base);
+                        uop && uop->getOpcode() == UO_Deref)
+                        base = strip_wrappers(uop->getSubExpr());
+                    if (const auto* ref = dyn_cast_or_null<DeclRefExpr>(base))
+                        collect_direct_reenter_kinds(ref->getDecl(), direct_kinds);
+                    else if (const auto* mem = dyn_cast_or_null<MemberExpr>(base))
+                        collect_direct_reenter_kinds(mem->getMemberDecl(), direct_kinds);
                 }
-            };
-            CalleeCollector collector{*this, kinds};
+                return true;
+            }
+        };
+
+        while (!queue.empty()) {
+            const FunctionDecl* cur = queue.front();
+            queue.pop_front();
+            auto& kinds = local_kinds[cur];
+            for (const FunctionDecl* redecl : cur->redecls())
+                collect_direct_reenter_kinds(redecl, kinds);
+            const FunctionDecl* def = nullptr;
+            if (!cur->hasBody(def) || !def || !def->getBody()) continue;
+            std::set<const FunctionDecl*> callees;
+            DirectCallCollector collector(callees, kinds);
             collector.TraverseStmt(def->getBody());
+            for (const FunctionDecl* target : callees) {
+                if (auto cached = reenter_summary_cache.find(target);
+                    cached != reenter_summary_cache.end()) {
+                    kinds.insert(cached->second.begin(), cached->second.end());
+                } else {
+                    edges[cur].insert(target);
+                    if (local_kinds.try_emplace(target).second) queue.push_back(target);
+                }
+            }
         }
-        it->second = std::move(kinds);
-        return it->second;
+
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (const auto& [caller, targets] : edges) {
+                auto& caller_kinds = local_kinds[caller];
+                const size_t before = caller_kinds.size();
+                for (const FunctionDecl* target : targets) {
+                    const auto& tk = local_kinds[target];
+                    caller_kinds.insert(tk.begin(), tk.end());
+                }
+                if (caller_kinds.size() != before) changed = true;
+            }
+        }
+
+        for (auto& [node, kinds] : local_kinds) reenter_summary_cache[node] = std::move(kinds);
+        return reenter_summary_cache[fn];
     }
 
     std::set<std::string> call_reenter_kinds(const CallExpr* call) {
@@ -8169,6 +8205,18 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         return false;
     }
 
+    static bool all_prefixed_annots_present(const Decl* subject,
+                                            const Decl* original,
+                                            llvm::StringRef prefix) {
+        if (!subject) return true;
+        for (const auto* attr : subject->specific_attrs<AnnotateAttr>()) {
+            const llvm::StringRef name = attr->getAnnotation();
+            if (!name.starts_with(prefix)) continue;
+            if (!original || !annotated(original, name)) return false;
+        }
+        return true;
+    }
+
     void check_resource_contract(const FunctionDecl* fn,
                                  const Decl* subject,
                                  const Decl* original) {
@@ -8179,10 +8227,10 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         const auto* first = fn->getFirstDecl();
         if (first != fn &&
             ((view && (!has_view_attr(original) ||
-                       view_region_attr(subject) != view_region_attr(original))) ||
+                       !all_prefixed_annots_present(subject, original, "safecpp.view_region."))) ||
              (invalidates &&
               (!has_invalidation_attr(original) ||
-               invalidation_region_attr(subject) != invalidation_region_attr(original))))) {
+               !all_prefixed_annots_present(subject, original, "safecpp.invalidates_region."))))) {
             const auto id = diagnostics.getCustomDiagID(
                 DiagnosticsEngine::Error,
                 "resource contract must be declared on the first declaration of %0");

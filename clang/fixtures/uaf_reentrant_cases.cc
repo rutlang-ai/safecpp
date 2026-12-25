@@ -9,13 +9,26 @@ struct SAFECPP_SLOT SAFECPP_OWNER_KIND(Conn) ConnSlot {
     SAFECPP_VIEW std::span<const char> payload() const;
 };
 
+struct SAFECPP_POOLED_OBJECT SAFECPP_OWNER_KIND(Conn) PooledConn {
+    int fd;
+};
+
 struct SAFECPP_SLOT SAFECPP_OWNER_KIND(Config) ConfigSlot {
     SAFECPP_VIEW const char* value() const;
 };
 
 struct SAFECPP_STABLE_LEASE ConnPin {
     explicit ConnPin(ConnSlot&);
+    explicit ConnPin(PooledConn*);
     SAFECPP_INVALIDATES void release();
+};
+
+ConnPin pin_conn(ConnSlot&);
+
+using EventFn = void (*)();
+struct EventDispatcher {
+    SAFECPP_MAY_REENTER(Conn) void flush();
+    EventFn on_event SAFECPP_MAY_REENTER(Conn);
 };
 
 SAFECPP_MAY_REENTER(Conn) void dispatch_conn_events();
@@ -24,11 +37,35 @@ SAFECPP_MAY_REENTER_ALL void dispatch_any_event();
 // Transitive helper in the same TU: automatically summarized as may_reenter(Conn).
 void transitive_dispatch() { dispatch_conn_events(); }
 
+// Mutual recursion cycle: both ping() and pong() must inherit may_reenter(Conn)
+// regardless of which function is queried first.
+void mutual_pong(int depth);
+void mutual_ping(int depth) {
+    if (depth > 0) mutual_pong(depth - 1);
+}
+void mutual_pong(int depth) {
+    if (depth > 0) mutual_ping(depth - 1);
+    else dispatch_conn_events();
+}
+
 char good_pinned_across_reenter(ConnSlot& conn) {
     ConnPin pin(conn);
     const char* h = conn.header();
     dispatch_conn_events();
     return *h;
+}
+
+char good_factory_pin_across_reenter(ConnSlot& conn) {
+    auto pin = pin_conn(conn);
+    const char* h = conn.header();
+    mutual_ping(2);
+    return *h;
+}
+
+int good_pooled_conn_pinned(PooledConn* conn) {
+    ConnPin pin(conn);
+    dispatch_conn_events();
+    return conn->fd;
 }
 
 char good_pinned_span_across_reenter(ConnSlot& conn) {
@@ -59,11 +96,45 @@ char bad_unpinned_after_direct_reenter(ConnSlot& conn) {
     return *h;
 }
 
+char bad_unpinned_after_mutual_recursion(ConnSlot& conn) {
+    const char* h = conn.header();
+    mutual_ping(3);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_unpinned_after_member_reenter(ConnSlot& conn, EventDispatcher& disp) {
+    const char* h = conn.header();
+    disp.flush();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_unpinned_after_member_callback_field(ConnSlot& conn, EventDispatcher& disp) {
+    const char* h = conn.header();
+    disp.on_event();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+int bad_unpinned_pooled_conn_after_reenter(PooledConn* conn) {
+    dispatch_conn_events();
+    // expected-warning@+1 {{use of connection or pooled object after close/free}}
+    return conn->fd;
+}
+
 char bad_unpinned_span_after_transitive_reenter(ConnSlot& conn) {
     auto body = conn.payload();
     transitive_dispatch();
     // expected-warning@+1 {{after owning lease/slot}}
     return body.front();
+}
+
+char bad_lambda_captured_view_across_reenter(ConnSlot& conn) {
+    auto read = [p = conn.header()] { return *p; };
+    dispatch_conn_events();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return read();
 }
 
 char bad_other_conn_not_pinned(ConnSlot& pinned, ConnSlot& other) {
@@ -97,6 +168,15 @@ char bad_pin_released_early(ConnSlot& conn) {
     return *h;
 }
 
+char bad_pin_conditionally_released_before_reenter(ConnSlot& conn, bool drop) {
+    ConnPin pin(conn);
+    const char* h = conn.header();
+    if (drop) pin.release();
+    dispatch_conn_events();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
 char bad_conditional_reenter_branch_join(ConnSlot& conn, bool notify) {
     const char* h = conn.header();
     if (notify) dispatch_conn_events();
@@ -122,6 +202,11 @@ char bad_reenter_all_invalidates_config(ConfigSlot& cfg) {
 SAFECPP_NO_REENTER void bad_no_reenter_calls_reentrant() {
     // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
     transitive_dispatch();
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_calls_indirect(ReenterCallback cb SAFECPP_MAY_REENTER(Conn)) {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    cb();
 }
 
 }  // namespace reentrant_cases

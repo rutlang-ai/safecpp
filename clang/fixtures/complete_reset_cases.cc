@@ -221,4 +221,77 @@ struct SAFECPP_REUSABLE Overwrite {
         return false;
     }
 };
+
+struct SAFECPP_REUSABLE SwitchAndTry {
+    SAFECPP_RESET_FIELD int kind;
+    SAFECPP_GENERATION unsigned gen;
+
+    void may_throw();
+
+    SAFECPP_ACQUIRE bool switch_complete(int mode) {
+        ++gen;
+        switch (mode) {
+            case 0: kind = 1; break;
+            case 1: kind = 2; break;
+            default: kind = 0; break;
+        }
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool switch_missing_default(int mode) {
+        ++gen;
+        switch (mode) {
+            case 0: kind = 1; break;
+            case 1: kind = 2; break;
+        }
+        // expected-warning@+1 {{publication may not reset field 'kind'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool try_catch_recovery() {
+        ++gen;
+        try {
+            may_throw();
+            kind = 1;
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool try_catch_publishes_unreset() {
+        ++gen;
+        try {
+            may_throw();
+            kind = 1;
+        } catch (...) {
+            // expected-warning@+1 {{publication may not reset field 'kind'}}
+            return true;
+        }
+        return true;
+    }
+};
+
+template <typename T>
+struct SAFECPP_REUSABLE TemplatedSlot {
+    SAFECPP_RESET_FIELD T payload;
+    SAFECPP_GENERATION unsigned gen;
+
+    SAFECPP_ACQUIRE bool ok(T v) {
+        ++gen;
+        payload = v;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad() {
+        ++gen;
+        // expected-warning@+1 {{publication may not reset field 'payload'}}
+        return true;
+    }
+};
+
+void instantiate_templated_slot(TemplatedSlot<int>& s) {
+    (void)s.ok(7);
+    (void)s.bad();
+}
 }  // namespace reset_cases

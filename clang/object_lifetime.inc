@@ -1,9 +1,13 @@
 // Object lifetime and byte-operation gate (roadmap #5):
-// - Rejects memcpy/memmove/memset/bcopy/bzero on non-trivially-copyable or
-//   polymorphic object pointers, and constant-size overruns of known objects/arrays.
-// - Rejects reinterpreting raw byte storage (char*/unsigned char*/std::byte*/void*)
-//   as a non-implicit-lifetime type, or from statically under-aligned or undersized
-//   byte array storage.
+// - Rejects memcpy/memmove/memset/bcopy/bzero (including std:: and __builtin_
+//   variants) on non-trivially-copyable or polymorphic object pointers, even
+//   when routed through explicit void*/byte-pointer casts.
+// - Rejects constant-size bytewise overruns of known objects or arrays.
+// - Rejects reinterpreting raw byte storage (char/signed char/unsigned char/
+//   std::byte arrays or pointers, including casts through void* from raw byte
+//   storage) as a non-implicit-lifetime type, or from under-aligned / undersized
+//   byte arrays (including constant byte offsets such as `buf + 1` or `&buf[k]`).
+// - Avoids false positives on opaque C callback `void*` context pointers.
 class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> {
     ASTContext& context;
     std::string checkout;
@@ -39,9 +43,9 @@ class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> 
         warnings.report(context, loc, ("[lifetime] " + reason).c_str(), sm.getExpansionRange(range));
     }
 
-    static bool is_raw_byte_type(QualType type) {
+    // Strict raw byte element types (excludes opaque `void`).
+    static bool is_strict_byte_type(QualType type) {
         type = type.getCanonicalType().getUnqualifiedType();
-        if (type->isVoidType()) return true;
         if (const auto* bt = type->getAs<BuiltinType>()) {
             switch (bt->getKind()) {
                 case BuiltinType::Char_S:
@@ -61,6 +65,11 @@ class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> 
         return false;
     }
 
+    static bool is_raw_byte_or_void(QualType type) {
+        type = type.getCanonicalType().getUnqualifiedType();
+        return type->isVoidType() || is_strict_byte_type(type);
+    }
+
     static const Expr* unwrap_to_pre_void_ptr(const Expr* expr) {
         while (expr) {
             expr = expr->IgnoreParens();
@@ -74,7 +83,7 @@ class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> 
             }
             if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr)) {
                 const QualType dst = cast->getType().getCanonicalType();
-                if (dst->isPointerType() && is_raw_byte_type(dst->getPointeeType())) {
+                if (dst->isPointerType() && is_raw_byte_or_void(dst->getPointeeType())) {
                     expr = cast->getSubExpr();
                     continue;
                 }
@@ -123,7 +132,7 @@ class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> 
                                              bool check_polymorphic) {
         type = type.getCanonicalType().getUnqualifiedType();
         if (type.isNull() || type->isDependentType() || type->isIncompleteType() ||
-            is_raw_byte_type(type))
+            is_raw_byte_or_void(type))
             return false;
         if (!type.isTriviallyCopyableType(ctx)) return true;
         if (check_polymorphic) {
@@ -134,19 +143,49 @@ class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> 
         return false;
     }
 
-    static const ValueDecl* direct_storage_decl(const Expr* expr) {
+    // Resolve a direct byte-array storage declaration plus any constant byte offset
+    // (supports `buf`, `&buf[k]`, `buf + k`, and `k + buf`).
+    const ValueDecl* direct_storage_decl(const Expr* expr, int64_t& byte_offset) const {
+        byte_offset = 0;
         expr = unwrap_to_pre_void_ptr(expr);
         if (!expr) return nullptr;
+
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+            bin && (bin->getOpcode() == BO_Add || bin->getOpcode() == BO_Sub)) {
+            const Expr* lhs = bin->getLHS()->IgnoreParenImpCasts();
+            const Expr* rhs = bin->getRHS()->IgnoreParenImpCasts();
+            if (bin->getOpcode() == BO_Add) {
+                if (auto val = rhs->getIntegerConstantExpr(context);
+                    val && val->isSignedIntN(63)) {
+                    int64_t base_off = 0;
+                    if (const auto* decl = direct_storage_decl(lhs, base_off)) {
+                        byte_offset = base_off + val->getSExtValue();
+                        return decl;
+                    }
+                }
+                if (auto val = lhs->getIntegerConstantExpr(context);
+                    val && val->isSignedIntN(63)) {
+                    int64_t base_off = 0;
+                    if (const auto* decl = direct_storage_decl(rhs, base_off)) {
+                        byte_offset = base_off + val->getSExtValue();
+                        return decl;
+                    }
+                }
+            }
+            return nullptr;
+        }
+
         if (const auto* op = dyn_cast<UnaryOperator>(expr); op && op->getOpcode() == UO_AddrOf)
             expr = op->getSubExpr()->IgnoreParens();
         if (const auto* arr = dyn_cast<ArraySubscriptExpr>(expr)) {
             if (const auto* idx = arr->getIdx()) {
-                // Only inspect element 0 (&buf[0]); nonzero offsets may deliberately align.
-                if (const auto* lit = dyn_cast<IntegerLiteral>(idx->IgnoreParenImpCasts());
-                    lit && lit->getValue() == 0)
+                if (auto val = idx->getIntegerConstantExpr(context);
+                    val && val->isSignedIntN(63)) {
+                    byte_offset = val->getSExtValue();
                     expr = arr->getBase()->IgnoreParenImpCasts();
-                else
+                } else {
                     return nullptr;
+                }
             }
         }
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr))
@@ -192,25 +231,33 @@ class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> 
         }
     }
 
+    static uint64_t effective_alignment(uint64_t base_align, uint64_t offset) {
+        if (offset == 0) return base_align;
+        const uint64_t lowbit = offset & (~offset + 1);
+        return lowbit < base_align ? lowbit : base_align;
+    }
+
     void check_raw_storage_cast(const ExplicitCastExpr* cast) {
         const QualType dst_type = cast->getType().getCanonicalType();
         if (!dst_type->isPointerType()) return;
         const QualType target = dst_type->getPointeeType().getCanonicalType().getUnqualifiedType();
         if (target->isDependentType() || target->isIncompleteType() || target->isFunctionType() ||
-            is_raw_byte_type(target))
+            is_raw_byte_or_void(target))
             return;
 
-        const Expr* src = cast->getSubExpr();
+        // Unwrap casts to void* so `reinterpret_cast<T*>(static_cast<void*>(byte_buf))`
+        // is inspected, while genuinely opaque `void* ctx` callback pointers are NOT
+        // falsely treated as raw byte buffers.
+        const Expr* src = unwrap_to_pre_void_ptr(cast->getSubExpr());
+        if (!src) return;
         const QualType src_ptr_type = src->getType().getCanonicalType();
         if (!src_ptr_type->isPointerType() && !src_ptr_type->isArrayType()) return;
         const QualType src_pointee =
             src_ptr_type->isPointerType()
                 ? src_ptr_type->getPointeeType()
                 : src_ptr_type->getAsArrayTypeUnsafe()->getElementType();
-        if (!is_raw_byte_type(src_pointee)) return;
+        if (!is_strict_byte_type(src_pointee)) return;
 
-        // Allow casting from raw void* only if target is not a non-implicit-lifetime object,
-        // OR check alignment/size when casting from a directly visible byte array.
         const bool is_implicit_lifetime =
             target.isTriviallyCopyableType(context) &&
             (!target->getAsCXXRecordDecl() ||
@@ -224,16 +271,18 @@ class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> 
             return;
         }
 
-        if (const auto* storage_decl = direct_storage_decl(src)) {
+        int64_t byte_offset = 0;
+        if (const auto* storage_decl = direct_storage_decl(src, byte_offset)) {
             const QualType storage_type = storage_decl->getType().getCanonicalType();
             if (storage_type->isConstantArrayType() && !storage_type->isDependentType()) {
                 const QualType elem = storage_type->getAsArrayTypeUnsafe()->getElementType();
-                if (is_raw_byte_type(elem)) {
+                if (is_strict_byte_type(elem)) {
                     const uint64_t storage_size =
                         context.getTypeSizeInChars(storage_type).getQuantity();
                     const uint64_t target_size =
                         context.getTypeSizeInChars(target).getQuantity();
-                    if (storage_size < target_size) {
+                    if (byte_offset < 0 || static_cast<uint64_t>(byte_offset) > storage_size ||
+                        storage_size - static_cast<uint64_t>(byte_offset) < target_size) {
                         report(cast->getSourceRange(),
                                "raw storage cast from undersized storage to '" +
                                    target.getAsString() + "'");
@@ -241,9 +290,11 @@ class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> 
                     }
                     const uint64_t storage_align =
                         context.getDeclAlign(storage_decl).getQuantity();
+                    const uint64_t eff_align =
+                        effective_alignment(storage_align, static_cast<uint64_t>(byte_offset));
                     const uint64_t target_align =
                         context.getTypeAlignInChars(target).getQuantity();
-                    if (storage_align < target_align) {
+                    if (eff_align < target_align) {
                         report(cast->getSourceRange(),
                                "raw storage cast from under-aligned storage to '" +
                                    target.getAsString() + "'");

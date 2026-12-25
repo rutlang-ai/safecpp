@@ -455,4 +455,91 @@ void bad_forwarded_array_out_param(const safecpp::sensitive_value<AuthHeaderTag>
     }
 }
 
+void may_throw();
+const char* may_throw_safe();
+
+void good_catch_handler_logging(const RequestSecrets& req) {
+    const char* p = req.public_path;
+    try {
+        may_throw();
+        p = req.bearer_token;
+    } catch (...) {
+        log_entry("catch-before-taint", p);
+    }
+
+    const char* q = req.bearer_token;
+    try {
+        q = req.public_path;
+        may_throw();
+    } catch (...) {
+        log_entry("catch-after-sanitize", q);
+    }
+}
+
+void bad_catch_handler_logging(const RequestSecrets& req) {
+    try {
+        may_throw();
+    } catch (...) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("catch-call-eh", req.bearer_token);
+    }
+
+    try {
+        throw 1;
+    } catch (...) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("catch-throw-eh", req.bearer_token);
+    }
+
+    const char* p = req.public_path;
+    try {
+        p = req.bearer_token;
+        may_throw();
+    } catch (...) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("catch-tainted-before-call", p);
+    }
+
+    const char* q = req.bearer_token;
+    try {
+        q = may_throw_safe();
+    } catch (...) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("catch-kill-may-throw", q);
+    }
+}
+
+SAFECPP_SENSITIVE extern const char* default_secret_token;
+SAFECPP_LOG_SINK void log_default_secret(const char* value = default_secret_token);
+
+struct AuditWithDefaultSecret {
+    SAFECPP_LOG_SINK const char* summary = default_secret_token;
+    const char* note = "ok";
+};
+
+struct BoxWithDefaultSecret {
+    const char* ptr = default_secret_token;
+};
+
+void good_default_arg_and_init_override(const RequestSecrets& req) {
+    log_default_secret(req.public_path);
+    AuditWithDefaultSecret audit{req.public_path, "ok"};
+    (void)audit;
+    BoxWithDefaultSecret box{req.public_path};
+    log_entry("override-default-init", box.ptr);
+}
+
+void bad_default_arg_and_init() {
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_default_secret();
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    AuditWithDefaultSecret audit{};
+    (void)audit;
+
+    BoxWithDefaultSecret box{};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("default-init-box", box.ptr);
+}
+
 }  // namespace sensitive_cases

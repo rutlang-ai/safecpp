@@ -297,6 +297,10 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             return expr_is_sensitive(cleanups->getSubExpr(), tainted, depth + 1);
         if (const auto* mat = dyn_cast<MaterializeTemporaryExpr>(expr))
             return expr_is_sensitive(mat->getSubExpr(), tainted, depth + 1);
+        if (const auto* def_arg = dyn_cast<CXXDefaultArgExpr>(expr))
+            return expr_is_sensitive(def_arg->getExpr(), tainted, depth + 1);
+        if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(expr))
+            return expr_is_sensitive(def_init->getExpr(), tainted, depth + 1);
 
         // An explicit SAFECPP_REDACTED call sanitizes its subexpressions for logging.
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
@@ -361,7 +365,9 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             return false;
         }
         if (const auto* list = dyn_cast<InitListExpr>(expr)) {
-            for (const Expr* init : list->inits())
+            const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+            const InitListExpr* target = sem ? sem : list;
+            for (const Expr* init : target->inits())
                 if (expr_is_sensitive(init, tainted, depth + 1)) return true;
             return false;
         }
@@ -370,16 +376,19 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
 
     void check_init_list(const InitListExpr* list, const TaintState& state, bool diagnose) {
         if (!diagnose || !list) return;
-        const auto* rec = list->getType()->getAsCXXRecordDecl();
+        const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+        const InitListExpr* target = sem ? sem : list;
+        const auto* rec = target->getType()->getAsCXXRecordDecl();
         if (!rec || !rec->hasDefinition()) return;
         unsigned idx = 0;
         for (const auto* field : rec->getDefinition()->fields()) {
             if (field->isUnnamedBitField()) continue;
-            if (idx >= list->getNumInits()) break;
-            const Expr* init = list->getInit(idx++);
+            if (idx >= target->getNumInits()) break;
+            const Expr* init = target->getInit(idx++);
             if (has_annot(field, "safecpp.log_sink") && expr_is_sensitive(init, state)) {
-                report(init->getSourceRange(),
-                       "unredacted sensitive value assigned to log sink field");
+                const SourceRange range =
+                    init->getBeginLoc().isValid() ? init->getSourceRange() : target->getSourceRange();
+                report(range, "unredacted sensitive value assigned to log sink field");
             }
         }
     }
@@ -640,8 +649,10 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                          has_annot(callee->getParamDecl(param_idx), "safecpp.log_sink"));
                     if (!param_sink) continue;
                     if (expr_is_sensitive(call->getArg(i), state)) {
-                        report(call->getArg(i)->getSourceRange(),
-                               "unredacted sensitive value passed to log sink");
+                        const SourceRange range = call->getArg(i)->getBeginLoc().isValid()
+                                                      ? call->getArg(i)->getSourceRange()
+                                                      : call->getSourceRange();
+                        report(range, "unredacted sensitive value passed to log sink");
                     }
                 }
             }
@@ -657,6 +668,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         CFG::BuildOptions opts;
         opts.AddImplicitDtors = false;
         opts.AddTemporaryDtors = false;
+        opts.AddEHEdges = true;
         auto graph = CFG::buildCFG(fn, fn->getBody(), &context, opts);
         if (!graph || graph->getNumBlockIDs() > 4096) return;
 
@@ -691,16 +703,25 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             const auto* block = work.front();
             work.pop_front();
             TaintState out = incoming.at(block);
-            for (const auto& elem : *block) {
-                if (auto item = elem.getAs<CFGStmt>()) transfer_stmt(item->getStmt(), out, false);
+            const bool has_eh_edges =
+                !block->getTerminator().isValid() && block->succ_size() > 1 && !block->empty();
+            TaintState pre_eh = out;
+            const size_t n = block->size();
+            for (size_t i = 0; i < n; ++i) {
+                if (has_eh_edges && i + 1 == n) pre_eh = out;
+                if (auto item = (*block)[i].getAs<CFGStmt>())
+                    transfer_stmt(item->getStmt(), out, false);
             }
+            size_t succ_idx = 0;
             for (const auto& edge : block->succs()) {
                 const auto* next = edge.getReachableBlock();
+                const size_t idx = succ_idx++;
                 if (!next) continue;
-                auto [it, fresh] = incoming.try_emplace(next, out);
+                const TaintState& propagated = (has_eh_edges && idx > 0) ? pre_eh : out;
+                auto [it, fresh] = incoming.try_emplace(next, propagated);
                 if (fresh) {
                     work.push_back(next);
-                } else if (it->second.merge_from(out)) {
+                } else if (it->second.merge_from(propagated)) {
                     work.push_back(next);
                 }
             }

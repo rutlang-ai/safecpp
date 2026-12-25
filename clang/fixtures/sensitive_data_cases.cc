@@ -1655,4 +1655,141 @@ void bad_ref_out_params(SAFECPP_SENSITIVE const RefOutParamReader& secret,
     }
 }
 
+void good_conditional_lvalue_and_local_sink(const RequestSecrets& req, bool cond) {
+    const char* a = req.public_path;
+    const char* b = req.public_path;
+    (cond ? a : b) = req.public_path;
+    log_entry("cond-clean-a", a);
+    log_entry("cond-clean-b", b);
+
+    SAFECPP_LOG_SINK const char* ok = req.public_path;
+    (void)ok;
+    SAFECPP_LOG_SINK const char* ok_redacted = redact_raw(req.bearer_token);
+    (void)ok_redacted;
+}
+
+void bad_conditional_lvalue_and_local_sink(const RequestSecrets& req,
+                                           SAFECPP_SENSITIVE const RefOutParamReader& secret,
+                                           SAFECPP_SENSITIVE const ThrowingSecretReader& ptr_secret,
+                                           bool cond,
+                                           bool cond2) {
+    const char* a = req.public_path;
+    const char* b = req.public_path;
+    (cond ? a : b) = req.bearer_token;
+    // Weak update: writing clean data to a conditional lvalue must not clear prior taint.
+    (cond2 ? a : b) = req.public_path;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-assign-a", a);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-assign-b", b);
+
+    const char* n1 = req.public_path;
+    const char* n2 = req.public_path;
+    const char* n3 = req.public_path;
+    (cond ? n1 : (cond2 ? n2 : n3)) = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-nested-1", n1);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-nested-2", n2);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-nested-3", n3);
+
+    const char* comma_a = req.public_path;
+    (may_throw(), comma_a) = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("comma-assign", comma_a);
+
+    FieldBox fb1{req.public_path, req.public_path};
+    FieldBox fb2{req.public_path, req.public_path};
+    (cond ? fb1.ptr : fb2.ptr) = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-field-1", fb1.ptr);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-field-2", fb2.ptr);
+    log_entry("cond-field-safe-1", fb1.safe);
+    log_entry("cond-field-safe-2", fb2.safe);
+
+    FieldBox db1{req.public_path, req.public_path};
+    FieldBox db2{req.public_path, req.public_path};
+    (cond ? db1 : db2).ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-dot-1", db1.ptr);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-dot-2", db2.ptr);
+    log_entry("cond-dot-safe-1", db1.safe);
+    log_entry("cond-dot-safe-2", db2.safe);
+
+    auto* p1 = new FieldBox{};
+    auto* p2 = new FieldBox{};
+    (cond ? p1 : p2)->ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-arrow-1", p1->ptr);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-arrow-2", p2->ptr);
+
+    const char* d1 = req.public_path;
+    const char* d2 = req.public_path;
+    *(cond ? &d1 : &d2) = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-deref-1", d1);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-deref-2", d2);
+
+    TextBuf tb1{};
+    TextBuf tb2{};
+    (cond ? tb1 : tb2) += req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-compound-1", tb1);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-compound-2", tb2);
+
+    AuditRecord sink_rec{req.public_path, req.public_path};
+    const char* fallback_ptr = req.public_path;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    (cond ? sink_rec.summary : fallback_ptr) = req.bearer_token;
+
+    const char* out1 = req.public_path;
+    const char* out2 = req.public_path;
+    ptr_secret.read(&(cond ? out1 : out2));
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-out-addr-lval-1", out1);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-out-addr-lval-2", out2);
+
+    const char* out3 = req.public_path;
+    const char* out4 = req.public_path;
+    ptr_secret.read(cond ? &out3 : &out4);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-out-addr-branch-1", out3);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-out-addr-branch-2", out4);
+
+    const char* out5 = req.public_path;
+    const char* out6 = req.public_path;
+    secret.read_ref(cond ? out5 : out6);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-out-ref-1", out5);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("cond-out-ref-2", out6);
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    SAFECPP_LOG_SINK const char* local_sink = req.bearer_token;
+    (void)local_sink;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    SAFECPP_LOG_SINK FieldBox local_sink_box{req.bearer_token, req.public_path};
+    (void)local_sink_box;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    SAFECPP_LOG_SINK const char* local_sink_arr[1]{req.bearer_token};
+    (void)local_sink_arr;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    SAFECPP_LOG_SINK const char* const& local_sink_ref = req.bearer_token;
+    (void)local_sink_ref;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    if (SAFECPP_LOG_SINK const char* cond_sink = req.bearer_token) (void)cond_sink;
+}
+
 }  // namespace sensitive_cases

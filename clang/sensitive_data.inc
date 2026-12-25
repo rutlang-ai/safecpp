@@ -349,21 +349,240 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         return false;
     }
 
-    static bool address_of_var_or_field(const Expr* expr, const VarDecl*& out_var,
-                                        FieldPath& out_field, bool& is_field,
-                                        QualType& out_pointee_type) {
-        out_var = nullptr;
-        is_field = false;
-        out_pointee_type = QualType();
-        if (!expr) return false;
+    struct WriteTarget {
+        FieldPath field;
+        const VarDecl* var = nullptr;
+        bool is_field = false;
+        bool is_weak = false;
+        bool via_indirection = false;
+    };
+
+    static bool collect_address_targets(const Expr* expr, llvm::SmallVectorImpl<WriteTarget>& out,
+                                        QualType& out_pointee_type, unsigned depth = 0) {
+        if (!expr || depth > 16) return false;
         expr = expr->IgnoreParenImpCasts();
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            const size_t before = out.size();
+            QualType true_type;
+            QualType false_type;
+            const bool t = collect_address_targets(cond->getTrueExpr(), out, true_type, depth + 1);
+            const bool f =
+                collect_address_targets(cond->getFalseExpr(), out, false_type, depth + 1);
+            for (size_t i = before; i < out.size(); ++i) out[i].is_weak = true;
+            if (t && !true_type.isNull())
+                out_pointee_type = true_type;
+            else if (f && !false_type.isNull())
+                out_pointee_type = false_type;
+            return out.size() > before;
+        }
+        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr)) {
+            const size_t before = out.size();
+            QualType true_type;
+            QualType false_type;
+            const bool t = collect_address_targets(bcond->getCommon(), out, true_type, depth + 1);
+            const bool f =
+                collect_address_targets(bcond->getFalseExpr(), out, false_type, depth + 1);
+            for (size_t i = before; i < out.size(); ++i) out[i].is_weak = true;
+            if (t && !true_type.isNull())
+                out_pointee_type = true_type;
+            else if (f && !false_type.isNull())
+                out_pointee_type = false_type;
+            return out.size() > before;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+            bin && bin->getOpcode() == BO_Comma) {
+            return collect_address_targets(bin->getRHS(), out, out_pointee_type, depth + 1);
+        }
         const auto* uop = dyn_cast<UnaryOperator>(expr);
         if (!uop || uop->getOpcode() != UO_AddrOf) return false;
         const Expr* sub = uop->getSubExpr();
-        bool is_weak = false;
-        if (!resolve_write_target(sub, out_field, out_var, is_field, is_weak)) return false;
+        const size_t before = out.size();
+        if (!collect_write_targets(sub, out, depth + 1)) return false;
         out_pointee_type = sub->getType().getNonReferenceType().getCanonicalType();
+        return out.size() > before;
+    }
+
+    static bool collect_write_targets(const Expr* expr, llvm::SmallVectorImpl<WriteTarget>& out,
+                                      unsigned depth = 0) {
+        if (!expr || depth > 16) return false;
+        expr = expr->IgnoreParenImpCasts();
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            const size_t before = out.size();
+            collect_write_targets(cond->getTrueExpr(), out, depth + 1);
+            collect_write_targets(cond->getFalseExpr(), out, depth + 1);
+            for (size_t i = before; i < out.size(); ++i) out[i].is_weak = true;
+            return out.size() > before;
+        }
+        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr)) {
+            const size_t before = out.size();
+            collect_write_targets(bcond->getCommon(), out, depth + 1);
+            collect_write_targets(bcond->getFalseExpr(), out, depth + 1);
+            for (size_t i = before; i < out.size(); ++i) out[i].is_weak = true;
+            return out.size() > before;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+            bin && bin->getOpcode() == BO_Comma) {
+            return collect_write_targets(bin->getRHS(), out, depth + 1);
+        }
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl()); bd && bd->getBinding())
+                return collect_write_targets(bd->getBinding(), out, depth + 1);
+            if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
+                const auto* canonical = canonical_local_var(var);
+                if (canonical && canonical != var) {
+                    out.push_back({{}, canonical, false, false, false});
+                    return true;
+                }
+                if (const Expr* target = local_ref_target_expr(var, depth + 1))
+                    return collect_write_targets(target, out, depth + 1);
+            }
+        }
+        if (const auto* uop = dyn_cast<UnaryOperator>(expr);
+            uop && uop->getOpcode() == UO_Deref) {
+            const Expr* sub = uop->getSubExpr()->IgnoreParenImpCasts();
+            if (const auto* bin = dyn_cast<BinaryOperator>(sub);
+                bin && (bin->getOpcode() == BO_Add || bin->getOpcode() == BO_Sub)) {
+                const Expr* lhs = bin->getLHS()->IgnoreParenImpCasts();
+                const Expr* rhs = bin->getRHS()->IgnoreParenImpCasts();
+                if (lhs->getType()->isPointerType())
+                    sub = lhs;
+                else if (rhs->getType()->isPointerType())
+                    sub = rhs;
+            }
+            const size_t before = out.size();
+            QualType dummy_type;
+            if (!collect_address_targets(sub, out, dummy_type, depth + 1))
+                collect_write_targets(sub, out, depth + 1);
+            for (size_t i = before; i < out.size(); ++i) {
+                out[i].is_weak = true;
+                out[i].via_indirection = true;
+            }
+            return out.size() > before;
+        }
+        if (const auto* sub = dyn_cast<ArraySubscriptExpr>(expr)) {
+            const size_t before = out.size();
+            collect_write_targets(sub->getBase(), out, depth + 1);
+            for (size_t i = before; i < out.size(); ++i) {
+                out[i].is_weak = true;
+                out[i].via_indirection = true;
+            }
+            return out.size() > before;
+        }
+        if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(expr);
+            op_call && op_call->getNumArgs() >= 1 &&
+            (op_call->getOperator() == OO_Subscript || op_call->getOperator() == OO_Arrow ||
+             (op_call->getOperator() == OO_Star && op_call->getNumArgs() == 1))) {
+            const size_t before = out.size();
+            collect_write_targets(op_call->getArg(0), out, depth + 1);
+            for (size_t i = before; i < out.size(); ++i) {
+                out[i].is_weak = true;
+                out[i].via_indirection = true;
+            }
+            return out.size() > before;
+        }
+        if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
+            if (mem->isArrow()) {
+                const size_t before = out.size();
+                QualType dummy_type;
+                if (!collect_address_targets(mem->getBase(), out, dummy_type, depth + 1))
+                    collect_write_targets(mem->getBase(), out, depth + 1);
+                for (size_t i = before; i < out.size(); ++i) {
+                    out[i].is_weak = true;
+                    out[i].via_indirection = true;
+                }
+                return out.size() > before;
+            }
+            llvm::SmallVector<const FieldDecl*, 4> suffix;
+            const Expr* base = expr;
+            bool ok = true;
+            while (const auto* m = dyn_cast<MemberExpr>(base->IgnoreParenImpCasts())) {
+                if (m->isArrow()) {
+                    ok = false;
+                    break;
+                }
+                const auto* f = dyn_cast<FieldDecl>(m->getMemberDecl());
+                if (!f || suffix.size() >= 16) {
+                    ok = false;
+                    break;
+                }
+                suffix.push_back(f->getCanonicalDecl());
+                base = m->getBase();
+            }
+            if (ok && !suffix.empty()) {
+                const Expr* peeled = base->IgnoreParenImpCasts();
+                if (isa<AbstractConditionalOperator>(peeled) ||
+                    (isa<BinaryOperator>(peeled) &&
+                     cast<BinaryOperator>(peeled)->getOpcode() == BO_Comma)) {
+                    llvm::SmallVector<WriteTarget, 4> bases;
+                    if (collect_write_targets(peeled, bases, depth + 1)) {
+                        const size_t before = out.size();
+                        for (WriteTarget t : bases) {
+                            if (t.is_field) {
+                                if (!t.via_indirection) {
+                                    for (auto it = suffix.rbegin(); it != suffix.rend(); ++it)
+                                        t.field.second.push_back(*it);
+                                }
+                                out.push_back(std::move(t));
+                            } else if (t.var) {
+                                if (!t.via_indirection) {
+                                    t.field.first = t.var;
+                                    t.field.second.assign(suffix.rbegin(), suffix.rend());
+                                    t.var = nullptr;
+                                    t.is_field = true;
+                                }
+                                out.push_back(std::move(t));
+                            }
+                        }
+                        return out.size() > before;
+                    }
+                }
+            }
+        }
+        WriteTarget single;
+        if (!resolve_write_target(expr, single.field, single.var, single.is_field, single.is_weak,
+                                  depth + 1))
+            return false;
+        single.via_indirection = single.is_weak;
+        out.push_back(std::move(single));
         return true;
+    }
+
+    static bool lhs_has_log_sink(const Expr* expr, unsigned depth = 0) {
+        if (!expr || depth > 16) return false;
+        expr = expr->IgnoreParenImpCasts();
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            return lhs_has_log_sink(cond->getTrueExpr(), depth + 1) ||
+                   lhs_has_log_sink(cond->getFalseExpr(), depth + 1);
+        }
+        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr)) {
+            return lhs_has_log_sink(bcond->getCommon(), depth + 1) ||
+                   lhs_has_log_sink(bcond->getFalseExpr(), depth + 1);
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+            bin && bin->getOpcode() == BO_Comma) {
+            return lhs_has_log_sink(bin->getRHS(), depth + 1);
+        }
+        if (const auto* mem = dyn_cast<MemberExpr>(expr))
+            return has_annot(mem->getMemberDecl(), "safecpp.log_sink");
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (has_annot(ref->getDecl(), "safecpp.log_sink")) return true;
+            if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl()); bd && bd->getBinding())
+                return lhs_has_log_sink(bd->getBinding(), depth + 1);
+            if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
+                if (const Expr* ref_target = local_ref_target_expr(var, depth + 1))
+                    return lhs_has_log_sink(ref_target, depth + 1);
+            }
+        }
+        return false;
+    }
+
+    static void taint_write_targets(llvm::ArrayRef<WriteTarget> targets, TaintState& state) {
+        for (const WriteTarget& target : targets) {
+            if (target.is_field)
+                state.fields.insert(target.field);
+            else if (target.var)
+                state.vars.insert(target.var);
+        }
     }
 
     static bool is_field_tainted(const FieldPath& path, const TaintState& tainted) {
@@ -829,53 +1048,30 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                           TaintState& state, bool diagnose) {
         if (!lhs_expr || !rhs_expr) return;
         const Expr* lhs = lhs_expr->IgnoreParenImpCasts();
-        const Expr* lhs_sink_expr = lhs;
         const bool rhs_sensitive = expr_is_sensitive(rhs_expr, state);
-        bool lhs_sink = false;
-        for (unsigned depth = 0; lhs_sink_expr && depth < 16; ++depth) {
-            lhs_sink_expr = lhs_sink_expr->IgnoreParenImpCasts();
-            if (const auto* mem = dyn_cast<MemberExpr>(lhs_sink_expr)) {
-                lhs_sink = lhs_sink || has_annot(mem->getMemberDecl(), "safecpp.log_sink");
-                break;
-            }
-            if (const auto* ref = dyn_cast<DeclRefExpr>(lhs_sink_expr)) {
-                lhs_sink = lhs_sink || has_annot(ref->getDecl(), "safecpp.log_sink");
-                if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl());
-                    bd && bd->getBinding()) {
-                    lhs_sink_expr = bd->getBinding();
-                    continue;
-                }
-                if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
-                    if (const Expr* ref_target = local_ref_target_expr(var)) {
-                        lhs_sink_expr = ref_target;
-                        continue;
-                    }
-                }
-            }
-            break;
-        }
-        if (diagnose && lhs_sink && rhs_sensitive) {
+        if (diagnose && lhs_has_log_sink(lhs) && rhs_sensitive) {
             report(rhs_expr->getSourceRange(),
                    "unredacted sensitive value assigned to log sink field");
         }
-        FieldPath path;
-        const VarDecl* var = nullptr;
-        bool is_field = false;
-        bool is_weak = false;
-        if (!resolve_write_target(lhs, path, var, is_field, is_weak)) return;
-        if (is_field) {
-            const FieldDecl* leaf = path.second.back();
-            if (rhs_sensitive || is_intrinsically_sensitive_decl(leaf)) {
-                state.fields.insert(std::move(path));
-            } else if (is_plain_assign && !is_weak) {
-                state.erase_field_subtree(path);
-            }
-        } else if (var) {
-            if (rhs_sensitive || is_intrinsically_sensitive_decl(var)) {
-                state.vars.insert(var);
-            } else if (is_plain_assign && !is_weak) {
-                state.vars.erase(var);
-                state.erase_all_fields_for(var);
+        llvm::SmallVector<WriteTarget, 4> targets;
+        if (!collect_write_targets(lhs, targets)) return;
+        const bool multi_target = targets.size() > 1;
+        for (WriteTarget& target : targets) {
+            const bool weak = target.is_weak || multi_target;
+            if (target.is_field) {
+                const FieldDecl* leaf = target.field.second.back();
+                if (rhs_sensitive || is_intrinsically_sensitive_decl(leaf)) {
+                    state.fields.insert(std::move(target.field));
+                } else if (is_plain_assign && !weak) {
+                    state.erase_field_subtree(target.field);
+                }
+            } else if (target.var) {
+                if (rhs_sensitive || is_intrinsically_sensitive_decl(target.var)) {
+                    state.vars.insert(target.var);
+                } else if (is_plain_assign && !weak) {
+                    state.vars.erase(target.var);
+                    state.erase_all_fields_for(target.var);
+                }
             }
         }
     }
@@ -912,24 +1108,11 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             check_init_list(agg, state, diagnose, range);
         if (new_expr->getNumPlacementArgs() >= 1 && expr_is_sensitive(init, state)) {
             const Expr* place = new_expr->getPlacementArg(0);
-            const VarDecl* out_var = nullptr;
-            FieldPath out_field;
-            bool is_field = false;
+            llvm::SmallVector<WriteTarget, 4> targets;
             QualType pointee_type;
-            if (address_of_var_or_field(place, out_var, out_field, is_field, pointee_type)) {
-                if (is_field)
-                    state.fields.insert(std::move(out_field));
-                else if (out_var)
-                    state.vars.insert(out_var);
-            } else {
-                FieldPath path;
-                bool is_weak = false;
-                if (resolve_write_target(place, path, out_var, is_field, is_weak)) {
-                    if (is_field)
-                        state.fields.insert(std::move(path));
-                    else if (out_var)
-                        state.vars.insert(out_var);
-                }
+            if (collect_address_targets(place, targets, pointee_type) ||
+                collect_write_targets(place, targets)) {
+                taint_write_targets(targets, state);
             }
         }
     }
@@ -973,16 +1156,11 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         const unsigned num_args = mcall->getNumArgs();
         for (unsigned i = 0; i < num_args; ++i) {
             const Expr* arg = mcall->getArg(i);
-            const VarDecl* out_var = nullptr;
-            FieldPath out_field;
-            bool is_field = false;
+            llvm::SmallVector<WriteTarget, 4> targets;
             QualType pointee_type;
-            if (address_of_var_or_field(arg, out_var, out_field, is_field, pointee_type)) {
+            if (collect_address_targets(arg, targets, pointee_type)) {
                 if (pointee_type.isNull() || !pointee_type->isPointerType()) continue;
-                if (is_field)
-                    state.fields.insert(std::move(out_field));
-                else if (out_var)
-                    state.vars.insert(out_var);
+                taint_write_targets(targets, state);
                 continue;
             }
             if (!callee || i >= num_params) continue;
@@ -990,12 +1168,8 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             if (!param_type->isLValueReferenceType()) continue;
             const QualType ref_type = param_type.getNonReferenceType();
             if (ref_type.isConstQualified() || !ref_type->isPointerType()) continue;
-            bool is_weak = false;
-            if (!resolve_write_target(arg, out_field, out_var, is_field, is_weak)) continue;
-            if (is_field)
-                state.fields.insert(std::move(out_field));
-            else if (out_var)
-                state.vars.insert(out_var);
+            if (!collect_write_targets(arg, targets)) continue;
+            taint_write_targets(targets, state);
         }
     }
 
@@ -1176,6 +1350,13 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                     process_default_exprs_in_stmt(init, state, diagnose, var->getSourceRange());
                     handle_new_exprs_in_stmt(init, state, diagnose, var->getSourceRange());
                     check_ctor_sinks_in_stmt(init, state, diagnose);
+                    if (diagnose && has_annot(var, "safecpp.log_sink") &&
+                        expr_is_sensitive(init, state)) {
+                        const SourceRange range = init->getBeginLoc().isValid()
+                                                      ? init->getSourceRange()
+                                                      : var->getSourceRange();
+                        report(range, "unredacted sensitive value assigned to log sink field");
+                    }
                     if (var->getType()->isReferenceType()) {
                         const auto* base = canonical_local_var(var);
                         if (base && base != var) {

@@ -1314,4 +1314,207 @@ char bad_helper_throwing_arg_new_with_reentrant_delete(ConnSlot& conn) {
     return *h;
 }
 
+struct UnwindGuard {
+    ~UnwindGuard() { dispatch_conn_events(); }
+};
+
+struct ThrowingMemberCtor {
+    ThrowingMemberCtor();
+};
+
+struct CtorThrowInBody {
+    UnwindGuard g;
+    CtorThrowInBody() { throw 1; }
+};
+
+struct CtorThrowCaughtInBody {
+    UnwindGuard g;
+    CtorThrowCaughtInBody() {
+        try {
+            throw 1;
+        } catch (...) {
+        }
+    }
+};
+
+struct CtorThrowInLaterInit {
+    UnwindGuard g;
+    int x = may_throw_init_arg();
+    CtorThrowInLaterInit() {}
+};
+
+struct CtorGuardAfterThrow {
+    int x = may_throw_init_arg();
+    UnwindGuard g;
+    CtorGuardAfterThrow() {}
+};
+
+struct CtorThrowWithBase : UnwindGuard {
+    CtorThrowWithBase() { throw 1; }
+};
+
+struct CtorDelegatingThrow {
+    UnwindGuard g;
+    CtorDelegatingThrow(int) {}
+    CtorDelegatingThrow() : CtorDelegatingThrow(0) { throw 1; }
+};
+
+struct CtorDefaultedThrow {
+    UnwindGuard g;
+    ThrowingMemberCtor m;
+};
+
+struct AggUnwind {
+    UnwindGuard g;
+    int x;
+};
+
+struct CtorNoexceptWithGuard {
+    UnwindGuard g;
+    CtorNoexceptWithGuard() noexcept {}
+};
+
+void helper_unwind_body() {
+    try {
+        (void)new CtorThrowInBody;
+    } catch (...) {
+    }
+}
+
+void helper_unwind_later_init() {
+    try {
+        (void)new CtorThrowInLaterInit;
+    } catch (...) {
+    }
+}
+
+void helper_unwind_base() {
+    try {
+        (void)new CtorThrowWithBase;
+    } catch (...) {
+    }
+}
+
+void helper_unwind_delegating() {
+    try {
+        (void)new CtorDelegatingThrow;
+    } catch (...) {
+    }
+}
+
+void helper_unwind_defaulted() {
+    try {
+        (void)new CtorDefaultedThrow;
+    } catch (...) {
+    }
+}
+
+void helper_unwind_agg() {
+    try {
+        (void)new AggUnwind{UnwindGuard{}, may_throw_init_arg()};
+    } catch (...) {
+    }
+}
+
+void helper_noexcept_with_guard() {
+    auto* p = new CtorNoexceptWithGuard;
+    (void)p;
+}
+
+void helper_guard_after_throw() {
+    try {
+        (void)new CtorGuardAfterThrow;
+    } catch (...) {
+    }
+}
+
+void helper_caught_throw_in_body() {
+    auto* p = new CtorThrowCaughtInBody;
+    (void)p;
+}
+
+char good_nonthrowing_ctor_with_guard(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_noexcept_with_guard();
+    helper_guard_after_throw();
+    helper_caught_throw_in_body();
+    return *h;
+}
+
+SAFECPP_NO_REENTER void good_no_reenter_nonthrowing_ctor_with_guard() {
+    helper_noexcept_with_guard();
+    helper_guard_after_throw();
+    helper_caught_throw_in_body();
+}
+
+char bad_helper_unwind_body(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_unwind_body();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_unwind_later_init(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_unwind_later_init();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_unwind_base(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_unwind_base();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_unwind_delegating(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_unwind_delegating();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_unwind_defaulted(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_unwind_defaulted();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_unwind_agg(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_unwind_agg();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_direct_unwind_body(ConnSlot& conn) {
+    const char* h = conn.header();
+    try {
+        (void)new CtorThrowInBody;
+    } catch (...) {
+    }
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_direct_unwind_agg(ConnSlot& conn) {
+    const char* h = conn.header();
+    try {
+        (void)new AggUnwind{UnwindGuard{}, may_throw_init_arg()};
+    } catch (...) {
+    }
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_unwind_body() {
+    try {
+        // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+        (void)new CtorThrowInBody;
+    } catch (...) {
+    }
+}
+
 }  // namespace reentrant_cases

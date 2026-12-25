@@ -6593,6 +6593,37 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         return false;
     }
 
+    static bool stmt_may_throw(const Stmt* stmt, ASTContext& ctx, unsigned depth = 0) {
+        if (!stmt) return false;
+        if (depth > 32) return true;
+        if (const auto* expr = dyn_cast<Expr>(stmt))
+            return init_expr_may_throw(expr, ctx, depth);
+        if (const auto* try_stmt = dyn_cast<CXXTryStmt>(stmt)) {
+            bool has_catch_all = false;
+            for (unsigned i = 0; i < try_stmt->getNumHandlers(); ++i) {
+                const CXXCatchStmt* handler = try_stmt->getHandler(i);
+                if (!handler) continue;
+                if (!handler->getExceptionDecl()) has_catch_all = true;
+                if (stmt_may_throw(handler->getHandlerBlock(), ctx, depth + 1)) return true;
+            }
+            if (!has_catch_all && stmt_may_throw(try_stmt->getTryBlock(), ctx, depth + 1))
+                return true;
+            return false;
+        }
+        if (const auto* decl_stmt = dyn_cast<DeclStmt>(stmt)) {
+            for (const Decl* d : decl_stmt->decls()) {
+                if (const auto* var = dyn_cast<VarDecl>(d); var && var->hasInit()) {
+                    if (init_expr_may_throw(var->getInit(), ctx, depth + 1)) return true;
+                }
+            }
+            return false;
+        }
+        for (const Stmt* child : stmt->children()) {
+            if (child && stmt_may_throw(child, ctx, depth + 1)) return true;
+        }
+        return false;
+    }
+
     static bool new_cleanup_delete_reachable(const CXXNewExpr* expr, ASTContext& ctx) {
         if (!expr || !expr->getOperatorDelete() || !ctx.getLangOpts().CXXExceptions) return false;
         if (!expr->hasInitializer() || !expr->getInitializer()) return false;
@@ -6657,12 +6688,31 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             llvm::SaveAndRestore<unsigned> guard(default_depth, default_depth + 1);
             return TraverseStmt(const_cast<Expr*>(expr->getExpr()));
         }
+        void collect_agg_unwind_dtors(llvm::ArrayRef<const Expr*> inits) {
+            if (!ctx.getLangOpts().CXXExceptions) return;
+            bool later_may_throw = false;
+            for (auto it = inits.rbegin(); it != inits.rend(); ++it) {
+                const Expr* elem = *it;
+                if (!elem) continue;
+                if (later_may_throw) add_record_dtor(elem->getType());
+                if (init_expr_may_throw(elem, ctx)) later_may_throw = true;
+            }
+        }
         bool TraverseInitListExpr(InitListExpr* list, DataRecursionQueue* queue = nullptr) {
             if (!list) return true;
             // Visit the semantic form so compiler-synthesized CXXDefaultInitExpr
             // elements in aggregate initializers like `Agg a{};` are collected.
             InitListExpr* semantic = list->isSemanticForm() ? list : list->getSemanticForm();
-            return TraverseSynOrSemInitListExpr(semantic ? semantic : list, queue);
+            InitListExpr* target = semantic ? semantic : list;
+            if (target->getType()->isRecordType() || target->getType()->isArrayType())
+                collect_agg_unwind_dtors({target->getInits(), target->getNumInits()});
+            return TraverseSynOrSemInitListExpr(target, queue);
+        }
+        bool TraverseCXXParenListInitExpr(CXXParenListInitExpr* expr) {
+            if (!expr) return true;
+            if (expr->getType()->isRecordType() || expr->getType()->isArrayType())
+                collect_agg_unwind_dtors(expr->getInitExprs());
+            return RecursiveASTVisitor<DirectCallCollector>::TraverseCXXParenListInitExpr(expr);
         }
         bool TraverseIfStmt(IfStmt* stmt) {
             if (!stmt) return true;
@@ -6839,6 +6889,32 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                         collector.TraverseStmt(const_cast<Expr*>(die->getExpr()));
                     else
                         collector.TraverseStmt(init->getInit());
+                }
+                if (context.getLangOpts().CXXExceptions) {
+                    bool later_may_throw =
+                        def->getBody() && stmt_may_throw(def->getBody(), context);
+                    llvm::SmallVector<const CXXCtorInitializer*, 8> inits(ctor->inits().begin(),
+                                                                         ctor->inits().end());
+                    for (auto it = inits.rbegin(); it != inits.rend(); ++it) {
+                        const CXXCtorInitializer* init = *it;
+                        if (!init) continue;
+                        if (later_may_throw) {
+                            if (init->isBaseInitializer()) {
+                                collector.add_record_dtor(QualType(init->getBaseClass(), 0));
+                            } else if (init->isAnyMemberInitializer()) {
+                                collector.add_record_dtor(init->getAnyMember()->getType());
+                            } else if (init->isDelegatingInitializer()) {
+                                if (const auto* rec = ctor->getParent(); rec && rec->hasDefinition()) {
+                                    if (const auto* dtor = rec->getDestructor();
+                                        DirectCallCollector::collector_dtor_may_matter(dtor))
+                                        callees.insert(dtor->getCanonicalDecl());
+                                }
+                            }
+                        }
+                        if (const Expr* ie = init->getInit()) {
+                            if (init_expr_may_throw(ie, context)) later_may_throw = true;
+                        }
+                    }
                 }
             }
             for (const FunctionDecl* target : callees) record_edge(cur, target, kinds);
@@ -8278,6 +8354,48 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             std::set<std::string> kinds;
             collect_default_reenter_kinds(def_init->getExpr(), kinds);
             apply_reenter_kinds(def_init, kinds, state, report_diagnostics);
+            return;
+        }
+
+        auto apply_agg_unwind_dtors = [&](const Expr* origin,
+                                          llvm::ArrayRef<const Expr*> inits) {
+            if (!context.getLangOpts().CXXExceptions) return;
+            if (!origin->getType()->isRecordType() && !origin->getType()->isArrayType()) return;
+            std::set<std::string> kinds;
+            bool later_may_throw = false;
+            for (auto it = inits.rbegin(); it != inits.rend(); ++it) {
+                const Expr* elem = *it;
+                if (!elem) continue;
+                if (later_may_throw) {
+                    QualType bt = context.getBaseElementType(elem->getType());
+                    if (const auto* rec = bt->getAsCXXRecordDecl(); rec && rec->hasDefinition()) {
+                        if (const auto* dtor = rec->getDestructor();
+                            DirectCallCollector::collector_dtor_may_matter(dtor)) {
+                            const auto& sub = function_reenter_kinds(dtor);
+                            kinds.insert(sub.begin(), sub.end());
+                        }
+                    }
+                }
+                if (init_expr_may_throw(elem, context)) later_may_throw = true;
+            }
+            apply_reenter_kinds(origin, kinds, state, report_diagnostics);
+        };
+
+        if (const auto* list = dyn_cast<InitListExpr>(stmt)) {
+            const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+            const InitListExpr* target = sem ? sem : list;
+            for (const Expr* elem : target->inits()) {
+                if (elem) eval_expr(elem, state, report_diagnostics, cfg_stmts, unevaluated_stmts);
+            }
+            apply_agg_unwind_dtors(target, {target->getInits(), target->getNumInits()});
+            return;
+        }
+
+        if (const auto* paren = dyn_cast<CXXParenListInitExpr>(stmt)) {
+            for (const Expr* elem : paren->getInitExprs()) {
+                if (elem) eval_expr(elem, state, report_diagnostics, cfg_stmts, unevaluated_stmts);
+            }
+            apply_agg_unwind_dtors(paren, paren->getInitExprs());
             return;
         }
 

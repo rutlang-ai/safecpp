@@ -100,6 +100,48 @@ constexpr bool bounded_limit_set_checks() {
 }
 static_assert(bounded_limit_set_checks());
 
+// 4-byte compact storage (`range_u32`, `range_i32`, `range_int<..., Storage>`) checks.
+static_assert(sizeof(range_u32<0, (i64{1} << 31)>) == 4);
+static_assert(sizeof(range_i32<0, (i64{1} << 31)>) == 4);
+static_assert(sizeof(range_u32<0>) == 4);
+static_assert(sizeof(range_i32<INT32_MIN>) == 4);
+static_assert(sizeof(range_int<0, 16, u8>) == 1);
+static_assert(__is_trivially_copyable(range_u32<0, (i64{1} << 31)>));
+static_assert(__is_trivially_destructible(range_u32<0, (i64{1} << 31)>));
+
+constexpr bool compact_range_int_checks() {
+    constexpr i64 kMaxLen = (i64{1} << 31) - 1;
+    range_u32<0, kMaxLen + 1> sz;
+    range_u32<0, kMaxLen + 1> cap;
+    if (sz.value() != 0 || cap.value() != 0)
+        return false;
+    if (!cap.try_set(u32{1024}) || !sz.try_set_at_most(range_u32<0, kMaxLen + 1>(u16{512}), cap))
+        return false;
+    if (sz.to<u32>() != 512u || cap.to<u32>() != 1024u)
+        return false;
+    if (sz > cap || !(sz < cap) || sz == cap)
+        return false;
+    const auto sum = sz + range_u32<0, kMaxLen + 1>(u16{256});
+    const auto diff = cap - sz;
+    if (sum.value() != 768 || diff.value() != 512)
+        return false;
+    range_int<0, kMaxLen + 1> wide = sz;
+    range_u32<0, kMaxLen + 1> narrow = wide;
+    if (narrow != sz || !narrow.try_increment() || narrow.value() != 513)
+        return false;
+    if (!narrow.try_decrement() || narrow.value() != 512)
+        return false;
+    if (sz.try_set(kMaxLen + 1) || sz.try_set(-1))
+        return false;
+    range_i32<-100, 100> signed32;
+    if (!signed32.try_set(-42) || signed32.to<i32>() != -42)
+        return false;
+    if (align_up<8>(sz).value() != 512)
+        return false;
+    return true;
+}
+static_assert(compact_range_int_checks());
+
 void align_up_checks_admission_before_rounding() {
     range_int<0, kI64ExclusiveEnd - 4095> input;
     EXPECT(input.try_set(INT64_MAX - 4095));

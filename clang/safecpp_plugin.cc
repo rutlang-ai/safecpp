@@ -899,7 +899,8 @@ class IntegerArithmeticVisitor : public RecursiveASTVisitor<IntegerArithmeticVis
         if (!spec || (spec->getSpecializedTemplate()->getQualifiedNameAsString() != "rut::range_int" && spec->getSpecializedTemplate()->getQualifiedNameAsString() != "safecpp::range_int"))
             return false;
         const auto& arguments = spec->getTemplateArgs();
-        if (arguments.size() != 2 || arguments[0].getKind() != TemplateArgument::Integral ||
+        if ((arguments.size() != 2 && arguments.size() != 3) ||
+            arguments[0].getKind() != TemplateArgument::Integral ||
             arguments[1].getKind() != TemplateArgument::Integral)
             return false;
         *out = {arguments[0].getAsIntegral().extend(Width),

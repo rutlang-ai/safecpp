@@ -2795,6 +2795,12 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 llvm::BitVector pre_exception = facts;
                 const Stmt* tail_stmt = nullptr;
                 const bool throwing_tail = potentially_throwing_tail(block);
+                // AddEHEdges can emit an extra successor even for a noexcept
+                // member call. It cannot finish a constructor before the
+                // following CFGInitializer. Keep both arms of actual branches.
+                const bool call_edges = block->succ_size() > 1 && !block->getTerminatorStmt() &&
+                    !block->empty() && block->back().getAs<CFGStmt>() &&
+                    isa<CallExpr>(block->back().castAs<CFGStmt>().getStmt());
                 if (throwing_tail) {
                     if (const auto item = block->back().getAs<CFGStmt>())
                         tail_stmt = item->getStmt();
@@ -2851,7 +2857,7 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                          function_try_handlers.contains(block) ||
                          (!block->empty() && block->back().getAs<CFGStmt>() &&
                           isa<CXXThrowExpr>(block->back().castAs<CFGStmt>().getStmt())) ||
-                         (throwing_tail && current_edge > 0))) {
+                         ((throwing_tail || call_edges) && current_edge > 0))) {
                         continue;
                     }
                     const auto& outgoing = (tail_stmt && current_edge > 0) ? pre_exception : facts;

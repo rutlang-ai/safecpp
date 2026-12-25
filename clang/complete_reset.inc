@@ -155,7 +155,19 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
         CompleteResetVisitor& gate;
         const FunctionDecl* fn;
         const Record& record;
-        using State = llvm::BitVector;
+        struct State {
+            llvm::BitVector fields;
+            std::set<const VarDecl*> stale_locals;
+
+            explicit State(unsigned count) : fields(count) {}
+            bool operator==(const State& other) const {
+                return fields == other.fields && stale_locals == other.stale_locals;
+            }
+            void join(const State& other) {
+                fields &= other.fields;
+                stale_locals.insert(other.stale_locals.begin(), other.stale_locals.end());
+            }
+        };
 
         bool owner(const Expr* expr, unsigned depth = 0) const {
             if (!expr || depth > 32) return false;
@@ -250,13 +262,27 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
             return it == record.indices.end() ? nullptr : &record.fields[it->second];
         }
 
+        const VarDecl* value_local(const Expr* expr, unsigned depth = 0) const {
+            if (!expr || depth > 32) return nullptr;
+            const auto* v = variable(expr);
+            if (!v || v->getDeclContext() != fn || !v->hasLocalStorage()) return nullptr;
+            if (v->getType()->isReferenceType()) {
+                if (!v->hasInit()) return nullptr;
+                return value_local(v->getInit(), depth + 1);
+            }
+            return v;
+        }
+
         bool stale(const Stmt* stmt, const State& state) const {
             if (!stmt || isa<UnaryExprOrTypeTraitExpr>(stmt)) return false;
             if (const auto* expr = dyn_cast<Expr>(stmt);
                 expr && isa<MemberExpr, DeclRefExpr>(expr)) {
                 const auto* f = member(expr);
-                if (matches(f, Policy::Reset) && !state.test(record.indices.lookup(f->decl)))
-                    return true;
+                if (f)
+                    return matches(f, Policy::Reset) &&
+                           !state.fields.test(record.indices.lookup(f->decl));
+                if (const auto* v = value_local(expr))
+                    return state.stale_locals.count(v) != 0;
             }
             for (const auto* child : stmt->children())
                 if (stale(child, state)) return true;
@@ -266,7 +292,7 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
         void publish(SourceLocation where, const State& state) {
             for (unsigned i = 0; i < record.fields.size(); ++i) {
                 const auto& field = record.fields[i];
-                if (field.policy == Policy::Preserve || state.test(i)) continue;
+                if (field.policy == Policy::Preserve || state.fields.test(i)) continue;
                 const char* action = field.policy == Policy::Resource     ? "retire"
                                      : field.policy == Policy::Generation ? "advance"
                                                                           : "reset";
@@ -278,10 +304,19 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
         void store(const Expr* dst, const Expr* rhs, bool compound, bool increment, State& state,
                    bool diagnose) {
             const auto* f = member(dst);
-            if (!f) return;
+            if (!f) {
+                if (const auto* v = value_local(dst); v && rhs) {
+                    const bool rhs_stale = stale(rhs, state);
+                    if (rhs_stale || (compound && state.stale_locals.count(v) != 0))
+                        state.stale_locals.insert(v);
+                    else
+                        state.stale_locals.erase(v);
+                }
+                return;
+            }
             const auto bit = record.indices.lookup(f->decl);
             if (f->policy == Policy::Preserve ||
-                (f->policy == Policy::Resource && !state.test(bit))) {
+                (f->policy == Policy::Resource && !state.fields.test(bit))) {
                 if (diagnose)
                     gate.report(dst->getSourceRange(),
                                 std::string(f->policy == Policy::Preserve
@@ -290,17 +325,17 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                                     f->decl->getNameAsString() + "'");
             } else if (f->policy == Policy::Generation) {
                 if (increment)
-                    state.set(bit);
+                    state.fields.set(bit);
                 else {
-                    state.reset(bit);
+                    state.fields.reset(bit);
                     if (diagnose)
                         gate.report(dst->getSourceRange(), "generation requires an increment");
                 }
             } else if (matches(f, Policy::Reset) && rhs) {
                 if ((compound && stale(dst, state)) || stale(rhs, state))
-                    state.reset(bit);
+                    state.fields.reset(bit);
                 else
-                    state.set(bit);
+                    state.fields.set(bit);
             }
         }
 
@@ -326,16 +361,31 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                 const auto policy = effect(name);
                 if (policy == Policy::Invalid) continue;
                 const auto* field = record.find(name);
-                if (matches(field, policy)) state.set(record.indices.lookup(field->decl));
+                if (matches(field, policy)) state.fields.set(record.indices.lookup(field->decl));
             }
         }
 
-        void transfer(const CFGBlock* block, State& state, bool diagnose) {
+        void transfer(const CFGBlock* block, State& state, bool diagnose, State* pre_eh = nullptr) {
+            size_t index = 0;
             for (const auto& element : *block) {
+                if (pre_eh && index + 1 == block->size()) *pre_eh = state;
+                ++index;
                 auto item = element.getAs<CFGStmt>();
                 if (!item) continue;
                 const auto* stmt = item->getStmt();
-                if (const auto* op = dyn_cast<BinaryOperator>(stmt); op && op->isAssignmentOp()) {
+                if (const auto* decl = dyn_cast<DeclStmt>(stmt)) {
+                    for (const auto* d : decl->decls()) {
+                        const auto* v = dyn_cast<VarDecl>(d);
+                        if (!v || v->getDeclContext() != fn || !v->hasLocalStorage() ||
+                            v->getType()->isReferenceType() || !v->hasInit())
+                            continue;
+                        if (stale(v->getInit(), state))
+                            state.stale_locals.insert(v);
+                        else
+                            state.stale_locals.erase(v);
+                    }
+                } else if (const auto* op = dyn_cast<BinaryOperator>(stmt);
+                           op && op->isAssignmentOp()) {
                     bool increment = false;
                     if (op->getOpcode() == BO_AddAssign) {
                         auto value = op->getRHS()->getIntegerConstantExpr(gate.context);
@@ -400,12 +450,13 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                 auto* block = work.front();
                 work.pop_front();
                 auto out = incoming.at(block);
-                transfer(block, out, false);
+                const bool call_eh = has_call_eh_edge(block);
+                State pre_eh(record.fields.size());
+                transfer(block, out, false, call_eh ? &pre_eh : nullptr);
                 const auto* branch = dyn_cast_or_null<IfStmt>(block->getTerminatorStmt());
                 bool inverted = false;
                 const bool known = flag && branch && block->succ_size() == 2 &&
                                    boolean(branch->getCond(), inverted) == flag;
-                const bool call_eh = has_call_eh_edge(block);
                 unsigned successor = 0;
                 for (const auto& edge : block->succs()) {
                     const unsigned index = successor++;
@@ -420,10 +471,13 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                          (!block->empty() && block->back().getAs<CFGStmt>() &&
                           isa<CXXThrowExpr>(block->back().castAs<CFGStmt>().getStmt()))))
                         continue;
-                    auto [it, fresh] = incoming.try_emplace(next, out);
+                    // Exceptional edges from the final call must not observe that call's
+                    // postconditions, while preserving effects from earlier statements.
+                    const State& propagated = (call_eh && index > 0) ? pre_eh : out;
+                    auto [it, fresh] = incoming.try_emplace(next, propagated);
                     if (!fresh) {
                         auto joined = it->second;
-                        joined &= out;
+                        joined.join(propagated);
                         if (joined == it->second) continue;
                         it->second = std::move(joined);
                     }

@@ -51,6 +51,11 @@ void reject_nontrivial_start_lifetime(void* storage, size_t len) {
     (void)safecpp::try_start_lifetime_as<NonAggUserDtor>(storage, len);
 }
 
+void reject_const_start_lifetime(const void* storage, size_t len) {
+    // expected-error@+1 {{call to deleted function 'try_start_lifetime_as'}}
+    (void)safecpp::try_start_lifetime_as<int>(storage, len);
+}
+
 void accept_codex_byte_ops(const safecpp::u8 (&buf)[sizeof(NonAggCodex)], NonAggCodex* out) {
     (void)safecpp::try_load_bytes<NonAggCodex>(buf, out);
 }

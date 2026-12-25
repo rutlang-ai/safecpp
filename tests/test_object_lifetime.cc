@@ -181,9 +181,10 @@ void test_start_lifetime_as() {
     EXPECT(try_start_lifetime_as<PacketHeader>(static_cast<void*>(nullptr), sizeof(PacketHeader)) ==
            nullptr);
 
-    const PacketHeader* clive =
-        try_start_lifetime_as<PacketHeader>(static_cast<const void*>(buf), sizeof(buf));
-    EXPECT(clive != nullptr && clive->length == 128u);
+    PacketHeader cload{0, 0};
+    const u8* cbuf = buf;
+    EXPECT(try_load_bytes(cbuf, sizeof(buf), &cload));
+    EXPECT(cload.length == 128u);
 
     alignas(NonAggTrivCopy) u8 copy_buf[sizeof(NonAggTrivCopy)]{};
     auto* copy_live = try_start_lifetime_as<NonAggTrivCopy>(copy_buf, sizeof(copy_buf));

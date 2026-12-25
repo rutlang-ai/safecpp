@@ -375,4 +375,168 @@ struct SAFECPP_REUSABLE CompoundAssign {
         return true;
     }
 };
+
+struct SAFECPP_REUSABLE CatchAndLocalFlow {
+    SAFECPP_RESET_FIELD int value;
+    SAFECPP_RETIRE_FIELD int res;
+    SAFECPP_PRESERVE int preserved_field;
+
+    SAFECPP_RESETS(value) void reset_value();
+    SAFECPP_RETIRES(res) void retire_res();
+    void other_throwing_fn();
+
+    SAFECPP_ACQUIRE bool eh_swallow_unreset() {
+        retire_res();
+        try {
+            reset_value();
+        } catch (...) {
+        }
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool eh_catch_publishes() {
+        retire_res();
+        try {
+            reset_value();
+        } catch (...) {
+            // expected-warning@+1 {{publication may not reset field 'value'}}
+            return true;
+        }
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool eh_catch_aborts() {
+        retire_res();
+        try {
+            reset_value();
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool eh_later_call_throws() {
+        retire_res();
+        try {
+            reset_value();
+            other_throwing_fn();
+        } catch (...) {
+        }
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool eh_preserves_prior_stmt() {
+        try {
+            value = 0;
+            retire_res();
+        } catch (...) {
+        }
+        // expected-warning@+1 {{publication may not retire field 'res'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool eh_multiple_catches() {
+        retire_res();
+        try {
+            reset_value();
+        } catch (int) {
+        } catch (...) {
+        }
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_saved_init_stale() {
+        retire_res();
+        int saved = value;
+        value = 0;
+        value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_saved_assign_stale() {
+        retire_res();
+        int saved = 0;
+        saved = value;
+        value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_saved_transitive() {
+        retire_res();
+        int a = value;
+        int b = a;
+        value = 0;
+        value = b;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_saved_killed() {
+        retire_res();
+        int saved = value;
+        saved = 0;
+        value = saved;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_saved_branch_join(bool cond) {
+        retire_res();
+        int saved = 0;
+        if (cond) saved = value;
+        value = 0;
+        value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_saved_after_reset() {
+        retire_res();
+        value = 0;
+        int saved = value;
+        value = saved;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_saved_via_ref() {
+        retire_res();
+        int saved = 0;
+        int& r = saved;
+        r = value;
+        value = 0;
+        value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_from_preserved() {
+        retire_res();
+        int p = preserved_field;
+        value = p;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_saved_compound_keeps_stale() {
+        retire_res();
+        int saved = value;
+        value = 0;
+        saved += 1;
+        value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool local_saved_sizeof_clean() {
+        retire_res();
+        int saved = value;
+        value = 0;
+        int sz = static_cast<int>(sizeof(saved));
+        value = sz;
+        return true;
+    }
+};
 }  // namespace reset_cases

@@ -168,11 +168,11 @@ template <ImplicitLifetimeObject T>
     return __builtin_launder(reinterpret_cast<T*>(storage));
 }
 
+// Starting an object lifetime in `const` storage is not legally possible without
+// compiler/library support (e.g. C++23 std::start_lifetime_as). Callers reading
+// from `const` byte buffers should use try_load_bytes<T> / load_exact_bytes<T>.
 template <ImplicitLifetimeObject T>
-[[nodiscard]] inline const T* try_start_lifetime_as(const void* storage, size_t len) noexcept {
-    if (storage == nullptr || len < sizeof(T) || !is_aligned_for<T>(storage)) return nullptr;
-    return __builtin_launder(reinterpret_cast<const T*>(storage));
-}
+const T* try_start_lifetime_as(const void*, size_t) = delete;
 
 // Inline aligned storage with explicit construction-state tracking.
 // Prevents treating unconstructed storage as a live object or overwriting a live

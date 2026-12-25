@@ -510,6 +510,68 @@ char tracked_inherited_view_capture(Store& a) {
     // expected-warning@+1 {{after owning lease/slot}}
     return read();
 }
+struct TrackedVirtualBase {
+    const char* data;
+};
+struct TrackedVirtualLeft : virtual TrackedVirtualBase {};
+struct TrackedVirtualRight : virtual TrackedVirtualBase {};
+struct TrackedVirtualDiamond : TrackedVirtualLeft, TrackedVirtualRight {};
+char tracked_virtual_base_bad(Store& a) {
+    TrackedVirtualDiamond value;
+    value.TrackedVirtualLeft::data = a.data();
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *value.TrackedVirtualRight::data;
+}
+char tracked_virtual_base_refresh(Store& a, Store& b) {
+    TrackedVirtualDiamond value;
+    value.TrackedVirtualLeft::data = a.data();
+    value.TrackedVirtualRight::data = b.data();
+    a.reset();
+    return *value.TrackedVirtualRight::data;
+}
+struct TrackedDiamondBase {
+    const char* data;
+};
+struct TrackedDiamondDerived : TrackedDiamondBase {
+    const char* extra;
+};
+struct TrackedDiamondLeft : TrackedDiamondBase {};
+struct TrackedDiamondRight : TrackedDiamondBase {};
+struct TrackedDiamondBoth : TrackedDiamondLeft, TrackedDiamondRight {};
+char tracked_diamond_extra(Store& a, Store& b) {
+    TrackedDiamondDerived value{{a.data()}, b.data()};
+    TrackedDiamondBase& base = value;
+    base = TrackedDiamondBase{a.data()};
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *value.extra;
+}
+char tracked_diamond_clean(Store& a, Store& b) {
+    TrackedDiamondBoth value{{{a.data()}}, {{b.data()}}};
+    a.reset();
+    return *value.TrackedDiamondRight::data;
+}
+char tracked_diamond_dirty(Store& a, Store& b) {
+    TrackedDiamondBoth value{{{a.data()}}, {{b.data()}}};
+    value.TrackedDiamondRight::data = b.data();
+    a.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *value.TrackedDiamondLeft::data;
+}
+char tracked_diamond_slice(Store& a, Store& b) {
+    TrackedDiamondBoth value{{{a.data()}}, {{b.data()}}};
+    TrackedDiamondBase copy = static_cast<TrackedDiamondRight&>(value);
+    a.reset();
+    return *copy.data;
+}
+char tracked_diamond_sliced(Store& a, Store& b) {
+    TrackedDiamondBoth value{{{a.data()}}, {{b.data()}}};
+    TrackedDiamondBase copy = static_cast<TrackedDiamondRight&>(value);
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *copy.data;
+}
 struct SpanReferenceField {
     Bytes& value;
 };

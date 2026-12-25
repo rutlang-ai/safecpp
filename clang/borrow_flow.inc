@@ -22,7 +22,8 @@ static std::set<ViewLocation> resolved_view_locations(const Expr* expr, const Cf
         bool expanded = false;
         for (const auto& [prefix, fact] : it->second) {
             if (prefix.empty() || !under_path(current.second, prefix)) continue;
-            const auto* field = prefix.back();
+            const auto* field = dyn_cast<FieldDecl>(prefix.back());
+            if (!field) continue;
             const auto type = field->getType();
             if (!type->isReferenceType() || !type.getNonReferenceType()->isRecordType() ||
                 is_std_view(type))
@@ -104,6 +105,21 @@ static ViewFact project_reference(const ViewFact& source, const ViewPath& path,
 
 static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned depth = 0) {
     if (!expr || depth > 24) return {};
+    if (const auto* cast = dyn_cast<CastExpr>(expr);
+        cast && (cast->getCastKind() == CK_DerivedToBase ||
+                 cast->getCastKind() == CK_UncheckedDerivedToBase)) {
+        ViewPath location_path;
+        if (view_location(expr, location_path)) return stored_views(expr, state);
+        ViewTree result;
+        ViewPath prefix;
+        for (const auto* base : cast->path()) {
+            prefix.push_back(base->getType()->getAsCXXRecordDecl()->getCanonicalDecl());
+        }
+        for (const auto& [path, fact] : collect_views(cast->getSubExpr(), state, depth + 1))
+            if (under_path(path, prefix))
+                result[ViewPath(path.begin() + prefix.size(), path.end())].merge(fact);
+        return result;
+    }
     expr = strip_wrappers(expr);
     auto recurse = [&](const Expr* child) { return collect_views(child, state, depth + 1); };
     if (const auto* materialized = dyn_cast<MaterializeTemporaryExpr>(expr))
@@ -199,11 +215,16 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
         ViewTree result;
         auto child = expr->child_begin();
         const auto end = expr->child_end();
-        for (unsigned i = 0; i < record->getNumBases() && child != end; ++i) {
+        for (const auto& base : record->bases()) {
+            if (child == end) break;
             const auto* init = dyn_cast_or_null<Expr>(*child++);
             if (!init) continue;
             auto base_views = recurse(init);
-            merge_views(result, base_views);
+            const auto* base_record = base.getType()->getAsCXXRecordDecl();
+            if (base_record && !base.isVirtual())
+                merge_views(result, base_views, {base_record->getCanonicalDecl()});
+            else if (base_record)
+                merge_views(result, base_views);
         }
         const auto* list = dyn_cast<InitListExpr>(expr);
         for (const auto* field : record->getDefinition()->fields()) {

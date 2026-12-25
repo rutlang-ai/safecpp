@@ -1,6 +1,6 @@
 // Included in UafCfgGateVisitor. Each path names a stored view, not the
 // enclosing object. Copying an aggregate copies its leaves independently.
-using ViewPath = std::vector<const FieldDecl*>;
+using ViewPath = std::vector<const Decl*>;
 using ViewLocation = std::pair<const VarDecl*, ViewPath>;
 struct ViewFact {
     std::set<OwnerKey> owners;
@@ -84,9 +84,28 @@ static bool extends_view_temporary(const VarDecl* var) {
 }
 
 static const VarDecl* view_location(const Expr* expr, ViewPath& path, bool follow_refs = true) {
+    bool reached_virtual = false;
     for (unsigned depth = 0; depth < 32; ++depth) {
+        if (const auto* cast = dyn_cast_or_null<CastExpr>(expr);
+            cast && (cast->getCastKind() == CK_DerivedToBase ||
+                     cast->getCastKind() == CK_UncheckedDerivedToBase)) {
+            for (auto it = cast->path().end(); it != cast->path().begin();) {
+                const auto* base = *--it;
+                if (reached_virtual) continue;
+                path.push_back(base->getType()->getAsCXXRecordDecl()->getCanonicalDecl());
+                reached_virtual = base->isVirtual();
+            }
+            expr = cast->getSubExpr();
+            continue;
+        }
+        if (const auto* cast = dyn_cast_or_null<CastExpr>(expr);
+            cast && cast->getCastKind() == CK_NoOp) {
+            expr = cast->getSubExpr();
+            continue;
+        }
         expr = strip_wrappers(expr);
         if (const auto* member = dyn_cast_or_null<MemberExpr>(expr)) {
+            reached_virtual = false;
             const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl());
             if (!field || member->isArrow()) return nullptr;
             path.push_back(field);

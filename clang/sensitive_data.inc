@@ -382,55 +382,107 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                 if (expr_is_sensitive(init, tainted, depth + 1)) return true;
             return false;
         }
+        if (const auto* paren = dyn_cast<CXXParenListInitExpr>(expr)) {
+            for (const Expr* init : paren->getInitExprs())
+                if (expr_is_sensitive(init, tainted, depth + 1)) return true;
+            if (const Expr* filler = paren->getArrayFiller())
+                if (expr_is_sensitive(filler, tainted, depth + 1)) return true;
+            return false;
+        }
         return false;
     }
 
-    static const InitListExpr* unwrap_init_list(const Expr* expr) {
+    static const Expr* unwrap_agg_init_expr(const Expr* expr) {
         while (expr) {
             expr = unwrap_value_wrappers(expr);
             if (const auto* def_init = dyn_cast_or_null<CXXDefaultInitExpr>(expr)) {
                 expr = def_init->getExpr();
                 continue;
             }
-            return dyn_cast_or_null<InitListExpr>(expr);
+            if (const auto* cast = dyn_cast_or_null<CXXFunctionalCastExpr>(expr)) {
+                expr = cast->getSubExpr();
+                continue;
+            }
+            if (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(expr);
+                ctor && ctor->getNumArgs() == 1 && ctor->getConstructor() &&
+                ctor->getConstructor()->isCopyOrMoveConstructor()) {
+                expr = ctor->getArg(0);
+                continue;
+            }
+            if (isa_and_nonnull<InitListExpr, CXXParenListInitExpr>(expr)) return expr;
+            return nullptr;
         }
         return nullptr;
     }
 
-    void check_init_list(const InitListExpr* list, const TaintState& state, bool diagnose,
+    static bool agg_init_view(const Expr* expr, QualType& out_type,
+                              llvm::SmallVectorImpl<const Expr*>& out_inits,
+                              const FieldDecl*& out_union_field, SourceRange& out_range) {
+        out_inits.clear();
+        out_union_field = nullptr;
+        if (!expr) return false;
+        if (const auto* list = dyn_cast<InitListExpr>(expr)) {
+            const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+            const InitListExpr* target = sem ? sem : list;
+            out_type = target->getType();
+            for (const Expr* init : target->inits()) out_inits.push_back(init);
+            out_union_field = target->getInitializedFieldInUnion();
+            out_range = target->getBeginLoc().isValid() ? target->getSourceRange()
+                                                        : list->getSourceRange();
+            return true;
+        }
+        if (const auto* paren = dyn_cast<CXXParenListInitExpr>(expr)) {
+            out_type = paren->getType();
+            for (const Expr* init : paren->getInitExprs()) out_inits.push_back(init);
+            if (const auto* rec = out_type->getAsCXXRecordDecl();
+                rec && rec->hasDefinition() && rec->getDefinition()->isUnion()) {
+                for (const auto* f : rec->getDefinition()->fields()) {
+                    if (!f->isUnnamedBitField()) {
+                        out_union_field = f;
+                        break;
+                    }
+                }
+            }
+            out_range = paren->getSourceRange();
+            return true;
+        }
+        return false;
+    }
+
+    void check_init_list(const Expr* expr, const TaintState& state, bool diagnose,
                          SourceRange fallback_range = SourceRange(), unsigned depth = 0) {
-        if (!diagnose || !list || depth > 16) return;
-        const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
-        const InitListExpr* target = sem ? sem : list;
+        if (!diagnose || !expr || depth > 16) return;
+        QualType agg_type;
+        llvm::SmallVector<const Expr*, 8> inits;
+        const FieldDecl* union_field = nullptr;
+        SourceRange target_range;
+        if (!agg_init_view(expr, agg_type, inits, union_field, target_range)) return;
         const SourceRange base_fallback =
-            target->getBeginLoc().isValid()
-                ? target->getSourceRange()
-                : (list->getBeginLoc().isValid() ? list->getSourceRange() : fallback_range);
+            target_range.isValid() ? target_range : fallback_range;
         auto report_range = [&](const Expr* init) {
             return (init && init->getBeginLoc().isValid()) ? init->getSourceRange() : base_fallback;
         };
 
-        if (target->getType()->isArrayType()) {
-            for (const Expr* elem : target->inits()) {
-                if (const auto* nested = unwrap_init_list(elem))
+        if (agg_type->isArrayType()) {
+            for (const Expr* elem : inits) {
+                if (const auto* nested = unwrap_agg_init_expr(elem))
                     check_init_list(nested, state, diagnose, base_fallback, depth + 1);
             }
             return;
         }
 
-        const auto* rec = target->getType()->getAsCXXRecordDecl();
+        const auto* rec = agg_type->getAsCXXRecordDecl();
         if (!rec || !rec->hasDefinition()) return;
         const auto* def = rec->getDefinition();
 
         if (def->isUnion()) {
-            if (const auto* field = target->getInitializedFieldInUnion();
-                field && target->getNumInits() > 0) {
-                const Expr* init = target->getInit(0);
-                if (has_annot(field, "safecpp.log_sink") && expr_is_sensitive(init, state)) {
+            if (union_field && !inits.empty()) {
+                const Expr* init = inits[0];
+                if (has_annot(union_field, "safecpp.log_sink") && expr_is_sensitive(init, state)) {
                     report(report_range(init),
                            "unredacted sensitive value assigned to log sink field");
                 }
-                if (const auto* nested = unwrap_init_list(init))
+                if (const auto* nested = unwrap_agg_init_expr(init))
                     check_init_list(nested, state, diagnose, base_fallback, depth + 1);
             }
             return;
@@ -439,20 +491,20 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         unsigned idx = 0;
         for (const auto& base : def->bases()) {
             (void)base;
-            if (idx >= target->getNumInits()) return;
-            const Expr* base_init = target->getInit(idx++);
-            if (const auto* nested = unwrap_init_list(base_init))
+            if (idx >= inits.size()) return;
+            const Expr* base_init = inits[idx++];
+            if (const auto* nested = unwrap_agg_init_expr(base_init))
                 check_init_list(nested, state, diagnose, base_fallback, depth + 1);
         }
         for (const auto* field : def->fields()) {
             if (field->isUnnamedBitField()) continue;
-            if (idx >= target->getNumInits()) break;
-            const Expr* init = target->getInit(idx++);
+            if (idx >= inits.size()) break;
+            const Expr* init = inits[idx++];
             if (has_annot(field, "safecpp.log_sink") && expr_is_sensitive(init, state)) {
                 report(report_range(init),
                        "unredacted sensitive value assigned to log sink field");
             }
-            if (const auto* nested = unwrap_init_list(init))
+            if (const auto* nested = unwrap_agg_init_expr(init))
                 check_init_list(nested, state, diagnose, base_fallback, depth + 1);
         }
     }
@@ -703,6 +755,14 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             check_init_list(target, state, diagnose, active_diag_range);
             return;
         }
+        if (const auto* paren = dyn_cast<CXXParenListInitExpr>(stmt)) {
+            for (const Expr* init : paren->getInitExprs())
+                eval_default_subexpr(init, state, diagnose, active, depth + 1);
+            if (const Expr* filler = paren->getArrayFiller())
+                eval_default_subexpr(filler, state, diagnose, active, depth + 1);
+            check_init_list(paren, state, diagnose, active_diag_range);
+            return;
+        }
         for (const Stmt* child : stmt->children())
             eval_default_subexpr(child, state, diagnose, active, depth + 1);
 
@@ -752,7 +812,8 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             return;
         }
         SourceRange next_fallback = fallback_range;
-        if (isa<CallExpr, CXXConstructExpr, InitListExpr>(stmt) && stmt->getBeginLoc().isValid())
+        if (isa<CallExpr, CXXConstructExpr, InitListExpr, CXXParenListInitExpr>(stmt) &&
+            stmt->getBeginLoc().isValid())
             next_fallback = stmt->getSourceRange();
 
         const Expr* inner = nullptr;
@@ -782,6 +843,13 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             const InitListExpr* target = sem ? sem : list;
             for (const Expr* init : target->inits())
                 process_default_exprs_in_stmt(init, state, diagnose, next_fallback, depth + 1);
+            return;
+        }
+        if (const auto* paren = dyn_cast<CXXParenListInitExpr>(stmt)) {
+            for (const Expr* init : paren->getInitExprs())
+                process_default_exprs_in_stmt(init, state, diagnose, next_fallback, depth + 1);
+            if (const Expr* filler = paren->getArrayFiller())
+                process_default_exprs_in_stmt(filler, state, diagnose, next_fallback, depth + 1);
             return;
         }
         for (const Stmt* child : stmt->children())
@@ -822,8 +890,8 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                         state.vars.erase(var);
                         state.erase_all_fields_for(var);
                     }
-                    if (const auto* list = unwrap_init_list(init))
-                        check_init_list(list, state, diagnose);
+                    if (const auto* agg = unwrap_agg_init_expr(init))
+                        check_init_list(agg, state, diagnose);
                 } else if (is_intrinsically_sensitive_decl(var)) {
                     state.vars.insert(var);
                 }
@@ -839,9 +907,14 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         process_default_exprs_in_stmt(stmt, state, diagnose, stmt->getSourceRange());
         check_ctor_sinks_in_stmt(stmt, state, diagnose);
 
-        if (const auto* list = dyn_cast<InitListExpr>(stmt)) {
-            refresh_lambda_calls_in_stmt(list, state);
-            check_init_list(list, state, diagnose);
+        if (const auto* agg = dyn_cast<InitListExpr>(stmt)) {
+            refresh_lambda_calls_in_stmt(agg, state);
+            check_init_list(agg, state, diagnose);
+            return;
+        }
+        if (const auto* paren = dyn_cast<CXXParenListInitExpr>(stmt)) {
+            refresh_lambda_calls_in_stmt(paren, state);
+            check_init_list(paren, state, diagnose);
             return;
         }
 
@@ -904,8 +977,8 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                 report(expr_range, "unredacted sensitive value assigned to log sink field");
             }
         }
-        if (const auto* list = unwrap_init_list(expr))
-            check_init_list(list, state, diagnose, fallback);
+        if (const auto* agg = unwrap_agg_init_expr(expr))
+            check_init_list(agg, state, diagnose, fallback);
         check_ctor_sinks_in_stmt(expr, state, diagnose);
     }
 

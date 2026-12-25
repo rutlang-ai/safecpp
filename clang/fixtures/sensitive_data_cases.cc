@@ -928,4 +928,101 @@ void bad_nontrivial_temporaries(const RequestSecrets& req) {
     fn_cap();
 }
 
+struct ParenAggBox {
+    const char* ptr;
+    const char* note = "ok";
+};
+
+struct ParenSinkAgg {
+    SAFECPP_LOG_SINK const char* msg;
+};
+
+struct ParenDerivedSink : PlainBase {
+    SAFECPP_LOG_SINK const char* text;
+};
+
+struct ParenOuterSink {
+    ParenSinkAgg inner;
+};
+
+struct ParenCtorHolder {
+    ParenSinkAgg inner;
+    explicit ParenCtorHolder(const char* ok) : inner(ok) {}
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    explicit ParenCtorHolder(const RequestSecrets& req) : inner(req.bearer_token) {}
+};
+
+union ParenLogUnion {
+    SAFECPP_LOG_SINK const char* msg;
+    int id;
+};
+
+struct ParenDefaultArg {
+    int x = 0;
+    const char* p = nullptr;
+};
+void consume_paren_default(
+    ParenDefaultArg = ParenDefaultArg(log_entry_int(default_secret_token), nullptr));
+
+void good_paren_agg_inits(const RequestSecrets& req) {
+    ParenAggBox clean(req.public_path);
+    log_entry("paren-clean", clean.ptr);
+
+    ParenAggBox overwritten(req.bearer_token);
+    overwritten = ParenAggBox(req.public_path);
+    log_entry("paren-overwritten", overwritten.ptr);
+
+    ParenSinkAgg sink_ok(req.public_path);
+    (void)sink_ok;
+
+    ParenDerivedSink derived_ok(PlainBase(req.bearer_token), req.public_path);
+    (void)derived_ok;
+
+    ParenLogUnion union_ok(req.public_path);
+    (void)union_ok;
+
+    consume_paren_default(ParenDefaultArg(0, req.public_path));
+}
+
+void bad_paren_agg_inits(const RequestSecrets& req) {
+    ParenAggBox b1(req.bearer_token);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("paren-direct", b1.ptr);
+
+    auto b2 = ParenAggBox(req.bearer_token);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("paren-func-cast", b2.ptr);
+
+    ParenAggBox b3(req.public_path);
+    b3 = ParenAggBox(req.bearer_token);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("paren-assign", b3.ptr);
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("paren-temp-member", ParenAggBox(req.bearer_token).ptr);
+
+    const char* arr[2](req.bearer_token, req.public_path);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("paren-array", arr[0]);
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    ParenSinkAgg s(req.bearer_token);
+    (void)s;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    ParenDerivedSink d(PlainBase(nullptr), req.bearer_token);
+    (void)d;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    ParenOuterSink o((ParenSinkAgg(req.bearer_token)));
+    (void)o;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    ParenLogUnion u(req.bearer_token);
+    (void)u;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    consume_paren_default();
+}
+
 }  // namespace sensitive_cases

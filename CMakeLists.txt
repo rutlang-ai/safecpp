@@ -89,6 +89,14 @@ if(SAFECPP_BUILD_TESTS)
     target_compile_options(test_safecpp_semantic_int PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
     add_test(NAME test_safecpp_semantic_int COMMAND test_safecpp_semantic_int)
 
+    add_executable(test_safecpp_async_ownership tests/test_async_ownership.cc)
+    target_link_libraries(test_safecpp_async_ownership PRIVATE safecpp::headers)
+    target_compile_options(test_safecpp_async_ownership PRIVATE
+        -fno-exceptions -fno-rtti -Wall -Wextra
+        $<$<CXX_COMPILER_ID:Clang>:-Wconsumed;-Werror=consumed>
+    )
+    add_test(NAME test_safecpp_async_ownership COMMAND test_safecpp_async_ownership)
+
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         add_test(NAME test_safecpp_bounded_io_codegen
             COMMAND ${CMAKE_COMMAND}
@@ -119,6 +127,12 @@ if(SAFECPP_BUILD_TESTS)
                 -DCOMPILER=${CMAKE_CXX_COMPILER}
                 -DINCLUDE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/include
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_semantic_int_codegen.cmake
+        )
+        add_test(NAME test_safecpp_async_ownership_compile_fail
+            COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only
+                -Wconsumed -Werror=consumed -Xclang -verify -Xclang -verify-ignore-unexpected=note
+                -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_async_ownership_compile_fail.cc
         )
         if(SAFECPP_BUILD_CLANG_PLUGIN)
             include(tests/gates.cmake)
@@ -214,6 +228,10 @@ if(SAFECPP_BUILD_TESTS)
             COMMAND ${Python3_EXECUTABLE} -m unittest discover
                 -s ${CMAKE_CURRENT_SOURCE_DIR}/tests
                 -p "test_tlc_runner.py"
+        )
+        add_test(NAME test_safecpp_async_ownership_tla
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_async_ownership_tla.py
         )
         if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)

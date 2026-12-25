@@ -2144,4 +2144,17 @@ void bad_array_filler_defaults(const RequestSecrets& req) {
     (void)call_arr;
 }
 
+void bad_decayed_array_pointer_arith(const RequestSecrets& req) {
+    const char* arr[2]{req.public_path, req.public_path};
+    auto* p = arr + 1;
+    *p = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-decayed-arr-add", arr[1]);
+
+    const char* arr2[2]{req.public_path, req.public_path};
+    *(arr2 + 1) = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-decayed-arr-deref-add", arr2[1]);
+}
+
 }  // namespace sensitive_cases

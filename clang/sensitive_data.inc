@@ -393,12 +393,10 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                 cur = uop->getSubExpr()->IgnoreParenImpCasts();
                 if (const auto* bin = dyn_cast<BinaryOperator>(cur);
                     bin && (bin->getOpcode() == BO_Add || bin->getOpcode() == BO_Sub)) {
-                    const Expr* lhs = bin->getLHS()->IgnoreParenImpCasts();
-                    const Expr* rhs = bin->getRHS()->IgnoreParenImpCasts();
-                    if (lhs->getType()->isPointerType())
-                        cur = lhs;
-                    else if (rhs->getType()->isPointerType())
-                        cur = rhs;
+                    if (bin->getLHS()->getType()->isPointerType())
+                        cur = bin->getLHS()->IgnoreParenImpCasts();
+                    else if (bin->getRHS()->getType()->isPointerType())
+                        cur = bin->getRHS()->IgnoreParenImpCasts();
                 }
                 continue;
             }
@@ -501,11 +499,11 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             if (bin->getOpcode() == BO_Comma)
                 return collect_pointer_expr_targets(bin->getRHS(), state, out, depth + 1);
             if (bin->getOpcode() == BO_Add || bin->getOpcode() == BO_Sub) {
-                const Expr* lhs = bin->getLHS()->IgnoreParenImpCasts();
-                const Expr* rhs = bin->getRHS()->IgnoreParenImpCasts();
-                const Expr* ptr = lhs->getType()->isPointerType()
-                                      ? lhs
-                                      : (rhs->getType()->isPointerType() ? rhs : nullptr);
+                const Expr* ptr = bin->getLHS()->getType()->isPointerType()
+                                      ? bin->getLHS()->IgnoreParenImpCasts()
+                                      : (bin->getRHS()->getType()->isPointerType()
+                                             ? bin->getRHS()->IgnoreParenImpCasts()
+                                             : nullptr);
                 if (!ptr) return false;
                 std::set<WriteTarget> base_out;
                 const bool ok = collect_pointer_expr_targets(ptr, state, base_out, depth + 1);
@@ -735,12 +733,10 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             if (all_resolved && out.size() > before) return true;
             if (const auto* bin = dyn_cast<BinaryOperator>(sub);
                 bin && (bin->getOpcode() == BO_Add || bin->getOpcode() == BO_Sub)) {
-                const Expr* lhs = bin->getLHS()->IgnoreParenImpCasts();
-                const Expr* rhs = bin->getRHS()->IgnoreParenImpCasts();
-                if (lhs->getType()->isPointerType())
-                    sub = lhs;
-                else if (rhs->getType()->isPointerType())
-                    sub = rhs;
+                if (bin->getLHS()->getType()->isPointerType())
+                    sub = bin->getLHS()->IgnoreParenImpCasts();
+                else if (bin->getRHS()->getType()->isPointerType())
+                    sub = bin->getRHS()->IgnoreParenImpCasts();
             }
             const size_t fallback_before = out.size();
             QualType dummy_type;

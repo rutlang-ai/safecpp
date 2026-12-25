@@ -158,14 +158,57 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
         struct State {
             llvm::BitVector fields;
             std::set<const VarDecl*> stale_locals;
+            std::map<const VarDecl*, std::set<const VarDecl*>> ptr_targets;
+            std::set<const VarDecl*> ptr_unknown;
+            std::map<const VarDecl*, std::set<const VarDecl*>> ref_targets;
+            std::set<const VarDecl*> ref_unknown;
 
             explicit State(unsigned count) : fields(count) {}
             bool operator==(const State& other) const {
-                return fields == other.fields && stale_locals == other.stale_locals;
+                return fields == other.fields && stale_locals == other.stale_locals &&
+                       ptr_targets == other.ptr_targets && ptr_unknown == other.ptr_unknown &&
+                       ref_targets == other.ref_targets && ref_unknown == other.ref_unknown;
             }
             void join(const State& other) {
                 fields &= other.fields;
                 stale_locals.insert(other.stale_locals.begin(), other.stale_locals.end());
+                for (const auto& [var, targets] : other.ptr_targets)
+                    ptr_targets[var].insert(targets.begin(), targets.end());
+                ptr_unknown.insert(other.ptr_unknown.begin(), other.ptr_unknown.end());
+                for (const auto& [var, targets] : other.ref_targets)
+                    ref_targets[var].insert(targets.begin(), targets.end());
+                ref_unknown.insert(other.ref_unknown.begin(), other.ref_unknown.end());
+            }
+            void set_ptr_targets(const VarDecl* var, const std::set<const VarDecl*>& targets,
+                                 bool all_resolved) {
+                if (targets.empty())
+                    ptr_targets.erase(var);
+                else
+                    ptr_targets[var] = targets;
+                if (all_resolved)
+                    ptr_unknown.erase(var);
+                else
+                    ptr_unknown.insert(var);
+            }
+            void add_ptr_targets(const VarDecl* var, const std::set<const VarDecl*>& targets,
+                                 bool all_resolved) {
+                if (!targets.empty()) ptr_targets[var].insert(targets.begin(), targets.end());
+                if (!all_resolved) ptr_unknown.insert(var);
+            }
+            void erase_ref_targets(const VarDecl* var) {
+                ref_targets.erase(var);
+                ref_unknown.erase(var);
+            }
+            void set_ref_targets(const VarDecl* var, const std::set<const VarDecl*>& targets,
+                                 bool all_resolved) {
+                if (targets.empty())
+                    ref_targets.erase(var);
+                else
+                    ref_targets[var] = targets;
+                if (all_resolved)
+                    ref_unknown.erase(var);
+                else
+                    ref_unknown.insert(var);
             }
         };
 
@@ -312,7 +355,10 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
             bool dummy_cond = false;
             if (collect_member_targets(init, member_probe, dummy_cond, depth + 1)) return init;
             llvm::SmallVector<LocalWriteTarget, 2> probe;
-            if (!collect_local_write_targets(init, probe, false, depth + 1)) return nullptr;
+            bool all_ok = true;
+            if (!collect_local_write_targets(init, probe, false, depth + 1, nullptr, &all_ok) ||
+                !all_ok)
+                return nullptr;
             return init;
         }
 
@@ -328,99 +374,364 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
             return v;
         }
 
+        static bool is_null_ptr_expr(const Expr* expr) {
+            if (!expr) return false;
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr))
+                return is_null_ptr_expr(cast->getSubExpr());
+            if (const auto* list = dyn_cast<InitListExpr>(expr)) {
+                const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+                const InitListExpr* target = sem ? sem : list;
+                if (target->getNumInits() == 0 && expr->getType()->isPointerType()) return true;
+            }
+            if (isa<CXXNullPtrLiteralExpr, GNUNullExpr>(expr)) return true;
+            if (const auto* lit = dyn_cast<IntegerLiteral>(expr)) return lit->getValue() == 0;
+            return false;
+        }
+
+        static void add_unique_local(llvm::SmallVectorImpl<LocalWriteTarget>& out,
+                                     const VarDecl* var, bool is_weak) {
+            if (!var) return;
+            for (LocalWriteTarget& existing : out) {
+                if (existing.var == var) {
+                    existing.is_weak = existing.is_weak || is_weak;
+                    return;
+                }
+            }
+            if (out.size() < 64) out.push_back({var, is_weak});
+        }
+
+        static const Expr* unwrap_ptr_arith_base(const Expr* expr) {
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+                bin && (bin->getOpcode() == BO_Add || bin->getOpcode() == BO_Sub)) {
+                if (bin->getLHS()->getType()->isPointerType())
+                    return bin->getLHS()->IgnoreParenImpCasts();
+                if (bin->getRHS()->getType()->isPointerType())
+                    return bin->getRHS()->IgnoreParenImpCasts();
+            }
+            return expr;
+        }
+
+        bool collect_pointer_expr_targets(const Expr* expr, const State& state,
+                                          std::set<const VarDecl*>& out, unsigned depth = 0) const {
+            if (!expr || depth > 16) return false;
+            expr = expr->IgnoreParenImpCasts();
+            if (is_null_ptr_expr(expr)) return true;
+            if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr))
+                return collect_pointer_expr_targets(cast->getSubExpr(), state, out, depth + 1);
+            if (const auto* list = dyn_cast<InitListExpr>(expr)) {
+                const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+                const InitListExpr* target = sem ? sem : list;
+                if (target->getNumInits() == 1)
+                    return collect_pointer_expr_targets(target->getInit(0), state, out, depth + 1);
+                return false;
+            }
+            if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+                std::set<const VarDecl*> t_out;
+                std::set<const VarDecl*> f_out;
+                const bool t_ok =
+                    collect_pointer_expr_targets(cond->getTrueExpr(), state, t_out, depth + 1);
+                const bool f_ok =
+                    collect_pointer_expr_targets(cond->getFalseExpr(), state, f_out, depth + 1);
+                out.insert(t_out.begin(), t_out.end());
+                out.insert(f_out.begin(), f_out.end());
+                return t_ok && f_ok;
+            }
+            if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr)) {
+                std::set<const VarDecl*> t_out;
+                std::set<const VarDecl*> f_out;
+                const bool t_ok =
+                    collect_pointer_expr_targets(bcond->getCommon(), state, t_out, depth + 1);
+                const bool f_ok =
+                    collect_pointer_expr_targets(bcond->getFalseExpr(), state, f_out, depth + 1);
+                out.insert(t_out.begin(), t_out.end());
+                out.insert(f_out.begin(), f_out.end());
+                return t_ok && f_ok;
+            }
+            if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
+                if (bin->getOpcode() == BO_Comma)
+                    return collect_pointer_expr_targets(bin->getRHS(), state, out, depth + 1);
+                if (bin->getOpcode() == BO_Add || bin->getOpcode() == BO_Sub) {
+                    const Expr* ptr = bin->getLHS()->getType()->isPointerType()
+                                          ? bin->getLHS()->IgnoreParenImpCasts()
+                                          : (bin->getRHS()->getType()->isPointerType()
+                                                 ? bin->getRHS()->IgnoreParenImpCasts()
+                                                 : nullptr);
+                    if (!ptr) return false;
+                    std::set<const VarDecl*> base_out;
+                    const bool ok = collect_pointer_expr_targets(ptr, state, base_out, depth + 1);
+                    out.insert(base_out.begin(), base_out.end());
+                    return ok && !base_out.empty();
+                }
+                return false;
+            }
+            if (const auto* uop = dyn_cast<UnaryOperator>(expr)) {
+                if (uop->getOpcode() == UO_AddrOf) {
+                    llvm::SmallVector<LocalWriteTarget, 4> direct;
+                    bool ok = true;
+                    collect_local_write_targets(uop->getSubExpr(), direct, false, depth + 1, &state,
+                                                &ok);
+                    for (const LocalWriteTarget& t : direct) out.insert(t.var);
+                    return ok && !out.empty();
+                }
+                if (uop->getOpcode() == UO_Deref) {
+                    std::set<const VarDecl*> mid;
+                    bool all_resolved =
+                        collect_pointer_expr_targets(uop->getSubExpr(), state, mid, depth + 1);
+                    if (mid.empty()) return false;
+                    for (const VarDecl* target : mid) {
+                        if (auto it = state.ptr_targets.find(target);
+                            it != state.ptr_targets.end() && !it->second.empty()) {
+                            out.insert(it->second.begin(), it->second.end());
+                            if (state.ptr_unknown.count(target) != 0) all_resolved = false;
+                        } else {
+                            all_resolved = false;
+                        }
+                    }
+                    return all_resolved;
+                }
+                return false;
+            }
+            if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+                if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl()); bd && bd->getBinding())
+                    return collect_pointer_expr_targets(bd->getBinding(), state, out, depth + 1);
+                if (const auto* v = dyn_cast<VarDecl>(ref->getDecl());
+                    v && v->getDeclContext() == fn && v->hasLocalStorage()) {
+                    if (v->getType()->isReferenceType()) {
+                        if (const Expr* ref_target = lvalue_local_ref_target(v, depth + 1))
+                            return collect_pointer_expr_targets(ref_target, state, out, depth + 1);
+                        auto it = state.ref_targets.find(v);
+                        if (it == state.ref_targets.end() || it->second.empty()) return false;
+                        bool all_resolved = state.ref_unknown.count(v) == 0;
+                        for (const VarDecl* target : it->second) {
+                            if (target->getType()->isArrayType()) {
+                                out.insert(target);
+                            } else if (target->getType()->isPointerType()) {
+                                if (auto pit = state.ptr_targets.find(target);
+                                    pit != state.ptr_targets.end() && !pit->second.empty()) {
+                                    out.insert(pit->second.begin(), pit->second.end());
+                                    if (state.ptr_unknown.count(target) != 0) all_resolved = false;
+                                } else {
+                                    all_resolved = false;
+                                }
+                            } else {
+                                all_resolved = false;
+                            }
+                        }
+                        return all_resolved;
+                    }
+                    if (v->getType()->isArrayType()) {
+                        out.insert(v);
+                        return true;
+                    }
+                    if (v->getType()->isPointerType()) {
+                        if (auto it = state.ptr_targets.find(v); it != state.ptr_targets.end())
+                            out.insert(it->second.begin(), it->second.end());
+                        return state.ptr_unknown.count(v) == 0;
+                    }
+                }
+                return false;
+            }
+            if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
+                if (!mem->getType()->isArrayType()) return false;
+                if (mem->isArrow()) {
+                    if (owner(mem->getBase())) return false;
+                    std::set<const VarDecl*> ptrs;
+                    const bool ok =
+                        collect_pointer_expr_targets(mem->getBase(), state, ptrs, depth + 1);
+                    out.insert(ptrs.begin(), ptrs.end());
+                    return ok && !out.empty();
+                }
+                llvm::SmallVector<LocalWriteTarget, 4> base;
+                bool ok = true;
+                collect_local_write_targets(mem->getBase(), base, true, depth + 1, &state, &ok);
+                for (const LocalWriteTarget& t : base) out.insert(t.var);
+                return ok && !out.empty();
+            }
+            return false;
+        }
+
         bool collect_local_address_targets(const Expr* expr,
                                            llvm::SmallVectorImpl<LocalWriteTarget>& out,
-                                           bool force_weak = false, unsigned depth = 0) const {
-            if (!expr || depth > 16 || out.size() >= 64) return false;
+                                           bool force_weak = false, unsigned depth = 0,
+                                           const State* state = nullptr,
+                                           bool* all_resolved = nullptr) const {
+            if (!expr || depth > 16 || out.size() >= 64) {
+                if (all_resolved) *all_resolved = false;
+                return false;
+            }
             expr = expr->IgnoreParenImpCasts();
             if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
                 const size_t before = out.size();
-                collect_local_address_targets(cond->getTrueExpr(), out, true, depth + 1);
-                collect_local_address_targets(cond->getFalseExpr(), out, true, depth + 1);
+                collect_local_address_targets(cond->getTrueExpr(), out, true, depth + 1, state,
+                                              all_resolved);
+                collect_local_address_targets(cond->getFalseExpr(), out, true, depth + 1, state,
+                                              all_resolved);
                 return out.size() > before;
             }
             if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr)) {
                 const size_t before = out.size();
-                collect_local_address_targets(bcond->getCommon(), out, true, depth + 1);
-                collect_local_address_targets(bcond->getFalseExpr(), out, true, depth + 1);
+                collect_local_address_targets(bcond->getCommon(), out, true, depth + 1, state,
+                                              all_resolved);
+                collect_local_address_targets(bcond->getFalseExpr(), out, true, depth + 1, state,
+                                              all_resolved);
                 return out.size() > before;
             }
             if (const auto* bin = dyn_cast<BinaryOperator>(expr);
                 bin && bin->getOpcode() == BO_Comma) {
-                return collect_local_address_targets(bin->getRHS(), out, force_weak, depth + 1);
+                return collect_local_address_targets(bin->getRHS(), out, force_weak, depth + 1,
+                                                     state, all_resolved);
             }
             const auto* uop = dyn_cast<UnaryOperator>(expr);
-            if (!uop || uop->getOpcode() != UO_AddrOf) return false;
-            return collect_local_write_targets(uop->getSubExpr(), out, force_weak, depth + 1);
+            if (!uop || uop->getOpcode() != UO_AddrOf) {
+                if (all_resolved) *all_resolved = false;
+                return false;
+            }
+            return collect_local_write_targets(uop->getSubExpr(), out, force_weak, depth + 1, state,
+                                               all_resolved);
         }
 
         bool collect_local_write_targets(const Expr* expr,
                                          llvm::SmallVectorImpl<LocalWriteTarget>& out,
-                                         bool force_weak = false, unsigned depth = 0) const {
-            if (!expr || depth > 16 || out.size() >= 64) return false;
+                                         bool force_weak = false, unsigned depth = 0,
+                                         const State* state = nullptr,
+                                         bool* all_resolved = nullptr) const {
+            if (!expr || depth > 16 || out.size() >= 64) {
+                if (all_resolved) *all_resolved = false;
+                return false;
+            }
             expr = expr->IgnoreParenImpCasts();
             if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
                 const size_t before = out.size();
-                collect_local_write_targets(cond->getTrueExpr(), out, true, depth + 1);
-                collect_local_write_targets(cond->getFalseExpr(), out, true, depth + 1);
+                collect_local_write_targets(cond->getTrueExpr(), out, true, depth + 1, state,
+                                            all_resolved);
+                collect_local_write_targets(cond->getFalseExpr(), out, true, depth + 1, state,
+                                            all_resolved);
                 return out.size() > before;
             }
             if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr)) {
                 const size_t before = out.size();
-                collect_local_write_targets(bcond->getCommon(), out, true, depth + 1);
-                collect_local_write_targets(bcond->getFalseExpr(), out, true, depth + 1);
+                collect_local_write_targets(bcond->getCommon(), out, true, depth + 1, state,
+                                            all_resolved);
+                collect_local_write_targets(bcond->getFalseExpr(), out, true, depth + 1, state,
+                                            all_resolved);
                 return out.size() > before;
             }
             if (const auto* bin = dyn_cast<BinaryOperator>(expr);
                 bin && bin->getOpcode() == BO_Comma) {
-                return collect_local_write_targets(bin->getRHS(), out, force_weak, depth + 1);
+                return collect_local_write_targets(bin->getRHS(), out, force_weak, depth + 1, state,
+                                                   all_resolved);
             }
             if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
                 if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl());
                     bd && bd->getBinding()) {
-                    return collect_local_write_targets(bd->getBinding(), out, force_weak,
-                                                       depth + 1);
+                    return collect_local_write_targets(bd->getBinding(), out, force_weak, depth + 1,
+                                                       state, all_resolved);
                 }
                 if (const auto* v = dyn_cast<VarDecl>(ref->getDecl());
                     v && v->getDeclContext() == fn && v->hasLocalStorage()) {
                     if (v->getType()->isReferenceType()) {
                         if (const Expr* target = lvalue_local_ref_target(v, depth + 1)) {
-                            return collect_local_write_targets(target, out, force_weak,
-                                                               depth + 1);
+                            return collect_local_write_targets(target, out, force_weak, depth + 1,
+                                                               state, all_resolved);
                         }
+                        if (state) {
+                            const size_t before = out.size();
+                            auto it = state->ref_targets.find(v);
+                            if (it != state->ref_targets.end()) {
+                                for (const VarDecl* target : it->second)
+                                    add_unique_local(out, target, true);
+                            }
+                            if (it == state->ref_targets.end() || it->second.empty() ||
+                                state->ref_unknown.count(v) != 0) {
+                                if (all_resolved) *all_resolved = false;
+                                add_unique_local(out, v, true);
+                            }
+                            return out.size() > before;
+                        }
+                        if (all_resolved) *all_resolved = false;
                         return false;
                     }
-                    out.push_back({v, force_weak});
+                    add_unique_local(out, v, force_weak);
                     return true;
                 }
+                if (all_resolved) *all_resolved = false;
                 return false;
             }
-            if (const auto* sub = dyn_cast<ArraySubscriptExpr>(expr))
-                return collect_local_write_targets(sub->getBase(), out, true, depth + 1);
+            if (const auto* sub = dyn_cast<ArraySubscriptExpr>(expr)) {
+                const Expr* base = sub->getBase()->IgnoreParenImpCasts();
+                if (state) {
+                    const size_t before = out.size();
+                    std::set<const VarDecl*> ptr_targets;
+                    const bool ptr_ok =
+                        collect_pointer_expr_targets(base, *state, ptr_targets, depth + 1);
+                    for (const VarDecl* target : ptr_targets) add_unique_local(out, target, true);
+                    if (!ptr_ok || ptr_targets.empty()) {
+                        if (all_resolved) *all_resolved = false;
+                        collect_local_write_targets(base, out, true, depth + 1, state, nullptr);
+                    }
+                    return out.size() > before;
+                }
+                if (base->getType()->isArrayType())
+                    return collect_local_write_targets(base, out, true, depth + 1, nullptr,
+                                                       all_resolved);
+                if (all_resolved) *all_resolved = false;
+                return false;
+            }
             if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
                 op && op->getNumArgs() >= 1 &&
                 (op->getOperator() == OO_Subscript || op->getOperator() == OO_Arrow ||
                  (op->getOperator() == OO_Star && op->getNumArgs() == 1))) {
-                return collect_local_write_targets(op->getArg(0), out, true, depth + 1);
+                return collect_local_write_targets(op->getArg(0), out, true, depth + 1, state,
+                                                   all_resolved);
             }
-            if (const auto* mem = dyn_cast<MemberExpr>(expr))
-                return collect_local_write_targets(mem->getBase(), out, true, depth + 1);
+            if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
+                if (mem->isArrow()) {
+                    if (owner(mem->getBase())) {
+                        if (all_resolved) *all_resolved = false;
+                        return false;
+                    }
+                    if (state) {
+                        const size_t before = out.size();
+                        std::set<const VarDecl*> ptr_targets;
+                        const bool ptr_ok = collect_pointer_expr_targets(mem->getBase(), *state,
+                                                                         ptr_targets, depth + 1);
+                        for (const VarDecl* target : ptr_targets)
+                            add_unique_local(out, target, true);
+                        if (!ptr_ok || ptr_targets.empty()) {
+                            if (all_resolved) *all_resolved = false;
+                            collect_local_write_targets(mem->getBase(), out, true, depth + 1, state,
+                                                        nullptr);
+                        }
+                        return out.size() > before;
+                    }
+                    if (all_resolved) *all_resolved = false;
+                    return false;
+                }
+                return collect_local_write_targets(mem->getBase(), out, true, depth + 1, state,
+                                                   all_resolved);
+            }
             if (const auto* uop = dyn_cast<UnaryOperator>(expr);
                 uop && uop->getOpcode() == UO_Deref) {
-                const Expr* sub = uop->getSubExpr()->IgnoreParenImpCasts();
-                if (const auto* bin = dyn_cast<BinaryOperator>(sub);
-                    bin && (bin->getOpcode() == BO_Add || bin->getOpcode() == BO_Sub)) {
-                    const Expr* lhs = bin->getLHS()->IgnoreParenImpCasts();
-                    const Expr* rhs = bin->getRHS()->IgnoreParenImpCasts();
-                    if (lhs->getType()->isPointerType())
-                        sub = lhs;
-                    else if (rhs->getType()->isPointerType())
-                        sub = rhs;
+                const Expr* sub = unwrap_ptr_arith_base(uop->getSubExpr());
+                if (state) {
+                    const size_t before = out.size();
+                    std::set<const VarDecl*> ptr_targets;
+                    const bool ptr_ok =
+                        collect_pointer_expr_targets(sub, *state, ptr_targets, depth + 1);
+                    for (const VarDecl* target : ptr_targets) add_unique_local(out, target, true);
+                    if (!ptr_ok || ptr_targets.empty()) {
+                        if (all_resolved) *all_resolved = false;
+                        collect_local_address_targets(sub, out, true, depth + 1, state, nullptr);
+                        collect_local_write_targets(sub, out, true, depth + 1, state, nullptr);
+                    }
+                    return out.size() > before;
                 }
-                const bool addr_ok = collect_local_address_targets(sub, out, true, depth + 1);
-                const bool ptr_ok = collect_local_write_targets(sub, out, true, depth + 1);
-                return addr_ok || ptr_ok;
+                return collect_local_address_targets(sub, out, true, depth + 1, nullptr,
+                                                     all_resolved);
             }
+            if (all_resolved) *all_resolved = false;
             return false;
         }
 
@@ -436,7 +747,31 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                 const InitListExpr* target = sem ? sem : list;
                 for (const Expr* init : target->inits())
                     if (stale(init, state, depth + 1)) return true;
+                if (target->hasArrayFiller() && stale(target->getArrayFiller(), state, depth + 1))
+                    return true;
                 return false;
+            }
+            if (const auto* uop = dyn_cast<UnaryOperator>(stmt);
+                uop && uop->getOpcode() == UO_Deref) {
+                std::set<const VarDecl*> targets;
+                const bool all_resolved =
+                    collect_pointer_expr_targets(uop->getSubExpr(), state, targets);
+                for (const VarDecl* target : targets) {
+                    if (state.stale_locals.count(target) != 0) return true;
+                }
+                if (all_resolved && !targets.empty()) return false;
+                return stale(uop->getSubExpr(), state, depth + 1);
+            }
+            if (const auto* sub = dyn_cast<ArraySubscriptExpr>(stmt)) {
+                std::set<const VarDecl*> targets;
+                const bool all_resolved =
+                    collect_pointer_expr_targets(sub->getBase(), state, targets);
+                for (const VarDecl* target : targets) {
+                    if (state.stale_locals.count(target) != 0) return true;
+                }
+                if (stale(sub->getIdx(), state, depth + 1)) return true;
+                if (all_resolved && !targets.empty()) return false;
+                return stale(sub->getBase(), state, depth + 1);
             }
             if (const auto* ref = dyn_cast<DeclRefExpr>(stmt)) {
                 if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl())) {
@@ -451,6 +786,17 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                 if (const auto* v = dyn_cast<VarDecl>(ref->getDecl())) {
                     if (const Expr* target = lvalue_local_ref_target(v, depth + 1))
                         return stale(target, state, depth + 1);
+                    if (v->getType()->isReferenceType() && v->getDeclContext() == fn &&
+                        v->hasLocalStorage()) {
+                        if (auto it = state.ref_targets.find(v); it != state.ref_targets.end()) {
+                            for (const VarDecl* target : it->second) {
+                                if (state.stale_locals.count(target) != 0) return true;
+                            }
+                            if (state.ref_unknown.count(v) == 0 && !it->second.empty())
+                                return false;
+                        }
+                        return state.stale_locals.count(v) != 0;
+                    }
                 }
             }
             if (const auto* expr = dyn_cast<Expr>(stmt);
@@ -459,8 +805,46 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                 if (f)
                     return matches(f, Policy::Reset) &&
                            !state.fields.test(record.indices.lookup(f->decl));
-                if (const auto* v = value_local(expr))
-                    return state.stale_locals.count(v) != 0;
+                if (const auto* v = value_local(expr)) return state.stale_locals.count(v) != 0;
+                if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !owner(mem->getBase())) {
+                    if (mem->isArrow()) {
+                        std::set<const VarDecl*> targets;
+                        const bool all_resolved =
+                            collect_pointer_expr_targets(mem->getBase(), state, targets);
+                        for (const VarDecl* target : targets) {
+                            if (state.stale_locals.count(target) != 0) return true;
+                        }
+                        if (all_resolved && !targets.empty()) return false;
+                    } else {
+                        const Expr* base = mem->getBase()->IgnoreParenImpCasts();
+                        for (unsigned step = 0; base && step < 16; ++step) {
+                            base = base->IgnoreParenImpCasts();
+                            if (const auto* ref = dyn_cast<DeclRefExpr>(base)) {
+                                if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl());
+                                    bd && bd->getBinding()) {
+                                    base = bd->getBinding();
+                                    continue;
+                                }
+                                if (const auto* v = dyn_cast<VarDecl>(ref->getDecl())) {
+                                    if (const Expr* ref_target =
+                                            lvalue_local_ref_target(v, depth + 1)) {
+                                        base = ref_target;
+                                        continue;
+                                    }
+                                }
+                            }
+                            if (const auto* inner = dyn_cast<MemberExpr>(base);
+                                inner && !inner->isArrow()) {
+                                base = inner->getBase();
+                                continue;
+                            }
+                            break;
+                        }
+                        if (base &&
+                            isa<MemberExpr, UnaryOperator, ArraySubscriptExpr, DeclRefExpr>(base))
+                            return stale(base, state, depth + 1);
+                    }
+                }
             }
             for (const auto* child : stmt->children())
                 if (stale(child, state, depth + 1)) return true;
@@ -598,7 +982,7 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
             bool is_conditional = false;
             collect_member_targets(dst, member_targets, is_conditional);
             llvm::SmallVector<LocalWriteTarget, 4> local_targets;
-            if (rhs) collect_local_write_targets(dst, local_targets);
+            if (rhs) collect_local_write_targets(dst, local_targets, false, 0, &state);
             const bool cond_member =
                 is_conditional || member_targets.size() > 1 || !local_targets.empty();
             for (const Field* f : member_targets) {
@@ -607,12 +991,29 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
             }
             if (!rhs || local_targets.empty()) return;
             const bool multi_local = local_targets.size() > 1 || !member_targets.empty();
+            bool has_ptr_target = false;
+            for (const LocalWriteTarget& target : local_targets) {
+                if (target.var->getType()->isPointerType()) {
+                    has_ptr_target = true;
+                    break;
+                }
+            }
+            std::set<const VarDecl*> rhs_ptr_targets;
+            bool rhs_ptr_ok = false;
+            if (has_ptr_target && !compound)
+                rhs_ptr_ok = collect_pointer_expr_targets(rhs, state, rhs_ptr_targets);
             for (const LocalWriteTarget& target : local_targets) {
                 const bool weak = target.is_weak || multi_local;
                 if (rhs_stale || (compound && state.stale_locals.count(target.var) != 0))
                     state.stale_locals.insert(target.var);
                 else if (!weak)
                     state.stale_locals.erase(target.var);
+                if (target.var->getType()->isPointerType() && !compound) {
+                    if (weak)
+                        state.add_ptr_targets(target.var, rhs_ptr_targets, rhs_ptr_ok);
+                    else
+                        state.set_ptr_targets(target.var, rhs_ptr_targets, rhs_ptr_ok);
+                }
             }
         }
 
@@ -660,28 +1061,60 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                 if (const auto* decl = dyn_cast<DeclStmt>(stmt)) {
                     for (const auto* d : decl->decls()) {
                         const auto* v = dyn_cast<VarDecl>(d);
-                        if (!v || v->getDeclContext() != fn || !v->hasLocalStorage() ||
-                            !v->hasInit())
+                        if (!v || v->getDeclContext() != fn || !v->hasLocalStorage()) continue;
+                        if (!v->hasInit()) {
+                            if (v->getType()->isPointerType()) state.ptr_unknown.insert(v);
                             continue;
+                        }
                         if (v->getType()->isReferenceType()) {
                             if (lvalue_local_ref_target(v)) {
-                                // Live alias: reads and writes follow the target directly.
+                                // Live syntactic alias: reads and writes follow the target.
+                                state.erase_ref_targets(v);
                                 state.stale_locals.erase(v);
-                            } else if (stale(v->getInit(), state)) {
-                                state.stale_locals.insert(v);
                             } else {
-                                state.stale_locals.erase(v);
+                                const Expr* init = v->getInit()->IgnoreParenImpCasts();
+                                if (init && init->isLValue() &&
+                                    !isa<ExprWithCleanups, MaterializeTemporaryExpr,
+                                         CXXBindTemporaryExpr>(init)) {
+                                    llvm::SmallVector<LocalWriteTarget, 4> ref_probe;
+                                    bool all_ok = true;
+                                    collect_local_write_targets(init, ref_probe, false, 0, &state,
+                                                                &all_ok);
+                                    std::set<const VarDecl*> targets;
+                                    for (const LocalWriteTarget& t : ref_probe)
+                                        targets.insert(t.var);
+                                    state.set_ref_targets(v, targets, all_ok && !targets.empty());
+                                } else {
+                                    state.erase_ref_targets(v);
+                                }
+                                if (stale(v->getInit(), state))
+                                    state.stale_locals.insert(v);
+                                else
+                                    state.stale_locals.erase(v);
                             }
-                        } else if (stale(v->getInit(), state)) {
-                            state.stale_locals.insert(v);
                         } else {
-                            state.stale_locals.erase(v);
+                            if (v->getType()->isPointerType()) {
+                                std::set<const VarDecl*> ptr_targets;
+                                const bool ok =
+                                    collect_pointer_expr_targets(v->getInit(), state, ptr_targets);
+                                state.set_ptr_targets(v, ptr_targets, ok);
+                            }
+                            if (stale(v->getInit(), state))
+                                state.stale_locals.insert(v);
+                            else
+                                state.stale_locals.erase(v);
                         }
                         if (const auto* decomp = dyn_cast<DecompositionDecl>(v)) {
                             for (const auto* bd : decomp->bindings()) {
                                 if (!bd) continue;
                                 const auto* holding = bd->getHoldingVar();
                                 if (!holding || !holding->hasInit()) continue;
+                                if (holding->getType()->isPointerType()) {
+                                    std::set<const VarDecl*> ptr_targets;
+                                    const bool ok = collect_pointer_expr_targets(
+                                        holding->getInit(), state, ptr_targets);
+                                    state.set_ptr_targets(holding, ptr_targets, ok);
+                                }
                                 if (stale(holding->getInit(), state))
                                     state.stale_locals.insert(holding);
                                 else
@@ -845,7 +1278,11 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
 
         void solve(const CFG& graph) {
             std::map<const CFGBlock*, State> incoming;
-            incoming.emplace(&graph.getEntry(), State(record.fields.size()));
+            State entry(record.fields.size());
+            for (const auto* param : fn->parameters()) {
+                if (param->getType()->isPointerType()) entry.ptr_unknown.insert(param);
+            }
+            incoming.emplace(&graph.getEntry(), std::move(entry));
             std::deque<const CFGBlock*> work{&graph.getEntry()};
             while (!work.empty()) {
                 auto* block = work.front();

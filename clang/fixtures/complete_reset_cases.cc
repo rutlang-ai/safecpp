@@ -1140,4 +1140,408 @@ struct SAFECPP_REUSABLE ConditionalMemberTargets {
         return true;
     }
 };
+
+struct SAFECPP_REUSABLE PointerAliasTargets {
+    struct Box {
+        int x;
+        int y;
+    };
+    struct ArrBox {
+        int arr[2];
+    };
+
+    SAFECPP_RESET_FIELD int value;
+    SAFECPP_GENERATION unsigned gen;
+
+    int* unknown_ptr();
+    Box* unknown_box();
+
+    SAFECPP_ACQUIRE bool const_ptr_alias_stale() {
+        gen += 1;
+        int saved = 0;
+        auto* const alias = &saved;
+        *alias = value;
+        value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool const_ptr_alias_clean_fresh() {
+        gen += 1;
+        int saved = 0;
+        auto* const alias = &saved;
+        *alias = 0;
+        value = saved;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_alias_clean_after_strong_clear() {
+        gen += 1;
+        int saved = 0;
+        int* alias = &saved;
+        *alias = value;
+        saved = 0;
+        value = *alias;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_alias_null_init_then_assign_clean() {
+        gen += 1;
+        int saved = 0;
+        int* p = nullptr;
+        p = &saved;
+        *p = value;
+        saved = 0;
+        value = *p;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_alias_brace_null_clean(bool cond) {
+        gen += 1;
+        int saved = 0;
+        int* p{};
+        if (cond) p = &saved;
+        *p = value;
+        saved = 0;
+        value = *p;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_alias_cond_null_clean(bool cond) {
+        gen += 1;
+        int saved = 0;
+        int* p = cond ? &saved : nullptr;
+        *p = value;
+        saved = 0;
+        value = *p;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_reassign_old_target_clean_new_stale() {
+        gen += 1;
+        int a = 0;
+        int b = 0;
+        int* p = &a;
+        p = &b;
+        *p = value;
+        value = a;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_reassign_new_target_stale() {
+        gen += 1;
+        int a = 0;
+        int b = 0;
+        int* p = &a;
+        p = &b;
+        *p = value;
+        value = b;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_branch_merge_unknown_stale(bool cond) {
+        gen += 1;
+        int saved = 0;
+        int* p = &saved;
+        if (cond) p = unknown_ptr();
+        *p = value;
+        saved = 0;
+        value = *p;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_partial_conditional_unknown_stale(bool cond) {
+        gen += 1;
+        int saved = 0;
+        int* p = cond ? &saved : unknown_ptr();
+        *p = value;
+        saved = 0;
+        value = *p;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_param_unknown_stale(int* p) {
+        gen += 1;
+        *p = value;
+        value = *p;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_param_reassigned_clean(int* p) {
+        gen += 1;
+        int saved = 0;
+        p = &saved;
+        *p = value;
+        saved = 0;
+        value = *p;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_chained_and_double_deref_stale() {
+        gen += 1;
+        int saved = 0;
+        int* p1 = &saved;
+        int* p2 = p1;
+        int** pp = &p2;
+        **pp = value;
+        value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_to_ptr_write_stale() {
+        gen += 1;
+        int a = 0;
+        int b = 0;
+        int* p = &a;
+        int** pp = &p;
+        *pp = &b;
+        *p = value;
+        value = b;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_arith_array_stale() {
+        gen += 1;
+        int arr[2]{};
+        int* p = &arr[0] + 1;
+        *p = value;
+        value = arr[1];
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_compound_assign_stale() {
+        gen += 1;
+        int saved = 0;
+        auto* const alias = &saved;
+        *alias += value;
+        value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_read_through_alias_stale() {
+        gen += 1;
+        int saved = 0;
+        auto* const alias = &saved;
+        saved = value;
+        value = *alias;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_struct_arrow_stale() {
+        gen += 1;
+        Box box{};
+        Box* sp = &box;
+        sp->x = value;
+        value = box.x;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_struct_arrow_read_stale() {
+        gen += 1;
+        Box box{};
+        Box* sp = &box;
+        sp->x = value;
+        value = sp->x;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_struct_deref_dot_stale() {
+        gen += 1;
+        Box box{};
+        Box* sp = &box;
+        (*sp).x = value;
+        value = box.x;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_field_addr_stale() {
+        gen += 1;
+        Box box{};
+        int* fp = &box.x;
+        *fp = value;
+        value = box.x;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_array_member_decay_stale() {
+        gen += 1;
+        ArrBox box{};
+        ArrBox* sp = &box;
+        int* p = sp->arr;
+        *p = value;
+        value = box.arr[0];
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_ref_snapshot_survives_rebind_stale() {
+        gen += 1;
+        Box a{};
+        Box b{};
+        Box* sp = &a;
+        Box& ref = *sp;
+        sp = &b;
+        ref.x = value;
+        value = a.x;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_ref_snapshot_other_clean() {
+        gen += 1;
+        Box a{};
+        Box b{};
+        Box* sp = &a;
+        Box& ref = *sp;
+        sp = &b;
+        ref.x = value;
+        value = b.x;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_structured_binding_ref_snapshot_stale() {
+        gen += 1;
+        Box a{};
+        Box b{};
+        Box* sp = &a;
+        auto& [rx, ry] = *sp;
+        sp = &b;
+        rx = value;
+        value = a.x;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_structured_binding_ref_read_stale() {
+        gen += 1;
+        Box a{};
+        Box* sp = &a;
+        auto& [rx, ry] = *sp;
+        a.x = value;
+        value = rx;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_ref_to_ptr_snapshot_stale() {
+        gen += 1;
+        int x = 0;
+        int y = 0;
+        int* a = &x;
+        int* b = &y;
+        int** pp = &a;
+        int*& rp = *pp;
+        pp = &b;
+        *rp = value;
+        value = x;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_arith_compound_preserves_target_stale() {
+        gen += 1;
+        int arr[2]{};
+        int* p = arr;
+        p += 1;
+        *p = value;
+        value = arr[1];
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_increment_preserves_target_stale() {
+        gen += 1;
+        int arr[2]{};
+        int* p = arr;
+        ++p;
+        *p = value;
+        value = arr[1];
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_mixed_cond_unknown_write_stale(bool cond) {
+        gen += 1;
+        int a = 0;
+        int* p = unknown_ptr();
+        *(cond ? &a : p) = value;
+        a = 0;
+        value = *p;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_partial_cond_ref_unknown_stale(bool cond) {
+        gen += 1;
+        int saved = 0;
+        int* p = cond ? &saved : unknown_ptr();
+        int& r = *p;
+        r = value;
+        saved = 0;
+        value = r;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_unknown_ref_write_stale() {
+        gen += 1;
+        int& r = *unknown_ptr();
+        r = value;
+        value = r;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_decayed_array_add_stale() {
+        gen += 1;
+        int arr[2]{};
+        int* p = arr + 1;
+        *p = value;
+        value = arr[1];
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_decayed_array_deref_add_stale() {
+        gen += 1;
+        int arr[2]{};
+        *(arr + 1) = value;
+        value = arr[1];
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_decayed_array_lhs_offset_stale() {
+        gen += 1;
+        int arr[2]{};
+        int* p = 1 + arr;
+        *p = value;
+        value = arr[1];
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool ptr_decayed_member_array_add_stale() {
+        gen += 1;
+        ArrBox box{};
+        int* p = box.arr + 1;
+        *p = value;
+        value = box.arr[1];
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+};
 }  // namespace reset_cases

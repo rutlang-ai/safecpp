@@ -2194,26 +2194,87 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
             return nullptr;
         }
 
-        bool potentially_throwing_tail(const CFGBlock* block) const {
-            if (block->empty()) return false;
-            const auto item = block->back().getAs<CFGStmt>();
-            if (!item) return false;
-            const auto* expr = dyn_cast<Expr>(item->getStmt());
+        enum class TailEhKind { None, NonThrowing, PotentiallyThrowing };
+
+        bool expr_may_throw(const Expr* expr) const {
             if (!expr) return false;
+            if (isa<CXXThrowExpr>(expr)) return true;
+            if (isa<CXXNoexceptExpr>(expr) || isa<UnaryExprOrTypeTraitExpr>(expr)) return false;
+            if (const auto* dc = dyn_cast<CXXDynamicCastExpr>(expr);
+                dc && dc->getTypeAsWritten()->isReferenceType())
+                return true;
+            if (const auto* call = dyn_cast<CallExpr>(expr)) {
+                if (call->isUnevaluatedBuiltinCall(visitor.context)) return false;
+                if (potentially_throwing_call(call)) return true;
+            } else if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+                if (potentially_throwing_constructor(ctor)) return true;
+            } else if (const auto* alloc = dyn_cast<CXXNewExpr>(expr)) {
+                if (potentially_throwing_new(alloc)) return true;
+            } else if (const auto* del = dyn_cast<CXXDeleteExpr>(expr)) {
+                if (potentially_throwing_delete(del)) return true;
+            } else if (const auto* ti = dyn_cast<CXXTypeidExpr>(expr);
+                       ti && !ti->isTypeOperand() && ti->isPotentiallyEvaluated()) {
+                if (potentially_throwing_typeid(ti)) return true;
+            } else if (const auto* bind = dyn_cast<CXXBindTemporaryExpr>(expr)) {
+                if (const auto* dtor = bind->getTemporary()->getDestructor()) {
+                    const auto spec = dtor->getExceptionSpecType();
+                    if (spec != EST_BasicNoexcept && spec != EST_NoexceptTrue &&
+                        spec != EST_DynamicNone)
+                        return true;
+                }
+            } else if (const auto* default_arg = dyn_cast<CXXDefaultArgExpr>(expr)) {
+                return expr_may_throw(default_arg->getExpr());
+            } else if (const auto* default_init = dyn_cast<CXXDefaultInitExpr>(expr)) {
+                return expr_may_throw(default_init->getExpr());
+            }
+            for (const auto* child : expr->children())
+                if (const auto* child_expr = dyn_cast_or_null<Expr>(child);
+                    child_expr && expr_may_throw(child_expr))
+                    return true;
+            return false;
+        }
+
+        bool default_arg_may_throw(const Expr* arg) const {
+            const Expr* cur = arg;
+            while (cur) {
+                cur = cur->IgnoreParenImpCasts();
+                if (const auto* mat = dyn_cast<MaterializeTemporaryExpr>(cur)) {
+                    cur = mat->getSubExpr();
+                } else if (const auto* bind = dyn_cast<CXXBindTemporaryExpr>(cur)) {
+                    cur = bind->getSubExpr();
+                } else if (const auto* cleanups = dyn_cast<ExprWithCleanups>(cur)) {
+                    cur = cleanups->getSubExpr();
+                } else {
+                    break;
+                }
+            }
+            const auto* default_arg = dyn_cast_or_null<CXXDefaultArgExpr>(cur);
+            if (!default_arg) return false;
+            return expr_may_throw(default_arg->getExpr());
+        }
+
+        TailEhKind tail_eh_kind(const CFGBlock* block) const {
+            if (block->empty() || block->getTerminator().isValid()) return TailEhKind::None;
+            const auto item = block->back().getAs<CFGStmt>();
+            if (!item) return TailEhKind::None;
+            const auto* expr = dyn_cast<Expr>(item->getStmt());
+            if (!expr) return TailEhKind::None;
             expr = expr->IgnoreParenImpCasts();
             if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr))
                 expr = cleanups->getSubExpr()->IgnoreParenImpCasts();
             if (const auto* call = dyn_cast<CallExpr>(expr)) {
-                const auto* callee = call->getDirectCallee();
-                if (!callee) return true;
-                const auto spec = callee->getExceptionSpecType();
-                return spec != EST_BasicNoexcept && spec != EST_NoexceptTrue;
+                if (potentially_throwing_call(call)) return TailEhKind::PotentiallyThrowing;
+                for (const auto* arg : call->arguments())
+                    if (default_arg_may_throw(arg)) return TailEhKind::PotentiallyThrowing;
+                return TailEhKind::NonThrowing;
             }
             if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
-                const auto spec = ctor->getConstructor()->getExceptionSpecType();
-                return spec != EST_BasicNoexcept && spec != EST_NoexceptTrue;
+                if (potentially_throwing_constructor(ctor)) return TailEhKind::PotentiallyThrowing;
+                for (const auto* arg : ctor->arguments())
+                    if (default_arg_may_throw(arg)) return TailEhKind::PotentiallyThrowing;
+                return TailEhKind::NonThrowing;
             }
-            return false;
+            return TailEhKind::None;
         }
 
         bool potentially_throwing_call(const CallExpr* call) const {
@@ -2794,13 +2855,9 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                 auto facts = incoming.at(block);
                 llvm::BitVector pre_exception = facts;
                 const Stmt* tail_stmt = nullptr;
-                const bool throwing_tail = potentially_throwing_tail(block);
-                // AddEHEdges can emit an extra successor even for a noexcept
-                // member call. It cannot finish a constructor before the
-                // following CFGInitializer. Keep both arms of actual branches.
-                const bool call_edges = block->succ_size() > 1 && !block->getTerminatorStmt() &&
-                    !block->empty() && block->back().getAs<CFGStmt>() &&
-                    isa<CallExpr>(block->back().castAs<CFGStmt>().getStmt());
+                const TailEhKind tail_kind = tail_eh_kind(block);
+                const bool throwing_tail = tail_kind == TailEhKind::PotentiallyThrowing;
+                const bool nonthrowing_eh_tail = tail_kind == TailEhKind::NonThrowing;
                 if (throwing_tail) {
                     if (const auto item = block->back().getAs<CFGStmt>())
                         tail_stmt = item->getStmt();
@@ -2852,12 +2909,16 @@ class DefiniteInitVisitor : public RecursiveASTVisitor<DefiniteInitVisitor> {
                     const unsigned current_edge = edge_index++;
                     const auto* next = edge.getReachableBlock();
                     if (!next) continue;
+                    // Clang's CFGBuilder with AddEHEdges=true still attaches an exception
+                    // successor (edge > 0) to some non-throwing calls (e.g. noexcept member
+                    // calls and noexcept function-pointer calls). Ignore that dead EH edge.
+                    if (nonthrowing_eh_tail && current_edge > 0) continue;
                     if (next == &cfg.getExit() &&
                         (block->hasNoReturnElement() ||
                          function_try_handlers.contains(block) ||
                          (!block->empty() && block->back().getAs<CFGStmt>() &&
                           isa<CXXThrowExpr>(block->back().castAs<CFGStmt>().getStmt())) ||
-                         ((throwing_tail || call_edges) && current_edge > 0))) {
+                         (throwing_tail && current_edge > 0))) {
                         continue;
                     }
                     const auto& outgoing = (tail_stmt && current_edge > 0) ? pre_exception : facts;

@@ -2364,4 +2364,207 @@ void bad_pointer_alias_log_sink(const RequestSecrets& req) {
     log_entry("ptr-alias-double-deref", *pp4);
 }
 
+void good_ref_snapshot_after_rebind(const RequestSecrets& req) {
+    const char* a = req.public_path;
+    const char* b = req.public_path;
+    auto** p = &a;
+    const char*& r = *p;
+    p = &b;
+    b = req.bearer_token;
+    log_entry("ref-snap-clean-a", r);
+
+    b = req.public_path;
+    r = req.bearer_token;
+    log_entry("ref-snap-clean-b-after-write", b);
+
+    FieldBox box1{req.public_path, req.public_path};
+    FieldBox box2{req.public_path, req.public_path};
+    FieldBox* sp = &box1;
+    FieldBox& ref = *sp;
+    sp = &box2;
+    ref.ptr = req.bearer_token;
+    log_entry("ref-snap-box1-safe", box1.safe);
+    log_entry("ref-snap-box2-ptr-clean", box2.ptr);
+
+    NestedRefOuter o1{};
+    NestedRefOuter o2{};
+    NestedRefOuter* osp = &o1;
+    FieldBox& iref = osp->inner;
+    osp = &o2;
+    iref.ptr = req.bearer_token;
+    log_entry("ref-snap-o1-safe", o1.inner.safe);
+    log_entry("ref-snap-o2-clean", o2.inner.ptr);
+
+    FieldBox sbox1{req.public_path, req.public_path};
+    FieldBox sbox2{req.public_path, req.public_path};
+    FieldBox* sbp = &sbox1;
+    auto& [sb_ptr, sb_safe] = *sbp;
+    sbp = &sbox2;
+    sb_ptr = req.bearer_token;
+    log_entry("ref-snap-sb-safe", sb_safe);
+    log_entry("ref-snap-sbox2-clean", sbox2.ptr);
+
+    const char* t1 = req.public_path;
+    const char* t2 = req.public_path;
+    const char** p1 = &t1;
+    const char** p2 = &t2;
+    const char*** pp = &p1;
+    const char**& rp = *pp;
+    pp = &p2;
+    *rp = req.bearer_token;
+    log_entry("ref-snap-ptr-ref-t2-clean", t2);
+}
+
+void bad_ref_snapshot_after_rebind(const RequestSecrets& req, const char** unknown_p, bool cond) {
+    // Exact Codex case: reference snapshot stays bound to `a` after `p = &b`.
+    const char* a = req.public_path;
+    const char* b = req.public_path;
+    auto** p = &a;
+    const char*& r = *p;
+    p = &b;
+    r = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-snap-codex-a", a);
+
+    // Reading snapshotted ref after `a` becomes sensitive and `p` rebinds.
+    const char* ra = req.public_path;
+    const char* rb = req.public_path;
+    auto** rp0 = &ra;
+    const char*& rr = *rp0;
+    rp0 = &rb;
+    ra = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-snap-read-ra", rr);
+
+    // Struct ref snapshot survives pointer rebind.
+    FieldBox box1{req.public_path, req.public_path};
+    FieldBox box2{req.public_path, req.public_path};
+    FieldBox* sp = &box1;
+    FieldBox& ref = *sp;
+    sp = &box2;
+    ref.ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-snap-box1-ptr", box1.ptr);
+
+    // Nested member ref snapshot survives pointer rebind.
+    NestedRefOuter o1{};
+    NestedRefOuter o2{};
+    NestedRefOuter* osp = &o1;
+    FieldBox& iref = osp->inner;
+    osp = &o2;
+    iref.ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-snap-o1-ptr", o1.inner.ptr);
+
+    // Structured binding snapshot survives pointer rebind.
+    FieldBox sbox1{req.public_path, req.public_path};
+    FieldBox sbox2{req.public_path, req.public_path};
+    FieldBox* sbp = &sbox1;
+    auto& [sb_ptr, sb_safe] = *sbp;
+    sbp = &sbox2;
+    sb_ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-snap-sb-sbox1-ptr", sbox1.ptr);
+
+    // Pointer-ref snapshot survives pointer rebind.
+    const char* t1 = req.public_path;
+    const char* t2 = req.public_path;
+    const char** p1 = &t1;
+    const char** p2 = &t2;
+    const char*** pp = &p1;
+    const char**& rp = *pp;
+    pp = &p2;
+    *rp = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-snap-ptr-ref-t1", t1);
+
+    // Log-sink variable written through snapshotted ref after pointer rebind.
+    SAFECPP_LOG_SINK const char* sink = req.public_path;
+    const char* other = req.public_path;
+    const char** sp2 = &sink;
+    const char*& sr = *sp2;
+    sp2 = &other;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    sr = req.bearer_token;
+
+    // Partial conditional ref snapshot keeps `ref_unknown` fallback on `ru`.
+    const char* ua = req.public_path;
+    const char** ubase = cond ? &ua : unknown_p;
+    const char*& ru = *ubase;
+    ubase = &b;
+    ru = req.bearer_token;
+    ua = req.public_path;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-snap-partial-unknown", ru);
+
+    // Lambda capturing snapshotted ref after pointer rebind.
+    const char* la = req.public_path;
+    const char* lb = req.public_path;
+    auto** lp = &la;
+    const char*& lr = *lp;
+    lp = &lb;
+    auto log_lr = [&lr]() {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("ref-snap-lambda-lr", lr);
+    };
+    la = req.bearer_token;
+    log_lr();
+
+    // Chained reference aliases over snapshotted references must preserve the snapshot.
+    const char* ca = req.public_path;
+    const char* cb = req.public_path;
+    auto** cp = &ca;
+    const char*& cr1 = *cp;
+    const char*& cr2 = cr1;
+    cp = &cb;
+    cr2 = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-snap-chain-write-ca", ca);
+    log_entry("ref-snap-chain-write-cb-clean", cb);
+
+    const char* cra = req.public_path;
+    const char* crb = req.public_path;
+    auto** crp = &cra;
+    const char*& crr1 = *crp;
+    const char*& crr2 = crr1;
+    crp = &crb;
+    cra = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-snap-chain-read-crr2", crr2);
+
+    FieldBox cbox1{req.public_path, req.public_path};
+    FieldBox cbox2{req.public_path, req.public_path};
+    FieldBox* csp = &cbox1;
+    FieldBox& cref1 = *csp;
+    FieldBox& cref2 = cref1;
+    csp = &cbox2;
+    cref2.ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-snap-chain-box1-ptr", cbox1.ptr);
+    log_entry("ref-snap-chain-box1-safe", cbox1.safe);
+    log_entry("ref-snap-chain-box2-ptr", cbox2.ptr);
+
+    const char* ct1 = req.public_path;
+    const char* ct2 = req.public_path;
+    const char** cp1 = &ct1;
+    const char** cp2 = &ct2;
+    const char*** cpp = &cp1;
+    const char**& crp1 = *cpp;
+    const char**& crp2 = crp1;
+    cpp = &cp2;
+    *crp2 = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ref-snap-chain-ptr-ref-ct1", ct1);
+    log_entry("ref-snap-chain-ptr-ref-ct2", ct2);
+
+    SAFECPP_LOG_SINK const char* csink = req.public_path;
+    const char* cother = req.public_path;
+    const char** csp2 = &csink;
+    const char*& csr1 = *csp2;
+    const char*& csr2 = csr1;
+    csp2 = &cother;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    csr2 = req.bearer_token;
+}
+
 }  // namespace sensitive_cases

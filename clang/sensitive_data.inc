@@ -42,6 +42,10 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         std::map<FieldPath, std::set<WriteTarget>> ptr_targets;
         // Pointer locations that may also point to an unresolved/unknown target.
         std::set<FieldPath> ptr_unknown;
+        // Snapshot of lvalue targets bound by non-syntactic local references at DeclStmt time.
+        std::map<const VarDecl*, std::set<WriteTarget>> ref_targets;
+        // Local reference declarations whose bound target could not be fully resolved.
+        std::set<const VarDecl*> ref_unknown;
 
         bool merge_from(const TaintState& other) {
             const size_t vars_before = vars.size();
@@ -58,8 +62,19 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             }
             const size_t unknown_before = ptr_unknown.size();
             ptr_unknown.insert(other.ptr_unknown.begin(), other.ptr_unknown.end());
+            bool ref_changed = false;
+            for (const auto& [key, targets] : other.ref_targets) {
+                if (targets.empty()) continue;
+                auto& dst = ref_targets[key];
+                const size_t before = dst.size();
+                dst.insert(targets.begin(), targets.end());
+                if (dst.size() != before) ref_changed = true;
+            }
+            const size_t ref_unknown_before = ref_unknown.size();
+            ref_unknown.insert(other.ref_unknown.begin(), other.ref_unknown.end());
             return vars.size() != vars_before || fields.size() != fields_before || ptr_changed ||
-                   ptr_unknown.size() != unknown_before;
+                   ptr_unknown.size() != unknown_before || ref_changed ||
+                   ref_unknown.size() != ref_unknown_before;
         }
 
         bool has_any_field_for(const VarDecl* var) const {
@@ -141,6 +156,25 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             if (!all_resolved) ptr_unknown.insert(key);
         }
 
+        void erase_ref_targets(const VarDecl* var) {
+            if (!var) return;
+            ref_targets.erase(var);
+            ref_unknown.erase(var);
+        }
+
+        void set_ref_targets(const VarDecl* var, const std::set<WriteTarget>& targets,
+                             bool all_resolved) {
+            if (!var) return;
+            if (targets.empty())
+                ref_targets.erase(var);
+            else
+                ref_targets[var] = targets;
+            if (all_resolved)
+                ref_unknown.erase(var);
+            else
+                ref_unknown.insert(var);
+        }
+
         bool copy_var_taint_from(const TaintState& source, const VarDecl* from_var,
                                  const VarDecl* to_var) {
             if (!from_var || !to_var) return false;
@@ -161,6 +195,15 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                  it != source.ptr_unknown.end() && it->first == from_var; ++it) {
                 if (ptr_unknown.emplace(to_var, it->second).second) changed = true;
             }
+            if (auto it = source.ref_targets.find(from_var);
+                it != source.ref_targets.end() && !it->second.empty()) {
+                auto& dst = ref_targets[to_var];
+                const size_t before = dst.size();
+                dst.insert(it->second.begin(), it->second.end());
+                if (dst.size() != before) changed = true;
+            }
+            if (source.ref_unknown.count(from_var) && ref_unknown.insert(to_var).second)
+                changed = true;
             return changed;
         }
     };
@@ -252,21 +295,19 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         return nullptr;
     }
 
-    static const Expr* local_ref_target_expr(const VarDecl* var, unsigned depth = 0) {
-        if (!var || depth > 16 || !var->getType()->isReferenceType() || !var->hasLocalStorage() ||
-            !var->hasInit())
-            return nullptr;
-        const Expr* init = var->getInit()->IgnoreParenImpCasts();
-        if (!init || !init->isLValue()) return nullptr;
+    static bool is_non_temp_lvalue_init(const Expr* init) {
+        if (!init) return false;
+        init = init->IgnoreParenImpCasts();
+        if (!init || !init->isLValue()) return false;
         if (isa<ExprWithCleanups, MaterializeTemporaryExpr, CXXBindTemporaryExpr>(init))
-            return nullptr;
+            return false;
         // Skip member/subscript chains rooted at a materialized temporary
         // (e.g., `const FieldBox& r = Outer{}.inner;`).
         const Expr* base = init;
         for (unsigned step = 0; base && step < 16; ++step) {
             base = base->IgnoreParenImpCasts();
             if (isa<ExprWithCleanups, MaterializeTemporaryExpr, CXXBindTemporaryExpr>(base))
-                return nullptr;
+                return false;
             if (const auto* mem = dyn_cast<MemberExpr>(base)) {
                 if (mem->isArrow()) break;
                 base = mem->getBase();
@@ -276,6 +317,53 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                 break;
             }
         }
+        return true;
+    }
+
+    static bool expr_has_pointer_indirection(const Expr* expr, unsigned depth = 0) {
+        if (!expr || depth > 16) return true;
+        expr = expr->IgnoreParenImpCasts();
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            return expr_has_pointer_indirection(cond->getTrueExpr(), depth + 1) ||
+                   expr_has_pointer_indirection(cond->getFalseExpr(), depth + 1);
+        }
+        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr)) {
+            return expr_has_pointer_indirection(bcond->getCommon(), depth + 1) ||
+                   expr_has_pointer_indirection(bcond->getFalseExpr(), depth + 1);
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+            bin && bin->getOpcode() == BO_Comma)
+            return expr_has_pointer_indirection(bin->getRHS(), depth + 1);
+        if (const auto* uop = dyn_cast<UnaryOperator>(expr); uop && uop->getOpcode() == UO_Deref)
+            return true;
+        if (const auto* sub = dyn_cast<ArraySubscriptExpr>(expr)) {
+            const Expr* base = sub->getBase()->IgnoreParenImpCasts();
+            if (!base->getType()->isArrayType()) return true;
+            return expr_has_pointer_indirection(base, depth + 1);
+        }
+        if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
+            const Expr* base = mem->getBase()->IgnoreParenImpCasts();
+            if (mem->isArrow() && !isa<CXXThisExpr>(base)) return true;
+            return expr_has_pointer_indirection(base, depth + 1);
+        }
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl()); bd && bd->getBinding())
+                return expr_has_pointer_indirection(bd->getBinding(), depth + 1);
+            if (const auto* var = dyn_cast<VarDecl>(ref->getDecl());
+                var && var->getType()->isReferenceType() && var->hasLocalStorage() &&
+                var->hasInit())
+                return !local_ref_target_expr(var, depth + 1);
+        }
+        return false;
+    }
+
+    static const Expr* local_ref_target_expr(const VarDecl* var, unsigned depth = 0) {
+        if (!var || depth > 16 || !var->getType()->isReferenceType() || !var->hasLocalStorage() ||
+            !var->hasInit())
+            return nullptr;
+        const Expr* init = var->getInit()->IgnoreParenImpCasts();
+        if (!is_non_temp_lvalue_init(init) || expr_has_pointer_indirection(init, depth + 1))
+            return nullptr;
         FieldPath dummy_field;
         const VarDecl* dummy_var = nullptr;
         bool is_field = false;
@@ -545,6 +633,24 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
                 if (const Expr* ref_target = local_ref_target_expr(var, depth + 1))
                     return collect_pointer_expr_targets(ref_target, state, out, depth + 1);
+                if (var->getType()->isReferenceType() && var->hasLocalStorage()) {
+                    auto it = state.ref_targets.find(var);
+                    if (it == state.ref_targets.end() || it->second.empty()) return false;
+                    bool all_resolved = state.ref_unknown.count(var) == 0;
+                    for (const WriteTarget& t : it->second) {
+                        const FieldPath key = t.is_field ? t.field : FieldPath{t.var, {}};
+                        if (auto pit = state.ptr_targets.find(key);
+                            pit != state.ptr_targets.end() && !pit->second.empty()) {
+                            insert_weak_targets(out, pit->second, t.via_indirection);
+                            if (state.ptr_unknown.count(key) != 0) all_resolved = false;
+                        } else if (!t.is_field && t.var && t.var->getType()->isArrayType()) {
+                            out.insert(t);
+                        } else {
+                            all_resolved = false;
+                        }
+                    }
+                    return all_resolved;
+                }
                 const auto* canonical = canonical_local_var(var);
                 if (canonical) {
                     const FieldPath key{canonical, {}};
@@ -662,13 +768,19 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         for (WriteTarget t : bases) {
             if (t.is_field) {
                 if (!t.via_indirection) {
-                    for (auto it = suffix_reversed.rbegin(); it != suffix_reversed.rend(); ++it)
+                    for (auto it = suffix_reversed.rbegin(); it != suffix_reversed.rend(); ++it) {
+                        if (t.field.second.size() >= 16) break;
                         t.field.second.push_back(*it);
+                    }
                 }
             } else if (t.var) {
                 if (!t.via_indirection) {
                     t.field.first = t.var;
-                    t.field.second.assign(suffix_reversed.rbegin(), suffix_reversed.rend());
+                    t.field.second.clear();
+                    for (auto it = suffix_reversed.rbegin(); it != suffix_reversed.rend(); ++it) {
+                        if (t.field.second.size() >= 16) break;
+                        t.field.second.push_back(*it);
+                    }
                     t.var = nullptr;
                     t.is_field = true;
                 }
@@ -684,53 +796,73 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
 
     static bool collect_write_targets(const Expr* expr, const TaintState& state,
                                       llvm::SmallVectorImpl<WriteTarget>& out,
-                                      unsigned depth = 0) {
-        if (!expr || depth > 16) return false;
+                                      unsigned depth = 0, bool* all_resolved = nullptr) {
+        if (!expr || depth > 16) {
+            if (all_resolved) *all_resolved = false;
+            return false;
+        }
         expr = expr->IgnoreParenImpCasts();
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
             const size_t before = out.size();
-            collect_write_targets(cond->getTrueExpr(), state, out, depth + 1);
-            collect_write_targets(cond->getFalseExpr(), state, out, depth + 1);
+            collect_write_targets(cond->getTrueExpr(), state, out, depth + 1, all_resolved);
+            collect_write_targets(cond->getFalseExpr(), state, out, depth + 1, all_resolved);
             for (size_t i = before; i < out.size(); ++i) out[i].is_weak = true;
             return out.size() > before;
         }
         if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr)) {
             const size_t before = out.size();
-            collect_write_targets(bcond->getCommon(), state, out, depth + 1);
-            collect_write_targets(bcond->getFalseExpr(), state, out, depth + 1);
+            collect_write_targets(bcond->getCommon(), state, out, depth + 1, all_resolved);
+            collect_write_targets(bcond->getFalseExpr(), state, out, depth + 1, all_resolved);
             for (size_t i = before; i < out.size(); ++i) out[i].is_weak = true;
             return out.size() > before;
         }
         if (const auto* bin = dyn_cast<BinaryOperator>(expr);
             bin && bin->getOpcode() == BO_Comma) {
-            return collect_write_targets(bin->getRHS(), state, out, depth + 1);
+            return collect_write_targets(bin->getRHS(), state, out, depth + 1, all_resolved);
         }
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
             if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl()); bd && bd->getBinding())
-                return collect_write_targets(bd->getBinding(), state, out, depth + 1);
+                return collect_write_targets(bd->getBinding(), state, out, depth + 1, all_resolved);
             if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
                 const auto* canonical = canonical_local_var(var);
-                if (canonical && canonical != var) {
+                if (canonical && canonical != var && !state.ref_targets.count(canonical) &&
+                    !state.ref_unknown.count(canonical)) {
                     out.push_back({{}, canonical, false, false, false});
                     return true;
                 }
                 if (const Expr* target = local_ref_target_expr(var, depth + 1))
-                    return collect_write_targets(target, state, out, depth + 1);
+                    return collect_write_targets(target, state, out, depth + 1, all_resolved);
+                if (var->getType()->isReferenceType() && var->hasLocalStorage()) {
+                    const size_t before = out.size();
+                    auto it = state.ref_targets.find(var);
+                    if (it != state.ref_targets.end()) {
+                        for (WriteTarget t : it->second) {
+                            t.is_weak = true;
+                            out.push_back(std::move(t));
+                        }
+                    }
+                    if (it == state.ref_targets.end() || it->second.empty() ||
+                        state.ref_unknown.count(var) != 0) {
+                        if (all_resolved) *all_resolved = false;
+                        out.push_back({{}, var, false, true, true});
+                    }
+                    return out.size() > before;
+                }
             }
         }
         if (const auto* uop = dyn_cast<UnaryOperator>(expr);
             uop && uop->getOpcode() == UO_Deref) {
             const Expr* sub = uop->getSubExpr()->IgnoreParenImpCasts();
             std::set<WriteTarget> ptr_targets;
-            const bool all_resolved =
+            const bool ptr_all_resolved =
                 collect_pointer_expr_targets(sub, state, ptr_targets, depth + 1);
             const size_t before = out.size();
             for (WriteTarget t : ptr_targets) {
                 t.is_weak = true;
-                t.via_indirection = true;
                 out.push_back(std::move(t));
             }
-            if (all_resolved && out.size() > before) return true;
+            if (ptr_all_resolved && out.size() > before) return true;
+            if (all_resolved) *all_resolved = false;
             if (const auto* bin = dyn_cast<BinaryOperator>(sub);
                 bin && (bin->getOpcode() == BO_Add || bin->getOpcode() == BO_Sub)) {
                 if (bin->getLHS()->getType()->isPointerType())
@@ -751,14 +883,15 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         if (const auto* sub = dyn_cast<ArraySubscriptExpr>(expr)) {
             const size_t before = out.size();
             std::set<WriteTarget> ptr_targets;
-            const bool all_resolved =
+            const bool ptr_all_resolved =
                 collect_pointer_expr_targets(sub->getBase(), state, ptr_targets, depth + 1);
             for (WriteTarget t : ptr_targets) {
                 t.is_weak = true;
                 t.via_indirection = true;
                 out.push_back(std::move(t));
             }
-            if (all_resolved && out.size() > before) return true;
+            if (ptr_all_resolved && out.size() > before) return true;
+            if (all_resolved) *all_resolved = false;
             const size_t fallback_before = out.size();
             collect_write_targets(sub->getBase(), state, out, depth + 1);
             for (size_t i = fallback_before; i < out.size(); ++i) {
@@ -771,6 +904,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             op_call && op_call->getNumArgs() >= 1 &&
             (op_call->getOperator() == OO_Subscript || op_call->getOperator() == OO_Arrow ||
              (op_call->getOperator() == OO_Star && op_call->getNumArgs() == 1))) {
+            if (all_resolved) *all_resolved = false;
             const size_t before = out.size();
             collect_write_targets(op_call->getArg(0), state, out, depth + 1);
             for (size_t i = before; i < out.size(); ++i) {
@@ -784,14 +918,15 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                 const size_t before = out.size();
                 if (const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
                     std::set<WriteTarget> ptr_targets;
-                    const bool all_resolved = collect_pointer_expr_targets(
+                    const bool ptr_all_resolved = collect_pointer_expr_targets(
                         mem->getBase(), state, ptr_targets, depth + 1);
                     if (!ptr_targets.empty()) {
                         const FieldDecl* suffix[1] = {field->getCanonicalDecl()};
-                        append_field_suffix(ptr_targets, suffix, out, true, true);
+                        append_field_suffix(ptr_targets, suffix, out, true, false);
                     }
-                    if (all_resolved && out.size() > before) return true;
+                    if (ptr_all_resolved && out.size() > before) return true;
                 }
+                if (all_resolved) *all_resolved = false;
                 const size_t fallback_before = out.size();
                 QualType dummy_type;
                 if (!collect_address_targets(mem->getBase(), state, out, dummy_type, depth + 1))
@@ -834,12 +969,13 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                     }
                     suffix.push_back(f->getCanonicalDecl());
                     std::set<WriteTarget> ptr_targets;
-                    const bool all_resolved =
+                    const bool ptr_all_resolved =
                         collect_pointer_expr_targets(m->getBase(), state, ptr_targets, depth + 1);
                     const size_t before = out.size();
                     if (!ptr_targets.empty())
-                        append_field_suffix(ptr_targets, suffix, out, true, true);
-                    if (all_resolved && out.size() > before) return true;
+                        append_field_suffix(ptr_targets, suffix, out, true, false);
+                    if (ptr_all_resolved && out.size() > before) return true;
+                    if (all_resolved) *all_resolved = false;
                     const size_t fallback_before = out.size();
                     QualType dummy_type;
                     if (!collect_address_targets(m->getBase(), state, out, dummy_type, depth + 1))
@@ -860,16 +996,34 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             }
             if (ok && !suffix.empty()) {
                 const Expr* peeled = base->IgnoreParenImpCasts();
+                if (const auto* ref = dyn_cast<DeclRefExpr>(peeled)) {
+                    if (const auto* var = dyn_cast<VarDecl>(ref->getDecl());
+                        var && var->getType()->isReferenceType() && var->hasLocalStorage() &&
+                        !local_ref_target_expr(var, depth + 1)) {
+                        if (auto it = state.ref_targets.find(var);
+                            it != state.ref_targets.end() || state.ref_unknown.count(var) != 0) {
+                            const size_t before = out.size();
+                            if (it != state.ref_targets.end() && !it->second.empty())
+                                append_field_suffix(it->second, suffix, out, true, false);
+                            if (it == state.ref_targets.end() || it->second.empty() ||
+                                state.ref_unknown.count(var) != 0) {
+                                if (all_resolved) *all_resolved = false;
+                                out.push_back({{}, var, false, true, true});
+                            }
+                            return out.size() > before;
+                        }
+                    }
+                }
                 if (const auto* uo = dyn_cast<UnaryOperator>(peeled);
                     uo && uo->getOpcode() == UO_Deref) {
                     std::set<WriteTarget> ptr_targets;
-                    const bool all_resolved =
-                        collect_pointer_expr_targets(uo->getSubExpr(), state, ptr_targets,
-                                                     depth + 1);
+                    const bool ptr_all_resolved = collect_pointer_expr_targets(
+                        uo->getSubExpr(), state, ptr_targets, depth + 1);
                     const size_t before = out.size();
                     if (!ptr_targets.empty())
-                        append_field_suffix(ptr_targets, suffix, out, true, true);
-                    if (all_resolved && out.size() > before) return true;
+                        append_field_suffix(ptr_targets, suffix, out, true, false);
+                    if (ptr_all_resolved && out.size() > before) return true;
+                    if (all_resolved) *all_resolved = false;
                     const size_t fallback_before = out.size();
                     QualType dummy_type;
                     if (!collect_address_targets(uo->getSubExpr(), state, out, dummy_type,
@@ -885,19 +1039,25 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                     (isa<BinaryOperator>(peeled) &&
                      cast<BinaryOperator>(peeled)->getOpcode() == BO_Comma)) {
                     llvm::SmallVector<WriteTarget, 4> bases;
-                    if (collect_write_targets(peeled, state, bases, depth + 1)) {
+                    if (collect_write_targets(peeled, state, bases, depth + 1, all_resolved)) {
                         const size_t before = out.size();
                         for (WriteTarget t : bases) {
                             if (t.is_field) {
                                 if (!t.via_indirection) {
-                                    for (auto it = suffix.rbegin(); it != suffix.rend(); ++it)
+                                    for (auto it = suffix.rbegin(); it != suffix.rend(); ++it) {
+                                        if (t.field.second.size() >= 16) break;
                                         t.field.second.push_back(*it);
+                                    }
                                 }
                                 out.push_back(std::move(t));
                             } else if (t.var) {
                                 if (!t.via_indirection) {
                                     t.field.first = t.var;
-                                    t.field.second.assign(suffix.rbegin(), suffix.rend());
+                                    t.field.second.clear();
+                                    for (auto it = suffix.rbegin(); it != suffix.rend(); ++it) {
+                                        if (t.field.second.size() >= 16) break;
+                                        t.field.second.push_back(*it);
+                                    }
                                     t.var = nullptr;
                                     t.is_field = true;
                                 }
@@ -911,9 +1071,12 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         }
         WriteTarget single;
         if (!resolve_write_target(expr, single.field, single.var, single.is_field, single.is_weak,
-                                  depth + 1))
+                                  depth + 1)) {
+            if (all_resolved) *all_resolved = false;
             return false;
+        }
         single.via_indirection = single.is_weak;
+        if (single.is_weak && all_resolved) *all_resolved = false;
         out.push_back(std::move(single));
         return true;
     }
@@ -959,6 +1122,11 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
                 if (const Expr* ref_target = local_ref_target_expr(var, depth + 1))
                     return lhs_has_log_sink(ref_target, state, depth + 1);
+                if (auto it = state.ref_targets.find(var); it != state.ref_targets.end()) {
+                    for (const WriteTarget& t : it->second) {
+                        if (target_has_log_sink(t)) return true;
+                    }
+                }
             }
         }
         return false;
@@ -1097,6 +1265,14 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
                 if (const Expr* ref_target = local_ref_target_expr(var)) {
                     if (expr_is_sensitive(ref_target, tainted, depth + 1)) return true;
+                } else if (var->getType()->isReferenceType() && var->hasLocalStorage()) {
+                    if (auto it = tainted.ref_targets.find(var); it != tainted.ref_targets.end()) {
+                        for (const WriteTarget& t : it->second) {
+                            if (target_is_tainted(t, tainted)) return true;
+                        }
+                        if (tainted.ref_unknown.count(var) == 0 && !it->second.empty())
+                            return tainted.vars.count(var) != 0;
+                    }
                 }
                 const auto* canonical = canonical_local_var(var);
                 if (tainted.vars.count(var) || tainted.has_any_field_for(var) ||
@@ -1155,6 +1331,25 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                     ptr_base = uo->getSubExpr();
                 }
                 break;
+            }
+            if (ok && !ptr_base && !suffix.empty()) {
+                if (const auto* ref = dyn_cast<DeclRefExpr>(base->IgnoreParenImpCasts())) {
+                    if (const auto* var = dyn_cast<VarDecl>(ref->getDecl());
+                        var && var->getType()->isReferenceType() && var->hasLocalStorage() &&
+                        !local_ref_target_expr(var, depth + 1)) {
+                        if (auto it = tainted.ref_targets.find(var);
+                            it != tainted.ref_targets.end() && !it->second.empty()) {
+                            llvm::SmallVector<WriteTarget, 4> resolved;
+                            append_field_suffix(it->second, suffix, resolved, true, false);
+                            for (const WriteTarget& t : resolved) {
+                                if (target_is_tainted(t, tainted)) return true;
+                            }
+                            if (tainted.ref_unknown.count(var) == 0 &&
+                                !tainted.vars.count(var))
+                                return false;
+                        }
+                    }
+                }
             }
             if (ok && ptr_base && !suffix.empty()) {
                 std::set<WriteTarget> ptr_targets;
@@ -1452,6 +1647,32 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         return false;
     }
 
+    static bool copy_ref_targets_taint(const VarDecl* var, const TaintState& state,
+                                       TaintState& taint) {
+        if (!var) return false;
+        auto it = state.ref_targets.find(var);
+        if (it == state.ref_targets.end()) return false;
+        bool changed = false;
+        for (const WriteTarget& t : it->second) {
+            if (t.is_field) {
+                if (is_field_tainted(t.field, state) && taint.fields.insert(t.field).second)
+                    changed = true;
+                if (auto pit = state.ptr_targets.find(t.field);
+                    pit != state.ptr_targets.end() && !pit->second.empty()) {
+                    auto& dst = taint.ptr_targets[t.field];
+                    const size_t before = dst.size();
+                    dst.insert(pit->second.begin(), pit->second.end());
+                    if (dst.size() != before) changed = true;
+                }
+                if (state.ptr_unknown.count(t.field) && taint.ptr_unknown.insert(t.field).second)
+                    changed = true;
+            } else if (t.var) {
+                if (taint.copy_var_taint_from(state, t.var, t.var)) changed = true;
+            }
+        }
+        return changed;
+    }
+
     void process_lambda(const LambdaExpr* lambda, const TaintState& state) {
         if (!lambda) return;
         const auto* closure = lambda->getLambdaClass();
@@ -1484,6 +1705,8 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                 taint.copy_var_taint_from(state, canonical, canonical);
             if (const Expr* ref_target = local_ref_target_expr(captured))
                 copy_target_expr_taint(ref_target, state, taint);
+            else
+                copy_ref_targets_taint(captured, state, taint);
             if (is_intrinsically_sensitive_decl(captured)) {
                 taint.vars.insert(captured);
                 if (canonical) taint.vars.insert(canonical);
@@ -1523,6 +1746,8 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                     changed = true;
                 if (const Expr* ref_target = local_ref_target_expr(rc.captured)) {
                     if (copy_target_expr_taint(ref_target, state, taint)) changed = true;
+                } else if (copy_ref_targets_taint(rc.captured, state, taint)) {
+                    changed = true;
                 }
                 if (rc.init) {
                     const auto* init_var = unwrap_capture_init_var(rc.init);
@@ -1914,11 +2139,14 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                     }
                     if (var->getType()->isReferenceType()) {
                         const auto* base = canonical_local_var(var);
-                        if (base && base != var) {
+                        if (base && base != var && !state.ref_targets.count(base) &&
+                            !state.ref_unknown.count(base)) {
                             // Reference alias shares its referent's taint; do not overwrite base.
+                            state.erase_ref_targets(var);
                             if (is_intrinsically_sensitive_decl(var)) state.vars.insert(base);
                         } else if (const Expr* ref_target = local_ref_target_expr(var)) {
-                            // Field/element/indirection reference shares its target's live taint.
+                            // Field/element reference shares its target's live syntactic taint.
+                            state.erase_ref_targets(var);
                             if (is_intrinsically_sensitive_decl(var)) {
                                 FieldPath path;
                                 const VarDecl* target_var = nullptr;
@@ -1932,10 +2160,32 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                                         state.vars.insert(target_var);
                                 }
                             }
+                        } else if (is_non_temp_lvalue_init(init)) {
+                            // Snapshot pointer-backed lvalue references at declaration time so
+                            // subsequent pointer rebinds do not redirect earlier references.
+                            llvm::SmallVector<WriteTarget, 4> snap;
+                            bool all_ok = true;
+                            collect_write_targets(init, state, snap, 0, &all_ok);
+                            std::set<WriteTarget> targets(snap.begin(), snap.end());
+                            state.set_ref_targets(var, targets, all_ok && !targets.empty());
+                            if (is_intrinsically_sensitive_decl(var)) {
+                                taint_write_targets(snap, state);
+                                state.vars.insert(var);
+                            } else if (all_ok && !targets.empty()) {
+                                state.vars.erase(var);
+                                state.erase_all_fields_for(var);
+                            } else if (expr_is_sensitive(init, state)) {
+                                state.vars.insert(var);
+                            } else {
+                                state.vars.erase(var);
+                                state.erase_all_fields_for(var);
+                            }
                         } else if (is_intrinsically_sensitive_decl(var) ||
                                    expr_is_sensitive(init, state)) {
+                            state.erase_ref_targets(var);
                             state.vars.insert(var);
                         } else {
+                            state.erase_ref_targets(var);
                             state.vars.erase(var);
                             state.erase_all_fields_for(var);
                         }

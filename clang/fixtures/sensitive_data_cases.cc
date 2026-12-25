@@ -747,4 +747,121 @@ struct DerivedAggBaseCtorLogger : SinkBase {
         : SinkBase{req.bearer_token} {}
 };
 
+void good_generic_lambda_captures(const RequestSecrets& req) {
+    const char* p = req.public_path;
+    auto by_val = [p](auto) {
+        log_entry("generic-clean-val", p);
+    };
+    auto by_init = [copy = redact_raw(req.bearer_token)](auto) {
+        log_entry("generic-clean-init", copy);
+    };
+    auto early_ref = [&](auto) {
+        log_entry("generic-early-ref", p);
+    };
+    early_ref(0);
+    p = req.bearer_token;
+    by_val(0);
+    by_val("a");
+    by_init(1);
+}
+
+template <typename F>
+void run_generic_callback(F&& fn) {
+    fn(0);
+}
+
+void bad_generic_lambda_captures(const RequestSecrets& req) {
+    auto by_init = [secret = req.bearer_token](auto) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("generic-init-secret", secret);
+    };
+    by_init(0);
+    by_init("a");
+
+    const char* tok = req.bearer_token;
+    auto by_val = [=](auto) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("generic-val-secret", tok);
+    };
+    by_val(0);
+
+    FieldBox box{};
+    box.ptr = req.bearer_token;
+    auto by_val_field = [box](auto) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("generic-field-secret", box.ptr);
+        log_entry("generic-field-safe", box.safe);
+    };
+    by_val_field(0);
+
+    const char* late = req.public_path;
+    auto by_ref = [&](auto) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("generic-late-ref", late);
+    };
+    auto by_ref_passed = [&](auto) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("generic-late-ref-passed", late);
+    };
+    late = req.bearer_token;
+    by_ref(0);
+    run_generic_callback(by_ref_passed);
+
+    auto nested = [secret = req.bearer_token](auto) {
+        auto inner = [secret](auto) {
+            // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+            log_entry("generic-nested", secret);
+        };
+        inner(0);
+    };
+    nested(0);
+}
+
+SAFECPP_LOG_SINK int log_entry_int(const char* value);
+int consume_sink_default(int = log_entry_int(default_secret_token));
+int log_default_secret_int(const char* value SAFECPP_LOG_SINK = default_secret_token);
+int consume_nested_sink_default(int = log_default_secret_int());
+void consume_ctor_in_default(CtorSinkParam = CtorSinkParam(default_secret_token));
+
+extern const char* g_tainted_out;
+int consume_assign_in_default(int = (g_tainted_out = default_secret_token, 0));
+
+struct DefaultInitSinkCall {
+    int x = log_entry_int(default_secret_token);
+};
+
+struct DefaultInitSinkCallCtor {
+    int x = log_entry_int(default_secret_token);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    DefaultInitSinkCallCtor() {}
+    explicit DefaultInitSinkCallCtor(int ok) : x(ok) {}
+};
+
+void good_default_arg_nested_sink_overrides(const RequestSecrets& req) {
+    consume_sink_default(0);
+    consume_nested_sink_default(0);
+    consume_ctor_in_default(CtorSinkParam(req.public_path));
+    consume_assign_in_default(0);
+    (void)sizeof(consume_sink_default());
+    DefaultInitSinkCall s{0};
+    (void)s;
+    DefaultInitSinkCallCtor sc(0);
+    (void)sc;
+}
+
+void bad_default_arg_nested_sinks() {
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    consume_sink_default();
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    consume_nested_sink_default();
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    consume_ctor_in_default();
+    consume_assign_in_default();
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("from-default-assign", g_tainted_out);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    DefaultInitSinkCall s{};
+    (void)s;
+}
+
 }  // namespace sensitive_cases

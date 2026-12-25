@@ -78,6 +78,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
     std::map<const FunctionDecl*, TaintState> analyzed_entry_taint;
     std::map<const CXXRecordDecl*, TaintState> lambda_captured_taint;
     std::map<const CXXRecordDecl*, llvm::SmallVector<RefCapture, 4>> lambda_ref_captures;
+    SourceRange active_diag_range;
 
     static bool has_annot(const Decl* decl, llvm::StringRef tag) {
         if (!decl) return false;
@@ -113,6 +114,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
     }
 
     void report(SourceRange range, const std::string& reason) {
+        if (active_diag_range.isValid()) range = active_diag_range;
         const auto& sm = context.getSourceManager();
         const SourceLocation loc = sm.getExpansionLoc(range.getBegin());
         if (!in_scope(loc)) return;
@@ -475,6 +477,24 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         return nullptr;
     }
 
+    void analyze_lambda_call_operator(const CXXRecordDecl* closure,
+                                      const FunctionDecl* specific_op = nullptr) {
+        if (!closure || !closure->isLambda()) return;
+        auto analyze_one = [&](const FunctionDecl* fn) {
+            if (!fn) return;
+            if (const auto* ft = fn->getDescribedFunctionTemplate()) {
+                for (FunctionDecl* spec : ft->specializations()) analyze_function(spec);
+            } else if (!fn->isDependentContext()) {
+                analyze_function(fn);
+            }
+        };
+        if (specific_op) {
+            analyze_one(specific_op);
+            return;
+        }
+        analyze_one(closure->getLambdaCallOperator());
+    }
+
     void process_lambda(const LambdaExpr* lambda, const TaintState& state) {
         if (!lambda) return;
         const auto* closure = lambda->getLambdaClass();
@@ -508,7 +528,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                 }
             }
         }
-        if (const auto* call_op = lambda->getCallOperator()) analyze_function(call_op);
+        analyze_lambda_call_operator(closure, lambda->getCallOperator());
     }
 
     void refresh_lambda_ref_taint(const CXXRecordDecl* closure, const TaintState& state,
@@ -537,10 +557,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             }
         }
         if (!changed) return;
-        if (call_op)
-            analyze_function(call_op);
-        else if (const auto* op = closure->getLambdaCallOperator())
-            analyze_function(op);
+        analyze_lambda_call_operator(closure, call_op);
     }
 
     void refresh_lambda_calls_in_stmt(const Stmt* stmt, const TaintState& state,
@@ -635,6 +652,149 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             check_ctor_sinks_in_stmt(child, state, diagnose, depth + 1);
     }
 
+    void propagate_call_out_params(const CallExpr* call, const FunctionDecl* callee,
+                                   TaintState& state) {
+        // Extracting raw pointers from a sensitive receiver (e.g. try_forward(&out, &len))
+        // taints the pointer out-parameter variable or field.
+        const auto* mcall = dyn_cast<CXXMemberCallExpr>(call);
+        if (!mcall) return;
+        const bool recv_sensitive = expr_is_sensitive(mcall->getImplicitObjectArgument(), state);
+        const bool redacted = callee && has_annot(callee, "safecpp.redacted");
+        if (!recv_sensitive || redacted) return;
+        for (const Expr* arg : mcall->arguments()) {
+            const VarDecl* out_var = nullptr;
+            FieldPath out_field;
+            bool is_field = false;
+            QualType pointee_type;
+            if (!address_of_var_or_field(arg, out_var, out_field, is_field, pointee_type))
+                continue;
+            if (pointee_type.isNull() || !pointee_type->isPointerType()) continue;
+            if (is_field)
+                state.fields.insert(std::move(out_field));
+            else if (out_var)
+                state.vars.insert(out_var);
+        }
+    }
+
+    void eval_default_subexpr(const Stmt* stmt, TaintState& state, bool diagnose,
+                              llvm::SmallPtrSetImpl<const Expr*>& active, unsigned depth) {
+        if (!stmt || depth > 24) return;
+        if (isa<UnaryExprOrTypeTraitExpr>(stmt) || isa<CXXNoexceptExpr>(stmt) ||
+            isa<RequiresExpr>(stmt))
+            return;
+        if (const auto* lambda = dyn_cast<LambdaExpr>(stmt)) {
+            for (const Expr* init : lambda->capture_inits())
+                eval_default_subexpr(init, state, diagnose, active, depth + 1);
+            process_lambda(lambda, state);
+            return;
+        }
+        if (const auto* def_arg = dyn_cast<CXXDefaultArgExpr>(stmt)) {
+            if (const Expr* inner = def_arg->getExpr(); inner && active.insert(inner).second) {
+                eval_default_subexpr(inner, state, diagnose, active, depth + 1);
+                active.erase(inner);
+            }
+            return;
+        }
+        if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(stmt)) {
+            if (const Expr* inner = def_init->getExpr(); inner && active.insert(inner).second) {
+                eval_default_subexpr(inner, state, diagnose, active, depth + 1);
+                active.erase(inner);
+            }
+            return;
+        }
+        if (const auto* list = dyn_cast<InitListExpr>(stmt)) {
+            const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+            const InitListExpr* target = sem ? sem : list;
+            for (const Expr* init : target->inits())
+                eval_default_subexpr(init, state, diagnose, active, depth + 1);
+            check_init_list(target, state, diagnose, active_diag_range);
+            return;
+        }
+        for (const Stmt* child : stmt->children())
+            eval_default_subexpr(child, state, diagnose, active, depth + 1);
+
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(stmt)) {
+            check_callee_arg_sinks(ctor->getConstructor(), {ctor->getArgs(), ctor->getNumArgs()},
+                                   0, active_diag_range, state, diagnose);
+        } else if (const auto* op = dyn_cast<BinaryOperator>(stmt); op && op->isAssignmentOp()) {
+            apply_assignment(op->getLHS(), op->getRHS(), op->getOpcode() == BO_Assign, state,
+                             diagnose);
+        } else if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(stmt);
+                   op_call && op_call->getOperator() == OO_Equal && op_call->getNumArgs() == 2) {
+            refresh_lambda_calls_in_stmt(op_call, state);
+            if (const auto* callee = op_call->getDirectCallee()) {
+                const unsigned offset = isa<CXXMethodDecl>(callee) &&
+                                                !cast<CXXMethodDecl>(callee)->isStatic()
+                                            ? 1
+                                            : 0;
+                check_callee_arg_sinks(callee, {op_call->getArgs(), op_call->getNumArgs()}, offset,
+                                       active_diag_range, state, diagnose);
+            }
+            apply_assignment(op_call->getArg(0), op_call->getArg(1), true, state, diagnose);
+        } else if (const auto* call = dyn_cast<CallExpr>(stmt)) {
+            refresh_lambda_calls_in_stmt(call, state);
+            const auto* callee = call->getDirectCallee();
+            propagate_call_out_params(call, callee, state);
+            if (diagnose && callee) {
+                const unsigned offset = isa<CXXOperatorCallExpr>(call) &&
+                                                isa<CXXMethodDecl>(callee) &&
+                                                !cast<CXXMethodDecl>(callee)->isStatic()
+                                            ? 1
+                                            : 0;
+                check_callee_arg_sinks(callee, {call->getArgs(), call->getNumArgs()}, offset,
+                                       active_diag_range, state, diagnose);
+            }
+        }
+    }
+
+    void process_default_exprs_in_stmt(const Stmt* stmt, TaintState& state, bool diagnose,
+                                       SourceRange fallback_range, unsigned depth = 0) {
+        if (!stmt || depth > 24) return;
+        if (isa<UnaryExprOrTypeTraitExpr>(stmt) || isa<CXXNoexceptExpr>(stmt) ||
+            isa<RequiresExpr>(stmt))
+            return;
+        if (const auto* lambda = dyn_cast<LambdaExpr>(stmt)) {
+            for (const Expr* init : lambda->capture_inits())
+                process_default_exprs_in_stmt(init, state, diagnose, fallback_range, depth + 1);
+            return;
+        }
+        SourceRange next_fallback = fallback_range;
+        if (isa<CallExpr, CXXConstructExpr, InitListExpr>(stmt) && stmt->getBeginLoc().isValid())
+            next_fallback = stmt->getSourceRange();
+
+        const Expr* inner = nullptr;
+        SourceRange use_range = next_fallback;
+        if (const auto* def_arg = dyn_cast<CXXDefaultArgExpr>(stmt)) {
+            inner = def_arg->getExpr();
+            if (def_arg->getUsedLocation().isValid())
+                use_range = SourceRange(def_arg->getUsedLocation());
+            else if (def_arg->getBeginLoc().isValid())
+                use_range = def_arg->getSourceRange();
+        } else if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(stmt)) {
+            inner = def_init->getExpr();
+            if (def_init->getUsedLocation().isValid())
+                use_range = SourceRange(def_init->getUsedLocation());
+            else if (def_init->getBeginLoc().isValid())
+                use_range = def_init->getSourceRange();
+        }
+        if (inner) {
+            llvm::SaveAndRestore<SourceRange> range_guard(active_diag_range, use_range);
+            llvm::SmallPtrSet<const Expr*, 8> active;
+            active.insert(inner);
+            eval_default_subexpr(inner, state, diagnose, active, depth + 1);
+            return;
+        }
+        if (const auto* list = dyn_cast<InitListExpr>(stmt)) {
+            const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+            const InitListExpr* target = sem ? sem : list;
+            for (const Expr* init : target->inits())
+                process_default_exprs_in_stmt(init, state, diagnose, next_fallback, depth + 1);
+            return;
+        }
+        for (const Stmt* child : stmt->children())
+            process_default_exprs_in_stmt(child, state, diagnose, next_fallback, depth + 1);
+    }
+
     void transfer_stmt(const Stmt* stmt, TaintState& state, bool diagnose) {
         if (!stmt) return;
         if (const auto* decl_stmt = dyn_cast<DeclStmt>(stmt)) {
@@ -646,6 +806,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                         process_lambda(lambda, state);
                     else
                         refresh_lambda_calls_in_stmt(init, state);
+                    process_default_exprs_in_stmt(init, state, diagnose, var->getSourceRange());
                     check_ctor_sinks_in_stmt(init, state, diagnose);
                     if (var->getType()->isReferenceType()) {
                         const auto* base = canonical_local_var(var);
@@ -682,6 +843,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             return;
         }
 
+        process_default_exprs_in_stmt(stmt, state, diagnose, stmt->getSourceRange());
         check_ctor_sinks_in_stmt(stmt, state, diagnose);
 
         if (const auto* list = dyn_cast<InitListExpr>(stmt)) {
@@ -715,30 +877,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         if (const auto* call = dyn_cast<CallExpr>(stmt)) {
             refresh_lambda_calls_in_stmt(call, state);
             const auto* callee = call->getDirectCallee();
-            // Extracting raw pointers from a sensitive receiver (e.g. try_forward(&out, &len))
-            // taints the pointer out-parameter variable or field.
-            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
-                const bool recv_sensitive =
-                    expr_is_sensitive(mcall->getImplicitObjectArgument(), state);
-                const bool redacted = callee && has_annot(callee, "safecpp.redacted");
-                if (recv_sensitive && !redacted) {
-                    for (const Expr* arg : mcall->arguments()) {
-                        const VarDecl* out_var = nullptr;
-                        FieldPath out_field;
-                        bool is_field = false;
-                        QualType pointee_type;
-                        if (!address_of_var_or_field(arg, out_var, out_field, is_field,
-                                                     pointee_type))
-                            continue;
-                        if (pointee_type.isNull() || !pointee_type->isPointerType()) continue;
-                        if (is_field) {
-                            state.fields.insert(std::move(out_field));
-                        } else if (out_var) {
-                            state.vars.insert(out_var);
-                        }
-                    }
-                }
-            }
+            propagate_call_out_params(call, callee, state);
 
             if (diagnose && callee) {
                 const unsigned offset = isa<CXXOperatorCallExpr>(call) &&
@@ -760,10 +899,11 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         if (!init) return;
         const Expr* expr = init->getInit();
         if (!expr) return;
-        refresh_lambda_calls_in_stmt(expr, state);
-        if (!diagnose) return;
         const SourceRange fallback =
             init->getSourceRange().isValid() ? init->getSourceRange() : fn->getSourceRange();
+        refresh_lambda_calls_in_stmt(expr, state);
+        process_default_exprs_in_stmt(expr, state, diagnose, fallback);
+        if (!diagnose) return;
         const SourceRange expr_range =
             expr->getBeginLoc().isValid() ? expr->getSourceRange() : fallback;
         if (const FieldDecl* field = init->getAnyMember()) {

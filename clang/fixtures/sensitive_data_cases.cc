@@ -254,4 +254,117 @@ void bad_ref_alias_propagation(const RequestSecrets& req) {
     fn();
 }
 
+struct FieldBox {
+    const char* ptr;
+    const char* safe;
+};
+
+struct NestedFieldBox {
+    FieldBox a;
+    FieldBox b;
+    const char* other;
+};
+
+void good_local_field_sanitized(const RequestSecrets& req) {
+    FieldBox box{req.public_path, req.public_path};
+    auto by_val_before = [box] {
+        log_entry("val-before-field-taint", box.ptr);
+    };
+    box.ptr = req.bearer_token;
+    log_entry("safe-sibling", box.safe);
+    by_val_before();
+    box.ptr = req.public_path;
+    log_entry("sanitized-field", box.ptr);
+
+    box.ptr = req.bearer_token;
+    box = FieldBox{req.public_path, req.public_path};
+    log_entry("after-whole-reset", box.ptr);
+
+    NestedFieldBox nested{};
+    nested.a.ptr = req.bearer_token;
+    log_entry("other-inner", nested.b.ptr);
+    log_entry("same-inner-safe", nested.a.safe);
+    log_entry("outer-safe", nested.other);
+}
+
+void bad_local_field_assignments(const RequestSecrets& req, bool branch) {
+    FieldBox box{};
+    box.ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("box-ptr", box.ptr);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("box-whole", box);
+
+    FieldBox& bref = box;
+    bref.safe = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("via-ref", box.safe);
+
+    FieldBox copy = box;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("copy", copy.ptr);
+
+    FieldBox branch_box{};
+    if (branch) branch_box.ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("branch-ptr", branch_box.ptr);
+    log_entry("branch-safe", branch_box.safe);
+
+    NestedFieldBox nested{};
+    nested.a.ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("nested-ptr", nested.a.ptr);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("nested-sub", nested.a);
+
+    NestedFieldBox sub_assign{};
+    sub_assign.a = FieldBox{req.bearer_token, req.public_path};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("sub-ptr", sub_assign.a.ptr);
+    log_entry("sub-other", sub_assign.b.ptr);
+
+    FieldBox lambda_box{};
+    auto by_ref = [&] {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("lam-ptr", lambda_box.ptr);
+        log_entry("lam-safe", lambda_box.safe);
+    };
+    lambda_box.ptr = req.bearer_token;
+    by_ref();
+
+    FieldBox ref_init_box{};
+    auto by_ref_init = [&b = ref_init_box] {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("init-lam-ptr", b.ptr);
+        log_entry("init-lam-safe", b.safe);
+    };
+    ref_init_box.ptr = req.bearer_token;
+    by_ref_init();
+
+    FieldBox val_after{};
+    val_after.ptr = req.bearer_token;
+    auto by_val_after = [val_after] {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("val-after-ptr", val_after.ptr);
+        log_entry("val-after-safe", val_after.safe);
+    };
+    by_val_after();
+}
+
+void bad_forwarded_field_out_param(const safecpp::sensitive_value<AuthHeaderTag>& auth,
+                                   const safecpp::origin_authority& orig) {
+    struct ForwardBox {
+        const safecpp::u8* ptr;
+        const char* safe;
+    };
+    ForwardBox out{nullptr, "ok"};
+    size_t raw_len = 0;
+    if (auth.try_forward(orig, orig, safecpp::forward_policy::SameOriginOnly, &out.ptr,
+                         &raw_len) == safecpp::forward_outcome::Forwarded) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("forwarded-field", out.ptr);
+        log_entry("forwarded-safe", out.safe);
+    }
+}
+
 }  // namespace sensitive_cases

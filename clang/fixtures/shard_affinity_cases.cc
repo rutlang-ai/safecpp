@@ -157,4 +157,80 @@ void good_local_and_envelope() {
     (void)msg;
 }
 
+struct Holder {
+    LocalCache state;
+};
+
+struct DerivedFromHolder : Holder {};
+
+struct OuterHolder {
+    struct Inner {
+        LocalCache caches[2];
+    } inner;
+};
+
+struct StdArrayHolder {
+    std::array<LocalCache, 2> caches;
+};
+
+struct AnnotatedMemberHolder {
+    SAFECPP_SHARD_LOCAL int count = 0;
+};
+
+union LocalUnion {
+    int id;
+    LocalCache state;
+};
+
+struct PtrOnlyHolder {
+    LocalCache* ptr = nullptr;
+};
+
+struct SAFECPP_SHARD_MESSAGE BadHolderMessage {
+    // expected-warning@+1 {{[shard] transferable message embeds shard-local field 'holder.state'}}
+    Holder holder;
+};
+
+// expected-warning@+1 {{[shard] shard-local object 'shared_holder' cannot have shared global or static storage}}
+Holder shared_holder;
+
+// expected-warning@+1 {{[shard] shard-local object 'shared_holder_array' cannot have shared global or static storage}}
+Holder shared_holder_array[2];
+
+// expected-warning@+1 {{[shard] shard-local object 'shared_extern_holder' cannot have shared global or static storage}}
+extern Holder shared_extern_holder;
+
+// expected-warning@+1 {{[shard] shard-local object 'shared_derived_holder' cannot have shared global or static storage}}
+DerivedFromHolder shared_derived_holder;
+
+// expected-warning@+1 {{[shard] shard-local object 'shared_outer_holder' cannot have shared global or static storage}}
+OuterHolder shared_outer_holder;
+
+// expected-warning@+1 {{[shard] shard-local object 'shared_std_array_holder' cannot have shared global or static storage}}
+StdArrayHolder shared_std_array_holder;
+
+// expected-warning@+1 {{[shard] shard-local object 'shared_annotated_member_holder' cannot have shared global or static storage}}
+AnnotatedMemberHolder shared_annotated_member_holder;
+
+// expected-warning@+1 {{[shard] shard-local object 'shared_local_union' cannot have shared global or static storage}}
+LocalUnion shared_local_union{0};
+
+// Pointers, thread_local storage, and stack locals containing shard-local types are allowed.
+PtrOnlyHolder shared_ptr_only_holder;
+thread_local Holder tls_holder;
+thread_local OuterHolder tls_outer_holder;
+
+void function_local_embedded_static() {
+    // expected-warning@+1 {{[shard] shard-local object 'fn_static_holder' cannot have shared global or static storage}}
+    static Holder fn_static_holder;
+    // expected-warning@+1 {{[shard] shard-local object 'fn_static_outer' cannot have shared global or static storage}}
+    static OuterHolder fn_static_outer[2];
+    Holder stack_holder;
+    thread_local Holder fn_tls_holder;
+    (void)fn_static_holder;
+    (void)fn_static_outer;
+    (void)stack_holder;
+    (void)fn_tls_holder;
+}
+
 }  // namespace shard_cases

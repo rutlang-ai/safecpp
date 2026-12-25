@@ -15,12 +15,69 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         const Expr* init;
     };
 
-    std::set<std::pair<unsigned, std::string>> reported;
-    std::map<const FunctionDecl*, std::set<const VarDecl*>> analyzed_entry_taint;
-    std::map<const CXXRecordDecl*, std::set<const VarDecl*>> lambda_captured_taint;
-    std::map<const CXXRecordDecl*, llvm::SmallVector<RefCapture, 4>> lambda_ref_captures;
+    using FieldPath = std::pair<const VarDecl*, std::vector<const FieldDecl*>>;
 
-    using TaintSet = std::set<const VarDecl*>;
+    struct TaintState {
+        std::set<const VarDecl*> vars;
+        std::set<FieldPath> fields;
+
+        bool merge_from(const TaintState& other) {
+            const size_t vars_before = vars.size();
+            vars.insert(other.vars.begin(), other.vars.end());
+            const size_t fields_before = fields.size();
+            fields.insert(other.fields.begin(), other.fields.end());
+            return vars.size() != vars_before || fields.size() != fields_before;
+        }
+
+        bool has_any_field_for(const VarDecl* var) const {
+            if (!var) return false;
+            auto it = fields.lower_bound({var, {}});
+            return it != fields.end() && it->first == var;
+        }
+
+        void erase_all_fields_for(const VarDecl* var) {
+            if (!var) return;
+            auto begin = fields.lower_bound({var, {}});
+            auto end = begin;
+            while (end != fields.end() && end->first == var) ++end;
+            fields.erase(begin, end);
+        }
+
+        static bool is_prefix(const std::vector<const FieldDecl*>& prefix,
+                              const std::vector<const FieldDecl*>& full) {
+            if (prefix.size() > full.size()) return false;
+            for (size_t i = 0; i < prefix.size(); ++i)
+                if (prefix[i] != full[i]) return false;
+            return true;
+        }
+
+        void erase_field_subtree(const FieldPath& path) {
+            auto it = fields.lower_bound({path.first, {}});
+            while (it != fields.end() && it->first == path.first) {
+                if (is_prefix(path.second, it->second))
+                    it = fields.erase(it);
+                else
+                    ++it;
+            }
+        }
+
+        bool copy_var_taint_from(const TaintState& source, const VarDecl* from_var,
+                                 const VarDecl* to_var) {
+            if (!from_var || !to_var) return false;
+            bool changed = false;
+            if (source.vars.count(from_var) && vars.insert(to_var).second) changed = true;
+            for (auto it = source.fields.lower_bound({from_var, {}});
+                 it != source.fields.end() && it->first == from_var; ++it) {
+                if (fields.emplace(to_var, it->second).second) changed = true;
+            }
+            return changed;
+        }
+    };
+
+    std::set<std::pair<unsigned, std::string>> reported;
+    std::map<const FunctionDecl*, TaintState> analyzed_entry_taint;
+    std::map<const CXXRecordDecl*, TaintState> lambda_captured_taint;
+    std::map<const CXXRecordDecl*, llvm::SmallVector<RefCapture, 4>> lambda_ref_captures;
 
     static bool has_annot(const Decl* decl, llvm::StringRef tag) {
         if (!decl) return false;
@@ -101,15 +158,78 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         return nullptr;
     }
 
-    static const VarDecl* address_of_var(const Expr* expr) {
-        if (!expr) return nullptr;
+    static bool member_path(const Expr* expr, FieldPath& out, unsigned depth = 0) {
+        if (!expr || depth > 16) return false;
+        std::vector<const FieldDecl*> reversed;
+        const Expr* cur = expr->IgnoreParenImpCasts();
+        while (const auto* mem = dyn_cast<MemberExpr>(cur)) {
+            if (mem->isArrow() || reversed.size() >= 16) return false;
+            const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl());
+            if (!field) return false;
+            reversed.push_back(field->getCanonicalDecl());
+            cur = mem->getBase()->IgnoreParenImpCasts();
+        }
+        if (reversed.empty()) return false;
+        const auto* var = direct_var(cur);
+        if (!var) return false;
+        out.first = var;
+        out.second.assign(reversed.rbegin(), reversed.rend());
+        return true;
+    }
+
+    static bool address_of_var_or_field(const Expr* expr, const VarDecl*& out_var,
+                                        FieldPath& out_field, bool& is_field) {
+        out_var = nullptr;
+        is_field = false;
+        if (!expr) return false;
         expr = expr->IgnoreParenImpCasts();
-        if (const auto* uop = dyn_cast<UnaryOperator>(expr); uop && uop->getOpcode() == UO_AddrOf)
-            return direct_var(uop->getSubExpr());
+        const auto* uop = dyn_cast<UnaryOperator>(expr);
+        if (!uop || uop->getOpcode() != UO_AddrOf) return false;
+        const Expr* sub = uop->getSubExpr();
+        if (member_path(sub, out_field)) {
+            is_field = true;
+            return true;
+        }
+        if (const auto* var = direct_var(sub)) {
+            out_var = var;
+            return true;
+        }
+        return false;
+    }
+
+    static bool is_field_tainted(const FieldPath& path, const TaintState& tainted) {
+        if (tainted.vars.count(path.first)) return true;
+        for (auto it = tainted.fields.lower_bound({path.first, {}});
+             it != tainted.fields.end() && it->first == path.first; ++it) {
+            if (TaintState::is_prefix(it->second, path.second) ||
+                TaintState::is_prefix(path.second, it->second))
+                return true;
+        }
+        return false;
+    }
+
+    static const VarDecl* unwrap_capture_init_var(const Expr* init) {
+        while (init) {
+            init = init->IgnoreParenImpCasts();
+            if (const auto* cleanups = dyn_cast<ExprWithCleanups>(init)) {
+                init = cleanups->getSubExpr();
+                continue;
+            }
+            if (const auto* mat = dyn_cast<MaterializeTemporaryExpr>(init)) {
+                init = mat->getSubExpr();
+                continue;
+            }
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(init);
+                ctor && ctor->getNumArgs() == 1) {
+                init = ctor->getArg(0);
+                continue;
+            }
+            return direct_var(init);
+        }
         return nullptr;
     }
 
-    static bool expr_is_sensitive(const Expr* expr, const TaintSet& tainted, unsigned depth = 0) {
+    static bool expr_is_sensitive(const Expr* expr, const TaintState& tainted, unsigned depth = 0) {
         if (!expr || depth > 24) return false;
         expr = expr->IgnoreParenImpCasts();
         if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr))
@@ -140,12 +260,23 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             if (has_annot(ref->getDecl(), "safecpp.sensitive")) return true;
             if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
                 const auto* canonical = canonical_local_var(var);
-                if (tainted.count(var) || (canonical && tainted.count(canonical))) return true;
+                if (tainted.vars.count(var) || tainted.has_any_field_for(var) ||
+                    (canonical &&
+                     (tainted.vars.count(canonical) || tainted.has_any_field_for(canonical))))
+                    return true;
             }
             return false;
         }
         if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
             if (has_annot(mem->getMemberDecl(), "safecpp.sensitive")) return true;
+            if (FieldPath path; member_path(mem, path)) {
+                if (is_field_tainted(path, tainted)) return true;
+                if (is_intrinsically_sensitive_decl(path.first)) return true;
+                for (const auto* field : path.second) {
+                    if (is_intrinsically_sensitive_decl(field)) return true;
+                }
+                return false;
+            }
             return expr_is_sensitive(mem->getBase(), tainted, depth + 1);
         }
         if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr))
@@ -176,7 +307,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         return false;
     }
 
-    void check_init_list(const InitListExpr* list, const TaintSet& state, bool diagnose) {
+    void check_init_list(const InitListExpr* list, const TaintState& state, bool diagnose) {
         if (!diagnose || !list) return;
         const auto* rec = list->getType()->getAsCXXRecordDecl();
         if (!rec || !rec->hasDefinition()) return;
@@ -213,11 +344,12 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         return nullptr;
     }
 
-    void process_lambda(const LambdaExpr* lambda, const TaintSet& state) {
+    void process_lambda(const LambdaExpr* lambda, const TaintState& state) {
         if (!lambda) return;
         const auto* closure = lambda->getLambdaClass();
         if (!closure) return;
         auto [ref_it, record_refs] = lambda_ref_captures.try_emplace(closure);
+        auto& taint = lambda_captured_taint[closure];
         auto init_it = lambda->capture_init_begin();
         for (const auto& cap : lambda->captures()) {
             const Expr* init = init_it != lambda->capture_init_end() ? *init_it++ : nullptr;
@@ -228,19 +360,27 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                 ref_it->second.push_back({captured, init});
             }
             const auto* canonical = canonical_local_var(captured);
-            const bool tainted =
-                (init && expr_is_sensitive(init, state)) || state.count(captured) ||
-                (canonical && state.count(canonical)) ||
-                is_intrinsically_sensitive_decl(captured);
-            if (tainted) {
-                lambda_captured_taint[closure].insert(captured);
-                if (canonical) lambda_captured_taint[closure].insert(canonical);
+            taint.copy_var_taint_from(state, captured, captured);
+            if (canonical && canonical != captured)
+                taint.copy_var_taint_from(state, canonical, canonical);
+            if (is_intrinsically_sensitive_decl(captured)) {
+                taint.vars.insert(captured);
+                if (canonical) taint.vars.insert(canonical);
+            }
+            if (init) {
+                const auto* init_var = unwrap_capture_init_var(init);
+                if (init_var && (init_var == captured || init_var == canonical)) {
+                    taint.copy_var_taint_from(state, init_var, canonical ? canonical : captured);
+                } else if (expr_is_sensitive(init, state)) {
+                    taint.vars.insert(captured);
+                    if (canonical) taint.vars.insert(canonical);
+                }
             }
         }
         if (const auto* call_op = lambda->getCallOperator()) analyze_function(call_op);
     }
 
-    void refresh_lambda_ref_taint(const CXXRecordDecl* closure, const TaintSet& state,
+    void refresh_lambda_ref_taint(const CXXRecordDecl* closure, const TaintState& state,
                                   const FunctionDecl* call_op = nullptr) {
         if (!closure || !closure->isLambda()) return;
         auto ref_it = lambda_ref_captures.find(closure);
@@ -249,12 +389,20 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         auto& taint = lambda_captured_taint[closure];
         for (const auto& rc : ref_it->second) {
             const auto* canonical = canonical_local_var(rc.captured);
-            const bool now_tainted = (rc.init && expr_is_sensitive(rc.init, state)) ||
-                                     state.count(rc.captured) ||
-                                     (canonical && state.count(canonical));
-            if (now_tainted) {
-                if (taint.insert(rc.captured).second) changed = true;
-                if (canonical && taint.insert(canonical).second) changed = true;
+            if (taint.copy_var_taint_from(state, rc.captured, rc.captured)) changed = true;
+            if (canonical && canonical != rc.captured &&
+                taint.copy_var_taint_from(state, canonical, canonical))
+                changed = true;
+            if (rc.init) {
+                const auto* init_var = unwrap_capture_init_var(rc.init);
+                if (init_var && (init_var == rc.captured || init_var == canonical)) {
+                    if (taint.copy_var_taint_from(state, init_var,
+                                                  canonical ? canonical : rc.captured))
+                        changed = true;
+                } else if (expr_is_sensitive(rc.init, state)) {
+                    if (taint.vars.insert(rc.captured).second) changed = true;
+                    if (canonical && taint.vars.insert(canonical).second) changed = true;
+                }
             }
         }
         if (!changed) return;
@@ -264,7 +412,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             analyze_function(op);
     }
 
-    void refresh_lambda_calls_in_stmt(const Stmt* stmt, const TaintSet& state,
+    void refresh_lambda_calls_in_stmt(const Stmt* stmt, const TaintState& state,
                                       unsigned depth = 0) {
         if (!stmt || depth > 24 || isa<LambdaExpr>(stmt)) return;
         if (const auto* call = dyn_cast<CallExpr>(stmt)) {
@@ -285,7 +433,38 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             refresh_lambda_calls_in_stmt(child, state, depth + 1);
     }
 
-    void transfer_stmt(const Stmt* stmt, TaintSet& state, bool diagnose) {
+    void apply_assignment(const Expr* lhs_expr, const Expr* rhs_expr, bool is_plain_assign,
+                          TaintState& state, bool diagnose) {
+        if (!lhs_expr || !rhs_expr) return;
+        const Expr* lhs = lhs_expr->IgnoreParenImpCasts();
+        const bool rhs_sensitive = expr_is_sensitive(rhs_expr, state);
+        bool lhs_sink = false;
+        if (const auto* mem = dyn_cast<MemberExpr>(lhs))
+            lhs_sink = has_annot(mem->getMemberDecl(), "safecpp.log_sink");
+        else if (const auto* ref = dyn_cast<DeclRefExpr>(lhs))
+            lhs_sink = has_annot(ref->getDecl(), "safecpp.log_sink");
+        if (diagnose && lhs_sink && rhs_sensitive) {
+            report(rhs_expr->getSourceRange(),
+                   "unredacted sensitive value assigned to log sink field");
+        }
+        if (FieldPath path; member_path(lhs, path)) {
+            const FieldDecl* leaf = path.second.back();
+            if (rhs_sensitive || is_intrinsically_sensitive_decl(leaf)) {
+                state.fields.insert(std::move(path));
+            } else if (is_plain_assign) {
+                state.erase_field_subtree(path);
+            }
+        } else if (const auto* var = direct_var(lhs)) {
+            if (rhs_sensitive || is_intrinsically_sensitive_decl(var)) {
+                state.vars.insert(var);
+            } else if (is_plain_assign) {
+                state.vars.erase(var);
+                state.erase_all_fields_for(var);
+            }
+        }
+    }
+
+    void transfer_stmt(const Stmt* stmt, TaintState& state, bool diagnose) {
         if (!stmt) return;
         if (const auto* decl_stmt = dyn_cast<DeclStmt>(stmt)) {
             for (const Decl* d : decl_stmt->decls()) {
@@ -300,24 +479,27 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                         const auto* base = canonical_local_var(var);
                         if (base && base != var) {
                             // Reference alias shares its referent's taint; do not overwrite base.
-                            if (is_intrinsically_sensitive_decl(var)) state.insert(base);
+                            if (is_intrinsically_sensitive_decl(var)) state.vars.insert(base);
                         } else if (is_intrinsically_sensitive_decl(var) ||
                                    expr_is_sensitive(init, state)) {
-                            state.insert(var);
+                            state.vars.insert(var);
                         } else {
-                            state.erase(var);
+                            state.vars.erase(var);
+                            state.erase_all_fields_for(var);
                         }
                     } else if (is_intrinsically_sensitive_decl(var)) {
-                        state.insert(var);
+                        state.vars.insert(var);
                     } else if (expr_is_sensitive(init, state)) {
-                        state.insert(var);
+                        state.vars.insert(var);
+                        state.erase_all_fields_for(var);
                     } else {
-                        state.erase(var);
+                        state.vars.erase(var);
+                        state.erase_all_fields_for(var);
                     }
                     if (const auto* list = dyn_cast<InitListExpr>(init->IgnoreParenImpCasts()))
                         check_init_list(list, state, diagnose);
                 } else if (is_intrinsically_sensitive_decl(var)) {
-                    state.insert(var);
+                    state.vars.insert(var);
                 }
             }
             return;
@@ -336,23 +518,15 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
 
         if (const auto* op = dyn_cast<BinaryOperator>(stmt); op && op->isAssignmentOp()) {
             refresh_lambda_calls_in_stmt(op, state);
-            const Expr* lhs = op->getLHS()->IgnoreParenImpCasts();
-            const bool rhs_sensitive = expr_is_sensitive(op->getRHS(), state);
-            bool lhs_sink = false;
-            if (const auto* mem = dyn_cast<MemberExpr>(lhs))
-                lhs_sink = has_annot(mem->getMemberDecl(), "safecpp.log_sink");
-            else if (const auto* ref = dyn_cast<DeclRefExpr>(lhs))
-                lhs_sink = has_annot(ref->getDecl(), "safecpp.log_sink");
-            if (diagnose && lhs_sink && rhs_sensitive) {
-                report(op->getRHS()->getSourceRange(),
-                       "unredacted sensitive value assigned to log sink field");
-            }
-            if (const auto* var = direct_var(lhs)) {
-                if (rhs_sensitive || is_intrinsically_sensitive_decl(var))
-                    state.insert(var);
-                else if (op->getOpcode() == BO_Assign)
-                    state.erase(var);
-            }
+            apply_assignment(op->getLHS(), op->getRHS(), op->getOpcode() == BO_Assign, state,
+                             diagnose);
+            return;
+        }
+
+        if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(stmt);
+            op_call && op_call->getOperator() == OO_Equal && op_call->getNumArgs() == 2) {
+            refresh_lambda_calls_in_stmt(op_call, state);
+            apply_assignment(op_call->getArg(0), op_call->getArg(1), true, state, diagnose);
             return;
         }
 
@@ -360,16 +534,23 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             refresh_lambda_calls_in_stmt(call, state);
             const auto* callee = call->getDirectCallee();
             // Extracting raw pointers from a sensitive receiver (e.g. try_forward(&out, &len))
-            // taints the pointer out-parameter variable.
+            // taints the pointer out-parameter variable or field.
             if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
                 const bool recv_sensitive =
                     expr_is_sensitive(mcall->getImplicitObjectArgument(), state);
                 const bool redacted = callee && has_annot(callee, "safecpp.redacted");
                 if (recv_sensitive && !redacted) {
                     for (const Expr* arg : mcall->arguments()) {
-                        if (const auto* out_var = address_of_var(arg)) {
+                        const VarDecl* out_var = nullptr;
+                        FieldPath out_field;
+                        bool is_field = false;
+                        if (!address_of_var_or_field(arg, out_var, out_field, is_field)) continue;
+                        if (is_field) {
+                            const QualType t = out_field.second.back()->getType().getCanonicalType();
+                            if (t->isPointerType()) state.fields.insert(std::move(out_field));
+                        } else if (out_var) {
                             const QualType t = out_var->getType().getCanonicalType();
-                            if (t->isPointerType()) state.insert(out_var);
+                            if (t->isPointerType()) state.vars.insert(out_var);
                         }
                     }
                 }
@@ -411,15 +592,15 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         auto graph = CFG::buildCFG(fn, fn->getBody(), &context, opts);
         if (!graph || graph->getNumBlockIDs() > 4096) return;
 
-        TaintSet entry_taint;
+        TaintState entry_taint;
         for (const auto* param : fn->parameters()) {
-            if (is_intrinsically_sensitive_decl(param)) entry_taint.insert(param);
+            if (is_intrinsically_sensitive_decl(param)) entry_taint.vars.insert(param);
         }
         if (const auto* method = dyn_cast<CXXMethodDecl>(fn)) {
             if (const auto* parent = method->getParent(); parent && parent->isLambda()) {
                 if (auto it = lambda_captured_taint.find(parent);
                     it != lambda_captured_taint.end()) {
-                    entry_taint.insert(it->second.begin(), it->second.end());
+                    entry_taint.merge_from(it->second);
                 }
             }
         }
@@ -428,13 +609,11 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         // (e.g. a lambda's by-reference capture becomes tainted before invocation).
         auto [entry_it, fresh_fn] = analyzed_entry_taint.try_emplace(fn, entry_taint);
         if (!fresh_fn) {
-            const size_t before = entry_it->second.size();
-            entry_it->second.insert(entry_taint.begin(), entry_taint.end());
-            if (entry_it->second.size() == before) return;
+            if (!entry_it->second.merge_from(entry_taint)) return;
             entry_taint = entry_it->second;
         }
 
-        std::map<const CFGBlock*, TaintSet> incoming;
+        std::map<const CFGBlock*, TaintState> incoming;
         incoming.emplace(&graph->getEntry(), entry_taint);
         std::deque<const CFGBlock*> work{&graph->getEntry()};
         unsigned steps = 0;
@@ -443,7 +622,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         while (!work.empty() && steps++ < max_steps) {
             const auto* block = work.front();
             work.pop_front();
-            TaintSet out = incoming.at(block);
+            TaintState out = incoming.at(block);
             for (const auto& elem : *block) {
                 if (auto item = elem.getAs<CFGStmt>()) transfer_stmt(item->getStmt(), out, false);
             }
@@ -453,16 +632,14 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                 auto [it, fresh] = incoming.try_emplace(next, out);
                 if (fresh) {
                     work.push_back(next);
-                } else {
-                    const size_t before = it->second.size();
-                    it->second.insert(out.begin(), out.end());
-                    if (it->second.size() != before) work.push_back(next);
+                } else if (it->second.merge_from(out)) {
+                    work.push_back(next);
                 }
             }
         }
 
         for (const auto& [block, start] : incoming) {
-            TaintSet state = start;
+            TaintState state = start;
             for (const auto& elem : *block) {
                 if (auto item = elem.getAs<CFGStmt>()) transfer_stmt(item->getStmt(), state, true);
             }

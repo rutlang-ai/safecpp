@@ -63,6 +63,31 @@ class ShardAffinityVisitor : public RecursiveASTVisitor<ShardAffinityVisitor> {
         return false;
     }
 
+    static bool contains_shard_local_storage(const ASTContext& ctx,
+                                             QualType type,
+                                             llvm::SmallPtrSetImpl<const CXXRecordDecl*>& visited,
+                                             unsigned depth = 0) {
+        if (type.isNull() || depth > 32) return false;
+        type = ctx.getBaseElementType(type).getCanonicalType();
+        if (type->isDependentType() || type->isPointerType() || type->isReferenceType())
+            return false;
+        const auto* rec = type->getAsCXXRecordDecl();
+        if (!rec) return false;
+        if (is_shard_local_record(rec)) return true;
+        const auto* def = rec->getDefinition();
+        if (!def || !visited.insert(def).second) return false;
+        for (const auto& base : def->bases()) {
+            if (contains_shard_local_storage(ctx, base.getType(), visited, depth + 1)) return true;
+        }
+        for (const auto* field : def->fields()) {
+            if (field->isUnnamedBitField()) continue;
+            if (has_annot(field, "safecpp.shard_local")) return true;
+            if (contains_shard_local_storage(ctx, field->getType(), visited, depth + 1))
+                return true;
+        }
+        return false;
+    }
+
     static bool is_borrowed_view_record(const CXXRecordDecl* rec) {
         if (!rec) return false;
         const auto* def = rec->getDefinition();
@@ -175,10 +200,10 @@ public:
         if (!var || var->isImplicit() || var->getType()->isDependentType()) return true;
         if (!in_scope(var->getLocation())) return true;
         if (var->hasGlobalStorage() && var->getTLSKind() == VarDecl::TLS_None) {
-            const QualType t = context.getBaseElementType(var->getType()).getCanonicalType();
+            llvm::SmallPtrSet<const CXXRecordDecl*, 16> visited;
             const bool local_type =
                 has_annot(var, "safecpp.shard_local") ||
-                is_shard_local_record(t->getAsCXXRecordDecl());
+                contains_shard_local_storage(context, var->getType(), visited);
             if (local_type) {
                 report(var->getSourceRange(),
                        "shard-local object '" + var->getNameAsString() +

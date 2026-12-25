@@ -4789,4 +4789,136 @@ void tracked_const_reference_cases() {
     (void)nested;
 }
 }  // namespace tracked_temporary_and_assignment
+
+namespace noexcept_member_eh_edges {
+struct Resource {};
+int may_throw_int();
+Resource make_throwing_resource();
+
+struct Arena {
+    Resource* get_resource() noexcept { return &resource; }
+    Resource* get_resource_expr() noexcept(true) { return &resource; }
+    virtual Resource* get_virtual_resource() noexcept { return &resource; }
+    int consume(int v) noexcept { return v; }
+    int with_throwing_default(int v = may_throw_int()) noexcept { return v; }
+    int with_throwing_ref_default(const Resource& r = make_throwing_resource()) noexcept {
+        (void)r;
+        return 1;
+    }
+    int with_nothrow_default(int v = 42) noexcept { return v; }
+    Resource resource;
+};
+
+struct NonTemplateCtorInit {
+    Resource* mr;
+    int size{0};
+    explicit NonTemplateCtorInit(Arena& arena) noexcept : mr(arena.get_resource()) {}
+};
+
+template <typename Char = char>
+struct TemplateCtorInit {
+    Resource* mr;
+    Char* ext{nullptr};
+    int size{0};
+    int cap{64};
+
+    explicit TemplateCtorInit(Resource* r) noexcept : mr(r) {}
+
+    template <typename A>
+    explicit TemplateCtorInit(A& arena) noexcept : mr(arena.get_resource()) {}
+};
+
+struct CtorBodyMemberCall {
+    Resource* mr;
+    int size{0};
+    explicit CtorBodyMemberCall(Arena& arena) noexcept { mr = arena.get_resource(); }
+};
+
+struct CtorVirtualAndFnPtr {
+    Resource* mr;
+    int x;
+    CtorVirtualAndFnPtr(Arena& arena, int (*fn)() noexcept) noexcept
+        : mr(arena.get_virtual_resource()), x(fn()) {}
+};
+
+struct CtorStillReportsMissingField {
+    Resource* mr;
+    int missing;
+    // expected-warning@+1 {{constructor may leave field 'this.missing' uninitialized}}
+    explicit CtorStillReportsMissingField(Arena& arena) noexcept : mr(arena.get_resource()) {}
+};
+
+int member_noexcept_in_try(Arena& arena) {
+    int value;
+    try {
+        (void)arena.get_resource();
+        (void)arena.get_resource_expr();
+        (void)arena.get_virtual_resource();
+        (void)arena.with_nothrow_default();
+        value = 1;
+    } catch (...) {
+    }
+    return value;
+}
+
+int fn_ptr_noexcept_in_try(int (*fn)() noexcept) {
+    int value;
+    try {
+        (void)fn();
+        value = 1;
+    } catch (...) {
+    }
+    return value;
+}
+
+int member_noexcept_with_throwing_arg_still_warns(Arena& arena) {
+    int value;
+    try {
+        (void)arena.consume(may_throw_int());
+        value = 1;
+    } catch (...) {
+    }
+    // expected-warning@+1 {{read before definite initialization of 'value'}}
+    return value;
+}
+
+int member_noexcept_with_throwing_default_arg_still_warns(Arena& arena) {
+    int value;
+    try {
+        (void)arena.with_throwing_default();
+        value = 1;
+    } catch (...) {
+    }
+    // expected-warning@+1 {{read before definite initialization of 'value'}}
+    return value;
+}
+
+int member_noexcept_with_throwing_ref_default_arg_still_warns(Arena& arena) {
+    int value;
+    try {
+        (void)arena.with_throwing_ref_default();
+        value = 1;
+    } catch (...) {
+    }
+    // expected-warning@+1 {{read before definite initialization of 'value'}}
+    return value;
+}
+
+int instantiate_noexcept_member_cases(Arena& arena, int (*fn)() noexcept) {
+    NonTemplateCtorInit nt(arena);
+    TemplateCtorInit<char> tmpl(arena);
+    CtorBodyMemberCall body(arena);
+    CtorVirtualAndFnPtr vfn(arena, fn);
+    CtorStillReportsMissingField miss(arena);
+    (void)nt;
+    (void)tmpl;
+    (void)body;
+    (void)vfn;
+    (void)miss;
+    return member_noexcept_in_try(arena) + fn_ptr_noexcept_in_try(fn) +
+           member_noexcept_with_throwing_arg_still_warns(arena) +
+           member_noexcept_with_throwing_default_arg_still_warns(arena) +
+           member_noexcept_with_throwing_ref_default_arg_still_warns(arena);
+}
+}  // namespace noexcept_member_eh_edges
 }  // namespace definite_init

@@ -7319,24 +7319,34 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             return;
         }
 
-        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(stmt);
-            op && op->getOperator() == OO_Equal && op->getNumArgs() == 2) {
-            const auto* method = dyn_cast_or_null<CXXMethodDecl>(op->getDirectCallee());
-            const auto* lhs = op->getArg(0);
+        auto bind_view_assignment = [&](const Expr* lhs, const Expr* rhs,
+                                        const CXXMethodDecl* method,
+                                        const Stmt* origin) -> bool {
             ViewPath path;
             const auto* root = view_location(lhs, path);
-            if (root && method &&
+            if (root && method && method->getOverloadedOperator() == OO_Equal &&
                 (!root->getType()->isReferenceType() || extends_view_temporary(root)) &&
                 !is_tracked_conn_type(lhs->getType()) && !is_tracked_owner_type(lhs->getType()) &&
                 (is_std_view(lhs->getType()) || (method->isDefaulted() &&
                  (method->isCopyAssignmentOperator() || method->isMoveAssignmentOperator())))) {
-                eval_expr(op->getArg(1), state, report_diagnostics, cfg_stmts, unevaluated_stmts);
-                bind_resolved(lhs, op->getArg(1), op, state);
-                return;
+                eval_expr(rhs, state, report_diagnostics, cfg_stmts, unevaluated_stmts);
+                bind_resolved(lhs, rhs, origin, state);
+                return true;
             }
+            return false;
+        };
+
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(stmt);
+            op && op->getOperator() == OO_Equal && op->getNumArgs() == 2) {
+            const auto* method = dyn_cast_or_null<CXXMethodDecl>(op->getDirectCallee());
+            if (bind_view_assignment(op->getArg(0), op->getArg(1), method, op)) return;
         }
 
         if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(stmt)) {
+            if (mcall->getNumArgs() == 1 &&
+                bind_view_assignment(mcall->getImplicitObjectArgument(), mcall->getArg(0),
+                                     mcall->getMethodDecl(), mcall))
+                return;
             if (view_metadata(mcall)) return;
             const Expr* obj = mcall->getImplicitObjectArgument();
             eval_expr(obj, state, report_diagnostics, cfg_stmts, unevaluated_stmts);

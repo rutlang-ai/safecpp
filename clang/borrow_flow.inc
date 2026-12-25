@@ -6,6 +6,10 @@ template <class Matches> static void invalidate_views(CfgState& state, Matches m
 
 template <class Visit>
 static void visit_reference_leaves(const Expr* source, Visit&& visit) {
+    if (const auto* default_init = dyn_cast<CXXDefaultInitExpr>(source)) {
+        visit_reference_leaves(default_init->getExpr(), std::forward<Visit>(visit));
+        return;
+    }
     ViewPath path;
     if (const auto* root = view_location(source, path)) {
         visit(source, root, std::move(path));

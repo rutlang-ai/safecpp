@@ -11,6 +11,10 @@ Store tracked_default_source;
 struct TrackedDefaultView {
     const char* data = tracked_default_source.data();
 };
+const char* tracked_default_reference_pointer;
+struct TrackedDefaultReference {
+    const char*& value = tracked_default_reference_pointer;
+};
 struct Slice {
     const char* data;
     int size;
@@ -576,6 +580,13 @@ char tracked_diamond_sliced(Store& a, Store& b) {
     // expected-warning@+1 {{after owning lease/slot}}
     return *copy.data;
 }
+char tracked_explicit_default_assignment(Store& a, Store& b) {
+    Slice value{a.data(), 1};
+    value.operator=(Slice{b.data(), 1});
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *value.data;
+}
 char tracked_conditional_diamond_capture(Store& a, Store& b, Store& c, bool flag) {
     TrackedDiamondBoth value{{{a.data()}}, {{b.data()}}};
     auto read = [&base = flag ? static_cast<TrackedDiamondBase&>(
@@ -851,5 +862,13 @@ char tracked_default_member_view_escape() {
     tracked_default_source.reset();
     // expected-warning@+1 {{after owning lease/slot}}
     return *value.data;
+}
+char tracked_default_reference_rebind(Store& a, Store& b) {
+    tracked_default_reference_pointer = a.data();
+    TrackedDefaultReference value{};
+    tracked_default_reference_pointer = b.data();
+    b.reset();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *value.value;
 }
 } // namespace view_tests

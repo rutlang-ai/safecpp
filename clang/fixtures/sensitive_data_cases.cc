@@ -1149,4 +1149,169 @@ void bad_overloaded_compound_assign(const RequestSecrets& req) {
     log_entry("compound-default-arg", g_default_text_buf);
 }
 
+struct PairLikeTuple {
+    const char* first;
+    const char* second;
+};
+
+}  // namespace sensitive_cases
+
+namespace std {
+template <typename T>
+struct tuple_size;
+template <size_t I, typename T>
+struct tuple_element;
+template <>
+struct tuple_size<sensitive_cases::PairLikeTuple> {
+    static constexpr size_t value = 2;
+};
+template <size_t I>
+struct tuple_element<I, sensitive_cases::PairLikeTuple> {
+    using type = const char*;
+};
+}  // namespace std
+
+namespace sensitive_cases {
+
+template <size_t I>
+const char*& get(PairLikeTuple& p) {
+    return I == 0 ? p.first : p.second;
+}
+
+template <size_t I>
+const char* get(const PairLikeTuple& p) {
+    return I == 0 ? p.first : p.second;
+}
+
+void good_structured_bindings(const RequestSecrets& req) {
+    FieldBox clean{req.public_path, req.public_path};
+    auto [cp, cs] = clean;
+    log_entry("sb-clean-val", cp);
+    log_entry("sb-clean-safe", cs);
+
+    FieldBox partial{req.public_path, req.public_path};
+    partial.ptr = req.bearer_token;
+    auto& [pp, ps] = partial;
+    (void)pp;
+    log_entry("sb-ref-clean-sibling", ps);
+
+    FieldBox cleared{req.public_path, req.public_path};
+    cleared.ptr = req.bearer_token;
+    auto& [xp, xs] = cleared;
+    xp = req.public_path;
+    log_entry("sb-ref-cleared", cleared.ptr);
+    log_entry("sb-ref-cleared-safe", xs);
+
+    PairLikeTuple clean_pair{req.public_path, req.public_path};
+    auto [ct1, ct2] = clean_pair;
+    log_entry("sb-tuple-clean", ct1);
+    log_entry("sb-tuple-clean2", ct2);
+    auto& [cr1, cr2] = clean_pair;
+    log_entry("sb-tuple-ref-clean", cr1);
+    log_entry("sb-tuple-ref-clean2", cr2);
+    const auto& [ccr1, ccr2] = clean_pair;
+    log_entry("sb-tuple-cref-clean", ccr1);
+    log_entry("sb-tuple-cref-clean2", ccr2);
+
+    auto fn_safe = [ps]() {
+        log_entry("sb-lambda-safe-sibling", ps);
+    };
+    fn_safe();
+}
+
+void bad_structured_bindings(const RequestSecrets& req,
+                             SAFECPP_SENSITIVE const ThrowingSecretReader& secret) {
+    FieldBox box{req.bearer_token, req.public_path};
+    auto [p1, s1] = box;
+    (void)s1;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("sb-by-val", p1);
+
+    FieldBox partial{req.public_path, req.public_path};
+    partial.ptr = req.bearer_token;
+    auto [p_copy, s_copy] = partial;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("sb-partial-copy-secret", p_copy);
+    log_entry("sb-partial-copy-safe", s_copy);
+
+    FieldBox target{req.public_path, req.public_path};
+    auto& [tp, ts] = target;
+    tp = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("sb-write-through-ref", target.ptr);
+    log_entry("sb-write-through-ref-safe", ts);
+
+    FieldBox out_box{req.public_path, req.public_path};
+    auto& [op, os] = out_box;
+    secret.read(&op);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("sb-out-param", out_box.ptr);
+    log_entry("sb-out-param-safe", os);
+
+    FieldBox local_write{req.public_path, req.public_path};
+    auto [lp, ls] = local_write;
+    lp = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("sb-local-write", lp);
+    log_entry("sb-local-write-safe", ls);
+
+    const char* arr[2] = {req.bearer_token, req.public_path};
+    auto [a1, a2] = arr;
+    (void)a2;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("sb-array-val", a1);
+
+    const char* arr2[2] = {req.public_path, req.public_path};
+    auto& [b1, b2] = arr2;
+    (void)b2;
+    b1 = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("sb-array-ref-write", arr2[0]);
+
+    PairLikeTuple tuple_box{req.bearer_token, req.public_path};
+    auto [t1, t2] = tuple_box;
+    (void)t2;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("sb-tuple-val", t1);
+
+    auto& [tr1, tr2] = tuple_box;
+    (void)tr2;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("sb-tuple-ref", tr1);
+
+    const auto& [tcr1, tcr2] = tuple_box;
+    (void)tcr2;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("sb-tuple-cref", tcr1);
+
+    PairLikeTuple clean_tuple_write{req.public_path, req.public_path};
+    auto& [tw1, tw2] = clean_tuple_write;
+    (void)tw2;
+    tw1 = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("sb-tuple-ref-write", tw1);
+
+    AuditRecord sink_box{req.public_path, req.public_path};
+    auto& [sink_msg, sink_note] = sink_box;
+    (void)sink_note;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    sink_msg = req.bearer_token;
+
+    auto fn_val = [p_copy]() {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("sb-lambda-val", p_copy);
+    };
+    fn_val();
+
+    FieldBox late_box{req.public_path, req.public_path};
+    auto& [late_p, late_s] = late_box;
+    (void)late_s;
+    auto fn_ref = [&late_p]() {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("sb-lambda-ref", late_p);
+    };
+    late_p = req.bearer_token;
+    fn_ref();
+}
+
 }  // namespace sensitive_cases

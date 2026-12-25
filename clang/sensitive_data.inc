@@ -12,6 +12,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
     std::string checkout;
     struct RefCapture {
         const VarDecl* captured;
+        const BindingDecl* binding;
         const Expr* init;
     };
 
@@ -164,12 +165,23 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         if (!expr || depth > 16) return false;
         std::vector<const FieldDecl*> reversed;
         const Expr* cur = expr->IgnoreParenImpCasts();
-        while (const auto* mem = dyn_cast<MemberExpr>(cur)) {
-            if (mem->isArrow() || reversed.size() >= 16) return false;
-            const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl());
-            if (!field) return false;
-            reversed.push_back(field->getCanonicalDecl());
-            cur = mem->getBase()->IgnoreParenImpCasts();
+        for (unsigned step = 0; cur && step < 16; ++step) {
+            if (const auto* mem = dyn_cast<MemberExpr>(cur)) {
+                if (mem->isArrow() || reversed.size() >= 16) return false;
+                const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl());
+                if (!field) return false;
+                reversed.push_back(field->getCanonicalDecl());
+                cur = mem->getBase()->IgnoreParenImpCasts();
+                continue;
+            }
+            if (const auto* ref = dyn_cast<DeclRefExpr>(cur)) {
+                if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl());
+                    bd && bd->getBinding()) {
+                    cur = bd->getBinding()->IgnoreParenImpCasts();
+                    continue;
+                }
+            }
+            break;
         }
         if (reversed.empty()) return false;
         const auto* var = direct_var(cur);
@@ -180,11 +192,19 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
     }
 
     static bool resolve_write_target(const Expr* expr, FieldPath& out_field,
-                                     const VarDecl*& out_var, bool& is_field, bool& is_weak) {
+                                     const VarDecl*& out_var, bool& is_field, bool& is_weak,
+                                     unsigned depth = 0) {
         out_var = nullptr;
         is_field = false;
         is_weak = false;
-        if (!expr) return false;
+        if (!expr || depth > 16) return false;
+        expr = expr->IgnoreParenImpCasts();
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl()); bd && bd->getBinding()) {
+                return resolve_write_target(bd->getBinding(), out_field, out_var, is_field, is_weak,
+                                            depth + 1);
+            }
+        }
 
         if (member_path(expr, out_field)) {
             is_field = true;
@@ -312,6 +332,11 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             return expr_is_sensitive(def_arg->getExpr(), tainted, depth + 1);
         if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(expr))
             return expr_is_sensitive(def_init->getExpr(), tainted, depth + 1);
+        if (const auto* opaque = dyn_cast<OpaqueValueExpr>(expr))
+            return expr_is_sensitive(opaque->getSourceExpr(), tainted, depth + 1);
+        if (const auto* loop = dyn_cast<ArrayInitLoopExpr>(expr))
+            return expr_is_sensitive(loop->getCommonExpr(), tainted, depth + 1) ||
+                   expr_is_sensitive(loop->getSubExpr(), tainted, depth + 1);
 
         // An explicit SAFECPP_REDACTED call sanitizes its subexpressions for logging.
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
@@ -334,6 +359,25 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
 
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
             if (has_annot(ref->getDecl(), "safecpp.sensitive")) return true;
+            if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl())) {
+                if (const Expr* binding = bd->getBinding())
+                    return expr_is_sensitive(binding, tainted, depth + 1);
+                if (const auto* holding = bd->getHoldingVar()) {
+                    const auto* canonical = canonical_local_var(holding);
+                    if (tainted.vars.count(holding) || tainted.has_any_field_for(holding) ||
+                        (canonical && (tainted.vars.count(canonical) ||
+                                       tainted.has_any_field_for(canonical))))
+                        return true;
+                }
+                if (const auto* decomp = dyn_cast_or_null<VarDecl>(bd->getDecomposedDecl())) {
+                    const auto* canonical = canonical_local_var(decomp);
+                    if (tainted.vars.count(decomp) || tainted.has_any_field_for(decomp) ||
+                        (canonical && (tainted.vars.count(canonical) ||
+                                       tainted.has_any_field_for(canonical))))
+                        return true;
+                }
+                return false;
+            }
             if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
                 const auto* canonical = canonical_local_var(var);
                 if (tainted.vars.count(var) || tainted.has_any_field_for(var) ||
@@ -540,6 +584,41 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         analyze_one(closure->getLambdaCallOperator());
     }
 
+    static bool copy_binding_taint(const BindingDecl* bd, const TaintState& state,
+                                   TaintState& dst) {
+        if (!bd) return false;
+        if (const Expr* expr = bd->getBinding()) {
+            FieldPath path;
+            if (member_path(expr, path)) {
+                if (is_field_tainted(path, state)) return dst.fields.insert(std::move(path)).second;
+                return false;
+            }
+            const VarDecl* target = nullptr;
+            FieldPath dummy_field;
+            bool is_field = false;
+            bool is_weak = false;
+            if (resolve_write_target(expr, dummy_field, target, is_field, is_weak)) {
+                if (is_field) {
+                    if (is_field_tainted(dummy_field, state))
+                        return dst.fields.insert(std::move(dummy_field)).second;
+                    return false;
+                }
+                if (target) return dst.copy_var_taint_from(state, target, target);
+            }
+        }
+        if (const auto* holding = bd->getHoldingVar())
+            return dst.copy_var_taint_from(state, holding, holding);
+        if (const auto* decomp = dyn_cast_or_null<VarDecl>(bd->getDecomposedDecl())) {
+            const auto* canonical = canonical_local_var(decomp);
+            bool changed = dst.copy_var_taint_from(state, decomp, decomp);
+            if (canonical && canonical != decomp &&
+                dst.copy_var_taint_from(state, canonical, canonical))
+                changed = true;
+            return changed;
+        }
+        return false;
+    }
+
     void process_lambda(const LambdaExpr* lambda, const TaintState& state) {
         if (!lambda) return;
         const auto* closure = lambda->getLambdaClass();
@@ -550,10 +629,16 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         for (const auto& cap : lambda->captures()) {
             const Expr* init = init_it != lambda->capture_init_end() ? *init_it++ : nullptr;
             if (!cap.capturesVariable()) continue;
+            if (const auto* bd = dyn_cast<BindingDecl>(cap.getCapturedVar())) {
+                if (record_refs && cap.getCaptureKind() == LCK_ByRef)
+                    ref_it->second.push_back({nullptr, bd, init});
+                copy_binding_taint(bd, state, taint);
+                continue;
+            }
             const auto* captured = dyn_cast<VarDecl>(cap.getCapturedVar());
             if (!captured) continue;
             if (record_refs && cap.getCaptureKind() == LCK_ByRef) {
-                ref_it->second.push_back({captured, init});
+                ref_it->second.push_back({captured, nullptr, init});
             }
             const auto* canonical = canonical_local_var(captured);
             taint.copy_var_taint_from(state, captured, captured);
@@ -584,6 +669,10 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         bool changed = false;
         auto& taint = lambda_captured_taint[closure];
         for (const auto& rc : ref_it->second) {
+            if (rc.binding) {
+                if (copy_binding_taint(rc.binding, state, taint)) changed = true;
+                continue;
+            }
             const auto* canonical = canonical_local_var(rc.captured);
             if (taint.copy_var_taint_from(state, rc.captured, rc.captured)) changed = true;
             if (canonical && canonical != rc.captured &&
@@ -630,11 +719,16 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                           TaintState& state, bool diagnose) {
         if (!lhs_expr || !rhs_expr) return;
         const Expr* lhs = lhs_expr->IgnoreParenImpCasts();
+        const Expr* lhs_sink_expr = lhs;
+        if (const auto* ref = dyn_cast<DeclRefExpr>(lhs_sink_expr)) {
+            if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl()); bd && bd->getBinding())
+                lhs_sink_expr = bd->getBinding()->IgnoreParenImpCasts();
+        }
         const bool rhs_sensitive = expr_is_sensitive(rhs_expr, state);
         bool lhs_sink = false;
-        if (const auto* mem = dyn_cast<MemberExpr>(lhs))
+        if (const auto* mem = dyn_cast<MemberExpr>(lhs_sink_expr))
             lhs_sink = has_annot(mem->getMemberDecl(), "safecpp.log_sink");
-        else if (const auto* ref = dyn_cast<DeclRefExpr>(lhs))
+        else if (const auto* ref = dyn_cast<DeclRefExpr>(lhs_sink_expr))
             lhs_sink = has_annot(ref->getDecl(), "safecpp.log_sink");
         if (diagnose && lhs_sink && rhs_sensitive) {
             report(rhs_expr->getSourceRange(),
@@ -907,6 +1001,16 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                             state.vars.erase(var);
                             state.erase_all_fields_for(var);
                         }
+                    } else if (isa<DecompositionDecl>(var)) {
+                        state.vars.erase(var);
+                        state.erase_all_fields_for(var);
+                        if (is_intrinsically_sensitive_decl(var)) {
+                            state.vars.insert(var);
+                        } else if (const auto* init_var = unwrap_capture_init_var(init)) {
+                            state.copy_var_taint_from(state, init_var, var);
+                        } else if (expr_is_sensitive(init, state)) {
+                            state.vars.insert(var);
+                        }
                     } else if (is_intrinsically_sensitive_decl(var)) {
                         state.vars.insert(var);
                     } else if (expr_is_sensitive(init, state)) {
@@ -915,6 +1019,23 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                     } else {
                         state.vars.erase(var);
                         state.erase_all_fields_for(var);
+                    }
+                    if (const auto* decomp = dyn_cast<DecompositionDecl>(var)) {
+                        for (const auto* bd : decomp->bindings()) {
+                            if (!bd) continue;
+                            const auto* holding = bd->getHoldingVar();
+                            if (!holding || !holding->getInit()) continue;
+                            const Expr* h_init = holding->getInit();
+                            refresh_lambda_calls_in_stmt(h_init, state);
+                            process_default_exprs_in_stmt(h_init, state, diagnose,
+                                                          var->getSourceRange());
+                            check_ctor_sinks_in_stmt(h_init, state, diagnose);
+                            if (is_intrinsically_sensitive_decl(holding) ||
+                                expr_is_sensitive(h_init, state))
+                                state.vars.insert(holding);
+                            else
+                                state.vars.erase(holding);
+                        }
                     }
                     if (const auto* agg = unwrap_agg_init_expr(init))
                         check_init_list(agg, state, diagnose);

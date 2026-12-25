@@ -1858,4 +1858,233 @@ struct CtorDefaultMemberTaintBox {
     }
 };
 
+void good_local_pointer_aliases(const RequestSecrets& req, bool cond) {
+    const char* value = req.public_path;
+    auto* const alias = &value;
+    *alias = req.public_path;
+    log_entry("ptr-alias-clean-val", value);
+    log_entry("ptr-alias-clean-deref", *alias);
+
+    const char* a = req.public_path;
+    const char* b = req.public_path;
+    auto* p = &a;
+    p = &b;
+    *p = req.bearer_token;
+    log_entry("ptr-alias-reassigned-clean-a", a);
+
+    const char* c = req.bearer_token;
+    const char* d = req.public_path;
+    auto* cp = &c;
+    cp = &d;
+    log_entry("ptr-alias-reassigned-read-clean", *cp);
+
+    const char* cleared = req.public_path;
+    auto* const clear_p = &cleared;
+    *clear_p = req.bearer_token;
+    cleared = req.public_path;
+    log_entry("ptr-alias-cleared-val", cleared);
+    log_entry("ptr-alias-cleared-deref", *clear_p);
+
+    FieldBox box{req.public_path, req.public_path};
+    FieldBox* sp = &box;
+    sp->ptr = req.bearer_token;
+    log_entry("ptr-alias-struct-safe", box.safe);
+    log_entry("ptr-alias-struct-arrow-safe", sp->safe);
+
+    const char* x = req.public_path;
+    const char* y = req.public_path;
+    const char* const* const_pp = &x;
+    (void)const_pp;
+    auto* sel = cond ? &x : &y;
+    *sel = req.public_path;
+    log_entry("ptr-alias-cond-clean-x", x);
+    log_entry("ptr-alias-cond-clean-y", y);
+}
+
+void bad_local_pointer_aliases(const RequestSecrets& req,
+                               SAFECPP_SENSITIVE const ThrowingSecretReader& ptr_secret,
+                               bool cond) {
+    // Exact Codex counterexample: immutable pointer alias to local variable.
+    const char* value = nullptr;
+    auto* const alias = &value;
+    *alias = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-const-val", value);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-const-deref", *alias);
+
+    // Mutable pointer alias and branching reassignment.
+    const char* a = req.public_path;
+    const char* b = req.public_path;
+    auto* mp = &a;
+    if (cond) mp = &b;
+    *mp = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-branch-a", a);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-branch-b", b);
+
+    // Weak update must not clear prior taint via alias.
+    const char* kept = req.public_path;
+    auto* const kp = &kept;
+    *kp = req.bearer_token;
+    *kp = req.public_path;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-weak-kept", kept);
+
+    // Chained pointer aliases and pointer-to-pointer indirection.
+    const char* chain_val = req.public_path;
+    auto* p1 = &chain_val;
+    auto* p2 = p1;
+    *p2 = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-chain", chain_val);
+
+    const char* pp_val = req.public_path;
+    auto* pp_mid = &pp_val;
+    auto** pp_top = &pp_mid;
+    **pp_top = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-double-deref", pp_val);
+
+    // Field pointer alias (`&obj.field`) and struct pointer (`&obj`).
+    FieldBox fbox{req.public_path, req.public_path};
+    auto* fp = &fbox.ptr;
+    *fp = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-field", fbox.ptr);
+    log_entry("ptr-alias-field-safe", fbox.safe);
+
+    FieldBox sbox{req.public_path, req.public_path};
+    FieldBox* sp = &sbox;
+    sp->ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-struct-obj", sbox.ptr);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-struct-arrow", sp->ptr);
+    log_entry("ptr-alias-struct-obj-safe", sbox.safe);
+
+    FieldBox dbox{req.public_path, req.public_path};
+    FieldBox* dsp = &dbox;
+    (*dsp).ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-struct-deref-dot", dbox.ptr);
+    log_entry("ptr-alias-struct-deref-dot-safe", dbox.safe);
+
+    // Conditional pointer alias.
+    const char* c1 = req.public_path;
+    const char* c2 = req.public_path;
+    auto* cp = cond ? &c1 : &c2;
+    *cp = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-cond-1", c1);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-cond-2", c2);
+
+    // Read through alias after direct write to target.
+    const char* rval = req.public_path;
+    auto* const rp = &rval;
+    rval = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-read-after-direct-write", *rp);
+
+    // Out-parameter through pointer alias.
+    const char* oval = req.public_path;
+    auto* const op = &oval;
+    ptr_secret.read(op);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-out-param", oval);
+
+    // Array decay + pointer arithmetic alias.
+    const char* arr[2]{req.public_path, req.public_path};
+    auto* ap = &arr[0] + 1;
+    *ap = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-array-arith", arr[1]);
+
+    // Log-sink field written through pointer alias.
+    AuditRecord sink_rec{req.public_path, req.public_path};
+    auto* sink_p = &sink_rec.summary;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    *sink_p = req.bearer_token;
+
+    // Local log-sink variable written through pointer alias.
+    SAFECPP_LOG_SINK const char* local_sink = req.public_path;
+    auto* local_sink_p = &local_sink;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    *local_sink_p = req.bearer_token;
+}
+
+void bad_local_pointer_alias_unknown_and_refs(
+    const RequestSecrets& req,
+    SAFECPP_SENSITIVE const ThrowingSecretReader& ptr_secret,
+    const char** unknown_ptr,
+    bool cond) {
+    // Partial conditional with unresolved branch must still taint the pointer itself.
+    const char* a = req.public_path;
+    const char** p1 = cond ? &a : unknown_ptr;
+    *p1 = req.bearer_token;
+    a = req.public_path;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-partial-cond-unknown", *p1);
+
+    // Branch merge with unknown reassignment must still taint the pointer itself.
+    const char* b = req.public_path;
+    const char** p2 = &b;
+    if (cond) p2 = unknown_ptr;
+    *p2 = req.bearer_token;
+    b = req.public_path;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-merge-unknown", *p2);
+
+    // Out-parameter through partially-resolved pointer alias.
+    const char* c = req.public_path;
+    const char** p3 = cond ? &c : unknown_ptr;
+    ptr_secret.read(p3);
+    c = req.public_path;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-out-param-unknown", *p3);
+
+    // Member write through reference bound to `*sp`.
+    FieldBox box{req.public_path, req.public_path};
+    FieldBox* sp = &box;
+    FieldBox& ref = *sp;
+    ref.ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-deref-ref-member", box.ptr);
+    log_entry("ptr-alias-deref-ref-safe", box.safe);
+
+    // Member write through reference bound to `osp->inner`.
+    NestedRefOuter outer{};
+    NestedRefOuter* osp = &outer;
+    FieldBox& iref = osp->inner;
+    iref.ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-arrow-ref-member", outer.inner.ptr);
+    log_entry("ptr-alias-arrow-ref-safe", outer.inner.safe);
+
+    // Structured binding over `*sp`.
+    FieldBox sbox{req.public_path, req.public_path};
+    FieldBox* sbp = &sbox;
+    auto& [sb_ptr, sb_safe] = *sbp;
+    sb_ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-deref-sb-member", sbox.ptr);
+    log_entry("ptr-alias-deref-sb-safe", sb_safe);
+
+    // Pointer-to-pointer field read through `sp->ptr_field`.
+    struct PtrToPtrHolder {
+        const char** ptr_field;
+        const char* safe;
+    };
+    const char* target = req.public_path;
+    PtrToPtrHolder holder{nullptr, req.public_path};
+    holder.ptr_field = &target;
+    PtrToPtrHolder* hp = &holder;
+    *hp->ptr_field = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("ptr-alias-arrow-ptr-field", target);
+    log_entry("ptr-alias-arrow-ptr-field-safe", holder.safe);
+}
+
 }  // namespace sensitive_cases

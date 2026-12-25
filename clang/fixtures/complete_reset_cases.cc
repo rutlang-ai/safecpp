@@ -739,4 +739,83 @@ struct SAFECPP_REUSABLE NoexceptReset {
         return true;
     }
 };
+
+struct SAFECPP_REUSABLE StructuredBindingReset {
+    struct Box {
+        int saved;
+        int other;
+    };
+
+    SAFECPP_RESET_FIELD int value;
+    SAFECPP_RETIRE_FIELD int res;
+
+    SAFECPP_RETIRES(res) void retire_res();
+
+    SAFECPP_ACQUIRE bool sb_fresh_clean() {
+        retire_res();
+        auto [fresh, other] = Box{7, 0};
+        (void)other;
+        value = fresh;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool sb_ref_cleared_clean() {
+        retire_res();
+        Box s{value, 0};
+        auto& [sv, other] = s;
+        (void)other;
+        s = Box{7, 0};
+        value = sv;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool sb_value_stale() {
+        retire_res();
+        auto [saved, other] = Box{value, 0};
+        (void)other;
+        value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool sb_ref_read_stale() {
+        retire_res();
+        Box s{value, 0};
+        auto& [sv, other] = s;
+        (void)other;
+        value = sv;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool sb_ref_write_stale() {
+        retire_res();
+        Box s{};
+        auto& [sv, other] = s;
+        (void)other;
+        sv = value;
+        value = s.saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool sb_array_value_stale() {
+        retire_res();
+        int arr[1]{value};
+        auto [saved] = arr;
+        value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool sb_array_ref_write_stale() {
+        retire_res();
+        int arr[1]{};
+        auto& [saved] = arr;
+        saved = value;
+        value = arr[0];
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+};
 }  // namespace reset_cases

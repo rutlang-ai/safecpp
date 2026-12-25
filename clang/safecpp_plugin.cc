@@ -6511,6 +6511,94 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         }
     }
 
+    static bool is_nonthrowing_exception_spec(ExceptionSpecificationType spec) {
+        return spec == EST_BasicNoexcept || spec == EST_NoexceptTrue || spec == EST_DynamicNone;
+    }
+
+    static bool init_expr_may_throw(const Expr* expr, ASTContext& ctx, unsigned depth = 0) {
+        if (!expr) return false;
+        if (depth > 32) return true;
+        if (isa<CXXThrowExpr>(expr)) return true;
+        if (isa<CXXNoexceptExpr, UnaryExprOrTypeTraitExpr, RequiresExpr>(expr)) return false;
+        if (const auto* lambda = dyn_cast<LambdaExpr>(expr)) {
+            for (const Expr* init : lambda->capture_inits()) {
+                if (init_expr_may_throw(init, ctx, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (const auto* list = dyn_cast<InitListExpr>(expr)) {
+            const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+            const InitListExpr* target = sem ? sem : list;
+            for (const Expr* init : target->inits()) {
+                if (init_expr_may_throw(init, ctx, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (const auto* dc = dyn_cast<CXXDynamicCastExpr>(expr);
+            dc && dc->getTypeAsWritten()->isReferenceType())
+            return true;
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            if (call->isUnevaluatedBuiltinCall(ctx)) return false;
+            const FunctionDecl* callee = call->getDirectCallee();
+            QualType type = callee ? callee->getType() : call->getCallee()->getType();
+            while (type->isPointerType() || type->isReferenceType()) type = type->getPointeeType();
+            const auto* proto = type->getAs<FunctionProtoType>();
+            if (!proto || !is_nonthrowing_exception_spec(proto->getExceptionSpecType()))
+                return true;
+        } else if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            const CXXConstructorDecl* decl = ctor->getConstructor();
+            if (!decl || (!decl->isTrivial() &&
+                          !is_nonthrowing_exception_spec(decl->getExceptionSpecType())))
+                return true;
+        } else if (const auto* alloc = dyn_cast<CXXNewExpr>(expr)) {
+            const FunctionDecl* op_new = alloc->getOperatorNew();
+            if (!op_new || !is_nonthrowing_exception_spec(op_new->getExceptionSpecType()))
+                return true;
+        } else if (const auto* del = dyn_cast<CXXDeleteExpr>(expr)) {
+            const QualType destroyed = del->getDestroyedType();
+            if (!destroyed.isNull()) {
+                if (const auto* rec = destroyed->getAsCXXRecordDecl(); rec && rec->hasDefinition()) {
+                    const CXXDestructorDecl* dtor = rec->getDestructor();
+                    if (dtor && !dtor->isTrivial() &&
+                        !is_nonthrowing_exception_spec(dtor->getExceptionSpecType()))
+                        return true;
+                }
+            }
+        } else if (const auto* ti = dyn_cast<CXXTypeidExpr>(expr);
+                   ti && !ti->isTypeOperand() && ti->isPotentiallyEvaluated()) {
+            const Expr* operand = ti->getExprOperand()->IgnoreParenImpCasts();
+            if (const auto* deref = dyn_cast<UnaryOperator>(operand);
+                deref && deref->getOpcode() == UO_Deref) {
+                const auto* rec = deref->getType().getNonReferenceType()->getAsCXXRecordDecl();
+                const Expr* ptr = deref->getSubExpr()->IgnoreParenImpCasts();
+                const auto* addr = dyn_cast<UnaryOperator>(ptr);
+                if (rec && rec->isPolymorphic() && !(addr && addr->getOpcode() == UO_AddrOf) &&
+                    !isa<CXXThisExpr>(ptr))
+                    return true;
+            }
+        } else if (const auto* bind = dyn_cast<CXXBindTemporaryExpr>(expr)) {
+            if (const auto* dtor = bind->getTemporary()->getDestructor();
+                dtor && !is_nonthrowing_exception_spec(dtor->getExceptionSpecType()))
+                return true;
+        } else if (const auto* def_arg = dyn_cast<CXXDefaultArgExpr>(expr)) {
+            return init_expr_may_throw(def_arg->getExpr(), ctx, depth + 1);
+        } else if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(expr)) {
+            return init_expr_may_throw(def_init->getExpr(), ctx, depth + 1);
+        }
+        for (const Stmt* child : expr->children()) {
+            if (const auto* child_expr = dyn_cast_or_null<Expr>(child);
+                child_expr && init_expr_may_throw(child_expr, ctx, depth + 1))
+                return true;
+        }
+        return false;
+    }
+
+    static bool new_cleanup_delete_reachable(const CXXNewExpr* expr, ASTContext& ctx) {
+        if (!expr || !expr->getOperatorDelete() || !ctx.getLangOpts().CXXExceptions) return false;
+        if (!expr->hasInitializer() || !expr->getInitializer()) return false;
+        return init_expr_may_throw(expr->getInitializer(), ctx);
+    }
+
     struct DirectCallCollector : RecursiveASTVisitor<DirectCallCollector> {
         ASTContext& ctx;
         std::set<const FunctionDecl*>& callees;
@@ -6616,8 +6704,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             if (!expr) return true;
             if (const FunctionDecl* op_new = expr->getOperatorNew())
                 callees.insert(op_new->getCanonicalDecl());
-            if (const FunctionDecl* op_del = expr->getOperatorDelete())
-                callees.insert(op_del->getCanonicalDecl());
+            if (new_cleanup_delete_reachable(expr, ctx))
+                callees.insert(expr->getOperatorDelete()->getCanonicalDecl());
             return true;
         }
         bool VisitCXXDeleteExpr(const CXXDeleteExpr* expr) {
@@ -8168,8 +8256,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 const auto& sub = function_reenter_kinds(op_new);
                 kinds.insert(sub.begin(), sub.end());
             }
-            if (const FunctionDecl* op_del = new_expr->getOperatorDelete()) {
-                const auto& sub = function_reenter_kinds(op_del);
+            if (new_cleanup_delete_reachable(new_expr, context)) {
+                const auto& sub = function_reenter_kinds(new_expr->getOperatorDelete());
                 kinds.insert(sub.begin(), sub.end());
             }
             apply_reenter_kinds(new_expr, kinds, state, report_diagnostics);

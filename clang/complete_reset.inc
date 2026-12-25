@@ -280,6 +280,13 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
             const Expr* cur = expr->IgnoreParenImpCasts();
             bool saw_subobject = false;
             for (unsigned depth = 0; cur && depth < 16; ++depth) {
+                if (const auto* ref = dyn_cast<DeclRefExpr>(cur)) {
+                    if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl());
+                        bd && bd->getBinding()) {
+                        cur = bd->getBinding()->IgnoreParenImpCasts();
+                        continue;
+                    }
+                }
                 if (const auto* sub = dyn_cast<ArraySubscriptExpr>(cur)) {
                     saw_subobject = true;
                     cur = sub->getBase()->IgnoreParenImpCasts();
@@ -306,14 +313,30 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
             return nullptr;
         }
 
-        bool stale(const Stmt* stmt, const State& state) const {
-            if (!stmt || isa<UnaryExprOrTypeTraitExpr>(stmt)) return false;
+        bool stale(const Stmt* stmt, const State& state, unsigned depth = 0) const {
+            if (!stmt || depth > 24 || isa<UnaryExprOrTypeTraitExpr>(stmt)) return false;
+            if (const auto* ove = dyn_cast<OpaqueValueExpr>(stmt))
+                return stale(ove->getSourceExpr(), state, depth + 1);
+            if (const auto* loop = dyn_cast<ArrayInitLoopExpr>(stmt))
+                return stale(loop->getCommonExpr(), state, depth + 1) ||
+                       stale(loop->getSubExpr(), state, depth + 1);
             if (const auto* list = dyn_cast<InitListExpr>(stmt)) {
                 const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
                 const InitListExpr* target = sem ? sem : list;
                 for (const Expr* init : target->inits())
-                    if (stale(init, state)) return true;
+                    if (stale(init, state, depth + 1)) return true;
                 return false;
+            }
+            if (const auto* ref = dyn_cast<DeclRefExpr>(stmt)) {
+                if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl())) {
+                    if (const Expr* binding = bd->getBinding())
+                        return stale(binding, state, depth + 1);
+                    if (const auto* holding = bd->getHoldingVar())
+                        return state.stale_locals.count(holding) != 0;
+                    if (const auto* decomp = dyn_cast_or_null<VarDecl>(bd->getDecomposedDecl()))
+                        return state.stale_locals.count(decomp) != 0;
+                    return false;
+                }
             }
             if (const auto* expr = dyn_cast<Expr>(stmt);
                 expr && isa<MemberExpr, DeclRefExpr>(expr)) {
@@ -325,7 +348,7 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                     return state.stale_locals.count(v) != 0;
             }
             for (const auto* child : stmt->children())
-                if (stale(child, state)) return true;
+                if (stale(child, state, depth + 1)) return true;
             return false;
         }
 
@@ -423,12 +446,25 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                     for (const auto* d : decl->decls()) {
                         const auto* v = dyn_cast<VarDecl>(d);
                         if (!v || v->getDeclContext() != fn || !v->hasLocalStorage() ||
-                            v->getType()->isReferenceType() || !v->hasInit())
+                            !v->hasInit())
                             continue;
-                        if (stale(v->getInit(), state))
-                            state.stale_locals.insert(v);
-                        else
-                            state.stale_locals.erase(v);
+                        if (!v->getType()->isReferenceType()) {
+                            if (stale(v->getInit(), state))
+                                state.stale_locals.insert(v);
+                            else
+                                state.stale_locals.erase(v);
+                        }
+                        if (const auto* decomp = dyn_cast<DecompositionDecl>(v)) {
+                            for (const auto* bd : decomp->bindings()) {
+                                if (!bd) continue;
+                                const auto* holding = bd->getHoldingVar();
+                                if (!holding || !holding->hasInit()) continue;
+                                if (stale(holding->getInit(), state))
+                                    state.stale_locals.insert(holding);
+                                else
+                                    state.stale_locals.erase(holding);
+                            }
+                        }
                     }
                 } else if (const auto* op = dyn_cast<BinaryOperator>(stmt);
                            op && op->isAssignmentOp()) {

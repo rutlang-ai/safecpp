@@ -1251,4 +1251,67 @@ SAFECPP_NO_REENTER void bad_no_reenter_custom_new_delete(ReentrantDelete* p) {
     delete p;
 }
 
+int may_throw_init_arg();
+
+struct TrivialNewReentrantDelete {
+    int x;
+    static void* operator new(decltype(sizeof(0)));
+    SAFECPP_MAY_REENTER(Conn) static void operator delete(void*) noexcept;
+};
+
+struct NoexceptCtorReentrantDelete {
+    NoexceptCtorReentrantDelete() noexcept {}
+    static void* operator new(decltype(sizeof(0)));
+    SAFECPP_MAY_REENTER(Conn) static void operator delete(void*) noexcept;
+};
+
+void helper_nonthrowing_new_with_reentrant_delete() {
+    auto* a = new TrivialNewReentrantDelete;
+    auto* b = new TrivialNewReentrantDelete();
+    auto* c = new TrivialNewReentrantDelete{};
+    auto* d = new NoexceptCtorReentrantDelete();
+    (void)a;
+    (void)b;
+    (void)c;
+    (void)d;
+}
+
+void helper_throwing_arg_new_with_reentrant_delete() {
+    auto* a = new TrivialNewReentrantDelete{may_throw_init_arg()};
+    (void)a;
+}
+
+char good_nonthrowing_new_with_reentrant_delete(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_nonthrowing_new_with_reentrant_delete();
+    auto* a = new TrivialNewReentrantDelete;
+    auto* b = new NoexceptCtorReentrantDelete();
+    (void)a;
+    (void)b;
+    return *h;
+}
+
+SAFECPP_NO_REENTER void good_no_reenter_nonthrowing_new_with_reentrant_delete() {
+    helper_nonthrowing_new_with_reentrant_delete();
+    auto* a = new TrivialNewReentrantDelete;
+    auto* b = new NoexceptCtorReentrantDelete();
+    (void)a;
+    (void)b;
+}
+
+char bad_direct_throwing_arg_new_with_reentrant_delete(ConnSlot& conn) {
+    const char* h = conn.header();
+    auto* a = new TrivialNewReentrantDelete{may_throw_init_arg()};
+    (void)a;
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_throwing_arg_new_with_reentrant_delete(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_throwing_arg_new_with_reentrant_delete();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
 }  // namespace reentrant_cases

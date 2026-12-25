@@ -7310,8 +7310,12 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         if (const auto* set = param->getAttr<SetTypestateAttr>()) {
             if (set->getNewState() == SetTypestateAttr::Consumed) return true;
         }
-        return is_tracked_lease_type(param->getType()) &&
-               (param->getType()->isRValueReferenceType() || !param->getType()->isReferenceType());
+        return (is_tracked_lease_type(param->getType()) &&
+                (param->getType()->isRValueReferenceType() ||
+                 !param->getType()->isReferenceType())) ||
+               (is_stable_lease_type(param->getType()) && !param->getType()->isPointerType() &&
+                (param->getType()->isRValueReferenceType() ||
+                 !param->getType()->isReferenceType()));
     }
 
     static const Expr* unwrap_consuming_arg(const Expr* expr) {
@@ -7323,7 +7327,9 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 continue;
             }
             if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
-                if (ctor->getNumArgs() == 1 && is_tracked_lease_type(ctor->getType())) {
+                if (ctor->getNumArgs() == 1 &&
+                    (is_tracked_lease_type(ctor->getType()) ||
+                     is_stable_lease_type(ctor->getType()))) {
                     expr = ctor->getArg(0);
                     continue;
                 }
@@ -7561,6 +7567,9 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             } else if (raw_arg && has_invalidation_attr(param) &&
                        is_tracked_conn_type(raw_arg->getType())) {
                 invalidate_conns_from_expr(raw_arg, state);
+            }
+            if (raw_arg && is_stable_lease_type(raw_arg->getType())) {
+                erase_stable_lease_pins(raw_arg, state);
             }
         }
     }
@@ -8293,11 +8302,15 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 else
                     invalidate_owners_from_expr(receiver, state, call, inv_region);
             } else if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(call);
-                       ocall && ocall->getOperator() == OO_Equal && ocall->getNumArgs() >= 1 &&
-                       is_tracked_owner_type(ocall->getArg(0)->getType())) {
-                // Preserve the legacy owner-assignment behavior when the
-                // assignment itself has no invalidation contract.
-                invalidate_owners_from_expr(ocall->getArg(0), state, ocall);
+                       ocall && ocall->getOperator() == OO_Equal && ocall->getNumArgs() >= 1) {
+                if (is_tracked_owner_type(ocall->getArg(0)->getType())) {
+                    // Preserve the legacy owner-assignment behavior when the
+                    // assignment itself has no invalidation contract.
+                    invalidate_owners_from_expr(ocall->getArg(0), state, ocall);
+                }
+                if (is_stable_lease_type(ocall->getArg(0)->getType())) {
+                    erase_stable_lease_pins(ocall->getArg(0), state);
+                }
             }
             if (callee) {
                 const llvm::ArrayRef<const Expr*> args(call->getArgs(), call->getNumArgs());
@@ -8312,12 +8325,56 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             for (const Expr* arg : ctor_expr->arguments())
                 eval_expr(arg, state, report_diagnostics, cfg_stmts, unevaluated_stmts);
             if (const CXXConstructorDecl* ctor = ctor_expr->getConstructor()) {
+                const VarDecl* move_dst = nullptr;
+                std::set<OwnerKey> moved_owners;
+                std::set<ConnKey> moved_conns;
+                if (ctor->isMoveConstructor() && ctor_expr->getNumArgs() == 1 &&
+                    is_stable_lease_type(ctor_expr->getType())) {
+                    DynTypedNode cur = DynTypedNode::create(*ctor_expr);
+                    for (unsigned step = 0; step < 4; ++step) {
+                        const auto parents = context.getParents(cur);
+                        if (parents.size() != 1) break;
+                        const DynTypedNode& parent = parents[0];
+                        if (const auto* var = parent.get<VarDecl>()) {
+                            if (!var->getType()->isReferenceType() &&
+                                !var->getType()->isPointerType())
+                                move_dst = var;
+                            break;
+                        }
+                        if (parent.get<ExprWithCleanups>() || parent.get<CXXBindTemporaryExpr>() ||
+                            parent.get<MaterializeTemporaryExpr>()) {
+                            cur = parent;
+                            continue;
+                        }
+                        break;
+                    }
+                    if (move_dst) {
+                        const Expr* src = unwrap_consuming_arg(ctor_expr->getArg(0));
+                        for (const ConnKey& ck : derive_record_bases_from_expr(src, state)) {
+                            if (!ck.root || ck.owner.valid) continue;
+                            if (auto it = state.stable_leases.find(ck.root);
+                                it != state.stable_leases.end())
+                                moved_owners.insert(it->second.begin(), it->second.end());
+                            if (auto it = state.stable_conn_leases.find(ck.root);
+                                it != state.stable_conn_leases.end())
+                                moved_conns.insert(it->second.begin(), it->second.end());
+                        }
+                    }
+                }
                 invalidate_consumed_args(
                     ctor,
                     llvm::ArrayRef<const Expr*>(ctor_expr->getArgs(), ctor_expr->getNumArgs()),
                     0,
                     state,
                     ctor_expr);
+                if (move_dst) {
+                    if (!moved_owners.empty())
+                        state.stable_leases[move_dst].insert(moved_owners.begin(),
+                                                             moved_owners.end());
+                    if (!moved_conns.empty())
+                        state.stable_conn_leases[move_dst].insert(moved_conns.begin(),
+                                                                  moved_conns.end());
+                }
                 apply_reentrant_ctor(ctor_expr, state, report_diagnostics);
             }
             return;

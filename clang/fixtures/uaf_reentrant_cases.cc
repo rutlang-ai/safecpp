@@ -1517,4 +1517,121 @@ SAFECPP_NO_REENTER void bad_no_reenter_unwind_body() {
     }
 }
 
+void inspect_pin_const_ref(const ConnPin&);
+void touch_pin_ref(ConnPin&);
+void inspect_pin_ptr(ConnPin*);
+void drop_pin_ref(ConnPin& pin SAFECPP_INVALIDATES) { pin.release(); }
+void drop_pin_ptr(ConnPin* pin SAFECPP_INVALIDATES) { pin->release(); }
+void drop_pin_rv(ConnPin&& pin SAFECPP_INVALIDATES) { pin.release(); }
+void take_pin_val(ConnPin pin) { pin.release(); }
+void drop_pin_and_pump(ConnPin& pin SAFECPP_INVALIDATES) {
+    pin.release();
+    dispatch_conn_events();
+}
+
+char good_non_consuming_pin_calls(ConnSlot& conn1, ConnSlot& conn2) {
+    ConnPin pin1(conn1);
+    ConnPin pin2(conn2);
+    const char* h1 = conn1.header();
+    inspect_pin_const_ref(pin1);
+    touch_pin_ref(pin1);
+    inspect_pin_ptr(&pin1);
+    drop_pin_ref(pin2);
+    dispatch_conn_events();
+    return *h1;
+}
+
+char good_moved_pin_still_live(ConnSlot& conn) {
+    ConnPin pin(conn);
+    ConnPin moved(static_cast<ConnPin&&>(pin));
+    (void)moved;
+    const char* h = conn.header();
+    dispatch_conn_events();
+    return *h;
+}
+
+char bad_drop_pin_ref(ConnSlot& conn) {
+    ConnPin pin(conn);
+    const char* h = conn.header();
+    drop_pin_ref(pin);
+    dispatch_conn_events();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_drop_pin_ref_alias(ConnSlot& conn) {
+    ConnPin pin(conn);
+    auto& alias = pin;
+    const char* h = conn.header();
+    drop_pin_ref(alias);
+    dispatch_conn_events();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_drop_pin_deref_ptr(ConnSlot& conn) {
+    ConnPin pin(conn);
+    ConnPin* p = &pin;
+    const char* h = conn.header();
+    drop_pin_ref(*p);
+    dispatch_conn_events();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_drop_pin_ptr(ConnSlot& conn) {
+    ConnPin pin(conn);
+    const char* h = conn.header();
+    drop_pin_ptr(&pin);
+    dispatch_conn_events();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_drop_pin_ptr_alias(ConnSlot& conn) {
+    ConnPin pin(conn);
+    ConnPin* p = &pin;
+    const char* h = conn.header();
+    drop_pin_ptr(p);
+    dispatch_conn_events();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_drop_pin_rv(ConnSlot& conn) {
+    ConnPin pin(conn);
+    const char* h = conn.header();
+    drop_pin_rv(static_cast<ConnPin&&>(pin));
+    dispatch_conn_events();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_take_pin_val(ConnSlot& conn) {
+    ConnPin pin(conn);
+    const char* h = conn.header();
+    take_pin_val(static_cast<ConnPin&&>(pin));
+    dispatch_conn_events();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_drop_pin_and_pump(ConnSlot& conn) {
+    ConnPin pin(conn);
+    const char* h = conn.header();
+    drop_pin_and_pump(pin);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_moved_pin_released(ConnSlot& conn) {
+    ConnPin pin(conn);
+    ConnPin moved(static_cast<ConnPin&&>(pin));
+    const char* h = conn.header();
+    moved.release();
+    dispatch_conn_events();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
 }  // namespace reentrant_cases

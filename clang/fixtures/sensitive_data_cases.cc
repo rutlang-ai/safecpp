@@ -367,4 +367,92 @@ void bad_forwarded_field_out_param(const safecpp::sensitive_value<AuthHeaderTag>
     }
 }
 
+struct SmallStringArray {
+    const char* data[2]{};
+    const char*& operator[](size_t i) { return data[i]; }
+    const char* operator[](size_t i) const { return data[i]; }
+};
+
+struct ArrayFieldBox {
+    const char* values[2]{};
+    SmallStringArray custom{};
+    const char* safe = nullptr;
+};
+
+void good_clean_array_writes(const RequestSecrets& req) {
+    const char* values[2]{};
+    values[0] = req.public_path;
+    log_entry("clean-arr", values[0]);
+
+    ArrayFieldBox box{};
+    box.values[0] = req.bearer_token;
+    log_entry("clean-sibling-after-arr-write", box.safe);
+    box.custom[0] = req.bearer_token;
+    log_entry("clean-sibling-after-custom-write", box.safe);
+}
+
+void bad_array_element_writes(const RequestSecrets& req) {
+    const char* values[2]{};
+    values[0] = req.bearer_token;
+    // Weak update: overwriting another element must not clear taint.
+    values[1] = req.public_path;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("arr-elem", values[0]);
+
+    const char* matrix[2][2]{};
+    matrix[0][1] = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("matrix-elem", matrix[0][1]);
+
+    ArrayFieldBox box{};
+    box.values[0] = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("member-arr-elem", box.values[0]);
+
+    FieldBox boxes[2]{};
+    boxes[0].ptr = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("struct-arr-field", boxes[0].ptr);
+
+    SmallStringArray custom{};
+    custom[0] = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("custom-subscript", custom[0]);
+
+    ArrayFieldBox custom_box{};
+    custom_box.custom[0] = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("member-custom-subscript", custom_box.custom[0]);
+
+    const char* late[2]{};
+    auto fn = [&] {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("lambda-arr-elem", late[0]);
+    };
+    late[0] = req.bearer_token;
+    fn();
+}
+
+void bad_forwarded_array_out_param(const safecpp::sensitive_value<AuthHeaderTag>& auth,
+                                   const safecpp::origin_authority& orig) {
+    const safecpp::u8* values[2]{};
+    struct ForwardArrayBox {
+        const safecpp::u8* values[2]{};
+        const char* safe = "ok";
+    };
+    ForwardArrayBox box{};
+    size_t raw_len = 0;
+    if (auth.try_forward(orig, orig, safecpp::forward_policy::SameOriginOnly, &values[0],
+                         &raw_len) == safecpp::forward_outcome::Forwarded) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("forwarded-arr-elem", values[0]);
+    }
+    if (auth.try_forward(orig, orig, safecpp::forward_policy::SameOriginOnly, &box.values[0],
+                         &raw_len) == safecpp::forward_outcome::Forwarded) {
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("forwarded-member-arr-elem", box.values[0]);
+        log_entry("forwarded-member-arr-safe", box.safe);
+    }
+}
+
 }  // namespace sensitive_cases

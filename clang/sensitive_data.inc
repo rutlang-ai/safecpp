@@ -177,24 +177,85 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         return true;
     }
 
-    static bool address_of_var_or_field(const Expr* expr, const VarDecl*& out_var,
-                                        FieldPath& out_field, bool& is_field) {
+    static bool resolve_write_target(const Expr* expr, FieldPath& out_field,
+                                     const VarDecl*& out_var, bool& is_field, bool& is_weak) {
         out_var = nullptr;
         is_field = false;
+        is_weak = false;
+        if (!expr) return false;
+
+        if (member_path(expr, out_field)) {
+            is_field = true;
+            return true;
+        }
+        if (const auto* var = direct_var(expr)) {
+            out_var = var;
+            return true;
+        }
+
+        // Peel subscripts (and outer dot accesses like `boxes[0].ptr`) to find the
+        // backing local array or member array for a conservative weak update.
+        const Expr* cur = expr->IgnoreParenImpCasts();
+        bool saw_subscript = false;
+        for (unsigned depth = 0; cur && depth < 16; ++depth) {
+            if (const auto* sub = dyn_cast<ArraySubscriptExpr>(cur)) {
+                saw_subscript = true;
+                cur = sub->getBase()->IgnoreParenImpCasts();
+                continue;
+            }
+            if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(cur);
+                op_call && op_call->getOperator() == OO_Subscript && op_call->getNumArgs() >= 1) {
+                saw_subscript = true;
+                cur = op_call->getArg(0)->IgnoreParenImpCasts();
+                continue;
+            }
+            if (const auto* mem = dyn_cast<MemberExpr>(cur); mem && !mem->isArrow()) {
+                if (saw_subscript) {
+                    if (member_path(cur, out_field)) {
+                        is_field = true;
+                        is_weak = true;
+                        return true;
+                    }
+                    if (const auto* var = direct_var(cur)) {
+                        out_var = var;
+                        is_weak = true;
+                        return true;
+                    }
+                }
+                cur = mem->getBase()->IgnoreParenImpCasts();
+                continue;
+            }
+            break;
+        }
+        if (!saw_subscript) return false;
+        if (member_path(cur, out_field)) {
+            is_field = true;
+            is_weak = true;
+            return true;
+        }
+        if (const auto* var = direct_var(cur)) {
+            out_var = var;
+            is_weak = true;
+            return true;
+        }
+        return false;
+    }
+
+    static bool address_of_var_or_field(const Expr* expr, const VarDecl*& out_var,
+                                        FieldPath& out_field, bool& is_field,
+                                        QualType& out_pointee_type) {
+        out_var = nullptr;
+        is_field = false;
+        out_pointee_type = QualType();
         if (!expr) return false;
         expr = expr->IgnoreParenImpCasts();
         const auto* uop = dyn_cast<UnaryOperator>(expr);
         if (!uop || uop->getOpcode() != UO_AddrOf) return false;
         const Expr* sub = uop->getSubExpr();
-        if (member_path(sub, out_field)) {
-            is_field = true;
-            return true;
-        }
-        if (const auto* var = direct_var(sub)) {
-            out_var = var;
-            return true;
-        }
-        return false;
+        bool is_weak = false;
+        if (!resolve_write_target(sub, out_field, out_var, is_field, is_weak)) return false;
+        out_pointee_type = sub->getType().getNonReferenceType().getCanonicalType();
+        return true;
     }
 
     static bool is_field_tainted(const FieldPath& path, const TaintState& tainted) {
@@ -447,17 +508,22 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             report(rhs_expr->getSourceRange(),
                    "unredacted sensitive value assigned to log sink field");
         }
-        if (FieldPath path; member_path(lhs, path)) {
+        FieldPath path;
+        const VarDecl* var = nullptr;
+        bool is_field = false;
+        bool is_weak = false;
+        if (!resolve_write_target(lhs, path, var, is_field, is_weak)) return;
+        if (is_field) {
             const FieldDecl* leaf = path.second.back();
             if (rhs_sensitive || is_intrinsically_sensitive_decl(leaf)) {
                 state.fields.insert(std::move(path));
-            } else if (is_plain_assign) {
+            } else if (is_plain_assign && !is_weak) {
                 state.erase_field_subtree(path);
             }
-        } else if (const auto* var = direct_var(lhs)) {
+        } else if (var) {
             if (rhs_sensitive || is_intrinsically_sensitive_decl(var)) {
                 state.vars.insert(var);
-            } else if (is_plain_assign) {
+            } else if (is_plain_assign && !is_weak) {
                 state.vars.erase(var);
                 state.erase_all_fields_for(var);
             }
@@ -544,13 +610,15 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                         const VarDecl* out_var = nullptr;
                         FieldPath out_field;
                         bool is_field = false;
-                        if (!address_of_var_or_field(arg, out_var, out_field, is_field)) continue;
+                        QualType pointee_type;
+                        if (!address_of_var_or_field(arg, out_var, out_field, is_field,
+                                                     pointee_type))
+                            continue;
+                        if (pointee_type.isNull() || !pointee_type->isPointerType()) continue;
                         if (is_field) {
-                            const QualType t = out_field.second.back()->getType().getCanonicalType();
-                            if (t->isPointerType()) state.fields.insert(std::move(out_field));
+                            state.fields.insert(std::move(out_field));
                         } else if (out_var) {
-                            const QualType t = out_var->getType().getCanonicalType();
-                            if (t->isPointerType()) state.vars.insert(out_var);
+                            state.vars.insert(out_var);
                         }
                     }
                 }

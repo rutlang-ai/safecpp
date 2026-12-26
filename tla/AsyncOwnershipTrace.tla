@@ -49,7 +49,7 @@ RejectRecycleChecked(proofSlot, proofGen) ==
     /\ UNCHANGED vars
 
 RequestCloseTrace ==
-    IF ~closing THEN RequestClose ELSE CloseIdempotent
+    IF (~closing \/ state = "Submitted") THEN RequestClose ELSE CloseIdempotent
 
 ActionMatches(r) ==
     CASE r.action = "SubmitStart" -> SubmitStart

@@ -286,6 +286,44 @@ void run_backend_contract_suite(Backend& backend, u64 slot_id, const char* trace
         trace.record("ProveQuiescentAndRecycle", slot_id, prev_gen, slot);
     }
     EXPECT(slot.generation() == 4);
+
+    // 5. Close during Submitting leaves Submitted with closing=true; calling request_close()
+    // again must transition Submitted -> CancelRequested before completion and recycle.
+    {
+        auto ticket = slot.try_begin_submit();
+        EXPECT(ticket.is_valid());
+        trace.record("SubmitStart", 0, 0, slot);
+        EXPECT(slot.state() == async_state::Submitting);
+        slot.request_close();
+        trace.record("RequestClose", 0, 0, slot);
+        EXPECT(slot.is_closing());
+        EXPECT(slot.state() == async_state::Submitting);
+        EXPECT(slot.on_submit_ok(static_cast<submission_ticket&&>(ticket)));
+        trace.record("SubmitSucceed", 0, 0, slot);
+        EXPECT(slot.is_closing());
+        EXPECT(slot.state() == async_state::Submitted);
+        // Repeated close on an already-closing Submitted slot requests cancellation.
+        slot.request_close();
+        trace.record("RequestClose", 0, 0, slot);
+        EXPECT(slot.is_closing());
+        EXPECT(slot.state() == async_state::CancelRequested);
+        EXPECT(slot.is_in_flight());
+        {
+            auto p = slot.try_prove_quiescent();
+            EXPECT(!p.is_valid());
+            trace.record("RejectRecycle", slot.slot_id(), slot.generation(), slot);
+        }
+        const u64 prev_gen = slot.generation();
+        EXPECT(slot.on_terminal_completion(completion_evidence(slot_id, prev_gen, -125, true)));
+        trace.record("DeliverCompletion", slot_id, prev_gen, slot);
+        auto p = slot.try_prove_quiescent();
+        EXPECT(p.is_valid());
+        EXPECT(slot.try_recycle(static_cast<quiescent_proof&&>(p)));
+        trace.record("ProveQuiescentAndRecycle", slot_id, prev_gen, slot);
+        EXPECT(slot.state() == async_state::Idle);
+        EXPECT(slot.generation() == 5);
+        EXPECT(!slot.is_closing());
+    }
 }
 
 void test_cross_slot_proof_rejected(const char* trace_path) {

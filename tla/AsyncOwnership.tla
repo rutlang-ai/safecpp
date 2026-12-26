@@ -104,7 +104,7 @@ ReleaseUser ==
     /\ UNCHANGED <<state, gen, in_flight, closing, completed_gen, recycled_unsafe>>
 
 RequestClose ==
-    /\ ~closing
+    /\ (~closing \/ state = "Submitted")
     /\ closing' = TRUE
     /\ state' = IF state = "Submitted" THEN "CancelRequested" ELSE state
     /\ UNCHANGED <<gen, in_flight, active_users, completed_gen, recycled_unsafe>>

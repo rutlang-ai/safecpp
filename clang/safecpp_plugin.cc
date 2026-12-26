@@ -6727,7 +6727,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         return array_type_may_have_multiple_elements(loop->getType(), ctx);
     }
 
-    static bool stmt_may_throw(const Stmt* stmt, ASTContext& ctx, unsigned depth = 0) {
+    static bool stmt_may_throw(const Stmt* stmt, ASTContext& ctx, unsigned depth = 0,
+                               bool is_ctor_function_try = false) {
         if (!stmt) return false;
         if (depth > 32) return true;
         if (const auto* expr = dyn_cast<Expr>(stmt))
@@ -6740,9 +6741,27 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 if (!handler->getExceptionDecl()) has_catch_all = true;
                 if (stmt_may_throw(handler->getHandlerBlock(), ctx, depth + 1)) return true;
             }
-            if (!has_catch_all && stmt_may_throw(try_stmt->getTryBlock(), ctx, depth + 1))
+            if ((is_ctor_function_try || !has_catch_all) &&
+                stmt_may_throw(try_stmt->getTryBlock(), ctx, depth + 1))
                 return true;
             return false;
+        }
+        if (const auto* if_stmt = dyn_cast<IfStmt>(stmt)) {
+            if (if_stmt->isConsteval()) {
+                const Stmt* runtime_branch =
+                    if_stmt->isNonNegatedConsteval() ? if_stmt->getElse() : if_stmt->getThen();
+                return runtime_branch && stmt_may_throw(runtime_branch, ctx, depth + 1);
+            }
+            if (if_stmt->isConstexpr()) {
+                if (auto selected = if_stmt->getNondiscardedCase(ctx)) {
+                    if (if_stmt->getInit() && stmt_may_throw(if_stmt->getInit(), ctx, depth + 1))
+                        return true;
+                    if (if_stmt->getConditionVariableDeclStmt() &&
+                        stmt_may_throw(if_stmt->getConditionVariableDeclStmt(), ctx, depth + 1))
+                        return true;
+                    return *selected && stmt_may_throw(*selected, ctx, depth + 1);
+                }
+            }
         }
         if (const auto* decl_stmt = dyn_cast<DeclStmt>(stmt)) {
             for (const Decl* d : decl_stmt->decls()) {
@@ -7066,7 +7085,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 }
                 if (context.getLangOpts().CXXExceptions) {
                     bool later_may_throw =
-                        def->getBody() && stmt_may_throw(def->getBody(), context);
+                        def->getBody() &&
+                        stmt_may_throw(def->getBody(), context, 0, /*is_ctor_function_try=*/true);
                     llvm::SmallVector<const CXXCtorInitializer*, 8> inits(ctor->inits().begin(),
                                                                          ctor->inits().end());
                     for (auto it = inits.rbegin(); it != inits.rend(); ++it) {

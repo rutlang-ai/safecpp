@@ -2107,4 +2107,210 @@ char good_helper_ctor_caught_local_throwing_dtor(ConnSlot& conn) {
     return *h;
 }
 
+struct CtorFuncTryThrow {
+    UnwindGuard g;
+    CtorFuncTryThrow() try : g() {
+        throw 1;
+    } catch (...) {
+    }
+};
+
+struct CtorFuncTryNestedCatch {
+    UnwindGuard g;
+    CtorFuncTryNestedCatch() try : g() {
+        try {
+            throw 1;
+        } catch (...) {
+        }
+    } catch (...) {
+    }
+};
+
+struct CtorFuncTryDiscardedThrow {
+    UnwindGuard g;
+    CtorFuncTryDiscardedThrow() try : g() {
+        if constexpr (false) {
+            throw 1;
+        }
+    } catch (...) {
+    }
+};
+
+struct CtorIfConstexprFalseThrow {
+    UnwindGuard g;
+    CtorIfConstexprFalseThrow() : g() {
+        if constexpr (false) {
+            throw 1;
+        }
+    }
+};
+
+struct CtorIfConstexprTrueElseThrow {
+    UnwindGuard g;
+    CtorIfConstexprTrueElseThrow() : g() {
+        if constexpr (true) {
+        } else {
+            throw 1;
+        }
+    }
+};
+
+struct CtorIfConstevalThrow {
+    UnwindGuard g;
+    CtorIfConstevalThrow() : g() {
+        if consteval {
+            throw 1;
+        }
+    }
+};
+
+struct CtorIfConstexprTrueThrow {
+    UnwindGuard g;
+    CtorIfConstexprTrueThrow() : g() {
+        if constexpr (true) {
+            throw 1;
+        }
+    }
+};
+
+struct CtorIfConstexprFalseElseThrow {
+    UnwindGuard g;
+    CtorIfConstexprFalseElseThrow() : g() {
+        if constexpr (false) {
+        } else {
+            throw 1;
+        }
+    }
+};
+
+struct CtorIfConstexprInitThrow {
+    UnwindGuard g;
+    CtorIfConstexprInitThrow() : g() {
+        if constexpr (int x = may_throw_init_arg(); false) {
+            (void)x;
+        }
+    }
+};
+
+void helper_ctor_func_try_throw() {
+    try {
+        (void)new CtorFuncTryThrow;
+    } catch (...) {
+    }
+}
+
+void helper_ctor_func_try_nested_catch() {
+    auto* a = new CtorFuncTryNestedCatch;
+    (void)a;
+}
+
+void helper_ctor_func_try_discarded_throw() {
+    auto* a = new CtorFuncTryDiscardedThrow;
+    (void)a;
+}
+
+void helper_ctor_if_constexpr_false_throw() {
+    auto* a = new CtorIfConstexprFalseThrow;
+    (void)a;
+}
+
+void helper_ctor_if_constexpr_true_else_throw() {
+    auto* a = new CtorIfConstexprTrueElseThrow;
+    (void)a;
+}
+
+void helper_ctor_if_consteval_throw() {
+    auto* a = new CtorIfConstevalThrow;
+    (void)a;
+}
+
+void helper_ctor_if_constexpr_true_throw() {
+    try {
+        (void)new CtorIfConstexprTrueThrow;
+    } catch (...) {
+    }
+}
+
+void helper_ctor_if_constexpr_false_else_throw() {
+    try {
+        (void)new CtorIfConstexprFalseElseThrow;
+    } catch (...) {
+    }
+}
+
+void helper_ctor_if_constexpr_init_throw() {
+    try {
+        (void)new CtorIfConstexprInitThrow;
+    } catch (...) {
+    }
+}
+
+char bad_helper_ctor_func_try_throw(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_ctor_func_try_throw();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_ctor_func_try_throw() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    helper_ctor_func_try_throw();
+}
+
+char good_helper_ctor_func_try_nested_catch(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_ctor_func_try_nested_catch();
+    return *h;
+}
+
+SAFECPP_NO_REENTER void good_no_reenter_ctor_func_try_nested_catch() {
+    helper_ctor_func_try_nested_catch();
+}
+
+char good_helper_ctor_func_try_discarded_throw(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_ctor_func_try_discarded_throw();
+    return *h;
+}
+
+char good_helper_ctor_discarded_throws(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_ctor_if_constexpr_false_throw();
+    helper_ctor_if_constexpr_true_else_throw();
+    helper_ctor_if_consteval_throw();
+    return *h;
+}
+
+SAFECPP_NO_REENTER void good_no_reenter_ctor_discarded_throws() {
+    helper_ctor_if_constexpr_false_throw();
+    helper_ctor_if_constexpr_true_else_throw();
+    helper_ctor_if_consteval_throw();
+}
+
+char bad_helper_ctor_if_constexpr_true_throw(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_ctor_if_constexpr_true_throw();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_ctor_if_constexpr_false_else_throw(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_ctor_if_constexpr_false_else_throw();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_ctor_if_constexpr_init_throw(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_ctor_if_constexpr_init_throw();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_ctor_if_constexpr_true_throw() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    helper_ctor_if_constexpr_true_throw();
+}
+
 }  // namespace reentrant_cases

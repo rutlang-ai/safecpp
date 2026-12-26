@@ -528,6 +528,31 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         return false;
     }
 
+    static void collect_format_string_literals(const Expr* expr,
+                                               std::vector<const StringLiteral*>& out,
+                                               unsigned depth = 0) {
+        if (!expr || depth > 16) return;
+        expr = expr->IgnoreParenImpCasts();
+        if (const auto* lit = dyn_cast<StringLiteral>(expr)) {
+            out.push_back(lit);
+            return;
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            collect_format_string_literals(cond->getTrueExpr(), out, depth + 1);
+            collect_format_string_literals(cond->getFalseExpr(), out, depth + 1);
+            return;
+        }
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* v = dyn_cast<VarDecl>(ref->getDecl());
+                v && v->hasInit() &&
+                (v->isConstexpr() ||
+                 (v->getType().isConstQualified() &&
+                  (v->getType()->isConstantArrayType() || v->getType()->isPointerType())))) {
+                collect_format_string_literals(v->getInit(), out, depth + 1);
+            }
+        }
+    }
+
     // Parse printf-style format string and return indices (0-based among varargs)
     // of unbounded `%s` specifiers (excluding `%.Ns` and `%.*s`).
     static std::vector<unsigned> unbounded_percent_s_varargs(llvm::StringRef fmt) {
@@ -914,19 +939,55 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                        "unbounded C-string function '" + name.str() +
                            "' risks buffer overflow; use bounded_cstring_writer or snprintf");
             }
-            if ((name == "sprintf" || name == "__builtin_sprintf" || name == "vsprintf" ||
-                 name == "__builtin_vsprintf") &&
-                call->getNumArgs() >= 2 && diagnose) {
-                if (!is_string_literal_expr(call->getArg(1)))
-                    report(call->getArg(1)->getSourceRange(),
-                           "non-literal format string passed to '" + name.str() + "'");
+            if (diagnose) {
+                if (name == "sprintf" || name == "__builtin_sprintf" || name == "vsprintf" ||
+                    name == "__builtin_vsprintf") {
+                    if (call->getNumArgs() >= 2 && !is_string_literal_expr(call->getArg(1)))
+                        report(call->getArg(1)->getSourceRange(),
+                               "non-literal format string passed to '" + name.str() + "'");
+                } else if (name == "__builtin___sprintf_chk" ||
+                           name == "__builtin___vsprintf_chk") {
+                    if (call->getNumArgs() >= 4 && !is_string_literal_expr(call->getArg(3)))
+                        report(call->getArg(3)->getSourceRange(),
+                               "non-literal format string passed to '" + name.str() + "'");
+                }
             }
             return;
         }
 
+        auto check_format_call = [&](unsigned fmt_idx, bool is_va_list) {
+            if (!diagnose || call->getNumArgs() <= fmt_idx) return;
+            const Expr* fmt_arg = call->getArg(fmt_idx);
+            if (!is_string_literal_expr(fmt_arg)) {
+                report(fmt_arg->getSourceRange(),
+                       "non-literal format string passed to '" + name.str() + "'");
+                return;
+            }
+            if (is_va_list) return;
+            std::vector<const StringLiteral*> lits;
+            collect_format_string_literals(fmt_arg, lits);
+            std::set<unsigned> checked_positions;
+            for (const StringLiteral* lit : lits) {
+                for (unsigned idx : unbounded_percent_s_varargs(lit->getString())) {
+                    const unsigned arg_pos = fmt_idx + 1 + idx;
+                    if (!checked_positions.insert(arg_pos).second) continue;
+                    if (arg_pos < call->getNumArgs() &&
+                        !expr_is_proven_nul(call->getArg(arg_pos), state, enclosing_fn)) {
+                        const std::string why =
+                            describe_unproven_nul(call->getArg(arg_pos), state, enclosing_fn);
+                        report(call->getArg(arg_pos)->getSourceRange(),
+                               why + " passed to unbounded '%s' in '" + name.str() +
+                                   "'; use '%.*s', c_string_view, or SAFECPP_NUL_TERMINATED");
+                    }
+                }
+            }
+        };
+
         const bool is_vsnprintf =
             (name == "vsnprintf" || name == "__builtin_vsnprintf" ||
              name == "__builtin___vsnprintf_chk");
+        const bool is_snprintf_chk =
+            (name == "__builtin___snprintf_chk" || name == "__builtin___vsnprintf_chk");
         const bool is_snprintf =
             (is_vsnprintf || name == "snprintf" || name == "__builtin_snprintf" ||
              name == "__builtin___snprintf_chk");
@@ -937,9 +998,11 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         const bool is_strncat =
             (name == "strncat" || name == "__builtin_strncat" ||
              name == "__builtin___strncat_chk");
-        const bool is_strl = (name == "strlcpy" || name == "strlcat");
+        const bool is_strlcpy = (name == "strlcpy");
+        const bool is_strlcat = (name == "strlcat");
 
-        if (is_snprintf && call->getNumArgs() >= 3) {
+        const unsigned snprintf_fmt_idx = is_snprintf_chk ? 4u : 2u;
+        if (is_snprintf && call->getNumArgs() > snprintf_fmt_idx) {
             if (diagnose) {
                 if (const auto* pd = direct_pointer_decl(call->getArg(0));
                     pd && is_sizeof_of_decl(call->getArg(1), pd)) {
@@ -947,27 +1010,7 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                            "sizeof pointer passed as buffer capacity to '" + name.str() +
                                "'; pass the buffer length instead");
                 }
-                const Expr* fmt_arg = call->getArg(2);
-                if (!is_string_literal_expr(fmt_arg)) {
-                    report(fmt_arg->getSourceRange(),
-                           "non-literal format string passed to '" + name.str() + "'");
-                } else if (!is_vsnprintf) {
-                    if (const auto* lit =
-                            dyn_cast<StringLiteral>(fmt_arg->IgnoreParenImpCasts())) {
-                        for (unsigned idx : unbounded_percent_s_varargs(lit->getString())) {
-                            const unsigned arg_pos = 3 + idx;
-                            if (arg_pos < call->getNumArgs() &&
-                                !expr_is_proven_nul(call->getArg(arg_pos), state, enclosing_fn)) {
-                                const std::string why = describe_unproven_nul(
-                                    call->getArg(arg_pos), state, enclosing_fn);
-                                report(call->getArg(arg_pos)->getSourceRange(),
-                                       why + " passed to unbounded '%s' in '" + name.str() +
-                                           "'; use '%.*s', c_string_view, or "
-                                           "SAFECPP_NUL_TERMINATED");
-                            }
-                        }
-                    }
-                }
+                check_format_call(snprintf_fmt_idx, is_vsnprintf);
             }
             // snprintf NUL-terminates direct destination buffer only when n is statically > 0.
             uint64_t nval = 0;
@@ -1036,7 +1079,7 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
             return;
         }
 
-        if (is_strl && call->getNumArgs() >= 3) {
+        if ((is_strlcpy || is_strlcat) && call->getNumArgs() >= 3) {
             if (diagnose) {
                 if (const auto* pd = direct_pointer_decl(call->getArg(0));
                     pd && is_sizeof_of_decl(call->getArg(2), pd)) {
@@ -1051,14 +1094,26 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                            why + " passed to '" + name.str() + "'");
                 }
             }
-            uint64_t nval = 0;
-            if (eval_u64(call->getArg(2), nval) && nval > 0) {
-                if (const VarDecl* dv = direct_local_var(call->getArg(0), enclosing_fn)) {
-                    uint64_t cap = 0;
-                    if (is_char_array_var(dv, cap)) {
-                        state.proven_nul.insert(dv);
-                        state.proven_nul_tail.erase(dv);
+            if (is_strlcpy) {
+                uint64_t nval = 0;
+                if (eval_u64(call->getArg(2), nval) && nval > 0) {
+                    if (const VarDecl* dv = direct_local_var(call->getArg(0), enclosing_fn)) {
+                        uint64_t cap = 0;
+                        if (is_char_array_var(dv, cap)) {
+                            state.proven_nul.insert(dv);
+                            state.proven_nul_tail.erase(dv);
+                        }
                     }
+                }
+            } else {
+                // strlcat does not NUL-terminate when no terminator exists within size;
+                // preserve an existing proof, and conservatively clear proven_nul_tail
+                // unless size is statically 0.
+                uint64_t nval = 0;
+                if (!(eval_u64(call->getArg(2), nval) && nval == 0)) {
+                    std::set<const VarDecl*> touched;
+                    collect_aliased_char_arrays(call->getArg(0), state, enclosing_fn, touched);
+                    for (const VarDecl* arr : touched) state.proven_nul_tail.erase(arr);
                 }
             }
             return;
@@ -1083,29 +1138,7 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
             is_va_list_fmt = true;
         }
         if (fmt_idx >= 0 && call->getNumArgs() > static_cast<unsigned>(fmt_idx)) {
-            if (diagnose) {
-                const Expr* fmt_arg = call->getArg(static_cast<unsigned>(fmt_idx));
-                if (!is_string_literal_expr(fmt_arg)) {
-                    report(fmt_arg->getSourceRange(),
-                           "non-literal format string passed to '" + name.str() + "'");
-                } else if (!is_va_list_fmt) {
-                    if (const auto* lit =
-                            dyn_cast<StringLiteral>(fmt_arg->IgnoreParenImpCasts())) {
-                        for (unsigned idx : unbounded_percent_s_varargs(lit->getString())) {
-                            const unsigned arg_pos = static_cast<unsigned>(fmt_idx) + 1 + idx;
-                            if (arg_pos < call->getNumArgs() &&
-                                !expr_is_proven_nul(call->getArg(arg_pos), state, enclosing_fn)) {
-                                const std::string why = describe_unproven_nul(
-                                    call->getArg(arg_pos), state, enclosing_fn);
-                                report(call->getArg(arg_pos)->getSourceRange(),
-                                       why + " passed to unbounded '%s' in '" + name.str() +
-                                           "'; use '%.*s', c_string_view, or "
-                                           "SAFECPP_NUL_TERMINATED");
-                            }
-                        }
-                    }
-                }
-            }
+            check_format_call(static_cast<unsigned>(fmt_idx), is_va_list_fmt);
             return;
         }
 

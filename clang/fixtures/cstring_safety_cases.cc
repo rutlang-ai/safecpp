@@ -15,6 +15,8 @@ char* strcpy(char*, const char*);
 char* strcat(char*, const char*);
 char* strncpy(char*, const char*, size_t);
 char* strncat(char*, const char*, size_t);
+size_t strlcpy(char*, const char*, size_t);
+size_t strlcat(char*, const char*, size_t);
 int sprintf(char*, const char*, ...);
 int snprintf(char*, size_t, const char*, ...);
 int vsnprintf(char*, size_t, const char*, __builtin_va_list);
@@ -360,6 +362,68 @@ void bad_va_list_format_and_capacity(char* dst, FILE* stream, int fd, int prio,
     // expected-warning@+1 {{[cstring] unchecked accumulation of 'vsnprintf' return value can overflow on truncation or negative error}}
     pos += static_cast<size_t>(vsnprintf(buf + pos, sizeof(buf) - pos, "%s", args));
     (void)pos;
+}
+
+// --- 6. Named/conditional format expressions, strlcpy/strlcat, and fortified *_chk layout ---
+
+void bad_resolved_format_expressions(bool flag, const char* raw) {
+    char buf[32]{};
+    constexpr char fmt[] = "%s";
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to unbounded '%s' in 'printf'}}
+    (void)printf(fmt, raw);
+    const char* const pfmt = "%s";
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to unbounded '%s' in 'snprintf'}}
+    (void)snprintf(buf, sizeof(buf), pfmt, raw);
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to unbounded '%s' in 'printf'}}
+    (void)printf(flag ? "%s" : "%.4s", raw);
+}
+
+void good_resolved_format_expressions(bool flag, safecpp::c_string_view sv) {
+    char buf[32]{};
+    constexpr char fmt[] = "%s";
+    (void)printf(fmt, sv.c_str());
+    const char* const pfmt = "%s";
+    (void)snprintf(buf, sizeof(buf), pfmt, "ok");
+    (void)printf(flag ? "%s" : "%.4s", "ok");
+}
+
+size_t bad_strlcat_does_not_prove_unterminated() {
+    char unterminated[8];
+    (void)strlcat(unterminated, "x", sizeof(unterminated));
+    // expected-warning@+1 {{[cstring] buffer 'unterminated' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(unterminated);
+}
+
+size_t good_strlcat_preserves_and_strlcpy_establishes() {
+    char terminated[8] = "hi";
+    (void)strlcat(terminated, "x", sizeof(terminated));
+    char fresh[8];
+    (void)strlcpy(fresh, "x", sizeof(fresh));
+    return strlen(terminated) + strlen(fresh);
+}
+
+size_t good_fortified_snprintf_chk(__builtin_va_list args, safecpp::c_string_view sv) {
+    char buf[32];
+    char vbuf[32];
+    (void)__builtin___snprintf_chk(buf, sizeof(buf), 0, sizeof(buf), "%s", sv.c_str());
+    (void)__builtin___vsnprintf_chk(vbuf, sizeof(vbuf), 0, sizeof(vbuf), "%s", args);
+    return strlen(buf) + strlen(vbuf);
+}
+
+void bad_fortified_snprintf_chk(const char* raw, const char* user_fmt, __builtin_va_list args) {
+    char buf[32]{};
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to unbounded '%s' in '__builtin___snprintf_chk'}}
+    (void)__builtin___snprintf_chk(buf, sizeof(buf), 0, sizeof(buf), "%s", raw);
+    // expected-warning@+1 {{[cstring] non-literal format string passed to '__builtin___snprintf_chk'}}
+    (void)__builtin___snprintf_chk(buf, sizeof(buf), 0, sizeof(buf), user_fmt, "ok");
+    // expected-warning@+1 {{[cstring] non-literal format string passed to '__builtin___vsnprintf_chk'}}
+    (void)__builtin___vsnprintf_chk(buf, sizeof(buf), 0, sizeof(buf), user_fmt, args);
+    // expected-warning@+2 {{[cstring] unbounded C-string function '__builtin___sprintf_chk' risks buffer overflow}}
+    // expected-warning@+1 {{[cstring] non-literal format string passed to '__builtin___sprintf_chk'}}
+    (void)__builtin___sprintf_chk(buf, 0, sizeof(buf), user_fmt, "ok");
+    // expected-warning@+2 {{[cstring] unbounded C-string function '__builtin___vsprintf_chk' risks buffer overflow}}
+    // expected-warning@+1 {{[cstring] non-literal format string passed to '__builtin___vsprintf_chk'}}
+    (void)__builtin___vsprintf_chk(buf, 0, sizeof(buf), user_fmt, args);
 }
 
 }  // namespace cstring_cases

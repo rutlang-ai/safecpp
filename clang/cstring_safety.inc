@@ -427,9 +427,14 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         if (const Expr* addr = addr_of_operand(inner)) {
             if (const auto* ref = dyn_cast<DeclRefExpr>(addr->IgnoreParenImpCasts())) {
                 if (const auto* v = dyn_cast<VarDecl>(ref->getDecl());
-                    v && (!fn || v->getDeclContext() == fn) && v->hasLocalStorage() &&
-                    (v->getType()->isPointerType() || v->getType()->isIntegerType())) {
-                    out.insert(v);
+                    v && (!fn || v->getDeclContext() == fn) && v->hasLocalStorage()) {
+                    if (v->getType()->isPointerType() || v->getType()->isIntegerType()) {
+                        out.insert(v);
+                    } else if (v->getType()->isReferenceType()) {
+                        auto it = state.ptr_ptr_aliases.find(v);
+                        if (it != state.ptr_ptr_aliases.end())
+                            out.insert(it->second.begin(), it->second.end());
+                    }
                 }
             }
             return;
@@ -442,6 +447,37 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                 }
             }
         }
+    }
+
+    void collect_ref_array_aliases(const Expr* expr, const FlowState& state,
+                                   const FunctionDecl* fn, std::set<const VarDecl*>& out,
+                                   unsigned depth = 0) const {
+        if (!expr || depth > 16) return;
+        expr = expr->IgnoreParenImpCasts();
+        if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr)) {
+            collect_ref_array_aliases(cleanups->getSubExpr(), state, fn, out, depth + 1);
+            return;
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            collect_ref_array_aliases(cond->getTrueExpr(), state, fn, out, depth + 1);
+            collect_ref_array_aliases(cond->getFalseExpr(), state, fn, out, depth + 1);
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+            bin && bin->getOpcode() == BO_Comma) {
+            collect_ref_array_aliases(bin->getRHS(), state, fn, out, depth + 1);
+            return;
+        }
+        if (const auto* sub = dyn_cast<ArraySubscriptExpr>(expr)) {
+            collect_aliased_char_arrays(sub->getBase(), state, fn, out, depth + 1);
+            return;
+        }
+        if (const auto* deref = dyn_cast<UnaryOperator>(expr);
+            deref && deref->getOpcode() == UO_Deref) {
+            collect_aliased_char_arrays(deref->getSubExpr(), state, fn, out, depth + 1);
+            return;
+        }
+        collect_aliased_char_arrays(expr, state, fn, out, depth + 1);
     }
 
     void collect_mutable_ref_targets(const Expr* expr, const FlowState& state,
@@ -1075,10 +1111,401 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         return false;
     }
 
+    static bool stmt_unconditionally_exits(const Stmt* s) {
+        if (!s) return false;
+        if (isa<BreakStmt>(s) || isa<ContinueStmt>(s) || isa<ReturnStmt>(s) || isa<GotoStmt>(s))
+            return true;
+        if (const auto* cs = dyn_cast<CompoundStmt>(s)) {
+            for (const Stmt* child : cs->body()) {
+                if (stmt_unconditionally_exits(child)) return true;
+            }
+            return false;
+        }
+        if (const auto* ifs = dyn_cast<IfStmt>(s)) {
+            return ifs->getElse() && stmt_unconditionally_exits(ifs->getThen()) &&
+                   stmt_unconditionally_exits(ifs->getElse());
+        }
+        return false;
+    }
+
+    static bool normalize_var_cmp(const BinaryOperator* cmp, const VarDecl* var,
+                                  const CStringSafetyVisitor& owner, BinaryOperatorKind& op_out,
+                                  uint64_t& k_out) {
+        if (!cmp || !cmp->isComparisonOp()) return false;
+        const Expr* lhs = cmp->getLHS()->IgnoreParenImpCasts();
+        const Expr* rhs = cmp->getRHS()->IgnoreParenImpCasts();
+        const auto* lref = dyn_cast<DeclRefExpr>(lhs);
+        const auto* rref = dyn_cast<DeclRefExpr>(rhs);
+        if (lref && lref->getDecl() == var && owner.eval_u64(rhs, k_out)) {
+            op_out = cmp->getOpcode();
+            return true;
+        }
+        if (rref && rref->getDecl() == var && owner.eval_u64(lhs, k_out)) {
+            BinaryOperatorKind op = cmp->getOpcode();
+            if (op == BO_LT)
+                op = BO_GT;
+            else if (op == BO_LE)
+                op = BO_GE;
+            else if (op == BO_GT)
+                op = BO_LT;
+            else if (op == BO_GE)
+                op = BO_LE;
+            op_out = op;
+            return true;
+        }
+        return false;
+    }
+
+    void tighten_upper_bound_if_true(const Expr* cond, const VarDecl* var, uint64_t ub,
+                                     uint64_t& new_ub, bool& dead) const {
+        new_ub = ub;
+        dead = false;
+        if (!cond) return;
+        cond = cond->IgnoreParenImpCasts();
+        if (const auto* uop = dyn_cast<UnaryOperator>(cond); uop && uop->getOpcode() == UO_LNot) {
+            tighten_upper_bound_if_false(uop->getSubExpr(), var, ub, new_ub, dead);
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(cond)) {
+            if (bin->getOpcode() == BO_LAnd) {
+                uint64_t mid_ub = ub;
+                bool mid_dead = false;
+                tighten_upper_bound_if_true(bin->getLHS(), var, ub, mid_ub, mid_dead);
+                if (mid_dead) {
+                    dead = true;
+                    return;
+                }
+                tighten_upper_bound_if_true(bin->getRHS(), var, mid_ub, new_ub, dead);
+                return;
+            }
+            if (bin->getOpcode() == BO_LOr) {
+                uint64_t u1 = ub;
+                uint64_t u2 = ub;
+                bool d1 = false;
+                bool d2 = false;
+                tighten_upper_bound_if_true(bin->getLHS(), var, ub, u1, d1);
+                tighten_upper_bound_if_true(bin->getRHS(), var, ub, u2, d2);
+                if (d1 && d2) {
+                    dead = true;
+                } else if (d1) {
+                    new_ub = u2;
+                } else if (d2) {
+                    new_ub = u1;
+                } else {
+                    new_ub = u1 > u2 ? u1 : u2;
+                }
+                return;
+            }
+            BinaryOperatorKind op = BO_EQ;
+            uint64_t k = 0;
+            if (normalize_var_cmp(bin, var, *this, op, k)) {
+                if (op == BO_LT) {
+                    if (k == 0)
+                        dead = true;
+                    else if (k - 1 < ub)
+                        new_ub = k - 1;
+                } else if (op == BO_LE) {
+                    if (k < ub) new_ub = k;
+                } else if (op == BO_EQ) {
+                    if (k > ub)
+                        dead = true;
+                    else if (k < ub)
+                        new_ub = k;
+                } else if (op == BO_NE) {
+                    if (k == ub) {
+                        if (ub == 0)
+                            dead = true;
+                        else
+                            new_ub = ub - 1;
+                    }
+                } else if (op == BO_GT) {
+                    if (k >= ub) dead = true;
+                } else if (op == BO_GE) {
+                    if (k > ub) dead = true;
+                }
+            }
+        }
+    }
+
+    void tighten_upper_bound_if_false(const Expr* cond, const VarDecl* var, uint64_t ub,
+                                      uint64_t& new_ub, bool& dead) const {
+        new_ub = ub;
+        dead = false;
+        if (!cond) return;
+        cond = cond->IgnoreParenImpCasts();
+        if (const auto* uop = dyn_cast<UnaryOperator>(cond); uop && uop->getOpcode() == UO_LNot) {
+            tighten_upper_bound_if_true(uop->getSubExpr(), var, ub, new_ub, dead);
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(cond)) {
+            if (bin->getOpcode() == BO_LOr) {
+                uint64_t mid_ub = ub;
+                bool mid_dead = false;
+                tighten_upper_bound_if_false(bin->getLHS(), var, ub, mid_ub, mid_dead);
+                if (mid_dead) {
+                    dead = true;
+                    return;
+                }
+                tighten_upper_bound_if_false(bin->getRHS(), var, mid_ub, new_ub, dead);
+                return;
+            }
+            if (bin->getOpcode() == BO_LAnd) {
+                uint64_t u1 = ub;
+                uint64_t u2 = ub;
+                bool d1 = false;
+                bool d2 = false;
+                tighten_upper_bound_if_false(bin->getLHS(), var, ub, u1, d1);
+                tighten_upper_bound_if_false(bin->getRHS(), var, ub, u2, d2);
+                if (d1 && d2) {
+                    dead = true;
+                } else if (d1) {
+                    new_ub = u2;
+                } else if (d2) {
+                    new_ub = u1;
+                } else {
+                    new_ub = u1 > u2 ? u1 : u2;
+                }
+                return;
+            }
+            BinaryOperatorKind op = BO_EQ;
+            uint64_t k = 0;
+            if (normalize_var_cmp(bin, var, *this, op, k)) {
+                // Negate comparison operator and reuse `if_true` bounds logic.
+                if (op == BO_LT) {
+                    if (k > ub) dead = true;
+                } else if (op == BO_LE) {
+                    if (k >= ub) dead = true;
+                } else if (op == BO_GT) {
+                    if (k < ub) new_ub = k;
+                } else if (op == BO_GE) {
+                    if (k == 0)
+                        dead = true;
+                    else if (k - 1 < ub)
+                        new_ub = k - 1;
+                } else if (op == BO_EQ) {
+                    if (k == ub) {
+                        if (ub == 0)
+                            dead = true;
+                        else
+                            new_ub = ub - 1;
+                    }
+                } else if (op == BO_NE) {
+                    if (k > ub)
+                        dead = true;
+                    else if (k < ub)
+                        new_ub = k;
+                }
+            }
+        }
+    }
+
+    bool same_ptr_end(const Expr* expr, const Expr* end_expr) const {
+        if (!expr || !end_expr) return false;
+        expr = expr->IgnoreParenImpCasts();
+        end_expr = end_expr->IgnoreParenImpCasts();
+        if (const auto* er = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* br = dyn_cast<DeclRefExpr>(end_expr))
+                return er->getDecl() == br->getDecl();
+        }
+        const ValueDecl* d1 = nullptr;
+        const ValueDecl* d2 = nullptr;
+        uint64_t n1 = 0;
+        uint64_t n2 = 0;
+        return is_one_past_end_expr(expr, d1, n1) && is_one_past_end_expr(end_expr, d2, n2) &&
+               d1 == d2 && n1 == n2;
+    }
+
+    bool normalize_ptr_cmp(const BinaryOperator* cmp, const VarDecl* ptr_var,
+                           const Expr* end_expr, BinaryOperatorKind& op_out) const {
+        if (!cmp || !cmp->isComparisonOp()) return false;
+        const Expr* lhs = cmp->getLHS()->IgnoreParenImpCasts();
+        const Expr* rhs = cmp->getRHS()->IgnoreParenImpCasts();
+        const auto* lref = dyn_cast<DeclRefExpr>(lhs);
+        const auto* rref = dyn_cast<DeclRefExpr>(rhs);
+        if (lref && lref->getDecl() == ptr_var && same_ptr_end(rhs, end_expr)) {
+            op_out = cmp->getOpcode();
+            return true;
+        }
+        if (rref && rref->getDecl() == ptr_var && same_ptr_end(lhs, end_expr)) {
+            BinaryOperatorKind op = cmp->getOpcode();
+            if (op == BO_LT)
+                op = BO_GT;
+            else if (op == BO_LE)
+                op = BO_GE;
+            else if (op == BO_GT)
+                op = BO_LT;
+            else if (op == BO_GE)
+                op = BO_LE;
+            op_out = op;
+            return true;
+        }
+        return false;
+    }
+
+    bool cond_holds_at_ptr(const Expr* cond, const VarDecl* ptr_var, const Expr* end_expr) const {
+        if (!cond) return false;
+        cond = cond->IgnoreParenImpCasts();
+        if (const auto* uop = dyn_cast<UnaryOperator>(cond); uop && uop->getOpcode() == UO_LNot)
+            return cond_excludes_ptr(uop->getSubExpr(), ptr_var, end_expr);
+        if (const auto* bin = dyn_cast<BinaryOperator>(cond)) {
+            if (bin->getOpcode() == BO_LOr)
+                return cond_holds_at_ptr(bin->getLHS(), ptr_var, end_expr) ||
+                       cond_holds_at_ptr(bin->getRHS(), ptr_var, end_expr);
+            if (bin->getOpcode() == BO_LAnd)
+                return cond_holds_at_ptr(bin->getLHS(), ptr_var, end_expr) &&
+                       cond_holds_at_ptr(bin->getRHS(), ptr_var, end_expr);
+            BinaryOperatorKind op = BO_EQ;
+            if (normalize_ptr_cmp(bin, ptr_var, end_expr, op)) {
+                return op == BO_EQ || op == BO_GE || op == BO_LE;
+            }
+        }
+        return false;
+    }
+
+    bool cond_excludes_ptr(const Expr* cond, const VarDecl* ptr_var, const Expr* end_expr) const {
+        if (!cond) return false;
+        cond = cond->IgnoreParenImpCasts();
+        if (const auto* uop = dyn_cast<UnaryOperator>(cond); uop && uop->getOpcode() == UO_LNot)
+            return cond_holds_at_ptr(uop->getSubExpr(), ptr_var, end_expr);
+        if (const auto* bin = dyn_cast<BinaryOperator>(cond)) {
+            if (bin->getOpcode() == BO_LAnd)
+                return cond_excludes_ptr(bin->getLHS(), ptr_var, end_expr) ||
+                       cond_excludes_ptr(bin->getRHS(), ptr_var, end_expr);
+            if (bin->getOpcode() == BO_LOr)
+                return cond_excludes_ptr(bin->getLHS(), ptr_var, end_expr) &&
+                       cond_excludes_ptr(bin->getRHS(), ptr_var, end_expr);
+            BinaryOperatorKind op = BO_EQ;
+            if (normalize_ptr_cmp(bin, ptr_var, end_expr, op)) {
+                return op == BO_LT || op == BO_NE || op == BO_GT;
+            }
+        }
+        return false;
+    }
+
     struct DerefFinder : public RecursiveASTVisitor<DerefFinder> {
+        const CStringSafetyVisitor& owner;
         const VarDecl* target = nullptr;
+        const Expr* end_expr = nullptr;
         bool found = false;
+        bool endpoint_exited = false;
         std::set<const Expr*> addr_of_nodes;
+
+        explicit DerefFinder(const CStringSafetyVisitor& o) : owner(o) {}
+
+        bool TraverseCompoundStmt(CompoundStmt* cs) {
+            if (!cs) return true;
+            for (Stmt* child : cs->body()) {
+                if (found || endpoint_exited) break;
+                if (!TraverseStmt(child)) return false;
+                if (stmt_unconditionally_exits(child)) {
+                    endpoint_exited = true;
+                    break;
+                }
+            }
+            return true;
+        }
+
+        bool TraverseIfStmt(IfStmt* stmt) {
+            if (!stmt || found || endpoint_exited) return true;
+            if (stmt->getInit() && !TraverseStmt(stmt->getInit())) return false;
+            if (stmt->getConditionVariableDeclStmt() &&
+                !TraverseStmt(stmt->getConditionVariableDeclStmt()))
+                return false;
+            const Expr* cond = stmt->getCond();
+            if (cond && !TraverseStmt(const_cast<Expr*>(cond))) return false;
+            if (found || endpoint_exited) return true;
+            if (owner.cond_excludes_ptr(cond, target, end_expr)) {
+                if (stmt->getElse()) {
+                    const bool saved = endpoint_exited;
+                    if (!TraverseStmt(stmt->getElse())) return false;
+                    if (stmt_unconditionally_exits(stmt->getElse()) || endpoint_exited)
+                        endpoint_exited = true;
+                    else
+                        endpoint_exited = saved;
+                }
+                return true;
+            }
+            if (owner.cond_holds_at_ptr(cond, target, end_expr)) {
+                if (stmt->getThen()) {
+                    const bool saved = endpoint_exited;
+                    if (!TraverseStmt(stmt->getThen())) return false;
+                    if (stmt_unconditionally_exits(stmt->getThen()) || endpoint_exited)
+                        endpoint_exited = true;
+                    else
+                        endpoint_exited = saved;
+                }
+                return true;
+            }
+            bool then_exited = false;
+            bool else_exited = false;
+            const bool saved = endpoint_exited;
+            if (stmt->getThen()) {
+                endpoint_exited = saved;
+                if (!TraverseStmt(stmt->getThen())) return false;
+                then_exited = stmt_unconditionally_exits(stmt->getThen()) || endpoint_exited;
+            }
+            if (stmt->getElse()) {
+                endpoint_exited = saved;
+                if (!TraverseStmt(stmt->getElse())) return false;
+                else_exited = stmt_unconditionally_exits(stmt->getElse()) || endpoint_exited;
+            }
+            endpoint_exited = saved || (then_exited && else_exited);
+            return true;
+        }
+
+        bool TraverseBinaryOperator(BinaryOperator* bin) {
+            if (!bin || found || endpoint_exited) return true;
+            if (bin->getOpcode() == BO_LAnd) {
+                if (!TraverseStmt(bin->getLHS())) return false;
+                if (owner.cond_excludes_ptr(bin->getLHS(), target, end_expr)) return true;
+                return TraverseStmt(bin->getRHS());
+            }
+            if (bin->getOpcode() == BO_LOr) {
+                if (!TraverseStmt(bin->getLHS())) return false;
+                if (owner.cond_holds_at_ptr(bin->getLHS(), target, end_expr)) return true;
+                return TraverseStmt(bin->getRHS());
+            }
+            return RecursiveASTVisitor<DerefFinder>::TraverseBinaryOperator(bin);
+        }
+
+        bool TraverseConditionalOperator(ConditionalOperator* cond) {
+            if (!cond || found || endpoint_exited) return true;
+            if (!TraverseStmt(cond->getCond())) return false;
+            if (owner.cond_excludes_ptr(cond->getCond(), target, end_expr))
+                return TraverseStmt(cond->getFalseExpr());
+            if (owner.cond_holds_at_ptr(cond->getCond(), target, end_expr))
+                return TraverseStmt(cond->getTrueExpr());
+            if (!TraverseStmt(cond->getTrueExpr())) return false;
+            return TraverseStmt(cond->getFalseExpr());
+        }
+
+        bool TraverseForStmt(ForStmt* s) {
+            const bool saved = endpoint_exited;
+            const bool ok = RecursiveASTVisitor<DerefFinder>::TraverseForStmt(s);
+            endpoint_exited = saved;
+            return ok;
+        }
+
+        bool TraverseWhileStmt(WhileStmt* s) {
+            const bool saved = endpoint_exited;
+            const bool ok = RecursiveASTVisitor<DerefFinder>::TraverseWhileStmt(s);
+            endpoint_exited = saved;
+            return ok;
+        }
+
+        bool TraverseDoStmt(DoStmt* s) {
+            const bool saved = endpoint_exited;
+            const bool ok = RecursiveASTVisitor<DerefFinder>::TraverseDoStmt(s);
+            endpoint_exited = saved;
+            return ok;
+        }
+
+        bool TraverseSwitchStmt(SwitchStmt* s) {
+            const bool saved = endpoint_exited;
+            const bool ok = RecursiveASTVisitor<DerefFinder>::TraverseSwitchStmt(s);
+            endpoint_exited = saved;
+            return ok;
+        }
 
         bool VisitUnaryOperator(const UnaryOperator* op) {
             if (op->getOpcode() == UO_AddrOf) {
@@ -1106,11 +1533,180 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
     };
 
     struct IndexUseFinder : public RecursiveASTVisitor<IndexUseFinder> {
+        const CStringSafetyVisitor& owner;
         const VarDecl* idx_var = nullptr;
-        uint64_t max_index = 0;
+        uint64_t upper_bound = 0;
         const ArraySubscriptExpr* hit = nullptr;
         uint64_t hit_size = 0;
+        bool dead_path = false;
         std::set<const Expr*> addr_of_nodes;
+
+        explicit IndexUseFinder(const CStringSafetyVisitor& o) : owner(o) {}
+
+        bool TraverseCompoundStmt(CompoundStmt* cs) {
+            if (!cs) return true;
+            for (Stmt* child : cs->body()) {
+                if (hit || dead_path) break;
+                if (!TraverseStmt(child)) return false;
+                if (stmt_unconditionally_exits(child)) {
+                    dead_path = true;
+                    break;
+                }
+            }
+            return true;
+        }
+
+        bool TraverseIfStmt(IfStmt* stmt) {
+            if (!stmt || hit || dead_path) return true;
+            if (stmt->getInit() && !TraverseStmt(stmt->getInit())) return false;
+            if (stmt->getConditionVariableDeclStmt() &&
+                !TraverseStmt(stmt->getConditionVariableDeclStmt()))
+                return false;
+            const Expr* cond = stmt->getCond();
+            if (cond && !TraverseStmt(const_cast<Expr*>(cond))) return false;
+            if (hit || dead_path) return true;
+
+            const uint64_t orig_ub = upper_bound;
+            const bool orig_dead = dead_path;
+            uint64_t then_ub = orig_ub;
+            uint64_t else_ub = orig_ub;
+            bool then_dead = false;
+            bool else_dead = false;
+            owner.tighten_upper_bound_if_true(cond, idx_var, orig_ub, then_ub, then_dead);
+            owner.tighten_upper_bound_if_false(cond, idx_var, orig_ub, else_ub, else_dead);
+
+            bool then_exited = then_dead;
+            if (!then_dead && stmt->getThen()) {
+                upper_bound = then_ub;
+                dead_path = false;
+                if (!TraverseStmt(stmt->getThen())) return false;
+                then_exited = stmt_unconditionally_exits(stmt->getThen()) || dead_path;
+            }
+            bool else_exited = else_dead;
+            if (!else_dead && stmt->getElse()) {
+                upper_bound = else_ub;
+                dead_path = false;
+                if (!TraverseStmt(stmt->getElse())) return false;
+                else_exited = stmt_unconditionally_exits(stmt->getElse()) || dead_path;
+            }
+            if (then_exited && else_exited) {
+                dead_path = true;
+            } else if (then_exited) {
+                dead_path = orig_dead;
+                upper_bound = else_ub;
+            } else if (else_exited) {
+                dead_path = orig_dead;
+                upper_bound = then_ub;
+            } else {
+                dead_path = orig_dead;
+                upper_bound = then_ub > else_ub ? then_ub : else_ub;
+            }
+            return true;
+        }
+
+        bool TraverseBinaryOperator(BinaryOperator* bin) {
+            if (!bin || hit || dead_path) return true;
+            if (bin->getOpcode() == BO_LAnd) {
+                if (!TraverseStmt(bin->getLHS())) return false;
+                const uint64_t saved_ub = upper_bound;
+                const bool saved_dead = dead_path;
+                uint64_t rhs_ub = saved_ub;
+                bool rhs_dead = false;
+                owner.tighten_upper_bound_if_true(bin->getLHS(), idx_var, saved_ub, rhs_ub,
+                                                  rhs_dead);
+                bool ok = true;
+                if (!rhs_dead) {
+                    upper_bound = rhs_ub;
+                    dead_path = saved_dead;
+                    ok = TraverseStmt(bin->getRHS());
+                }
+                upper_bound = saved_ub;
+                dead_path = saved_dead;
+                return ok;
+            }
+            if (bin->getOpcode() == BO_LOr) {
+                if (!TraverseStmt(bin->getLHS())) return false;
+                const uint64_t saved_ub = upper_bound;
+                const bool saved_dead = dead_path;
+                uint64_t rhs_ub = saved_ub;
+                bool rhs_dead = false;
+                owner.tighten_upper_bound_if_false(bin->getLHS(), idx_var, saved_ub, rhs_ub,
+                                                   rhs_dead);
+                bool ok = true;
+                if (!rhs_dead) {
+                    upper_bound = rhs_ub;
+                    dead_path = saved_dead;
+                    ok = TraverseStmt(bin->getRHS());
+                }
+                upper_bound = saved_ub;
+                dead_path = saved_dead;
+                return ok;
+            }
+            return RecursiveASTVisitor<IndexUseFinder>::TraverseBinaryOperator(bin);
+        }
+
+        bool TraverseConditionalOperator(ConditionalOperator* cond) {
+            if (!cond || hit || dead_path) return true;
+            if (!TraverseStmt(cond->getCond())) return false;
+            const uint64_t saved_ub = upper_bound;
+            const bool saved_dead = dead_path;
+            uint64_t t_ub = saved_ub;
+            uint64_t f_ub = saved_ub;
+            bool t_dead = false;
+            bool f_dead = false;
+            owner.tighten_upper_bound_if_true(cond->getCond(), idx_var, saved_ub, t_ub, t_dead);
+            owner.tighten_upper_bound_if_false(cond->getCond(), idx_var, saved_ub, f_ub, f_dead);
+            bool ok = true;
+            if (!t_dead) {
+                upper_bound = t_ub;
+                dead_path = saved_dead;
+                ok = TraverseStmt(cond->getTrueExpr());
+            }
+            if (ok && !hit && !f_dead) {
+                upper_bound = f_ub;
+                dead_path = saved_dead;
+                ok = TraverseStmt(cond->getFalseExpr());
+            }
+            upper_bound = saved_ub;
+            dead_path = saved_dead;
+            return ok;
+        }
+
+        bool TraverseForStmt(ForStmt* s) {
+            const uint64_t saved_ub = upper_bound;
+            const bool saved_dead = dead_path;
+            const bool ok = RecursiveASTVisitor<IndexUseFinder>::TraverseForStmt(s);
+            upper_bound = saved_ub;
+            dead_path = saved_dead;
+            return ok;
+        }
+
+        bool TraverseWhileStmt(WhileStmt* s) {
+            const uint64_t saved_ub = upper_bound;
+            const bool saved_dead = dead_path;
+            const bool ok = RecursiveASTVisitor<IndexUseFinder>::TraverseWhileStmt(s);
+            upper_bound = saved_ub;
+            dead_path = saved_dead;
+            return ok;
+        }
+
+        bool TraverseDoStmt(DoStmt* s) {
+            const uint64_t saved_ub = upper_bound;
+            const bool saved_dead = dead_path;
+            const bool ok = RecursiveASTVisitor<IndexUseFinder>::TraverseDoStmt(s);
+            upper_bound = saved_ub;
+            dead_path = saved_dead;
+            return ok;
+        }
+
+        bool TraverseSwitchStmt(SwitchStmt* s) {
+            const uint64_t saved_ub = upper_bound;
+            const bool saved_dead = dead_path;
+            const bool ok = RecursiveASTVisitor<IndexUseFinder>::TraverseSwitchStmt(s);
+            upper_bound = saved_ub;
+            dead_path = saved_dead;
+            return ok;
+        }
 
         bool VisitUnaryOperator(const UnaryOperator* op) {
             if (op->getOpcode() == UO_AddrOf) addr_of_nodes.insert(op->getSubExpr()->IgnoreParens());
@@ -1118,7 +1714,7 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         }
 
         bool VisitArraySubscriptExpr(const ArraySubscriptExpr* sub) {
-            if (addr_of_nodes.count(sub) != 0) return true;
+            if (dead_path || addr_of_nodes.count(sub) != 0) return true;
             const Expr* idx = sub->getIdx()->IgnoreParenImpCasts();
             const auto* ref = dyn_cast<DeclRefExpr>(idx);
             if (!ref || ref->getDecl() != idx_var) return true;
@@ -1126,7 +1722,7 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
             const auto* cat = dyn_cast<ConstantArrayType>(bt.getTypePtr());
             if (!cat || cat->isDependentType() || cat->getSize().getActiveBits() > 64) return true;
             const uint64_t cap = cat->getSize().getZExtValue();
-            if (cap <= max_index) {
+            if (cap <= upper_bound) {
                 hit = sub;
                 hit_size = cap;
                 return false;
@@ -1157,9 +1753,9 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                 idx_var && idx_var->getType()->isIntegerType()) {
                 uint64_t bound = 0;
                 if (eval_u64(hi, bound)) {
-                    IndexUseFinder finder;
+                    IndexUseFinder finder(*this);
                     finder.idx_var = idx_var;
-                    finder.max_index = bound;
+                    finder.upper_bound = bound;
                     finder.TraverseStmt(const_cast<Stmt*>(body));
                     if (finder.hit) {
                         report(cmp->getSourceRange(),
@@ -1184,8 +1780,9 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                         is_end = true;
                 }
                 if (is_end) {
-                    DerefFinder df;
+                    DerefFinder df(*this);
                     df.target = ptr_var;
+                    df.end_expr = hi;
                     df.TraverseStmt(const_cast<Stmt*>(body));
                     if (df.found) {
                         report(cmp->getSourceRange(),
@@ -1779,6 +2376,18 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                     } else {
                         state.proven_nul.erase(v);
                     }
+                } else if (v->getType()->isReferenceType()) {
+                    state.ptr_aliases.erase(v);
+                    state.ptr_ptr_aliases.erase(v);
+                    if (v->hasInit() && !v->getType().getNonReferenceType().isConstQualified()) {
+                        std::set<const VarDecl*> arr_aliases;
+                        owner.collect_ref_array_aliases(v->getInit(), state, fn, arr_aliases);
+                        if (!arr_aliases.empty()) state.ptr_aliases[v] = std::move(arr_aliases);
+                        std::set<const VarDecl*> slot_aliases;
+                        owner.collect_mutable_ref_targets(v->getInit(), state, fn, slot_aliases);
+                        if (!slot_aliases.empty())
+                            state.ptr_ptr_aliases[v] = std::move(slot_aliases);
+                    }
                 } else if (v->getType()->isIntegerType()) {
                     if (v->hasInit() && owner.expr_is_proven_nonnegative(v->getInit(), state, fn)) {
                         state.nonneg_ints.insert(v);
@@ -1799,6 +2408,15 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                         state.proven_nul.erase(v);
                     else if (v->getType()->isIntegerType())
                         state.nonneg_ints.erase(v);
+                    else if (v->getType()->isReferenceType()) {
+                        if (is_plain_char_type(v->getType().getNonReferenceType())) {
+                            if (auto it = state.ptr_aliases.find(v); it != state.ptr_aliases.end())
+                                invalidate_arrays(state, it->second);
+                        }
+                        if (auto it = state.ptr_ptr_aliases.find(v);
+                            it != state.ptr_ptr_aliases.end())
+                            invalidate_local_vars(state, it->second);
+                    }
                 }
                 return;
             }
@@ -1961,6 +2579,17 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                             state.proven_nul.insert(v);
                         } else {
                             state.proven_nul.erase(v);
+                        }
+                    } else if (v->getType()->isReferenceType()) {
+                        if (is_plain_char_type(v->getType().getNonReferenceType())) {
+                            if (auto it = state.ptr_aliases.find(v);
+                                it != state.ptr_aliases.end()) {
+                                if (!is_zero_char_expr(rhs)) invalidate_arrays(state, it->second);
+                            }
+                        }
+                        if (auto it = state.ptr_ptr_aliases.find(v);
+                            it != state.ptr_ptr_aliases.end()) {
+                            invalidate_local_vars(state, it->second);
                         }
                     } else if (v->getType()->isIntegerType()) {
                         if (owner.expr_is_proven_nonnegative(rhs, state, fn)) {
@@ -2180,6 +2809,19 @@ public:
                    "array index " + std::to_string(idx) + " is out of bounds for array of size " +
                        std::to_string(cap) + " (off-by-one)");
         }
+        return true;
+    }
+
+    bool VisitVarDecl(VarDecl* v) {
+        if (!v || v->isLocalVarDeclOrParm() || !v->hasInit() ||
+            v->getDeclContext()->isDependentContext() || v->getType()->isDependentType() ||
+            v->getInit()->isValueDependent() || v->getInit()->isTypeDependent())
+            return true;
+        if (!in_scope(v->getLocation())) return true;
+        FlowState empty_state;
+        llvm::DenseSet<const Stmt*> empty_cfg;
+        StmtFlow flow(*this, nullptr, empty_state, /*diagnose=*/true, empty_cfg, v->getInit());
+        flow.TraverseStmt(v->getInit());
         return true;
     }
 

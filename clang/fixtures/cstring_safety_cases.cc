@@ -759,4 +759,108 @@ void good_percent_s_before_percent_n_same_call(std::string_view sv, const char* 
     (void)printf("%.*s", n, raw);  // warns: n was invalidated by %n above
 }
 
+// --- 11. Local reference aliases, guarded <= loops, and namespace-scope initializers ---
+
+size_t bad_ref_alias_subscript() {
+    char buf[4] = "abc";
+    char (&alias)[4] = buf;
+    alias[3] = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_ref_alias_call() {
+    char buf[4] = "abc";
+    char (&alias)[4] = buf;
+    external_fill_raw(alias, 4);
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_char_elem_ref_assign() {
+    char buf[4] = "abc";
+    char& ch = buf[3];
+    ch = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_ptr_ref_alias_assign_and_escape(const char* raw) {
+    const char* p1 = "ok";
+    const char*& pref1 = p1;
+    pref1 = raw;
+    // expected-warning@+1 {{[cstring] buffer 'p1' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t a = strlen(p1);
+    const char* p2 = "ok";
+    const char*& pref2 = p2;
+    replace(&pref2);
+    // expected-warning@+1 {{[cstring] buffer 'p2' without proven NUL termination passed to C-string function 'strlen'}}
+    return a + strlen(p2);
+}
+
+void bad_int_ref_alias_assign(const char* raw) {
+    int n = 4;
+    int& nref = n;
+    nref = -1;
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to '%.*s' in 'printf' with precision not proven nonnegative}}
+    (void)printf("%.*s", n, raw);
+}
+
+void good_guarded_le_loops() {
+    char buf[4]{};
+    for (unsigned i = 0; i <= 4; ++i) {
+        if (i < 4) buf[i] = 'x';
+    }
+    for (unsigned i = 0; i <= 4; ++i) {
+        if (i == 4) break;
+        buf[i] = 'y';
+    }
+    for (unsigned i = 0; i <= 4; ++i) {
+        if (i < 4 && buf[i] == 'a') break;
+    }
+    char* end = buf + sizeof(buf);
+    char* p = buf;
+    while (p <= end) {
+        if (p == end) break;
+        *p++ = '.';
+    }
+    p = buf;
+    while (p <= end) {
+        if (p < end) *p = ',';
+        ++p;
+    }
+}
+
+extern const char* g_raw_init;
+// expected-warning@+1 {{[cstring] buffer 'g_raw_init' without proven NUL termination passed to C-string function 'strlen'}}
+const size_t g_bad_strlen = strlen(g_raw_init);
+char g_init_buf[8]{};
+// expected-warning@+1 {{[cstring] unbounded C-string function 'strcpy' risks buffer overflow}}
+char* g_bad_strcpy = strcpy(g_init_buf, g_raw_init);
+const size_t g_good_strlen = strlen("literal") + strlen(kStaticTag);
+
+void bad_insufficient_loop_guards() {
+    char buf[4]{};
+    // expected-warning@+1 {{[cstring] loop condition '<=' permits off-by-one index on array of size 4; use '<'}}
+    for (unsigned i = 0; i <= 5; ++i) {
+        if (i < 5) buf[i] = 'x';
+    }
+    // expected-warning@+1 {{[cstring] loop condition '<=' permits off-by-one index on array of size 4; use '<'}}
+    for (unsigned i = 0; i <= 5; ++i) {
+        if (i == 5) break;
+        buf[i] = 'x';
+    }
+}
+
+size_t good_pointer_ref_rebind_keeps_backing_array() {
+    char buf[8] = "ok";
+    char* p = buf;
+    char*& pref = p;
+    pref = nullptr;
+    char* q = buf;
+    char*& qref = q;
+    ++qref;
+    return strlen(buf);
+}
+
 }  // namespace cstring_cases

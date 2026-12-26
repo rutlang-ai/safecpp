@@ -6515,6 +6515,22 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         return spec == EST_BasicNoexcept || spec == EST_NoexceptTrue || spec == EST_DynamicNone;
     }
 
+    static bool dtor_may_throw(const CXXDestructorDecl* dtor) {
+        if (!dtor || dtor->isTrivial()) return false;
+        if (const auto* proto = dtor->getType()->getAs<FunctionProtoType>()) {
+            if (proto->canThrow() == CT_Cannot) return false;
+        }
+        return !is_nonthrowing_exception_spec(dtor->getExceptionSpecType());
+    }
+
+    static bool type_dtor_may_throw(QualType type, const ASTContext& ctx) {
+        if (type.isNull() || type->isReferenceType() || type->isDependentType()) return false;
+        type = ctx.getBaseElementType(type);
+        const auto* rec = type->getAsCXXRecordDecl();
+        if (!rec || !rec->hasDefinition()) return false;
+        return dtor_may_throw(rec->getDestructor());
+    }
+
     static bool init_expr_may_throw(const Expr* expr, ASTContext& ctx, unsigned depth = 0) {
         if (!expr) return false;
         if (depth > 32) return true;
@@ -6569,15 +6585,7 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
             if (!op_new || !is_nonthrowing_exception_spec(op_new->getExceptionSpecType()))
                 return true;
         } else if (const auto* del = dyn_cast<CXXDeleteExpr>(expr)) {
-            const QualType destroyed = del->getDestroyedType();
-            if (!destroyed.isNull()) {
-                if (const auto* rec = destroyed->getAsCXXRecordDecl(); rec && rec->hasDefinition()) {
-                    const CXXDestructorDecl* dtor = rec->getDestructor();
-                    if (dtor && !dtor->isTrivial() &&
-                        !is_nonthrowing_exception_spec(dtor->getExceptionSpecType()))
-                        return true;
-                }
-            }
+            if (type_dtor_may_throw(del->getDestroyedType(), ctx)) return true;
         } else if (const auto* ti = dyn_cast<CXXTypeidExpr>(expr);
                    ti && !ti->isTypeOperand() && ti->isPotentiallyEvaluated()) {
             const Expr* operand = ti->getExprOperand()->IgnoreParenImpCasts();
@@ -6591,8 +6599,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                     return true;
             }
         } else if (const auto* bind = dyn_cast<CXXBindTemporaryExpr>(expr)) {
-            if (const auto* dtor = bind->getTemporary()->getDestructor();
-                dtor && !is_nonthrowing_exception_spec(dtor->getExceptionSpecType()))
+            if ((bind->getTemporary() && dtor_may_throw(bind->getTemporary()->getDestructor())) ||
+                type_dtor_may_throw(bind->getType(), ctx))
                 return true;
         } else if (const auto* def_arg = dyn_cast<CXXDefaultArgExpr>(expr)) {
             return init_expr_may_throw(def_arg->getExpr(), ctx, depth + 1);
@@ -6663,8 +6671,12 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         }
         if (const auto* decl_stmt = dyn_cast<DeclStmt>(stmt)) {
             for (const Decl* d : decl_stmt->decls()) {
-                if (const auto* var = dyn_cast<VarDecl>(d); var && var->hasInit()) {
-                    if (init_expr_may_throw(var->getInit(), ctx, depth + 1)) return true;
+                if (const auto* var = dyn_cast<VarDecl>(d)) {
+                    if (var->hasInit() && init_expr_may_throw(var->getInit(), ctx, depth + 1))
+                        return true;
+                    if (var->hasLocalStorage() && !var->getType()->isReferenceType() &&
+                        type_dtor_may_throw(var->getType(), ctx))
+                        return true;
                 }
             }
             return false;

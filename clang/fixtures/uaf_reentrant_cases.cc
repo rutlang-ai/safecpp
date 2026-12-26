@@ -1931,4 +1931,180 @@ char good_direct_stack_throwing_elem_array_1(ConnSlot& conn) {
     return *h;
 }
 
+struct ThrowingDtorLocal {
+    ~ThrowingDtorLocal() noexcept(false) {}
+};
+
+struct ContainsThrowingDtorLocal {
+    ThrowingDtorLocal inner;
+};
+
+struct NoThrowDtorLocal {
+    ~NoThrowDtorLocal() {}
+};
+
+struct CtorLocalThrowingDtor {
+    UnwindGuard g;
+    CtorLocalThrowingDtor() { ThrowingDtorLocal local; }
+};
+
+struct CtorNestedLocalThrowingDtor {
+    UnwindGuard g;
+    CtorNestedLocalThrowingDtor() { ContainsThrowingDtorLocal local; }
+};
+
+struct CtorTempThrowingDtor {
+    UnwindGuard g;
+    CtorTempThrowingDtor() { (void)ThrowingDtorLocal{}; }
+};
+
+struct CtorArrayThrowingDtor {
+    UnwindGuard g;
+    CtorArrayThrowingDtor() { ThrowingDtorLocal arr[2]; }
+};
+
+struct CtorRefTempThrowingDtor {
+    UnwindGuard g;
+    CtorRefTempThrowingDtor() {
+        const ThrowingDtorLocal& r = ThrowingDtorLocal{};
+        (void)r;
+    }
+};
+
+struct CtorLocalNoThrowDtor {
+    UnwindGuard g;
+    CtorLocalNoThrowDtor() { NoThrowDtorLocal local; }
+};
+
+struct CtorStaticLocalThrowingDtor {
+    UnwindGuard g;
+    CtorStaticLocalThrowingDtor() {
+        static ThrowingDtorLocal local;
+        (void)local;
+    }
+};
+
+struct CtorCaughtLocalThrowingDtor {
+    UnwindGuard g;
+    CtorCaughtLocalThrowingDtor() {
+        try {
+            ThrowingDtorLocal local;
+            (void)local;
+        } catch (...) {
+        }
+    }
+};
+
+void helper_ctor_local_throwing_dtor() {
+    try {
+        (void)new CtorLocalThrowingDtor;
+    } catch (...) {
+    }
+}
+
+void helper_ctor_nested_local_throwing_dtor() {
+    try {
+        (void)new CtorNestedLocalThrowingDtor;
+    } catch (...) {
+    }
+}
+
+void helper_ctor_temp_throwing_dtor() {
+    try {
+        (void)new CtorTempThrowingDtor;
+    } catch (...) {
+    }
+}
+
+void helper_ctor_array_throwing_dtor() {
+    try {
+        (void)new CtorArrayThrowingDtor;
+    } catch (...) {
+    }
+}
+
+void helper_ctor_ref_temp_throwing_dtor() {
+    try {
+        (void)new CtorRefTempThrowingDtor;
+    } catch (...) {
+    }
+}
+
+void helper_ctor_local_nothrow_dtor() {
+    auto* a = new CtorLocalNoThrowDtor;
+    (void)a;
+}
+
+void helper_ctor_static_local_throwing_dtor() {
+    auto* a = new CtorStaticLocalThrowingDtor;
+    (void)a;
+}
+
+void helper_ctor_caught_local_throwing_dtor() {
+    auto* a = new CtorCaughtLocalThrowingDtor;
+    (void)a;
+}
+
+char bad_helper_ctor_local_throwing_dtor(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_ctor_local_throwing_dtor();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_ctor_local_throwing_dtor() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    helper_ctor_local_throwing_dtor();
+}
+
+char bad_helper_ctor_nested_local_throwing_dtor(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_ctor_nested_local_throwing_dtor();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_ctor_temp_throwing_dtor(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_ctor_temp_throwing_dtor();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_ctor_array_throwing_dtor(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_ctor_array_throwing_dtor();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_ctor_ref_temp_throwing_dtor(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_ctor_ref_temp_throwing_dtor();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char good_helper_ctor_local_nothrow_dtor(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_ctor_local_nothrow_dtor();
+    return *h;
+}
+
+SAFECPP_NO_REENTER void good_no_reenter_ctor_local_nothrow_dtor() {
+    helper_ctor_local_nothrow_dtor();
+}
+
+char good_helper_ctor_static_local_throwing_dtor(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_ctor_static_local_throwing_dtor();
+    return *h;
+}
+
+char good_helper_ctor_caught_local_throwing_dtor(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_ctor_caught_local_throwing_dtor();
+    return *h;
+}
+
 }  // namespace reentrant_cases

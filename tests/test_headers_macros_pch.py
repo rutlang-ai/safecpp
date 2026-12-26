@@ -16,10 +16,12 @@ COMPILER = sys.argv[1] if len(sys.argv) > 1 else ''
 HEADER_VIOLATIONS = r'''#pragma once
 #include "safecpp/linear_type.h"
 #include "safecpp/complete_reset.h"
+#include "safecpp/cstring_view.h"
 #include "safecpp/shard_affinity.h"
 #include "safecpp/sensitive_context.h"
 
 extern "C" void* memcpy(void*, const void*, unsigned long);
+extern "C" unsigned long strlen(const char*);
 namespace rut { struct SlicePool { void alloc(); }; }
 
 struct SAFECPP_SLOT HdrCell {
@@ -70,6 +72,10 @@ SAFECPP_LOG_SINK void hdr_log_sink(const char*);
 inline void hdr_sensitive_bad(const char* tok SAFECPP_SENSITIVE) {
     hdr_log_sink(tok);
 }
+
+inline unsigned long hdr_cstring_bad(const char* raw SAFECPP_NON_NUL_BYTES) {
+    return strlen(raw);
+}
 '''
 
 
@@ -115,7 +121,7 @@ class HeadersMacrosAndPch(unittest.TestCase):
             'safecpp/cfg', 'safecpp/borrow', 'safecpp/pointer',
             'safecpp/heap', 'safecpp/allocator', 'safecpp/init',
             'safecpp/reset', 'safecpp/lifetime', 'safecpp/shard',
-            'safecpp/sensitive',
+            'safecpp/sensitive', 'safecpp/cstring',
         }
         seen_rules = {r['ruleId'] for r in results}
         self.assertEqual(seen_rules, expected_rules, f'missing={expected_rules - seen_rules}')

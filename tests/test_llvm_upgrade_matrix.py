@@ -20,10 +20,12 @@ CLI = sys.argv[1:] if __name__ == '__main__' else []
 MULTI_GATE_TU = r'''
 #include "safecpp/linear_type.h"
 #include "safecpp/complete_reset.h"
+#include "safecpp/cstring_view.h"
 #include "safecpp/shard_affinity.h"
 #include "safecpp/sensitive_context.h"
 
 extern "C" void* memcpy(void*, const void*, unsigned long);
+extern "C" unsigned long strlen(const char*);
 namespace rut {
 struct SlicePool { void alloc(); void safe_op(); };
 }
@@ -155,6 +157,15 @@ void test_sensitive(const char* token SAFECPP_SENSITIVE, const char* pub) {
 #else
     emit_log(redact_msg(get()));
     emit_log(pub);
+#endif
+}
+
+unsigned long test_cstring(const unsigned char* raw_bytes, const char* nul SAFECPP_NUL_TERMINATED) {
+#ifdef VIOLATE_CSTRING
+    return strlen(reinterpret_cast<const char*>(raw_bytes));
+#else
+    (void)raw_bytes;
+    return strlen(nul);
 #endif
 }
 '''
@@ -400,13 +411,13 @@ class LlvmUpgradeMatrix(unittest.TestCase):
             '-DVIOLATE_CFG', '-DVIOLATE_BORROW', '-DVIOLATE_POINTER',
             '-DVIOLATE_HEAP', '-DVIOLATE_ALLOCATOR', '-DVIOLATE_INIT',
             '-DVIOLATE_RESET', '-DVIOLATE_LIFETIME', '-DVIOLATE_SHARD',
-            '-DVIOLATE_SENSITIVE',
+            '-DVIOLATE_SENSITIVE', '-DVIOLATE_CSTRING',
         ]
         expected_rules = {
             'safecpp/cfg', 'safecpp/borrow', 'safecpp/pointer',
             'safecpp/heap', 'safecpp/allocator', 'safecpp/init',
             'safecpp/reset', 'safecpp/lifetime', 'safecpp/shard',
-            'safecpp/sensitive',
+            'safecpp/sensitive', 'safecpp/cstring',
         }
         flag_matrix = [
             ('cxx14', ['-std=c++14']),

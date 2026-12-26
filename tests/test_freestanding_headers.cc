@@ -8,6 +8,7 @@
 #include "safecpp/checked_arithmetic.h"
 #include "safecpp/checked_index_range.h"
 #include "safecpp/complete_reset.h"
+#include "safecpp/cstring_view.h"
 #include "safecpp/initialized_memory.h"
 #include "safecpp/integer_conversion.h"
 #include "safecpp/integer_conversion_base.h"
@@ -109,6 +110,15 @@ extern "C" int safecpp_freestanding_exercise(safecpp::u8 (&buf)[32]) noexcept {
     auto cont = safecpp::suspend_decision(123, ver, ep);
     int resumed = 0;
     if (!cont.try_resume(ver, ep, &resumed) || resumed != 123) return -19;
+
+    // cstring_view + bounded_cstring_writer + TLV bounded_io
+    char cbuf[8]{};
+    safecpp::bounded_cstring_writer cw(cbuf);
+    if (!cw.try_append_chars("ok", 2) || !cw.try_push_char('!')) return -20;
+    if (cw.view().size() != 3) return -21;
+    safecpp::bounded_reader tlv_r(buf);
+    safecpp::u16 be16 = 0;
+    if (!tlv_r.try_read_be16(&be16)) return -22;
 
     return static_cast<int>(out[0] + obj->x);
 }

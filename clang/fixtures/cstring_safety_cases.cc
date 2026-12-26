@@ -1,0 +1,326 @@
+#include "safecpp/cstring_view.h"
+
+#include <array>
+#include <span>
+#include <string>
+#include <string_view>
+
+extern "C" {
+using size_t = __SIZE_TYPE__;
+size_t strlen(const char*);
+int strcmp(const char*, const char*);
+char* strchr(const char*, int);
+char* strcpy(char*, const char*);
+char* strcat(char*, const char*);
+char* strncpy(char*, const char*, size_t);
+char* strncat(char*, const char*, size_t);
+int sprintf(char*, const char*, ...);
+int snprintf(char*, size_t, const char*, ...);
+int printf(const char*, ...);
+void* memcpy(void*, const void*, size_t);
+void* memset(void*, int, size_t);
+void bzero(void*, size_t);
+}
+
+namespace cstring_cases {
+
+// --- 1. Non-NUL byte slices & unproven raw char* passed to C-string functions ---
+
+size_t bad_asn1_u8_cast_to_strlen(const unsigned char* asn1_bytes) {
+    // expected-warning@+1 {{[cstring] non-NUL-terminated raw byte pointer cast to char* without guaranteed NUL termination passed to C-string function 'strlen'}}
+    return strlen(reinterpret_cast<const char*>(asn1_bytes));
+}
+
+size_t bad_string_view_data_strlen(std::string_view sv) {
+    // expected-warning@+1 {{[cstring] non-NUL-terminated view 'std::basic_string_view::data()' passed to C-string function 'strlen'}}
+    return strlen(sv.data());
+}
+
+int bad_span_data_strcmp(std::span<const char> sp) {
+    // expected-warning@+1 {{[cstring] non-NUL-terminated view 'std::span::data()' passed to C-string function 'strcmp'}}
+    return strcmp(sp.data(), "ok");
+}
+
+size_t bad_std_array_data_strlen(const std::array<char, 8>& arr) {
+    // expected-warning@+1 {{[cstring] non-NUL-terminated view 'std::array::data()' passed to C-string function 'strlen'}}
+    return strlen(arr.data());
+}
+
+size_t bad_annotated_non_nul_param(const char* raw SAFECPP_NON_NUL_BYTES) {
+    // expected-warning@+1 {{[cstring] non-NUL-terminated SAFECPP_NON_NUL_BYTES buffer 'raw' passed to C-string function 'strlen'}}
+    return strlen(raw);
+}
+
+// Strict whitelist mode: unannotated raw const char* params, struct fields, and
+// external function returns are rejected unless proven NUL-terminated.
+size_t bad_unannotated_raw_param(const char* raw_unknown) {
+    // expected-warning@+1 {{[cstring] buffer 'raw_unknown' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(raw_unknown);
+}
+
+struct WireSlice {
+    const char* ptr;
+    size_t len;
+};
+
+size_t bad_unannotated_struct_field(WireSlice s) {
+    // expected-warning@+1 {{[cstring] pointer without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(s.ptr);
+}
+
+const char* get_external_bytes();
+
+size_t bad_unannotated_external_return() {
+    // expected-warning@+1 {{[cstring] pointer without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(get_external_bytes());
+}
+
+size_t bad_local_alias_of_string_view(std::string_view sv) {
+    const char* p = sv.data();
+    // expected-warning@+1 {{[cstring] buffer 'p' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(p);
+}
+
+int bad_unbounded_percent_s_on_string_view(char* out, size_t cap, std::string_view sv) {
+    // expected-warning@+1 {{[cstring] non-NUL-terminated view 'std::basic_string_view::data()' passed to unbounded '%s' in 'snprintf'}}
+    return snprintf(out, cap, "%s", sv.data());
+}
+
+int bad_positional_unbounded_percent_s(std::string_view sv) {
+    // expected-warning@+1 {{[cstring] non-NUL-terminated view 'std::basic_string_view::data()' passed to unbounded '%s' in 'printf'}}
+    return printf("%1$s", sv.data());
+}
+
+// Safe proven NUL-terminated usages must stay silent.
+static const char kStaticTag[] = "safecpp";
+
+size_t good_nul_terminated_sources(safecpp::c_string_view csv,
+                                   const std::string& s,
+                                   const char* trusted SAFECPP_NUL_TERMINATED,
+                                   std::string_view sv,
+                                   bool flag) {
+    char out[32]{};
+    (void)snprintf(out, sizeof(out), "%.*s", static_cast<int>(sv.size()), sv.data());
+    size_t blen = 0;
+    (void)safecpp::bounded_strlen(sv.data(), sv.size(), &blen);
+    const char* chosen = flag ? trusted : "fallback";
+    return strlen("literal") + strlen(kStaticTag) + strlen(csv.c_str()) + strlen(s.c_str()) +
+           strlen(s.data()) + strlen(trusted) + strlen(chosen) + strlen(out) + blen;
+}
+
+// --- 2. CFG MUST-analysis, pointer-alias overwrites, and mutable escapes ---
+
+size_t bad_memcpy_no_nul(const char* src) {
+    char buf[16];
+    memcpy(buf, src, 16);
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_strncpy_no_nul(const char* src) {
+    char buf[16];
+    strncpy(buf, src, sizeof(buf));
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_branch_missing_nul(bool flag, const char* src) {
+    char buf[16]{};
+    if (flag) {
+        memcpy(buf, src, 16);
+    } else {
+        buf[0] = '\0';
+    }
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_zero_length_memset_still_unterminated() {
+    char buf[16];
+    memset(buf, 0, (0));
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_alias_memcpy_overwrites_nul(const char* src) {
+    char buf[8] = "hi";
+    char* p = buf;
+    memcpy(p, src, sizeof(buf));
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_base_overwrite_invalidates_alias(const char* src) {
+    char buf[8] = "hi";
+    const char* q = buf;
+    memcpy(buf, src, sizeof(buf));
+    // expected-warning@+1 {{[cstring] buffer 'q' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(q);
+}
+
+void external_fill_raw(char* dst, size_t n);
+
+size_t bad_mutable_escape_overwrites_nul() {
+    char buf[8] = "hi";
+    external_fill_raw(buf, sizeof(buf));
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_full_non_nul_init_list() {
+    char buf[4] = {'a', 'b', 'c', 'd'};
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_overwrite_tail_nul() {
+    char buf[4] = "abc";
+    buf[3] = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_snprintf_runtime_size_might_be_zero(size_t n, int v) {
+    char buf[16];
+    (void)snprintf(buf, n, "%d", v);
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_pointer_advance_invalidates_nul(size_t off) {
+    const char* p = "hi";
+    p += off;
+    // expected-warning@+1 {{[cstring] buffer 'p' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(p);
+}
+
+size_t good_init_lists_and_interior_write() {
+    char a[4] = {'a', 'b', 'c', '\0'};
+    char b[4] = {'a', 'b'};
+    char c[8]{};
+    c[0] = 'x';
+    return strlen(a) + strlen(b) + strlen(c);
+}
+
+size_t good_strncpy_with_explicit_nul(const char* src) {
+    char buf[16];
+    strncpy(buf, src, sizeof(buf));
+    buf[sizeof(buf) - 1] = '\0';
+    return strlen(buf);
+}
+
+size_t good_memset_and_snprintf(int v) {
+    char buf[16];
+    memset(buf, 0, sizeof(buf));
+    size_t a = strlen(buf);
+    char buf2[16];
+    (void)snprintf(buf2, sizeof(buf2), "%d", v);
+    return a + strlen(buf2);
+}
+
+// --- 3. Off-by-one bugs (Nginx CVE-2021-23017 class, array OOB, <= loops) ---
+
+void bad_nginx_dns_pointer_le_end() {
+    char buf[16]{};
+    char* end = buf + sizeof(buf);
+    char* p = buf;
+    // expected-warning@+1 {{[cstring] pointer bound check '<=' against one-past-the-end pointer permits off-by-one access; use '<'}}
+    while (p <= end) {
+        *p++ = '.';
+    }
+}
+
+void bad_pointer_le_addr_of_end() {
+    char buf[16]{};
+    char* end = &buf[sizeof(buf)];
+    char* p = buf;
+    // expected-warning@+1 {{[cstring] pointer bound check '<=' against one-past-the-end pointer permits off-by-one access; use '<'}}
+    if (p <= end) {
+        *p = '.';
+    }
+}
+
+void bad_index_loop_le_size() {
+    char buf[16]{};
+    // expected-warning@+1 {{[cstring] loop condition '<=' permits off-by-one index on array of size 16; use '<'}}
+    for (size_t i = 0; i <= sizeof(buf); ++i) {
+        buf[i] = 'x';
+    }
+}
+
+void bad_const_oob_nul_write() {
+    char buf[16]{};
+    // expected-warning@+1 {{[cstring] array index 16 is out of bounds for array of size 16 (off-by-one)}}
+    buf[sizeof(buf)] = '\0';
+}
+
+void good_strict_pointer_and_index_loops() {
+    char buf[16]{};
+    char* end = &buf[sizeof(buf)];
+    char* p = buf;
+    while (p < end) {
+        *p++ = '.';
+    }
+    for (size_t i = 0; i < sizeof(buf); ++i) {
+        buf[i] = 'a';
+    }
+}
+
+// --- 4. strncat off-by-one, sizeof(ptr), += snprintf, unbounded APIs, non-literal fmt ---
+
+void bad_strncat_full_sizeof(const char* src) {
+    char buf[16] = "hi";
+    // expected-warning@+1 {{[cstring] strncat size argument does not reserve space for the trailing NUL terminator (off-by-one)}}
+    strncat(buf, src, sizeof(buf));
+}
+
+void bad_strncat_missing_minus_one(const char* src) {
+    char buf[16] = "hi";
+    // expected-warning@+1 {{[cstring] strncat size omits '- 1' for the trailing NUL terminator (off-by-one)}}
+    strncat(buf, src, sizeof(buf) - strlen(buf));
+}
+
+void good_strncat_reserving_nul(const char* src) {
+    char buf[16] = "hi";
+    strncat(buf, src, sizeof(buf) - strlen(buf) - 1);
+}
+
+void bad_sizeof_pointer_capacity(char* dst) {
+    // expected-warning@+1 {{[cstring] sizeof pointer passed as buffer capacity to 'snprintf'}}
+    (void)snprintf(dst, sizeof(dst), "%d", 42);
+}
+
+void bad_unchecked_snprintf_accumulate() {
+    char buf[32]{};
+    size_t pos = 0;
+    // expected-warning@+1 {{[cstring] unchecked accumulation of 'snprintf' return value can overflow on truncation or negative error}}
+    pos += static_cast<size_t>(snprintf(buf + pos, sizeof(buf) - pos, "%d", 7));
+    (void)pos;
+}
+
+void bad_unbounded_and_nonliteral_fmt(const char* src, const char* user_fmt) {
+    char buf[32]{};
+    // expected-warning@+1 {{[cstring] unbounded C-string function 'strcpy' risks buffer overflow}}
+    strcpy(buf, src);
+    // expected-warning@+1 {{[cstring] unbounded C-string function 'strcat' risks buffer overflow}}
+    strcat(buf, src);
+    // expected-warning@+1 {{[cstring] unbounded C-string function 'sprintf' risks buffer overflow}}
+    sprintf(buf, "%s", "ok");
+    // expected-warning@+1 {{[cstring] non-literal format string passed to 'printf'}}
+    printf(user_fmt);
+    // expected-warning@+1 {{[cstring] non-literal format string passed to 'snprintf'}}
+    (void)snprintf(buf, sizeof(buf), user_fmt);
+}
+
+void good_conditional_literal_fmt_and_unevaluated(bool flag, std::string_view sv) {
+    printf(flag ? "yes" : "no");
+    using T = decltype(strlen(sv.data()));
+    (void)sizeof(T);
+    if constexpr (false) {
+        char dead[4]{};
+        dead[4] = '\0';
+        strcpy(dead, "abc");
+    }
+}
+
+}  // namespace cstring_cases

@@ -61,6 +61,11 @@ LocalState bad_global_local;
 SAFECPP_LOG_SINK void write_log(const char*);
 void leak_secret(const char* token SAFECPP_SENSITIVE) { write_log(token); }
 #endif
+#ifdef TEST_CSTRING
+#include "safecpp/cstring_view.h"
+extern "C" __SIZE_TYPE__ strlen(const char*);
+__SIZE_TYPE__ bad_cstr(const char* raw SAFECPP_NON_NUL_BYTES) { return strlen(raw); }
+#endif
 #ifdef TEST_POINTER
 struct Storage { void* context; };
 #endif
@@ -155,10 +160,10 @@ void encode(bool flag) {
         self.run_cli(0, '--checks', 'cfg', self.source)
 
     def test_default_and_individual_checks(self):
-        self.assertIn('[cfg+borrow, pointer, heap, allocator, init, reset, lifetime, shard, sensitive]',
+        self.assertIn('[cfg+borrow, pointer, heap, allocator, init, reset, lifetime, shard, sensitive, cstring]',
                       self.run_cli(0, self.source))
         for name in ('cfg', 'pointer', 'heap', 'allocator', 'borrow', 'init',
-                     'reset', 'lifetime', 'shard', 'sensitive'):
+                     'reset', 'lifetime', 'shard', 'sensitive', 'cstring'):
             with self.subTest(name=name):
                 flags = [self.source, '--', '-DTEST_' + name.upper()]
                 diagnostic = 'asynchronous operation retains stack storage' if name == 'borrow' else name + '=1'
@@ -192,6 +197,7 @@ void encode(bool flag) {
             ('lifetime', '-DTEST_LIFETIME', 'bytewise copy of non-trivially-copyable'),
             ('shard', '-DTEST_SHARD', 'cannot have shared global or static storage'),
             ('sensitive', '-DTEST_SENSITIVE', 'unredacted sensitive value passed to log sink'),
+            ('cstring', '-DTEST_CSTRING', 'non-NUL-terminated SAFECPP_NON_NUL_BYTES'),
         ]:
             with self.subTest(gate=gate):
                 report = self.root / f'{gate}.sarif'
@@ -333,9 +339,11 @@ void encode(bool flag) {
         (repo / 'src/runtime').mkdir(parents=True)
         (repo / 'src/compiler').mkdir(parents=True)
         violation = '''#include "safecpp/complete_reset.h"
+#include "safecpp/cstring_view.h"
 #include "safecpp/shard_affinity.h"
 #include "safecpp/sensitive_context.h"
 extern "C" void* memcpy(void*, const void*, unsigned long);
+extern "C" unsigned long strlen(const char*);
 struct SAFECPP_REUSABLE Slot {
     SAFECPP_RESET_FIELD int size;
     SAFECPP_ACQUIRE bool acquire() { return true; }
@@ -349,19 +357,20 @@ void leak(const char* secret SAFECPP_SENSITIVE) {
     const char* alias = secret;
     write_log(alias);
 }
+unsigned long bad_len(const char* raw SAFECPP_NON_NUL_BYTES) { return strlen(raw); }
 '''
         compiler_src = repo / 'src/compiler/outside.cc'
         runtime_src = repo / 'src/runtime/inside.cc'
         compiler_src.write_text(violation)
         runtime_src.write_text(violation)
 
-        # Outside src/runtime/ is skipped under --rut-root for all four new gates.
-        self.run_cli(0, '--rut-root', repo, '--checks', 'reset,lifetime,shard,sensitive',
+        # Outside src/runtime/ is skipped under --rut-root for all five new gates.
+        self.run_cli(0, '--rut-root', repo, '--checks', 'reset,lifetime,shard,sensitive,cstring',
                      compiler_src)
-        # Inside src/runtime/ fires all four new gates cleanly.
+        # Inside src/runtime/ fires all five new gates cleanly.
         inside_out = self.run_cli(1, '--rut-root', repo, '--checks',
-                                  'reset,lifetime,shard,sensitive', runtime_src)
-        for expected in ('reset=1', 'lifetime=1', 'shard=1', 'sensitive=1'):
+                                  'reset,lifetime,shard,sensitive,cstring', runtime_src)
+        for expected in ('reset=1', 'lifetime=1', 'shard=1', 'sensitive=1', 'cstring=1'):
             self.assertIn(expected, inside_out)
 
     def test_incremental_cache_invalidates_on_roadmap_contract_changes(self):
@@ -389,15 +398,17 @@ void handle(const char* value MAYBE_SENSITIVE) {
     def test_incomplete_or_duplicate_visitors(self):
         compiler = self.root / 'driver'
         all_gates = ['cfg', 'pointer', 'heap', 'allocator', 'init',
-                     'reset', 'lifetime', 'shard', 'sensitive']
+                     'reset', 'lifetime', 'shard', 'sensitive', 'cstring']
         for gates, diagnostic in [
             (['cfg', 'heap', 'pointer'], 'expected one ALLOCATOR completion'),
             ([g for g in all_gates if g != 'reset'], 'expected one RESET completion'),
             ([g for g in all_gates if g != 'lifetime'], 'expected one LIFETIME completion'),
             ([g for g in all_gates if g != 'shard'], 'expected one SHARD completion'),
             ([g for g in all_gates if g != 'sensitive'], 'expected one SENSITIVE completion'),
+            ([g for g in all_gates if g != 'cstring'], 'expected one CSTRING completion'),
             ([*all_gates, 'cfg'], 'unexpected CFG completion'),
             ([*all_gates, 'sensitive'], 'unexpected SENSITIVE completion'),
+            ([*all_gates, 'cstring'], 'unexpected CSTRING completion'),
         ]:
             with self.subTest(gates=gates):
                 compiler.write_text('#!/bin/sh\n' + ''.join(

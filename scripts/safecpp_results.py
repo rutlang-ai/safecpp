@@ -122,6 +122,8 @@ def findings(result):
             gate = 'shard'
         elif message.startswith('[sensitive] '):
             gate = 'sensitive'
+        elif message.startswith('[cstring] '):
+            gate = 'cstring'
         if gate:
             seen[gate] += 1
         elif severity == 'warning':

@@ -43,6 +43,7 @@ CXX14_HEADERS = (
     'safecpp/shard_affinity.h',
     'safecpp/object_lifetime.h',
     'safecpp/sensitive_context.h',
+    'safecpp/cstring_view.h',
 )
 
 CXX20_FREESTANDING_HEADERS = (
@@ -63,6 +64,7 @@ CXX14_RUNTIME_TEST = r'''
 #include "safecpp/async_ownership.h"
 #include "safecpp/checked_arithmetic.h"
 #include "safecpp/complete_reset.h"
+#include "safecpp/cstring_view.h"
 #include "safecpp/initialized_memory.h"
 #include "safecpp/integer_conversion_base.h"
 #include "safecpp/integer_types.h"
@@ -200,6 +202,15 @@ int main() {
     if (sv.redact().original_size != 4) return 37;
     sec.wipe();
 
+    // 7. C-string views & off-by-one-safe bounded_cstring_writer
+    char cbuf[6]{};
+    bounded_cstring_writer cw(cbuf);
+    if (!cw.try_append_chars("ab", 2) || !cw.try_push_char('.') || !cw.try_append_chars("cd", 2))
+        return 38;
+    if (cw.try_push_char('!')) return 39;
+    c_string_view parsed_cstr;
+    if (!c_string_view::try_from_array(cbuf, &parsed_cstr) || parsed_cstr.size() != 5) return 40;
+
     return 0;
 }
 '''
@@ -254,6 +265,12 @@ int main() {
     if (!reader.try_read(tmp) || !writer.try_write(std::span<const u8>{tmp})) return 10;
     if (dst[3] != 4) return 11;
 
+    bounded_reader tlv(src);
+    u16 be16 = 0;
+    bounded_reader sub;
+    if (!tlv.try_read_be16(&be16) || be16 != 0x0102u) return 12;
+    if (!tlv.try_sub_reader(2, &sub) || sub.remaining() != 2) return 13;
+
     return 0;
 }
 '''
@@ -285,6 +302,7 @@ bool f(safecpp::u64 v, safecpp::i64* out) { return safecpp::try_u64_to_i64<-1>(v
 CLI_MULTI_STD_TU = r'''
 #include "safecpp/linear_type.h"
 #include "safecpp/complete_reset.h"
+#include "safecpp/cstring_view.h"
 #include "safecpp/shard_affinity.h"
 #include "safecpp/sensitive_context.h"
 
@@ -301,6 +319,7 @@ static_assert(__cplusplus > 202302L, "expected C++26");
 #endif
 
 extern "C" void* memcpy(void*, const void*, unsigned long);
+extern "C" unsigned long strlen(const char*);
 namespace rut {
 struct SlicePool { void alloc(); void ok(); };
 }
@@ -410,6 +429,15 @@ void test_sensitive(const char* tok SAFECPP_SENSITIVE, const char* pub) {
     emit_log(pub);
 #endif
 }
+
+unsigned long test_cstring(const unsigned char* raw, const char* ok SAFECPP_NUL_TERMINATED) {
+#ifdef VIOLATE_CSTRING
+    return strlen(reinterpret_cast<const char*>(raw));
+#else
+    (void)raw;
+    return strlen(ok);
+#endif
+}
 '''
 
 
@@ -509,13 +537,13 @@ class CppStandardsMatrix(unittest.TestCase):
             '-DVIOLATE_CFG', '-DVIOLATE_BORROW', '-DVIOLATE_POINTER',
             '-DVIOLATE_HEAP', '-DVIOLATE_ALLOCATOR', '-DVIOLATE_INIT',
             '-DVIOLATE_RESET', '-DVIOLATE_LIFETIME', '-DVIOLATE_SHARD',
-            '-DVIOLATE_SENSITIVE',
+            '-DVIOLATE_SENSITIVE', '-DVIOLATE_CSTRING',
         ]
         expected_rules = {
             'safecpp/cfg', 'safecpp/borrow', 'safecpp/pointer',
             'safecpp/heap', 'safecpp/allocator', 'safecpp/init',
             'safecpp/reset', 'safecpp/lifetime', 'safecpp/shard',
-            'safecpp/sensitive',
+            'safecpp/sensitive', 'safecpp/cstring',
         }
         std_macros = {
             'c++14': '-DEXPECT_CXX14',

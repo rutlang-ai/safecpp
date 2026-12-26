@@ -13,9 +13,11 @@
 // Callback input followed by its initialized byte count.
 #define SAFECPP_INITIALIZED [[clang::annotate("safecpp.initialized")]]
 // Start a new logical record in the same array. No runtime operation.
-namespace safecpp::detail {
+namespace safecpp {
+namespace detail {
 void reset_init(void*);
-}
+}  // namespace detail
+}  // namespace safecpp
 #define SAFECPP_RESET_INIT(array) ::safecpp::detail::reset_init(array)
 #else
 #define SAFECPP_TRACK_INIT

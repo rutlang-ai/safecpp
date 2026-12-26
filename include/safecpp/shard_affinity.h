@@ -22,22 +22,38 @@ namespace safecpp {
 namespace detail {
 
 template <typename T>
-inline constexpr bool is_shard_ptr_v = false;
+struct is_shard_ptr {
+    static constexpr bool value = false;
+};
 template <typename T>
-inline constexpr bool is_shard_ptr_v<T*> = true;
+struct is_shard_ptr<T*> {
+    static constexpr bool value = true;
+};
 template <typename T>
-inline constexpr bool is_shard_ptr_v<T* const> = true;
+struct is_shard_ptr<T* const> {
+    static constexpr bool value = true;
+};
 template <typename T>
-inline constexpr bool is_shard_ptr_v<T* volatile> = true;
+struct is_shard_ptr<T* volatile> {
+    static constexpr bool value = true;
+};
 template <typename T>
-inline constexpr bool is_shard_ptr_v<T* const volatile> = true;
+struct is_shard_ptr<T* const volatile> {
+    static constexpr bool value = true;
+};
 
 template <typename T>
-inline constexpr bool is_shard_ref_v = false;
+struct is_shard_ref {
+    static constexpr bool value = false;
+};
 template <typename T>
-inline constexpr bool is_shard_ref_v<T&> = true;
+struct is_shard_ref<T&> {
+    static constexpr bool value = true;
+};
 template <typename T>
-inline constexpr bool is_shard_ref_v<T&&> = true;
+struct is_shard_ref<T&&> {
+    static constexpr bool value = true;
+};
 
 }  // namespace detail
 
@@ -49,27 +65,29 @@ class shard_id {
 public:
     constexpr shard_id() noexcept = default;
 
-    [[nodiscard]] static constexpr shard_id invalid() noexcept { return shard_id(UINT32_MAX, 0); }
+    SAFECPP_NODISCARD static constexpr shard_id invalid() noexcept {
+        return shard_id(UINT32_MAX, 0);
+    }
 
-    [[nodiscard]] static constexpr bool try_from(u32 raw, shard_id* out) noexcept {
+    SAFECPP_NODISCARD static constexpr bool try_from(u32 raw, shard_id* out) noexcept {
         if (out == nullptr || raw == UINT32_MAX) return false;
         *out = shard_id(raw, 0);
         return true;
     }
 
     template <u32 Value>
-    [[nodiscard]] static constexpr shard_id constant() noexcept {
+    SAFECPP_NODISCARD static constexpr shard_id constant() noexcept {
         static_assert(Value != UINT32_MAX, "shard_id constant cannot be invalid sentinel");
         return shard_id(Value, 0);
     }
 
-    [[nodiscard]] constexpr bool is_valid() const noexcept { return id_ != UINT32_MAX; }
-    [[nodiscard]] constexpr u32 raw() const noexcept { return id_; }
+    SAFECPP_NODISCARD constexpr bool is_valid() const noexcept { return id_ != UINT32_MAX; }
+    SAFECPP_NODISCARD constexpr u32 raw() const noexcept { return id_; }
 
-    [[nodiscard]] constexpr bool operator==(const shard_id& other) const noexcept {
+    SAFECPP_NODISCARD constexpr bool operator==(const shard_id& other) const noexcept {
         return id_ == other.id_;
     }
-    [[nodiscard]] constexpr bool operator!=(const shard_id& other) const noexcept {
+    SAFECPP_NODISCARD constexpr bool operator!=(const shard_id& other) const noexcept {
         return id_ != other.id_;
     }
 };
@@ -85,17 +103,30 @@ struct enable_shard_transfer {
 
 template <typename T>
 struct is_shard_local {
-    static constexpr bool value =
-        detail::is_shard_ptr_v<T> || detail::is_shard_ref_v<T> ||
-        __is_base_of(shard_local_tag, T);
+    static constexpr bool value = detail::is_shard_ptr<T>::value ||
+                                  detail::is_shard_ref<T>::value ||
+                                  __is_base_of(shard_local_tag, T);
 };
 
+template <typename T>
+struct is_shard_transferable {
+    static constexpr bool value =
+        !is_shard_local<T>::value &&
+        (__is_trivially_copyable(T) || enable_shard_transfer<T>::value);
+};
+
+#if __cplusplus >= 201703L
 template <typename T>
 inline constexpr bool is_shard_local_v = is_shard_local<T>::value;
 
 template <typename T>
-concept ShardTransferable =
-    !is_shard_local_v<T> && (__is_trivially_copyable(T) || enable_shard_transfer<T>::value);
+inline constexpr bool is_shard_transferable_v = is_shard_transferable<T>::value;
+#endif
+
+#if defined(__cpp_concepts) && __cpp_concepts >= 201907L
+template <typename T>
+concept ShardTransferable = is_shard_transferable<T>::value;
+#endif
 
 // Container binding shard-owned state to a specific shard_id.
 // Non-copyable, non-transferable, and guarded by dynamic shard identity checks.
@@ -117,21 +148,21 @@ public:
     shard_local(shard_local&&) = delete;
     shard_local& operator=(shard_local&&) = delete;
 
-    [[nodiscard]] constexpr shard_id owner_shard() const noexcept { return owner_; }
+    SAFECPP_NODISCARD constexpr shard_id owner_shard() const noexcept { return owner_; }
 
-    [[nodiscard]] constexpr bool belongs_to(shard_id current) const noexcept {
+    SAFECPP_NODISCARD constexpr bool belongs_to(shard_id current) const noexcept {
         return owner_.is_valid() && current == owner_;
     }
 
-    [[nodiscard]] constexpr T* try_access(shard_id current) noexcept {
+    SAFECPP_NODISCARD constexpr T* try_access(shard_id current) noexcept {
         return belongs_to(current) ? __builtin_addressof(value_) : nullptr;
     }
 
-    [[nodiscard]] constexpr const T* try_access(shard_id current) const noexcept {
+    SAFECPP_NODISCARD constexpr const T* try_access(shard_id current) const noexcept {
         return belongs_to(current) ? __builtin_addressof(value_) : nullptr;
     }
 
-    [[nodiscard]] inline T& access_or_trap(shard_id current) noexcept {
+    SAFECPP_NODISCARD inline T& access_or_trap(shard_id current) noexcept {
         if (!belongs_to(current)) {
             SAFECPP_TRAP("shard_local accessed from shard %u (owner %u)",
                          static_cast<unsigned>(current.raw()),
@@ -140,7 +171,7 @@ public:
         return value_;
     }
 
-    [[nodiscard]] inline const T& access_or_trap(shard_id current) const noexcept {
+    SAFECPP_NODISCARD inline const T& access_or_trap(shard_id current) const noexcept {
         if (!belongs_to(current)) {
             SAFECPP_TRAP("shard_local accessed from shard %u (owner %u)",
                          static_cast<unsigned>(current.raw()),
@@ -152,7 +183,12 @@ public:
 
 // Typed cross-shard message envelope constrained to ShardTransferable payloads.
 // Payload is accessible only after verifying the dynamic target shard_id.
+#if defined(__cpp_concepts) && __cpp_concepts >= 201907L
 template <ShardTransferable Payload>
+#else
+template <typename Payload,
+          typename = typename detail::enable_if<is_shard_transferable<Payload>::value>::type>
+#endif
 class SAFECPP_SHARD_MESSAGE shard_message {
     shard_id source_ = shard_id::invalid();
     shard_id target_ = shard_id::invalid();
@@ -164,24 +200,24 @@ class SAFECPP_SHARD_MESSAGE shard_message {
 public:
     constexpr shard_message() noexcept = default;
 
-    [[nodiscard]] static constexpr bool try_make(shard_id source,
-                                                 shard_id target,
-                                                 Payload payload,
-                                                 shard_message* out) noexcept {
+    SAFECPP_NODISCARD static constexpr bool try_make(shard_id source,
+                                                     shard_id target,
+                                                     Payload payload,
+                                                     shard_message* out) noexcept {
         if (out == nullptr || !source.is_valid() || !target.is_valid()) return false;
         *out = shard_message(source, target, static_cast<Payload&&>(payload));
         return true;
     }
 
-    [[nodiscard]] constexpr shard_id source_shard() const noexcept { return source_; }
-    [[nodiscard]] constexpr shard_id target_shard() const noexcept { return target_; }
+    SAFECPP_NODISCARD constexpr shard_id source_shard() const noexcept { return source_; }
+    SAFECPP_NODISCARD constexpr shard_id target_shard() const noexcept { return target_; }
 
-    [[nodiscard]] constexpr const Payload* try_open(shard_id current_shard) const noexcept {
+    SAFECPP_NODISCARD constexpr const Payload* try_open(shard_id current_shard) const noexcept {
         if (!target_.is_valid() || current_shard != target_) return nullptr;
         return __builtin_addressof(payload_);
     }
 
-    [[nodiscard]] constexpr Payload* try_open_mut(shard_id current_shard) noexcept {
+    SAFECPP_NODISCARD constexpr Payload* try_open_mut(shard_id current_shard) noexcept {
         if (!target_.is_valid() || current_shard != target_) return nullptr;
         return __builtin_addressof(payload_);
     }

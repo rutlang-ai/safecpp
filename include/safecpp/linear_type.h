@@ -14,7 +14,11 @@
 //   - A destructor annotated SAFECPP_CALLABLE_WHEN(consumed) makes forgetting to
 //     release or transfer ownership on any branch a compile error.
 
-#if defined(__clang__)
+// Clang's -Wconsumed analyzer emits false positives on elidable temporary
+// destructors prior to C++17 guaranteed copy elision (P0135R0). Enable linear
+// typestate annotations on Clang C++17+ while keeping all safecpp plugin and
+// lifetime annotations active across C++14/17/20/23/26.
+#if defined(__clang__) && __cplusplus >= 201703L
 #define SAFECPP_CONSUMABLE(state) [[clang::consumable(state)]]
 #define SAFECPP_RETURN_TYPESTATE(state) [[clang::return_typestate(state)]]
 #define SAFECPP_PARAM_TYPESTATE(state) [[clang::param_typestate(state)]]
@@ -23,6 +27,17 @@
 #define SAFECPP_CALLABLE_WHEN(...) [[clang::callable_when(__VA_ARGS__)]]
 #define SAFECPP_CONSUME_PARAM \
     [[clang::param_typestate(unconsumed)]] [[clang::return_typestate(consumed)]]
+#else
+#define SAFECPP_CONSUMABLE(state)
+#define SAFECPP_RETURN_TYPESTATE(state)
+#define SAFECPP_PARAM_TYPESTATE(state)
+#define SAFECPP_SET_TYPESTATE(state)
+#define SAFECPP_TEST_TYPESTATE(state)
+#define SAFECPP_CALLABLE_WHEN(...)
+#define SAFECPP_CONSUME_PARAM
+#endif
+
+#if defined(__clang__)
 #define SAFECPP_LIFETIMEBOUND [[clang::lifetimebound]]
 // Parameter lifetime contracts consumed by the safecpp UAF CFG plugin.
 #define SAFECPP_NOESCAPE [[clang::noescape]]
@@ -45,13 +60,6 @@
 #define SAFECPP_NO_REENTER [[clang::annotate("safecpp.no_reenter")]]
 #define SAFECPP_STABLE_LEASE [[clang::annotate("safecpp.stable_lease")]]
 #else
-#define SAFECPP_CONSUMABLE(state)
-#define SAFECPP_RETURN_TYPESTATE(state)
-#define SAFECPP_PARAM_TYPESTATE(state)
-#define SAFECPP_SET_TYPESTATE(state)
-#define SAFECPP_TEST_TYPESTATE(state)
-#define SAFECPP_CALLABLE_WHEN(...)
-#define SAFECPP_CONSUME_PARAM
 #define SAFECPP_LIFETIMEBOUND
 #define SAFECPP_NOESCAPE
 #define SAFECPP_ASYNC_RETAINED

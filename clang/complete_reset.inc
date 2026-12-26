@@ -1250,17 +1250,81 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
             }
         }
 
+        std::optional<uint64_t> byte_write_length(const ByteWriteOp& byte_op) const {
+            if (!byte_op.count || byte_op.count->isValueDependent() ||
+                byte_op.count->isTypeDependent())
+                return std::nullopt;
+            Expr::EvalResult result;
+            if (!byte_op.count->EvaluateAsInt(result, gate.context, Expr::SE_NoSideEffects) ||
+                result.HasSideEffects || !result.Val.isInt())
+                return std::nullopt;
+            const llvm::APSInt& value = result.Val.getInt();
+            if (value.isNegative() || value.getActiveBits() > 64) return std::nullopt;
+            const uint64_t count = value.getZExtValue();
+            if (!byte_op.is_wide) return count;
+            const int64_t elem_bytes =
+                gate.context.getTypeSizeInChars(gate.context.getWCharType()).getQuantity();
+            if (elem_bytes <= 0) return std::nullopt;
+            const uint64_t elem_size = static_cast<uint64_t>(elem_bytes);
+            if (count > std::numeric_limits<uint64_t>::max() / elem_size) return std::nullopt;
+            return count * elem_size;
+        }
+
+        const VarDecl* direct_lvalue_local(const Expr* expr, unsigned depth = 0) const {
+            if (!expr || depth > 16) return nullptr;
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+                bin && bin->getOpcode() == BO_Comma)
+                return direct_lvalue_local(bin->getRHS(), depth + 1);
+            if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+                if (const auto* v = dyn_cast<VarDecl>(ref->getDecl());
+                    v && v->getDeclContext() == fn && v->hasLocalStorage()) {
+                    if (v->getType()->isReferenceType()) {
+                        if (const Expr* ref_target = lvalue_local_ref_target(v, depth + 1))
+                            return direct_lvalue_local(ref_target, depth + 1);
+                        return nullptr;
+                    }
+                    return v;
+                }
+            }
+            return nullptr;
+        }
+
+        const VarDecl* direct_addr_of_local(const Expr* expr, unsigned depth = 0) const {
+            if (!expr || depth > 16) return nullptr;
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr))
+                return direct_addr_of_local(cast->getSubExpr(), depth + 1);
+            if (const auto* list = dyn_cast<InitListExpr>(expr)) {
+                const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+                const InitListExpr* target = sem ? sem : list;
+                if (target->getNumInits() == 1)
+                    return direct_addr_of_local(target->getInit(0), depth + 1);
+                return nullptr;
+            }
+            if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+                bin && bin->getOpcode() == BO_Comma)
+                return direct_addr_of_local(bin->getRHS(), depth + 1);
+            if (const Expr* addr_sub = safecpp_addr_of_operand(expr))
+                return direct_lvalue_local(addr_sub, depth + 1);
+            return nullptr;
+        }
+
         void apply(const CallExpr* call, State& state, bool diagnose) {
             ByteWriteOp byte_op;
             if (match_byte_write_op(call, byte_op) && byte_op.dst) {
+                const std::optional<uint64_t> byte_len = byte_write_length(byte_op);
+                if (byte_len && *byte_len == 0) return;
                 bool src_stale = false;
+                AliasTargets src_targets;
+                bool src_targets_resolved = false;
                 if (byte_op.src) {
                     src_stale = stale(byte_op.src, state);
-                    if (!src_stale && (byte_op.src->getType()->isPointerType() ||
-                                       byte_op.src->getType()->isArrayType())) {
-                        AliasTargets src_targets;
-                        collect_pointer_expr_targets(byte_op.src, state, src_targets);
-                        src_stale = alias_targets_stale(src_targets, state);
+                    if (byte_op.src->getType()->isPointerType() ||
+                        byte_op.src->getType()->isArrayType()) {
+                        src_targets_resolved =
+                            collect_pointer_expr_targets(byte_op.src, state, src_targets);
+                        if (!src_stale) src_stale = alias_targets_stale(src_targets, state);
                     }
                 }
                 AliasTargets dst_targets;
@@ -1278,13 +1342,57 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                                        /*increment=*/false, /*is_conditional=*/true, src_stale,
                                        state, diagnose);
                 }
+                llvm::SmallVector<LocalWriteTarget, 4> fallback_locals;
+                if (!all_resolved || dst_targets.empty())
+                    collect_local_write_targets(byte_op.dst, fallback_locals, true, 0, &state);
                 if (src_stale) {
                     for (const VarDecl* v : dst_targets.locals) state.stale_locals.insert(v);
-                    if (!all_resolved || dst_targets.empty()) {
-                        llvm::SmallVector<LocalWriteTarget, 4> fallback;
-                        collect_local_write_targets(byte_op.dst, fallback, true, 0, &state);
-                        for (const LocalWriteTarget& t : fallback) state.stale_locals.insert(t.var);
+                    for (const LocalWriteTarget& t : fallback_locals)
+                        state.stale_locals.insert(t.var);
+                }
+                // Update tracked pointer aliases when a byte copy/fill overwrites a pointer local.
+                AliasTargets copied_ptr_targets;
+                bool copied_ptr_ok = false;
+                if (byte_op.src && src_targets_resolved && !src_targets.receiver &&
+                    src_targets.fields.empty() && !src_targets.locals.empty()) {
+                    copied_ptr_ok = true;
+                    for (const VarDecl* src_var : src_targets.locals) {
+                        if (!src_var->getType()->isPointerType()) {
+                            copied_ptr_ok = false;
+                            break;
+                        }
+                        if (auto it = state.ptr_targets.find(src_var);
+                            it != state.ptr_targets.end())
+                            copied_ptr_targets.insert(it->second);
+                        if (state.ptr_unknown.count(src_var) != 0) copied_ptr_ok = false;
                     }
+                }
+                const VarDecl* direct_dst = direct_addr_of_local(byte_op.dst);
+                const VarDecl* direct_src = direct_addr_of_local(byte_op.src);
+                bool complete_ptr_copy = false;
+                if (byte_op.is_raw_copy && byte_len && direct_dst && direct_src &&
+                    direct_dst->getType()->isPointerType() &&
+                    direct_src->getType()->isPointerType() && all_resolved && copied_ptr_ok &&
+                    !dst_targets.receiver && dst_targets.fields.empty() &&
+                    dst_targets.locals.size() == 1 && *dst_targets.locals.begin() == direct_dst &&
+                    src_targets.locals.size() == 1 && *src_targets.locals.begin() == direct_src) {
+                    const int64_t dst_bytes =
+                        gate.context.getTypeSizeInChars(direct_dst->getType()).getQuantity();
+                    const int64_t src_bytes =
+                        gate.context.getTypeSizeInChars(direct_src->getType()).getQuantity();
+                    complete_ptr_copy = dst_bytes > 0 && dst_bytes == src_bytes &&
+                                        *byte_len == static_cast<uint64_t>(dst_bytes);
+                }
+                for (const VarDecl* v : dst_targets.locals) {
+                    if (!v->getType()->isPointerType()) continue;
+                    if (complete_ptr_copy)
+                        state.set_ptr_targets(v, copied_ptr_targets, true);
+                    else
+                        state.add_ptr_targets(v, copied_ptr_targets, false);
+                }
+                for (const LocalWriteTarget& t : fallback_locals) {
+                    if (!t.var->getType()->isPointerType()) continue;
+                    state.add_ptr_targets(t.var, copied_ptr_targets, false);
                 }
                 return;
             }

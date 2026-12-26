@@ -1,6 +1,12 @@
 # safecpp
 
-`safecpp` is a standalone, freestanding C++23 safety toolkit combining compile-time safe types, Clang AST / UAF / CFG static enforcement plugins, and TLA+ formal verification helpers.
+`safecpp` is a standalone, freestanding C++ safety toolkit combining compile-time safe types, Clang AST / UAF / CFG static enforcement plugins, and TLA+ formal verification helpers.
+
+## Supported C++ Standards
+
+- **`safecpp check` / Clang plugin gates (all 10 checks)**: **C++14, C++17, C++20, C++23, and C++26**. Pass `--std c++14` (or `c++17` / `c++20` / `c++23` / `c++26`), `-- -std=...`, or use your project's `compile_commands.json` via `-p`.
+- **Core freestanding headers (C++14, C++17, C++20, C++23, C++26)**: `integer_types.h`, `trap.h`, `linear_type.h`, `complete_reset.h`, `initialized_memory.h`, `checked_arithmetic.h`, `integer_conversion_base.h`, `async_ownership.h`, `validated_view.h`, `shard_affinity.h`, `object_lifetime.h`, `sensitive_context.h`.
+- **Extended C++20+ headers (C++20, C++23, C++26)**: `range_int.h`, `modular_int.h`, `integer_conversion.h`, `checked_index_range.h`, `byte_span.h`, `semantic_int.h`, `bounded_io.h`, and hosted `bounded_io_span.h`.
 
 ## Check C++ lifetimes and initialization with `safecpp check`
 
@@ -13,11 +19,13 @@ cmake --build build/safecpp --target safecpp_clang_plugin
 ```
 
 The launcher next to the plugin selects the compiler and plugin paths.
-It includes safecpp headers automatically. For individual files it uses
-C++23 and accepts extra compiler flags after `--`.
+It includes safecpp headers automatically. For individual files it defaults to
+C++23, supports `--std c++14|c++17|c++20|c++23|c++26`, and accepts extra compiler
+flags after `--`.
 
 ```bash
 build/safecpp/safecpp check example.cc -- -Iinclude -DDEBUG
+build/safecpp/safecpp check --std c++17 example.cc
 build/safecpp/safecpp check --checks cfg,heap example.cc
 ```
 

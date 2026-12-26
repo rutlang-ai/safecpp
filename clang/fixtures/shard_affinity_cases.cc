@@ -233,4 +233,97 @@ void function_local_embedded_static() {
     (void)fn_tls_holder;
 }
 
+// Inline globals, static class members, anonymous namespace, lambdas, and templates.
+// expected-warning@+1 {{[shard] shard-local object 'inline_shared_cache' cannot have shared global or static storage}}
+inline LocalCache inline_shared_cache;
+inline thread_local LocalCache inline_tls_cache;
+
+struct StaticMemberBox {
+    // expected-warning@+1 {{[shard] shard-local object 'shared_member' cannot have shared global or static storage}}
+    static inline LocalCache shared_member;
+    static inline thread_local LocalCache tls_member;
+    static inline LocalCache* ptr_member = nullptr;
+};
+
+namespace {
+// expected-warning@+1 {{[shard] shard-local object 'anon_shared_cache' cannot have shared global or static storage}}
+LocalCache anon_shared_cache;
+thread_local LocalCache anon_tls_cache;
+}  // namespace
+
+void lambda_static_local_shard() {
+    auto fn = []() {
+        // expected-warning@+1 {{[shard] shard-local object 'lambda_static' cannot have shared global or static storage}}
+        static LocalCache lambda_static;
+        thread_local LocalCache lambda_tls;
+        LocalCache stack_cache;
+        return lambda_static.entries + lambda_tls.entries + stack_cache.entries;
+    };
+    (void)fn();
+}
+
+template <typename T>
+struct SAFECPP_SHARD_MESSAGE TemplateEnvelope {
+    T item;
+};
+
+struct GoodPod {
+    safecpp::u64 a;
+    safecpp::u32 b;
+};
+
+struct BaseWithRef {
+    int& ref;
+};
+
+// expected-warning@+1 {{[shard] transferable message embeds raw pointer or reference field 'BaseWithRef.ref'}}
+struct SAFECPP_SHARD_MESSAGE BadInheritedRefMessage : BaseWithRef {
+    safecpp::u64 id;
+};
+
+struct SpanArrayBox {
+    std::array<std::span<const char>, 2> spans;
+};
+
+struct SAFECPP_SHARD_MESSAGE BadSpanArrayMessage {
+    // expected-warning@+1 {{[shard] transferable message embeds borrowed view field 'box.spans}}
+    SpanArrayBox box;
+};
+
+struct SAFECPP_SHARD_MESSAGE BadAnnotatedMemberInMsg {
+    // expected-warning@+1 {{[shard] transferable message embeds shard-local field 'tag_field'}}
+    SAFECPP_SHARD_LOCAL int tag_field = 0;
+};
+
+struct SAFECPP_SHARD_MESSAGE BadRefFieldMessage {
+    // expected-warning@+1 {{[shard] transferable message embeds raw pointer or reference field 'ref'}}
+    int& ref;
+};
+
+template <typename T>
+void instantiate_template_envelopes() {
+    TemplateEnvelope<GoodPod> ok{};
+    (void)ok;
+    // expected-warning@+1 {{[shard] transferable message embeds raw pointer or reference field 'item'}}
+    TemplateEnvelope<int*> bad_ptr{};
+    (void)bad_ptr;
+    // expected-warning@+1 {{[shard] transferable message embeds shard-local field 'item'}}
+    TemplateEnvelope<LocalCache> bad_local{};
+    (void)bad_local;
+    // expected-warning@+1 {{[shard] transferable message embeds borrowed view field 'item'}}
+    TemplateEnvelope<std::string_view> bad_sv{};
+    (void)bad_sv;
+}
+
+void trigger_template_envelopes() {
+    instantiate_template_envelopes<int>();
+    // Unevaluated contexts referencing shard-local types are clean.
+    constexpr auto sz = sizeof(LocalCache);
+    using LocalAlias = decltype(LocalCache{});
+    static_assert(sz >= sizeof(int));
+    static_assert(sizeof(LocalAlias) == sz);
+    static_assert(noexcept(LocalCache{}));
+    static_assert(requires(LocalCache& c) { c.entries; });
+}
+
 }  // namespace shard_cases

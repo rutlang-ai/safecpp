@@ -112,4 +112,22 @@ void bounds(unsigned n) {
     // expected-warning@+1 {{tracked byte array cannot escape into a lambda}}
     auto callback = [&full] { return full[0]; };
 }
+
+void exact_boundary_and_const_spans() {
+    SAFECPP_TRACK_INIT Byte bytes[8];
+    std::span<Byte, 8> fixed(bytes);
+    auto head = fixed.first<4>();
+    auto tail = fixed.last<4>();
+    for (unsigned i = 0; i < 4; ++i) head[i] = static_cast<Byte>(i);
+    // Zero-length subspan at exact end is allowed.
+    auto empty_end = fixed.subspan<8, 0>();
+    consume(empty_end.data(), empty_end.size());
+    std::span<const Byte, 4> chead = head;
+    consume(chead.data(), chead.size());
+    // Tail is still uninitialized.
+    // expected-warning@+1 {{read of byte range not initialized on every path}}
+    consume(tail.data(), tail.size());
+    for (unsigned i = 0; i < 4; ++i) tail[i] = 9;
+    consume(fixed.data(), fixed.size());
+}
 }  // namespace span_tests

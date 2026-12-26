@@ -68,7 +68,7 @@ public:
     [[nodiscard, gnu::always_inline]] constexpr ModularBits shift_left(
         range_int<B, E, Storage> dist) const {
         if constexpr (sizeof(T) < sizeof(int)) {
-            range_int<1, u64{1} << (sizeof(T) * __CHAR_BIT__)> factor;
+            range_int<1, u64{1} << (sizeof(T) * __CHAR_BIT__), i64> factor;
             if (!factor.try_set(u64{1} << dist.to_u64())) return ModularBits{0};
             return ModularBits{detail::ModularAccess::mul(bits_, factor.template to<T>())};
         } else {

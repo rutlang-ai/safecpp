@@ -394,4 +394,98 @@ char bad_wrap_head_or_tail_cond_false_invalidates_tail(SplitBuffer& buf) {
     return t.front();
 }
 
+// Loop-carried, conditional short-circuit, and multi-level template forwarding cases.
+char bad_loop_carried_head_invalidation_for(SplitBuffer& buf, int n) {
+    auto h = buf.head();
+    char acc = 0;
+    for (int i = 0; i < n; ++i) {
+        // expected-warning@+1 {{after owning lease/slot}}
+        acc += h.front();
+        buf.consume_head(1);
+    }
+    return acc;
+}
+
+char good_loop_refreshed_head_view(SplitBuffer& buf, int n) {
+    char acc = 0;
+    for (int i = 0; i < n; ++i) {
+        auto h = buf.head();
+        acc += h.front();
+        buf.consume_head(1);
+    }
+    return acc;
+}
+
+char good_loop_disjoint_tail_preserved(SplitBuffer& buf, int n) {
+    auto t = buf.tail();
+    char acc = 0;
+    for (int i = 0; i < n; ++i) {
+        acc += t.front();
+        buf.consume_head(1);
+    }
+    return acc;
+}
+
+char bad_while_loop_invalidation(SplitBuffer& buf, int n) {
+    auto h = buf.head();
+    char acc = 0;
+    while (n-- > 0) {
+        // expected-warning@+1 {{after owning lease/slot}}
+        acc += h.front();
+        wrap_head(buf);
+    }
+    return acc;
+}
+
+template <typename B>
+void template_wrap_head(B& b) {
+    b.consume_head(1);
+}
+
+template <typename B>
+void template_wrap_head_l2(B& b) {
+    template_wrap_head(b);
+}
+
+char good_template_wrap_preserves_tail(SplitBuffer& buf) {
+    auto t = buf.tail();
+    template_wrap_head_l2(buf);
+    return t.front();
+}
+
+char bad_template_wrap_invalidates_head(SplitBuffer& buf) {
+    auto h = buf.head();
+    template_wrap_head_l2(buf);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return h.front();
+}
+
+char bad_short_circuit_invalidation(SplitBuffer& buf, bool flag) {
+    auto h = buf.head();
+    if (flag && (buf.consume_head(1), true)) {
+        // expected-warning@+1 {{after owning lease/slot}}
+        return h.front();
+    }
+    // Reaching here implies flag == false, so consume_head(1) never executed.
+    return h.front();
+}
+
+char bad_short_circuit_join_invalidation(SplitBuffer& buf, bool flag) {
+    auto h = buf.head();
+    if (flag && (buf.consume_head(1), true)) {
+        (void)0;
+    }
+    // Joined path may have executed consume_head(1).
+    // expected-warning@+1 {{after owning lease/slot}}
+    return h.front();
+}
+
+char good_short_circuit_preserves_tail(SplitBuffer& buf, bool flag) {
+    auto t = buf.tail();
+    if (flag && (buf.consume_head(1), true)) {
+        return t.front();
+    }
+    return t.front();
+}
+
 }  // namespace storage_invalidation_cases

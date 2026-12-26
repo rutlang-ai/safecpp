@@ -27,19 +27,19 @@ struct origin_authority {
     u64 host_hash = 0;  // 0 = invalid
     u16 port = 0;       // 0 = invalid
 
-    [[nodiscard]] constexpr bool is_valid() const noexcept {
+    SAFECPP_NODISCARD constexpr bool is_valid() const noexcept {
         return scheme_id != 0 && host_hash != 0 && port != 0;
     }
 
-    [[nodiscard]] constexpr bool same_origin(const origin_authority& other) const noexcept {
+    SAFECPP_NODISCARD constexpr bool same_origin(const origin_authority& other) const noexcept {
         return is_valid() && other.is_valid() && scheme_id == other.scheme_id &&
                host_hash == other.host_hash && port == other.port;
     }
 
-    [[nodiscard]] constexpr bool operator==(const origin_authority& other) const noexcept {
+    SAFECPP_NODISCARD constexpr bool operator==(const origin_authority& other) const noexcept {
         return scheme_id == other.scheme_id && host_hash == other.host_hash && port == other.port;
     }
-    [[nodiscard]] constexpr bool operator!=(const origin_authority& other) const noexcept {
+    SAFECPP_NODISCARD constexpr bool operator!=(const origin_authority& other) const noexcept {
         return !(*this == other);
     }
 };
@@ -52,23 +52,23 @@ class identity_digest {
 public:
     constexpr identity_digest() noexcept = default;
 
-    [[nodiscard]] static constexpr identity_digest anonymous() noexcept {
+    SAFECPP_NODISCARD static constexpr identity_digest anonymous() noexcept {
         return identity_digest(1, 0);
     }
 
-    [[nodiscard]] static constexpr bool try_from(u64 raw, identity_digest* out) noexcept {
+    SAFECPP_NODISCARD static constexpr bool try_from(u64 raw, identity_digest* out) noexcept {
         if (out == nullptr || raw == 0) return false;
         *out = identity_digest(raw, 0);
         return true;
     }
 
-    [[nodiscard]] constexpr bool is_valid() const noexcept { return digest_ != 0; }
-    [[nodiscard]] constexpr u64 raw() const noexcept { return digest_; }
+    SAFECPP_NODISCARD constexpr bool is_valid() const noexcept { return digest_ != 0; }
+    SAFECPP_NODISCARD constexpr u64 raw() const noexcept { return digest_; }
 
-    [[nodiscard]] constexpr bool operator==(const identity_digest& other) const noexcept {
+    SAFECPP_NODISCARD constexpr bool operator==(const identity_digest& other) const noexcept {
         return digest_ == other.digest_;
     }
-    [[nodiscard]] constexpr bool operator!=(const identity_digest& other) const noexcept {
+    SAFECPP_NODISCARD constexpr bool operator!=(const identity_digest& other) const noexcept {
         return digest_ != other.digest_;
     }
 };
@@ -81,19 +81,19 @@ class policy_digest {
 public:
     constexpr policy_digest() noexcept = default;
 
-    [[nodiscard]] static constexpr bool try_from(u64 raw, policy_digest* out) noexcept {
+    SAFECPP_NODISCARD static constexpr bool try_from(u64 raw, policy_digest* out) noexcept {
         if (out == nullptr || raw == 0) return false;
         *out = policy_digest(raw, 0);
         return true;
     }
 
-    [[nodiscard]] constexpr bool is_valid() const noexcept { return digest_ != 0; }
-    [[nodiscard]] constexpr u64 raw() const noexcept { return digest_; }
+    SAFECPP_NODISCARD constexpr bool is_valid() const noexcept { return digest_ != 0; }
+    SAFECPP_NODISCARD constexpr u64 raw() const noexcept { return digest_; }
 
-    [[nodiscard]] constexpr bool operator==(const policy_digest& other) const noexcept {
+    SAFECPP_NODISCARD constexpr bool operator==(const policy_digest& other) const noexcept {
         return digest_ == other.digest_;
     }
-    [[nodiscard]] constexpr bool operator!=(const policy_digest& other) const noexcept {
+    SAFECPP_NODISCARD constexpr bool operator!=(const policy_digest& other) const noexcept {
         return digest_ != other.digest_;
     }
 };
@@ -115,7 +115,7 @@ class reuse_key {
 public:
     constexpr reuse_key() noexcept = default;
 
-    [[nodiscard]] static constexpr bool try_make(origin_authority destination,
+    SAFECPP_NODISCARD static constexpr bool try_make(origin_authority destination,
                                                  identity_digest identity,
                                                  policy_digest policy,
                                                  bool verified,
@@ -126,23 +126,23 @@ public:
         return true;
     }
 
-    [[nodiscard]] constexpr bool is_valid() const noexcept {
+    SAFECPP_NODISCARD constexpr bool is_valid() const noexcept {
         return destination_.is_valid() && identity_.is_valid() && policy_.is_valid();
     }
 
-    [[nodiscard]] constexpr origin_authority destination() const noexcept { return destination_; }
-    [[nodiscard]] constexpr identity_digest identity() const noexcept { return identity_; }
-    [[nodiscard]] constexpr policy_digest policy() const noexcept { return policy_; }
-    [[nodiscard]] constexpr bool is_verified() const noexcept { return verified_; }
+    SAFECPP_NODISCARD constexpr origin_authority destination() const noexcept { return destination_; }
+    SAFECPP_NODISCARD constexpr identity_digest identity() const noexcept { return identity_; }
+    SAFECPP_NODISCARD constexpr policy_digest policy() const noexcept { return policy_; }
+    SAFECPP_NODISCARD constexpr bool is_verified() const noexcept { return verified_; }
 
-    [[nodiscard]] constexpr bool matches(const reuse_key& other) const noexcept {
+    SAFECPP_NODISCARD constexpr bool matches(const reuse_key& other) const noexcept {
         if (!is_valid() || !other.is_valid()) return false;
         return destination_.same_origin(other.destination_) && identity_ == other.identity_ &&
                policy_ == other.policy_ && verified_ == other.verified_;
     }
 };
 
-[[nodiscard]] constexpr bool try_reuse_connection(const reuse_key& pooled,
+SAFECPP_NODISCARD constexpr bool try_reuse_connection(const reuse_key& pooled,
                                                   const reuse_key& request) noexcept {
     // Never reuse an unverified session when the request requires verification,
     // and never reuse across differing destinations, credentials, or policies.
@@ -191,14 +191,14 @@ public:
     template <size_t N>
     explicit constexpr sensitive_value(const u8 (&buf)[N]) noexcept : data_(buf), len_(N) {}
 
-    [[nodiscard]] constexpr size_t size() const noexcept { return len_; }
-    [[nodiscard]] constexpr bool empty() const noexcept { return len_ == 0; }
+    SAFECPP_NODISCARD constexpr size_t size() const noexcept { return len_; }
+    SAFECPP_NODISCARD constexpr bool empty() const noexcept { return len_ == 0; }
 
-    [[nodiscard]] SAFECPP_REDACTED constexpr redacted_log_view redact() const noexcept {
+    SAFECPP_NODISCARD SAFECPP_REDACTED constexpr redacted_log_view redact() const noexcept {
         return redacted_log_view{"[REDACTED]", len_};
     }
 
-    [[nodiscard]] constexpr forward_outcome try_forward(const origin_authority& original,
+    SAFECPP_NODISCARD constexpr forward_outcome try_forward(const origin_authority& original,
                                                         const origin_authority& target,
                                                         forward_policy policy,
                                                         const u8** out_data,
@@ -237,7 +237,7 @@ public:
 
     ~secret_buffer() noexcept { wipe(); }
 
-    [[nodiscard]] bool try_assign(const u8* src, size_t len) noexcept {
+    SAFECPP_NODISCARD bool try_assign(const u8* src, size_t len) noexcept {
         if (len > Capacity || (len > 0 && src == nullptr)) return false;
         // Copy before wiping so slices aliasing bytes_ are preserved without UB.
         if (len > 0 && src != bytes_) __builtin_memmove(bytes_, src, len);
@@ -251,14 +251,14 @@ public:
         len_ = 0;
     }
 
-    [[nodiscard]] size_t size() const noexcept { return len_; }
+    SAFECPP_NODISCARD size_t size() const noexcept { return len_; }
 
     template <typename Tag>
-    [[nodiscard]] sensitive_value<Tag> as_sensitive() const noexcept {
+    SAFECPP_NODISCARD sensitive_value<Tag> as_sensitive() const noexcept {
         return sensitive_value<Tag>(bytes_, len_);
     }
 
-    [[nodiscard]] SAFECPP_REDACTED redacted_log_view redact() const noexcept {
+    SAFECPP_NODISCARD SAFECPP_REDACTED redacted_log_view redact() const noexcept {
         return redacted_log_view{"[REDACTED]", len_};
     }
 };

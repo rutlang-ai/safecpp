@@ -125,4 +125,43 @@ void too_small(Byte n) {
     // expected-warning@+1 {{cannot prove access}}
     for (unsigned i = 0; i < n; ++i) buffer[i] = 1;
 }
+
+void nested_and_constexpr_loops(bool flag) {
+    SAFECPP_TRACK_INIT Byte linear[8];
+    if constexpr (true) {
+        for (unsigned i = 0; i < 8; ++i) {
+            linear[i] = 1;
+        }
+    }
+    emit(linear, 8);
+
+    // Non-linear computed index expression must fail closed conservatively.
+    SAFECPP_TRACK_INIT Byte grid[8];
+    for (unsigned r = 0; r < 2; ++r) {
+        for (unsigned c = 0; c < 4; ++c) {
+            // expected-warning@+1 {{cannot prove access}}
+            grid[r * 4 + c] = 1;
+        }
+    }
+    // expected-warning@+1 {{read of byte range not initialized on every path}}
+    emit(grid, 8);
+
+    SAFECPP_TRACK_INIT Byte cond_buf[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        if (flag) {
+            cond_buf[i] = 1;
+        } else {
+            cond_buf[i] = 2;
+        }
+    }
+    emit(cond_buf, 4);
+
+    SAFECPP_TRACK_INIT Byte bad_skip[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        if (i == 2) continue;
+        bad_skip[i] = 3;
+    }
+    // expected-warning@+1 {{read of byte range not initialized on every path}}
+    emit(bad_skip, 4);
+}
 }  // namespace loop_tests

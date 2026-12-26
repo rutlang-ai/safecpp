@@ -410,6 +410,26 @@ void handle(const char* value MAYBE_SENSITIVE) {
                 self.assertFalse(invocation['executionSuccessful'])
                 self.assertIn(diagnostic, invocation['toolExecutionNotifications'][0]['message']['text'])
 
+    def test_incremental_cache_invalidates_on_language_and_exception_flags(self):
+        cache = self.root / 'flag-cache'
+        self.source.write_text('''#include "safecpp/sensitive_context.h"
+SAFECPP_LOG_SINK void write_log(const char*);
+void f(const char* tok SAFECPP_SENSITIVE, const char* pub) {
+#if defined(__cpp_exceptions)
+    write_log(tok);
+#else
+    write_log(pub);
+#endif
+}
+''')
+        opts = ['--incremental', '--cache-dir', cache, '--checks', 'sensitive', self.source]
+        self.assertIn('0 cached', self.run_cli(0, *opts, '--', '-fno-exceptions'))
+        self.assertIn('1 cached', self.run_cli(0, *opts, '--', '-fno-exceptions'))
+        # Switching to -fexceptions must miss the cache and report the violation.
+        out = self.run_cli(1, *opts, '--', '-fexceptions')
+        self.assertIn('0 cached', out)
+        self.assertIn('sensitive=1', out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

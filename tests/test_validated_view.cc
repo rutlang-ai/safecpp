@@ -107,10 +107,43 @@ void test_continuation_across_suspension() {
     }
 }
 
+void test_version_and_epoch_boundaries() {
+    // Zero is invalid for both input_version and policy_epoch.
+    input_version v{};
+    policy_epoch e{};
+    EXPECT(!v.is_valid() && !e.is_valid());
+    EXPECT(!input_version::try_from(0, &v));
+    EXPECT(!policy_epoch::try_from(0, &e));
+    EXPECT(!input_version::try_from(1, nullptr));
+    EXPECT(!policy_epoch::try_from(1, nullptr));
+    EXPECT(!v.try_bump() && !e.try_bump());
+
+    // Saturation at UINT64_MAX must fail closed without wrapping to 0.
+    input_version vmax{};
+    policy_epoch emax{};
+    EXPECT(input_version::try_from(UINT64_MAX, &vmax));
+    EXPECT(policy_epoch::try_from(UINT64_MAX, &emax));
+    EXPECT(!vmax.try_bump() && vmax.raw() == UINT64_MAX);
+    EXPECT(!emax.try_bump() && emax.raw() == UINT64_MAX);
+
+    // Null output pointers fail closed cleanly.
+    const u8 path[] = {'/', 'o', 'k'};
+    raw_view<HttpPathTag> raw(path, input_version::initial());
+    EXPECT(!try_parse_view(
+        raw,
+        [](const u8* d, size_t n, const u8** out_p, size_t* out_n) noexcept {
+            *out_p = d;
+            *out_n = n;
+            return true;
+        },
+        static_cast<parsed_view<HttpPathTag>*>(nullptr)));
+}
+
 }  // namespace
 
 int main() {
     test_validation_pipeline_and_version_binding();
     test_continuation_across_suspension();
+    test_version_and_epoch_boundaries();
     return 0;
 }

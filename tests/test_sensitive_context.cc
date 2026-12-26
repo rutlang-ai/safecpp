@@ -143,11 +143,46 @@ void test_secret_buffer_wipe() {
     EXPECT(buf.size() == 0);
 }
 
+void test_origin_and_digest_edge_cases() {
+    // Missing scheme, host_hash, or port makes origin invalid.
+    EXPECT(!(origin_authority{0, 1, 443}).is_valid());
+    EXPECT(!(origin_authority{2, 0, 443}).is_valid());
+    EXPECT(!(origin_authority{2, 1, 0}).is_valid());
+
+    // Port or scheme differences must not match same_origin.
+    origin_authority http80{1, 0xABCDULL, 80};
+    origin_authority https80{2, 0xABCDULL, 80};
+    origin_authority https443{2, 0xABCDULL, 443};
+    EXPECT(!http80.same_origin(https80));
+    EXPECT(!https80.same_origin(https443));
+
+    // Zero or null-out digest creation must fail closed.
+    identity_digest id{};
+    policy_digest pol{};
+    EXPECT(!identity_digest::try_from(0, &id));
+    EXPECT(!identity_digest::try_from(1, nullptr));
+    EXPECT(!policy_digest::try_from(0, &pol));
+    EXPECT(!policy_digest::try_from(1, nullptr));
+
+    // Null output pointers on try_forward must fail closed.
+    const u8 tok[] = {'a', 'b'};
+    sensitive_value<AuthorizationTag> sv(tok);
+    const u8* out_p = nullptr;
+    size_t out_n = 0;
+    EXPECT(sv.try_forward(https443, https443, forward_policy::SameOriginOnly, nullptr, &out_n) ==
+           forward_outcome::Denied);
+    EXPECT(sv.try_forward(https443, https443, forward_policy::SameOriginOnly, &out_p, nullptr) ==
+           forward_outcome::Denied);
+    EXPECT(sv.try_forward(origin_authority{}, https443, forward_policy::ExplicitCrossOriginAllow,
+                          &out_p, &out_n) == forward_outcome::Denied);
+}
+
 }  // namespace
 
 int main() {
     test_reuse_keys();
     test_destination_aware_forwarding_and_redaction();
     test_secret_buffer_wipe();
+    test_origin_and_digest_edge_cases();
     return 0;
 }

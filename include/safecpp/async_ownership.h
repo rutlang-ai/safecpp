@@ -31,35 +31,40 @@ class SAFECPP_CONSUMABLE(unknown) submission_ticket {
     bool valid_ = false;
 
     friend class async_slot;
-    constexpr submission_ticket(u64 slot_id, u64 gen, bool valid) noexcept
+    SAFECPP_CONSTEXPR_DTOR submission_ticket(u64 slot_id, u64 gen, bool valid) noexcept
         : slot_id_(slot_id), generation_(gen), valid_(valid) {}
+
+    SAFECPP_SET_TYPESTATE(consumed)
+    SAFECPP_CONSTEXPR_DTOR void clear_moved_from_() noexcept { valid_ = false; }
 
 public:
     SAFECPP_RETURN_TYPESTATE(consumed)
-    constexpr submission_ticket() noexcept = default;
+    SAFECPP_CONSTEXPR_DTOR submission_ticket() noexcept = default;
 
     submission_ticket(const submission_ticket&) = delete;
     submission_ticket& operator=(const submission_ticket&) = delete;
 
     SAFECPP_RETURN_TYPESTATE(unknown)
-    constexpr submission_ticket(submission_ticket&& other) noexcept
+    SAFECPP_CONSTEXPR_DTOR submission_ticket(
+        submission_ticket&& other SAFECPP_RETURN_TYPESTATE(consumed)) noexcept
         : slot_id_(other.slot_id_), generation_(other.generation_), valid_(other.valid_) {
-        other.valid_ = false;
+        other.clear_moved_from_();
     }
 
     SAFECPP_CALLABLE_WHEN(consumed)
-    constexpr ~submission_ticket() noexcept {}
+    SAFECPP_CONSTEXPR_DTOR ~submission_ticket() noexcept {}
 
-    [[nodiscard]] SAFECPP_TEST_TYPESTATE(unconsumed) constexpr bool is_valid() const noexcept {
+    SAFECPP_NODISCARD SAFECPP_TEST_TYPESTATE(unconsumed) SAFECPP_CONSTEXPR_DTOR bool is_valid()
+        const noexcept {
         return valid_;
     }
 
-    [[nodiscard]] constexpr u64 slot_id() const noexcept { return slot_id_; }
-    [[nodiscard]] constexpr u64 generation() const noexcept { return generation_; }
+    SAFECPP_NODISCARD SAFECPP_CONSTEXPR_DTOR u64 slot_id() const noexcept { return slot_id_; }
+    SAFECPP_NODISCARD SAFECPP_CONSTEXPR_DTOR u64 generation() const noexcept { return generation_; }
 
     SAFECPP_CALLABLE_WHEN(unconsumed)
     SAFECPP_SET_TYPESTATE(consumed)
-    constexpr void consume_internal_() noexcept { valid_ = false; }
+    SAFECPP_CONSTEXPR_DTOR void consume_internal_() noexcept { valid_ = false; }
 };
 
 // Evidence that a backend observed terminal completion for a specific (slot_id, generation).
@@ -75,10 +80,10 @@ public:
         : slot_id_(slot_id), generation_(generation), result_code_(result_code),
           canceled_(canceled) {}
 
-    [[nodiscard]] constexpr u64 slot_id() const noexcept { return slot_id_; }
-    [[nodiscard]] constexpr u64 generation() const noexcept { return generation_; }
-    [[nodiscard]] constexpr i32 result_code() const noexcept { return result_code_; }
-    [[nodiscard]] constexpr bool was_canceled() const noexcept { return canceled_; }
+    SAFECPP_NODISCARD constexpr u64 slot_id() const noexcept { return slot_id_; }
+    SAFECPP_NODISCARD constexpr u64 generation() const noexcept { return generation_; }
+    SAFECPP_NODISCARD constexpr i32 result_code() const noexcept { return result_code_; }
+    SAFECPP_NODISCARD constexpr bool was_canceled() const noexcept { return canceled_; }
 };
 
 // Unforgeable proof that a slot has no in-flight kernel operation and zero
@@ -89,35 +94,40 @@ class SAFECPP_CONSUMABLE(unknown) quiescent_proof {
     bool valid_ = false;
 
     friend class async_slot;
-    constexpr quiescent_proof(u64 slot_id, u64 gen, bool valid) noexcept
+    SAFECPP_CONSTEXPR_DTOR quiescent_proof(u64 slot_id, u64 gen, bool valid) noexcept
         : slot_id_(slot_id), generation_(gen), valid_(valid) {}
+
+    SAFECPP_SET_TYPESTATE(consumed)
+    SAFECPP_CONSTEXPR_DTOR void clear_moved_from_() noexcept { valid_ = false; }
 
 public:
     SAFECPP_RETURN_TYPESTATE(consumed)
-    constexpr quiescent_proof() noexcept = default;
+    SAFECPP_CONSTEXPR_DTOR quiescent_proof() noexcept = default;
 
     quiescent_proof(const quiescent_proof&) = delete;
     quiescent_proof& operator=(const quiescent_proof&) = delete;
 
     SAFECPP_RETURN_TYPESTATE(unknown)
-    constexpr quiescent_proof(quiescent_proof&& other) noexcept
+    SAFECPP_CONSTEXPR_DTOR quiescent_proof(
+        quiescent_proof&& other SAFECPP_RETURN_TYPESTATE(consumed)) noexcept
         : slot_id_(other.slot_id_), generation_(other.generation_), valid_(other.valid_) {
-        other.valid_ = false;
+        other.clear_moved_from_();
     }
 
     SAFECPP_CALLABLE_WHEN(consumed)
-    constexpr ~quiescent_proof() noexcept {}
+    SAFECPP_CONSTEXPR_DTOR ~quiescent_proof() noexcept {}
 
-    [[nodiscard]] SAFECPP_TEST_TYPESTATE(unconsumed) constexpr bool is_valid() const noexcept {
+    SAFECPP_NODISCARD SAFECPP_TEST_TYPESTATE(unconsumed) SAFECPP_CONSTEXPR_DTOR bool is_valid()
+        const noexcept {
         return valid_;
     }
 
-    [[nodiscard]] constexpr u64 slot_id() const noexcept { return slot_id_; }
-    [[nodiscard]] constexpr u64 generation() const noexcept { return generation_; }
+    SAFECPP_NODISCARD SAFECPP_CONSTEXPR_DTOR u64 slot_id() const noexcept { return slot_id_; }
+    SAFECPP_NODISCARD SAFECPP_CONSTEXPR_DTOR u64 generation() const noexcept { return generation_; }
 
     SAFECPP_CALLABLE_WHEN(unconsumed)
     SAFECPP_SET_TYPESTATE(consumed)
-    constexpr void dismiss() noexcept { valid_ = false; }
+    SAFECPP_CONSTEXPR_DTOR void dismiss() noexcept { valid_ = false; }
 };
 
 // Linear user lease token: holds a live reference count on an async_slot so
@@ -128,29 +138,40 @@ class SAFECPP_CONSUMABLE(unknown) async_user_lease {
     bool active_ = false;
 
     friend class async_slot;
-    constexpr async_user_lease(u64 slot_id, u64 gen, bool active) noexcept
+    SAFECPP_CONSTEXPR_DTOR async_user_lease(u64 slot_id, u64 gen, bool active) noexcept
         : slot_id_(slot_id), generation_(gen), active_(active) {}
+
+    SAFECPP_SET_TYPESTATE(consumed)
+    SAFECPP_CONSTEXPR_DTOR void clear_moved_from_() noexcept { active_ = false; }
 
 public:
     SAFECPP_RETURN_TYPESTATE(consumed)
-    constexpr async_user_lease() noexcept = default;
+    SAFECPP_CONSTEXPR_DTOR async_user_lease() noexcept = default;
 
     async_user_lease(const async_user_lease&) = delete;
     async_user_lease& operator=(const async_user_lease&) = delete;
 
-    SAFECPP_CALLABLE_WHEN(consumed)
-    constexpr ~async_user_lease() noexcept {}
+    SAFECPP_RETURN_TYPESTATE(unknown)
+    SAFECPP_CONSTEXPR_DTOR async_user_lease(
+        async_user_lease&& other SAFECPP_RETURN_TYPESTATE(consumed)) noexcept
+        : slot_id_(other.slot_id_), generation_(other.generation_), active_(other.active_) {
+        other.clear_moved_from_();
+    }
 
-    [[nodiscard]] SAFECPP_TEST_TYPESTATE(unconsumed) constexpr bool is_valid() const noexcept {
+    SAFECPP_CALLABLE_WHEN(consumed)
+    SAFECPP_CONSTEXPR_DTOR ~async_user_lease() noexcept {}
+
+    SAFECPP_NODISCARD SAFECPP_TEST_TYPESTATE(unconsumed) SAFECPP_CONSTEXPR_DTOR bool is_valid()
+        const noexcept {
         return active_;
     }
 
-    [[nodiscard]] constexpr u64 slot_id() const noexcept { return slot_id_; }
-    [[nodiscard]] constexpr u64 generation() const noexcept { return generation_; }
+    SAFECPP_NODISCARD SAFECPP_CONSTEXPR_DTOR u64 slot_id() const noexcept { return slot_id_; }
+    SAFECPP_NODISCARD SAFECPP_CONSTEXPR_DTOR u64 generation() const noexcept { return generation_; }
 
     SAFECPP_CALLABLE_WHEN(unconsumed)
     SAFECPP_SET_TYPESTATE(consumed)
-    constexpr void consume_internal_() noexcept { active_ = false; }
+    SAFECPP_CONSTEXPR_DTOR void consume_internal_() noexcept { active_ = false; }
 };
 
 class async_slot {
@@ -168,26 +189,26 @@ public:
     async_slot(const async_slot&) = delete;
     async_slot& operator=(const async_slot&) = delete;
 
-    [[nodiscard]] constexpr u64 slot_id() const noexcept { return slot_id_; }
-    [[nodiscard]] constexpr u64 generation() const noexcept { return generation_; }
-    [[nodiscard]] constexpr async_state state() const noexcept { return state_; }
-    [[nodiscard]] constexpr u32 active_users() const noexcept { return active_users_; }
-    [[nodiscard]] constexpr bool is_closing() const noexcept { return closing_; }
-    [[nodiscard]] constexpr bool is_in_flight() const noexcept {
+    SAFECPP_NODISCARD constexpr u64 slot_id() const noexcept { return slot_id_; }
+    SAFECPP_NODISCARD constexpr u64 generation() const noexcept { return generation_; }
+    SAFECPP_NODISCARD constexpr async_state state() const noexcept { return state_; }
+    SAFECPP_NODISCARD constexpr u32 active_users() const noexcept { return active_users_; }
+    SAFECPP_NODISCARD constexpr bool is_closing() const noexcept { return closing_; }
+    SAFECPP_NODISCARD constexpr bool is_in_flight() const noexcept {
         return state_ == async_state::Submitting || state_ == async_state::Submitted ||
                state_ == async_state::CancelRequested;
     }
-    [[nodiscard]] constexpr i32 last_result() const noexcept { return last_result_; }
+    SAFECPP_NODISCARD constexpr i32 last_result() const noexcept { return last_result_; }
 
     // Acquire a user lease to observe the slot. Denied while closing.
-    [[nodiscard]] SAFECPP_RETURN_TYPESTATE(unknown) constexpr async_user_lease
+    SAFECPP_NODISCARD SAFECPP_RETURN_TYPESTATE(unknown) SAFECPP_CONSTEXPR_DTOR async_user_lease
     try_acquire_user() noexcept {
         if (closing_ || active_users_ == UINT32_MAX) return async_user_lease(0, 0, false);
         ++active_users_;
         return async_user_lease(slot_id_, generation_, true);
     }
 
-    [[nodiscard]] constexpr bool release_user(
+    SAFECPP_NODISCARD SAFECPP_CONSTEXPR_DTOR bool release_user(
         async_user_lease&& lease SAFECPP_CONSUME_PARAM) noexcept {
         const bool match = lease.active_ && lease.slot_id_ == slot_id_ &&
                            lease.generation_ == generation_ && active_users_ > 0;
@@ -198,7 +219,7 @@ public:
     }
 
     // Begin an asynchronous submission. Succeeds only from Idle when not closing.
-    [[nodiscard]] SAFECPP_RETURN_TYPESTATE(unknown) constexpr submission_ticket
+    SAFECPP_NODISCARD SAFECPP_RETURN_TYPESTATE(unknown) SAFECPP_CONSTEXPR_DTOR submission_ticket
     try_begin_submit() noexcept {
         if (closing_ || state_ != async_state::Idle) return submission_ticket(0, 0, false);
         state_ = async_state::Submitting;
@@ -206,7 +227,7 @@ public:
         return submission_ticket(slot_id_, generation_, true);
     }
 
-    [[nodiscard]] constexpr bool on_submit_ok(
+    SAFECPP_NODISCARD SAFECPP_CONSTEXPR_DTOR bool on_submit_ok(
         submission_ticket&& ticket SAFECPP_CONSUME_PARAM) noexcept {
         const bool ok = ticket.valid_ && ticket.slot_id_ == slot_id_ &&
                         ticket.generation_ == generation_ && state_ == async_state::Submitting;
@@ -216,7 +237,7 @@ public:
         return true;
     }
 
-    [[nodiscard]] constexpr bool on_submit_failed(
+    SAFECPP_NODISCARD SAFECPP_CONSTEXPR_DTOR bool on_submit_failed(
         submission_ticket&& ticket SAFECPP_CONSUME_PARAM) noexcept {
         const bool ok = ticket.valid_ && ticket.slot_id_ == slot_id_ &&
                         ticket.generation_ == generation_ && state_ == async_state::Submitting;
@@ -228,7 +249,7 @@ public:
 
     // Request cancellation. Never recycles storage; awaits terminal completion.
     // Late cancellation after completion is an idempotent no-op returning false.
-    [[nodiscard]] constexpr bool request_cancel() noexcept {
+    SAFECPP_NODISCARD constexpr bool request_cancel() noexcept {
         if (state_ == async_state::Submitted) {
             state_ = async_state::CancelRequested;
             return true;
@@ -246,7 +267,7 @@ public:
     // Observe terminal completion from the I/O backend. Accepts both Submitted
     // and CancelRequested (handling cancel-racing-completion), rejects stale
     // generations and duplicate completions.
-    [[nodiscard]] constexpr bool on_terminal_completion(completion_evidence ev) noexcept {
+    SAFECPP_NODISCARD constexpr bool on_terminal_completion(completion_evidence ev) noexcept {
         if (ev.slot_id() != slot_id_ || ev.generation() != generation_) return false;
         if (completion_observed_) return false;
         if (state_ != async_state::Submitted && state_ != async_state::CancelRequested)
@@ -259,7 +280,7 @@ public:
 
     // Mint an unforgeable quiescent proof only when no backend operation is in
     // flight and every user lease has been released.
-    [[nodiscard]] SAFECPP_RETURN_TYPESTATE(unknown) constexpr quiescent_proof
+    SAFECPP_NODISCARD SAFECPP_RETURN_TYPESTATE(unknown) SAFECPP_CONSTEXPR_DTOR quiescent_proof
     try_prove_quiescent() const noexcept {
         if (is_in_flight() || active_users_ != 0) return quiescent_proof(0, 0, false);
         if (state_ != async_state::Idle && state_ != async_state::Completed)
@@ -268,7 +289,7 @@ public:
     }
 
     // Recycle the slot for a new lifetime, bumping generation to invalidate stale tokens.
-    [[nodiscard]] constexpr bool try_recycle(
+    SAFECPP_NODISCARD SAFECPP_CONSTEXPR_DTOR bool try_recycle(
         quiescent_proof&& proof SAFECPP_CONSUME_PARAM) noexcept {
         const bool ok = proof.valid_ && proof.slot_id_ == slot_id_ &&
                         proof.generation_ == generation_ && !is_in_flight() && active_users_ == 0 &&

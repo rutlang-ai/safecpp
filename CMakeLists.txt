@@ -16,14 +16,15 @@ endif()
 option(SAFECPP_BUILD_TESTS "Build and register safecpp standalone unit and tooling tests" ${PROJECT_IS_TOP_LEVEL})
 option(SAFECPP_BUILD_CLANG_PLUGIN "Build the safecpp Clang AST & UAF safety plugin (.so)" OFF)
 
-# Freestanding header-only C++23 safety primitives (zero C++ stdlib, no exceptions, no RTTI)
+# Freestanding header-only safety primitives (C++14+ core, C++20+ range/bounded-io/semantic types;
+# zero C++ stdlib, no exceptions, no RTTI)
 add_library(safecpp_headers INTERFACE)
 add_library(safecpp::headers ALIAS safecpp_headers)
 target_include_directories(safecpp_headers INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
-target_compile_features(safecpp_headers INTERFACE cxx_std_23)
+target_compile_features(safecpp_headers INTERFACE cxx_std_14)
 
 if(SAFECPP_BUILD_CLANG_PLUGIN)
     find_package(LLVM REQUIRED CONFIG)
@@ -115,6 +116,15 @@ if(SAFECPP_BUILD_TESTS)
     target_compile_options(test_safecpp_sensitive_context PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
     add_test(NAME test_safecpp_sensitive_context COMMAND test_safecpp_sensitive_context)
 
+    add_executable(test_safecpp_arithmetic_headers tests/test_arithmetic_headers.cc)
+    target_link_libraries(test_safecpp_arithmetic_headers PRIVATE safecpp::headers)
+    target_compile_options(test_safecpp_arithmetic_headers PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+    add_test(NAME test_safecpp_arithmetic_headers COMMAND test_safecpp_arithmetic_headers)
+
+    add_executable(test_safecpp_trap_death_bin tests/test_trap_death.cc)
+    target_link_libraries(test_safecpp_trap_death_bin PRIVATE safecpp::headers)
+    target_compile_options(test_safecpp_trap_death_bin PRIVATE -O2 -fno-exceptions -fno-rtti -Wall -Wextra)
+
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         add_test(NAME test_safecpp_bounded_io_codegen
             COMMAND ${CMAKE_COMMAND}
@@ -124,7 +134,8 @@ if(SAFECPP_BUILD_TESTS)
         )
         add_test(NAME test_safecpp_bounded_io_compile_fail
             COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only
-                -Werror=unused-result -Werror=return-stack-address -Xclang -verify
+                -Werror=unused-result -Werror=return-stack-address
+                -Xclang -verify -Xclang -verify-ignore-unexpected=note
                 -I${CMAKE_CURRENT_SOURCE_DIR}/include
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bounded_io_compile_fail.cc
         )
@@ -175,6 +186,36 @@ if(SAFECPP_BUILD_TESTS)
                 -Xclang -verify -Xclang -verify-ignore-unexpected=note
                 -I${CMAKE_CURRENT_SOURCE_DIR}/include
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sensitive_context_compile_fail.cc
+        )
+        add_test(NAME test_safecpp_arithmetic_headers_compile_fail
+            COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only
+                -Werror=unused-result -Xclang -verify -Xclang -verify-ignore-unexpected=note
+                -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_arithmetic_headers_compile_fail.cc
+        )
+        add_test(NAME test_safecpp_sensitive_context_codegen
+            COMMAND ${CMAKE_COMMAND}
+                -DCOMPILER=${CMAKE_CXX_COMPILER}
+                -DINCLUDE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/include
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sensitive_context_codegen.cmake
+        )
+        add_test(NAME test_safecpp_object_lifetime_codegen
+            COMMAND ${CMAKE_COMMAND}
+                -DCOMPILER=${CMAKE_CXX_COMPILER}
+                -DINCLUDE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/include
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_object_lifetime_codegen.cmake
+        )
+        add_test(NAME test_safecpp_shard_affinity_codegen
+            COMMAND ${CMAKE_COMMAND}
+                -DCOMPILER=${CMAKE_CXX_COMPILER}
+                -DINCLUDE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/include
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shard_affinity_codegen.cmake
+        )
+        add_test(NAME test_safecpp_async_ownership_codegen
+            COMMAND ${CMAKE_COMMAND}
+                -DCOMPILER=${CMAKE_CXX_COMPILER}
+                -DINCLUDE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/include
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_async_ownership_codegen.cmake
         )
         if(SAFECPP_BUILD_CLANG_PLUGIN)
             include(tests/gates.cmake)
@@ -276,10 +317,38 @@ if(SAFECPP_BUILD_TESTS)
             add_test(NAME test_safecpp_check_cli COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_check_cli.py
                 "${_safecpp_bin}/safecpp" check)
+            add_test(NAME test_safecpp_llvm_upgrade_matrix COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_llvm_upgrade_matrix.py
+                "${_safecpp_bin}/safecpp" check)
+            add_test(NAME test_safecpp_crash_and_cxx23 COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_crash_and_cxx23.py
+                "${_safecpp_bin}/safecpp" check)
+            add_test(NAME test_safecpp_headers_macros_pch COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_headers_macros_pch.py
+                "${_safecpp_clang}" "${_safecpp_bin}/safecpp" check)
             add_test(NAME test_safecpp_cfg_cli COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cfg_cli.py
                 "${_safecpp_bin}/safecpp-cfg")
         endif()
+        add_test(NAME test_safecpp_freestanding_headers COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_freestanding_check.py
+            "${CMAKE_CXX_COMPILER}" "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_freestanding_headers.cc")
+        if(SAFECPP_BUILD_CLANG_PLUGIN)
+            add_test(NAME test_safecpp_cpp_standards COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cpp_standards.py
+                "${CMAKE_CXX_COMPILER}" "${CMAKE_CURRENT_SOURCE_DIR}/include"
+                "${_safecpp_bin}/safecpp" check)
+        else()
+            add_test(NAME test_safecpp_cpp_standards COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cpp_standards.py
+                "${CMAKE_CXX_COMPILER}" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        endif()
+        add_test(NAME test_safecpp_trap_death COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_trap_death.py
+            $<TARGET_FILE:test_safecpp_trap_death_bin>)
+        add_test(NAME test_safecpp_auxiliary_scripts COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_auxiliary_scripts.py)
         add_test(NAME test_safecpp_tlc_runner
             COMMAND ${Python3_EXECUTABLE} -m unittest discover
                 -s ${CMAKE_CURRENT_SOURCE_DIR}/tests

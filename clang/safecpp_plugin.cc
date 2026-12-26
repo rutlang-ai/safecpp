@@ -25,7 +25,9 @@
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 #include <deque>
+#include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <vector>
@@ -9937,7 +9939,10 @@ public:
 
 struct ByteWriteOp {
     const Expr* dst = nullptr;
-    const Expr* src = nullptr;  // nullptr for byte-zero operations
+    const Expr* src = nullptr;    // nullptr for byte-zero operations
+    const Expr* count = nullptr;  // byte count (or element count if is_wide); nullptr if unknown
+    bool is_wide = false;
+    bool is_raw_copy = false;  // true only for exact raw byte/wide copy operations
 };
 
 static const Expr* safecpp_addr_of_operand(const Expr* expr) {
@@ -9965,31 +9970,66 @@ static bool match_byte_write_op(const CallExpr* call, ByteWriteOp& out) {
     const unsigned n = call->getNumArgs();
     if (name == "memcpy" || name == "__builtin_memcpy" || name == "__builtin___memcpy_chk" ||
         name == "memmove" || name == "__builtin_memmove" || name == "__builtin___memmove_chk" ||
-        name == "mempcpy" || name == "__builtin_mempcpy" || name == "__builtin___mempcpy_chk" ||
-        name == "strcpy" || name == "__builtin_strcpy" || name == "__builtin___strcpy_chk" ||
-        name == "strncpy" || name == "__builtin_strncpy" || name == "__builtin___strncpy_chk" ||
-        name == "stpcpy" || name == "__builtin_stpcpy" || name == "__builtin___stpcpy_chk" ||
-        name == "stpncpy" || name == "__builtin_stpncpy" || name == "__builtin___stpncpy_chk" ||
-        name == "strcat" || name == "__builtin_strcat" || name == "__builtin___strcat_chk" ||
-        name == "strncat" || name == "__builtin_strncat" || name == "__builtin___strncat_chk" ||
-        name == "wmemcpy" || name == "wmemmove" || name == "wcscpy" || name == "wcsncpy" ||
-        name == "wcscat" || name == "wcsncat" || name == "memset" || name == "__builtin_memset" ||
-        name == "__builtin___memset_chk" || name == "wmemset") {
+        name == "mempcpy" || name == "__builtin_mempcpy" || name == "__builtin___mempcpy_chk") {
         if (n < 2) return false;
         out.dst = call->getArg(0);
         out.src = call->getArg(1);
+        out.count = n >= 3 ? call->getArg(2) : nullptr;
+        out.is_raw_copy = true;
+        return true;
+    }
+    if (name == "wmemcpy" || name == "wmemmove") {
+        if (n < 2) return false;
+        out.dst = call->getArg(0);
+        out.src = call->getArg(1);
+        out.count = n >= 3 ? call->getArg(2) : nullptr;
+        out.is_wide = true;
+        out.is_raw_copy = true;
+        return true;
+    }
+    if (name == "strncpy" || name == "__builtin_strncpy" || name == "__builtin___strncpy_chk" ||
+        name == "stpncpy" || name == "__builtin_stpncpy" || name == "__builtin___stpncpy_chk" ||
+        name == "memset" || name == "__builtin_memset" || name == "__builtin___memset_chk") {
+        if (n < 2) return false;
+        out.dst = call->getArg(0);
+        out.src = call->getArg(1);
+        out.count = n >= 3 ? call->getArg(2) : nullptr;
+        return true;
+    }
+    if (name == "wcsncpy" || name == "wmemset") {
+        if (n < 2) return false;
+        out.dst = call->getArg(0);
+        out.src = call->getArg(1);
+        out.count = n >= 3 ? call->getArg(2) : nullptr;
+        out.is_wide = true;
+        return true;
+    }
+    if (name == "strcpy" || name == "__builtin_strcpy" || name == "__builtin___strcpy_chk" ||
+        name == "stpcpy" || name == "__builtin_stpcpy" || name == "__builtin___stpcpy_chk" ||
+        name == "strcat" || name == "__builtin_strcat" || name == "__builtin___strcat_chk" ||
+        name == "strncat" || name == "__builtin_strncat" || name == "__builtin___strncat_chk" ||
+        name == "wcscpy" || name == "wcscat" || name == "wcsncat") {
+        if (n < 2) return false;
+        out.dst = call->getArg(0);
+        out.src = call->getArg(1);
+        // Unbounded string ops have no copy length (and *_chk arg 2 is destination buffer size);
+        // strncat/wcsncat always write a trailing NUL even when the limit argument is 0.
+        out.count = nullptr;
         return true;
     }
     if (name == "bcopy" || name == "__builtin_bcopy") {
         if (n < 2) return false;
         out.src = call->getArg(0);
         out.dst = call->getArg(1);
+        out.count = n >= 3 ? call->getArg(2) : nullptr;
+        out.is_raw_copy = true;
         return true;
     }
     if (name == "bzero" || name == "__builtin_bzero" || name == "explicit_bzero") {
         if (n < 1) return false;
         out.dst = call->getArg(0);
         out.src = nullptr;
+        out.count = n >= 2 ? call->getArg(1) : nullptr;
         return true;
     }
     return false;

@@ -115,11 +115,46 @@ def compile_flags(entry):
     return flags
 
 
-def commands(database, files):
+def has_std_flag(flags):
+    for flag in flags:
+        if flag == '--std' or flag == '-std' or flag.startswith(('-std=', '--std=')):
+            return True
+    return False
+
+
+def strip_std_flags(flags):
+    stripped = []
+    index = 0
+    while index < len(flags):
+        flag = flags[index]
+        if flag in ('-std', '--std'):
+            index += 2
+            continue
+        if flag.startswith(('-std=', '--std=')):
+            index += 1
+            continue
+        stripped.append(flag)
+        index += 1
+    return stripped
+
+
+def valid_std(value):
+    if not value or value.startswith('-') or any(ch.isspace() for ch in value):
+        raise argparse.ArgumentTypeError(
+            f'invalid C++ standard {value!r}, e.g. c++14, c++17, c++20, c++23, c++26')
+    return value
+
+
+def commands(database, files, std=None, extra_has_std=False):
     requested = {Path(f).resolve() for f in files}
     if not database:
         for path in sorted(requested):
-            yield Path.cwd(), path, ['-std=c++23', str(path)]
+            flags = [str(path)]
+            if std:
+                flags.insert(0, f'-std={std}')
+            elif not extra_has_std:
+                flags.insert(0, '-std=c++23')
+            yield Path.cwd(), path, flags
         return
     if database.is_dir():
         database = database / 'compile_commands.json'
@@ -136,7 +171,10 @@ def commands(database, files):
                 '.cc', '.cpp', '.cxx', '.c++', '.cppm'):
             continue
         seen.add(path)
-        yield cwd, path, compile_flags(entry)
+        flags = compile_flags(entry)
+        if std:
+            flags = [f'-std={std}', *strip_std_flags(flags)]
+        yield cwd, path, flags
     if requested - seen:
         raise ValueError('missing compile commands for ' + ', '.join(map(str, sorted(requested - seen))))
 
@@ -199,6 +237,9 @@ def main(argv, *, cfg_only=False):
     parser.add_argument('files', nargs='*', metavar='FILE', help='C++ source files')
     parser.add_argument('-p', '--build-path', type=Path,
                         help='compile_commands.json or its directory (default to all C++ entries)')
+    parser.add_argument('--std', type=valid_std, metavar='STD',
+                        help='C++ language standard (e.g. c++14, c++17, c++20, c++23, c++26; '
+                             'default: c++23 for standalone files, database flag for -p)')
     parser.add_argument('-j', '--jobs', type=int, default=1, help='concurrent Clang jobs (default: 1)')
     parser.add_argument('--incremental', action='store_true',
                         help='reuse clean results after checking compiler inputs')
@@ -224,7 +265,8 @@ def main(argv, *, cfg_only=False):
     compiler = str(Path(args.clang).absolute()) if '/' in args.clang else args.clang
     failed = 0
     try:
-        jobs = list(commands(args.build_path, args.files))
+        jobs = list(commands(args.build_path, args.files,
+                             std=args.std, extra_has_std=has_std_flag(extra)))
         if not jobs:
             parser.error('no C++ compile commands selected')
         checkout = ''

@@ -66,6 +66,7 @@ REQUIRED_LATTICE_THEOREMS = (
     "transferAssignViaSlotWeak_sound",
     "transferEscapeSlot_sound",
     "stale_snapshot_ref_unsound",
+    "missing_ptr_nul_invalidation_unsound",
 )
 
 PURE_CORE_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
@@ -230,17 +231,48 @@ class LeanBvAndLatticeTests(unittest.TestCase):
                     f"Unexpected axioms in ArithmeticBounds: {unexpected}",
                 )
 
-            # 3. Differential check: Lean BitVec 64 executable model vs real C++23 safecpp headers.
+            # 3. Differential check: Lean BitVec executable model vs real C++23 safecpp headers.
             lean_diff_exe = work_lean / ".lake" / "build" / "bin" / "arithmetic_diff_check"
             self.assertTrue(lean_diff_exe.is_file(), f"Missing {lean_diff_exe}")
-            lean_out = subprocess.run(
-                [str(lean_diff_exe)],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=True,
-            ).stdout.splitlines()
-            self.assertGreater(len(lean_out), 200, "Unexpectedly few differential test vectors from Lean")
+
+            # Verify both 64-bit and 32-bit size_t modes emit consistent vectors cleanly.
+            lean_outputs: dict[str, list[str]] = {}
+            for bits in ("64", "32"):
+                out = subprocess.run(
+                    [str(lean_diff_exe), "--size-t-bits", bits],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=True,
+                ).stdout.splitlines()
+                self.assertGreater(
+                    len(out),
+                    200,
+                    f"Unexpectedly few differential test vectors from Lean ({bits}-bit)",
+                )
+                self.assertEqual(
+                    out[0],
+                    f"size_t_bits\t{bits}",
+                    f"Unexpected size_t_bits header for {bits}-bit Lean output: {out[0]!r}",
+                )
+                lean_outputs[bits] = out
+
+            self.assertIn(
+                "fits_bytes_i64\t4294967296\t9223372036854775807\ttrue",
+                lean_outputs["64"],
+            )
+            self.assertFalse(
+                any(line.startswith("fits_bytes_i32\t") for line in lean_outputs["64"]),
+                "64-bit Lean output must not emit fits_bytes_i32 lines",
+            )
+            self.assertIn(
+                "fits_bytes_i32\t4294967296\t4294967295\tfalse",
+                lean_outputs["32"],
+            )
+            self.assertFalse(
+                any(line.startswith("fits_bytes_i64\t") for line in lean_outputs["32"]),
+                "32-bit Lean output must not emit fits_bytes_i64 lines",
+            )
 
             oracle_bin = find_oracle_binary()
             if oracle_bin:
@@ -251,16 +283,31 @@ class LeanBvAndLatticeTests(unittest.TestCase):
                     timeout=30,
                     check=True,
                 ).stdout.splitlines()
+                self.assertGreater(len(cpp_out), 0, "Empty output from C++ differential oracle")
+                m = re.fullmatch(r"size_t_bits\t(32|64)", cpp_out[0])
+                self.assertIsNotNone(
+                    m,
+                    f"Unexpected size_t_bits header from C++ oracle: {cpp_out[0]!r}",
+                )
+                assert m is not None
+                size_t_bits = m.group(1)
+                lean_out = subprocess.run(
+                    [str(lean_diff_exe), "--size-t-bits", size_t_bits],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=True,
+                ).stdout.splitlines()
                 self.assertEqual(
                     len(lean_out),
                     len(cpp_out),
-                    f"Differential vector count mismatch: Lean={len(lean_out)} vs C++={len(cpp_out)}",
+                    f"Differential vector count mismatch ({size_t_bits}-bit): Lean={len(lean_out)} vs C++={len(cpp_out)}",
                 )
                 for idx, (l_line, c_line) in enumerate(zip(lean_out, cpp_out), start=1):
                     self.assertEqual(
                         l_line,
                         c_line,
-                        f"Lean vs C++ mismatch at vector line {idx}:\n  Lean: {l_line}\n  C++:  {c_line}",
+                        f"Lean vs C++ mismatch ({size_t_bits}-bit) at vector line {idx}:\n  Lean: {l_line}\n  C++:  {c_line}",
                     )
             elif os.environ.get("SAFECPP_REQUIRE_LEAN") == "1":
                 self.fail(

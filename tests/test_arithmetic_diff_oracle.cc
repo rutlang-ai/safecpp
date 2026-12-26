@@ -1,4 +1,6 @@
 #include <inttypes.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 
 #include "safecpp/bounded_io.h"
@@ -56,6 +58,10 @@ void emit_try_u64_to_i64() {
 }  // namespace
 
 int main() {
+    static_assert(sizeof(size_t) == 4 || sizeof(size_t) == 8,
+                  "differential oracle expects a 32-bit or 64-bit size_t");
+    printf("size_t_bits\t%u\n", static_cast<unsigned>(sizeof(size_t) * 8));
+
     // 1. try_u64_to_i64<INT64_MAX>, <100>, <0>
     emit_try_u64_to_i64<INT64_MAX>();
     emit_try_u64_to_i64<100>();
@@ -76,14 +82,26 @@ int main() {
         }
     }
 
-    // 3. fits_bytes<i64> (64-bit size_t)
-    constexpr u64 kAvailValues[] = {0ULL, 1ULL, 64ULL, kInt64MaxU64, 0xffffffffffffffffULL};
-    for (u64 c_bits : kU64EdgeValues) {
-        const i64 c = static_cast<i64>(c_bits);
-        for (u64 avail : kAvailValues) {
-            const bool ok = safecpp::detail::fits_bytes(c, static_cast<size_t>(avail));
-            printf("fits_bytes_i64\t%" PRIu64 "\t%" PRIu64 "\t%s\n",
-                   c_bits, avail, ok ? "true" : "false");
+    // 3. fits_bytes<i64> (select exact model and vectors matching target size_t width)
+    if constexpr (sizeof(size_t) == 8) {
+        constexpr u64 kAvailValues[] = {0ULL, 1ULL, 64ULL, kInt64MaxU64, 0xffffffffffffffffULL};
+        for (u64 c_bits : kU64EdgeValues) {
+            const i64 c = static_cast<i64>(c_bits);
+            for (u64 avail : kAvailValues) {
+                const bool ok = safecpp::detail::fits_bytes(c, static_cast<size_t>(avail));
+                printf("fits_bytes_i64\t%" PRIu64 "\t%" PRIu64 "\t%s\n",
+                       c_bits, avail, ok ? "true" : "false");
+            }
+        }
+    } else {
+        constexpr u32 kAvailValues32[] = {0U, 1U, 64U, 0x7fffffffU, 0xffffffffU};
+        for (u64 c_bits : kU64EdgeValues) {
+            const i64 c = static_cast<i64>(c_bits);
+            for (u32 avail : kAvailValues32) {
+                const bool ok = safecpp::detail::fits_bytes(c, static_cast<size_t>(avail));
+                printf("fits_bytes_i32\t%" PRIu64 "\t%" PRIu32 "\t%s\n",
+                       c_bits, avail, ok ? "true" : "false");
+            }
         }
     }
 
@@ -113,38 +131,39 @@ int main() {
     }
 
     // 5. bounded_cstring_writer append guard (cap, len, n)
-    constexpr u64 kCaps[] = {0ULL, 1ULL, 4ULL, 16ULL};
-    constexpr u64 kLens[] = {0ULL, 1ULL, 3ULL, 15ULL};
-    constexpr u64 kAppendNs[] = {
-        0ULL, 1ULL, 2ULL, 3ULL, 16ULL, kInt64MaxU64, 0xffffffffffffffffULL,
+    constexpr size_t kCaps[] = {0, 1, 4, 16};
+    constexpr size_t kLens[] = {0, 1, 3, 15};
+    constexpr size_t kAppendNs[] = {
+        0, 1, 2, 3, 16, static_cast<size_t>(SIZE_MAX / 2), SIZE_MAX,
     };
     const char src[16] = {
         'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a',
         'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a',
     };
-    for (u64 cap : kCaps) {
-        for (u64 len : kLens) {
+    for (size_t cap : kCaps) {
+        for (size_t len : kLens) {
             char buf[16] = {};
-            safecpp::bounded_cstring_writer w0(buf, static_cast<size_t>(cap));
+            safecpp::bounded_cstring_writer w0(buf, cap);
             if (w0.is_valid() && len <= w0.capacity()) {
-                for (u64 n : kAppendNs) {
+                for (size_t n : kAppendNs) {
                     char case_buf[16] = {};
-                    safecpp::bounded_cstring_writer w(case_buf, static_cast<size_t>(cap));
-                    for (u64 i = 0; i < len; ++i) {
+                    safecpp::bounded_cstring_writer w(case_buf, cap);
+                    for (size_t i = 0; i < len; ++i) {
                         if (!w.try_push_char('x')) return 2;
                     }
-                    const bool ok = w.try_append_chars(src, static_cast<size_t>(n));
+                    const bool ok = w.try_append_chars(src, n);
                     printf("writer_can_append\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%s\n",
-                           cap, len, n, ok ? "true" : "false");
+                           static_cast<u64>(cap), static_cast<u64>(len), static_cast<u64>(n),
+                           ok ? "true" : "false");
                 }
-            } else if (!w0.is_valid() && len == 0ULL) {
-                constexpr u64 kInvalidNs[] = {0ULL, 1ULL};
-                for (u64 n : kInvalidNs) {
+            } else if (!w0.is_valid() && len == 0) {
+                constexpr size_t kInvalidNs[] = {0, 1};
+                for (size_t n : kInvalidNs) {
                     char case_buf[16] = {};
-                    safecpp::bounded_cstring_writer w(case_buf, static_cast<size_t>(cap));
-                    const bool ok = w.try_append_chars(src, static_cast<size_t>(n));
+                    safecpp::bounded_cstring_writer w(case_buf, cap);
+                    const bool ok = w.try_append_chars(src, n);
                     printf("writer_can_append\t%" PRIu64 "\t0\t%" PRIu64 "\t%s\n",
-                           cap, n, ok ? "true" : "false");
+                           static_cast<u64>(cap), static_cast<u64>(n), ok ? "true" : "false");
                 }
             }
         }

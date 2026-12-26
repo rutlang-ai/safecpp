@@ -21,8 +21,11 @@ Proves (with complete machine-checked proofs and zero external dependencies):
      update and pre-update alias capture (`transferAssignViaSlot_sound`);
    - closure invocation / mutable `char**` escape resolving live backing arrays before clearing
      slot aliases (`transferEscapeSlot_sound`).
-4. Negative soundness counterexample (`stale_snapshot_ref_unsound`): proves that omitting live
-   `slotAliases` resolution on pointer references breaks soundness after rebinding `p = buf`.
+4. Negative soundness counterexamples:
+   - `stale_snapshot_ref_unsound`: proves that omitting live `slotAliases` resolution on pointer
+     references breaks soundness after rebinding `p = buf`.
+   - `missing_ptr_nul_invalidation_unsound`: proves that omitting pointer-NUL invalidation from
+     `invalidateArrays` breaks soundness when an aliased backing array is written.
 -/
 
 namespace SafeCpp.CStringLattice
@@ -166,11 +169,14 @@ theorem sound_join_right {a₁ a₂ : AbsState} {c : ConcreteMem} (hs : Sound a�
 
 /-! ### 2. Abstract Helper Operators (`invalidate_arrays`, `collect_slot_backing_arrays`) -/
 
-/-- Erase a predicate of potentially-mutated arrays from `provenNulArr` and `provenNulTail`. -/
+/-- Erase a predicate of potentially-mutated arrays from `provenNulArr`, `provenNulTail`,
+    and `provenNulPtr` for any pointer whose `ptrAliases` intersects `touched`
+    (mirrors `invalidate_arrays` in `clang/cstring_safety.inc:773-787`). -/
 def invalidateArrays (a : AbsState) (touched : ArrId → Prop) : AbsState :=
   { a with
     provenNulArr := fun arr => a.provenNulArr arr ∧ ¬touched arr
-    provenNulTail := fun arr => a.provenNulTail arr ∧ ¬touched arr }
+    provenNulTail := fun arr => a.provenNulTail arr ∧ ¬touched arr
+    provenNulPtr := fun q => a.provenNulPtr q ∧ ¬∃ arr, a.ptrAliases q arr ∧ touched arr }
 
 /-- Resolve live backing arrays of a slot `s` through `slotAliases s` -> `ptrAliases p`
     (mirrors `collect_aliased_char_arrays` + `collect_slot_backing_arrays`). -/
@@ -179,8 +185,10 @@ def liveSlotBackingArrays (a : AbsState) (s : SlotId) (arr : ArrId) : Prop :=
 
 /-! ### 3. Concrete Operations & Soundness of Transfer Functions -/
 
-/-- Concrete direct write of a non-NUL byte to `target` at an arbitrary index (may clobber NUL). -/
-def concreteWriteArray (c : ConcreteMem) (target : ArrId) (newHasNul newTailNul : Bool)
+/-- Concrete direct write of a non-NUL byte to `target` at an arbitrary index (may clobber NUL
+    for `target` itself and for any pointer currently targeting `target`). -/
+def concreteWriteArray (c : ConcreteMem) (target : ArrId)
+    (newHasNul newTailNul : Bool) (newPtrNul : PtrId → Bool)
     (himpl : newTailNul = true → newHasNul = true) : ConcreteMem where
   arrHasNul arr := if arr == target then newHasNul else c.arrHasNul arr
   arrTailNul arr := if arr == target then newTailNul else c.arrTailNul arr
@@ -190,15 +198,16 @@ def concreteWriteArray (c : ConcreteMem) (target : ArrId) (newHasNul newTailNul 
     · have hbeq : (arr == target) = false := beq_false_of_ne heq
       simp [hbeq] at ht ⊢; exact c.tailImpliesNul arr ht
   ptrTarget := c.ptrTarget
-  ptrNul := c.ptrNul
+  ptrNul q := if c.ptrTarget q == some target then newPtrNul q else c.ptrNul q
   slotTarget := c.slotTarget
   intVal := c.intVal
 
 /-- Concrete interior write at index `< cap - 1` when `arrTailNul target = true`:
-    tail NUL at `arr[cap - 1]` is untouched, so both `arrTailNul` and `arrHasNul` remain true. -/
+    tail NUL at `arr[cap - 1]` is untouched, so `arrTailNul`, `arrHasNul`, and `ptrNul`
+    for pointers into `target` all remain intact. -/
 def concreteWriteInterior (c : ConcreteMem) (target : ArrId)
     (_htail : c.arrTailNul target = true) : ConcreteMem :=
-  concreteWriteArray c target true true (fun _ => rfl)
+  concreteWriteArray c target true true c.ptrNul (fun _ => rfl)
 
 theorem transferWriteInterior_sound {a : AbsState} {c : ConcreteMem} {target : ArrId}
     (hs : Sound a c) (habs_tail : a.provenNulTail target) :
@@ -215,16 +224,20 @@ theorem transferWriteInterior_sound {a : AbsState} {c : ConcreteMem} {target : A
     · subst heq; simp
     · have hbeq : (arr == target) = false := beq_false_of_ne heq
       simp [hbeq]; exact hs.nulTail arr h
-  nulPtr := hs.nulPtr
+  nulPtr q h := by
+    unfold concreteWriteInterior concreteWriteArray
+    dsimp
+    split <;> exact hs.nulPtr q h
   nonneg := hs.nonneg
   ptrAl := hs.ptrAl
   slotAl := hs.slotAl
 
 theorem transferWriteArray_sound {a : AbsState} {c : ConcreteMem} {target : ArrId}
-    {newHasNul newTailNul : Bool} (himpl : newTailNul = true → newHasNul = true)
+    {newHasNul newTailNul : Bool} {newPtrNul : PtrId → Bool}
+    (himpl : newTailNul = true → newHasNul = true)
     (hs : Sound a c) :
     Sound (invalidateArrays a (fun arr => arr = target))
-          (concreteWriteArray c target newHasNul newTailNul himpl) where
+          (concreteWriteArray c target newHasNul newTailNul newPtrNul himpl) where
   nulArr arr h := by
     unfold concreteWriteArray
     have hbeq : (arr == target) = false := beq_false_of_ne h.2
@@ -233,18 +246,24 @@ theorem transferWriteArray_sound {a : AbsState} {c : ConcreteMem} {target : ArrI
     unfold concreteWriteArray
     have hbeq : (arr == target) = false := beq_false_of_ne h.2
     simp [hbeq]; exact hs.nulTail arr h.1
-  nulPtr := hs.nulPtr
+  nulPtr q h := by
+    unfold concreteWriteArray
+    dsimp
+    by_cases hqt : c.ptrTarget q = some target
+    · exact False.elim (h.2 ⟨target, hs.ptrAl q target hqt, rfl⟩)
+    · simp [hqt]; exact hs.nulPtr q h.1
   nonneg := hs.nonneg
   ptrAl := hs.ptrAl
   slotAl := hs.slotAl
 
 /-- Writing through pointer `p` (when `c.ptrTarget p = some target`):
-    invalidating all `a.ptrAliases p` preserves soundness. -/
+    invalidating all `a.ptrAliases p` (and any pointer aliasing those arrays) preserves soundness. -/
 theorem transferWriteViaPtr_sound {a : AbsState} {c : ConcreteMem} {p : PtrId} {target : ArrId}
-    {newHasNul newTailNul : Bool} (himpl : newTailNul = true → newHasNul = true)
+    {newHasNul newTailNul : Bool} {newPtrNul : PtrId → Bool}
+    (himpl : newTailNul = true → newHasNul = true)
     (hs : Sound a c) (hpt : c.ptrTarget p = some target) :
     Sound (invalidateArrays a (a.ptrAliases p))
-          (concreteWriteArray c target newHasNul newTailNul himpl) where
+          (concreteWriteArray c target newHasNul newTailNul newPtrNul himpl) where
   nulArr arr h := by
     unfold concreteWriteArray
     have hne : arr ≠ target := by
@@ -257,20 +276,27 @@ theorem transferWriteViaPtr_sound {a : AbsState} {c : ConcreteMem} {p : PtrId} {
       intro heq; subst heq; exact h.2 (hs.ptrAl p arr hpt)
     have hbeq : (arr == target) = false := beq_false_of_ne hne
     simp [hbeq]; exact hs.nulTail arr h.1
-  nulPtr := hs.nulPtr
+  nulPtr q h := by
+    unfold concreteWriteArray
+    dsimp
+    by_cases hqt : c.ptrTarget q = some target
+    · exact False.elim (h.2 ⟨target, hs.ptrAl q target hqt, hs.ptrAl p target hpt⟩)
+    · simp [hqt]; exact hs.nulPtr q h.1
   nonneg := hs.nonneg
   ptrAl := hs.ptrAl
   slotAl := hs.slotAl
 
 /-- Writing through dereferenced `char**` (`(*pp)[k] = 'x'`) or live pointer reference
     (`char*& ref = p; p = buf; ref[k] = 'x'`): resolving dynamically through
-    `liveSlotBackingArrays a s` preserves soundness even after `p` was rebound. -/
+    `liveSlotBackingArrays a s` (and invalidating pointers aliasing those arrays) preserves
+    soundness even after `p` was rebound. -/
 theorem transferWriteViaSlot_sound {a : AbsState} {c : ConcreteMem} {s : SlotId}
     {p : PtrId} {target : ArrId}
-    {newHasNul newTailNul : Bool} (himpl : newTailNul = true → newHasNul = true)
+    {newHasNul newTailNul : Bool} {newPtrNul : PtrId → Bool}
+    (himpl : newTailNul = true → newHasNul = true)
     (hs : Sound a c) (hslot : c.slotTarget s = some p) (hpt : c.ptrTarget p = some target) :
     Sound (invalidateArrays a (liveSlotBackingArrays a s))
-          (concreteWriteArray c target newHasNul newTailNul himpl) where
+          (concreteWriteArray c target newHasNul newTailNul newPtrNul himpl) where
   nulArr arr h := by
     unfold concreteWriteArray
     have hne : arr ≠ target := by
@@ -285,7 +311,13 @@ theorem transferWriteViaSlot_sound {a : AbsState} {c : ConcreteMem} {s : SlotId}
       exact h.2 ⟨p, hs.slotAl s p hslot, hs.ptrAl p arr hpt⟩
     have hbeq : (arr == target) = false := beq_false_of_ne hne
     simp [hbeq]; exact hs.nulTail arr h.1
-  nulPtr := hs.nulPtr
+  nulPtr q h := by
+    unfold concreteWriteArray
+    dsimp
+    by_cases hqt : c.ptrTarget q = some target
+    · exact False.elim
+        (h.2 ⟨target, hs.ptrAl q target hqt, ⟨p, hs.slotAl s p hslot, hs.ptrAl p target hpt⟩⟩)
+    · simp [hqt]; exact hs.nulPtr q h.1
   nonneg := hs.nonneg
   ptrAl := hs.ptrAl
   slotAl := hs.slotAl
@@ -396,12 +428,12 @@ def transferEscapeSlot (a : AbsState) (s : SlotId) : AbsState :=
     pointing it to a different tracked local array. -/
 theorem transferEscapeSlot_sound {a : AbsState} {c : ConcreteMem} {s : SlotId}
     {p : PtrId} {target : ArrId}
-    {newHasNul newTailNul newPtrNul : Bool}
+    {newHasNul newTailNul newPtrNul : Bool} {newWritePtrNul : PtrId → Bool}
     (himpl : newTailNul = true → newHasNul = true)
     (hs : Sound a c)
     (hslot : c.slotTarget s = some p)
     (hpt : c.ptrTarget p = some target) :
-    let c1 := concreteWriteArray c target newHasNul newTailNul himpl
+    let c1 := concreteWriteArray c target newHasNul newTailNul newWritePtrNul himpl
     let c2 := concreteAssignPtr c1 p (c.ptrTarget p) newPtrNul
     Sound (transferEscapeSlot a s) c2 := by
   intro c1 c2
@@ -450,7 +482,7 @@ theorem stale_snapshot_ref_unsound :
         nonnegInt := fun _ => False
         ptrAliases := fun q a => q = p ∧ a = buf
         slotAliases := fun s q => s = ref ∧ q = p }
-    let c_after := concreteWriteArray c_before buf false false (fun h => by cases h)
+    let c_after := concreteWriteArray c_before buf false false (fun _ => false) (fun h => by cases h)
     let a_buggy := invalidateArrays a_before (fun _ => False)
     Sound a_before c_before ∧
     ¬ Sound a_buggy c_after ∧
@@ -479,5 +511,53 @@ theorem stale_snapshot_ref_unsound :
   intro hbug
   have hbad := hbug.nulArr buf ⟨rfl, id⟩
   simp [c_after, concreteWriteArray, buf] at hbad
+
+/-- Formal counterexample proving that omitting pointer-NUL invalidation from `invalidateArrays`
+    (clearing only `provenNulArr`/`provenNulTail` while leaving `provenNulPtr` intact for pointers
+    aliasing modified arrays) breaks `Sound`, whereas `invalidateArrays` restores `Sound`. -/
+theorem missing_ptr_nul_invalidation_unsound :
+    let buf : ArrId := 0
+    let q : PtrId := 0
+    let c_before : ConcreteMem :=
+      { arrHasNul := fun a => a == buf
+        arrTailNul := fun a => a == buf
+        tailImpliesNul := fun _ h => h
+        ptrTarget := fun p => if p == q then some buf else none
+        ptrNul := fun p => p == q
+        slotTarget := fun _ => none
+        intVal := fun _ => 0 }
+    let a_before : AbsState :=
+      { provenNulArr := fun a => a = buf
+        provenNulTail := fun a => a = buf
+        provenNulPtr := fun p => p = q
+        nonnegInt := fun _ => False
+        ptrAliases := fun p a => p = q ∧ a = buf
+        slotAliases := fun _ _ => False }
+    let c_after := concreteWriteArray c_before buf false false (fun _ => false) (fun h => by cases h)
+    let a_buggy : AbsState :=
+      { a_before with
+        provenNulArr := fun arr => a_before.provenNulArr arr ∧ arr ≠ buf
+        provenNulTail := fun arr => a_before.provenNulTail arr ∧ arr ≠ buf }
+    Sound a_before c_before ∧
+    ¬ Sound a_buggy c_after ∧
+    Sound (invalidateArrays a_before (fun arr => arr = buf)) c_after := by
+  intro buf q c_before a_before c_after a_buggy
+  have hs_before : Sound a_before c_before :=
+    { nulArr := fun a h => by subst h; rfl
+      nulTail := fun a h => by subst h; rfl
+      nulPtr := fun p h => by subst h; rfl
+      nonneg := fun _ h => False.elim h
+      ptrAl := fun p a h => by
+        dsimp [c_before] at h
+        split at h
+        · rename_i hp
+          injection h with ha
+          exact ⟨by simpa using hp, ha.symm⟩
+        · cases h
+      slotAl := fun _ _ h => by cases h }
+  refine ⟨hs_before, ?_, transferWriteArray_sound (fun h => by cases h) hs_before⟩
+  intro hbug
+  have hbad := hbug.nulPtr q rfl
+  simp [c_after, c_before, concreteWriteArray, buf, q] at hbad
 
 end SafeCpp.CStringLattice

@@ -22,7 +22,21 @@ private def u64EdgeValues : List U64 :=
   , 0xfffffffffffffffe#64
   , 0xffffffffffffffff#64 ]
 
-def main : IO UInt32 := do
+private def parseSizeTBits : List String → Except String Nat
+  | [] => .ok 64
+  | ["--size-t-bits", "32"] => .ok 32
+  | ["--size-t-bits", "64"] => .ok 64
+  | _ => .error "usage: arithmetic_diff_check [--size-t-bits 32|64]"
+
+def main (args : List String) : IO UInt32 := do
+  let sizeTBits ← match parseSizeTBits args with
+    | .ok bits => pure bits
+    | .error msg =>
+      IO.eprintln msg
+      return 2
+
+  IO.println s!"size_t_bits\t{sizeTBits}"
+
   -- 1. try_u64_to_i64<INT64_MAX> and try_u64_to_i64<100>
   for maxB in [int64Max, 100#64, 0#64] do
     for v in u64EdgeValues do
@@ -33,10 +47,15 @@ def main : IO UInt32 := do
     for mag in u64EdgeValues do
       IO.println s!"try_signed_magnitude\t{mag.toNat}\t{neg}\t{fmtOptU64 (trySignedMagnitude mag neg)}"
 
-  -- 3. fits_bytes<i64> (64-bit size_t)
-  for c in u64EdgeValues do
-    for avail in [0#64, 1#64, 64#64, int64Max, 0xffffffffffffffff#64] do
-      IO.println s!"fits_bytes_i64\t{c.toNat}\t{avail.toNat}\t{fitsBytesSigned64 c avail}"
+  -- 3. fits_bytes<i64> (64-bit or 32-bit size_t)
+  if sizeTBits == 64 then
+    for c in u64EdgeValues do
+      for avail in [0#64, 1#64, 64#64, int64Max, 0xffffffffffffffff#64] do
+        IO.println s!"fits_bytes_i64\t{c.toNat}\t{avail.toNat}\t{fitsBytesSigned64 c avail}"
+  else
+    for c in u64EdgeValues do
+      for avail in [0#32, 1#32, 64#32, 0x7fffffff#32, 0xffffffff#32] do
+        IO.println s!"fits_bytes_i32\t{c.toNat}\t{avail.toNat}\t{fitsBytesSigned32 c avail}"
 
   -- 4. try_add_to / try_subtract_from on u64
   for a in [0#64, 1#64, int64Max, int64Min, 0xfffffffffffffffe#64, 0xffffffffffffffff#64] do
@@ -45,12 +64,17 @@ def main : IO UInt32 := do
       IO.println s!"try_sub_u64\t{a.toNat}\t{b.toNat}\t{fmtOptU64 (trySubU64 a b)}"
 
   -- 5. bounded_cstring_writer append guard (cap, len, n)
+  let appendNs : List U64 :=
+    if sizeTBits == 64 then
+      [0#64, 1#64, 2#64, 3#64, 16#64, int64Max, 0xffffffffffffffff#64]
+    else
+      [0#64, 1#64, 2#64, 3#64, 16#64, 0x7fffffff#64, 0xffffffff#64]
   for cap in [0#64, 1#64, 4#64, 16#64] do
     let w0 := writerInit cap
     for len in [0#64, 1#64, 3#64, 15#64] do
       if w0.valid && (len ≤ w0.maxLen) then
         let w := { w0 with len := len }
-        for n in [0#64, 1#64, 2#64, 3#64, 16#64, int64Max, 0xffffffffffffffff#64] do
+        for n in appendNs do
           IO.println s!"writer_can_append\t{cap.toNat}\t{len.toNat}\t{n.toNat}\t{writerCanAppend w n}"
       else if !w0.valid && len == 0#64 then
         for n in [0#64, 1#64] do

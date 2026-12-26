@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <typeinfo>
 
 extern "C" {
 void bzero(void*, size_t);
@@ -449,6 +450,60 @@ void indirect_lvalue_storage_capacity_cases(unsigned char* dst, unsigned char* d
     __builtin_memcpy(__builtin_addressof(hdr_ref), src, sizeof(TrivialHeader) + 4);
     // expected-warning@+1 {{[lifetime] bytewise operation size exceeds destination storage}}
     __builtin_memcpy(__builtin_addressof(*arr), src, 16);
+}
+
+template <typename T>
+concept UnevaluatedMemcpyConcept = requires {
+    __builtin_memcpy(static_cast<T*>(nullptr), static_cast<const T*>(nullptr), sizeof(T));
+};
+
+void unevaluated_and_discarded_lifetime_cases(NonTrivialOwner& dst, const NonTrivialOwner& src,
+                                              unsigned char* raw) {
+    // Exact Codex case and all other unevaluated operand forms must stay clean.
+    using CopyRet = decltype(__builtin_memcpy(static_cast<NonTrivialOwner*>(nullptr),
+                                              static_cast<const NonTrivialOwner*>(nullptr),
+                                              sizeof(NonTrivialOwner)));
+    using CastRet = decltype(reinterpret_cast<AlignedHeader*>(raw + 1));
+    using TypeOfRet = __typeof__(__builtin_memcpy(static_cast<NonTrivialOwner*>(nullptr),
+                                                  static_cast<const NonTrivialOwner*>(nullptr),
+                                                  sizeof(NonTrivialOwner)));
+    (void)static_cast<CopyRet*>(nullptr);
+    (void)static_cast<CastRet*>(nullptr);
+    (void)static_cast<TypeOfRet*>(nullptr);
+
+    constexpr size_t copy_size = sizeof(__builtin_memcpy(
+        static_cast<NonTrivialOwner*>(nullptr), static_cast<const NonTrivialOwner*>(nullptr),
+        sizeof(NonTrivialOwner)));
+    constexpr bool copy_noexcept = noexcept(__builtin_memcpy(
+        static_cast<NonTrivialOwner*>(nullptr), static_cast<const NonTrivialOwner*>(nullptr),
+        sizeof(NonTrivialOwner)));
+    constexpr bool copy_requires = requires {
+        __builtin_memcpy(static_cast<NonTrivialOwner*>(nullptr),
+                         static_cast<const NonTrivialOwner*>(nullptr), sizeof(NonTrivialOwner));
+    };
+    constexpr bool copy_concept = UnevaluatedMemcpyConcept<NonTrivialOwner>;
+    (void)copy_size;
+    (void)copy_noexcept;
+    (void)copy_requires;
+    (void)copy_concept;
+
+    (void)__builtin_constant_p(__builtin_memcpy(&dst, &src, sizeof(NonTrivialOwner)));
+    (void)typeid(__builtin_memcpy(&dst, &src, sizeof(NonTrivialOwner)));
+
+    if constexpr (false) {
+        __builtin_memcpy(&dst, &src, sizeof(NonTrivialOwner));
+        auto* bad_cast = reinterpret_cast<NonTrivialOwner*>(raw);
+        (void)bad_cast;
+    }
+
+    if constexpr (true) {
+        // expected-warning@+1 {{[lifetime] bytewise copy of non-trivially-copyable type}}
+        __builtin_memcpy(&dst, &src, sizeof(NonTrivialOwner));
+    }
+
+    // Evaluated runtime copy right next to unevaluated uses is still rejected.
+    // expected-warning@+1 {{[lifetime] bytewise copy of non-trivially-copyable type}}
+    __builtin_memcpy(&dst, &src, sizeof(NonTrivialOwner));
 }
 
 }  // namespace lifetime_cases

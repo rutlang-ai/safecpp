@@ -568,6 +568,45 @@ public:
 
     bool shouldVisitTemplateInstantiations() const { return true; }
 
+    bool TraverseConceptDecl(ConceptDecl*) { return true; }
+    bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
+    bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+    bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+    bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
+    bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
+    bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc, bool = true) { return true; }
+    bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
+
+    bool TraverseCXXTypeidExpr(CXXTypeidExpr* expr) {
+        if (!expr || expr->isTypeOperand() || !expr->isPotentiallyEvaluated()) return true;
+        return TraverseStmt(expr->getExprOperand());
+    }
+
+    bool TraverseCallExpr(CallExpr* call) {
+        if (!call) return true;
+        if (call->isUnevaluatedBuiltinCall(context)) return true;
+        return RecursiveASTVisitor<ObjectLifetimeVisitor>::TraverseCallExpr(call);
+    }
+
+    bool TraverseIfStmt(IfStmt* stmt) {
+        if (!stmt) return true;
+        if (stmt->isConsteval()) {
+            Stmt* runtime_branch =
+                stmt->isNonNegatedConsteval() ? stmt->getElse() : stmt->getThen();
+            return !runtime_branch || TraverseStmt(runtime_branch);
+        }
+        if (stmt->isConstexpr()) {
+            if (auto selected = stmt->getNondiscardedCase(context)) {
+                if (stmt->getInit() && !TraverseStmt(stmt->getInit())) return false;
+                if (stmt->getConditionVariableDeclStmt() &&
+                    !TraverseStmt(stmt->getConditionVariableDeclStmt()))
+                    return false;
+                return !*selected || TraverseStmt(*selected);
+            }
+        }
+        return RecursiveASTVisitor<ObjectLifetimeVisitor>::TraverseIfStmt(stmt);
+    }
+
     bool VisitCallExpr(const CallExpr* call) {
         const auto* fn = call->getDirectCallee();
         if (!fn || isa<CXXMethodDecl>(fn) || !fn->getIdentifier()) return true;

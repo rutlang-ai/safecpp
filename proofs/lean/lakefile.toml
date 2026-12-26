@@ -1,9 +1,25 @@
 name = "safecpp_proofs"
-defaultTargets = ["AsyncOwnership", "async_ownership_trace_check"]
+defaultTargets = [
+  "AsyncOwnership",
+  "ArithmeticBounds",
+  "CStringLattice",
+  "async_ownership_trace_check",
+  "arithmetic_diff_check"
+]
 
 [[lean_lib]]
 name = "AsyncOwnership"
 
+[[lean_lib]]
+name = "ArithmeticBounds"
+
+[[lean_lib]]
+name = "CStringLattice"
+
 [[lean_exe]]
 name = "async_ownership_trace_check"
 root = "AsyncOwnershipTraceCheck"
+
+[[lean_exe]]
+name = "arithmetic_diff_check"
+root = "ArithmeticDiffCheck"

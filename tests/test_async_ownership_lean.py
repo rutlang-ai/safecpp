@@ -120,11 +120,14 @@ class AsyncOwnershipLeanTests(unittest.TestCase):
             tmp_path = Path(tmp)
             work_lean = tmp_path / "lean"
             work_lean.mkdir()
-            for fname in ("lean-toolchain", "lakefile.toml", "AsyncOwnership.lean", "AsyncOwnershipTraceCheck.lean"):
-                shutil.copy2(LEAN_DIR / fname, work_lean / fname)
+            for src in LEAN_DIR.iterdir():
+                if src.is_file() and (
+                    src.suffix == ".lean" or src.name in ("lean-toolchain", "lakefile.toml")
+                ):
+                    shutil.copy2(src, work_lean / src.name)
 
             build = subprocess.run(
-                [str(lake), "build"],
+                [str(lake), "build", "AsyncOwnership", "async_ownership_trace_check"],
                 cwd=work_lean,
                 env=env,
                 capture_output=True,

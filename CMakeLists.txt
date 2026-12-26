@@ -126,6 +126,10 @@ if(SAFECPP_BUILD_TESTS)
     target_compile_options(test_safecpp_cstring_view PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
     add_test(NAME test_safecpp_cstring_view COMMAND test_safecpp_cstring_view)
 
+    add_executable(test_safecpp_arithmetic_diff_oracle tests/test_arithmetic_diff_oracle.cc)
+    target_link_libraries(test_safecpp_arithmetic_diff_oracle PRIVATE safecpp::headers)
+    target_compile_options(test_safecpp_arithmetic_diff_oracle PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+
     add_executable(test_safecpp_trap_death_bin tests/test_trap_death.cc)
     target_link_libraries(test_safecpp_trap_death_bin PRIVATE safecpp::headers)
     target_compile_options(test_safecpp_trap_death_bin PRIVATE -O2 -fno-exceptions -fno-rtti -Wall -Wextra)
@@ -383,6 +387,11 @@ if(SAFECPP_BUILD_TESTS)
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_async_ownership_lean.py
                 --trace-binary $<TARGET_FILE:test_safecpp_async_ownership>
+        )
+        add_test(NAME test_safecpp_lean_bv_and_lattice
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lean_bv_and_lattice.py
+                --oracle-binary $<TARGET_FILE:test_safecpp_arithmetic_diff_oracle>
         )
         if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)

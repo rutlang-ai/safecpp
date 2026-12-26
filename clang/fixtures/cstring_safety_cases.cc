@@ -11,6 +11,8 @@ using size_t = __SIZE_TYPE__;
 size_t strlen(const char*);
 int strcmp(const char*, const char*);
 char* strchr(const char*, int);
+char* strrchr(const char*, int);
+char* strstr(const char*, const char*);
 char* strcpy(char*, const char*);
 char* strcat(char*, const char*);
 char* strncpy(char*, const char*, size_t);
@@ -947,6 +949,88 @@ size_t bad_percent_n_before_percent_s_same_call() {
     (void)printf("x%hhn", reinterpret_cast<signed char*>(&buf2[3]));
     // expected-warning@+1 {{[cstring] buffer 'buf2' without proven NUL termination passed to C-string function 'strlen'}}
     return strlen(buf2);
+}
+
+// --- 13. Lambda mutable capture invalidation, search-return aliases, and %ls ---
+
+template <typename F>
+void invoke_any(const F& fn) {
+    fn();
+}
+
+size_t bad_and_good_lambda_captures(const char* raw) {
+    char b1[4] = "abc";
+    auto mutate = [&] { b1[3] = 'x'; };
+    mutate();
+    // expected-warning@+1 {{[cstring] buffer 'b1' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r1 = strlen(b1);
+
+    char b2[4] = "abc";
+    [&] { b2[3] = 'x'; }();
+    // expected-warning@+1 {{[cstring] buffer 'b2' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r2 = strlen(b2);
+
+    char b3[4] = "abc";
+    auto m = [p = b3] { p[3] = 'x'; };
+    m();
+    // expected-warning@+1 {{[cstring] buffer 'b3' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r3 = strlen(b3);
+
+    const char* p = "ok";
+    auto f = [&] { p = raw; };
+    f();
+    // expected-warning@+1 {{[cstring] buffer 'p' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r4 = strlen(p);
+
+    char b4[4] = "abc";
+    invoke_any([&] { b4[3] = 'x'; });
+    // expected-warning@+1 {{[cstring] buffer 'b4' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r5 = strlen(b4);
+
+    char b5[4] = "abc";
+    auto unused = [&] { b5[3] = 'x'; };
+    (void)unused;
+
+    char b6[4] = "abc";
+    auto mutate_ref = [&] { b6[3] = 'x'; };
+    const auto& ref_lam = mutate_ref;
+    ref_lam();
+    // expected-warning@+1 {{[cstring] buffer 'b6' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r6 = strlen(b6);
+
+    char b7[4] = "abc";
+    auto m_copy = [&] { b7[3] = 'x'; };
+    auto copy = m_copy;
+    (void)copy;
+    return r1 + r2 + r3 + r4 + r5 + r6 + strlen(b5) + strlen(b7);
+}
+
+size_t bad_string_search_return_aliases() {
+    char b1[4] = "abc";
+    char* tail = strchr(b1, '\0');
+    *tail = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'b1' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r1 = strlen(b1);
+
+    char b2[4] = "abc";
+    char* hit = strstr(b2, "c");
+    hit[1] = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'b2' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r2 = strlen(b2);
+
+    char b3[4] = "abc";
+    char* last = strrchr(b3, '\0');
+    *last = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'b3' without proven NUL termination passed to C-string function 'strlen'}}
+    return r1 + r2 + strlen(b3);
+}
+
+void test_wide_percent_ls_and_alignment(const char* raw) {
+    wchar_t wbuf[] = L"ok";
+    (void)printf("%ls", wbuf);
+    (void)printf("%ls%s", wbuf, "ok");
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to unbounded '%s' in 'printf'}}
+    (void)printf("%ls%s", wbuf, raw);
 }
 
 }  // namespace cstring_cases

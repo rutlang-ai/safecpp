@@ -339,8 +339,122 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         return nullptr;
     }
 
+    static bool is_lambda_type(QualType t) {
+        if (t.isNull()) return false;
+        t = t.getCanonicalType().getNonReferenceType();
+        if (t->isPointerType()) t = t->getPointeeType().getCanonicalType();
+        const auto* rd = t->getAsCXXRecordDecl();
+        return rd && rd->isLambda();
+    }
+
+    static const Expr* unwrap_closure_expr(const Expr* expr) {
+        while (expr) {
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr)) {
+                expr = cleanups->getSubExpr();
+                continue;
+            }
+            if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(expr)) {
+                expr = mte->getSubExpr();
+                continue;
+            }
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr);
+                ctor && ctor->getNumArgs() == 1 && is_lambda_type(ctor->getType())) {
+                expr = ctor->getArg(0);
+                continue;
+            }
+            break;
+        }
+        return expr;
+    }
+
+    void collect_lambda_mutable_captures(const LambdaExpr* lambda, const FlowState& state,
+                                         const FunctionDecl* fn,
+                                         std::set<const VarDecl*>& arrays_out,
+                                         std::set<const VarDecl*>& slots_out) const {
+        if (!lambda) return;
+        auto init_it = lambda->capture_init_begin();
+        for (const LambdaCapture& cap : lambda->captures()) {
+            const Expr* init = (init_it != lambda->capture_init_end()) ? *init_it++ : nullptr;
+            if (!cap.capturesVariable()) continue;
+            const auto* cv = dyn_cast_or_null<VarDecl>(cap.getCapturedVar());
+            if (!cv) continue;
+            if (cv->isInitCapture() && init) {
+                if (cap.getCaptureKind() == LCK_ByRef) {
+                    if (!cv->getType().getNonReferenceType().isConstQualified()) {
+                        collect_ref_array_aliases(init, state, fn, arrays_out);
+                        collect_mutable_ref_targets(init, state, fn, slots_out);
+                        collect_aliased_local_ptrs_or_ints(init, state, fn, slots_out);
+                    }
+                } else if (is_non_const_pointee_ptr(cv->getType())) {
+                    collect_aliased_char_arrays(init, state, fn, arrays_out);
+                    collect_aliased_local_ptrs_or_ints(init, state, fn, slots_out);
+                } else if (is_lambda_type(cv->getType())) {
+                    collect_closure_captures(init, state, fn, arrays_out, slots_out);
+                }
+                continue;
+            }
+            if (!(!fn || cv->getDeclContext() == fn) || !cv->hasLocalStorage()) continue;
+            if (cap.getCaptureKind() == LCK_ByRef) {
+                const QualType nt = cv->getType().getNonReferenceType();
+                if (nt.isConstQualified() && !is_lambda_type(nt)) continue;
+                uint64_t cap_sz = 0;
+                if (is_char_array_var(cv, cap_sz)) arrays_out.insert(cv);
+                if (auto it = state.ptr_aliases.find(cv); it != state.ptr_aliases.end())
+                    arrays_out.insert(it->second.begin(), it->second.end());
+                if (nt->isPointerType() || nt->isIntegerType()) slots_out.insert(cv);
+                if (auto it = state.ptr_ptr_aliases.find(cv); it != state.ptr_ptr_aliases.end())
+                    slots_out.insert(it->second.begin(), it->second.end());
+            } else if (is_non_const_pointee_ptr(cv->getType())) {
+                if (auto it = state.ptr_aliases.find(cv); it != state.ptr_aliases.end())
+                    arrays_out.insert(it->second.begin(), it->second.end());
+                if (auto it = state.ptr_ptr_aliases.find(cv); it != state.ptr_ptr_aliases.end())
+                    slots_out.insert(it->second.begin(), it->second.end());
+            } else if (is_lambda_type(cv->getType())) {
+                if (auto it = state.ptr_aliases.find(cv); it != state.ptr_aliases.end())
+                    arrays_out.insert(it->second.begin(), it->second.end());
+                if (auto it = state.ptr_ptr_aliases.find(cv); it != state.ptr_ptr_aliases.end())
+                    slots_out.insert(it->second.begin(), it->second.end());
+            }
+        }
+    }
+
+    void collect_closure_captures(const Expr* expr, const FlowState& state,
+                                  const FunctionDecl* fn,
+                                  std::set<const VarDecl*>& arrays_out,
+                                  std::set<const VarDecl*>& slots_out) const {
+        const Expr* inner = unwrap_closure_expr(expr);
+        if (!inner) return;
+        if (const auto* lambda = dyn_cast<LambdaExpr>(inner)) {
+            collect_lambda_mutable_captures(lambda, state, fn, arrays_out, slots_out);
+            return;
+        }
+        if (const auto* ref = dyn_cast<DeclRefExpr>(inner)) {
+            if (const auto* v = dyn_cast<VarDecl>(ref->getDecl());
+                v && is_lambda_type(v->getType())) {
+                if (auto it = state.ptr_aliases.find(v); it != state.ptr_aliases.end())
+                    arrays_out.insert(it->second.begin(), it->second.end());
+                if (auto it = state.ptr_ptr_aliases.find(v); it != state.ptr_ptr_aliases.end())
+                    slots_out.insert(it->second.begin(), it->second.end());
+            }
+        }
+    }
+
+    void invalidate_closure_arg(const Expr* expr, FlowState& state,
+                                const FunctionDecl* fn) const {
+        if (!expr) return;
+        const Expr* inner = unwrap_closure_expr(expr);
+        if (!inner) return;
+        if (!isa<LambdaExpr>(inner) && !is_lambda_type(expr->getType())) return;
+        std::set<const VarDecl*> cap_arrays;
+        std::set<const VarDecl*> cap_slots;
+        collect_closure_captures(inner, state, fn, cap_arrays, cap_slots);
+        invalidate_arrays(state, cap_arrays);
+        invalidate_local_vars(state, cap_slots);
+    }
+
     // Collect local char arrays that `expr` may point into (directly, via
-    // conditionals/pointer arithmetic, or via a local pointer).
+    // conditionals/pointer arithmetic/C-string return aliases, or via a local pointer).
     void collect_aliased_char_arrays(const Expr* expr, const FlowState& state,
                                      const FunctionDecl* fn,
                                      std::set<const VarDecl*>& out,
@@ -349,6 +463,39 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         bool crossed = false;
         const Expr* inner = unwrap_byte_casts(expr, crossed);
         if (!inner) return;
+        if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(inner)) {
+            collect_aliased_char_arrays(mte->getSubExpr(), state, fn, out, depth + 1);
+            return;
+        }
+        if (const auto* lambda = dyn_cast<LambdaExpr>(inner)) {
+            std::set<const VarDecl*> ignored_slots;
+            collect_lambda_mutable_captures(lambda, state, fn, out, ignored_slots);
+            return;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(inner)) {
+            if (const FunctionDecl* callee = call->getDirectCallee();
+                callee && !isa<CXXMethodDecl>(callee) && callee->getIdentifier() &&
+                call->getNumArgs() >= 1) {
+                const llvm::StringRef cname = callee->getName();
+                if (cname == "strchr" || cname == "__builtin_strchr" || cname == "strrchr" ||
+                    cname == "__builtin_strrchr" || cname == "strstr" ||
+                    cname == "__builtin_strstr" || cname == "strcasestr" || cname == "strpbrk" ||
+                    cname == "__builtin_strpbrk" || cname == "strchrnul" || cname == "memchr" ||
+                    cname == "__builtin_memchr" || cname == "memrchr" || cname == "rawmemchr" ||
+                    cname == "memcpy" || cname == "__builtin_memcpy" ||
+                    cname == "__builtin___memcpy_chk" || cname == "memmove" ||
+                    cname == "__builtin_memmove" || cname == "__builtin___memmove_chk" ||
+                    cname == "memset" || cname == "__builtin_memset" ||
+                    cname == "__builtin___memset_chk" || cname == "strncpy" ||
+                    cname == "__builtin_strncpy" || cname == "__builtin___strncpy_chk" ||
+                    cname == "strncat" || cname == "__builtin_strncat" ||
+                    cname == "__builtin___strncat_chk" || cname == "stpncpy" ||
+                    cname == "__builtin_stpncpy" || cname == "__builtin___stpncpy_chk") {
+                    collect_aliased_char_arrays(call->getArg(0), state, fn, out, depth + 1);
+                }
+            }
+            return;
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(inner)) {
             collect_aliased_char_arrays(cond->getTrueExpr(), state, fn, out, depth + 1);
             collect_aliased_char_arrays(cond->getFalseExpr(), state, fn, out, depth + 1);
@@ -404,6 +551,15 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         bool crossed = false;
         const Expr* inner = unwrap_byte_casts(expr, crossed);
         if (!inner) return;
+        if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(inner)) {
+            collect_aliased_local_ptrs_or_ints(mte->getSubExpr(), state, fn, out, depth + 1);
+            return;
+        }
+        if (const auto* lambda = dyn_cast<LambdaExpr>(inner)) {
+            std::set<const VarDecl*> ignored_arrays;
+            collect_lambda_mutable_captures(lambda, state, fn, ignored_arrays, out);
+            return;
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(inner)) {
             collect_aliased_local_ptrs_or_ints(cond->getTrueExpr(), state, fn, out, depth + 1);
             collect_aliased_local_ptrs_or_ints(cond->getFalseExpr(), state, fn, out, depth + 1);
@@ -837,19 +993,24 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                 }
             }
             // Length modifiers
+            bool is_long = false;
             while (i < fmt.size() &&
                    (fmt[i] == 'h' || fmt[i] == 'l' || fmt[i] == 'j' || fmt[i] == 'z' ||
-                    fmt[i] == 't' || fmt[i] == 'L'))
+                    fmt[i] == 't' || fmt[i] == 'L')) {
+                if (fmt[i] == 'l') is_long = true;
                 ++i;
+            }
             if (i >= fmt.size()) break;
             const char conv = fmt[i++];
             const unsigned this_idx = positional ? explicit_idx : arg_idx;
             if (conv == 's') {
-                if (!has_precision) {
-                    result.push_back(FormatEvent{FormatEvent::PercentS, this_idx, false, 0});
-                } else if (has_dynamic_precision) {
-                    result.push_back(
-                        FormatEvent{FormatEvent::PercentS, this_idx, true, prec_arg_idx});
+                if (!is_long) {
+                    if (!has_precision) {
+                        result.push_back(FormatEvent{FormatEvent::PercentS, this_idx, false, 0});
+                    } else if (has_dynamic_precision) {
+                        result.push_back(
+                            FormatEvent{FormatEvent::PercentS, this_idx, true, prec_arg_idx});
+                    }
                 }
             } else if (conv == 'n') {
                 result.push_back(FormatEvent{FormatEvent::PercentN, this_idx, false, 0});
@@ -1869,6 +2030,7 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
             }
             for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                 const Expr* arg = call->getArg(i);
+                invalidate_closure_arg(arg, state, enclosing_fn);
                 if (fpt && i < fpt->getNumParams()) {
                     const QualType pt = fpt->getParamType(i).getCanonicalType();
                     if (is_non_const_pointee_ptr(pt)) {
@@ -1887,9 +2049,17 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
             return;
         }
         if (isa<CXXMethodDecl>(fn) || !fn->getIdentifier()) {
-            // For member calls, invalidate any non-const pointer or lvalue-reference argument,
-            // including mutable pointers passed through an ellipsis.
+            // Invalidate mutable captures when invoking a lambda object directly.
+            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                invalidate_closure_arg(mcall->getImplicitObjectArgument(), state, enclosing_fn);
+            } else if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(call);
+                       ocall && ocall->getOperator() == OO_Call && ocall->getNumArgs() >= 1) {
+                invalidate_closure_arg(ocall->getArg(0), state, enclosing_fn);
+            }
+            // For member calls, invalidate any non-const pointer, lvalue-reference,
+            // or escaping closure argument (including pointers passed through an ellipsis).
             for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                invalidate_closure_arg(call->getArg(i), state, enclosing_fn);
                 if (i < fn->getNumParams()) {
                     const QualType pt = fn->getParamDecl(i)->getType().getCanonicalType();
                     if (is_non_const_pointee_ptr(pt)) {
@@ -2287,6 +2457,7 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         //    local char arrays or local pointer/integer slots unless annotated
         //    SAFECPP_NUL_TERMINATED on that parameter.
         for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+            invalidate_closure_arg(call->getArg(i), state, enclosing_fn);
             if (i < fn->getNumParams()) {
                 const ParmVarDecl* param = fn->getParamDecl(i);
                 const QualType pt = param->getType().getCanonicalType();
@@ -2385,6 +2556,17 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                         state.proven_nul.insert(v);
                     } else {
                         state.proven_nul.erase(v);
+                    }
+                } else if (is_lambda_type(v->getType())) {
+                    state.ptr_aliases.erase(v);
+                    state.ptr_ptr_aliases.erase(v);
+                    if (v->hasInit()) {
+                        std::set<const VarDecl*> cap_arrays;
+                        std::set<const VarDecl*> cap_slots;
+                        owner.collect_closure_captures(v->getInit(), state, fn, cap_arrays,
+                                                       cap_slots);
+                        if (!cap_arrays.empty()) state.ptr_aliases[v] = std::move(cap_arrays);
+                        if (!cap_slots.empty()) state.ptr_ptr_aliases[v] = std::move(cap_slots);
                     }
                 } else if (v->getType()->isReferenceType()) {
                     state.ptr_aliases.erase(v);
@@ -2677,7 +2859,9 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         bool VisitCXXConstructExpr(const CXXConstructExpr* ctor) {
             if (!ctor) return true;
             const CXXConstructorDecl* cd = ctor->getConstructor();
+            if (cd && cd->isCopyOrMoveConstructor() && is_lambda_type(ctor->getType())) return true;
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                owner.invalidate_closure_arg(ctor->getArg(i), state, fn);
                 if (cd && i < cd->getNumParams()) {
                     const ParmVarDecl* param = cd->getParamDecl(i);
                     if (decl_has_annot_any_redecl(param, "safecpp.nul_terminated")) continue;

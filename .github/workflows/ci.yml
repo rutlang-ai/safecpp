@@ -79,10 +79,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build async_ownership C++ trace harness
+      - name: Build formal verification C++ harnesses
         run: |
           cmake -S . -B build -DSAFECPP_BUILD_CLANG_PLUGIN=OFF -DSAFECPP_BUILD_TESTS=ON
-          cmake --build build --target test_safecpp_async_ownership --parallel 2
+          cmake --build build --target test_safecpp_async_ownership test_safecpp_arithmetic_diff_oracle --parallel 2
 
       - name: Acquire pinned TLA+ tools and run TLC + C++ trace validation
         run: |
@@ -90,7 +90,7 @@ jobs:
           SAFECPP_REQUIRE_TLA=1 TLA2TOOLS_JAR="$PWD/.builds/tla2tools.jar" \
             python3 tests/test_async_ownership_tla.py --trace-binary build/test_safecpp_async_ownership
 
-      - name: Acquire pinned Lean 4 toolchain and verify unbounded proofs + C++ traces
+      - name: Acquire pinned Lean 4 toolchain and verify proofs, bv_decide, lattice, and C++ differential checks
         run: |
           lean_zip="$RUNNER_TEMP/lean-4.37.1-linux.zip"
           curl -fsSL --retry 3 \
@@ -101,3 +101,5 @@ jobs:
           mv "$RUNNER_TEMP/lean-unpack"/lean-* "$RUNNER_TEMP/lean"
           SAFECPP_REQUIRE_LEAN=1 SAFECPP_LAKE="$RUNNER_TEMP/lean/bin/lake" \
             python3 tests/test_async_ownership_lean.py --trace-binary build/test_safecpp_async_ownership
+          SAFECPP_REQUIRE_LEAN=1 SAFECPP_LAKE="$RUNNER_TEMP/lean/bin/lake" \
+            python3 tests/test_lean_bv_and_lattice.py --oracle-binary build/test_safecpp_arithmetic_diff_oracle

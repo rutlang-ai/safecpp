@@ -12,7 +12,7 @@ python3 .agents/skills/pr-watchdog/scripts/poll_prs.py <PR...> \
   --state-file /tmp/pr-watchdog/<watch-id>/poll-state.json
 ```
 
-轮询器每分钟输出一条 JSON Lines `changed` 事件；它会持久化指纹、仅报告实质变化，并持续轮询所有非终态 PR。以 `--once` 可做一次健康检查。协调代理读取这些事件并安排工作；未变化、等待中的 CI 或 review 不是完成条件。Python 脚本只读取 GitHub 元数据，绝不执行 PR 代码。
+轮询器每分钟输出一条 JSON Lines `changed` 事件；它会持久化指纹、仅报告实质变化，并持续轮询所有非终态 PR。以 `--once` 可做一次健康检查。未配置 `--on-change-command` 的 stdout 观测状态单独保存在 `observation` 中，不会消耗 `--on-change-command` 的投递指纹、待处理 `review_completion_audit` 或终态退休状态。协调代理读取这些事件并安排工作；未变化、等待中的 CI 或 review 不是完成条件。Python 脚本只读取 GitHub 元数据，绝不执行 PR 代码。
 
 要让事件真正触发协调代理，必须同时配置 `--on-change-command`。该命令接收一条 JSON 事件（stdin），应当是一个快速、幂等的持久队列操作，而不是长时间运行的修复任务。例如，先启动一个持久 Codex 协调会话，再用：
 
@@ -21,6 +21,8 @@ python3 .agents/skills/pr-watchdog/scripts/poll_prs.py <PR...> \
   --state-file /tmp/pr-watchdog/<watch-id>/poll-state.json \
   --on-change-command 'python3 .agents/skills/pr-watchdog/scripts/dispatch_codex.py --thread <coordinator-thread>'
 ```
+
+`dispatch_codex.py` 会将完整规范化 JSON 事件原子写入 git worktree 之外的内容寻址文件（默认 `~/.local/state/pr-watchdog/events/<sha256>.json`，可通过 `--event-dir` 覆盖），并仅向 `codex queue --message` 传递包含摘要元数据、`event_path` 和 `event_sha256` 的有界消息，避免大事件触发命令行长度限制；协调代理在行动前应从 `event_path` 读取完整事件。
 
 `poll_prs.py` 会在事件输出后调用该命令；命令失败会产生 `dispatch_error` 事件而不会停止轮询。这样 agent turn 结束或聊天界面暂时没有活动时，新的 review/CI 变化仍会进入持久会话队列，而不是只留在无人消费的 stdout 中。不要把修复逻辑直接放进轮询器，也不要让 hook 执行来自 PR 的代码。
 

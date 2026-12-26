@@ -379,6 +379,30 @@ def dispatch_event(command: str, event: dict[str, Any]) -> None:
         raise RuntimeError(f"dispatch command exited {result.returncode}: {detail}")
 
 
+def copy_audit(audit: Any) -> dict[str, Any] | None:
+    return dict(audit) if isinstance(audit, dict) else None
+
+
+def copy_slot(slot: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "fingerprint": slot.get("fingerprint"),
+        "terminal": bool(slot.get("terminal")),
+        "terminal_state": slot.get("terminal_state"),
+        "review_completion_audit": copy_audit(slot.get("review_completion_audit")),
+    }
+
+
+def read_slot(record: dict[str, Any], use_hook: bool) -> dict[str, Any]:
+    """Return hook delivery state (top-level) or stdout observation state."""
+    if not use_hook and isinstance(record.get("observation"), dict):
+        return copy_slot(record["observation"])
+    return copy_slot(record)
+
+
+def is_terminal_for_mode(record: dict[str, Any], use_hook: bool) -> bool:
+    return bool(read_slot(record, use_hook)["terminal"])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prs", nargs="+", help="PR number, owner/repo#number, or GitHub PR URL")
@@ -392,6 +416,7 @@ def main() -> int:
     args = parser.parse_args()
     if args.interval <= 0:
         parser.error("--interval must be positive")
+    use_hook = bool(args.on_change_command)
     default_repo = current_repo() if any(value.isdigit() for value in args.prs) else None
     targets = [canonicalize(value, default_repo) for value in args.prs]
     if len(set(targets)) != len(targets):
@@ -405,7 +430,7 @@ def main() -> int:
     active_targets = [
         (repo, number)
         for repo, number in targets
-        if not state["prs"].get(f"{repo}#{number}", {}).get("terminal")
+        if not is_terminal_for_mode(state["prs"].get(f"{repo}#{number}", {}), use_hook)
     ]
     if not active_targets:
         return 0
@@ -417,12 +442,13 @@ def main() -> int:
             try:
                 value = summary(query_pr(repo, number))
                 digest = fingerprint(value)
-                previous = state["prs"].get(key, {})
-                audit = previous.get("review_completion_audit")
+                record = state["prs"].get(key, {})
+                previous = read_slot(record, use_hook)
+                audit = copy_audit(previous.get("review_completion_audit"))
                 completion = codex_review_completion(value)
                 head_sha = value.get("head_sha")
                 if (
-                    not isinstance(audit, dict)
+                    audit is None
                     or audit.get("head_sha") != head_sha
                     or not completion
                     or audit.get("summary_comment_id") != completion["comment_id"]
@@ -443,7 +469,7 @@ def main() -> int:
                 if previous.get("fingerprint") != digest:
                     event = {"event": "changed", "pr": key, "data": value}
                     print(json.dumps(event, ensure_ascii=False), flush=True)
-                    if args.on_change_command:
+                    if use_hook:
                         try:
                             dispatch_event(args.on_change_command, event)
                         except RuntimeError as error:
@@ -463,7 +489,7 @@ def main() -> int:
                         "data": value,
                     }
                     print(json.dumps(event, ensure_ascii=False), flush=True)
-                    if args.on_change_command:
+                    if use_hook:
                         try:
                             dispatch_event(args.on_change_command, event)
                         except RuntimeError as error:
@@ -486,17 +512,40 @@ def main() -> int:
                 )
                 if terminal:
                     audit = None
-                state["prs"][key] = {
+                next_slot = {
                     # Keep the old fingerprint after a failed hand-off so the
                     # next cycle retries the coordinator trigger.
                     "fingerprint": (
                         digest if change_dispatch_succeeded else previous.get("fingerprint")
                     ),
-                    "last_polled_at": time.time(),
                     "terminal": terminal,
                     "terminal_state": value["state"] if terminal else None,
                     "review_completion_audit": audit,
                 }
+                if use_hook:
+                    next_record: dict[str, Any] = {
+                        "fingerprint": next_slot["fingerprint"],
+                        "last_polled_at": time.time(),
+                        "terminal": next_slot["terminal"],
+                        "terminal_state": next_slot["terminal_state"],
+                        "review_completion_audit": copy_audit(next_slot["review_completion_audit"]),
+                    }
+                    if change_dispatch_succeeded and audit_dispatch_succeeded:
+                        next_record["observation"] = copy_slot(next_slot)
+                    elif isinstance(record.get("observation"), dict):
+                        next_record["observation"] = copy_slot(record["observation"])
+                else:
+                    # Keep non-hooked stdout observations separate so health
+                    # checks never consume durable hook delivery state.
+                    next_record = {
+                        "fingerprint": record.get("fingerprint"),
+                        "last_polled_at": time.time(),
+                        "terminal": bool(record.get("terminal")),
+                        "terminal_state": record.get("terminal_state"),
+                        "review_completion_audit": copy_audit(record.get("review_completion_audit")),
+                        "observation": next_slot,
+                    }
+                state["prs"][key] = next_record
                 if not terminal:
                     next_targets.append((repo, number))
             except Exception as error:  # Keep other PRs alive if one becomes inaccessible.

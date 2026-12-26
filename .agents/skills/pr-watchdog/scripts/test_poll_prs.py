@@ -260,6 +260,219 @@ class PollingLifecycleTest(unittest.TestCase):
         )
         self.assertTrue(saved["terminal"])
 
+    def test_health_check_does_not_suppress_initial_hook_event_for_open_pr(self) -> None:
+        open_pr = {"state": "OPEN", "head_sha": "abc123"}
+        dispatched = []
+        with tempfile.TemporaryDirectory() as temporary:
+            state_path = Path(temporary) / "poll-state.json"
+            with (
+                mock.patch.object(sys, "argv", [
+                    "poll_prs.py", "owner/repository#7", "--once", "--state-file", str(state_path),
+                ]),
+                mock.patch.object(poll_prs, "validate_state_path", return_value=state_path),
+                mock.patch.object(poll_prs, "query_pr", return_value=object()),
+                mock.patch.object(poll_prs, "summary", return_value=open_pr),
+                redirect_stdout(io.StringIO()) as stdout_first,
+            ):
+                self.assertEqual(poll_prs.main(), 0)
+            self.assertIn('"event": "changed"', stdout_first.getvalue())
+            after_check = poll_prs.load_state(state_path)["prs"]["owner/repository#7"]
+            self.assertIsNone(after_check["fingerprint"])
+            self.assertFalse(after_check["terminal"])
+            self.assertIsNotNone(after_check["observation"]["fingerprint"])
+
+            # A repeated unhooked health check stays deduplicated on stdout.
+            with (
+                mock.patch.object(sys, "argv", [
+                    "poll_prs.py", "owner/repository#7", "--once", "--state-file", str(state_path),
+                ]),
+                mock.patch.object(poll_prs, "validate_state_path", return_value=state_path),
+                mock.patch.object(poll_prs, "query_pr", return_value=object()),
+                mock.patch.object(poll_prs, "summary", return_value=open_pr),
+                redirect_stdout(io.StringIO()) as stdout_second,
+            ):
+                self.assertEqual(poll_prs.main(), 0)
+            self.assertEqual(stdout_second.getvalue(), "")
+
+            # Starting the hooked watcher still delivers the initial event.
+            with (
+                mock.patch.object(sys, "argv", [
+                    "poll_prs.py", "owner/repository#7", "--once", "--state-file", str(state_path),
+                    "--on-change-command", "coordinator",
+                ]),
+                mock.patch.object(poll_prs, "validate_state_path", return_value=state_path),
+                mock.patch.object(poll_prs, "query_pr", return_value=object()),
+                mock.patch.object(poll_prs, "summary", return_value=open_pr),
+                mock.patch.object(
+                    poll_prs, "dispatch_event", side_effect=lambda _command, event: dispatched.append(event),
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(poll_prs.main(), 0)
+            after_hook = poll_prs.load_state(state_path)["prs"]["owner/repository#7"]
+            self.assertEqual([event["event"] for event in dispatched], ["changed"])
+            self.assertEqual(after_hook["fingerprint"], after_check["observation"]["fingerprint"])
+
+    def test_health_check_does_not_consume_review_completion_audit(self) -> None:
+        completed = completed_review_summary()
+        merged = dict(completed, state="MERGED")
+        dispatched = []
+        with tempfile.TemporaryDirectory() as temporary:
+            state_path = Path(temporary) / "poll-state.json"
+            # Two unhooked polls observe Completed and emit the stdout audit.
+            for _ in range(2):
+                with (
+                    mock.patch.object(sys, "argv", [
+                        "poll_prs.py", "owner/repository#7", "--once", "--state-file", str(state_path),
+                    ]),
+                    mock.patch.object(poll_prs, "validate_state_path", return_value=state_path),
+                    mock.patch.object(poll_prs, "query_pr", return_value=object()),
+                    mock.patch.object(poll_prs, "summary", return_value=completed),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(poll_prs.main(), 0)
+            after_checks = poll_prs.load_state(state_path)["prs"]["owner/repository#7"]
+            self.assertIsNone(after_checks["fingerprint"])
+            self.assertIsNone(after_checks["review_completion_audit"])
+            self.assertFalse(after_checks["observation"]["review_completion_audit"]["pending"])
+
+            # Starting the hooked watcher still schedules and delivers the audit on a follow-up poll.
+            with (
+                mock.patch.object(sys, "argv", [
+                    "poll_prs.py", "owner/repository#7", "--interval", "0.01",
+                    "--state-file", str(state_path), "--on-change-command", "coordinator",
+                ]),
+                mock.patch.object(poll_prs, "validate_state_path", return_value=state_path),
+                mock.patch.object(poll_prs, "query_pr", return_value=object()),
+                mock.patch.object(poll_prs, "summary", side_effect=[completed, completed, merged]),
+                mock.patch.object(
+                    poll_prs, "dispatch_event", side_effect=lambda _command, event: dispatched.append(event),
+                ),
+                mock.patch.object(poll_prs.time, "sleep"),
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(poll_prs.main(), 0)
+        self.assertEqual(
+            [event["event"] for event in dispatched],
+            ["changed", "review_completion_audit", "changed"],
+        )
+
+    def test_interleaved_health_check_preserves_pending_hook_audit_and_delivery_state(self) -> None:
+        completed = completed_review_summary()
+        dispatched = []
+        with tempfile.TemporaryDirectory() as temporary:
+            state_path = Path(temporary) / "poll-state.json"
+            with (
+                mock.patch.object(sys, "argv", [
+                    "poll_prs.py", "owner/repository#7", "--once", "--state-file", str(state_path),
+                    "--on-change-command", "coordinator",
+                ]),
+                mock.patch.object(poll_prs, "validate_state_path", return_value=state_path),
+                mock.patch.object(poll_prs, "query_pr", return_value=object()),
+                mock.patch.object(poll_prs, "summary", return_value=completed),
+                mock.patch.object(
+                    poll_prs, "dispatch_event", side_effect=lambda _command, event: dispatched.append(event),
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(poll_prs.main(), 0)
+            before_check = poll_prs.load_state(state_path)["prs"]["owner/repository#7"]
+            self.assertTrue(before_check["review_completion_audit"]["pending"])
+
+            # An unhooked health check prints the stdout audit without touching hook delivery state.
+            with (
+                mock.patch.object(sys, "argv", [
+                    "poll_prs.py", "owner/repository#7", "--once", "--state-file", str(state_path),
+                ]),
+                mock.patch.object(poll_prs, "validate_state_path", return_value=state_path),
+                mock.patch.object(poll_prs, "query_pr", return_value=object()),
+                mock.patch.object(poll_prs, "summary", return_value=completed),
+                redirect_stdout(io.StringIO()) as health_stdout,
+            ):
+                self.assertEqual(poll_prs.main(), 0)
+            self.assertIn('"event": "review_completion_audit"', health_stdout.getvalue())
+            after_check = poll_prs.load_state(state_path)["prs"]["owner/repository#7"]
+            self.assertEqual(after_check["fingerprint"], before_check["fingerprint"])
+            self.assertEqual(
+                after_check["review_completion_audit"], before_check["review_completion_audit"]
+            )
+            self.assertFalse(after_check["observation"]["review_completion_audit"]["pending"])
+
+            # The next hooked poll still dispatches the pending review_completion_audit.
+            with (
+                mock.patch.object(sys, "argv", [
+                    "poll_prs.py", "owner/repository#7", "--once", "--state-file", str(state_path),
+                    "--on-change-command", "coordinator",
+                ]),
+                mock.patch.object(poll_prs, "validate_state_path", return_value=state_path),
+                mock.patch.object(poll_prs, "query_pr", return_value=object()),
+                mock.patch.object(poll_prs, "summary", return_value=completed),
+                mock.patch.object(
+                    poll_prs, "dispatch_event", side_effect=lambda _command, event: dispatched.append(event),
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(poll_prs.main(), 0)
+        self.assertEqual(
+            [event["event"] for event in dispatched], ["changed", "review_completion_audit"]
+        )
+
+    def test_health_check_on_terminal_pr_does_not_skip_hook_delivery(self) -> None:
+        terminal = dict(completed_review_summary(), state="MERGED")
+        dispatched = []
+        with tempfile.TemporaryDirectory() as temporary:
+            state_path = Path(temporary) / "poll-state.json"
+            for _ in range(2):
+                with (
+                    mock.patch.object(sys, "argv", [
+                        "poll_prs.py", "owner/repository#7", "--once", "--state-file", str(state_path),
+                    ]),
+                    mock.patch.object(poll_prs, "validate_state_path", return_value=state_path),
+                    mock.patch.object(poll_prs, "query_pr", return_value=object()),
+                    mock.patch.object(poll_prs, "summary", return_value=terminal),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(poll_prs.main(), 0)
+            after_checks = poll_prs.load_state(state_path)["prs"]["owner/repository#7"]
+            self.assertFalse(after_checks["terminal"])
+            self.assertTrue(after_checks["observation"]["terminal"])
+
+            # A subsequent unhooked run skips the terminal PR.
+            with (
+                mock.patch.object(sys, "argv", [
+                    "poll_prs.py", "owner/repository#7", "--once", "--state-file", str(state_path),
+                ]),
+                mock.patch.object(poll_prs, "validate_state_path", return_value=state_path),
+                mock.patch.object(poll_prs, "query_pr") as skipped_query,
+            ):
+                self.assertEqual(poll_prs.main(), 0)
+            skipped_query.assert_not_called()
+
+            # Starting the hooked watcher still delivers both changed and audit before retiring.
+            with (
+                mock.patch.object(sys, "argv", [
+                    "poll_prs.py", "owner/repository#7", "--interval", "0.01",
+                    "--state-file", str(state_path), "--on-change-command", "coordinator",
+                ]),
+                mock.patch.object(poll_prs, "validate_state_path", return_value=state_path),
+                mock.patch.object(poll_prs, "query_pr", return_value=object()) as hook_query,
+                mock.patch.object(poll_prs, "summary", side_effect=[terminal, terminal]),
+                mock.patch.object(
+                    poll_prs, "dispatch_event", side_effect=lambda _command, event: dispatched.append(event),
+                ),
+                mock.patch.object(poll_prs.time, "sleep"),
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(poll_prs.main(), 0)
+            after_hook = poll_prs.load_state(state_path)["prs"]["owner/repository#7"]
+
+        self.assertEqual(hook_query.call_count, 2)
+        self.assertEqual(
+            [event["event"] for event in dispatched], ["changed", "review_completion_audit"]
+        )
+        self.assertTrue(after_hook["terminal"])
+        self.assertEqual(after_hook["terminal_state"], "MERGED")
+
     def test_gh_json_sets_a_timeout(self) -> None:
         timeout = subprocess.TimeoutExpired(["gh", "api"], poll_prs.GH_TIMEOUT_SECONDS)
         with mock.patch.object(subprocess, "run", side_effect=timeout) as run:

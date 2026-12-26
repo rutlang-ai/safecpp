@@ -1059,4 +1059,81 @@ const std::type_info& bad_evaluated_polymorphic_typeid(const char* raw) {
     return typeid(*get_poly_ptr(strlen(raw)));
 }
 
+// --- 15. Member and non-member operator call parameter offsets ---
+
+struct MemberMutateOp {
+    void operator()(char* p, int);
+};
+
+struct MemberReadOp {
+    void operator()(const char* p, int) const;
+};
+
+struct MemberVariadicOp {
+    void operator()(int, ...);
+};
+
+struct MemberFirstConstSecondMutOp {
+    void operator()(const char* p, char* out) const;
+};
+
+struct MemberStaticOp {
+    static void operator()(char* p, int);
+};
+
+struct MemberExplicitThisOp {
+    void operator()(this MemberExplicitThisOp, char* p, int);
+};
+
+struct OpTag {};
+void operator+(OpTag, char* p);
+void operator-(OpTag, const char* p);
+
+size_t test_operator_call_param_offsets() {
+    char b1[4] = "abc";
+    MemberMutateOp{}(b1, 0);
+    // expected-warning@+1 {{[cstring] buffer 'b1' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r1 = strlen(b1);
+
+    char b2[4] = "abc";
+    MemberReadOp{}(b2, 0);
+    size_t r2 = strlen(b2);
+
+    char b3[4] = "abc";
+    MemberVariadicOp{}(0, b3);
+    // expected-warning@+1 {{[cstring] buffer 'b3' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r3 = strlen(b3);
+
+    char b4[4] = "abc";
+    char b5[4] = "abc";
+    MemberFirstConstSecondMutOp{}(b4, b5);
+    size_t r4 = strlen(b4);
+    // expected-warning@+1 {{[cstring] buffer 'b5' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r5 = strlen(b5);
+
+    char b6[4] = "abc";
+    MemberStaticOp{}(b6, 0);
+    // expected-warning@+1 {{[cstring] buffer 'b6' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r6 = strlen(b6);
+
+    char b7[4] = "abc";
+    OpTag{} + b7;
+    // expected-warning@+1 {{[cstring] buffer 'b7' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r7 = strlen(b7);
+
+    char b8[4] = "abc";
+    OpTag{} - b8;
+    size_t r8 = strlen(b8);
+
+    char b9[4] = "abc";
+    MemberStaticOp::operator()(b9, 0);
+    // expected-warning@+1 {{[cstring] buffer 'b9' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r9 = strlen(b9);
+
+    char b10[4] = "abc";
+    MemberExplicitThisOp{}(b10, 0);
+    // expected-warning@+1 {{[cstring] buffer 'b10' without proven NUL termination passed to C-string function 'strlen'}}
+    return r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9 + strlen(b10);
+}
+
 }  // namespace cstring_cases

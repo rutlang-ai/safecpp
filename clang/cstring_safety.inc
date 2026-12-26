@@ -2049,19 +2049,27 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
             return;
         }
         if (isa<CXXMethodDecl>(fn) || !fn->getIdentifier()) {
+            const auto* md = dyn_cast<CXXMethodDecl>(fn);
+            // Implicit-object and static member CXXOperatorCallExprs both store
+            // the object expression at arg 0; explicit-object (deducing-this)
+            // member operators include it as parameter 0.
+            const unsigned start_idx =
+                isa<CXXOperatorCallExpr>(call) && md && !md->isExplicitObjectMemberFunction() ? 1u
+                                                                                             : 0u;
             // Invalidate mutable captures when invoking a lambda object directly.
             if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
                 invalidate_closure_arg(mcall->getImplicitObjectArgument(), state, enclosing_fn);
-            } else if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(call);
-                       ocall && ocall->getOperator() == OO_Call && ocall->getNumArgs() >= 1) {
-                invalidate_closure_arg(ocall->getArg(0), state, enclosing_fn);
+            } else if (start_idx == 1u && call->getNumArgs() >= 1) {
+                invalidate_closure_arg(call->getArg(0), state, enclosing_fn);
             }
-            // For member calls, invalidate any non-const pointer, lvalue-reference,
-            // or escaping closure argument (including pointers passed through an ellipsis).
-            for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+            // For member and operator calls, invalidate any non-const pointer,
+            // lvalue-reference, or escaping closure argument (including pointers
+            // passed through an ellipsis).
+            for (unsigned i = start_idx; i < call->getNumArgs(); ++i) {
                 invalidate_closure_arg(call->getArg(i), state, enclosing_fn);
-                if (i < fn->getNumParams()) {
-                    const QualType pt = fn->getParamDecl(i)->getType().getCanonicalType();
+                const unsigned param_idx = i - start_idx;
+                if (param_idx < fn->getNumParams()) {
+                    const QualType pt = fn->getParamDecl(param_idx)->getType().getCanonicalType();
                     if (is_non_const_pointee_ptr(pt)) {
                         invalidate_mutable_arg(call->getArg(i), /*is_ref=*/false, state,
                                                enclosing_fn);

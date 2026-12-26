@@ -758,8 +758,10 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         }
     }
 
-    struct PercentSSpec {
-        unsigned str_arg_idx = 0;
+    struct FormatEvent {
+        enum Kind { PercentS, PercentN };
+        Kind kind = PercentS;
+        unsigned arg_idx = 0;
         bool has_dynamic_precision = false;
         unsigned prec_arg_idx = 0;
     };
@@ -780,13 +782,11 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         return false;
     }
 
-    // Parse printf-style format string and return `%s` specs that either lack
-    // precision (unbounded) or use dynamic precision (`%.*s`, `%2$.*1$s`).
+    // Parse printf-style format string and return `%s` (unbounded or dynamic
+    // precision) and `%n` events in left-to-right format order.
     // Static precision (`%.Ns`, `%.s`) is always nonnegative and therefore bounded.
-    static std::vector<PercentSSpec> parse_percent_s_specs(llvm::StringRef fmt,
-                                                         std::vector<unsigned>* percent_n_out =
-                                                             nullptr) {
-        std::vector<PercentSSpec> result;
+    static std::vector<FormatEvent> parse_format_events(llvm::StringRef fmt) {
+        std::vector<FormatEvent> result;
         unsigned arg_idx = 0;
         size_t i = 0;
         while (i < fmt.size()) {
@@ -846,12 +846,13 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
             const unsigned this_idx = positional ? explicit_idx : arg_idx;
             if (conv == 's') {
                 if (!has_precision) {
-                    result.push_back(PercentSSpec{this_idx, false, 0});
+                    result.push_back(FormatEvent{FormatEvent::PercentS, this_idx, false, 0});
                 } else if (has_dynamic_precision) {
-                    result.push_back(PercentSSpec{this_idx, true, prec_arg_idx});
+                    result.push_back(
+                        FormatEvent{FormatEvent::PercentS, this_idx, true, prec_arg_idx});
                 }
-            } else if (conv == 'n' && percent_n_out != nullptr) {
-                percent_n_out->push_back(this_idx);
+            } else if (conv == 'n') {
+                result.push_back(FormatEvent{FormatEvent::PercentN, this_idx, false, 0});
             }
             // `%n` consumes a pointer argument; `%m` (glibc/syslog) consumes none.
             if (!positional && conv != 'm') ++arg_idx;
@@ -1961,28 +1962,37 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
             if (is_va_list) return;
             std::vector<const StringLiteral*> lits;
             collect_format_string_literals(fmt_arg, lits);
-            std::set<std::tuple<unsigned, bool, unsigned>> checked_specs;
+            std::set<std::tuple<unsigned, bool, unsigned>> reported_specs;
             std::set<unsigned> all_n_args;
             for (const StringLiteral* lit : lits) {
-                std::vector<unsigned> n_args;
-                const auto specs = parse_percent_s_specs(lit->getString(), &n_args);
-                all_n_args.insert(n_args.begin(), n_args.end());
-                if (!diagnose) continue;
-                for (const PercentSSpec& spec : specs) {
-                    const unsigned arg_pos = fmt_idx + 1 + spec.str_arg_idx;
-                    const unsigned prec_pos =
-                        spec.has_dynamic_precision ? (fmt_idx + 1 + spec.prec_arg_idx) : 0u;
-                    if (!checked_specs.emplace(arg_pos, spec.has_dynamic_precision, prec_pos)
-                             .second)
+                FlowState lit_state = state;
+                for (const FormatEvent& ev : parse_format_events(lit->getString())) {
+                    if (ev.kind == FormatEvent::PercentN) {
+                        all_n_args.insert(ev.arg_idx);
+                        const unsigned n_pos = fmt_idx + 1 + ev.arg_idx;
+                        if (n_pos < call->getNumArgs()) {
+                            std::set<const VarDecl*> touched;
+                            collect_aliased_char_arrays(call->getArg(n_pos), lit_state,
+                                                        enclosing_fn, touched);
+                            invalidate_arrays(lit_state, touched);
+                        }
                         continue;
-                    if (spec.has_dynamic_precision && prec_pos < call->getNumArgs() &&
+                    }
+                    if (!diagnose) continue;
+                    const unsigned arg_pos = fmt_idx + 1 + ev.arg_idx;
+                    const unsigned prec_pos =
+                        ev.has_dynamic_precision ? (fmt_idx + 1 + ev.prec_arg_idx) : 0u;
+                    if (reported_specs.count({arg_pos, ev.has_dynamic_precision, prec_pos}) != 0)
+                        continue;
+                    if (ev.has_dynamic_precision && prec_pos < call->getNumArgs() &&
                         expr_is_proven_nonnegative(call->getArg(prec_pos), state, enclosing_fn))
                         continue;
                     if (arg_pos < call->getNumArgs() &&
-                        !expr_is_proven_nul(call->getArg(arg_pos), state, enclosing_fn)) {
+                        !expr_is_proven_nul(call->getArg(arg_pos), lit_state, enclosing_fn)) {
+                        reported_specs.emplace(arg_pos, ev.has_dynamic_precision, prec_pos);
                         const std::string why =
-                            describe_unproven_nul(call->getArg(arg_pos), state, enclosing_fn);
-                        if (spec.has_dynamic_precision) {
+                            describe_unproven_nul(call->getArg(arg_pos), lit_state, enclosing_fn);
+                        if (ev.has_dynamic_precision) {
                             report(call->getArg(arg_pos)->getSourceRange(),
                                    why + " passed to '%.*s' in '" + name.str() +
                                        "' with precision not proven nonnegative (negative "
@@ -2461,6 +2471,39 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
             }
         }
 
+        void assign_indirect_slots(const std::set<const VarDecl*>& touched_slots, const Expr* rhs,
+                                   std::set<const VarDecl*>* rhs_char_aliases_out = nullptr) {
+            if (touched_slots.empty()) {
+                if (rhs_char_aliases_out)
+                    owner.collect_aliased_char_arrays(rhs, state, fn, *rhs_char_aliases_out);
+                return;
+            }
+            std::set<const VarDecl*> rhs_char_aliases;
+            owner.collect_aliased_char_arrays(rhs, state, fn, rhs_char_aliases);
+            std::set<const VarDecl*> rhs_slot_aliases;
+            owner.collect_aliased_local_ptrs_or_ints(rhs, state, fn, rhs_slot_aliases);
+            const bool unambiguous = (touched_slots.size() == 1);
+            for (const VarDecl* slot : touched_slots) {
+                state.proven_nul.erase(slot);
+                state.nonneg_ints.erase(slot);
+                if (unambiguous) {
+                    state.ptr_aliases.erase(slot);
+                    state.ptr_ptr_aliases.erase(slot);
+                }
+                if (slot->getType()->isPointerType()) {
+                    if (!rhs_char_aliases.empty()) {
+                        auto& dst = state.ptr_aliases[slot];
+                        dst.insert(rhs_char_aliases.begin(), rhs_char_aliases.end());
+                    }
+                    if (is_non_const_pointee_ptr(slot->getType()) && !rhs_slot_aliases.empty()) {
+                        auto& dst = state.ptr_ptr_aliases[slot];
+                        dst.insert(rhs_slot_aliases.begin(), rhs_slot_aliases.end());
+                    }
+                }
+            }
+            if (rhs_char_aliases_out) *rhs_char_aliases_out = std::move(rhs_char_aliases);
+        }
+
         bool VisitBinaryOperator(const BinaryOperator* bin) {
             if (bin->getOpcode() == BO_AddAssign) {
                 if (diagnose) {
@@ -2524,7 +2567,7 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                 // Indirect write through pointer subscript `p[k] = ...`.
                 std::set<const VarDecl*> touched_slots;
                 owner.collect_aliased_local_ptrs_or_ints(sub->getBase(), state, fn, touched_slots);
-                invalidate_local_vars(state, touched_slots);
+                assign_indirect_slots(touched_slots, rhs);
                 if (!is_zero_char_expr(rhs)) {
                     std::set<const VarDecl*> touched;
                     owner.collect_aliased_char_arrays(sub->getBase(), state, fn, touched);
@@ -2533,7 +2576,7 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                 return true;
             }
 
-            // `*p = ...` (or `*p++ = ...`): invalidate aliased slots and char arrays.
+            // `*p = ...` (or `*p++ = ...`): update/invalidate aliased slots and char arrays.
             if (const auto* deref = dyn_cast<UnaryOperator>(lhs);
                 deref && deref->getOpcode() == UO_Deref) {
                 const Expr* pexpr = deref->getSubExpr()->IgnoreParenImpCasts();
@@ -2543,7 +2586,7 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                     pexpr = inc->getSubExpr();
                 std::set<const VarDecl*> touched_slots;
                 owner.collect_aliased_local_ptrs_or_ints(pexpr, state, fn, touched_slots);
-                invalidate_local_vars(state, touched_slots);
+                assign_indirect_slots(touched_slots, rhs);
                 if (!is_zero_char_expr(rhs)) {
                     std::set<const VarDecl*> touched;
                     owner.collect_aliased_char_arrays(pexpr, state, fn, touched);
@@ -2586,10 +2629,25 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                                 it != state.ptr_aliases.end()) {
                                 if (!is_zero_char_expr(rhs)) invalidate_arrays(state, it->second);
                             }
-                        }
-                        if (auto it = state.ptr_ptr_aliases.find(v);
-                            it != state.ptr_ptr_aliases.end()) {
-                            invalidate_local_vars(state, it->second);
+                            if (auto it = state.ptr_ptr_aliases.find(v);
+                                it != state.ptr_ptr_aliases.end()) {
+                                invalidate_local_vars(state, it->second);
+                            }
+                        } else {
+                            std::set<const VarDecl*> touched_slots;
+                            if (auto it = state.ptr_ptr_aliases.find(v);
+                                it != state.ptr_ptr_aliases.end()) {
+                                touched_slots = it->second;
+                            }
+                            std::set<const VarDecl*> rhs_char_aliases;
+                            assign_indirect_slots(touched_slots, rhs, &rhs_char_aliases);
+                            if (v->getType().getNonReferenceType()->isPointerType()) {
+                                if (touched_slots.size() == 1) state.ptr_aliases.erase(v);
+                                if (!rhs_char_aliases.empty()) {
+                                    auto& dst = state.ptr_aliases[v];
+                                    dst.insert(rhs_char_aliases.begin(), rhs_char_aliases.end());
+                                }
+                            }
                         }
                     } else if (v->getType()->isIntegerType()) {
                         if (owner.expr_is_proven_nonnegative(rhs, state, fn)) {
@@ -2613,6 +2671,30 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
 
         bool VisitCallExpr(const CallExpr* call) {
             owner.handle_call(call, state, fn, diagnose);
+            return true;
+        }
+
+        bool VisitCXXConstructExpr(const CXXConstructExpr* ctor) {
+            if (!ctor) return true;
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                if (cd && i < cd->getNumParams()) {
+                    const ParmVarDecl* param = cd->getParamDecl(i);
+                    if (decl_has_annot_any_redecl(param, "safecpp.nul_terminated")) continue;
+                    const QualType pt = param->getType().getCanonicalType();
+                    if (is_non_const_pointee_ptr(pt)) {
+                        owner.invalidate_mutable_arg(ctor->getArg(i), /*is_ref=*/false, state, fn);
+                    } else if (pt->isLValueReferenceType() &&
+                               !pt.getNonReferenceType().isConstQualified()) {
+                        owner.invalidate_mutable_arg(ctor->getArg(i), /*is_ref=*/true, state, fn);
+                    }
+                } else {
+                    const QualType arg_t = ctor->getArg(i)->getType().getCanonicalType();
+                    if (is_non_const_pointee_ptr(arg_t)) {
+                        owner.invalidate_mutable_arg(ctor->getArg(i), /*is_ref=*/false, state, fn);
+                    }
+                }
+            }
             return true;
         }
     };

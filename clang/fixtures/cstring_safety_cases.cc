@@ -863,4 +863,90 @@ size_t good_pointer_ref_rebind_keeps_backing_array() {
     return strlen(buf);
 }
 
+// --- 12. Constructor invalidation, indirect pointer alias replacement, and %n-before-%s ---
+
+struct FillBuf {
+    explicit FillBuf(char* p);
+};
+
+struct FillRef {
+    explicit FillRef(char (&b)[4]);
+};
+
+struct ReplacePtr {
+    explicit ReplacePtr(const char** out);
+};
+
+struct ReadBuf {
+    explicit ReadBuf(const char* p);
+};
+
+size_t bad_and_good_ctor_mutable_args() {
+    char b1[4] = "abc";
+    FillBuf fb(b1);
+    // expected-warning@+1 {{[cstring] buffer 'b1' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r1 = strlen(b1);
+
+    char b2[4] = "abc";
+    (void)FillRef(b2);
+    // expected-warning@+1 {{[cstring] buffer 'b2' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r2 = strlen(b2);
+
+    const char* p = "ok";
+    ReplacePtr rp(&p);
+    // expected-warning@+1 {{[cstring] buffer 'p' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r3 = strlen(p);
+
+    char b3[4] = "abc";
+    ReadBuf rb(b3);
+    return r1 + r2 + r3 + strlen(b3);
+}
+
+size_t bad_indirect_pointer_assign_propagates_alias(bool flag) {
+    char b1[4] = "abc";
+    char* p1 = nullptr;
+    char** pp1 = &p1;
+    *pp1 = b1;
+    p1[3] = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'b1' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r1 = strlen(b1);
+
+    char b2[4] = "abc";
+    char* p2 = nullptr;
+    char** pp2 = &p2;
+    pp2[0] = b2;
+    p2[3] = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'b2' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r2 = strlen(b2);
+
+    char b3[4] = "abc";
+    char* p3 = nullptr;
+    char*& pref3 = p3;
+    pref3 = b3;
+    p3[3] = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'b3' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r3 = strlen(b3);
+
+    char a[4] = "abc";
+    char b[4] = "abc";
+    char* pa = a;
+    char* pb = nullptr;
+    char** ppa = flag ? &pa : &pb;
+    *ppa = b;
+    pa[3] = 'x';
+    // expected-warning@+2 {{[cstring] buffer 'a' without proven NUL termination passed to C-string function 'strlen'}}
+    // expected-warning@+1 {{[cstring] buffer 'b' without proven NUL termination passed to C-string function 'strlen'}}
+    return r1 + r2 + r3 + strlen(a) + strlen(b);
+}
+
+size_t bad_percent_n_before_percent_s_same_call() {
+    char buf1[4] = "abc";
+    // expected-warning@+1 {{[cstring] buffer 'buf1' without proven NUL termination passed to unbounded '%s' in 'printf'}}
+    (void)printf("x%hhn%s", reinterpret_cast<signed char*>(&buf1[3]), buf1);
+    char buf2[4] = "abc";
+    (void)printf("x%hhn", reinterpret_cast<signed char*>(&buf2[3]));
+    // expected-warning@+1 {{[cstring] buffer 'buf2' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf2);
+}
+
 }  // namespace cstring_cases

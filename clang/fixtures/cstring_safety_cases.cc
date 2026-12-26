@@ -5,6 +5,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <typeinfo>
 
 extern "C" {
 using size_t = __SIZE_TYPE__;
@@ -1031,6 +1032,31 @@ void test_wide_percent_ls_and_alignment(const char* raw) {
     (void)printf("%ls%s", wbuf, "ok");
     // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to unbounded '%s' in 'printf'}}
     (void)printf("%ls%s", wbuf, raw);
+}
+
+// --- 14. Unevaluated operands in StmtFlow (typeid, sizeof, noexcept, decltype) ---
+
+struct PolyTypeidBase {
+    virtual ~PolyTypeidBase() = default;
+};
+
+PolyTypeidBase* get_poly_ptr(size_t);
+
+const std::type_info& g_good_typeid = typeid(strlen(g_raw_init));
+const bool g_good_noexcept = noexcept(strlen(g_raw_init));
+
+const std::type_info& good_unevaluated_operands(const char* raw) {
+    (void)sizeof(strlen(raw));
+    (void)noexcept(strlen(raw));
+    decltype(strlen(raw)) sz = 0;
+    (void)sz;
+    return typeid(strlen(raw));
+}
+
+const std::type_info& bad_evaluated_polymorphic_typeid(const char* raw) {
+    // expected-warning@+2 {{expression with side effects will be evaluated despite being used as an operand to 'typeid'}}
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to C-string function 'strlen'}}
+    return typeid(*get_poly_ptr(strlen(raw)));
 }
 
 }  // namespace cstring_cases

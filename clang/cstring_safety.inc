@@ -2500,6 +2500,22 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
         bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
         bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+        bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
+        bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
+        bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc, bool = true) { return true; }
+        bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
+
+        bool TraverseCXXTypeidExpr(CXXTypeidExpr* expr) {
+            if (!expr || expr->isTypeOperand() || !expr->isPotentiallyEvaluated()) return true;
+            return TraverseStmt(expr->getExprOperand());
+        }
+
+        bool TraverseCallExpr(CallExpr* call) {
+            if (!call) return true;
+            if (call->isUnevaluatedBuiltinCall(owner.context)) return true;
+            return RecursiveASTVisitor<StmtFlow>::TraverseCallExpr(call);
+        }
+
         bool TraverseLambdaExpr(LambdaExpr*) { return true; }
 
         bool TraverseIfStmt(IfStmt* stmt) {
@@ -2921,6 +2937,80 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         return changed;
     }
 
+    class UnevaluatedStmtCollector : public RecursiveASTVisitor<UnevaluatedStmtCollector> {
+        const ASTContext& ctx;
+        llvm::DenseSet<const Stmt*>& out;
+        bool inside_unevaluated = false;
+
+        bool is_unevaluated_node(const Stmt* stmt) const {
+            if (isa<UnaryExprOrTypeTraitExpr>(stmt) || isa<CXXNoexceptExpr>(stmt) ||
+                isa<RequiresExpr>(stmt))
+                return true;
+            if (const auto* ti = dyn_cast<CXXTypeidExpr>(stmt))
+                return ti->isTypeOperand() || !ti->isPotentiallyEvaluated();
+            if (const auto* call = dyn_cast<CallExpr>(stmt))
+                return call->isUnevaluatedBuiltinCall(ctx);
+            return false;
+        }
+
+    public:
+        UnevaluatedStmtCollector(const ASTContext& ctx, llvm::DenseSet<const Stmt*>& out)
+            : ctx(ctx), out(out) {}
+
+        bool shouldVisitTemplateInstantiations() const { return true; }
+
+        bool TraverseLambdaExpr(LambdaExpr* lambda) {
+            if (!lambda || inside_unevaluated) return true;
+            for (auto it = lambda->capture_init_begin(), end = lambda->capture_init_end();
+                 it != end; ++it) {
+                if (*it && !TraverseStmt(*it)) return false;
+            }
+            return true;
+        }
+
+        bool TraverseDecltypeTypeLoc(DecltypeTypeLoc tl, bool = true) {
+            if (!tl.isNull() && tl.getTypePtr()->getUnderlyingExpr()) {
+                llvm::SaveAndRestore<bool> guard(inside_unevaluated, true);
+                return TraverseStmt(tl.getTypePtr()->getUnderlyingExpr());
+            }
+            return true;
+        }
+
+        bool TraverseDecltypeType(DecltypeType* t, bool = true) {
+            if (t && t->getUnderlyingExpr()) {
+                llvm::SaveAndRestore<bool> guard(inside_unevaluated, true);
+                return TraverseStmt(t->getUnderlyingExpr());
+            }
+            return true;
+        }
+
+        bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc tl, bool = true) {
+            if (!tl.isNull() && tl.getTypePtr()->getUnderlyingExpr()) {
+                llvm::SaveAndRestore<bool> guard(inside_unevaluated, true);
+                return TraverseStmt(tl.getTypePtr()->getUnderlyingExpr());
+            }
+            return true;
+        }
+
+        bool TraverseTypeOfExprType(TypeOfExprType* t, bool = true) {
+            if (t && t->getUnderlyingExpr()) {
+                llvm::SaveAndRestore<bool> guard(inside_unevaluated, true);
+                return TraverseStmt(t->getUnderlyingExpr());
+            }
+            return true;
+        }
+
+        bool TraverseStmt(Stmt* stmt) {
+            if (!stmt) return true;
+            if (inside_unevaluated || is_unevaluated_node(stmt)) {
+                out.insert(stmt);
+                llvm::SaveAndRestore<bool> guard(inside_unevaluated, true);
+                return RecursiveASTVisitor<UnevaluatedStmtCollector>::TraverseStmt(stmt);
+            }
+            return RecursiveASTVisitor<UnevaluatedStmtCollector>::TraverseStmt(stmt);
+        }
+    };
+
     void analyze_function(const FunctionDecl* fn) {
         if (!fn || !fn->hasBody() || fn->isDependentContext()) return;
         if (!in_scope(fn->getLocation())) return;
@@ -2930,6 +3020,9 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         scanner.TraverseStmt(fn->getBody());
 
         // 2. Intraprocedural CFG forward MUST-analysis for proven NUL termination.
+        llvm::DenseSet<const Stmt*> unevaluated_stmts;
+        UnevaluatedStmtCollector(context, unevaluated_stmts).TraverseStmt(fn->getBody());
+
         CFG::BuildOptions opts;
         opts.AddImplicitDtors = false;
         opts.AddTemporaryDtors = false;
@@ -2971,6 +3064,7 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
             for (const CFGElement& elem : *block) {
                 if (auto cs = elem.getAs<CFGStmt>()) {
                     const Stmt* s = cs->getStmt();
+                    if (!s || unevaluated_stmts.count(s) != 0) continue;
                     StmtFlow flow(*this, fn, state, false, cfg_stmts, s);
                     flow.TraverseStmt(const_cast<Stmt*>(s));
                 }
@@ -2993,6 +3087,7 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
             for (const CFGElement& elem : *block) {
                 if (auto cs = elem.getAs<CFGStmt>()) {
                     const Stmt* s = cs->getStmt();
+                    if (!s || unevaluated_stmts.count(s) != 0) continue;
                     StmtFlow flow(*this, fn, state, true, cfg_stmts, s);
                     flow.TraverseStmt(const_cast<Stmt*>(s));
                 }

@@ -6606,11 +6606,28 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         return dtor_may_throw(rec->getDestructor());
     }
 
+    static bool has_constant_evaluated_init(const VarDecl* var, const ASTContext& ctx) {
+        if (!var || !var->hasInit() ||
+            (var->getDeclContext() && var->getDeclContext()->isDependentContext()) ||
+            var->getType()->isDependentType())
+            return false;
+        const Expr* init = var->getInit();
+        if (!init || init->isTypeDependent() || init->isValueDependent()) return false;
+        if (var->isConstexpr() || var->hasAttr<ConstInitAttr>()) return true;
+        if (var->isStaticLocal() || var->hasGlobalStorage())
+            return var->hasConstantInitialization();
+        if (var->getType().isConstQualified() && var->mightBeUsableInConstantExpressions(ctx) &&
+            var->isUsableInConstantExpressions(ctx))
+            return true;
+        return false;
+    }
+
     static bool init_expr_may_throw(const Expr* expr, ASTContext& ctx, unsigned depth = 0) {
         if (!expr) return false;
         if (depth > 32) return true;
         if (isa<CXXThrowExpr>(expr)) return true;
-        if (isa<CXXNoexceptExpr, UnaryExprOrTypeTraitExpr, RequiresExpr>(expr)) return false;
+        if (isa<CXXNoexceptExpr, UnaryExprOrTypeTraitExpr, RequiresExpr, ConstantExpr>(expr))
+            return false;
         if (const auto* lambda = dyn_cast<LambdaExpr>(expr)) {
             for (const Expr* init : lambda->capture_inits()) {
                 if (init_expr_may_throw(init, ctx, depth + 1)) return true;
@@ -6766,7 +6783,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         if (const auto* decl_stmt = dyn_cast<DeclStmt>(stmt)) {
             for (const Decl* d : decl_stmt->decls()) {
                 if (const auto* var = dyn_cast<VarDecl>(d)) {
-                    if (var->hasInit() && init_expr_may_throw(var->getInit(), ctx, depth + 1))
+                    if (var->hasInit() && !has_constant_evaluated_init(var, ctx) &&
+                        init_expr_may_throw(var->getInit(), ctx, depth + 1))
                         return true;
                     if (var->hasLocalStorage() && !var->getType()->isReferenceType() &&
                         type_dtor_may_throw(var->getType(), ctx))
@@ -6827,6 +6845,12 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
         bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
         bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+        bool TraverseConstantExpr(ConstantExpr*) { return true; }
+        bool TraverseVarDecl(VarDecl* var) {
+            if (!var) return true;
+            if (has_constant_evaluated_init(var, ctx)) return VisitVarDecl(var);
+            return RecursiveASTVisitor<DirectCallCollector>::TraverseVarDecl(var);
+        }
         bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
         bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
         bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc, bool = true) { return true; }
@@ -7835,9 +7859,18 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
 
         bool shouldVisitTemplateInstantiations() const { return true; }
 
+        bool TraverseVarDecl(VarDecl* var) {
+            if (!var) return true;
+            if (has_constant_evaluated_init(var, ctx)) {
+                llvm::SaveAndRestore<bool> guard(inside_unevaluated, true);
+                return TraverseStmt(var->getInit());
+            }
+            return RecursiveASTVisitor<UnevaluatedStmtCollector>::TraverseVarDecl(var);
+        }
+
         bool TraverseStmt(Stmt* stmt) {
             if (!stmt) return true;
-            if (inside_unevaluated || is_unevaluated_expr(stmt, &ctx)) {
+            if (inside_unevaluated || isa<ConstantExpr>(stmt) || is_unevaluated_expr(stmt, &ctx)) {
                 out.insert(stmt);
                 llvm::SaveAndRestore<bool> guard(inside_unevaluated, true);
                 return RecursiveASTVisitor<UnevaluatedStmtCollector>::TraverseStmt(stmt);

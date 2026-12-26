@@ -2313,4 +2313,151 @@ SAFECPP_NO_REENTER void bad_no_reenter_ctor_if_constexpr_true_throw() {
     helper_ctor_if_constexpr_true_throw();
 }
 
+constexpr int constexpr_value_runtime_reenter() {
+    if (!__builtin_is_constant_evaluated()) dispatch_conn_events();
+    return 42;
+}
+
+consteval int consteval_calls_runtime_branch() {
+    return constexpr_value_runtime_reenter();
+}
+
+struct ConstexprReentrantGuard {
+    int x = 0;
+    constexpr explicit ConstexprReentrantGuard(int v) : x(v) {
+        if (!__builtin_is_constant_evaluated()) dispatch_conn_events();
+    }
+    constexpr ~ConstexprReentrantGuard() {
+        if (!__builtin_is_constant_evaluated()) dispatch_conn_events();
+    }
+};
+
+constexpr ConstexprReentrantGuard make_constexpr_guard() {
+    return ConstexprReentrantGuard(1);
+}
+
+void helper_constexpr_init_only() {
+    constexpr int n = constexpr_value_runtime_reenter();
+    (void)n;
+}
+
+void helper_const_init_only() {
+    const int n = constexpr_value_runtime_reenter();
+    (void)n;
+}
+
+void helper_constinit_static_only() {
+    static constinit int k = constexpr_value_runtime_reenter();
+    (void)k;
+}
+
+void helper_consteval_init_only() {
+    int n = consteval_calls_runtime_branch();
+    (void)n;
+}
+
+void helper_runtime_init_reenter() {
+    int n = constexpr_value_runtime_reenter();
+    (void)n;
+}
+
+void helper_constexpr_guard_runtime_dtor() {
+    constexpr ConstexprReentrantGuard g = make_constexpr_guard();
+    (void)g;
+}
+
+char good_helper_constant_evaluated_inits(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_constexpr_init_only();
+    helper_const_init_only();
+    helper_constinit_static_only();
+    helper_consteval_init_only();
+    return *h;
+}
+
+SAFECPP_NO_REENTER void good_no_reenter_helper_constant_evaluated_inits() {
+    helper_constexpr_init_only();
+    helper_const_init_only();
+    helper_constinit_static_only();
+    helper_consteval_init_only();
+}
+
+char good_direct_constant_evaluated_inits(ConnSlot& conn) {
+    const char* h = conn.header();
+    constexpr int n = constexpr_value_runtime_reenter();
+    const int c = constexpr_value_runtime_reenter();
+    static constinit int k = constexpr_value_runtime_reenter();
+    int imm = consteval_calls_runtime_branch();
+    (void)n;
+    (void)c;
+    (void)k;
+    (void)imm;
+    return *h;
+}
+
+SAFECPP_NO_REENTER void good_no_reenter_direct_constant_evaluated_inits() {
+    constexpr int n = constexpr_value_runtime_reenter();
+    const int c = constexpr_value_runtime_reenter();
+    static constinit int k = constexpr_value_runtime_reenter();
+    int imm = consteval_calls_runtime_branch();
+    (void)n;
+    (void)c;
+    (void)k;
+    (void)imm;
+}
+
+char bad_helper_runtime_init_reenter(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_runtime_init_reenter();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_helper_runtime_init_reenter() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    helper_runtime_init_reenter();
+}
+
+char bad_direct_runtime_init_reenter(ConnSlot& conn) {
+    const char* h = conn.header();
+    int n = constexpr_value_runtime_reenter();
+    (void)n;
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_direct_runtime_init_reenter() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    int n = constexpr_value_runtime_reenter();
+    (void)n;
+}
+
+char bad_helper_constexpr_guard_runtime_dtor(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_constexpr_guard_runtime_dtor();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_helper_constexpr_guard_runtime_dtor() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    helper_constexpr_guard_runtime_dtor();
+}
+
+char bad_direct_constexpr_guard_runtime_dtor(ConnSlot& conn) {
+    const char* h = conn.header();
+    {
+        constexpr ConstexprReentrantGuard g = make_constexpr_guard();
+        (void)g;
+    }
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_direct_constexpr_guard_runtime_dtor() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    constexpr ConstexprReentrantGuard g = make_constexpr_guard();
+    (void)g;
+}
+
 }  // namespace reentrant_cases

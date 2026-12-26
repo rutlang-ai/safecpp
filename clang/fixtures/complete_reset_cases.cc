@@ -2092,5 +2092,222 @@ struct SAFECPP_REUSABLE ByteCopyPtrAliasEntry {
         *p = saved;
         return true;
     }
+
+    SAFECPP_ACQUIRE bool good_memcpy_zero_bytes_from_preserved_to_other() {
+        value = 0;
+        int other = 0;
+        int* p = &other;
+        int* q = &preserved;
+        __builtin_memcpy(&p, &q, 0);
+        *p = 1;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_memcpy_zero_bytes_keeps_ptr_to_preserved() {
+        value = 0;
+        int other = 0;
+        int* p = &preserved;
+        int* q = &other;
+        __builtin_memcpy(&p, &q, 0);
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        *p = 1;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool good_memset_zero_bytes_on_preserved() {
+        value = 0;
+        __builtin_memset(&preserved, 0, 0);
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool good_bzero_zero_bytes_on_preserved() {
+        value = 0;
+        __builtin_bzero(&preserved, (0));
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_memcpy_runtime_size_keeps_ptr_to_preserved(__SIZE_TYPE__ n) {
+        value = 0;
+        int other = 0;
+        int* p = &preserved;
+        int* q = &other;
+        __builtin_memcpy(&p, &q, n);
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        *p = 1;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_memcpy_runtime_size_may_copy_ptr_to_preserved(__SIZE_TYPE__ n) {
+        value = 0;
+        int other = 0;
+        int* p = &other;
+        int* q = &preserved;
+        __builtin_memcpy(&p, &q, n);
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        *p = 1;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_memcpy_partial_size_keeps_ptr_to_preserved() {
+        value = 0;
+        int other = 0;
+        int* p = &preserved;
+        int* q = &other;
+        __builtin_memcpy(&p, &q, 1);
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        *p = 1;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_memcpy_partial_copy_poisons_chained_copy() {
+        value = 0;
+        int a = 0;
+        int b = 0;
+        int* p = &a;
+        int* q = &b;
+        int* r = &preserved;
+        __builtin_memcpy(&p, &q, 1);
+        __builtin_memcpy(&r, &p, sizeof(r));
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        *r = 1;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_memcpy_oversize_keeps_ptr_to_preserved() {
+        value = 0;
+        int other = 0;
+        int* p = &preserved;
+        int* q = &other;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wfortify-source"
+        __builtin_memcpy(&p, &q, sizeof(p) + 1);
+#pragma clang diagnostic pop
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        *p = 1;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_memcpy_offset_dst_keeps_ptr_to_preserved() {
+        value = 0;
+        int other = 0;
+        int* p = &preserved;
+        int* q = &other;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wfortify-source"
+        __builtin_memcpy(reinterpret_cast<char*>(&p) + 1, &q, sizeof(p));
+#pragma clang diagnostic pop
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        *p = 1;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_memcpy_offset_src_keeps_ptr_to_preserved() {
+        value = 0;
+        int other = 0;
+        int* p = &preserved;
+        int* q = &other;
+        __builtin_memcpy(&p, reinterpret_cast<const char*>(&q) + 1, sizeof(p));
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        *p = 1;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_strncpy_keeps_ptr_to_preserved() {
+        value = 0;
+        int other = 0;
+        int* p = &preserved;
+        int* q = &other;
+        __builtin_strncpy(reinterpret_cast<char*>(&p), reinterpret_cast<const char*>(&q),
+                          sizeof(p));
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        *p = 1;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_strncat_zero_limit_keeps_ptr_to_preserved() {
+        value = 0;
+        int other = 0;
+        int* p = &preserved;
+        int* q = &other;
+        __builtin_strncat(reinterpret_cast<char*>(&p), reinterpret_cast<const char*>(&q), 0);
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        *p = 1;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool good_memcpy_full_size_replaces_ptr_to_preserved() {
+        value = 0;
+        int other = 0;
+        int* p = &preserved;
+        int* q = &other;
+        __builtin_memcpy(&p, &q, sizeof(p));
+        *p = 1;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool good_bcopy_zero_bytes_from_preserved_to_other() {
+        value = 0;
+        int other = 0;
+        int* p = &other;
+        int* q = &preserved;
+        __builtin_bcopy(&q, &p, 0);
+        *p = 1;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool good_bcopy_full_size_replaces_ptr_to_preserved() {
+        value = 0;
+        int other = 0;
+        int* p = &preserved;
+        int* q = &other;
+        __builtin_bcopy(&q, &p, sizeof(p));
+        *p = 1;
+        return true;
+    }
+};
+}  // namespace reset_cases
+
+extern "C" wchar_t* wmemcpy(wchar_t*, const wchar_t*, __SIZE_TYPE__);
+
+namespace reset_cases {
+struct SAFECPP_REUSABLE WideByteCopyPtrAliasEntry {
+    SAFECPP_RESET_FIELD int value;
+    SAFECPP_PRESERVE int preserved;
+
+    SAFECPP_ACQUIRE bool good_wmemcpy_zero_wchar_count_from_preserved_to_other() {
+        value = 0;
+        int other = 0;
+        int* p = &other;
+        int* q = &preserved;
+        wmemcpy(reinterpret_cast<wchar_t*>(&p), reinterpret_cast<const wchar_t*>(&q), 0);
+        *p = 1;
+        return true;
+    }
+
+#if __SIZEOF_POINTER__ > __SIZEOF_WCHAR_T__
+    SAFECPP_ACQUIRE bool bad_wmemcpy_partial_wchar_count_keeps_ptr_to_preserved() {
+        value = 0;
+        int other = 0;
+        int* p = &preserved;
+        int* q = &other;
+        wmemcpy(reinterpret_cast<wchar_t*>(&p), reinterpret_cast<const wchar_t*>(&q), 1);
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        *p = 1;
+        return true;
+    }
+#endif
+
+#if __SIZEOF_POINTER__ % __SIZEOF_WCHAR_T__ == 0
+    SAFECPP_ACQUIRE bool good_wmemcpy_full_wchar_count_replaces_ptr_to_preserved() {
+        value = 0;
+        int other = 0;
+        int* p = &preserved;
+        int* q = &other;
+        wmemcpy(reinterpret_cast<wchar_t*>(&p), reinterpret_cast<const wchar_t*>(&q),
+                sizeof(p) / sizeof(wchar_t));
+        *p = 1;
+        return true;
+    }
+#endif
 };
 }  // namespace reset_cases

@@ -350,7 +350,9 @@ static ViewTree collect_views(const Expr* expr, const CfgState& state, unsigned 
     }
     if (!stored.empty()) return stored;
     if (expr->getType()->isRecordType() && !isa<CallExpr>(expr)) return {};
-    if (!expr->getType()->isPointerType() && !expr->isGLValue()) return {};
+    if (!expr->getType()->isPointerType() && !expr->isGLValue() &&
+        !(isa<CallExpr>(expr) && is_std_view(expr->getType())))
+        return {};
     auto owners = derive_owners_from_expr(expr, state, expr->getType()->isPointerType());
     if (owners.empty()) return {};
     const auto deps = expr_dead_deps(expr, state, expr->getType()->isPointerType());

@@ -21,13 +21,17 @@ build/safecpp/safecpp check example.cc -- -Iinclude -DDEBUG
 build/safecpp/safecpp check --checks cfg,heap example.cc
 ```
 
-By default all five Clang visitors run in one compiler invocation per
+By default all nine Clang visitors run in one compiler invocation per
 command. Use `--checks` to select a comma-separated subset.
 
 | Check | What it covers |
 | --- | --- |
-| `cfg`, `borrow` | Resource lifetime, view sources, borrow escapes, initialized byte ranges and Clang typestate diagnostics. These share one visitor and always run together. |
+| `cfg`, `borrow` | Resource lifetime, view sources, region-level storage invalidation, reentrant callback summaries and stable leases, borrow escapes, initialized byte ranges and Clang typestate diagnostics. These share one visitor and always run together. |
 | `init` | Reads of uninitialized scalar locals and fields, plus missing constructor writes. |
+| `reset` | Complete reset of reusable objects before publication (field policies, generation advances, retirement, callback/context pairs). |
+| `lifetime` | Object lifetime, alignment/size checks on raw storage casts, and bytewise operations (`memcpy`/`memmove`/`memset`/`bzero`) on nontrivial or polymorphic owners. |
+| `shard` | Transferable cross-shard message payload checks (rejects shard-local fields, raw pointers/references, and borrowed views) and shared global storage of shard-local objects. |
+| `sensitive` | Explicit redaction enforcement for `SAFECPP_SENSITIVE` values passed to `SAFECPP_LOG_SINK` functions or fields. |
 | `pointer` | Persistent fields containing restricted raw pointer types or borrowed spans. |
 | `heap` | Raw heap operations such as `malloc`, `free`, `new` and `delete`. |
 | `allocator` | Direct calls to restricted Rut pool methods and lease ownership operations. |
@@ -155,8 +159,15 @@ Zero C++ standard library runtime dependencies, no exceptions, no RTTI, no heap 
 - `integer_conversion_base.h` / `integer_conversion.h`: `try_u64_to_i64`, `try_signed_magnitude`.
 - `modular_int.h`: Typed wrapping domains (`ModularBits`, `WrapSeq<Tag, T>`, `TelemetryCounter`) isolated from lengths and buffer offsets.
 - `checked_index_range.h`: Checked half-open `[0, Cap)` loop iterator.
-- `linear_type.h`: Clang `-Wconsumed` linear typestate and lifetime annotations (`SAFECPP_CONSUMABLE`, `SAFECPP_CONSUME_PARAM`, `SAFECPP_LIFETIMEBOUND`, ...).
+- `linear_type.h`: Clang `-Wconsumed` linear typestate, region-level storage invalidation (`SAFECPP_VIEW_REGION`, `SAFECPP_INVALIDATES_REGION`, `SAFECPP_REBINDS`), and reentrant callback / stable-lease contracts (`SAFECPP_OWNER_KIND`, `SAFECPP_MAY_REENTER`, `SAFECPP_NO_REENTER`, `SAFECPP_STABLE_LEASE`).
+- `complete_reset.h`: Reusable object reset contracts (`SAFECPP_REUSABLE`, `SAFECPP_RESET_FIELD`, `SAFECPP_PRESERVE`, `SAFECPP_GENERATION`, `SAFECPP_RETIRE_FIELD`, `SAFECPP_RESET_CALLBACK`, `SAFECPP_ACQUIRE`, `SAFECPP_PUBLISH`).
 - `byte_span.h`: Overflow-safe byte-span containment and interval helpers.
+- `object_lifetime.h`: Type/alignment-checked byte loads/stores (`try_load_bytes`, `try_store_bytes`, `try_start_lifetime_as`) and construction-state-tracked inline storage (`typed_slot<T>`).
+- `semantic_int.h`: Strongly-typed `byte_count`, `element_count<T>`, `byte_offset`, `duration_*`, `timestamp`, `file_descriptor`, `opaque_token<Tag>`, and `flag_bits<Tag>` with checked unit conversions.
+- `async_ownership.h`: Linear asynchronous ownership state machine (`async_slot`, `submission_ticket`, `completion_evidence`, `async_user_lease`, `quiescent_proof`) separating submission, cancel requests, terminal completion, and quiescent recycling.
+- `shard_affinity.h`: `shard_id`, `shard_local<T>`, `ShardTransferable` concept, and `shard_message<Payload>` with runtime dynamic shard identity checks.
+- `validated_view.h`: Staged `raw_view` -> `parsed_view` -> `normalized_view` -> `authorized_view` typestate bound to `input_version` and `policy_epoch`, plus linear `continuation_state<Decision>` across suspension.
+- `sensitive_context.h`: Typed `reuse_key` (destination + credential identity + verification policy), destination-aware `sensitive_value<Tag>` forwarding, explicit log redaction (`redact()`), `explicit_zero`, and auto-wiping `secret_buffer<N>`.
 - [Bounded I/O](#bounded-reads-and-writes) for byte arrays and optional span views.
 
 ### 2. Clang AST & UAF Policy Plugin (`clang/safecpp_plugin.cc` & `scripts/`)
@@ -165,13 +176,14 @@ Zero C++ standard library runtime dependencies, no exceptions, no RTTI, no heap 
   - `safecpp-integer-arithmetic` / `safecpp-overflow-result` / `safecpp-mixed-sign-compare`
   - `safecpp-explicit-cast-style` / `safecpp-nodiscard` / `safecpp-u32-parameters`
   - `safecpp-signed-buffer-arithmetic` / `safecpp-address-addition` / `safecpp-numeric-accumulator` / `safecpp-str-bound`
-  - `safecpp-uaf-pointer-gate` / `safecpp-uaf-allocator-gate` / `safecpp-uaf-heap-gate` / `safecpp-uaf-cfg-gate`: compile-time UAF pointer, allocator, heap, and intraprocedural CFG alias/use-after-release gates
+  - `safecpp-uaf-pointer-gate` / `safecpp-uaf-allocator-gate` / `safecpp-uaf-heap-gate` / `safecpp-uaf-cfg-gate` / `safecpp-uaf-init-gate` / `safecpp-uaf-reset-gate` / `safecpp-uaf-lifetime-gate` / `safecpp-uaf-shard-gate` / `safecpp-uaf-sensitive-gate`: compile-time UAF, definite-init, complete-reset, object-lifetime, shard-affinity, and sensitive-data gates
 - Drivers & verification scripts (`scripts/`):
   - `check_ast_gates.py`, `check_32bit_types.py`, `check_runtime_arithmetic.py`, `check_uaf_inventory.py`, `check_range_int_codegen.py`, `bench_range_int_loop.py`, plus full gate self-test suites (`test_*_gate.py`).
 
 ### 3. TLA+ Formal Verification Tooling (`tla/`)
 - `acquire_tla2tools.py`: Pinned, SHA-256 verified, atomic downloader for `tla2tools.jar`.
 - `tlc_runner.py`: Reusable TLC model-checking runner and verdict classifier (`success`, `safety`, `liveness`, `error`).
+- `AsyncOwnership.tla`: Formal model of asynchronous submission, cancellation racing completion, user leases, close, and quiescent recycling with positive and injected-fault TLC proofs.
 
 ## Bounded reads and writes
 

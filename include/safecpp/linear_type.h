@@ -33,7 +33,17 @@
 #define SAFECPP_POOLED_OBJECT [[clang::annotate("safecpp.pooled_object")]]
 // Mark the member for a view of its receiver, or each parameter supplying the view.
 #define SAFECPP_VIEW [[clang::annotate("safecpp.view")]]
+#define SAFECPP_VIEW_REGION(region) [[clang::annotate("safecpp.view_region." #region)]]
 #define SAFECPP_INVALIDATES [[clang::annotate("safecpp.invalidates")]]
+#define SAFECPP_INVALIDATES_REGION(region) \
+    [[clang::annotate("safecpp.invalidates_region." #region)]]
+#define SAFECPP_REBINDS [[clang::annotate("safecpp.rebinds")]]
+// Reentrant callback analysis contracts (roadmap #8).
+#define SAFECPP_OWNER_KIND(kind) [[clang::annotate("safecpp.owner_kind." #kind)]]
+#define SAFECPP_MAY_REENTER(kind) [[clang::annotate("safecpp.may_reenter." #kind)]]
+#define SAFECPP_MAY_REENTER_ALL [[clang::annotate("safecpp.may_reenter.all")]]
+#define SAFECPP_NO_REENTER [[clang::annotate("safecpp.no_reenter")]]
+#define SAFECPP_STABLE_LEASE [[clang::annotate("safecpp.stable_lease")]]
 #else
 #define SAFECPP_CONSUMABLE(state)
 #define SAFECPP_RETURN_TYPESTATE(state)
@@ -49,7 +59,15 @@
 #define SAFECPP_SLOT
 #define SAFECPP_POOLED_OBJECT
 #define SAFECPP_VIEW
+#define SAFECPP_VIEW_REGION(region)
 #define SAFECPP_INVALIDATES
+#define SAFECPP_INVALIDATES_REGION(region)
+#define SAFECPP_REBINDS
+#define SAFECPP_OWNER_KIND(kind)
+#define SAFECPP_MAY_REENTER(kind)
+#define SAFECPP_MAY_REENTER_ALL
+#define SAFECPP_NO_REENTER
+#define SAFECPP_STABLE_LEASE
 #endif
 
 // The CFG plugin recognizes the guard independently of Clang's support

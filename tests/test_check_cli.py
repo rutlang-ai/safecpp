@@ -39,6 +39,28 @@ int select(bool valid) {
     return result;
 }
 #endif
+#ifdef TEST_RESET
+#include "safecpp/complete_reset.h"
+struct SAFECPP_REUSABLE ResetEntry {
+    SAFECPP_RESET_FIELD int size;
+    SAFECPP_ACQUIRE bool acquire() { return true; }
+};
+#endif
+#ifdef TEST_LIFETIME
+extern "C" void* memcpy(void*, const void*, unsigned long);
+struct NonTrivial { int x; ~NonTrivial() {} };
+void copy_bad(NonTrivial& a, NonTrivial& b) { memcpy(&a, &b, sizeof(NonTrivial)); }
+#endif
+#ifdef TEST_SHARD
+#include "safecpp/shard_affinity.h"
+struct SAFECPP_SHARD_LOCAL LocalState { int x; };
+LocalState bad_global_local;
+#endif
+#ifdef TEST_SENSITIVE
+#include "safecpp/sensitive_context.h"
+SAFECPP_LOG_SINK void write_log(const char*);
+void leak_secret(const char* token SAFECPP_SENSITIVE) { write_log(token); }
+#endif
 #ifdef TEST_POINTER
 struct Storage { void* context; };
 #endif
@@ -133,8 +155,10 @@ void encode(bool flag) {
         self.run_cli(0, '--checks', 'cfg', self.source)
 
     def test_default_and_individual_checks(self):
-        self.assertIn('[cfg+borrow, pointer, heap, allocator, init]', self.run_cli(0, self.source))
-        for name in ('cfg', 'pointer', 'heap', 'allocator', 'borrow', 'init'):
+        self.assertIn('[cfg+borrow, pointer, heap, allocator, init, reset, lifetime, shard, sensitive]',
+                      self.run_cli(0, self.source))
+        for name in ('cfg', 'pointer', 'heap', 'allocator', 'borrow', 'init',
+                     'reset', 'lifetime', 'shard', 'sensitive'):
             with self.subTest(name=name):
                 flags = [self.source, '--', '-DTEST_' + name.upper()]
                 diagnostic = 'asynchronous operation retains stack storage' if name == 'borrow' else name + '=1'
@@ -153,6 +177,30 @@ void encode(bool flag) {
         self.assertEqual([r['ruleId'] for r in results], ['safecpp/init'])
         self.assertEqual(results[0]['locations'][0]['physicalLocation']['region']['startLine'], 2)
         self.assertIn('init=1', self.run_cli(1, *args, '--', '-w'))
+
+    def test_reset_sarif(self):
+        report = self.root / 'reset.sarif'
+        args = ['--checks', 'reset', '--sarif', report, self.source, '--', '-DTEST_RESET']
+        self.assertIn("publication may not reset field 'size'", self.run_cli(1, *args))
+        results = json.loads(report.read_text())['runs'][0]['results']
+        self.assertEqual([r['ruleId'] for r in results], ['safecpp/reset'])
+        self.assertIn('startLine', results[0]['locations'][0]['physicalLocation']['region'])
+        self.assertIn('reset=1', self.run_cli(1, *args, '-w'))
+
+    def test_roadmap_gates_sarif(self):
+        for gate, define, expected in [
+            ('lifetime', '-DTEST_LIFETIME', 'bytewise copy of non-trivially-copyable'),
+            ('shard', '-DTEST_SHARD', 'cannot have shared global or static storage'),
+            ('sensitive', '-DTEST_SENSITIVE', 'unredacted sensitive value passed to log sink'),
+        ]:
+            with self.subTest(gate=gate):
+                report = self.root / f'{gate}.sarif'
+                args = ['--checks', gate, '--sarif', report, self.source, '--', define]
+                self.assertIn(expected, self.run_cli(1, *args))
+                results = json.loads(report.read_text())['runs'][0]['results']
+                self.assertEqual([r['ruleId'] for r in results], [f'safecpp/{gate}'])
+                self.assertIn('startLine', results[0]['locations'][0]['physicalLocation']['region'])
+                self.assertIn(f'{gate}=1', self.run_cli(1, *args, '-w'))
 
     def test_combined_checks(self):
         result = self.run_cli(1, '--checks', 'heap,cfg,borrow,heap', self.source, '--',
@@ -278,11 +326,78 @@ void encode(bool flag) {
         header.write_text('struct rut_crypto_span_v1 { const unsigned char* data; void* extra; };\n')
         self.assertIn('pointer=1', self.run_cli(1, '--rut-root', repo, source))
 
+    def test_rut_scope_applies_to_all_roadmap_gates(self):
+        repo = self.root / 'rut_all'
+        (repo / 'include/rut/runtime').mkdir(parents=True)
+        (repo / 'include/rut/runtime/crypto_c.h').write_text('struct rut_crypto_span_v1 {};\n')
+        (repo / 'src/runtime').mkdir(parents=True)
+        (repo / 'src/compiler').mkdir(parents=True)
+        violation = '''#include "safecpp/complete_reset.h"
+#include "safecpp/shard_affinity.h"
+#include "safecpp/sensitive_context.h"
+extern "C" void* memcpy(void*, const void*, unsigned long);
+struct SAFECPP_REUSABLE Slot {
+    SAFECPP_RESET_FIELD int size;
+    SAFECPP_ACQUIRE bool acquire() { return true; }
+};
+struct NonTrivial { int x; ~NonTrivial() {} };
+void copy_bad(NonTrivial& a, NonTrivial& b) { memcpy(&a, &b, sizeof(NonTrivial)); }
+struct SAFECPP_SHARD_LOCAL LocalOnly { int x; };
+LocalOnly bad_global;
+SAFECPP_LOG_SINK void write_log(const char*);
+void leak(const char* secret SAFECPP_SENSITIVE) {
+    const char* alias = secret;
+    write_log(alias);
+}
+'''
+        compiler_src = repo / 'src/compiler/outside.cc'
+        runtime_src = repo / 'src/runtime/inside.cc'
+        compiler_src.write_text(violation)
+        runtime_src.write_text(violation)
+
+        # Outside src/runtime/ is skipped under --rut-root for all four new gates.
+        self.run_cli(0, '--rut-root', repo, '--checks', 'reset,lifetime,shard,sensitive',
+                     compiler_src)
+        # Inside src/runtime/ fires all four new gates cleanly.
+        inside_out = self.run_cli(1, '--rut-root', repo, '--checks',
+                                  'reset,lifetime,shard,sensitive', runtime_src)
+        for expected in ('reset=1', 'lifetime=1', 'shard=1', 'sensitive=1'):
+            self.assertIn(expected, inside_out)
+
+    def test_incremental_cache_invalidates_on_roadmap_contract_changes(self):
+        cache = self.root / 'contract-cache'
+        contract = self.root / 'contract.h'
+        contract.write_text('#define MAYBE_SENSITIVE\n')
+        self.source.write_text('''#include "safecpp/sensitive_context.h"
+#include "contract.h"
+SAFECPP_LOG_SINK void emit_log(const char*);
+void handle(const char* value MAYBE_SENSITIVE) {
+    const char* copy = value;
+    emit_log(copy);
+}
+''')
+        opts = ['--incremental', '--cache-dir', cache, '--checks', 'sensitive', self.source]
+        self.assertIn('0 cached', self.run_cli(0, *opts))
+        self.assertIn('1 cached', self.run_cli(0, *opts))
+        # Strengthening the contract in an included header must invalidate the cache.
+        contract.write_text('#define MAYBE_SENSITIVE SAFECPP_SENSITIVE\n')
+        self.assertIn('sensitive=1', self.run_cli(1, *opts))
+        # Switching to another gate subset does not reuse the failed or unrelated entry.
+        self.assertIn('0 cached', self.run_cli(0, '--incremental', '--cache-dir', cache,
+                                               '--checks', 'shard', self.source))
+
     def test_incomplete_or_duplicate_visitors(self):
         compiler = self.root / 'driver'
+        all_gates = ['cfg', 'pointer', 'heap', 'allocator', 'init',
+                     'reset', 'lifetime', 'shard', 'sensitive']
         for gates, diagnostic in [
             (['cfg', 'heap', 'pointer'], 'expected one ALLOCATOR completion'),
-            (['cfg', 'pointer', 'heap', 'allocator', 'cfg'], 'unexpected CFG completion'),
+            ([g for g in all_gates if g != 'reset'], 'expected one RESET completion'),
+            ([g for g in all_gates if g != 'lifetime'], 'expected one LIFETIME completion'),
+            ([g for g in all_gates if g != 'shard'], 'expected one SHARD completion'),
+            ([g for g in all_gates if g != 'sensitive'], 'expected one SENSITIVE completion'),
+            ([*all_gates, 'cfg'], 'unexpected CFG completion'),
+            ([*all_gates, 'sensitive'], 'unexpected SENSITIVE completion'),
         ]:
             with self.subTest(gates=gates):
                 compiler.write_text('#!/bin/sh\n' + ''.join(

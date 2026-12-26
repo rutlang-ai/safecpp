@@ -147,6 +147,39 @@ char use(Cell& source) {
             self.run_cli(0, '-p', database)
             self.assertEqual(dep.read_text(), 'preserve')
 
+    def test_storage_invalidation_and_reentrant_contracts_via_cfg_cli(self):
+        self.source.write_text('''#include "safecpp/linear_type.h"
+#include <span>
+struct SAFECPP_SLOT SAFECPP_OWNER_KIND(Conn) SplitBuf {
+    SAFECPP_VIEW_REGION(head) std::span<const char> head() const;
+    SAFECPP_VIEW_REGION(tail) std::span<const char> tail() const;
+    SAFECPP_INVALIDATES_REGION(head) void consume_head();
+};
+struct SAFECPP_STABLE_LEASE Pin { explicit Pin(SplitBuf&); };
+SAFECPP_MAY_REENTER(Conn) void reenter_conn();
+
+char exercise(SplitBuf& b) {
+    auto t = b.tail();
+    b.consume_head();
+#ifdef USE_HEAD
+    auto h = b.head();
+    b.consume_head();
+    return h.front();
+#elif defined(UNPINNED_REENTER)
+    reenter_conn();
+    return t.front();
+#else
+    Pin pin(b);
+    reenter_conn();
+    return t.front();
+#endif
+}
+''')
+        self.run_cli(0, self.source)
+        self.assertIn('after owning lease/slot', self.run_cli(1, self.source, '--', '-DUSE_HEAD'))
+        self.assertIn('after owning lease/slot',
+                      self.run_cli(1, self.source, '--', '-DUNPINNED_REENTER'))
+
     def test_require_completion_for_requested_input(self):
         self.assertIn('expected one CFG completion', self.run_cli(2, '--clang', '/usr/bin/true', self.source))
         database = self.root / 'compile_commands.json'

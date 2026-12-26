@@ -114,6 +114,14 @@ def findings(result):
                                "constructor may leave field '",
                                "incomplete definite initialization analysis")):
             gate = 'init'
+        elif message.startswith('[reset] '):
+            gate = 'reset'
+        elif message.startswith('[lifetime] '):
+            gate = 'lifetime'
+        elif message.startswith('[shard] '):
+            gate = 'shard'
+        elif message.startswith('[sensitive] '):
+            gate = 'sensitive'
         if gate:
             seen[gate] += 1
         elif severity == 'warning':
@@ -124,7 +132,8 @@ def findings(result):
                                             'asynchronous retention must', 'a parameter cannot be both')):
             gate = 'borrow'
         if not gate and message.startswith(('returned view borrows', 'resource contract',
-                                            'view source must', 'view requires', 'incomplete UAF CFG')):
+                                            'view source must', 'view requires', 'incomplete UAF CFG',
+                                            'SAFECPP_NO_REENTER')):
             gate = 'cfg'
         yield gate or 'clang', message, (result.cwd / filename).resolve(), int(row), int(column)
     for gate, count in result.counts.items():

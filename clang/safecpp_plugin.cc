@@ -6607,6 +6607,43 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         return false;
     }
 
+    static bool array_type_may_have_multiple_elements(QualType type, const ASTContext& ctx) {
+        type = type.getCanonicalType();
+        if (!type->isArrayType()) return false;
+        bool any_gt1 = false;
+        while (const auto* arr = ctx.getAsArrayType(type)) {
+            const auto* cat = dyn_cast<ConstantArrayType>(arr);
+            if (!cat) return true;
+            if (cat->getSize().isZero()) return false;
+            if (cat->getSize().ugt(1)) any_gt1 = true;
+            type = arr->getElementType();
+        }
+        return any_gt1;
+    }
+
+    static bool new_array_may_have_multiple_elements(const CXXNewExpr* expr,
+                                                     const ASTContext& ctx) {
+        if (!expr || !expr->isArray()) return false;
+        if (const Expr* size_expr = expr->getArraySize().value_or(nullptr)) {
+            auto val = size_expr->getIntegerConstantExpr(ctx);
+            if (!val || val->isNegative() || val->getActiveBits() > 64) return true;
+            const uint64_t outer = val->getZExtValue();
+            if (outer == 0) return false;
+            if (outer > 1) return true;
+        } else {
+            return true;
+        }
+        return array_type_may_have_multiple_elements(expr->getAllocatedType(), ctx);
+    }
+
+    static bool array_init_loop_may_have_multiple_elements(const ArrayInitLoopExpr* loop,
+                                                           const ASTContext& ctx) {
+        if (!loop) return false;
+        if (loop->getArraySize().isZero()) return false;
+        if (loop->getArraySize().ugt(1)) return true;
+        return array_type_may_have_multiple_elements(loop->getType(), ctx);
+    }
+
     static bool stmt_may_throw(const Stmt* stmt, ASTContext& ctx, unsigned depth = 0) {
         if (!stmt) return false;
         if (depth > 32) return true;
@@ -6766,6 +6803,16 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         bool VisitCXXConstructExpr(const CXXConstructExpr* ctor) {
             if (const CXXConstructorDecl* decl = ctor->getConstructor())
                 callees.insert(decl->getCanonicalDecl());
+            if (ctx.getLangOpts().CXXExceptions && init_expr_may_throw(ctor, ctx) &&
+                array_type_may_have_multiple_elements(ctor->getType(), ctx))
+                add_record_dtor(ctor->getType());
+            return true;
+        }
+        bool VisitArrayInitLoopExpr(const ArrayInitLoopExpr* loop) {
+            if (loop && ctx.getLangOpts().CXXExceptions &&
+                init_expr_may_throw(loop->getSubExpr(), ctx) &&
+                array_init_loop_may_have_multiple_elements(loop, ctx))
+                add_record_dtor(loop->getType());
             return true;
         }
         bool VisitVarDecl(const VarDecl* var) {
@@ -6787,6 +6834,10 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 callees.insert(op_new->getCanonicalDecl());
             if (new_cleanup_delete_reachable(expr, ctx))
                 callees.insert(expr->getOperatorDelete()->getCanonicalDecl());
+            if (ctx.getLangOpts().CXXExceptions && expr->isArray() && expr->getInitializer() &&
+                init_expr_may_throw(expr->getInitializer(), ctx) &&
+                new_array_may_have_multiple_elements(expr, ctx))
+                add_record_dtor(expr->getAllocatedType());
             return true;
         }
         bool VisitCXXDeleteExpr(const CXXDeleteExpr* expr) {
@@ -7173,6 +7224,17 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         apply_reenter_kinds(call, call_reenter_kinds(call), state, report_diagnostics);
     }
 
+    void add_unwind_dtor_kinds(QualType type, std::set<std::string>& kinds) {
+        QualType bt = context.getBaseElementType(type);
+        if (const auto* rec = bt->getAsCXXRecordDecl(); rec && rec->hasDefinition()) {
+            if (const auto* dtor = rec->getDestructor();
+                DirectCallCollector::collector_dtor_may_matter(dtor)) {
+                const auto& sub = function_reenter_kinds(dtor);
+                kinds.insert(sub.begin(), sub.end());
+            }
+        }
+    }
+
     void apply_reentrant_ctor(const CXXConstructExpr* ctor_expr,
                               CfgState& state,
                               bool report_diagnostics) {
@@ -7185,6 +7247,10 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
         for (const Expr* arg : ctor_expr->arguments()) {
             if (const auto* def_arg = unwrap_default_arg(arg))
                 collect_default_reenter_kinds(def_arg->getExpr(), kinds);
+        }
+        if (context.getLangOpts().CXXExceptions && init_expr_may_throw(ctor_expr, context) &&
+            array_type_may_have_multiple_elements(ctor_expr->getType(), context)) {
+            add_unwind_dtor_kinds(ctor_expr->getType(), kinds);
         }
         apply_reenter_kinds(ctor_expr, kinds, state, report_diagnostics);
     }
@@ -8435,7 +8501,31 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 const auto& sub = function_reenter_kinds(new_expr->getOperatorDelete());
                 kinds.insert(sub.begin(), sub.end());
             }
+            if (context.getLangOpts().CXXExceptions && new_expr->isArray() &&
+                new_expr->getInitializer() &&
+                !isa<InitListExpr, CXXParenListInitExpr>(new_expr->getInitializer()) &&
+                !(isa<CXXConstructExpr>(new_expr->getInitializer()) &&
+                  array_type_may_have_multiple_elements(new_expr->getInitializer()->getType(),
+                                                        context)) &&
+                init_expr_may_throw(new_expr->getInitializer(), context) &&
+                new_array_may_have_multiple_elements(new_expr, context)) {
+                add_unwind_dtor_kinds(new_expr->getAllocatedType(), kinds);
+            }
             apply_reenter_kinds(new_expr, kinds, state, report_diagnostics);
+            return;
+        }
+
+        if (const auto* loop = dyn_cast<ArrayInitLoopExpr>(stmt)) {
+            for (const Stmt* child : loop->children()) {
+                if (child) eval_expr(child, state, report_diagnostics, cfg_stmts, unevaluated_stmts);
+            }
+            if (context.getLangOpts().CXXExceptions &&
+                init_expr_may_throw(loop->getSubExpr(), context) &&
+                array_init_loop_may_have_multiple_elements(loop, context)) {
+                std::set<std::string> kinds;
+                add_unwind_dtor_kinds(loop->getType(), kinds);
+                apply_reenter_kinds(loop, kinds, state, report_diagnostics);
+            }
             return;
         }
 

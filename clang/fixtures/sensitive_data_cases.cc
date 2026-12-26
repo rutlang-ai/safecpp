@@ -2661,4 +2661,167 @@ void bad_mutating_string_methods(const RequestSecrets& req) {
     }
 }
 
+struct AggPtrHolder {
+    char* p;
+};
+
+struct PairPtrHolder {
+    char* p;
+    char* q;
+};
+
+struct OuterPtrHolder {
+    AggPtrHolder inner;
+    char* safe;
+};
+
+void good_agg_pointer_field_aliases(const RequestSecrets& req) {
+    char clean_buf[2]{};
+    AggPtrHolder clean_h{clean_buf};
+    clean_buf[0] = req.public_path[0];
+    log_entry("agg-ptr-clean", clean_h.p);
+
+    char buf[2]{};
+    AggPtrHolder h{buf};
+    h = AggPtrHolder{clean_buf};
+    buf[0] = req.bearer_token[0];
+    log_entry("agg-ptr-overwritten-clean", h.p);
+
+    char buf2[2]{};
+    PairPtrHolder ph{buf2, clean_buf};
+    buf2[0] = req.bearer_token[0];
+    log_entry("agg-ptr-sibling-clean", ph.q);
+
+    char buf3[2]{};
+    OuterPtrHolder o{AggPtrHolder{buf3}, clean_buf};
+    buf3[0] = req.bearer_token[0];
+    log_entry("agg-ptr-nested-safe-clean", o.safe);
+
+    // Self-referential aggregate swap reads pre-assignment targets.
+    char dirty_buf[2]{};
+    PairPtrHolder swapped{dirty_buf, clean_buf};
+    swapped = PairPtrHolder{swapped.q, swapped.p};
+    dirty_buf[0] = req.bearer_token[0];
+    log_entry("agg-ptr-swap-clean", swapped.p);
+
+    // Clean sibling field read via pointer into array of aggregates.
+    char arr_dirty[2]{};
+    PairPtrHolder pair_arr[2]{PairPtrHolder{arr_dirty, clean_buf}};
+    PairPtrHolder* pap = pair_arr;
+    arr_dirty[0] = req.bearer_token[0];
+    log_entry("agg-ptr-arr-sibling-clean", pap->q);
+}
+
+void bad_agg_pointer_field_aliases(const RequestSecrets& req, bool cond) {
+    // Exact Codex case: brace aggregate init preserves pointer-field alias.
+    char buf[2]{};
+    AggPtrHolder h{buf};
+    buf[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("agg-ptr-codex", h.p);
+
+    // Paren aggregate init.
+    char pbuf[2]{};
+    AggPtrHolder hp(pbuf);
+    pbuf[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("agg-ptr-paren", hp.p);
+
+    // Aggregate copy init (`=` and direct-init).
+    char cbuf[2]{};
+    AggPtrHolder ch{cbuf};
+    AggPtrHolder ch2 = ch;
+    AggPtrHolder ch3(ch);
+    cbuf[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("agg-ptr-copy-eq", ch2.p);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("agg-ptr-copy-direct", ch3.p);
+
+    // Aggregate copy assign.
+    char abuf[2]{};
+    AggPtrHolder ah{abuf};
+    AggPtrHolder ah2{nullptr};
+    ah2 = ah;
+    abuf[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("agg-ptr-copy-assign", ah2.p);
+
+    // Aggregate reassignment and list assignment.
+    char rbuf[2]{};
+    AggPtrHolder rh{nullptr};
+    rh = AggPtrHolder{rbuf};
+    rbuf[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("agg-ptr-reassign", rh.p);
+
+    char lbuf[2]{};
+    AggPtrHolder lh{nullptr};
+    lh = {lbuf};
+    lbuf[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("agg-ptr-list-assign", lh.p);
+
+    // Nested aggregate init and copy.
+    char nbuf[2]{};
+    char clean_buf[2]{};
+    OuterPtrHolder o{AggPtrHolder{nbuf}, clean_buf};
+    AggPtrHolder nh{nbuf};
+    OuterPtrHolder o2{nh, clean_buf};
+    nbuf[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("agg-ptr-nested-lit", o.inner.p);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("agg-ptr-nested-copy", o2.inner.p);
+
+    // Write through aggregate-initialized pointer field.
+    char wbuf[2]{};
+    AggPtrHolder wh{wbuf};
+    *wh.p = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("agg-ptr-indirect-write", wbuf);
+
+    // Structured binding copy from aggregate with pointer field.
+    char sbuf[2]{};
+    AggPtrHolder sh{sbuf};
+    auto [sp] = sh;
+    sbuf[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("agg-ptr-sb-copy", sp);
+
+    // Conditional aggregate copy and conditional aggregate literal.
+    char cond_buf[2]{};
+    AggPtrHolder h_t{cond_buf};
+    AggPtrHolder h_c{clean_buf};
+    AggPtrHolder hc = cond ? h_t : h_c;
+    cond_buf[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("agg-ptr-cond-copy", hc.p);
+
+    char cond_lit_buf[2]{};
+    AggPtrHolder hcl = cond ? AggPtrHolder{cond_lit_buf} : h_c;
+    cond_lit_buf[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("agg-ptr-cond-lit", hcl.p);
+
+    // Array of aggregates with implicit value-initialized trailing element.
+    char arr_buf[2]{};
+    AggPtrHolder arr[2]{AggPtrHolder{arr_buf}};
+    AggPtrHolder* ap = arr;
+    arr_buf[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("agg-ptr-arr", arr[0].p);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("agg-ptr-arr-arrow", ap->p);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("agg-ptr-arr-deref-dot", (*ap).p);
+
+    char arr_wbuf[2]{};
+    AggPtrHolder warr[2]{AggPtrHolder{arr_wbuf}};
+    AggPtrHolder* wap = warr;
+    *wap->p = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("agg-ptr-arr-arrow-write", arr_wbuf);
+}
+
 }  // namespace sensitive_cases

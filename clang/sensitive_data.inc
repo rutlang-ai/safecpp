@@ -681,30 +681,85 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                 }
                 return false;
             }
+            const Expr* ptr_base = nullptr;
+            llvm::SmallVector<const FieldDecl*, 4> suffix;
             if (mem->isArrow()) {
                 if (const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
-                    std::set<WriteTarget> base_targets;
-                    const bool base_ok = collect_pointer_expr_targets(
-                        mem->getBase(), state, base_targets, depth + 1);
-                    if (!base_targets.empty()) {
-                        const FieldDecl* suffix[1] = {field->getCanonicalDecl()};
-                        llvm::SmallVector<WriteTarget, 4> resolved;
-                        append_field_suffix(base_targets, suffix, resolved, true, true);
-                        bool all_resolved = base_ok;
-                        for (const WriteTarget& t : resolved) {
-                            const FieldPath key = t.is_field ? t.field : FieldPath{t.var, {}};
-                            if (auto it = state.ptr_targets.find(key);
-                                it != state.ptr_targets.end() && !it->second.empty()) {
-                                insert_weak_targets(out, it->second);
-                                if (state.ptr_unknown.count(key) != 0) all_resolved = false;
-                            } else if (mem->getType()->isArrayType()) {
-                                out.insert(t);
-                            } else {
-                                all_resolved = false;
+                    suffix.push_back(field->getCanonicalDecl());
+                    ptr_base = mem->getBase();
+                }
+            } else {
+                const Expr* cur = mem;
+                bool ok = true;
+                for (unsigned step = 0; step < 16; ++step) {
+                    cur = cur->IgnoreParenImpCasts();
+                    if (const auto* ref = dyn_cast<DeclRefExpr>(cur)) {
+                        if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl());
+                            bd && bd->getBinding()) {
+                            cur = bd->getBinding();
+                            continue;
+                        }
+                        if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
+                            if (const Expr* target = local_ref_target_expr(var, depth + 1)) {
+                                cur = target;
+                                continue;
                             }
                         }
-                        return all_resolved;
                     }
+                    if (const auto* m = dyn_cast<MemberExpr>(cur); m && !m->isArrow()) {
+                        const auto* f = dyn_cast<FieldDecl>(m->getMemberDecl());
+                        if (!f || suffix.size() >= 16) {
+                            ok = false;
+                            break;
+                        }
+                        suffix.push_back(f->getCanonicalDecl());
+                        cur = m->getBase();
+                        continue;
+                    }
+                    if (const auto* sub = dyn_cast<ArraySubscriptExpr>(cur)) {
+                        ptr_base = sub->getBase();
+                        while (const auto* inner =
+                                   dyn_cast<ArraySubscriptExpr>(ptr_base->IgnoreParenImpCasts()))
+                            ptr_base = inner->getBase();
+                    } else if (const auto* uo = dyn_cast<UnaryOperator>(cur);
+                               uo && uo->getOpcode() == UO_Deref) {
+                        ptr_base = uo->getSubExpr();
+                    }
+                    break;
+                }
+                if (!ok) ptr_base = nullptr;
+            }
+            if (ptr_base && !suffix.empty()) {
+                std::set<WriteTarget> base_targets;
+                const bool base_ok =
+                    collect_pointer_expr_targets(ptr_base, state, base_targets, depth + 1);
+                if (!base_targets.empty()) {
+                    std::set<WriteTarget> adjusted;
+                    for (WriteTarget t : base_targets) {
+                        const bool is_arr =
+                            (t.is_field && !t.field.second.empty() &&
+                             t.field.second.back()->getType()->isArrayType()) ||
+                            (!t.is_field && t.var && t.var->getType()->isArrayType());
+                        if (is_arr) t.via_indirection = false;
+                        adjusted.insert(std::move(t));
+                    }
+                    base_targets = std::move(adjusted);
+                    llvm::SmallVector<WriteTarget, 4> resolved;
+                    append_field_suffix(base_targets, suffix, resolved, true, true);
+                    bool all_resolved = base_ok;
+                    for (const WriteTarget& t : resolved) {
+                        const FieldPath key = t.is_field ? t.field : FieldPath{t.var, {}};
+                        if (auto it = state.ptr_targets.find(key);
+                            it != state.ptr_targets.end() && !it->second.empty()) {
+                            insert_weak_targets(out, it->second);
+                            if (state.ptr_unknown.count(key) != 0) all_resolved = false;
+                        } else if (mem->getType()->isArrayType()) {
+                            out.insert(t);
+                        } else {
+                            all_resolved = false;
+                        }
+                    }
+                    return all_resolved;
                 }
             }
             return false;
@@ -1787,6 +1842,323 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             refresh_lambda_calls_in_stmt(child, state, depth + 1);
     }
 
+    static bool is_array_ptr_or_record_type(QualType t) {
+        return t->isPointerType() || t->isArrayType() || t->isRecordType();
+    }
+
+    void copy_ptr_subtree(const FieldPath& src, const FieldPath& dst, const TaintState& src_state,
+                          TaintState& dst_state, bool strong) const {
+        if (strong) dst_state.erase_ptr_targets_subtree(dst);
+        for (auto it = src_state.ptr_targets.lower_bound({src.first, {}});
+             it != src_state.ptr_targets.end() && it->first.first == src.first; ++it) {
+            if (!TaintState::is_prefix(src.second, it->first.second)) continue;
+            std::vector<const FieldDecl*> mapped = dst.second;
+            for (size_t i = src.second.size(); i < it->first.second.size(); ++i) {
+                if (mapped.size() >= 16) break;
+                mapped.push_back(it->first.second[i]);
+            }
+            if (mapped.size() >= 16 && it->first.second.size() - src.second.size() +
+                                               dst.second.size() >
+                                           16) {
+                dst_state.ptr_unknown.emplace(dst.first, mapped);
+                continue;
+            }
+            auto& target_set = dst_state.ptr_targets[{dst.first, mapped}];
+            target_set.insert(it->second.begin(), it->second.end());
+        }
+        for (auto it = src_state.ptr_unknown.lower_bound({src.first, {}});
+             it != src_state.ptr_unknown.end() && it->first == src.first; ++it) {
+            if (!TaintState::is_prefix(src.second, it->second)) continue;
+            std::vector<const FieldDecl*> mapped = dst.second;
+            for (size_t i = src.second.size(); i < it->second.size(); ++i) {
+                if (mapped.size() >= 16) break;
+                mapped.push_back(it->second[i]);
+            }
+            dst_state.ptr_unknown.emplace(dst.first, std::move(mapped));
+        }
+    }
+
+    void mark_record_ptr_fields_unknown(const CXXRecordDecl* rec, const FieldPath& dst,
+                                        TaintState& dst_state,
+                                        llvm::SmallPtrSetImpl<const CXXRecordDecl*>& seen,
+                                        unsigned depth = 0) const {
+        if (!rec || depth > 16 || dst.second.size() >= 16) return;
+        const auto* def = rec->getDefinition();
+        if (!def || !seen.insert(def).second) return;
+        for (const auto& base : def->bases())
+            mark_record_ptr_fields_unknown(base.getType()->getAsCXXRecordDecl(), dst, dst_state,
+                                           seen, depth + 1);
+        for (const auto* field : def->fields()) {
+            if (field->isUnnamedBitField()) continue;
+            const FieldDecl* canon = field->getCanonicalDecl();
+            FieldPath child = dst;
+            child.second.push_back(canon);
+            if (canon->getType()->isPointerType() || canon->getType()->isArrayType()) {
+                dst_state.ptr_unknown.insert(std::move(child));
+            } else if (const auto* frec = canon->getType()->getAsCXXRecordDecl()) {
+                mark_record_ptr_fields_unknown(frec, child, dst_state, seen, depth + 1);
+            }
+        }
+        seen.erase(def);
+    }
+
+    bool collect_record_copy_sources(const Expr* expr, const TaintState& state,
+                                     llvm::SmallVectorImpl<FieldPath>& out, bool& all_resolved,
+                                     unsigned depth = 0) const {
+        if (!expr || depth > 16) {
+            all_resolved = false;
+            return false;
+        }
+        expr = unwrap_value_wrappers(expr);
+        if (!expr) {
+            all_resolved = false;
+            return false;
+        }
+        if (const auto* def_arg = dyn_cast<CXXDefaultArgExpr>(expr))
+            return collect_record_copy_sources(def_arg->getExpr(), state, out, all_resolved,
+                                               depth + 1);
+        if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(expr))
+            return collect_record_copy_sources(def_init->getExpr(), state, out, all_resolved,
+                                               depth + 1);
+        if (const auto* opaque = dyn_cast<OpaqueValueExpr>(expr))
+            return collect_record_copy_sources(opaque->getSourceExpr(), state, out, all_resolved,
+                                               depth + 1);
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr);
+            ctor && ctor->getNumArgs() == 1 && ctor->getConstructor() &&
+            ctor->getConstructor()->isCopyOrMoveConstructor()) {
+            return collect_record_copy_sources(ctor->getArg(0), state, out, all_resolved,
+                                               depth + 1);
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            const size_t before = out.size();
+            const bool t = collect_record_copy_sources(cond->getTrueExpr(), state, out,
+                                                       all_resolved, depth + 1);
+            const bool f = collect_record_copy_sources(cond->getFalseExpr(), state, out,
+                                                       all_resolved, depth + 1);
+            if (!t || !f) all_resolved = false;
+            return out.size() > before;
+        }
+        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr)) {
+            const size_t before = out.size();
+            const bool t = collect_record_copy_sources(bcond->getCommon(), state, out, all_resolved,
+                                                       depth + 1);
+            const bool f = collect_record_copy_sources(bcond->getFalseExpr(), state, out,
+                                                       all_resolved, depth + 1);
+            if (!t || !f) all_resolved = false;
+            return out.size() > before;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+            bin && bin->getOpcode() == BO_Comma) {
+            return collect_record_copy_sources(bin->getRHS(), state, out, all_resolved, depth + 1);
+        }
+        if (FieldPath path; member_path(expr, path, depth + 1)) {
+            out.push_back(std::move(path));
+            return true;
+        }
+        llvm::SmallVector<WriteTarget, 4> targets;
+        bool wt_ok = true;
+        if (!collect_write_targets(expr, state, targets, depth + 1, &wt_ok) || targets.empty()) {
+            all_resolved = false;
+            return false;
+        }
+        if (!wt_ok) all_resolved = false;
+        for (const WriteTarget& t : targets) {
+            if (t.is_field)
+                out.push_back(t.field);
+            else if (t.var)
+                out.push_back({t.var, {}});
+            else
+                all_resolved = false;
+        }
+        return !out.empty();
+    }
+
+    void apply_default_field_ptr_targets(const FieldDecl* field, const FieldPath& dst,
+                                         const TaintState& src_state, TaintState& dst_state,
+                                         llvm::SmallPtrSetImpl<const CXXRecordDecl*>& seen,
+                                         unsigned depth) const {
+        if (!field || field->isUnnamedBitField() || depth > 16 || dst.second.size() >= 16) return;
+        const FieldDecl* canon = field->getCanonicalDecl();
+        FieldPath child = dst;
+        child.second.push_back(canon);
+        if (field->hasInClassInitializer()) {
+            const Expr* in_class = field->getInClassInitializer();
+            if (canon->getType()->isPointerType()) {
+                std::set<WriteTarget> pt;
+                const bool ok = collect_pointer_expr_targets(in_class, src_state, pt, depth + 1);
+                dst_state.set_ptr_targets(child, pt, ok);
+            } else if (is_array_ptr_or_record_type(canon->getType())) {
+                apply_record_ptr_targets(in_class, child, src_state, dst_state, /*strong=*/false,
+                                         depth + 1);
+            }
+        } else {
+            const QualType elem = context.getBaseElementType(canon->getType());
+            if (const auto* frec = elem->getAsCXXRecordDecl();
+                frec && has_defaulted_default_ctor(frec)) {
+                apply_default_record_ptr_targets(frec, child, src_state, dst_state, seen,
+                                                 depth + 1);
+            }
+        }
+    }
+
+    void apply_default_record_ptr_targets(const CXXRecordDecl* rec, const FieldPath& dst,
+                                          const TaintState& src_state, TaintState& dst_state,
+                                          llvm::SmallPtrSetImpl<const CXXRecordDecl*>& seen,
+                                          unsigned depth = 0) const {
+        if (!rec || depth > 16 || dst.second.size() >= 16) return;
+        const auto* def = rec->getDefinition();
+        if (!def || !seen.insert(def).second) return;
+        for (const auto& base : def->bases()) {
+            const auto* brec = base.getType()->getAsCXXRecordDecl();
+            if (has_defaulted_default_ctor(brec))
+                apply_default_record_ptr_targets(brec, dst, src_state, dst_state, seen, depth + 1);
+        }
+        for (const auto* field : def->fields())
+            apply_default_field_ptr_targets(field, dst, src_state, dst_state, seen, depth + 1);
+        seen.erase(def);
+    }
+
+    void apply_record_ptr_targets(const Expr* expr, const FieldPath& dst,
+                                  const TaintState& src_state, TaintState& dst_state, bool strong,
+                                  unsigned depth = 0) const {
+        if (!expr || depth > 16 || dst.second.size() >= 16) return;
+        expr = unwrap_value_wrappers(expr);
+        if (!expr) return;
+        if (const auto* def_arg = dyn_cast<CXXDefaultArgExpr>(expr)) {
+            apply_record_ptr_targets(def_arg->getExpr(), dst, src_state, dst_state, strong,
+                                     depth + 1);
+            return;
+        }
+        if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(expr)) {
+            apply_record_ptr_targets(def_init->getExpr(), dst, src_state, dst_state, strong,
+                                     depth + 1);
+            return;
+        }
+        if (const auto* opaque = dyn_cast<OpaqueValueExpr>(expr)) {
+            apply_record_ptr_targets(opaque->getSourceExpr(), dst, src_state, dst_state, strong,
+                                     depth + 1);
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+            bin && bin->getOpcode() == BO_Comma) {
+            apply_record_ptr_targets(bin->getRHS(), dst, src_state, dst_state, strong, depth + 1);
+            return;
+        }
+        if (strong) dst_state.erase_ptr_targets_subtree(dst);
+        if (isa<ImplicitValueInitExpr>(expr)) return;
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            apply_record_ptr_targets(cond->getTrueExpr(), dst, src_state, dst_state,
+                                     /*strong=*/false, depth + 1);
+            apply_record_ptr_targets(cond->getFalseExpr(), dst, src_state, dst_state,
+                                     /*strong=*/false, depth + 1);
+            return;
+        }
+        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr)) {
+            apply_record_ptr_targets(bcond->getCommon(), dst, src_state, dst_state,
+                                     /*strong=*/false, depth + 1);
+            apply_record_ptr_targets(bcond->getFalseExpr(), dst, src_state, dst_state,
+                                     /*strong=*/false, depth + 1);
+            return;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr);
+            ctor && ctor->getNumArgs() == 1 && ctor->getConstructor() &&
+            ctor->getConstructor()->isCopyOrMoveConstructor()) {
+            apply_record_ptr_targets(ctor->getArg(0), dst, src_state, dst_state, /*strong=*/false,
+                                     depth + 1);
+            return;
+        }
+        if (const Expr* agg = unwrap_agg_init_expr(expr)) {
+            QualType agg_type;
+            llvm::SmallVector<const Expr*, 8> inits;
+            const FieldDecl* union_field = nullptr;
+            SourceRange target_range;
+            if (!agg_init_view(agg, agg_type, inits, union_field, target_range)) return;
+            if (agg_type->isArrayType()) {
+                for (const Expr* elem : inits) {
+                    if (!elem) continue;
+                    const QualType et = elem->getType();
+                    if (et->isPointerType() || et->isArrayType() || et->isRecordType())
+                        apply_record_ptr_targets(elem, dst, src_state, dst_state, /*strong=*/false,
+                                                 depth + 1);
+                }
+                return;
+            }
+            const auto* rec = agg_type->getAsCXXRecordDecl();
+            const auto* def = rec ? rec->getDefinition() : nullptr;
+            if (!def) return;
+            if (def->isUnion()) {
+                if (union_field && !inits.empty()) {
+                    FieldPath child = dst;
+                    child.second.push_back(union_field->getCanonicalDecl());
+                    if (child.second.size() < 16)
+                        apply_record_ptr_targets(inits[0], child, src_state, dst_state,
+                                                 /*strong=*/false, depth + 1);
+                }
+                return;
+            }
+            unsigned idx = 0;
+            llvm::SmallPtrSet<const CXXRecordDecl*, 8> seen;
+            for (const auto& base : def->bases()) {
+                const auto* brec = base.getType()->getAsCXXRecordDecl();
+                if (idx >= inits.size()) {
+                    if (has_defaulted_default_ctor(brec))
+                        apply_default_record_ptr_targets(brec, dst, src_state, dst_state, seen,
+                                                         depth + 1);
+                    continue;
+                }
+                const Expr* bi = inits[idx++];
+                if (brec)
+                    apply_record_ptr_targets(bi, dst, src_state, dst_state, /*strong=*/false,
+                                             depth + 1);
+            }
+            for (const auto* field : def->fields()) {
+                if (field->isUnnamedBitField()) continue;
+                if (idx >= inits.size()) {
+                    apply_default_field_ptr_targets(field, dst, src_state, dst_state, seen,
+                                                    depth + 1);
+                    continue;
+                }
+                const Expr* fi = inits[idx++];
+                const FieldDecl* canon = field->getCanonicalDecl();
+                if (!is_array_ptr_or_record_type(canon->getType())) continue;
+                FieldPath child = dst;
+                child.second.push_back(canon);
+                if (child.second.size() < 16)
+                    apply_record_ptr_targets(fi, child, src_state, dst_state, /*strong=*/false,
+                                             depth + 1);
+            }
+            return;
+        }
+        if (is_defaulted_default_ctor_expr(expr)) {
+            if (const auto* rec = expr->getType()->getAsCXXRecordDecl()) {
+                llvm::SmallPtrSet<const CXXRecordDecl*, 8> seen;
+                apply_default_record_ptr_targets(rec, dst, src_state, dst_state, seen, depth + 1);
+            }
+            return;
+        }
+        if (expr->getType()->isPointerType() || expr->getType()->isArrayType()) {
+            std::set<WriteTarget> pt;
+            const bool ok = collect_pointer_expr_targets(expr, src_state, pt, depth + 1);
+            if (strong)
+                dst_state.set_ptr_targets(dst, pt, ok);
+            else
+                dst_state.add_ptr_targets(dst, pt, ok);
+            return;
+        }
+        if (expr->getType()->isRecordType()) {
+            llvm::SmallVector<FieldPath, 4> sources;
+            bool all_ok = true;
+            collect_record_copy_sources(expr, src_state, sources, all_ok, depth + 1);
+            for (const FieldPath& src : sources)
+                copy_ptr_subtree(src, dst, src_state, dst_state, /*strong=*/false);
+            if (!all_ok) {
+                llvm::SmallPtrSet<const CXXRecordDecl*, 8> seen;
+                mark_record_ptr_fields_unknown(expr->getType()->getAsCXXRecordDecl(), dst,
+                                               dst_state, seen, depth + 1);
+            }
+        }
+    }
+
     void apply_assignment(const Expr* lhs_expr, const Expr* rhs_expr, bool is_plain_assign,
                           TaintState& state, bool diagnose) {
         if (!lhs_expr || !rhs_expr) return;
@@ -1801,8 +2173,13 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         std::set<WriteTarget> rhs_ptr_targets;
         const bool rhs_is_ptr = rhs_expr->getType()->isPointerType() ||
                                 rhs_expr->getType()->isArrayType();
+        const bool rhs_is_record_or_agg =
+            !rhs_is_ptr &&
+            (rhs_expr->getType()->isRecordType() || unwrap_agg_init_expr(rhs_expr) != nullptr);
         const bool rhs_ptr_ok =
             rhs_is_ptr ? collect_pointer_expr_targets(rhs_expr, state, rhs_ptr_targets) : true;
+        TaintState src_state;
+        if (rhs_is_record_or_agg) src_state = state;
         const bool multi_target = targets.size() > 1;
         for (WriteTarget& target : targets) {
             const bool weak = target.is_weak || multi_target;
@@ -1813,6 +2190,9 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                         state.set_ptr_targets(target.field, rhs_ptr_targets, rhs_ptr_ok);
                     else
                         state.add_ptr_targets(target.field, rhs_ptr_targets, rhs_ptr_ok);
+                } else if (rhs_is_record_or_agg) {
+                    apply_record_ptr_targets(rhs_expr, target.field, src_state, state,
+                                             is_plain_assign && !weak);
                 } else if (is_plain_assign && !weak) {
                     state.erase_ptr_targets_subtree(target.field);
                 }
@@ -1827,6 +2207,9 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                         state.set_ptr_targets({target.var, {}}, rhs_ptr_targets, rhs_ptr_ok);
                     else
                         state.add_ptr_targets({target.var, {}}, rhs_ptr_targets, rhs_ptr_ok);
+                } else if (rhs_is_record_or_agg) {
+                    apply_record_ptr_targets(rhs_expr, {target.var, {}}, src_state, state,
+                                             is_plain_assign && !weak);
                 } else if (is_plain_assign && !weak) {
                     state.erase_all_ptr_targets_for(target.var);
                 }
@@ -2286,6 +2669,13 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                         const bool init_ptr_ok =
                             collect_pointer_expr_targets(init, state, init_ptr_targets);
                         state.set_ptr_targets({var, {}}, init_ptr_targets, init_ptr_ok);
+                    } else if (!var->getType()->isReferenceType() &&
+                               (var->getType()->isRecordType() ||
+                                var->getType()->isArrayType() ||
+                                unwrap_agg_init_expr(init) != nullptr)) {
+                        const TaintState src_state = state;
+                        apply_record_ptr_targets(init, {var, {}}, src_state, state,
+                                                 /*strong=*/true);
                     } else if (!var->getType()->isReferenceType()) {
                         state.erase_all_ptr_targets_for(var);
                     }
@@ -2607,6 +2997,10 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                 const bool init_ptr_ok =
                     collect_pointer_expr_targets(expr, state, init_ptr_targets);
                 state.set_ptr_targets(dst_path, init_ptr_targets, init_ptr_ok);
+            } else if (is_array_ptr_or_record_type(canon->getType()) ||
+                       unwrap_agg_init_expr(expr) != nullptr) {
+                const TaintState src_state = state;
+                apply_record_ptr_targets(expr, dst_path, src_state, state, /*strong=*/true);
             } else {
                 state.erase_ptr_targets_subtree(dst_path);
             }
@@ -2618,10 +3012,15 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                 if (const Expr* agg = unwrap_agg_init_expr(expr)) {
                     llvm::SmallVector<const FieldDecl*, 4> prefix;
                     taint_agg_record_fields(agg, base_rec, src_state, state, prefix);
+                    apply_record_ptr_targets(agg, {nullptr, {}}, src_state, state,
+                                             /*strong=*/false);
                 } else if (is_defaulted_default_ctor_expr(expr)) {
                     llvm::SmallVector<const FieldDecl*, 4> prefix;
                     llvm::SmallPtrSet<const CXXRecordDecl*, 8> seen;
                     taint_default_record_fields(base_rec, src_state, state, prefix, seen);
+                    llvm::SmallPtrSet<const CXXRecordDecl*, 8> pseen;
+                    apply_default_record_ptr_targets(base_rec, {nullptr, {}}, src_state, state,
+                                                     pseen);
                 } else if (expr_is_sensitive(expr, src_state)) {
                     llvm::SmallPtrSet<const CXXRecordDecl*, 8> seen;
                     taint_all_record_fields(base_rec, state, seen);

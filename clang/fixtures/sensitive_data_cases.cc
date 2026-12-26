@@ -1183,6 +1183,25 @@ public:
     constexpr const T* end() const noexcept { return array_ + len_; }
     constexpr size_t size() const noexcept { return len_; }
 };
+
+template <typename T>
+void swap(T& a, T& b) {
+    T tmp = a;
+    a = b;
+    b = tmp;
+}
+
+template <typename T, typename U = T>
+T exchange(T& obj, U&& new_val) {
+    T old = obj;
+    obj = static_cast<U&&>(new_val);
+    return old;
+}
+
+template <typename T>
+void iter_swap(T* a, T* b) {
+    swap(*a, *b);
+}
 }  // namespace std
 
 namespace sensitive_cases {
@@ -2585,6 +2604,8 @@ struct MiniString {
     MiniString& append(const char*);
     MiniString& assign(const char*);
     void push_back(char);
+    void swap(MiniString&);
+    size_t copy(char*, size_t, size_t = 0) const;
     const char* c_str() const;
 };
 
@@ -3116,6 +3137,162 @@ void bad_lambda_closure_values(const RequestSecrets& req) {
     s3 = req.bearer_token;
     // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
     log_entry("lambda-closure-nested-late-ref", outer());
+}
+
+void good_swap_and_exchange(const RequestSecrets& req) {
+    MiniString a;
+    MiniString b;
+    a.append(req.public_path);
+    a.swap(b);
+    std::swap(a, b);
+    log_entry("swap-clean", b.c_str());
+
+    MiniString secret;
+    secret.append(req.bearer_token);
+    MiniString text;
+    secret.swap(text);
+    log_entry("swap-redacted", redact_raw(text.c_str()));
+
+    MiniString clean_str;
+    clean_str.append(req.public_path);
+    char clean_buf[16]{};
+    clean_str.copy(clean_buf, 4);
+    log_entry("clean-copy", clean_buf);
+}
+
+struct SwapPtrHolder {
+    char* p;
+    void swap(SwapPtrHolder& other);
+    void bad_this_arrow_swap(SwapPtrHolder& other, const RequestSecrets& req) {
+        char dirty_buf[2]{};
+        this->p = dirty_buf;
+        this->swap(other);
+        dirty_buf[0] = req.bearer_token[0];
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("swap-this-arrow-alias", other.p);
+    }
+};
+
+void bad_swap_and_exchange(const RequestSecrets& req) {
+    // Exact Codex case: receiver taint flows into swap argument.
+    MiniString secret;
+    secret.append(req.bearer_token);
+    MiniString text;
+    secret.swap(text);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("swap-member", text.c_str());
+
+    // Reverse direction.
+    MiniString rev_text;
+    rev_text.swap(secret);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("swap-member-rev", rev_text.c_str());
+
+    // Pointer receiver and dereferenced argument.
+    MiniString ptr_dst;
+    MiniString* sp = &secret;
+    sp->swap(ptr_dst);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("swap-arrow-recv", ptr_dst.c_str());
+
+    MiniString deref_dst;
+    MiniString* tp = &deref_dst;
+    secret.swap(*tp);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("swap-deref-arg", deref_dst.c_str());
+
+    // Free std::swap in both directions and with pointers/pointer aliases.
+    MiniString s_dst1;
+    std::swap(secret, s_dst1);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("std-swap-1", s_dst1.c_str());
+
+    MiniString s_dst2;
+    std::swap(s_dst2, secret);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("std-swap-2", s_dst2.c_str());
+
+    const char* p1 = req.bearer_token;
+    const char* p2 = req.public_path;
+    std::swap(p1, p2);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("std-swap-ptr", p2);
+
+    char abuf[2]{};
+    char clean_buf[2]{};
+    char* ap1 = abuf;
+    char* ap2 = clean_buf;
+    std::swap(ap1, ap2);
+    abuf[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("std-swap-ptr-alias", ap2);
+
+    // std::swap of aggregates preserving pointer-field aliases.
+    char hbuf[2]{};
+    AggPtrHolder ha{hbuf};
+    AggPtrHolder hb{clean_buf};
+    std::swap(ha, hb);
+    hbuf[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("std-swap-agg-ptr-alias", hb.p);
+
+    // std::exchange into destination and returned old value.
+    MiniString ex_dst;
+    std::exchange(ex_dst, secret);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("std-exchange-dst", ex_dst.c_str());
+
+    MiniString clean_str;
+    auto old = std::exchange(secret, clean_str);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("std-exchange-ret", old.c_str());
+
+    // std::iter_swap on raw pointers.
+    char ibuf1[2]{};
+    ibuf1[0] = req.bearer_token[0];
+    char ibuf2[2]{};
+    std::iter_swap(ibuf1, ibuf2);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("std-iter-swap", ibuf2);
+
+    // Member copy() into char buffer.
+    char copy_buf[16]{};
+    secret.copy(copy_buf, 8);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("string-copy", copy_buf);
+
+    // Swapping secret into a SAFECPP_LOG_SINK target.
+    SAFECPP_LOG_SINK MiniString sink_dst;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    secret.swap(sink_dst);
+
+    // Arrow receiver swap propagates pointer-field aliases.
+    char swbuf[2]{};
+    SwapPtrHolder sa{swbuf};
+    SwapPtrHolder sb{clean_buf};
+    SwapPtrHolder* sp_holder = &sa;
+    sp_holder->swap(sb);
+    swbuf[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("swap-arrow-ptr-alias", sb.p);
+
+    // iter_swap propagates pointer and record pointer-field aliases.
+    char ibuf_a[2]{};
+    char ibuf_b[2]{};
+    char* pp1 = ibuf_a;
+    char* pp2 = ibuf_b;
+    std::iter_swap(&pp1, &pp2);
+    ibuf_a[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("iter-swap-ptr-alias", pp2);
+
+    char ihbuf[2]{};
+    AggPtrHolder iha{ihbuf};
+    AggPtrHolder ihb{clean_buf};
+    std::iter_swap(&iha, &ihb);
+    ihbuf[0] = req.bearer_token[0];
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("iter-swap-agg-ptr-alias", ihb.p);
 }
 
 }  // namespace sensitive_cases

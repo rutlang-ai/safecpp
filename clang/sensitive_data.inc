@@ -2555,6 +2555,230 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         taint_write_targets(targets, state);
     }
 
+    void taint_and_diagnose_targets(const Expr* dst_expr, llvm::ArrayRef<WriteTarget> targets,
+                                    SourceRange range, TaintState& state, bool diagnose) {
+        if (diagnose) {
+            bool is_sink = dst_expr && lhs_has_log_sink(dst_expr, state);
+            if (!is_sink) {
+                for (const WriteTarget& t : targets) {
+                    if (target_has_log_sink(t)) {
+                        is_sink = true;
+                        break;
+                    }
+                }
+            }
+            if (is_sink) report(range, "unredacted sensitive value assigned to log sink field");
+        }
+        taint_write_targets(targets, state);
+    }
+
+    void resolve_lvalue_targets(const Expr* expr, const TaintState& state,
+                                llvm::SmallVectorImpl<WriteTarget>& out,
+                                bool is_arrow_recv = false) const {
+        if (!expr) return;
+        if (is_arrow_recv && !isa<CXXThisExpr>(expr->IgnoreParenImpCasts())) {
+            std::set<WriteTarget> ptr_targets;
+            const bool all_resolved = collect_pointer_expr_targets(expr, state, ptr_targets);
+            for (const WriteTarget& t : ptr_targets) out.push_back(t);
+            if (!all_resolved || out.empty()) collect_write_targets(expr, state, out);
+            return;
+        }
+        collect_write_targets(expr, state, out);
+    }
+
+    void resolve_ptr_dst_targets(const Expr* dst, const TaintState& state,
+                                 llvm::SmallVectorImpl<WriteTarget>& out) const {
+        if (!dst) return;
+        std::set<WriteTarget> ptr_targets;
+        const bool all_resolved = collect_pointer_expr_targets(dst, state, ptr_targets);
+        for (const WriteTarget& t : ptr_targets) out.push_back(t);
+        if (!all_resolved || out.empty()) collect_write_targets(dst, state, out);
+    }
+
+    void copy_alias_targets_weak(const Expr* src_expr, llvm::ArrayRef<WriteTarget> dst_targets,
+                                 const TaintState& src_state, TaintState& dst_state) const {
+        if (!src_expr || dst_targets.empty()) return;
+        const bool src_is_ptr =
+            src_expr->getType()->isPointerType() || src_expr->getType()->isArrayType();
+        const bool src_is_record = !src_is_ptr && src_expr->getType()->isRecordType();
+        if (!src_is_ptr && !src_is_record) return;
+        if (src_is_ptr) {
+            std::set<WriteTarget> ptr_targets;
+            const bool ok = collect_pointer_expr_targets(src_expr, src_state, ptr_targets);
+            for (const WriteTarget& t : dst_targets) {
+                const FieldPath key = t.is_field ? t.field : FieldPath{t.var, {}};
+                if (!key.first && !t.is_field) continue;
+                dst_state.add_ptr_targets(key, ptr_targets, ok);
+            }
+        } else {
+            for (const WriteTarget& t : dst_targets) {
+                const FieldPath key = t.is_field ? t.field : FieldPath{t.var, {}};
+                if (!key.first && !t.is_field) continue;
+                apply_record_ptr_targets(src_expr, key, src_state, dst_state, /*strong=*/false);
+            }
+        }
+    }
+
+    static bool is_non_const_lvalue_ref_param(const ParmVarDecl* param) {
+        if (!param) return false;
+        const QualType t = param->getType();
+        return t->isLValueReferenceType() && !t.getNonReferenceType().isConstQualified();
+    }
+
+    void propagate_swap_and_exchange_taint(const CallExpr* call, const FunctionDecl* callee,
+                                           SourceRange range, TaintState& state, bool diagnose) {
+        if (!call || !callee || !callee->getIdentifier()) return;
+        if (has_annot(callee, "safecpp.redacted")) return;
+        const llvm::StringRef name = callee->getName();
+
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+            const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
+            if (!method || method->isStatic()) return;
+            const Expr* recv = mcall->getImplicitObjectArgument();
+            if (!recv) return;
+            const auto* mem = dyn_cast_or_null<MemberExpr>(mcall->getCallee()->IgnoreParenImpCasts());
+            const bool is_arrow = mem && mem->isArrow();
+
+            if (!method->isConst() && name == "swap" && mcall->getNumArgs() == 1 &&
+                method->getNumParams() == 1 &&
+                is_non_const_lvalue_ref_param(method->getParamDecl(0))) {
+                const Expr* arg0 = mcall->getArg(0);
+                const TaintState src_state = state;
+                const bool recv_sens = expr_is_sensitive(recv, src_state);
+                const bool arg_sens = expr_is_sensitive(arg0, src_state);
+                llvm::SmallVector<WriteTarget, 4> recv_targets;
+                llvm::SmallVector<WriteTarget, 4> arg_targets;
+                resolve_lvalue_targets(recv, src_state, recv_targets, is_arrow);
+                resolve_lvalue_targets(arg0, src_state, arg_targets);
+                if (recv_sens)
+                    taint_and_diagnose_targets(arg0, arg_targets, range, state, diagnose);
+                // `propagate_mutating_method_args` already diagnoses arg0 -> recv log sinks.
+                if (arg_sens)
+                    taint_and_diagnose_targets(recv, recv_targets, range, state, false);
+                if (is_arrow) {
+                    if (isa<CXXThisExpr>(recv->IgnoreParenImpCasts())) {
+                        for (const WriteTarget& d : arg_targets) {
+                            const FieldPath dst_key = d.is_field ? d.field : FieldPath{d.var, {}};
+                            if (!dst_key.first && !d.is_field) continue;
+                            copy_ptr_subtree({nullptr, {}}, dst_key, src_state, state,
+                                             /*strong=*/false);
+                        }
+                        WriteTarget this_target{{nullptr, {}}, nullptr, true, true, false};
+                        copy_alias_targets_weak(arg0, llvm::ArrayRef<WriteTarget>(&this_target, 1),
+                                                src_state, state);
+                    } else {
+                        std::set<WriteTarget> recv_ptr_targets;
+                        collect_pointer_expr_targets(recv, src_state, recv_ptr_targets);
+                        llvm::SmallVector<WriteTarget, 4> exact_recv_targets;
+                        for (const WriteTarget& s : recv_ptr_targets) {
+                            exact_recv_targets.push_back(s);
+                            const FieldPath src_key = s.is_field ? s.field : FieldPath{s.var, {}};
+                            if (!src_key.first && !s.is_field) continue;
+                            for (const WriteTarget& d : arg_targets) {
+                                const FieldPath dst_key =
+                                    d.is_field ? d.field : FieldPath{d.var, {}};
+                                if (!dst_key.first && !d.is_field) continue;
+                                copy_ptr_subtree(src_key, dst_key, src_state, state,
+                                                 /*strong=*/false);
+                            }
+                        }
+                        copy_alias_targets_weak(arg0, exact_recv_targets, src_state, state);
+                    }
+                } else {
+                    copy_alias_targets_weak(recv, arg_targets, src_state, state);
+                    copy_alias_targets_weak(arg0, recv_targets, src_state, state);
+                }
+                return;
+            }
+            if (name == "copy" && mcall->getNumArgs() >= 2 && method->getNumParams() >= 2) {
+                const QualType dst_pt = method->getParamDecl(0)->getType();
+                if (dst_pt->isPointerType() && !dst_pt->getPointeeType().isConstQualified() &&
+                    dst_pt->getPointeeType()->isAnyCharacterType() &&
+                    expr_is_sensitive(recv, state)) {
+                    llvm::SmallVector<WriteTarget, 4> dst_targets;
+                    resolve_ptr_dst_targets(mcall->getArg(0), state, dst_targets);
+                    taint_and_diagnose_targets(mcall->getArg(0), dst_targets, range, state,
+                                               diagnose);
+                }
+                return;
+            }
+            return;
+        }
+
+        if (name == "swap" && call->getNumArgs() == 2 && callee->getNumParams() == 2 &&
+            is_non_const_lvalue_ref_param(callee->getParamDecl(0)) &&
+            is_non_const_lvalue_ref_param(callee->getParamDecl(1))) {
+            const Expr* a = call->getArg(0);
+            const Expr* b = call->getArg(1);
+            const TaintState src_state = state;
+            const bool a_sens = expr_is_sensitive(a, src_state);
+            const bool b_sens = expr_is_sensitive(b, src_state);
+            llvm::SmallVector<WriteTarget, 4> a_targets;
+            llvm::SmallVector<WriteTarget, 4> b_targets;
+            resolve_lvalue_targets(a, src_state, a_targets);
+            resolve_lvalue_targets(b, src_state, b_targets);
+            if (a_sens) taint_and_diagnose_targets(b, b_targets, range, state, diagnose);
+            if (b_sens) taint_and_diagnose_targets(a, a_targets, range, state, diagnose);
+            copy_alias_targets_weak(a, b_targets, src_state, state);
+            copy_alias_targets_weak(b, a_targets, src_state, state);
+            return;
+        }
+
+        if (name == "exchange" && call->getNumArgs() == 2 && callee->getNumParams() == 2 &&
+            is_non_const_lvalue_ref_param(callee->getParamDecl(0))) {
+            const Expr* obj = call->getArg(0);
+            const Expr* new_val = call->getArg(1);
+            const TaintState src_state = state;
+            llvm::SmallVector<WriteTarget, 4> obj_targets;
+            resolve_lvalue_targets(obj, src_state, obj_targets);
+            if (expr_is_sensitive(new_val, src_state))
+                taint_and_diagnose_targets(obj, obj_targets, range, state, diagnose);
+            copy_alias_targets_weak(new_val, obj_targets, src_state, state);
+            return;
+        }
+
+        if (name == "iter_swap" && call->getNumArgs() == 2) {
+            const Expr* p1 = call->getArg(0);
+            const Expr* p2 = call->getArg(1);
+            if (!p1->getType()->isPointerType() || !p2->getType()->isPointerType()) return;
+            const TaintState src_state = state;
+            std::set<WriteTarget> pt1;
+            std::set<WriteTarget> pt2;
+            const bool ok1 = collect_pointer_expr_targets(p1, src_state, pt1);
+            const bool ok2 = collect_pointer_expr_targets(p2, src_state, pt2);
+            llvm::SmallVector<WriteTarget, 4> t1(pt1.begin(), pt1.end());
+            llvm::SmallVector<WriteTarget, 4> t2(pt2.begin(), pt2.end());
+            if (!ok1 || t1.empty()) collect_write_targets(p1, src_state, t1);
+            if (!ok2 || t2.empty()) collect_write_targets(p2, src_state, t2);
+            const bool s1 = expr_is_sensitive(p1, src_state);
+            const bool s2 = expr_is_sensitive(p2, src_state);
+            if (s1) taint_and_diagnose_targets(p2, t2, range, state, diagnose);
+            if (s2) taint_and_diagnose_targets(p1, t1, range, state, diagnose);
+            const bool copy_pt1 =
+                is_array_ptr_or_record_type(p1->getType()->getPointeeType());
+            const bool copy_pt2 =
+                is_array_ptr_or_record_type(p2->getType()->getPointeeType());
+            if (copy_pt1 || copy_pt2) {
+                auto copy_between = [&](const std::set<WriteTarget>& srcs,
+                                        const std::set<WriteTarget>& dsts) {
+                    for (const WriteTarget& s : srcs) {
+                        const FieldPath src_key = s.is_field ? s.field : FieldPath{s.var, {}};
+                        if (!src_key.first && !s.is_field) continue;
+                        for (const WriteTarget& d : dsts) {
+                            const FieldPath dst_key = d.is_field ? d.field : FieldPath{d.var, {}};
+                            if (!dst_key.first && !d.is_field) continue;
+                            copy_ptr_subtree(src_key, dst_key, src_state, state,
+                                             /*strong=*/false);
+                        }
+                    }
+                };
+                if (copy_pt1) copy_between(pt1, pt2);
+                if (copy_pt2) copy_between(pt2, pt1);
+            }
+            return;
+        }
+    }
+
     static bool is_compound_assign_op(OverloadedOperatorKind op) {
         switch (op) {
             case OO_PlusEqual:
@@ -2654,6 +2878,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             propagate_call_out_params(call, callee, state);
             propagate_mutating_method_args(call, callee, active_diag_range, state, diagnose);
             propagate_byte_copy_taint(call, active_diag_range, state, diagnose);
+            propagate_swap_and_exchange_taint(call, callee, active_diag_range, state, diagnose);
             if (diagnose && callee) {
                 const unsigned offset = isa<CXXOperatorCallExpr>(call) &&
                                                 isa<CXXMethodDecl>(callee) &&
@@ -2896,6 +3121,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             propagate_call_out_params(call, callee, state);
             propagate_mutating_method_args(call, callee, call->getSourceRange(), state, diagnose);
             propagate_byte_copy_taint(call, call->getSourceRange(), state, diagnose);
+            propagate_swap_and_exchange_taint(call, callee, call->getSourceRange(), state, diagnose);
 
             if (diagnose && callee) {
                 const unsigned offset = isa<CXXOperatorCallExpr>(call) &&

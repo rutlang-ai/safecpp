@@ -6678,8 +6678,8 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                 return true;
         } else if (const auto* del = dyn_cast<CXXDeleteExpr>(expr)) {
             if (type_dtor_may_throw(del->getDestroyedType(), ctx)) return true;
-        } else if (const auto* ti = dyn_cast<CXXTypeidExpr>(expr);
-                   ti && !ti->isTypeOperand() && ti->isPotentiallyEvaluated()) {
+        } else if (const auto* ti = dyn_cast<CXXTypeidExpr>(expr)) {
+            if (ti->isTypeOperand() || !ti->isPotentiallyEvaluated()) return false;
             const Expr* operand = ti->getExprOperand()->IgnoreParenImpCasts();
             if (const auto* deref = dyn_cast<UnaryOperator>(operand);
                 deref && deref->getOpcode() == UO_Deref) {
@@ -6690,6 +6690,12 @@ class UafCfgGateVisitor : public RecursiveASTVisitor<UafCfgGateVisitor> {
                     !isa<CXXThisExpr>(ptr))
                     return true;
             }
+            return init_expr_may_throw(ti->getExprOperand(), ctx, depth + 1);
+        } else if (const auto* gs = dyn_cast<GenericSelectionExpr>(expr);
+                   gs && !gs->isResultDependent()) {
+            return init_expr_may_throw(gs->getResultExpr(), ctx, depth + 1);
+        } else if (const auto* se = dyn_cast<StmtExpr>(expr)) {
+            return stmt_may_throw(se->getSubStmt(), ctx, depth + 1);
         } else if (const auto* bind = dyn_cast<CXXBindTemporaryExpr>(expr)) {
             if ((bind->getTemporary() && dtor_may_throw(bind->getTemporary()->getDestructor())) ||
                 type_dtor_may_throw(bind->getType(), ctx))

@@ -2460,4 +2460,111 @@ SAFECPP_NO_REENTER void bad_no_reenter_direct_constexpr_guard_runtime_dtor() {
     (void)g;
 }
 
+struct PolyTypeidBase {
+    virtual ~PolyTypeidBase() = default;
+};
+
+PolyTypeidBase& may_throw_poly_ref();
+
+struct CtorUnevaluatedTypeid {
+    UnwindGuard g;
+    CtorUnevaluatedTypeid() : g() { (void)typeid(may_throw_init_arg()); }
+};
+
+struct CtorTypeOperandTypeid {
+    UnwindGuard g;
+    CtorTypeOperandTypeid() : g() { (void)typeid(int); }
+};
+
+struct CtorEvalPolyTypeidCall {
+    UnwindGuard g;
+    // expected-warning@+1 {{expression with side effects will be evaluated}}
+    CtorEvalPolyTypeidCall() : g() { (void)typeid(may_throw_poly_ref()); }
+};
+
+struct CtorEvalPolyTypeidDeref {
+    UnwindGuard g;
+    explicit CtorEvalPolyTypeidDeref(PolyTypeidBase* p) : g() { (void)typeid(*p); }
+};
+
+struct CtorStmtExprThrow {
+    UnwindGuard g;
+    CtorStmtExprThrow() : g() {
+        int x = ({
+            throw 1;
+            0;
+        });
+        (void)x;
+    }
+};
+
+void helper_ctor_unevaluated_typeid() {
+    auto* a = new CtorUnevaluatedTypeid;
+    (void)a;
+}
+
+void helper_ctor_type_operand_typeid() {
+    auto* a = new CtorTypeOperandTypeid;
+    (void)a;
+}
+
+void helper_ctor_eval_poly_typeid_call() {
+    try {
+        (void)new CtorEvalPolyTypeidCall;
+    } catch (...) {
+    }
+}
+
+void helper_ctor_eval_poly_typeid_deref(PolyTypeidBase* p) {
+    try {
+        (void)new CtorEvalPolyTypeidDeref(p);
+    } catch (...) {
+    }
+}
+
+void helper_ctor_stmt_expr_throw() {
+    try {
+        (void)new CtorStmtExprThrow;
+    } catch (...) {
+    }
+}
+
+char good_helper_ctor_unevaluated_typeid(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_ctor_unevaluated_typeid();
+    helper_ctor_type_operand_typeid();
+    return *h;
+}
+
+SAFECPP_NO_REENTER void good_no_reenter_ctor_unevaluated_typeid() {
+    helper_ctor_unevaluated_typeid();
+    helper_ctor_type_operand_typeid();
+}
+
+char bad_helper_ctor_eval_poly_typeid_call(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_ctor_eval_poly_typeid_call();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+SAFECPP_NO_REENTER void bad_no_reenter_ctor_eval_poly_typeid_call() {
+    // expected-warning@+1 {{SAFECPP_NO_REENTER function invokes reentrant call}}
+    helper_ctor_eval_poly_typeid_call();
+}
+
+char bad_helper_ctor_eval_poly_typeid_deref(ConnSlot& conn, PolyTypeidBase* p) {
+    const char* h = conn.header();
+    helper_ctor_eval_poly_typeid_deref(p);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
+char bad_helper_ctor_stmt_expr_throw(ConnSlot& conn) {
+    const char* h = conn.header();
+    helper_ctor_stmt_expr_throw();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return *h;
+}
+
 }  // namespace reentrant_cases

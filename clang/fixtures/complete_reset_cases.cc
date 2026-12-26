@@ -2042,4 +2042,55 @@ SAFECPP_ACQUIRE bool bad_free_fn_receiver_ptr_preserved(ReceiverAliasEntry& slot
     p->preserved = 1;
     return true;
 }
+
+// Byte-copy / memset overwriting a tracked pointer variable updates alias targets.
+struct SAFECPP_REUSABLE ByteCopyPtrAliasEntry {
+    SAFECPP_RESET_FIELD int value;
+    SAFECPP_PRESERVE int preserved;
+
+    SAFECPP_ACQUIRE bool bad_memcpy_overwrites_ptr_alias() {
+        int saved = value;
+        value = 0;
+        int other = 0;
+        int* p = &other;
+        int* q = &value;
+        __builtin_memcpy(&p, &q, sizeof(p));
+        *p = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_memcpy_overwrites_ptr_to_preserved() {
+        value = 0;
+        int other = 0;
+        int* p = &other;
+        int* q = &preserved;
+        __builtin_memcpy(&p, &q, sizeof(p));
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        *p = 1;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_memcpy_overwrites_ptr_from_raw_bytes(const char* raw_ptr_bytes) {
+        int saved = value;
+        value = 0;
+        int* p = &value;
+        __builtin_memcpy(&p, raw_ptr_bytes, sizeof(p));
+        *p = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool good_memcpy_ptr_between_unrelated_locals() {
+        int saved = value;
+        value = 0;
+        int a = 0;
+        int b = 0;
+        int* p = &a;
+        int* q = &b;
+        __builtin_memcpy(&p, &q, sizeof(p));
+        *p = saved;
+        return true;
+    }
+};
 }  // namespace reset_cases

@@ -1254,13 +1254,15 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
             ByteWriteOp byte_op;
             if (match_byte_write_op(call, byte_op) && byte_op.dst) {
                 bool src_stale = false;
+                AliasTargets src_targets;
+                bool src_targets_resolved = false;
                 if (byte_op.src) {
                     src_stale = stale(byte_op.src, state);
-                    if (!src_stale && (byte_op.src->getType()->isPointerType() ||
-                                       byte_op.src->getType()->isArrayType())) {
-                        AliasTargets src_targets;
-                        collect_pointer_expr_targets(byte_op.src, state, src_targets);
-                        src_stale = alias_targets_stale(src_targets, state);
+                    if (byte_op.src->getType()->isPointerType() ||
+                        byte_op.src->getType()->isArrayType()) {
+                        src_targets_resolved =
+                            collect_pointer_expr_targets(byte_op.src, state, src_targets);
+                        if (!src_stale) src_stale = alias_targets_stale(src_targets, state);
                     }
                 }
                 AliasTargets dst_targets;
@@ -1278,13 +1280,45 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                                        /*increment=*/false, /*is_conditional=*/true, src_stale,
                                        state, diagnose);
                 }
+                llvm::SmallVector<LocalWriteTarget, 4> fallback_locals;
+                if (!all_resolved || dst_targets.empty())
+                    collect_local_write_targets(byte_op.dst, fallback_locals, true, 0, &state);
                 if (src_stale) {
                     for (const VarDecl* v : dst_targets.locals) state.stale_locals.insert(v);
-                    if (!all_resolved || dst_targets.empty()) {
-                        llvm::SmallVector<LocalWriteTarget, 4> fallback;
-                        collect_local_write_targets(byte_op.dst, fallback, true, 0, &state);
-                        for (const LocalWriteTarget& t : fallback) state.stale_locals.insert(t.var);
+                    for (const LocalWriteTarget& t : fallback_locals)
+                        state.stale_locals.insert(t.var);
+                }
+                // Update tracked pointer aliases when a byte copy/fill overwrites a pointer local.
+                AliasTargets copied_ptr_targets;
+                bool copied_ptr_ok = false;
+                if (byte_op.src && src_targets_resolved && !src_targets.receiver &&
+                    src_targets.fields.empty() && !src_targets.locals.empty()) {
+                    copied_ptr_ok = true;
+                    for (const VarDecl* src_var : src_targets.locals) {
+                        if (!src_var->getType()->isPointerType()) {
+                            copied_ptr_ok = false;
+                            break;
+                        }
+                        if (auto it = state.ptr_targets.find(src_var);
+                            it != state.ptr_targets.end())
+                            copied_ptr_targets.insert(it->second);
+                        if (state.ptr_unknown.count(src_var) != 0) copied_ptr_ok = false;
                     }
+                }
+                const bool single_strong_local = all_resolved && copied_ptr_ok &&
+                                                 !dst_targets.receiver &&
+                                                 dst_targets.fields.empty() &&
+                                                 dst_targets.locals.size() == 1;
+                for (const VarDecl* v : dst_targets.locals) {
+                    if (!v->getType()->isPointerType()) continue;
+                    if (single_strong_local)
+                        state.set_ptr_targets(v, copied_ptr_targets, copied_ptr_ok);
+                    else
+                        state.add_ptr_targets(v, copied_ptr_targets, copied_ptr_ok);
+                }
+                for (const LocalWriteTarget& t : fallback_locals) {
+                    if (!t.var->getType()->isPointerType()) continue;
+                    state.add_ptr_targets(t.var, copied_ptr_targets, copied_ptr_ok);
                 }
                 return;
             }

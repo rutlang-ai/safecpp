@@ -21,27 +21,27 @@ class input_version {
 public:
     constexpr input_version() noexcept = default;
 
-    [[nodiscard]] static constexpr input_version initial() noexcept { return input_version(1, 0); }
+    SAFECPP_NODISCARD static constexpr input_version initial() noexcept { return input_version(1, 0); }
 
-    [[nodiscard]] static constexpr bool try_from(u64 raw, input_version* out) noexcept {
+    SAFECPP_NODISCARD static constexpr bool try_from(u64 raw, input_version* out) noexcept {
         if (out == nullptr || raw == 0) return false;
         *out = input_version(raw, 0);
         return true;
     }
 
-    [[nodiscard]] constexpr bool is_valid() const noexcept { return version_ != 0; }
-    [[nodiscard]] constexpr u64 raw() const noexcept { return version_; }
+    SAFECPP_NODISCARD constexpr bool is_valid() const noexcept { return version_ != 0; }
+    SAFECPP_NODISCARD constexpr u64 raw() const noexcept { return version_; }
 
-    [[nodiscard]] constexpr bool try_bump() noexcept {
+    SAFECPP_NODISCARD constexpr bool try_bump() noexcept {
         if (version_ == 0 || version_ == UINT64_MAX) return false;
         ++version_;
         return true;
     }
 
-    [[nodiscard]] constexpr bool operator==(const input_version& other) const noexcept {
+    SAFECPP_NODISCARD constexpr bool operator==(const input_version& other) const noexcept {
         return version_ == other.version_;
     }
-    [[nodiscard]] constexpr bool operator!=(const input_version& other) const noexcept {
+    SAFECPP_NODISCARD constexpr bool operator!=(const input_version& other) const noexcept {
         return version_ != other.version_;
     }
 };
@@ -54,27 +54,27 @@ class policy_epoch {
 public:
     constexpr policy_epoch() noexcept = default;
 
-    [[nodiscard]] static constexpr policy_epoch initial() noexcept { return policy_epoch(1, 0); }
+    SAFECPP_NODISCARD static constexpr policy_epoch initial() noexcept { return policy_epoch(1, 0); }
 
-    [[nodiscard]] static constexpr bool try_from(u64 raw, policy_epoch* out) noexcept {
+    SAFECPP_NODISCARD static constexpr bool try_from(u64 raw, policy_epoch* out) noexcept {
         if (out == nullptr || raw == 0) return false;
         *out = policy_epoch(raw, 0);
         return true;
     }
 
-    [[nodiscard]] constexpr bool is_valid() const noexcept { return epoch_ != 0; }
-    [[nodiscard]] constexpr u64 raw() const noexcept { return epoch_; }
+    SAFECPP_NODISCARD constexpr bool is_valid() const noexcept { return epoch_ != 0; }
+    SAFECPP_NODISCARD constexpr u64 raw() const noexcept { return epoch_; }
 
-    [[nodiscard]] constexpr bool try_bump() noexcept {
+    SAFECPP_NODISCARD constexpr bool try_bump() noexcept {
         if (epoch_ == 0 || epoch_ == UINT64_MAX) return false;
         ++epoch_;
         return true;
     }
 
-    [[nodiscard]] constexpr bool operator==(const policy_epoch& other) const noexcept {
+    SAFECPP_NODISCARD constexpr bool operator==(const policy_epoch& other) const noexcept {
         return epoch_ == other.epoch_;
     }
-    [[nodiscard]] constexpr bool operator!=(const policy_epoch& other) const noexcept {
+    SAFECPP_NODISCARD constexpr bool operator!=(const policy_epoch& other) const noexcept {
         return epoch_ != other.epoch_;
     }
 };
@@ -104,10 +104,10 @@ public:
     constexpr raw_view(const u8 (&buf)[N], input_version version) noexcept
         : data_(buf), len_(N), version_(version) {}
 
-    [[nodiscard]] constexpr const u8* data() const noexcept { return data_; }
-    [[nodiscard]] constexpr size_t size() const noexcept { return len_; }
-    [[nodiscard]] constexpr input_version version() const noexcept { return version_; }
-    [[nodiscard]] constexpr bool is_valid() const noexcept {
+    SAFECPP_NODISCARD constexpr const u8* data() const noexcept { return data_; }
+    SAFECPP_NODISCARD constexpr size_t size() const noexcept { return len_; }
+    SAFECPP_NODISCARD constexpr input_version version() const noexcept { return version_; }
+    SAFECPP_NODISCARD constexpr bool is_valid() const noexcept {
         return version_.is_valid() && (data_ != nullptr || len_ == 0);
     }
 };
@@ -128,12 +128,12 @@ class parsed_view {
 public:
     constexpr parsed_view() noexcept = default;
 
-    [[nodiscard]] constexpr input_version version() const noexcept { return version_; }
-    [[nodiscard]] constexpr size_t size() const noexcept { return len_; }
-    [[nodiscard]] constexpr bool matches_version(input_version current) const noexcept {
+    SAFECPP_NODISCARD constexpr input_version version() const noexcept { return version_; }
+    SAFECPP_NODISCARD constexpr size_t size() const noexcept { return len_; }
+    SAFECPP_NODISCARD constexpr bool matches_version(input_version current) const noexcept {
         return version_.is_valid() && version_ == current;
     }
-    [[nodiscard]] constexpr bool try_bytes(input_version current,
+    SAFECPP_NODISCARD constexpr bool try_bytes(input_version current,
                                            const u8** out_data,
                                            size_t* out_len) const noexcept {
         if (!matches_version(current) || out_data == nullptr || out_len == nullptr) return false;
@@ -162,12 +162,12 @@ class normalized_view {
 public:
     constexpr normalized_view() noexcept = default;
 
-    [[nodiscard]] constexpr input_version version() const noexcept { return version_; }
-    [[nodiscard]] constexpr size_t size() const noexcept { return len_; }
-    [[nodiscard]] constexpr bool matches_version(input_version current) const noexcept {
+    SAFECPP_NODISCARD constexpr input_version version() const noexcept { return version_; }
+    SAFECPP_NODISCARD constexpr size_t size() const noexcept { return len_; }
+    SAFECPP_NODISCARD constexpr bool matches_version(input_version current) const noexcept {
         return version_.is_valid() && version_ == current;
     }
-    [[nodiscard]] constexpr bool try_bytes(input_version current,
+    SAFECPP_NODISCARD constexpr bool try_bytes(input_version current,
                                            const u8** out_data,
                                            size_t* out_len) const noexcept {
         if (!matches_version(current) || out_data == nullptr || out_len == nullptr) return false;
@@ -202,17 +202,17 @@ class authorized_view {
 public:
     constexpr authorized_view() noexcept = default;
 
-    [[nodiscard]] constexpr input_version version() const noexcept { return version_; }
-    [[nodiscard]] constexpr policy_epoch epoch() const noexcept { return epoch_; }
-    [[nodiscard]] constexpr size_t size() const noexcept { return len_; }
+    SAFECPP_NODISCARD constexpr input_version version() const noexcept { return version_; }
+    SAFECPP_NODISCARD constexpr policy_epoch epoch() const noexcept { return epoch_; }
+    SAFECPP_NODISCARD constexpr size_t size() const noexcept { return len_; }
 
-    [[nodiscard]] constexpr bool matches(input_version current_version,
+    SAFECPP_NODISCARD constexpr bool matches(input_version current_version,
                                          policy_epoch current_epoch) const noexcept {
         return version_.is_valid() && epoch_.is_valid() && version_ == current_version &&
                epoch_ == current_epoch;
     }
 
-    [[nodiscard]] constexpr bool try_bytes(input_version current_version,
+    SAFECPP_NODISCARD constexpr bool try_bytes(input_version current_version,
                                            policy_epoch current_epoch,
                                            const u8** out_data,
                                            size_t* out_len) const noexcept {
@@ -225,7 +225,7 @@ public:
 };
 
 template <typename Tag, typename Parser>
-[[nodiscard]] constexpr bool try_parse_view(raw_view<Tag> input,
+SAFECPP_NODISCARD constexpr bool try_parse_view(raw_view<Tag> input,
                                             Parser&& parser,
                                             parsed_view<Tag>* out) noexcept {
     if (!input.is_valid() || out == nullptr) return false;
@@ -237,7 +237,7 @@ template <typename Tag, typename Parser>
 }
 
 template <typename Tag, typename Normalizer>
-[[nodiscard]] constexpr bool try_normalize_view(parsed_view<Tag> input,
+SAFECPP_NODISCARD constexpr bool try_normalize_view(parsed_view<Tag> input,
                                                 input_version current_version,
                                                 Normalizer&& normalizer,
                                                 normalized_view<Tag>* out) noexcept {
@@ -252,7 +252,7 @@ template <typename Tag, typename Normalizer>
 }
 
 template <typename Tag, typename PolicyTag, typename Authorizer>
-[[nodiscard]] constexpr bool try_authorize_view(normalized_view<Tag> input,
+SAFECPP_NODISCARD constexpr bool try_authorize_view(normalized_view<Tag> input,
                                                 input_version current_version,
                                                 policy_epoch current_epoch,
                                                 Authorizer&& authorizer,
@@ -277,33 +277,48 @@ class SAFECPP_CONSUMABLE(unconsumed) continuation_state {
     policy_epoch epoch_{};
     bool active_ = false;
 
-    constexpr continuation_state(Decision decision,
-                                 input_version version,
-                                 policy_epoch epoch) noexcept
+    SAFECPP_CONSTEXPR_DTOR continuation_state(Decision decision,
+                                              input_version version,
+                                              policy_epoch epoch) noexcept
         : decision_(static_cast<Decision&&>(decision)),
           version_(version),
           epoch_(epoch),
           active_(version.is_valid() && epoch.is_valid()) {}
 
 public:
-    [[nodiscard]] SAFECPP_RETURN_TYPESTATE(unconsumed) static constexpr continuation_state
-    suspend(Decision decision, input_version version, policy_epoch epoch) noexcept {
+    SAFECPP_NODISCARD SAFECPP_RETURN_TYPESTATE(unconsumed) static SAFECPP_CONSTEXPR_DTOR
+        continuation_state
+        suspend(Decision decision, input_version version, policy_epoch epoch) noexcept {
         return continuation_state(static_cast<Decision&&>(decision), version, epoch);
     }
 
     continuation_state(const continuation_state&) = delete;
     continuation_state& operator=(const continuation_state&) = delete;
 
+    SAFECPP_RETURN_TYPESTATE(unconsumed)
+    SAFECPP_CONSTEXPR_DTOR continuation_state(
+        continuation_state&& other SAFECPP_CONSUME_PARAM) noexcept
+        : decision_(static_cast<Decision&&>(other.decision_)),
+          version_(other.version_),
+          epoch_(other.epoch_),
+          active_(other.active_) {
+        other.cancel();
+    }
+
     SAFECPP_CALLABLE_WHEN(consumed)
-    constexpr ~continuation_state() noexcept {}
+    SAFECPP_CONSTEXPR_DTOR ~continuation_state() noexcept {}
 
-    [[nodiscard]] constexpr input_version captured_version() const noexcept { return version_; }
-    [[nodiscard]] constexpr policy_epoch captured_epoch() const noexcept { return epoch_; }
+    SAFECPP_NODISCARD SAFECPP_CONSTEXPR_DTOR input_version captured_version() const noexcept {
+        return version_;
+    }
+    SAFECPP_NODISCARD SAFECPP_CONSTEXPR_DTOR policy_epoch captured_epoch() const noexcept {
+        return epoch_;
+    }
 
-    [[nodiscard]] SAFECPP_CALLABLE_WHEN(unconsumed) SAFECPP_SET_TYPESTATE(consumed)
-    constexpr bool try_resume(input_version current_version,
-                              policy_epoch current_epoch,
-                              Decision* out) noexcept {
+    SAFECPP_NODISCARD SAFECPP_CALLABLE_WHEN(unconsumed) SAFECPP_SET_TYPESTATE(consumed)
+        SAFECPP_CONSTEXPR_DTOR bool try_resume(input_version current_version,
+                                               policy_epoch current_epoch,
+                                               Decision* out) noexcept {
         const bool ok = active_ && out != nullptr && version_ == current_version &&
                         epoch_ == current_epoch;
         active_ = false;
@@ -314,12 +329,13 @@ public:
 
     SAFECPP_CALLABLE_WHEN(unconsumed)
     SAFECPP_SET_TYPESTATE(consumed)
-    constexpr void cancel() noexcept { active_ = false; }
+    SAFECPP_CONSTEXPR_DTOR void cancel() noexcept { active_ = false; }
 };
 
 template <typename Decision>
-[[nodiscard]] SAFECPP_RETURN_TYPESTATE(unconsumed) constexpr continuation_state<Decision>
-suspend_decision(Decision decision, input_version version, policy_epoch epoch) noexcept {
+SAFECPP_NODISCARD SAFECPP_RETURN_TYPESTATE(unconsumed) inline SAFECPP_CONSTEXPR_DTOR
+    continuation_state<Decision>
+    suspend_decision(Decision decision, input_version version, policy_epoch epoch) noexcept {
     return continuation_state<Decision>::suspend(static_cast<Decision&&>(decision), version, epoch);
 }
 

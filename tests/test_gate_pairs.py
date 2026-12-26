@@ -56,30 +56,69 @@ PAIRS = {
         'struct SAFECPP_SLOT Slot { SAFECPP_VIEW const char* data() const; SAFECPP_INVALIDATES void reset(); };\n'
         'char get(Slot& a, Slot& b){auto p=a.data(); @.reset(); return *p;}',
         "b", "a", "use of pointer or reference alias after owning lease/slot"),
+    "uaf-init-gate": (
+        "int select(bool ok){ int v; if(ok) v=1; @ return v; }",
+        "else v=2;", "", "read before definite initialization of 'v'"),
+    "uaf-reset-gate": (
+        '#include "safecpp/complete_reset.h"\n'
+        'struct SAFECPP_REUSABLE Entry { SAFECPP_RESET_FIELD int size; '
+        'SAFECPP_ACQUIRE bool acquire(){ @ return true; } };',
+        "size = 0;", "", "publication may not reset field 'size'"),
+    "uaf-lifetime-gate": (
+        'extern "C" void* memcpy(void*, const void*, unsigned long);\n'
+        'struct Trivial { int x; }; struct NonTrivial { int x; ~NonTrivial(){} };\n'
+        'void copy(@& a, @& b){ memcpy(&a, &b, sizeof(a)); }',
+        "Trivial", "NonTrivial", "bytewise copy of non-trivially-copyable"),
+    "uaf-shard-gate": (
+        '#include "safecpp/shard_affinity.h"\n'
+        'struct SAFECPP_SHARD_LOCAL LocalState { int x; };\n'
+        '@ LocalState state;',
+        "thread_local", "static", "shard-local object 'state' cannot have shared global or static storage"),
+    "uaf-sensitive-gate": (
+        '#include "safecpp/sensitive_context.h"\n'
+        'SAFECPP_LOG_SINK void write_log(const char*);\n'
+        'void log_val(const char* token SAFECPP_SENSITIVE, const char* pub){ write_log(@); }',
+        "pub", "token", "unredacted sensitive value passed to log sink"),
 }
 
 
 def main(clang, plugin):
     failures = []
+    # Also verify historical rut-* aliases remain registered for the original 15 gates.
+    legacy_gates = {
+        "u64-to-i64", "overflow-result", "integer-arithmetic", "nodiscard",
+        "address-addition", "explicit-cast-style", "str-bound",
+        "numeric-accumulator", "signed-buffer-arithmetic", "u32-parameters",
+        "mixed-sign-compare", "uaf-pointer-gate", "uaf-allocator-gate",
+        "uaf-heap-gate", "uaf-cfg-gate",
+    }
     with tempfile.TemporaryDirectory() as directory:
         for gate, (source, good, bad, warning) in PAIRS.items():
-            name = "safecpp-" + gate
-            cmd = [clang, "-std=c++23", "-fsyntax-only", "-isystem", ROOT / "include",
-                   "-isystem", ROOT / "tests/compat/include", "-Xclang", "-load", "-Xclang", plugin,
-                   "-Xclang", "-add-plugin", "-Xclang", name, "-Xclang", "-verify"]
-            if gate == "u32-parameters":
-                cmd.extend(["-Xclang", "-plugin-arg-" + name, "-Xclang", directory])
-            for variant, edit, expected in [
-                ("safe", good, "expected-no-diagnostics"),
-                ("unsafe", bad, "expected-warning {{" + warning + "}}"),
-            ]:
-                path = Path(directory) / f"{gate}-{variant}.cc"
-                path.write_text(source.replace("@", edit) + " // " + expected + "\n")
-                if subprocess.run([*cmd, path]).returncode:
-                    failures.append(path.name)
+            prefixes = ("safecpp-", "rut-") if gate in legacy_gates else ("safecpp-",)
+            for prefix in prefixes:
+                name = prefix + gate
+                cmd = [clang, "-std=c++23", "-fsyntax-only", "-isystem", ROOT / "include",
+                       "-isystem", ROOT / "tests/compat/include", "-Xclang", "-load", "-Xclang", plugin,
+                       "-Xclang", "-add-plugin", "-Xclang", name, "-Xclang", "-verify"]
+                if gate == "uaf-init-gate":
+                    cmd.extend(["-Wno-uninitialized"])
+                elif gate == "uaf-reset-gate":
+                    cmd.extend(["-DSAFECPP_ANALYZE_RESET"])
+                elif gate == "uaf-lifetime-gate":
+                    cmd.extend(["-Wno-nontrivial-memcall", "-Wno-dynamic-class-memaccess"])
+                elif gate == "u32-parameters":
+                    cmd.extend(["-Xclang", "-plugin-arg-" + name, "-Xclang", directory])
+                for variant, edit, expected in [
+                    ("safe", good, "expected-no-diagnostics"),
+                    ("unsafe", bad, "expected-warning {{" + warning + "}}"),
+                ]:
+                    path = Path(directory) / f"{name}-{variant}.cc"
+                    path.write_text(source.replace("@", edit) + " // " + expected + "\n")
+                    if subprocess.run([*cmd, path]).returncode:
+                        failures.append(path.name)
     if failures:
         sys.exit("Unexpected diagnostics in " + ", ".join(failures))
-    print(f"{len(PAIRS)} pairs passed")
+    print(f"{len(PAIRS)} public pairs + {len(legacy_gates)} legacy rut-* pairs passed")
 
 
 if __name__ == "__main__":

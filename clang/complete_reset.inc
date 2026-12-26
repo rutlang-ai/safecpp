@@ -521,9 +521,9 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                 }
                 return false;
             }
+            if (const Expr* addr_sub = safecpp_addr_of_operand(expr))
+                return collect_addr_of_targets(addr_sub, state, out, depth + 1);
             if (const auto* uop = dyn_cast<UnaryOperator>(expr)) {
-                if (uop->getOpcode() == UO_AddrOf)
-                    return collect_addr_of_targets(uop->getSubExpr(), state, out, depth + 1);
                 if (uop->getOpcode() == UO_Deref) {
                     AliasTargets mid;
                     bool all_resolved =
@@ -646,12 +646,12 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                 return collect_local_address_targets(bin->getRHS(), out, force_weak, depth + 1,
                                                      state, all_resolved);
             }
-            const auto* uop = dyn_cast<UnaryOperator>(expr);
-            if (!uop || uop->getOpcode() != UO_AddrOf) {
+            const Expr* sub = safecpp_addr_of_operand(expr);
+            if (!sub) {
                 if (all_resolved) *all_resolved = false;
                 return false;
             }
-            return collect_local_write_targets(uop->getSubExpr(), out, force_weak, depth + 1, state,
+            return collect_local_write_targets(sub, out, force_weak, depth + 1, state,
                                                all_resolved);
         }
 
@@ -961,12 +961,12 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                 return collect_member_address_targets(bin->getRHS(), out, is_conditional, depth + 1,
                                                       state, all_resolved);
             }
-            const auto* uop = dyn_cast<UnaryOperator>(expr);
-            if (!uop || uop->getOpcode() != UO_AddrOf) {
+            const Expr* sub = safecpp_addr_of_operand(expr);
+            if (!sub) {
                 if (all_resolved) *all_resolved = false;
                 return false;
             }
-            return collect_member_targets(uop->getSubExpr(), out, is_conditional, depth + 1, state,
+            return collect_member_targets(sub, out, is_conditional, depth + 1, state,
                                           all_resolved);
         }
 
@@ -1154,6 +1154,36 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
         }
 
         void apply(const CallExpr* call, State& state, bool diagnose) {
+            ByteWriteOp byte_op;
+            if (match_byte_write_op(call, byte_op) && byte_op.dst) {
+                bool src_stale = false;
+                if (byte_op.src) {
+                    src_stale = stale(byte_op.src, state);
+                    if (!src_stale && (byte_op.src->getType()->isPointerType() ||
+                                       byte_op.src->getType()->isArrayType())) {
+                        AliasTargets src_targets;
+                        collect_pointer_expr_targets(byte_op.src, state, src_targets);
+                        src_stale = alias_targets_stale(src_targets, state);
+                    }
+                }
+                AliasTargets dst_targets;
+                const bool all_resolved =
+                    collect_pointer_expr_targets(byte_op.dst, state, dst_targets);
+                for (const Field* f : dst_targets.fields) {
+                    apply_member_store(f, call, byte_op.src, /*compound=*/false,
+                                       /*increment=*/false, /*is_conditional=*/true, src_stale,
+                                       state, diagnose);
+                }
+                if (src_stale) {
+                    for (const VarDecl* v : dst_targets.locals) state.stale_locals.insert(v);
+                    if (!all_resolved || dst_targets.empty()) {
+                        llvm::SmallVector<LocalWriteTarget, 4> fallback;
+                        collect_local_write_targets(byte_op.dst, fallback, true, 0, &state);
+                        for (const LocalWriteTarget& t : fallback) state.stale_locals.insert(t.var);
+                    }
+                }
+                return;
+            }
             const auto* target = call->getDirectCallee();
             if (!target) return;
             if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);

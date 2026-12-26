@@ -600,14 +600,13 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             }
             return false;
         }
+        if (const Expr* addr_sub = safecpp_addr_of_operand(expr)) {
+            llvm::SmallVector<WriteTarget, 4> direct;
+            if (!collect_write_targets(addr_sub, state, direct, depth + 1)) return false;
+            for (WriteTarget& t : direct) out.insert(std::move(t));
+            return !out.empty();
+        }
         if (const auto* uop = dyn_cast<UnaryOperator>(expr)) {
-            if (uop->getOpcode() == UO_AddrOf) {
-                llvm::SmallVector<WriteTarget, 4> direct;
-                if (!collect_write_targets(uop->getSubExpr(), state, direct, depth + 1))
-                    return false;
-                for (WriteTarget& t : direct) out.insert(std::move(t));
-                return !out.empty();
-            }
             if (uop->getOpcode() == UO_Deref) {
                 std::set<WriteTarget> mid;
                 bool all_resolved =
@@ -806,9 +805,8 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             bin && bin->getOpcode() == BO_Comma) {
             return collect_address_targets(bin->getRHS(), state, out, out_pointee_type, depth + 1);
         }
-        const auto* uop = dyn_cast<UnaryOperator>(expr);
-        if (!uop || uop->getOpcode() != UO_AddrOf) return false;
-        const Expr* sub = uop->getSubExpr();
+        const Expr* sub = safecpp_addr_of_operand(expr);
+        if (!sub) return false;
         const size_t before = out.size();
         if (!collect_write_targets(sub, state, out, depth + 1)) return false;
         out_pointee_type = sub->getType().getNonReferenceType().getCanonicalType();
@@ -2410,6 +2408,31 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         taint_write_targets(targets, state);
     }
 
+    void propagate_byte_copy_taint(const CallExpr* call, SourceRange range, TaintState& state,
+                                   bool diagnose) {
+        ByteWriteOp byte_op;
+        if (!match_byte_write_op(call, byte_op) || !byte_op.dst || !byte_op.src) return;
+        if (!expr_is_sensitive(byte_op.src, state)) return;
+        llvm::SmallVector<WriteTarget, 4> targets;
+        std::set<WriteTarget> ptr_targets;
+        const bool all_resolved = collect_pointer_expr_targets(byte_op.dst, state, ptr_targets);
+        for (const WriteTarget& t : ptr_targets) targets.push_back(t);
+        if (!all_resolved || targets.empty()) collect_write_targets(byte_op.dst, state, targets);
+        if (diagnose) {
+            bool is_sink = lhs_has_log_sink(byte_op.dst, state);
+            if (!is_sink) {
+                for (const WriteTarget& t : targets) {
+                    if (target_has_log_sink(t)) {
+                        is_sink = true;
+                        break;
+                    }
+                }
+            }
+            if (is_sink) report(range, "unredacted sensitive value assigned to log sink field");
+        }
+        taint_write_targets(targets, state);
+    }
+
     static bool is_compound_assign_op(OverloadedOperatorKind op) {
         switch (op) {
             case OO_PlusEqual:
@@ -2508,6 +2531,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             const auto* callee = call->getDirectCallee();
             propagate_call_out_params(call, callee, state);
             propagate_mutating_method_args(call, callee, active_diag_range, state, diagnose);
+            propagate_byte_copy_taint(call, active_diag_range, state, diagnose);
             if (diagnose && callee) {
                 const unsigned offset = isa<CXXOperatorCallExpr>(call) &&
                                                 isa<CXXMethodDecl>(callee) &&
@@ -2749,6 +2773,7 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
             const auto* callee = call->getDirectCallee();
             propagate_call_out_params(call, callee, state);
             propagate_mutating_method_args(call, callee, call->getSourceRange(), state, diagnose);
+            propagate_byte_copy_taint(call, call->getSourceRange(), state, diagnose);
 
             if (diagnose && callee) {
                 const unsigned offset = isa<CXXOperatorCallExpr>(call) &&

@@ -2909,4 +2909,70 @@ void bad_initializer_list_wrappers(const RequestSecrets& req) {
     (void)bad_agg;
 }
 
+struct ByteCopySinkBox {
+    SAFECPP_LOG_SINK char buf[8]{};
+};
+
+void good_byte_copy_primitives(const RequestSecrets& req) {
+    char buf[8]{};
+    __builtin_memcpy(buf, req.public_path, 4);
+    log_entry("byte-copy-clean", buf);
+
+    __builtin_memset(buf, 0, sizeof(buf));
+    log_entry("byte-fill-clean", buf);
+
+    FieldBox fbox{req.public_path, req.public_path};
+    __builtin_memcpy(&fbox.ptr, &req.bearer_token, sizeof(fbox.ptr));
+    log_entry("byte-copy-sibling-clean", fbox.safe);
+}
+
+void bad_byte_copy_primitives(const RequestSecrets& req) {
+    // Exact Codex case.
+    char buf[8]{};
+    __builtin_memcpy(buf, req.bearer_token, sizeof(buf));
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("byte-copy-memcpy", buf);
+
+    char mv_buf[8]{};
+    __builtin_memmove(mv_buf, req.bearer_token, sizeof(mv_buf));
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("byte-copy-memmove", mv_buf);
+
+    char st_buf[8]{};
+    __builtin_strcpy(st_buf, req.bearer_token);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("byte-copy-strcpy", st_buf);
+
+    char fill_buf[8]{};
+    __builtin_memset(fill_buf, req.bearer_token[0], sizeof(fill_buf));
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("byte-copy-memset", fill_buf);
+
+    char bc_buf[8]{};
+    __builtin_bcopy(req.bearer_token, bc_buf, 4);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("byte-copy-bcopy", bc_buf);
+
+    char abuf[8]{};
+    char* alias = abuf;
+    __builtin_memcpy(alias, req.bearer_token, 4);
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("byte-copy-alias", abuf);
+
+    FieldBox fbox{req.public_path, req.public_path};
+    __builtin_memcpy(&fbox.ptr, &req.bearer_token, sizeof(fbox.ptr));
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("byte-copy-field", fbox.ptr);
+
+    FieldBox abox{req.public_path, req.public_path};
+    __builtin_memcpy(__builtin_addressof(abox.ptr), __builtin_addressof(req.bearer_token),
+                     sizeof(abox.ptr));
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("byte-copy-addressof", abox.ptr);
+
+    ByteCopySinkBox sink_box{};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    __builtin_memcpy(sink_box.buf, req.bearer_token, 4);
+}
+
 }  // namespace sensitive_cases

@@ -9772,6 +9772,66 @@ public:
     }
 };
 
+struct ByteWriteOp {
+    const Expr* dst = nullptr;
+    const Expr* src = nullptr;  // nullptr for byte-zero operations
+};
+
+static const Expr* safecpp_addr_of_operand(const Expr* expr) {
+    if (!expr) return nullptr;
+    if (const auto* op = dyn_cast<UnaryOperator>(expr); op && op->getOpcode() == UO_AddrOf)
+        return op->getSubExpr();
+    if (const auto* call = dyn_cast<CallExpr>(expr);
+        call && call->getBuiltinCallee() == Builtin::BI__builtin_addressof &&
+        call->getNumArgs() == 1)
+        return call->getArg(0);
+    return nullptr;
+}
+
+static bool match_byte_write_op(const CallExpr* call, ByteWriteOp& out) {
+    out = {};
+    if (!call) return false;
+    const FunctionDecl* callee = call->getDirectCallee();
+    if (!callee || isa<CXXMethodDecl>(callee)) return false;
+    if (callee->getBuiltinID() == 0 && !callee->isInStdNamespace() &&
+        !callee->getEnclosingNamespaceContext()->isTranslationUnit())
+        return false;
+    const IdentifierInfo* id = callee->getIdentifier();
+    if (!id) return false;
+    const llvm::StringRef name = id->getName();
+    const unsigned n = call->getNumArgs();
+    if (name == "memcpy" || name == "__builtin_memcpy" || name == "__builtin___memcpy_chk" ||
+        name == "memmove" || name == "__builtin_memmove" || name == "__builtin___memmove_chk" ||
+        name == "mempcpy" || name == "__builtin_mempcpy" || name == "__builtin___mempcpy_chk" ||
+        name == "strcpy" || name == "__builtin_strcpy" || name == "__builtin___strcpy_chk" ||
+        name == "strncpy" || name == "__builtin_strncpy" || name == "__builtin___strncpy_chk" ||
+        name == "stpcpy" || name == "__builtin_stpcpy" || name == "__builtin___stpcpy_chk" ||
+        name == "stpncpy" || name == "__builtin_stpncpy" || name == "__builtin___stpncpy_chk" ||
+        name == "strcat" || name == "__builtin_strcat" || name == "__builtin___strcat_chk" ||
+        name == "strncat" || name == "__builtin_strncat" || name == "__builtin___strncat_chk" ||
+        name == "wmemcpy" || name == "wmemmove" || name == "wcscpy" || name == "wcsncpy" ||
+        name == "wcscat" || name == "wcsncat" || name == "memset" || name == "__builtin_memset" ||
+        name == "__builtin___memset_chk" || name == "wmemset") {
+        if (n < 2) return false;
+        out.dst = call->getArg(0);
+        out.src = call->getArg(1);
+        return true;
+    }
+    if (name == "bcopy" || name == "__builtin_bcopy") {
+        if (n < 2) return false;
+        out.src = call->getArg(0);
+        out.dst = call->getArg(1);
+        return true;
+    }
+    if (name == "bzero" || name == "__builtin_bzero" || name == "explicit_bzero") {
+        if (n < 1) return false;
+        out.dst = call->getArg(0);
+        out.src = nullptr;
+        return true;
+    }
+    return false;
+}
+
 #include "definite_init.inc"
 #include "complete_reset.inc"
 #include "object_lifetime.inc"

@@ -1833,4 +1833,98 @@ struct SAFECPP_REUSABLE ThrowingAssignEhCases {
         return true;
     }
 };
+
+struct SAFECPP_REUSABLE ByteCopyResetEntry {
+    SAFECPP_PRESERVE int preserved = 0;
+    SAFECPP_RESET_FIELD int value = 0;
+
+    SAFECPP_ACQUIRE bool good_byte_copy_fresh() {
+        int fresh = 7;
+        int local = 0;
+        __builtin_memcpy(&local, &fresh, sizeof local);
+        value = 0;
+        __builtin_memcpy(&value, &fresh, sizeof value);
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_memcpy_restores_saved() {
+        int saved = value;
+        value = 0;
+        __builtin_memcpy(&value, &saved, sizeof value);
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_memmove_restores_saved() {
+        int saved = value;
+        value = 0;
+        __builtin_memmove(&value, &saved, sizeof value);
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_bcopy_restores_saved() {
+        int saved = value;
+        value = 0;
+        __builtin_bcopy(&saved, &value, sizeof value);
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_memcpy_into_local_then_restore() {
+        int saved = 0;
+        __builtin_memcpy(&saved, &value, sizeof saved);
+        value = 0;
+        value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_memcpy_via_ptr_alias() {
+        int saved = value;
+        value = 0;
+        int* alias = &value;
+        __builtin_memcpy(alias, &saved, sizeof value);
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_memcpy_via_addressof() {
+        int saved = value;
+        value = 0;
+        __builtin_memcpy(__builtin_addressof(value), __builtin_addressof(saved), sizeof value);
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_memcpy_overwrites_preserved() {
+        int fresh = 1;
+        value = 0;
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        __builtin_memcpy(&preserved, &fresh, sizeof preserved);
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_memset_overwrites_preserved() {
+        value = 0;
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        __builtin_memset(&preserved, 0, sizeof preserved);
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_memset_stale_byte() {
+        int saved = value;
+        value = 0;
+        __builtin_memset(&value, saved, sizeof value);
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_bzero_preserved() {
+        value = 0;
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        __builtin_bzero(&preserved, sizeof preserved);
+        return true;
+    }
+};
 }  // namespace reset_cases

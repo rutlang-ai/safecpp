@@ -121,6 +121,11 @@ if(SAFECPP_BUILD_TESTS)
     target_compile_options(test_safecpp_arithmetic_headers PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
     add_test(NAME test_safecpp_arithmetic_headers COMMAND test_safecpp_arithmetic_headers)
 
+    add_executable(test_safecpp_cstring_view tests/test_cstring_view.cc)
+    target_link_libraries(test_safecpp_cstring_view PRIVATE safecpp::headers)
+    target_compile_options(test_safecpp_cstring_view PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+    add_test(NAME test_safecpp_cstring_view COMMAND test_safecpp_cstring_view)
+
     add_executable(test_safecpp_trap_death_bin tests/test_trap_death.cc)
     target_link_libraries(test_safecpp_trap_death_bin PRIVATE safecpp::headers)
     target_compile_options(test_safecpp_trap_death_bin PRIVATE -O2 -fno-exceptions -fno-rtti -Wall -Wextra)
@@ -193,6 +198,12 @@ if(SAFECPP_BUILD_TESTS)
                 -I${CMAKE_CURRENT_SOURCE_DIR}/include
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_arithmetic_headers_compile_fail.cc
         )
+        add_test(NAME test_safecpp_cstring_view_compile_fail
+            COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only
+                -Werror=unused-result -Xclang -verify -Xclang -verify-ignore-unexpected=note
+                -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cstring_view_compile_fail.cc
+        )
         add_test(NAME test_safecpp_sensitive_context_codegen
             COMMAND ${CMAKE_COMMAND}
                 -DCOMPILER=${CMAKE_CXX_COMPILER}
@@ -254,6 +265,15 @@ if(SAFECPP_BUILD_TESTS)
                     -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
                     -Xclang -add-plugin -Xclang safecpp-uaf-sensitive-gate
                     -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/sensitive_data_cases.cc
+            )
+            add_test(NAME test_safecpp_cstring_safety_gate
+                COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0
+                    -Wno-array-bounds -Wno-format-security -Wno-sizeof-pointer-memaccess
+                    -Wno-fortify-source -Wno-strncat-size -Wno-memset-transposed-args
+                    -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                    -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
+                    -Xclang -add-plugin -Xclang safecpp-uaf-cstring-gate
+                    -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/cstring_safety_cases.cc
             )
             foreach(suite IN ITEMS contract resource view init_contract span loop interval input callback storage_invalidation reentrant)
                 add_test(NAME test_safecpp_uaf_${suite}s

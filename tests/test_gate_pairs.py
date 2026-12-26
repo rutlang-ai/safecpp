@@ -79,6 +79,12 @@ PAIRS = {
         'SAFECPP_LOG_SINK void write_log(const char*);\n'
         'void log_val(const char* token SAFECPP_SENSITIVE, const char* pub){ write_log(@); }',
         "pub", "token", "unredacted sensitive value passed to log sink"),
+    "uaf-cstring-gate": (
+        '#include "safecpp/cstring_view.h"\n'
+        'extern "C" __SIZE_TYPE__ strlen(const char*);\n'
+        '__SIZE_TYPE__ measure(const char* ok SAFECPP_NUL_TERMINATED, '
+        'const char* raw SAFECPP_NON_NUL_BYTES){ return strlen(@); }',
+        "ok", "raw", "non-NUL-terminated SAFECPP_NON_NUL_BYTES buffer 'raw' passed to C-string function 'strlen'"),
 }
 
 

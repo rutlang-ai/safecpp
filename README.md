@@ -4,8 +4,8 @@
 
 ## Supported C++ Standards
 
-- **`safecpp check` / Clang plugin gates (all 10 checks)**: **C++14, C++17, C++20, C++23, and C++26**. Pass `--std c++14` (or `c++17` / `c++20` / `c++23` / `c++26`), `-- -std=...`, or use your project's `compile_commands.json` via `-p`.
-- **Core freestanding headers (C++14, C++17, C++20, C++23, C++26)**: `integer_types.h`, `trap.h`, `linear_type.h`, `complete_reset.h`, `initialized_memory.h`, `checked_arithmetic.h`, `integer_conversion_base.h`, `async_ownership.h`, `validated_view.h`, `shard_affinity.h`, `object_lifetime.h`, `sensitive_context.h`.
+- **`safecpp check` / Clang plugin gates (all 11 checks)**: **C++14, C++17, C++20, C++23, and C++26**. Pass `--std c++14` (or `c++17` / `c++20` / `c++23` / `c++26`), `-- -std=...`, or use your project's `compile_commands.json` via `-p`.
+- **Core freestanding headers (C++14, C++17, C++20, C++23, C++26)**: `integer_types.h`, `trap.h`, `linear_type.h`, `complete_reset.h`, `initialized_memory.h`, `checked_arithmetic.h`, `integer_conversion_base.h`, `async_ownership.h`, `validated_view.h`, `shard_affinity.h`, `object_lifetime.h`, `sensitive_context.h`, `cstring_view.h`.
 - **Extended C++20+ headers (C++20, C++23, C++26)**: `range_int.h`, `modular_int.h`, `integer_conversion.h`, `checked_index_range.h`, `byte_span.h`, `semantic_int.h`, `bounded_io.h`, and hosted `bounded_io_span.h`.
 
 ## Check C++ lifetimes and initialization with `safecpp check`
@@ -29,7 +29,7 @@ build/safecpp/safecpp check --std c++17 example.cc
 build/safecpp/safecpp check --checks cfg,heap example.cc
 ```
 
-By default all nine Clang visitors run in one compiler invocation per
+By default all ten Clang visitors run in one compiler invocation per
 command. Use `--checks` to select a comma-separated subset.
 
 | Check | What it covers |
@@ -40,6 +40,7 @@ command. Use `--checks` to select a comma-separated subset.
 | `lifetime` | Object lifetime, alignment/size checks on raw storage casts, and bytewise operations (`memcpy`/`memmove`/`memset`/`bzero`) on nontrivial or polymorphic owners. |
 | `shard` | Transferable cross-shard message payload checks (rejects shard-local fields, raw pointers/references, and borrowed views) and shared global storage of shard-local objects. |
 | `sensitive` | Explicit redaction enforcement for `SAFECPP_SENSITIVE` values passed to `SAFECPP_LOG_SINK` functions or fields. |
+| `cstring` | Strict whitelist NUL-termination proofs for C-string functions (`strlen`/`strcmp`/`strchr`/`%s`, rejecting unproven `const char*`, non-NUL views, byte-pointer casts like curl CVE-2024-7264, alias overwrites, and mutable escapes), unbounded C-string calls (`strcpy`/`strcat`/`sprintf`), non-literal format strings, and off-by-one bounds (`arr[N]`, `<= N` / `p <= end` loops like Nginx CVE-2021-23017, `strncat` NUL space, `sizeof(ptr)`, unchecked `+= snprintf`). |
 | `pointer` | Persistent fields containing restricted raw pointer types or borrowed spans. |
 | `heap` | Raw heap operations such as `malloc`, `free`, `new` and `delete`. |
 | `allocator` | Direct calls to restricted Rut pool methods and lease ownership operations. |
@@ -176,6 +177,7 @@ Zero C++ standard library runtime dependencies, no exceptions, no RTTI, no heap 
 - `shard_affinity.h`: `shard_id`, `shard_local<T>`, `ShardTransferable` concept, and `shard_message<Payload>` with runtime dynamic shard identity checks.
 - `validated_view.h`: Staged `raw_view` -> `parsed_view` -> `normalized_view` -> `authorized_view` typestate bound to `input_version` and `policy_epoch`, plus linear `continuation_state<Decision>` across suspension.
 - `sensitive_context.h`: Typed `reuse_key` (destination + credential identity + verification policy), destination-aware `sensitive_value<Tag>` forwarding, explicit log redaction (`redact()`), `explicit_zero`, and auto-wiping `secret_buffer<N>`.
+- `cstring_view.h`: Guaranteed NUL-terminated `c_string_view`, off-by-one-safe `bounded_cstring_writer`, `bounded_strlen`, and NUL/CRLF/CTL validators (`SAFECPP_NUL_TERMINATED`, `SAFECPP_NON_NUL_BYTES`).
 - [Bounded I/O](#bounded-reads-and-writes) for byte arrays and optional span views.
 
 ### 2. Clang AST & UAF Policy Plugin (`clang/safecpp_plugin.cc` & `scripts/`)

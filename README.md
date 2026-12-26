@@ -193,7 +193,7 @@ Zero C++ standard library runtime dependencies, no exceptions, no RTTI, no heap 
 ### 3. Formal Verification Tooling (`tla/` & `proofs/lean/`)
 - **TLA+ / TLC (`tla/`)**:
   - `acquire_tla2tools.py`: Pinned, SHA-256 verified, atomic downloader for `tla2tools.jar`.
-  - `tlc_runner.py`: Reusable TLC model-checking runner and verdict classifier (`success`, `safety`, `liveness`, `error`).
+  - `tlc_runner.py`: Reusable TLC model-checking runner and verdict classifier (`success`, `safety`, `liveness`, `deadlock`, `error`).
   - `AsyncOwnership.tla`: Bounded model of asynchronous submission, cancellation racing completion, user leases, close, and quiescent recycling with positive (`Safety` + `Settles`) and injected-fault TLC proofs.
   - `AsyncOwnershipTrace.tla`: TLC trace validation spec that replays real `safecpp::async_slot` C++ execution traces (`test_safecpp_async_ownership --emit-trace-dir`) against `AsyncOwnership.tla` and verifies fault-injected traces are rejected.
 - **Lean 4 (`proofs/lean/`)**:

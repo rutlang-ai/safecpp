@@ -114,65 +114,33 @@ def run_trace_validation_tlc(
     work_dir: Path,
     records: list[dict[str, object]],
     *,
-    expect_valid: bool,
-) -> None:
+    expected: str,
+) -> str:
     work_dir.mkdir(parents=True, exist_ok=True)
     max_gen, max_users = write_tla_trace_data_module(
         records, work_dir / "AsyncOwnershipTraceData.tla"
     )
-    shutil.copy(spec_dir / "AsyncOwnership.tla", work_dir)
-    shutil.copy(spec_dir / "AsyncOwnershipTrace.tla", work_dir)
-    cfg = work_dir / "instance.cfg"
-    cfg.write_text(
-        "\n".join([
-            "SPECIFICATION TraceSpec",
-            "INVARIANT TraceSafety",
-            "PROPERTY TraceCompletes",
-            "CONSTANTS",
-            f"MaxGen = {max_gen}",
-            f"MaxUsers = {max_users}",
-            "AllowPrematureRecycle = FALSE",
-            "AllowCancelImmediateRecycle = FALSE",
-        ])
-        + "\n",
-        encoding="utf-8",
+    case = TlcCase(
+        name=work_dir.name,
+        module="AsyncOwnershipTrace",
+        constants=(
+            f"MaxGen = {max_gen}\n"
+            f"MaxUsers = {max_users}\n"
+            "AllowPrematureRecycle = FALSE\n"
+            "AllowCancelImmediateRecycle = FALSE"
+        ),
+        expected=expected,
+        invariant="TraceSafety",
+        property_name="TraceCompletes",
+        spec_name="TraceSpec",
     )
-    res = subprocess.run(
-        [
-            "java",
-            "-Xmx768m",
-            "-XX:+UseParallelGC",
-            "-XX:ActiveProcessorCount=2",
-            "-cp",
-            str(jar),
-            "tlc2.TLC",
-            "-workers",
-            "1",
-            "-lncheck",
-            "final",
-            "-cleanup",
-            "-metadir",
-            str(work_dir / "states"),
-            "-config",
-            cfg.name,
-            "AsyncOwnershipTrace",
-        ],
-        cwd=work_dir,
-        capture_output=True,
-        text=True,
-        timeout=120,
+    return run_tlc_case(
+        jar,
+        spec_dir,
+        work_dir,
+        case,
+        extra_modules=("AsyncOwnership",),
     )
-    output = res.stdout + res.stderr
-    (work_dir / "tlc.log").write_text(output, encoding="utf-8")
-    ok = (
-        res.returncode == 0
-        and "Model checking completed" in output
-        and "No error has been found" in output
-    )
-    if expect_valid and not ok:
-        raise AssertionError(f"Expected valid trace to pass TLC:\n{output}")
-    if not expect_valid and ok:
-        raise AssertionError(f"Expected faulty trace to be rejected by TLC:\n{output}")
 
 
 def make_fault_traces(slot_id: int = 1) -> dict[str, list[dict[str, object]]]:
@@ -346,15 +314,17 @@ class AsyncOwnershipTlaTests(unittest.TestCase):
                 with self.subTest(trace=name):
                     records = parse_tsv_trace(trace_dir / name)
                     self.assertGreaterEqual(len(records), 3)
-                    run_trace_validation_tlc(
-                        jar, spec_dir, tmp_path / f"valid_{name}", records, expect_valid=True
+                    verdict = run_trace_validation_tlc(
+                        jar, spec_dir, tmp_path / f"valid_{name}", records, expected="success"
                     )
+                    self.assertEqual(verdict, "success")
 
             for fault_name, records in make_fault_traces().items():
                 with self.subTest(fault=fault_name):
-                    run_trace_validation_tlc(
-                        jar, spec_dir, tmp_path / fault_name, records, expect_valid=False
+                    verdict = run_trace_validation_tlc(
+                        jar, spec_dir, tmp_path / fault_name, records, expected="deadlock"
                     )
+                    self.assertEqual(verdict, "deadlock")
 
 
 if __name__ == "__main__":

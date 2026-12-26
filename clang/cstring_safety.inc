@@ -747,7 +747,9 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
     // Parse printf-style format string and return `%s` specs that either lack
     // precision (unbounded) or use dynamic precision (`%.*s`, `%2$.*1$s`).
     // Static precision (`%.Ns`, `%.s`) is always nonnegative and therefore bounded.
-    static std::vector<PercentSSpec> parse_percent_s_specs(llvm::StringRef fmt) {
+    static std::vector<PercentSSpec> parse_percent_s_specs(llvm::StringRef fmt,
+                                                         std::vector<unsigned>* percent_n_out =
+                                                             nullptr) {
         std::vector<PercentSSpec> result;
         unsigned arg_idx = 0;
         size_t i = 0;
@@ -812,6 +814,8 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                 } else if (has_dynamic_precision) {
                     result.push_back(PercentSSpec{this_idx, true, prec_arg_idx});
                 }
+            } else if (conv == 'n' && percent_n_out != nullptr) {
+                percent_n_out->push_back(this_idx);
             }
             // `%n` consumes a pointer argument; `%m` (glibc/syslog) consumes none.
             if (!positional && conv != 'm') ++arg_idx;
@@ -884,15 +888,21 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         if (eval_i64(stripped, cval)) return cval >= 0 && cval <= imax;
 
         const QualType t = stripped->getType().getCanonicalType();
-        if (t->isUnsignedIntegerType() && context.getTypeSize(t) < iw) return true;
+        if (t->isUnsignedIntegerType() && context.getIntWidth(t) < iw) return true;
 
         if (const auto* cast = dyn_cast<CastExpr>(stripped)) {
             const Expr* sub = cast->getSubExpr();
+            if (cast->getCastKind() == CK_NoOp)
+                return expr_is_proven_nonnegative(sub, state, fn, depth + 1);
             const QualType st = sub->getType().getCanonicalType();
-            if (t->isIntegerType()) {
-                if (st->isUnsignedIntegerType() && context.getTypeSize(st) < iw) return true;
-                if (context.getTypeSize(t) >= iw &&
-                    expr_is_proven_nonnegative(sub, state, fn, depth + 1))
+            if (t->isIntegerType() && st->isIntegerType()) {
+                const uint64_t tw = context.getIntWidth(t);
+                const uint64_t sw = context.getIntWidth(st);
+                if (st->isUnsignedIntegerType() && sw < iw) {
+                    if (t->isUnsignedIntegerType() && tw >= sw) return true;
+                    if (t->isSignedIntegerType() && tw > sw) return true;
+                }
+                if (tw >= iw && expr_is_proven_nonnegative(sub, state, fn, depth + 1))
                     return true;
             }
             return false;
@@ -1279,7 +1289,8 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
             return;
         }
         if (isa<CXXMethodDecl>(fn) || !fn->getIdentifier()) {
-            // For member calls, invalidate any non-const pointer or lvalue-reference argument.
+            // For member calls, invalidate any non-const pointer or lvalue-reference argument,
+            // including mutable pointers passed through an ellipsis.
             for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                 if (i < fn->getNumParams()) {
                     const QualType pt = fn->getParamDecl(i)->getType().getCanonicalType();
@@ -1289,6 +1300,12 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                     } else if (pt->isLValueReferenceType() &&
                                !pt.getNonReferenceType().isConstQualified()) {
                         invalidate_mutable_arg(call->getArg(i), /*is_ref=*/true, state,
+                                               enclosing_fn);
+                    }
+                } else {
+                    const QualType arg_t = call->getArg(i)->getType().getCanonicalType();
+                    if (is_non_const_pointee_ptr(arg_t)) {
+                        invalidate_mutable_arg(call->getArg(i), /*is_ref=*/false, state,
                                                enclosing_fn);
                     }
                 }
@@ -1326,19 +1343,35 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         }
 
         auto check_format_call = [&](unsigned fmt_idx, bool is_va_list) {
-            if (!diagnose || call->getNumArgs() <= fmt_idx) return;
+            if (call->getNumArgs() <= fmt_idx) return;
             const Expr* fmt_arg = call->getArg(fmt_idx);
             if (!is_string_literal_expr(fmt_arg)) {
-                report(fmt_arg->getSourceRange(),
-                       "non-literal format string passed to '" + name.str() + "'");
+                if (diagnose) {
+                    report(fmt_arg->getSourceRange(),
+                           "non-literal format string passed to '" + name.str() + "'");
+                }
+                if (!is_va_list) {
+                    for (unsigned i = fmt_idx + 1; i < call->getNumArgs(); ++i) {
+                        const QualType arg_t = call->getArg(i)->getType().getCanonicalType();
+                        if (is_non_const_pointee_ptr(arg_t)) {
+                            invalidate_mutable_arg(call->getArg(i), /*is_ref=*/false, state,
+                                                   enclosing_fn);
+                        }
+                    }
+                }
                 return;
             }
             if (is_va_list) return;
             std::vector<const StringLiteral*> lits;
             collect_format_string_literals(fmt_arg, lits);
             std::set<std::tuple<unsigned, bool, unsigned>> checked_specs;
+            std::set<unsigned> all_n_args;
             for (const StringLiteral* lit : lits) {
-                for (const PercentSSpec& spec : parse_percent_s_specs(lit->getString())) {
+                std::vector<unsigned> n_args;
+                const auto specs = parse_percent_s_specs(lit->getString(), &n_args);
+                all_n_args.insert(n_args.begin(), n_args.end());
+                if (!diagnose) continue;
+                for (const PercentSSpec& spec : specs) {
                     const unsigned arg_pos = fmt_idx + 1 + spec.str_arg_idx;
                     const unsigned prec_pos =
                         spec.has_dynamic_precision ? (fmt_idx + 1 + spec.prec_arg_idx) : 0u;
@@ -1365,6 +1398,13 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                                        "SAFECPP_NUL_TERMINATED");
                         }
                     }
+                }
+            }
+            for (unsigned n_idx : all_n_args) {
+                const unsigned arg_pos = fmt_idx + 1 + n_idx;
+                if (arg_pos < call->getNumArgs()) {
+                    invalidate_mutable_arg(call->getArg(arg_pos), /*is_ref=*/false, state,
+                                           enclosing_fn);
                 }
             }
         };
@@ -1396,8 +1436,8 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                            "sizeof pointer passed as buffer capacity to '" + name.str() +
                                "'; pass the buffer length instead");
                 }
-                check_format_call(snprintf_fmt_idx, is_vsnprintf);
             }
+            check_format_call(snprintf_fmt_idx, is_vsnprintf);
             // snprintf NUL-terminates direct unadjusted destination buffer only when n is statically > 0.
             uint64_t nval = 0;
             if (eval_u64(call->getArg(1), nval) && nval > 0) {
@@ -1636,17 +1676,25 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         }
 
         // 6. Any other function taking a mutable pointer or lvalue-reference argument
-        //    may overwrite aliased local char arrays or local pointer/integer slots
-        //    unless annotated SAFECPP_NUL_TERMINATED on that parameter.
-        for (unsigned i = 0; i < call->getNumArgs() && i < fn->getNumParams(); ++i) {
-            const ParmVarDecl* param = fn->getParamDecl(i);
-            const QualType pt = param->getType().getCanonicalType();
-            if (decl_has_annot_any_redecl(param, "safecpp.nul_terminated")) continue;
-            if (is_non_const_pointee_ptr(pt)) {
-                invalidate_mutable_arg(call->getArg(i), /*is_ref=*/false, state, enclosing_fn);
-            } else if (pt->isLValueReferenceType() &&
-                       !pt.getNonReferenceType().isConstQualified()) {
-                invalidate_mutable_arg(call->getArg(i), /*is_ref=*/true, state, enclosing_fn);
+        //    (including mutable pointers passed through an ellipsis) may overwrite aliased
+        //    local char arrays or local pointer/integer slots unless annotated
+        //    SAFECPP_NUL_TERMINATED on that parameter.
+        for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+            if (i < fn->getNumParams()) {
+                const ParmVarDecl* param = fn->getParamDecl(i);
+                const QualType pt = param->getType().getCanonicalType();
+                if (decl_has_annot_any_redecl(param, "safecpp.nul_terminated")) continue;
+                if (is_non_const_pointee_ptr(pt)) {
+                    invalidate_mutable_arg(call->getArg(i), /*is_ref=*/false, state, enclosing_fn);
+                } else if (pt->isLValueReferenceType() &&
+                           !pt.getNonReferenceType().isConstQualified()) {
+                    invalidate_mutable_arg(call->getArg(i), /*is_ref=*/true, state, enclosing_fn);
+                }
+            } else {
+                const QualType arg_t = call->getArg(i)->getType().getCanonicalType();
+                if (is_non_const_pointee_ptr(arg_t)) {
+                    invalidate_mutable_arg(call->getArg(i), /*is_ref=*/false, state, enclosing_fn);
+                }
             }
         }
     }

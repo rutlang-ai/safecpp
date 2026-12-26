@@ -698,4 +698,65 @@ size_t bad_adjusted_offset_proven_nul() {
     return a + b;
 }
 
+// --- 10. Narrowing signed casts of unsigned ints, variadic output args, and %n invalidation ---
+
+void bad_and_good_unsigned_cast_nonnegative(unsigned char u8_len, unsigned short u16_len,
+                                            std::string_view sv, const char* raw) {
+    // Positive: strictly wider signed destination preserves full unsigned range.
+    (void)printf("%.*s", static_cast<short>(u8_len), sv.data());
+    (void)printf("%.*s", static_cast<int>(u16_len), sv.data());
+
+    // Negative: narrowing or equal-width signed destination can become negative.
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to '%.*s' in 'printf' with precision not proven nonnegative}}
+    (void)printf("%.*s", static_cast<signed char>(u16_len), raw);
+    int n = static_cast<signed char>(u16_len);
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to '%.*s' in 'printf' with precision not proven nonnegative}}
+    (void)printf("%.*s", n, raw);
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to '%.*s' in 'printf' with precision not proven nonnegative}}
+    (void)printf("%.*s", static_cast<signed char>(u8_len), raw);
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to '%.*s' in 'printf' with precision not proven nonnegative}}
+    (void)printf("%.*s", static_cast<short>(u16_len), raw);
+}
+
+void variadic_sink(int tag, ...);
+
+size_t bad_scanf_variadic_overwrite() {
+    char buf[4] = "abc";
+    (void)scanf("%4c", buf);
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_variadic_pointer_and_int_escape(const char* raw) {
+    const char* p = "ok";
+    variadic_sink(1, &p);
+    // expected-warning@+1 {{[cstring] buffer 'p' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t a = strlen(p);
+    int n = 4;
+    variadic_sink(1, &n);
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to '%.*s' in 'printf' with precision not proven nonnegative}}
+    (void)printf("%.*s", n, raw);
+    return a;
+}
+
+void bad_percent_n_invalidates_nonneg_int(const char* raw) {
+    int n = 4;
+    (void)printf("hi%n", &n);
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to '%.*s' in 'printf' with precision not proven nonnegative}}
+    (void)printf("%.*s", n, raw);
+}
+
+size_t good_printf_does_not_invalidate_char_array() {
+    char buf[8] = "ok";
+    (void)printf("%s", buf);
+    return strlen(buf);
+}
+
+void good_percent_s_before_percent_n_same_call(std::string_view sv, const char* raw) {
+    int n = 4;
+    (void)printf("%.*s%n", n, sv.data(), &n);  // clean: n read by value before %n writes &n
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to '%.*s' in 'printf' with precision not proven nonnegative}}
+    (void)printf("%.*s", n, raw);  // warns: n was invalidated by %n above
+}
+
 }  // namespace cstring_cases

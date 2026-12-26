@@ -120,19 +120,48 @@ private def diagnoseFailure (slotId : Nat) (initial : ObservedState)
 
 def main (args : List String) : IO UInt32 := do
   if args.isEmpty then
-    IO.eprintln "usage: async_ownership_trace_check <trace.tsv>..."
+    IO.eprintln "usage: async_ownership_trace_check [--self-check-bfs] <trace.tsv>..."
     return 2
-  for path in args do
-    let content ← IO.FS.readFile path
-    match parseTraceFile content with
-    | .error err =>
-        IO.eprintln s!"FAIL {path}: parse error: {err}"
-        return 1
-    | .ok (slotId, initial, steps) =>
-        if validateTrace slotId initial steps then
-          IO.println s!"PASS {path}: {steps.length} steps verified (slot_id={slotId})"
-        else
-          let detail := diagnoseFailure slotId initial steps
-          IO.eprintln s!"FAIL {path}: {detail}"
+  for arg in args do
+    if arg == "--self-check-bfs" then
+      match bfsCheckSafety safeConfig 1 3 2 5000 with
+      | .counterexample cex =>
+          IO.eprintln s!"FAIL bfs(safe): unexpected counterexample {repr cex}"
           return 1
+      | .fuelExhausted n =>
+          IO.eprintln s!"FAIL bfs(safe): fuel exhausted after {n} states"
+          return 1
+      | .exhausted n =>
+          IO.println s!"PASS bfs(safe): 0 violations across {n} explored states (MaxGen=3, MaxUsers=2)"
+      match bfsCheckSafety { allowPrematureRecycle := true } 1 2 1 1000 with
+      | .counterexample cex =>
+          IO.println s!"PASS bfs(fault_premature_recycle): counterexample found in {cex.length} steps: {repr cex}"
+      | .exhausted n =>
+          IO.eprintln s!"FAIL bfs(fault_premature_recycle): exhausted {n} states without finding expected counterexample"
+          return 1
+      | .fuelExhausted n =>
+          IO.eprintln s!"FAIL bfs(fault_premature_recycle): fuel exhausted after {n} states"
+          return 1
+      match bfsCheckSafety { allowCancelImmediateRecycle := true } 1 2 1 1000 with
+      | .counterexample cex =>
+          IO.println s!"PASS bfs(fault_cancel_immediate_recycle): counterexample found in {cex.length} steps: {repr cex}"
+      | .exhausted n =>
+          IO.eprintln s!"FAIL bfs(fault_cancel_immediate_recycle): exhausted {n} states without finding expected counterexample"
+          return 1
+      | .fuelExhausted n =>
+          IO.eprintln s!"FAIL bfs(fault_cancel_immediate_recycle): fuel exhausted after {n} states"
+          return 1
+    else
+      let content ← IO.FS.readFile arg
+      match parseTraceFile content with
+      | .error err =>
+          IO.eprintln s!"FAIL {arg}: parse error: {err}"
+          return 1
+      | .ok (slotId, initial, steps) =>
+          if validateTrace slotId initial steps then
+            IO.println s!"PASS {arg}: {steps.length} steps verified (slot_id={slotId})"
+          else
+            let detail := diagnoseFailure slotId initial steps
+            IO.eprintln s!"FAIL {arg}: {detail}"
+            return 1
   return 0

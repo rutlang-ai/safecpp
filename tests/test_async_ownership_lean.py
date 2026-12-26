@@ -41,6 +41,8 @@ REQUIRED_THEOREMS = (
     "fault_premature_recycle_breaks_safety",
     "fault_cancel_immediate_recycle_breaks_safety",
     "validateTrace_sound",
+    "fair_behavior_settles",
+    "fair_closing_eventually_quiescent",
 )
 
 ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
@@ -143,6 +145,8 @@ class AsyncOwnershipLeanTests(unittest.TestCase):
                 "#print axioms SafeCpp.AsyncOwnership.fault_premature_recycle_breaks_safety",
                 "#print axioms SafeCpp.AsyncOwnership.fault_cancel_immediate_recycle_breaks_safety",
                 "#print axioms SafeCpp.AsyncOwnership.validateTrace_sound",
+                "#print axioms SafeCpp.AsyncOwnership.fair_behavior_settles",
+                "#print axioms SafeCpp.AsyncOwnership.fair_closing_eventually_quiescent",
             ]) + "\n"
             ax_res = subprocess.run(
                 [str(lake), "env", "lean", "--stdin"],
@@ -162,6 +166,22 @@ class AsyncOwnershipLeanTests(unittest.TestCase):
 
             checker_exe = work_lean / ".lake" / "build" / "bin" / "async_ownership_trace_check"
             self.assertTrue(checker_exe.is_file(), f"Expected Lean trace checker executable at {checker_exe}")
+
+            # Run native Lean 4 bounded BFS counterexample self-check (zero JVM).
+            bfs_res = subprocess.run(
+                [str(checker_exe), "--self-check-bfs"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(
+                bfs_res.returncode,
+                0,
+                f"Lean BFS self-check failed:\n{bfs_res.stdout}\n{bfs_res.stderr}",
+            )
+            self.assertIn("PASS bfs(safe):", bfs_res.stdout)
+            self.assertIn("PASS bfs(fault_premature_recycle):", bfs_res.stdout)
+            self.assertIn("PASS bfs(fault_cancel_immediate_recycle):", bfs_res.stdout)
 
             # Validate real C++ traces if test_safecpp_async_ownership binary is provided.
             trace_bin = find_trace_binary()

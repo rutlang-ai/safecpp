@@ -1,0 +1,1920 @@
+// Strict null-pointer safety gate (Non-Null-by-Proof CFG dataflow analysis):
+// - Treats all unannotated raw pointers (parameters, struct fields, external
+//   return values, and nullable/smart pointers) as potentially null unless
+//   proven non-null on EVERY reaching CFG path.
+// - Accepts dereferences (*p, p->m, p[i], p->*pm, fp(...), &p->m, smart-ptr
+//   deref) and non-null sinks (SAFECPP_NONNULL / _Nonnull / __attribute__((nonnull)),
+//   returns_nonnull, standard C non-null library calls) only when the pointer is
+//   proven non-null via:
+//     * CFG null guards on all paths (if (!p) return/trap/throw, if (p) *p,
+//       p && *p, !p || *p, p ? *p : 0, while (p) { ... p = p->next; }, assert(p)),
+//     * intrinsically non-null sources (&x, array/fn decay, string literal, this,
+//       throwing new, safecpp::non_null<T*>::get(), c_string_view::c_str(),
+//       bounded_cstring_writer::c_str(), std::basic_string::c_str()/data(),
+//       non-empty std::array::data(), std::make_unique/make_shared, stdin/out/err),
+//     * explicit SAFECPP_NONNULL / SAFECPP_NUL_TERMINATED / _Nonnull /
+//       __attribute__((nonnull)) / __attribute__((returns_nonnull)) contracts.
+// - Soundly invalidates proven non-nullness on reassignments, address escapes
+//   (&p), indirect writes (*pp = ...), non-const reference aliases, ref-captured
+//   closure invocations, non-const method calls on bases, std::move / reset /
+//   release on smart pointers, and dynamic_cast<T*>.
+class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
+    ASTContext& context;
+    std::string checkout;
+    std::set<std::pair<unsigned, std::string>> reported;
+
+    struct PointerKey {
+        // nullptr root represents `this` inside a member function; otherwise a local VarDecl.
+        const VarDecl* root = nullptr;
+        llvm::SmallVector<const FieldDecl*, 4> fields;
+
+        bool operator<(const PointerKey& o) const {
+            if (root != o.root) return root < o.root;
+            if (fields.size() != o.fields.size()) return fields.size() < o.fields.size();
+            for (size_t i = 0; i < fields.size(); ++i) {
+                if (fields[i] != o.fields[i]) return fields[i] < o.fields[i];
+            }
+            return false;
+        }
+
+        bool operator==(const PointerKey& o) const {
+            return root == o.root && fields == o.fields;
+        }
+
+        bool has_prefix(const PointerKey& prefix) const {
+            if (root != prefix.root || fields.size() < prefix.fields.size()) return false;
+            for (size_t i = 0; i < prefix.fields.size(); ++i) {
+                if (fields[i] != prefix.fields[i]) return false;
+            }
+            return true;
+        }
+
+        std::string describe() const {
+            std::string s = root ? root->getNameAsString() : "this";
+            for (const FieldDecl* f : fields) {
+                s += ".";
+                s += f ? f->getNameAsString() : "?";
+            }
+            return s;
+        }
+    };
+
+    enum class NullStatus {
+        ProvenNonNull,
+        ProvenNull,
+        MayBeNull,
+        Unchecked,
+    };
+
+    struct FlowState {
+        // MUST-sets (intersected at CFG joins).
+        std::set<PointerKey> proven_nonnull;
+        std::set<PointerKey> proven_null;
+        std::map<const VarDecl*, PointerKey> ref_aliases;
+        // MAY-sets (unioned at CFG joins).
+        std::set<PointerKey> may_be_null;
+        std::map<const VarDecl*, std::set<PointerKey>> ptr_slot_aliases;
+        std::set<PointerKey> escaped_keys;
+        std::map<const VarDecl*, std::set<PointerKey>> lambda_ref_captures;
+
+        bool operator==(const FlowState& o) const {
+            return proven_nonnull == o.proven_nonnull && proven_null == o.proven_null &&
+                   ref_aliases == o.ref_aliases && may_be_null == o.may_be_null &&
+                   ptr_slot_aliases == o.ptr_slot_aliases && escaped_keys == o.escaped_keys &&
+                   lambda_ref_captures == o.lambda_ref_captures;
+        }
+    };
+
+    bool in_scope(SourceLocation loc) const {
+        const auto& source = context.getSourceManager();
+        loc = source.getExpansionLoc(loc);
+        if (loc.isInvalid() || source.isInSystemHeader(loc)) return false;
+        const auto file = source.getFileEntryRefForID(source.getFileID(loc));
+        if (!file) return false;
+        const llvm::StringRef name = file->getName();
+        const llvm::StringRef real = file->getFileEntry().tryGetRealPathName();
+        // Narrow TCB for reviewed safecpp freestanding headers included via -I.
+        auto is_safecpp_tcb_header = [](llvm::StringRef p) {
+            return p.contains("/include/safecpp/") && p.ends_with(".h");
+        };
+        if (is_safecpp_tcb_header(name) || is_safecpp_tcb_header(real)) return false;
+        if (checkout.empty()) return true;
+        auto runtime = [&](llvm::StringRef path) {
+            return path.consume_front(checkout) && path.consume_front("/") &&
+                   (path.starts_with("src/runtime/") || path.starts_with("include/rut/runtime/"));
+        };
+        return runtime(name) || runtime(real);
+    }
+
+    void report(SourceRange range, const std::string& reason) {
+        const auto& sm = context.getSourceManager();
+        const SourceLocation loc = sm.getExpansionLoc(range.getBegin());
+        if (!in_scope(loc)) return;
+        if (!reported.emplace(loc.getRawEncoding(), reason).second) return;
+        warnings.report(context, loc, ("[null] " + reason).c_str(), sm.getExpansionRange(range));
+    }
+
+    static bool has_annot(const Decl* decl, llvm::StringRef key) {
+        if (!decl) return false;
+        for (const auto* attr : decl->specific_attrs<AnnotateAttr>()) {
+            if (attr->getAnnotation() == key) return true;
+        }
+        return false;
+    }
+
+    static bool decl_has_annot_any_redecl(const Decl* decl, llvm::StringRef key) {
+        if (!decl) return false;
+        for (const auto* r : decl->redecls()) {
+            if (has_annot(r, key)) return true;
+        }
+        return false;
+    }
+
+    static bool type_has_nonnull_qualifier(QualType qt) {
+        if (auto nk = qt->getNullability()) return *nk == NullabilityKind::NonNull;
+        return false;
+    }
+
+    static bool type_has_nullable_qualifier(QualType qt) {
+        if (auto nk = qt->getNullability()) return *nk == NullabilityKind::Nullable;
+        return false;
+    }
+
+    static bool is_smart_ptr_type(QualType qt) {
+        qt = qt.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        const auto* rec = qt->getAsCXXRecordDecl();
+        if (!rec || !rec->isInStdNamespace() || !rec->getIdentifier()) return false;
+        const llvm::StringRef n = rec->getName();
+        return n == "unique_ptr" || n == "shared_ptr";
+    }
+
+    static bool is_nullable_ptr_type(QualType qt) {
+        qt = qt.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        const auto* rec = qt->getAsCXXRecordDecl();
+        if (!rec || !rec->getIdentifier() || rec->getName() != "nullable_ptr") return false;
+        const auto* ns = dyn_cast_or_null<NamespaceDecl>(rec->getDeclContext());
+        return ns && ns->getName() == "safecpp";
+    }
+
+    static bool is_non_null_wrapper_type(QualType qt) {
+        qt = qt.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        const auto* rec = qt->getAsCXXRecordDecl();
+        if (!rec || !rec->getIdentifier() || rec->getName() != "non_null") return false;
+        const auto* ns = dyn_cast_or_null<NamespaceDecl>(rec->getDeclContext());
+        return ns && ns->getName() == "safecpp";
+    }
+
+    static bool is_trackable_ptr_type(QualType qt) {
+        qt = qt.getNonReferenceType();
+        return qt->isPointerType() || is_smart_ptr_type(qt) || is_nullable_ptr_type(qt);
+    }
+
+    static bool is_null_pointer_literal(ASTContext& ctx, const Expr* expr) {
+        if (!expr) return false;
+        expr = expr->IgnoreParens();
+        if (isa<CXXNullPtrLiteralExpr>(expr) || isa<GNUNullExpr>(expr)) return true;
+        if (const auto* imp = dyn_cast<ImplicitCastExpr>(expr)) {
+            if (imp->getCastKind() == CK_NullToPointer ||
+                imp->getCastKind() == CK_NullToMemberPointer)
+                return true;
+            return is_null_pointer_literal(ctx, imp->getSubExpr());
+        }
+        if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr)) {
+            const Expr* sub = cast->getSubExpr()->IgnoreParenImpCasts();
+            if (isa<CXXNullPtrLiteralExpr>(sub) || isa<GNUNullExpr>(sub)) return true;
+            if (sub->getType()->isIntegerType()) {
+                if (auto val = sub->getIntegerConstantExpr(ctx)) {
+                    if (val->isZero()) return true;
+                }
+            }
+            if (cast->getCastKind() == CK_NullToPointer ||
+                cast->getCastKind() == CK_NullToMemberPointer)
+                return true;
+        }
+        if (const auto* mat = dyn_cast<MaterializeTemporaryExpr>(expr))
+            return is_null_pointer_literal(ctx, mat->getSubExpr());
+        if (const auto* bind = dyn_cast<CXXBindTemporaryExpr>(expr))
+            return is_null_pointer_literal(ctx, bind->getSubExpr());
+        return false;
+    }
+
+    static bool is_zero_int_constant(ASTContext& ctx, const Expr* expr) {
+        if (!expr || !expr->getType()->isIntegerType()) return false;
+        if (auto val = expr->getIntegerConstantExpr(ctx)) return val->isZero();
+        return false;
+    }
+
+    static bool is_std_stream_global(const ValueDecl* vd) {
+        const auto* var = dyn_cast_or_null<VarDecl>(vd);
+        if (!var || !var->getIdentifier()) return false;
+        const llvm::StringRef name = var->getName();
+        return (name == "stdin" || name == "stdout" || name == "stderr") &&
+               var->hasGlobalStorage();
+    }
+
+    static bool is_known_nullable_callee(const FunctionDecl* fn, std::string& label) {
+        if (!fn || !fn->getIdentifier()) return false;
+        const llvm::StringRef name = fn->getName();
+        if (decl_has_annot_any_redecl(fn, "safecpp.nullable") ||
+            type_has_nullable_qualifier(fn->getReturnType())) {
+            label = name.str();
+            return true;
+        }
+        static const llvm::StringRef kNullableFns[] = {
+            "malloc", "calloc", "realloc", "aligned_alloc", "valloc", "reallocarray",
+            "strchr", "strrchr", "strstr", "strpbrk", "memchr", "memrchr", "rawmemchr",
+            "getenv", "secure_getenv", "fopen", "fdopen", "freopen", "popen", "tmpfile",
+            "dlsym", "dlopen", "getcwd", "realpath", "fgets", "strdup", "strndup",
+            "get_if", "any_cast", "try_get", "try_access", "try_open",
+            "try_start_lifetime_as", "try_find",
+        };
+        for (llvm::StringRef k : kNullableFns) {
+            if (name == k) {
+                label = name.str();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool is_trusted_nonnull_callee(const CallExpr* call, const FunctionDecl* fn) {
+        if (!fn) return false;
+        if (decl_has_annot_any_redecl(fn, "safecpp.nonnull") ||
+            decl_has_annot_any_redecl(fn, "safecpp.nul_terminated") ||
+            fn->hasAttr<ReturnsNonNullAttr>() ||
+            type_has_nonnull_qualifier(fn->getReturnType())) {
+            return true;
+        }
+        if (const auto* md = dyn_cast<CXXMethodDecl>(fn)) {
+            const CXXRecordDecl* rec = md->getParent();
+            if (rec && rec->getIdentifier() && md->getIdentifier()) {
+                const llvm::StringRef rname = rec->getName();
+                const llvm::StringRef mname = md->getName();
+                const auto* ns = dyn_cast_or_null<NamespaceDecl>(rec->getDeclContext());
+                if (ns && ns->getName() == "safecpp") {
+                    if (rname == "non_null" && mname == "get") return true;
+                    if ((rname == "c_string_view" || rname == "bounded_cstring_writer") &&
+                        mname == "c_str")
+                        return true;
+                }
+                if (rec->isInStdNamespace()) {
+                    if (rname == "basic_string" && (mname == "c_str" || mname == "data"))
+                        return true;
+                    if (rname == "array" && mname == "data") {
+                        if (const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(rec)) {
+                            const auto& targs = cts->getTemplateArgs();
+                            if (targs.size() >= 2 &&
+                                targs[1].getKind() == TemplateArgument::Integral &&
+                                targs[1].getAsIntegral().getZExtValue() > 0) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (md->getOverloadedOperator() == OO_Arrow && rec && rec->getIdentifier()) {
+                const auto* ns = dyn_cast_or_null<NamespaceDecl>(rec->getDeclContext());
+                if (ns && ns->getName() == "safecpp" && rec->getName() == "non_null") return true;
+            }
+        }
+        if (fn->isInStdNamespace() && fn->getIdentifier()) {
+            const llvm::StringRef name = fn->getName();
+            if (name == "make_unique" || name == "make_shared" || name == "allocate_shared" ||
+                name == "make_unique_for_overwrite" || name == "make_shared_for_overwrite") {
+                return true;
+            }
+        }
+        if (call && call->getBuiltinCallee() == Builtin::BI__builtin_addressof) return true;
+        return false;
+    }
+
+    static const Expr* strip_trivial_wrappers(const Expr* e) {
+        while (e) {
+            e = e->IgnoreParens();
+            if (const auto* exp = dyn_cast<ExprWithCleanups>(e)) {
+                e = exp->getSubExpr();
+                continue;
+            }
+            if (const auto* mat = dyn_cast<MaterializeTemporaryExpr>(e)) {
+                e = mat->getSubExpr();
+                continue;
+            }
+            if (const auto* bind = dyn_cast<CXXBindTemporaryExpr>(e)) {
+                e = bind->getSubExpr();
+                continue;
+            }
+            if (const auto* imp = dyn_cast<ImplicitCastExpr>(e)) {
+                if (imp->getCastKind() == CK_LValueToRValue || imp->getCastKind() == CK_NoOp) {
+                    e = imp->getSubExpr();
+                    continue;
+                }
+            }
+            break;
+        }
+        return e;
+    }
+
+    static bool extract_pointer_key_raw(const Expr* expr, const FlowState& state, PointerKey& out) {
+        expr = strip_trivial_wrappers(expr);
+        if (!expr) return false;
+        if (const auto* mc = dyn_cast<CXXMemberCallExpr>(expr)) {
+            const CXXMethodDecl* md = mc->getMethodDecl();
+            const Expr* obj = mc->getImplicitObjectArgument();
+            if (obj) obj = obj->IgnoreParenImpCasts();
+            if (md && md->getIdentifier() && obj) {
+                const llvm::StringRef mname = md->getName();
+                if ((mname == "get" && is_smart_ptr_type(obj->getType())) ||
+                    (mname == "try_get" && is_nullable_ptr_type(obj->getType()))) {
+                    return extract_pointer_key_raw(obj, state, out);
+                }
+            }
+        }
+        if (const auto* dre = dyn_cast<DeclRefExpr>(expr)) {
+            const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+            if (!vd || !vd->isLocalVarDeclOrParm()) return false;
+            auto it = state.ref_aliases.find(vd);
+            if (it != state.ref_aliases.end()) {
+                out = it->second;
+                return true;
+            }
+            out.root = vd;
+            out.fields.clear();
+            return true;
+        }
+        if (const auto* me = dyn_cast<MemberExpr>(expr)) {
+            const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
+            if (!fd) return false;
+            const Expr* base = strip_trivial_wrappers(me->getBase());
+            if (!base) return false;
+            if (isa<CXXThisExpr>(base)) {
+                out.root = nullptr;
+                out.fields.clear();
+                out.fields.push_back(fd);
+                return true;
+            }
+            PointerKey base_key;
+            if (!extract_pointer_key_raw(base, state, base_key)) return false;
+            if (base_key.fields.size() >= 4) return false;
+            base_key.fields.push_back(fd);
+            out = std::move(base_key);
+            return true;
+        }
+        return false;
+    }
+
+    static bool is_decl_annotated_nonnull(const Decl* d, QualType qt) {
+        if (!d) return false;
+        if (decl_has_annot_any_redecl(d, "safecpp.nullable") || type_has_nullable_qualifier(qt))
+            return false;
+        return decl_has_annot_any_redecl(d, "safecpp.nonnull") ||
+               decl_has_annot_any_redecl(d, "safecpp.nul_terminated") ||
+               type_has_nonnull_qualifier(qt);
+    }
+
+    static bool is_decl_annotated_nullable(const Decl* d, QualType qt) {
+        if (!d) return false;
+        return decl_has_annot_any_redecl(d, "safecpp.nullable") || type_has_nullable_qualifier(qt);
+    }
+
+    static bool is_function_param_nonnull(const FunctionDecl* fn, unsigned param_idx) {
+        if (!fn || param_idx >= fn->getNumParams()) return false;
+        const ParmVarDecl* param = fn->getParamDecl(param_idx);
+        if (is_decl_annotated_nonnull(param, param->getType())) return true;
+        for (const auto* redecl : fn->redecls()) {
+            for (const auto* attr : redecl->specific_attrs<NonNullAttr>()) {
+                if (attr->args_size() == 0) {
+                    if (param->getType()->isPointerType()) return true;
+                } else if (attr->isNonNull(param_idx)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Standard C library functions where passing a null pointer is UB.
+    static bool is_c_nonnull_arg(ASTContext& ctx,
+                                 const CallExpr* call,
+                                 const FunctionDecl* fn,
+                                 unsigned arg_idx) {
+        if (!fn || !fn->getIdentifier()) return false;
+        // Skip user-defined non-C member methods with coinciding names.
+        if (isa<CXXMethodDecl>(fn)) return false;
+        const llvm::StringRef name = fn->getName();
+
+        // Explicit allowances for C/C++ APIs where null is well-defined.
+        if (name == "free" || name == "realloc") return false;
+
+        if (name == "strlen" || name == "strnlen" || name == "puts" || name == "strdup" ||
+            name == "strndup" || name == "atoi" || name == "atol" || name == "atoll" ||
+            name == "atof" || name == "fclose" || name == "getenv" || name == "printf" ||
+            name == "vprintf" || name == "__builtin_strlen") {
+            return arg_idx == 0;
+        }
+        if (name == "strtol" || name == "strtoul" || name == "strtoll" || name == "strtoull" ||
+            name == "strtod" || name == "strtof" || name == "strtold") {
+            // arg 0 (nptr) must be non-null; arg 1 (endptr) may be null.
+            return arg_idx == 0;
+        }
+        if (name == "strchr" || name == "strrchr" || name == "memchr" || name == "memset" ||
+            name == "__builtin_memset") {
+            return arg_idx == 0;
+        }
+        if (name == "strcmp" || name == "strncmp" || name == "strcasecmp" ||
+            name == "strncasecmp" || name == "strstr" || name == "strpbrk" || name == "strcpy" ||
+            name == "strncpy" || name == "strcat" || name == "strncat" || name == "stpcpy" ||
+            name == "strlcpy" || name == "strlcat" || name == "memcpy" || name == "memmove" ||
+            name == "memcmp" || name == "fputs" || name == "fprintf" || name == "vfprintf" ||
+            name == "sprintf" || name == "vsprintf" || name == "__builtin_memcpy" ||
+            name == "__builtin_memmove" || name == "__builtin_memcmp") {
+            return arg_idx == 0 || arg_idx == 1;
+        }
+        if (name == "snprintf" || name == "vsnprintf") {
+            if (arg_idx == 2) return true;
+            if (arg_idx == 0 && call && call->getNumArgs() >= 2) {
+                // snprintf(nullptr, 0, fmt, ...) is standard-conforming for length queries.
+                if (is_zero_int_constant(ctx, call->getArg(1))) return false;
+                return true;
+            }
+            return false;
+        }
+        if (name == "fread" || name == "fwrite") {
+            return arg_idx == 0 || arg_idx == 3;
+        }
+        if (name == "fgets") {
+            return arg_idx == 0 || arg_idx == 2;
+        }
+        return false;
+    }
+
+    static bool is_nothrow_new(const CXXNewExpr* ne) {
+        if (!ne) return false;
+        if (const FunctionDecl* op = ne->getOperatorNew()) {
+            if (const auto* fpt = op->getType()->getAs<FunctionProtoType>()) {
+                if (fpt->isNothrow()) return true;
+            }
+        }
+        for (const Expr* arg : ne->placement_arguments()) {
+            if (!arg) continue;
+            const QualType t = arg->getType().getNonReferenceType().getCanonicalType();
+            if (const auto* rec = t->getAsCXXRecordDecl()) {
+                if (rec->getIdentifier() && rec->getName() == "nothrow_t") return true;
+            }
+        }
+        return false;
+    }
+
+    static bool merge_state_into(FlowState& dst, const FlowState& incoming, bool first) {
+        if (first) {
+            dst = incoming;
+            return true;
+        }
+        bool changed = false;
+
+        // Intersect MUST-sets.
+        for (auto it = dst.proven_nonnull.begin(); it != dst.proven_nonnull.end();) {
+            if (incoming.proven_nonnull.count(*it) == 0) {
+                it = dst.proven_nonnull.erase(it);
+                changed = true;
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = dst.proven_null.begin(); it != dst.proven_null.end();) {
+            if (incoming.proven_null.count(*it) == 0) {
+                it = dst.proven_null.erase(it);
+                changed = true;
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = dst.ref_aliases.begin(); it != dst.ref_aliases.end();) {
+            auto inc = incoming.ref_aliases.find(it->first);
+            if (inc == incoming.ref_aliases.end() || !(inc->second == it->second)) {
+                it = dst.ref_aliases.erase(it);
+                changed = true;
+            } else {
+                ++it;
+            }
+        }
+
+        // Union MAY-sets.
+        for (const auto& k : incoming.may_be_null) {
+            if (dst.may_be_null.insert(k).second) changed = true;
+        }
+        for (const auto& k : incoming.escaped_keys) {
+            if (dst.escaped_keys.insert(k).second) changed = true;
+        }
+        for (const auto& kv : incoming.ptr_slot_aliases) {
+            auto& target = dst.ptr_slot_aliases[kv.first];
+            for (const auto& k : kv.second) {
+                if (target.insert(k).second) changed = true;
+            }
+        }
+        for (const auto& kv : incoming.lambda_ref_captures) {
+            auto& target = dst.lambda_ref_captures[kv.first];
+            for (const auto& k : kv.second) {
+                if (target.insert(k).second) changed = true;
+            }
+        }
+        return changed;
+    }
+
+    static void invalidate_key_and_descendants(FlowState& state,
+                                               const PointerKey& prefix,
+                                               bool mark_may_be_null) {
+        for (auto it = state.proven_nonnull.begin(); it != state.proven_nonnull.end();) {
+            if (it->has_prefix(prefix))
+                it = state.proven_nonnull.erase(it);
+            else
+                ++it;
+        }
+        for (auto it = state.proven_null.begin(); it != state.proven_null.end();) {
+            if (it->has_prefix(prefix))
+                it = state.proven_null.erase(it);
+            else
+                ++it;
+        }
+        if (mark_may_be_null) state.may_be_null.insert(prefix);
+    }
+
+    static void invalidate_strict_descendants(FlowState& state,
+                                              const PointerKey& prefix,
+                                              bool mark_may_be_null) {
+        for (auto it = state.proven_nonnull.begin(); it != state.proven_nonnull.end();) {
+            if (it->has_prefix(prefix) && it->fields.size() > prefix.fields.size()) {
+                if (mark_may_be_null) state.may_be_null.insert(*it);
+                it = state.proven_nonnull.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = state.proven_null.begin(); it != state.proven_null.end();) {
+            if (it->has_prefix(prefix) && it->fields.size() > prefix.fields.size())
+                it = state.proven_null.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    static void set_key_status(FlowState& state, const PointerKey& key, NullStatus st) {
+        invalidate_key_and_descendants(state, key, false);
+        switch (st) {
+            case NullStatus::ProvenNonNull:
+                state.proven_nonnull.insert(key);
+                break;
+            case NullStatus::ProvenNull:
+                state.proven_null.insert(key);
+                state.may_be_null.insert(key);
+                break;
+            case NullStatus::MayBeNull:
+                state.may_be_null.insert(key);
+                break;
+            case NullStatus::Unchecked:
+                break;
+        }
+    }
+
+    static bool is_addrof_base_deref(const Expr* sub, const Expr*& deref_base) {
+        sub = sub->IgnoreParens();
+        if (const auto* uo = dyn_cast<UnaryOperator>(sub); uo && uo->getOpcode() == UO_Deref) {
+            deref_base = uo->getSubExpr();
+            return true;
+        }
+        if (const auto* me = dyn_cast<MemberExpr>(sub); me && me->isArrow()) {
+            deref_base = me->getBase();
+            return true;
+        }
+        if (const auto* arr = dyn_cast<ArraySubscriptExpr>(sub)) {
+            const Expr* base = arr->getBase()->IgnoreParenImpCasts();
+            if (base->getType()->isPointerType()) {
+                deref_base = arr->getBase();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    NullStatus classify_expr(const Expr* expr,
+                             const FlowState& state,
+                             std::string* origin_out = nullptr) const {
+        if (!expr) return NullStatus::Unchecked;
+        if (is_null_pointer_literal(context, expr)) {
+            if (origin_out) *origin_out = "nullptr";
+            return NullStatus::ProvenNull;
+        }
+        expr = strip_trivial_wrappers(expr);
+        if (!expr) return NullStatus::Unchecked;
+
+        if (is_non_null_wrapper_type(expr->getType())) return NullStatus::ProvenNonNull;
+        if (isa<CXXThisExpr>(expr) || isa<StringLiteral>(expr) || isa<ObjCStringLiteral>(expr) ||
+            isa<PredefinedExpr>(expr)) {
+            return NullStatus::ProvenNonNull;
+        }
+
+        // Address-of: &x is non-null unless taking address through an unchecked dereference.
+        if (const auto* uo = dyn_cast<UnaryOperator>(expr)) {
+            if (uo->getOpcode() == UO_AddrOf) {
+                const Expr* deref_base = nullptr;
+                if (is_addrof_base_deref(uo->getSubExpr(), deref_base)) {
+                    return classify_expr(deref_base, state, origin_out);
+                }
+                return NullStatus::ProvenNonNull;
+            }
+            if (uo->getOpcode() == UO_PreInc || uo->getOpcode() == UO_PostInc ||
+                uo->getOpcode() == UO_PreDec || uo->getOpcode() == UO_PostDec) {
+                return classify_expr(uo->getSubExpr(), state, origin_out);
+            }
+        }
+
+        // dynamic_cast<T*> can always return nullptr even for non-null input.
+        if (isa<CXXDynamicCastExpr>(expr)) {
+            if (origin_out) *origin_out = "dynamic_cast";
+            return NullStatus::MayBeNull;
+        }
+
+        // Casts (array/function decay, derived-to-base, qualification, reinterpret/static/c-style).
+        if (const auto* imp = dyn_cast<ImplicitCastExpr>(expr)) {
+            const CastKind ck = imp->getCastKind();
+            if (ck == CK_NullToPointer || ck == CK_NullToMemberPointer) {
+                if (origin_out) *origin_out = "nullptr";
+                return NullStatus::ProvenNull;
+            }
+            if (ck == CK_FunctionToPointerDecay) return NullStatus::ProvenNonNull;
+            if (ck == CK_ArrayToPointerDecay) {
+                const Expr* sub = imp->getSubExpr()->IgnoreParens();
+                if (const auto* me = dyn_cast<MemberExpr>(sub); me && me->isArrow()) {
+                    return classify_expr(me->getBase(), state, origin_out);
+                }
+                return NullStatus::ProvenNonNull;
+            }
+            if (ck == CK_BitCast || ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase ||
+                ck == CK_BaseToDerived || ck == CK_CPointerToObjCPointerCast ||
+                ck == CK_AnyPointerToBlockPointerCast || ck == CK_NoOp || ck == CK_LValueToRValue) {
+                return classify_expr(imp->getSubExpr(), state, origin_out);
+            }
+        }
+        if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr)) {
+            if (cast->getType()->isPointerType()) {
+                return classify_expr(cast->getSubExpr(), state, origin_out);
+            }
+        }
+
+        // new T (non-nothrow) vs new (std::nothrow) T.
+        if (const auto* ne = dyn_cast<CXXNewExpr>(expr)) {
+            if (is_nothrow_new(ne)) {
+                if (origin_out) *origin_out = "nothrow new";
+                return NullStatus::MayBeNull;
+            }
+            return NullStatus::ProvenNonNull;
+        }
+
+        // Pointer arithmetic p + n / p - n preserves non-nullness of p.
+        if (const auto* bo = dyn_cast<BinaryOperator>(expr)) {
+            if (bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) {
+                if (bo->getLHS()->getType()->isPointerType())
+                    return classify_expr(bo->getLHS(), state, origin_out);
+                if (bo->getRHS()->getType()->isPointerType())
+                    return classify_expr(bo->getRHS(), state, origin_out);
+            }
+            if (bo->isAssignmentOp()) return classify_expr(bo->getRHS(), state, origin_out);
+            if (bo->getOpcode() == BO_Comma) return classify_expr(bo->getRHS(), state, origin_out);
+        }
+
+        // Conditional operator cond ? t : f with condition refinement.
+        if (const auto* co = dyn_cast<ConditionalOperator>(expr)) {
+            FlowState t_state = state;
+            FlowState f_state = state;
+            bool t_feas = true;
+            bool f_feas = true;
+            refine_condition(co->getCond(), true, t_state, t_feas);
+            refine_condition(co->getCond(), false, f_state, f_feas);
+            std::string t_orig;
+            std::string f_orig;
+            NullStatus ts = t_feas ? classify_expr(co->getTrueExpr(), t_state, &t_orig)
+                                   : NullStatus::ProvenNonNull;
+            NullStatus fs = f_feas ? classify_expr(co->getFalseExpr(), f_state, &f_orig)
+                                   : NullStatus::ProvenNonNull;
+            if (!t_feas && f_feas) {
+                if (origin_out) *origin_out = f_orig;
+                return fs;
+            }
+            if (t_feas && !f_feas) {
+                if (origin_out) *origin_out = t_orig;
+                return ts;
+            }
+            if (ts == NullStatus::ProvenNonNull && fs == NullStatus::ProvenNonNull)
+                return NullStatus::ProvenNonNull;
+            if (ts == NullStatus::ProvenNull && fs == NullStatus::ProvenNull)
+                return NullStatus::ProvenNull;
+            if (ts == NullStatus::ProvenNull || fs == NullStatus::ProvenNull ||
+                ts == NullStatus::MayBeNull || fs == NullStatus::MayBeNull) {
+                if (origin_out) *origin_out = !t_orig.empty() ? t_orig : f_orig;
+                return NullStatus::MayBeNull;
+            }
+            return NullStatus::Unchecked;
+        }
+
+        // Smart-pointer / nullable_ptr constructors.
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            if (is_smart_ptr_type(ctor->getType()) || is_nullable_ptr_type(ctor->getType())) {
+                if (ctor->getNumArgs() == 0) return NullStatus::ProvenNull;
+                const Expr* a0 = ctor->getArg(0);
+                if (isa<CXXDefaultArgExpr>(a0)) return NullStatus::ProvenNull;
+                return classify_expr(a0, state, origin_out);
+            }
+        }
+
+        // Calls (functions, methods, overloaded operators).
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (callee && is_trusted_nonnull_callee(call, callee)) {
+                return NullStatus::ProvenNonNull;
+            }
+            // unique_ptr::get() / shared_ptr::get() / nullable_ptr::try_get() track receiver state.
+            if (const auto* mc = dyn_cast<CXXMemberCallExpr>(call)) {
+                PointerKey key;
+                if (extract_pointer_key_raw(call, state, key)) {
+                    if (state.proven_nonnull.count(key) != 0) return NullStatus::ProvenNonNull;
+                    if (state.proven_null.count(key) != 0) return NullStatus::ProvenNull;
+                    if (state.may_be_null.count(key) != 0) {
+                        std::string nullable_name;
+                        if (callee && is_known_nullable_callee(callee, nullable_name) && origin_out)
+                            *origin_out = nullable_name;
+                        else if (origin_out)
+                            *origin_out = key.describe();
+                        return NullStatus::MayBeNull;
+                    }
+                }
+            }
+            std::string nullable_name;
+            if (callee && is_known_nullable_callee(callee, nullable_name)) {
+                if (origin_out) *origin_out = nullable_name;
+                return NullStatus::MayBeNull;
+            }
+            if (type_has_nonnull_qualifier(call->getType())) return NullStatus::ProvenNonNull;
+            if (type_has_nullable_qualifier(call->getType())) return NullStatus::MayBeNull;
+            return NullStatus::Unchecked;
+        }
+
+        // Local variable / member path lookup in FlowState.
+        PointerKey key;
+        if (extract_pointer_key_raw(expr, state, key)) {
+            if (state.proven_nonnull.count(key) != 0) return NullStatus::ProvenNonNull;
+            if (state.proven_null.count(key) != 0) return NullStatus::ProvenNull;
+            // Annotated member field (SAFECPP_NONNULL / _Nonnull) is trusted non-null unless
+            // explicitly overwritten with null locally.
+            if (!key.fields.empty()) {
+                const FieldDecl* leaf = key.fields.back();
+                if (is_decl_annotated_nonnull(leaf, leaf->getType()) &&
+                    state.may_be_null.count(key) == 0) {
+                    return NullStatus::ProvenNonNull;
+                }
+                if (is_decl_annotated_nullable(leaf, leaf->getType())) {
+                    if (origin_out) *origin_out = key.describe();
+                    return NullStatus::MayBeNull;
+                }
+            }
+            if (state.may_be_null.count(key) != 0) return NullStatus::MayBeNull;
+            if (key.root && key.fields.empty() &&
+                is_decl_annotated_nullable(key.root, key.root->getType())) {
+                if (origin_out) *origin_out = key.describe();
+                return NullStatus::MayBeNull;
+            }
+            return NullStatus::Unchecked;
+        }
+
+        // Non-local variable / global / static field.
+        if (const auto* dre = dyn_cast<DeclRefExpr>(expr)) {
+            const ValueDecl* vd = dre->getDecl();
+            if (is_std_stream_global(vd)) return NullStatus::ProvenNonNull;
+            if (is_decl_annotated_nonnull(vd, vd->getType())) return NullStatus::ProvenNonNull;
+            if (is_decl_annotated_nullable(vd, vd->getType())) {
+                if (origin_out) *origin_out = vd->getNameAsString();
+                return NullStatus::MayBeNull;
+            }
+        }
+        if (const auto* me = dyn_cast<MemberExpr>(expr)) {
+            if (const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl())) {
+                if (is_decl_annotated_nonnull(fd, fd->getType())) return NullStatus::ProvenNonNull;
+                if (is_decl_annotated_nullable(fd, fd->getType())) {
+                    if (origin_out) *origin_out = fd->getNameAsString();
+                    return NullStatus::MayBeNull;
+                }
+            }
+        }
+
+        return NullStatus::Unchecked;
+    }
+
+    // Refine FlowState according to a branch condition `cond == branch_val`.
+    void refine_condition(const Expr* cond,
+                          bool branch_val,
+                          FlowState& state,
+                          bool& feasible) const {
+        if (!cond || !feasible) return;
+        cond = cond->IgnoreParens();
+
+        // Unwrap __builtin_expect(x, expected).
+        if (const auto* call = dyn_cast<CallExpr>(cond)) {
+            if (call->getBuiltinCallee() == Builtin::BI__builtin_expect &&
+                call->getNumArgs() >= 1) {
+                refine_condition(call->getArg(0), branch_val, state, feasible);
+                return;
+            }
+            // nullable_ptr::is_null() / has_value()
+            if (const auto* mc = dyn_cast<CXXMemberCallExpr>(call)) {
+                const CXXMethodDecl* md = mc->getMethodDecl();
+                const Expr* obj = mc->getImplicitObjectArgument();
+                if (md && md->getIdentifier() && obj && is_nullable_ptr_type(obj->getType())) {
+                    PointerKey key;
+                    if (extract_pointer_key_raw(obj, state, key)) {
+                        if (md->getName() == "is_null") {
+                            apply_key_refinement(key, !branch_val, state, feasible);
+                            return;
+                        }
+                        if (md->getName() == "has_value") {
+                            apply_key_refinement(key, branch_val, state, feasible);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Unwrap casts to bool (PointerToBoolean, UserDefinedConversion for operator bool, etc.).
+        if (const auto* imp = dyn_cast<ImplicitCastExpr>(cond)) {
+            const CastKind ck = imp->getCastKind();
+            if (ck == CK_LValueToRValue || ck == CK_NoOp || ck == CK_PointerToBoolean ||
+                ck == CK_MemberPointerToBoolean || ck == CK_IntegralToBoolean ||
+                ck == CK_UserDefinedConversion) {
+                refine_condition(imp->getSubExpr(), branch_val, state, feasible);
+                return;
+            }
+        }
+        if (const auto* cast = dyn_cast<ExplicitCastExpr>(cond)) {
+            if (cast->getType()->isBooleanType()) {
+                refine_condition(cast->getSubExpr(), branch_val, state, feasible);
+                return;
+            }
+        }
+        if (const auto* conv = dyn_cast<CXXMemberCallExpr>(cond)) {
+            if (const auto* cd = dyn_cast_or_null<CXXConversionDecl>(conv->getMethodDecl())) {
+                if (cd->getConversionType()->isBooleanType()) {
+                    const Expr* obj = conv->getImplicitObjectArgument();
+                    if (obj) obj = obj->IgnoreParenImpCasts();
+                    if (obj && (is_smart_ptr_type(obj->getType()) ||
+                                is_nullable_ptr_type(obj->getType()))) {
+                        PointerKey key;
+                        if (extract_pointer_key_raw(obj, state, key)) {
+                            apply_key_refinement(key, branch_val, state, feasible);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if (const auto* ewc = dyn_cast<ExprWithCleanups>(cond)) {
+            refine_condition(ewc->getSubExpr(), branch_val, state, feasible);
+            return;
+        }
+
+        // Logical NOT: !sub.
+        if (const auto* uo = dyn_cast<UnaryOperator>(cond); uo && uo->getOpcode() == UO_LNot) {
+            refine_condition(uo->getSubExpr(), !branch_val, state, feasible);
+            return;
+        }
+
+        // Logical AND / OR.
+        if (const auto* bo = dyn_cast<BinaryOperator>(cond)) {
+            if (bo->getOpcode() == BO_LAnd) {
+                if (branch_val) {
+                    refine_condition(bo->getLHS(), true, state, feasible);
+                    refine_condition(bo->getRHS(), true, state, feasible);
+                }
+                return;
+            }
+            if (bo->getOpcode() == BO_LOr) {
+                if (!branch_val) {
+                    refine_condition(bo->getLHS(), false, state, feasible);
+                    refine_condition(bo->getRHS(), false, state, feasible);
+                }
+                return;
+            }
+            if (bo->getOpcode() == BO_EQ || bo->getOpcode() == BO_NE) {
+                const bool is_ne = bo->getOpcode() == BO_NE;
+                const Expr* lhs = bo->getLHS();
+                const Expr* rhs = bo->getRHS();
+                const Expr* ptr_side = nullptr;
+                if (is_null_pointer_literal(context, rhs)) {
+                    ptr_side = lhs;
+                } else if (is_null_pointer_literal(context, lhs)) {
+                    ptr_side = rhs;
+                }
+                if (ptr_side) {
+                    // Handle `(p = expr) != nullptr`.
+                    const Expr* peeled = strip_trivial_wrappers(ptr_side);
+                    if (const auto* assign = dyn_cast_or_null<BinaryOperator>(peeled);
+                        assign && assign->getOpcode() == BO_Assign) {
+                        ptr_side = assign->getLHS();
+                    }
+                    PointerKey key;
+                    if (extract_pointer_key_raw(ptr_side, state, key)) {
+                        const bool is_nonnull = is_ne ? branch_val : !branch_val;
+                        apply_key_refinement(key, is_nonnull, state, feasible);
+                    }
+                    return;
+                }
+                // `p == q` where one side is proven non-null -> on true branch, other is non-null.
+                const bool eq_holds = is_ne ? !branch_val : branch_val;
+                if (eq_holds) {
+                    PointerKey lk, rk;
+                    const bool has_lk = extract_pointer_key_raw(lhs, state, lk);
+                    const bool has_rk = extract_pointer_key_raw(rhs, state, rk);
+                    if (has_lk && classify_expr(rhs, state) == NullStatus::ProvenNonNull) {
+                        apply_key_refinement(lk, true, state, feasible);
+                    } else if (has_rk && classify_expr(lhs, state) == NullStatus::ProvenNonNull) {
+                        apply_key_refinement(rk, true, state, feasible);
+                    }
+                }
+                return;
+            }
+            // Assignment used directly as condition: `if ((p = get()))`.
+            if (bo->getOpcode() == BO_Assign) {
+                PointerKey key;
+                if (extract_pointer_key_raw(bo->getLHS(), state, key)) {
+                    apply_key_refinement(key, branch_val, state, feasible);
+                }
+                return;
+            }
+        }
+
+        // Overloaded `unique_ptr == nullptr` / `unique_ptr != nullptr`.
+        if (const auto* opcall = dyn_cast<CXXOperatorCallExpr>(cond)) {
+            const OverloadedOperatorKind ok = opcall->getOperator();
+            if ((ok == OO_EqualEqual || ok == OO_ExclaimEqual) && opcall->getNumArgs() == 2) {
+                const bool is_ne = ok == OO_ExclaimEqual;
+                const Expr* lhs = opcall->getArg(0);
+                const Expr* rhs = opcall->getArg(1);
+                const Expr* ptr_side = nullptr;
+                if (is_null_pointer_literal(context, rhs))
+                    ptr_side = lhs;
+                else if (is_null_pointer_literal(context, lhs))
+                    ptr_side = rhs;
+                if (ptr_side) {
+                    PointerKey key;
+                    if (extract_pointer_key_raw(ptr_side, state, key)) {
+                        const bool is_nonnull = is_ne ? branch_val : !branch_val;
+                        apply_key_refinement(key, is_nonnull, state, feasible);
+                        return;
+                    }
+                }
+            }
+            if (ok == OO_Exclaim && opcall->getNumArgs() == 1) {
+                refine_condition(opcall->getArg(0), !branch_val, state, feasible);
+                return;
+            }
+        }
+
+        // Direct pointer / smart-pointer / nullable_ptr truthiness.
+        if (is_trackable_ptr_type(cond->getType())) {
+            PointerKey key;
+            if (extract_pointer_key_raw(cond, state, key)) {
+                apply_key_refinement(key, branch_val, state, feasible);
+            }
+        }
+    }
+
+    static void apply_key_refinement(const PointerKey& key,
+                                     bool is_nonnull,
+                                     FlowState& state,
+                                     bool& feasible) {
+        if (is_nonnull) {
+            if (state.proven_null.count(key) != 0) {
+                feasible = false;
+                return;
+            }
+            state.proven_nonnull.insert(key);
+            state.proven_null.erase(key);
+            // If `a->b` was evaluated to test non-nullness, every intermediate pointer prefix is
+            // also non-null on this path.
+            PointerKey prefix;
+            prefix.root = key.root;
+            if (prefix.root && prefix.root->getType().getNonReferenceType()->isPointerType()) {
+                state.proven_nonnull.insert(prefix);
+                state.proven_null.erase(prefix);
+            }
+            for (size_t i = 0; i + 1 < key.fields.size(); ++i) {
+                prefix.fields.push_back(key.fields[i]);
+                if (key.fields[i]->getType().getNonReferenceType()->isPointerType()) {
+                    state.proven_nonnull.insert(prefix);
+                    state.proven_null.erase(prefix);
+                }
+            }
+        } else {
+            if (state.proven_nonnull.count(key) != 0) {
+                feasible = false;
+                return;
+            }
+            state.proven_null.insert(key);
+            state.may_be_null.insert(key);
+            state.proven_nonnull.erase(key);
+        }
+    }
+
+    static std::string describe_expr(const Expr* expr, const FlowState& state) {
+        const Expr* peeled = expr ? expr->IgnoreParenImpCasts() : nullptr;
+        PointerKey key;
+        if (extract_pointer_key_raw(peeled, state, key)) return "'" + key.describe() + "'";
+        peeled = strip_trivial_wrappers(peeled);
+        if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(peeled))
+            return "'" + dre->getDecl()->getNameAsString() + "'";
+        if (const auto* me = dyn_cast_or_null<MemberExpr>(peeled))
+            return "'" + me->getMemberDecl()->getNameAsString() + "'";
+        if (const auto* call = dyn_cast_or_null<CallExpr>(peeled)) {
+            if (const FunctionDecl* fn = call->getDirectCallee(); fn && fn->getIdentifier())
+                return "return value of '" + fn->getNameAsString() + "'";
+        }
+        return "pointer expression";
+    }
+
+    void check_nonnull_expr(const Expr* expr,
+                            SourceRange diag_range,
+                            const FlowState& state,
+                            const std::string& action) {
+        if (!expr) return;
+        std::string origin;
+        const NullStatus st = classify_expr(expr, state, &origin);
+        if (st == NullStatus::ProvenNonNull) return;
+        const std::string who = describe_expr(expr, state);
+        if (st == NullStatus::ProvenNull) {
+            report(diag_range, "definite null pointer " + action + " of " + who);
+            return;
+        }
+        if (st == NullStatus::MayBeNull) {
+            if (!origin.empty() && origin != "nullptr") {
+                report(diag_range,
+                       action + " of nullable pointer " + who + " (from '" + origin +
+                           "') without null check");
+            } else {
+                report(diag_range,
+                       action + " of pointer " + who + " that may be null on at least one path");
+            }
+            return;
+        }
+        report(diag_range,
+               action + " of unchecked pointer " + who +
+                   " (not proven non-null on all paths; add null check, SAFECPP_NONNULL, or "
+                   "safecpp::non_null)");
+    }
+
+    // Transfer-function & sink-checking visitor for a single CFG statement.
+    class StmtFlow : public RecursiveASTVisitor<StmtFlow> {
+        NullSafetyVisitor& owner;
+        const FunctionDecl* enclosing_fn;
+        FlowState& state;
+        bool diagnose;
+        const llvm::DenseSet<const Stmt*>& cfg_stmts;
+        const Stmt* root_stmt;
+
+        void record_escape_of_addr(const Expr* addr_operand) {
+            PointerKey key;
+            if (extract_pointer_key_raw(addr_operand, state, key)) {
+                state.escaped_keys.insert(key);
+                invalidate_key_and_descendants(state, key, true);
+            }
+        }
+
+        void invalidate_call_escapes(const CallExpr* call) {
+            const FunctionDecl* callee = call->getDirectCallee();
+            // Const member calls do not invalidate receiver fields (except mutable fields);
+            // non-const member calls invalidate all tracked member fields on receiver.
+            if (const auto* mc = dyn_cast<CXXMemberCallExpr>(call)) {
+                const CXXMethodDecl* md = mc->getMethodDecl();
+                const Expr* obj = mc->getImplicitObjectArgument();
+                if (obj) obj = obj->IgnoreParenImpCasts();
+                if (md && obj) {
+                    PointerKey recv_key;
+                    const bool is_this = isa<CXXThisExpr>(strip_trivial_wrappers(obj));
+                    bool has_recv = false;
+                    if (is_this) {
+                        recv_key.root = nullptr;
+                        has_recv = true;
+                    } else if (extract_pointer_key_raw(obj, state, recv_key)) {
+                        has_recv = true;
+                    }
+                    if (has_recv) {
+                        // Smart pointer mutations: reset() / release() / swap().
+                        if (is_smart_ptr_type(obj->getType()) && md->getIdentifier()) {
+                            const llvm::StringRef mname = md->getName();
+                            if (mname == "reset") {
+                                if (call->getNumArgs() == 0 ||
+                                    isa<CXXDefaultArgExpr>(call->getArg(0))) {
+                                    set_key_status(state, recv_key, NullStatus::ProvenNull);
+                                } else {
+                                    set_key_status(state, recv_key,
+                                                   owner.classify_expr(call->getArg(0), state));
+                                }
+                                return;
+                            }
+                            if (mname == "release") {
+                                set_key_status(state, recv_key, NullStatus::ProvenNull);
+                                return;
+                            }
+                            if (mname == "swap" && call->getNumArgs() == 1) {
+                                invalidate_key_and_descendants(state, recv_key, true);
+                                PointerKey other;
+                                if (extract_pointer_key_raw(call->getArg(0), state, other))
+                                    invalidate_key_and_descendants(state, other, true);
+                                return;
+                            }
+                        }
+                        // nullable_ptr::reset().
+                        if (is_nullable_ptr_type(obj->getType()) && md->getIdentifier() &&
+                            md->getName() == "reset") {
+                            set_key_status(state, recv_key, NullStatus::ProvenNull);
+                            return;
+                        }
+                        if (!md->isConst()) {
+                            invalidate_strict_descendants(state, recv_key, true);
+                        }
+                    }
+                }
+            }
+
+            // Calling a closure variable invalidates all pointer keys it captured by reference.
+            if (const auto* opcall = dyn_cast<CXXOperatorCallExpr>(call);
+                opcall && opcall->getOperator() == OO_Call && opcall->getNumArgs() >= 1) {
+                const Expr* callee_obj = strip_trivial_wrappers(opcall->getArg(0));
+                if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(callee_obj)) {
+                    if (const auto* lvar = dyn_cast<VarDecl>(dre->getDecl())) {
+                        auto it = state.lambda_ref_captures.find(lvar);
+                        if (it != state.lambda_ref_captures.end()) {
+                            for (const auto& ck : it->second) {
+                                invalidate_key_and_descendants(state, ck, true);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Inspect each argument for non-const pointer/reference escapes or std::move.
+            for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                const Expr* arg = call->getArg(i);
+                if (!arg) continue;
+                QualType param_ty;
+                if (callee && i < callee->getNumParams())
+                    param_ty = callee->getParamDecl(i)->getType();
+
+                // std::move(smart_ptr) leaves smart pointer moved-from (may be null).
+                const Expr* stripped = arg->IgnoreParens();
+                if (const auto* move_call = dyn_cast<CallExpr>(stripped)) {
+                    if (const FunctionDecl* mfn = move_call->getDirectCallee();
+                        mfn && mfn->isInStdNamespace() && mfn->getIdentifier() &&
+                        mfn->getName() == "move" && move_call->getNumArgs() == 1) {
+                        const Expr* moved = move_call->getArg(0);
+                        if (is_smart_ptr_type(moved->getType())) {
+                            PointerKey mk;
+                            if (extract_pointer_key_raw(moved, state, mk)) {
+                                invalidate_key_and_descendants(state, mk, true);
+                            }
+                        }
+                    }
+                }
+
+                // Non-const lvalue reference parameter: `mutate(p)` or `mutate(obj)`.
+                if (!param_ty.isNull() && param_ty->isLValueReferenceType() &&
+                    !param_ty.getNonReferenceType().isConstQualified()) {
+                    PointerKey ak;
+                    if (extract_pointer_key_raw(arg, state, ak)) {
+                        if (is_trackable_ptr_type(arg->getType())) {
+                            invalidate_key_and_descendants(state, ak, true);
+                        } else {
+                            invalidate_strict_descendants(state, ak, true);
+                        }
+                    }
+                }
+
+                // Passing `&p` or `&obj` to a non-const pointer parameter (T** / Obj* / void*).
+                const Expr* arg_nop = strip_trivial_wrappers(arg);
+                if (const auto* imp = dyn_cast_or_null<ImplicitCastExpr>(arg_nop)) {
+                    if (imp->getCastKind() == CK_BitCast || imp->getCastKind() == CK_NoOp)
+                        arg_nop = strip_trivial_wrappers(imp->getSubExpr());
+                }
+                if (const auto* uo = dyn_cast_or_null<UnaryOperator>(arg_nop);
+                    uo && uo->getOpcode() == UO_AddrOf) {
+                    bool is_const_pointee = false;
+                    if (!param_ty.isNull() && param_ty->isPointerType()) {
+                        is_const_pointee = param_ty->getPointeeType().isConstQualified();
+                    }
+                    if (!is_const_pointee) {
+                        const Expr* target = uo->getSubExpr();
+                        PointerKey tk;
+                        if (extract_pointer_key_raw(target, state, tk)) {
+                            if (is_trackable_ptr_type(target->getType())) {
+                                record_escape_of_addr(target);
+                            } else {
+                                invalidate_strict_descendants(state, tk, true);
+                            }
+                        }
+                    }
+                }
+
+                // Passing a non-const pointer `obj_ptr` (e.g. `mutate(req)`) may modify `req->field`.
+                if (arg->getType()->isPointerType()) {
+                    bool is_const_pointee = false;
+                    if (!param_ty.isNull() && param_ty->isPointerType()) {
+                        is_const_pointee = param_ty->getPointeeType().isConstQualified();
+                    } else if (arg->getType()->getPointeeType().isConstQualified()) {
+                        is_const_pointee = true;
+                    }
+                    if (!is_const_pointee) {
+                        PointerKey ak;
+                        if (extract_pointer_key_raw(arg, state, ak)) {
+                            invalidate_strict_descendants(state, ak, true);
+                            // If `pp` is a pointer-to-pointer variable, callee may write `*pp`.
+                            if (ak.root && ak.fields.empty()) {
+                                auto sit = state.ptr_slot_aliases.find(ak.root);
+                                if (sit != state.ptr_slot_aliases.end()) {
+                                    for (const auto& aliased : sit->second) {
+                                        invalidate_key_and_descendants(state, aliased, true);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+    public:
+        StmtFlow(NullSafetyVisitor& owner,
+                 const FunctionDecl* enclosing_fn,
+                 FlowState& state,
+                 bool diagnose,
+                 const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                 const Stmt* root_stmt)
+            : owner(owner),
+              enclosing_fn(enclosing_fn),
+              state(state),
+              diagnose(diagnose),
+              cfg_stmts(cfg_stmts),
+              root_stmt(root_stmt) {}
+
+        // Never recurse into nested lambdas or unevaluated contexts here; lambdas are analyzed
+        // as their own CXXMethodDecl (operator()) when Visited by NullSafetyVisitor.
+        bool TraverseLambdaExpr(LambdaExpr*) { return true; }
+        bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
+        bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+        bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+        bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
+        bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
+        bool TraverseCXXTypeidExpr(CXXTypeidExpr* e) {
+            if (!e || e->isTypeOperand() || !e->isPotentiallyEvaluated()) return true;
+            return RecursiveASTVisitor<StmtFlow>::TraverseCXXTypeidExpr(e);
+        }
+
+        bool TraverseStmt(Stmt* s) {
+            if (!s) return true;
+            if (s != root_stmt && cfg_stmts.count(s) != 0) return true;
+            return RecursiveASTVisitor<StmtFlow>::TraverseStmt(s);
+        }
+
+        // Inline short-circuit && / || and post-order BO_Assign (evaluate RHS before mutating LHS!).
+        bool TraverseBinaryOperator(BinaryOperator* bo) {
+            if (!bo) return true;
+            if (bo != root_stmt && cfg_stmts.count(bo) != 0) return true;
+            if (bo->getOpcode() == BO_LAnd || bo->getOpcode() == BO_LOr) {
+                if (!TraverseStmt(bo->getLHS())) return false;
+                if (cfg_stmts.count(bo->getRHS()) == 0) {
+                    FlowState rhs_state = state;
+                    bool rhs_feas = true;
+                    owner.refine_condition(bo->getLHS(), bo->getOpcode() == BO_LAnd, rhs_state,
+                                           rhs_feas);
+                    if (rhs_feas) {
+                        StmtFlow rhs_flow(owner, enclosing_fn, rhs_state, diagnose, cfg_stmts,
+                                          bo->getRHS());
+                        rhs_flow.TraverseStmt(bo->getRHS());
+                    }
+                }
+                return true;
+            }
+            if (bo->getOpcode() == BO_Assign) {
+                // Evaluate RHS and LHS sub-expressions BEFORE mutating LHS in FlowState, so
+                // self-referential reassignments like `cur = cur->next` see pre-assignment state.
+                if (!TraverseStmt(bo->getRHS())) return false;
+                if (!TraverseStmt(bo->getLHS())) return false;
+                return VisitBinaryOperator(bo);
+            }
+            return RecursiveASTVisitor<StmtFlow>::TraverseBinaryOperator(bo);
+        }
+
+        bool TraverseConditionalOperator(ConditionalOperator* co) {
+            if (!co) return true;
+            if (co != root_stmt && cfg_stmts.count(co) != 0) return true;
+            if (!TraverseStmt(co->getCond())) return false;
+            if (cfg_stmts.count(co->getTrueExpr()) == 0) {
+                FlowState t_state = state;
+                bool t_feas = true;
+                owner.refine_condition(co->getCond(), true, t_state, t_feas);
+                if (t_feas) {
+                    StmtFlow tf(owner, enclosing_fn, t_state, diagnose, cfg_stmts,
+                                co->getTrueExpr());
+                    tf.TraverseStmt(co->getTrueExpr());
+                }
+            }
+            if (cfg_stmts.count(co->getFalseExpr()) == 0) {
+                FlowState f_state = state;
+                bool f_feas = true;
+                owner.refine_condition(co->getCond(), false, f_state, f_feas);
+                if (f_feas) {
+                    StmtFlow ff(owner, enclosing_fn, f_state, diagnose, cfg_stmts,
+                                co->getFalseExpr());
+                    ff.TraverseStmt(co->getFalseExpr());
+                }
+            }
+            return true;
+        }
+
+        bool VisitDeclStmt(DeclStmt* ds) {
+            for (Decl* d : ds->decls()) {
+                const auto* vd = dyn_cast<VarDecl>(d);
+                if (!vd) continue;
+                const Expr* init = vd->getInit();
+
+                // Track local lambda reference captures of pointer variables.
+                if (init) {
+                    const Expr* stripped_init = strip_trivial_wrappers(init);
+                    if (const auto* lam = dyn_cast_or_null<LambdaExpr>(stripped_init)) {
+                        for (const LambdaCapture& cap : lam->captures()) {
+                            if (cap.getCaptureKind() == LCK_ByRef && cap.capturesVariable()) {
+                                if (const auto* cv = dyn_cast_or_null<VarDecl>(cap.getCapturedVar())) {
+                                    PointerKey ck;
+                                    ck.root = cv;
+                                    state.lambda_ref_captures[vd].insert(ck);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Track local non-const/const reference aliases `T*& ref = p;`.
+                if (vd->getType()->isLValueReferenceType() && init) {
+                    PointerKey target;
+                    if (extract_pointer_key_raw(init, state, target)) {
+                        state.ref_aliases[vd] = target;
+                    }
+                    continue;
+                }
+
+                // Track pointer-to-pointer aliases `T** pp = &p;`.
+                if (vd->getType()->isPointerType() &&
+                    vd->getType()->getPointeeType()->isPointerType() && init) {
+                    const Expr* stripped = strip_trivial_wrappers(init);
+                    if (const auto* uo = dyn_cast_or_null<UnaryOperator>(stripped);
+                        uo && uo->getOpcode() == UO_AddrOf) {
+                        PointerKey target;
+                        if (extract_pointer_key_raw(uo->getSubExpr(), state, target)) {
+                            state.ptr_slot_aliases[vd].insert(target);
+                            state.escaped_keys.insert(target);
+                        }
+                    }
+                }
+
+                if (!is_trackable_ptr_type(vd->getType())) continue;
+
+                PointerKey key;
+                key.root = vd;
+                if (!init) {
+                    // Default-constructed smart pointer / nullable_ptr is null; uninitialized raw
+                    // pointer is unchecked (and caught by definite-init gate too).
+                    if (is_smart_ptr_type(vd->getType()) || is_nullable_ptr_type(vd->getType())) {
+                        set_key_status(state, key, NullStatus::ProvenNull);
+                    } else {
+                        set_key_status(state, key, NullStatus::Unchecked);
+                    }
+                    continue;
+                }
+
+                // Initializing a SAFECPP_NONNULL / _Nonnull local variable requires a non-null init.
+                if (diagnose && is_decl_annotated_nonnull(vd, vd->getType())) {
+                    owner.check_nonnull_expr(init, init->getSourceRange(), state,
+                                             "initialization of SAFECPP_NONNULL variable '" +
+                                                 vd->getNameAsString() + "'");
+                }
+                const NullStatus init_st = owner.classify_expr(init, state);
+                set_key_status(state, key, init_st);
+            }
+            return true;
+        }
+
+        bool VisitUnaryOperator(UnaryOperator* uo) {
+            if (!uo) return true;
+            if (uo->getOpcode() == UO_Deref) {
+                if (diagnose && uo->getSubExpr()->getType()->isPointerType()) {
+                    owner.check_nonnull_expr(uo->getSubExpr(), uo->getSourceRange(), state,
+                                             "dereference");
+                }
+                return true;
+            }
+            if (uo->getOpcode() == UO_PreInc || uo->getOpcode() == UO_PostInc ||
+                uo->getOpcode() == UO_PreDec || uo->getOpcode() == UO_PostDec) {
+                if (uo->getSubExpr()->getType()->isPointerType()) {
+                    if (diagnose &&
+                        owner.classify_expr(uo->getSubExpr(), state) == NullStatus::ProvenNull) {
+                        owner.report(uo->getSourceRange(),
+                                     "pointer increment/decrement on definite null pointer " +
+                                         describe_expr(uo->getSubExpr(), state));
+                    }
+                    PointerKey key;
+                    if (extract_pointer_key_raw(uo->getSubExpr(), state, key)) {
+                        // Keep ProvenNonNull if it was proven non-null; otherwise remains
+                        // unchecked/may-be-null.
+                        if (state.proven_nonnull.count(key) == 0) {
+                            invalidate_key_and_descendants(state, key, false);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        bool VisitMemberExpr(MemberExpr* me) {
+            if (!me) return true;
+            if (me->isArrow() && diagnose) {
+                const Expr* base = me->getBase();
+                if (base && base->getType()->isPointerType() &&
+                    !isa<CXXThisExpr>(strip_trivial_wrappers(base))) {
+                    owner.check_nonnull_expr(base, me->getSourceRange(), state, "member access");
+                }
+            }
+            return true;
+        }
+
+        bool VisitArraySubscriptExpr(ArraySubscriptExpr* arr) {
+            if (!arr || !diagnose) return true;
+            const Expr* base = arr->getBase();
+            if (!base) return true;
+            const Expr* raw_base = base->IgnoreParenImpCasts();
+            // Direct array subscript `buf[i]` (where `buf` is a ConstantArrayType / array) is not
+            // a pointer dereference; `p[i]` where `p` is a pointer IS a dereference.
+            if (raw_base->getType()->isPointerType()) {
+                owner.check_nonnull_expr(base, arr->getSourceRange(), state, "subscript");
+            }
+            return true;
+        }
+
+        bool VisitBinaryOperator(BinaryOperator* bo) {
+            if (!bo) return true;
+            const BinaryOperatorKind op = bo->getOpcode();
+
+            // Pointer-to-member dereference `p->*pm`.
+            if (op == BO_PtrMemI && diagnose) {
+                owner.check_nonnull_expr(bo->getLHS(), bo->getSourceRange(), state,
+                                         "pointer-to-member dereference");
+                return true;
+            }
+
+            // Definite null pointer arithmetic `p + k` / `p - k` / `p += k` / `p -= k` (k != 0).
+            if (op == BO_Add || op == BO_Sub || op == BO_AddAssign || op == BO_SubAssign) {
+                const Expr* ptr_op = nullptr;
+                const Expr* int_op = nullptr;
+                if (bo->getLHS()->getType()->isPointerType() &&
+                    bo->getRHS()->getType()->isIntegerType()) {
+                    ptr_op = bo->getLHS();
+                    int_op = bo->getRHS();
+                } else if (op == BO_Add && bo->getRHS()->getType()->isPointerType() &&
+                           bo->getLHS()->getType()->isIntegerType()) {
+                    ptr_op = bo->getRHS();
+                    int_op = bo->getLHS();
+                }
+                if (ptr_op && diagnose && !is_zero_int_constant(owner.context, int_op)) {
+                    if (owner.classify_expr(ptr_op, state) == NullStatus::ProvenNull) {
+                        owner.report(bo->getSourceRange(),
+                                     "pointer arithmetic on definite null pointer " +
+                                         describe_expr(ptr_op, state));
+                    }
+                }
+            }
+
+            // Assignment `lhs = rhs`.
+            if (op == BO_Assign) {
+                const Expr* lhs = bo->getLHS()->IgnoreParens();
+                const Expr* rhs = bo->getRHS();
+
+                // Indirect pointer write `*pp = rhs`: invalidate aliased pointer variables.
+                if (const auto* deref = dyn_cast<UnaryOperator>(lhs);
+                    deref && deref->getOpcode() == UO_Deref &&
+                    lhs->getType()->isPointerType()) {
+                    PointerKey pp_key;
+                    if (extract_pointer_key_raw(deref->getSubExpr(), state, pp_key) &&
+                        pp_key.root && pp_key.fields.empty()) {
+                        auto it = state.ptr_slot_aliases.find(pp_key.root);
+                        if (it != state.ptr_slot_aliases.end()) {
+                            for (const auto& target : it->second) {
+                                invalidate_key_and_descendants(state, target, true);
+                            }
+                        } else {
+                            for (const auto& esc : state.escaped_keys) {
+                                invalidate_key_and_descendants(state, esc, true);
+                            }
+                        }
+                    } else {
+                        for (const auto& esc : state.escaped_keys) {
+                            invalidate_key_and_descendants(state, esc, true);
+                        }
+                    }
+                    return true;
+                }
+
+                // Pointer-to-pointer reassignment `pp = &q`.
+                if (lhs->getType()->isPointerType() &&
+                    lhs->getType()->getPointeeType()->isPointerType()) {
+                    PointerKey pp_key;
+                    if (extract_pointer_key_raw(lhs, state, pp_key) && pp_key.root &&
+                        pp_key.fields.empty()) {
+                        const Expr* rstrip = strip_trivial_wrappers(rhs);
+                        if (const auto* uo = dyn_cast_or_null<UnaryOperator>(rstrip);
+                            uo && uo->getOpcode() == UO_AddrOf) {
+                            PointerKey tgt;
+                            if (extract_pointer_key_raw(uo->getSubExpr(), state, tgt)) {
+                                state.ptr_slot_aliases[pp_key.root].insert(tgt);
+                                state.escaped_keys.insert(tgt);
+                            }
+                        }
+                    }
+                }
+
+                // Direct pointer / member-path reassignment `p = rhs` or `s->p = rhs`.
+                if (is_trackable_ptr_type(lhs->getType())) {
+                    const NullStatus rhs_st = owner.classify_expr(rhs, state);
+                    // Writing to a SAFECPP_NONNULL field or variable requires non-null rhs.
+                    if (diagnose) {
+                        if (const auto* me = dyn_cast<MemberExpr>(lhs)) {
+                            if (const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
+                                fd && is_decl_annotated_nonnull(fd, fd->getType())) {
+                                owner.check_nonnull_expr(rhs, bo->getSourceRange(), state,
+                                                         "assignment to SAFECPP_NONNULL field '" +
+                                                             fd->getNameAsString() + "'");
+                            }
+                        } else if (const auto* dre = dyn_cast<DeclRefExpr>(lhs)) {
+                            if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+                                vd && is_decl_annotated_nonnull(vd, vd->getType())) {
+                                owner.check_nonnull_expr(rhs, bo->getSourceRange(), state,
+                                                         "assignment to SAFECPP_NONNULL variable '" +
+                                                             vd->getNameAsString() + "'");
+                            }
+                        }
+                    }
+                    PointerKey lk;
+                    if (extract_pointer_key_raw(lhs, state, lk)) {
+                        set_key_status(state, lk, rhs_st);
+                    }
+                }
+            }
+            return true;
+        }
+
+        bool VisitCXXOperatorCallExpr(CXXOperatorCallExpr* op) {
+            if (!op) return true;
+            const OverloadedOperatorKind ok = op->getOperator();
+            // Smart-pointer dereference (*up, up->m, up[i]). Strip derived-to-base casts
+            // (e.g., libstdc++ std::shared_ptr -> std::__shared_ptr_access).
+            if ((ok == OO_Star || ok == OO_Arrow || ok == OO_Subscript) && op->getNumArgs() >= 1) {
+                const Expr* recv = op->getArg(0)->IgnoreParenImpCasts();
+                if (recv && is_smart_ptr_type(recv->getType()) && diagnose) {
+                    const std::string act = ok == OO_Arrow
+                                                ? "member access"
+                                                : (ok == OO_Subscript ? "subscript" : "dereference");
+                    owner.check_nonnull_expr(recv, op->getSourceRange(), state,
+                                             "smart pointer " + act);
+                }
+            }
+            // Smart-pointer / nullable_ptr assignment `up = rhs`.
+            if (ok == OO_Equal && op->getNumArgs() == 2) {
+                const Expr* lhs = op->getArg(0)->IgnoreParenImpCasts();
+                const Expr* rhs = op->getArg(1);
+                if (lhs && is_trackable_ptr_type(lhs->getType())) {
+                    const NullStatus rhs_st = owner.classify_expr(rhs, state);
+                    PointerKey lk;
+                    if (extract_pointer_key_raw(lhs, state, lk)) {
+                        set_key_status(state, lk, rhs_st);
+                    }
+                }
+            }
+            return true;
+        }
+
+        bool VisitCallExpr(CallExpr* call) {
+            if (!call) return true;
+            if (call->isUnevaluatedBuiltinCall(owner.context)) return true;
+
+            const FunctionDecl* callee = call->getDirectCallee();
+
+            // Indirect function pointer call `fp(args...)` must prove `fp` is non-null.
+            if (diagnose && !callee && !isa<CXXOperatorCallExpr>(call) &&
+                !isa<CXXMemberCallExpr>(call)) {
+                const Expr* callee_expr = call->getCallee();
+                if (callee_expr && callee_expr->getType()->isFunctionPointerType()) {
+                    owner.check_nonnull_expr(callee_expr, call->getSourceRange(), state,
+                                             "function pointer call");
+                }
+            }
+
+            // Check non-null argument requirements before applying post-call invalidation.
+            if (diagnose && callee) {
+                for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                    const Expr* arg = call->getArg(i);
+                    if (!arg || isa<CXXDefaultArgExpr>(arg)) continue;
+                    if (!is_trackable_ptr_type(arg->getType())) continue;
+                    if (is_function_param_nonnull(callee, i)) {
+                        const std::string fn_name =
+                            callee->getIdentifier() ? callee->getNameAsString() : "callee";
+                        owner.check_nonnull_expr(
+                            arg, arg->getSourceRange(), state,
+                            "argument " + std::to_string(i + 1) + " to non-null parameter of '" +
+                                fn_name + "'");
+                    } else if (is_c_nonnull_arg(owner.context, call, callee, i)) {
+                        owner.check_nonnull_expr(
+                            arg, arg->getSourceRange(), state,
+                            "argument " + std::to_string(i + 1) + " to C function '" +
+                                callee->getNameAsString() + "'");
+                    }
+                }
+            }
+
+            invalidate_call_escapes(call);
+            return true;
+        }
+
+        bool VisitReturnStmt(ReturnStmt* ret) {
+            if (!ret || !diagnose || !enclosing_fn) return true;
+            const Expr* val = ret->getRetValue();
+            if (!val) return true;
+            const bool returns_nonnull =
+                decl_has_annot_any_redecl(enclosing_fn, "safecpp.nonnull") ||
+                decl_has_annot_any_redecl(enclosing_fn, "safecpp.nul_terminated") ||
+                enclosing_fn->hasAttr<ReturnsNonNullAttr>() ||
+                type_has_nonnull_qualifier(enclosing_fn->getReturnType());
+            if (returns_nonnull) {
+                owner.check_nonnull_expr(val, ret->getSourceRange(), state,
+                                         "return from non-null function '" +
+                                             enclosing_fn->getNameAsString() + "'");
+            }
+            return true;
+        }
+    };
+
+    class UnevaluatedStmtCollector : public RecursiveASTVisitor<UnevaluatedStmtCollector> {
+        ASTContext& context;
+        llvm::DenseSet<const Stmt*>& out;
+        bool inside_unevaluated = false;
+
+        bool is_unevaluated_node(const Stmt* stmt) const {
+            if (isa<UnaryExprOrTypeTraitExpr>(stmt) || isa<CXXNoexceptExpr>(stmt) ||
+                isa<RequiresExpr>(stmt))
+                return true;
+            if (const auto* tid = dyn_cast<CXXTypeidExpr>(stmt)) {
+                return tid->isTypeOperand() || !tid->isPotentiallyEvaluated();
+            }
+            if (const auto* call = dyn_cast<CallExpr>(stmt)) {
+                return call->isUnevaluatedBuiltinCall(context);
+            }
+            return false;
+        }
+
+    public:
+        UnevaluatedStmtCollector(ASTContext& context, llvm::DenseSet<const Stmt*>& out)
+            : context(context), out(out) {}
+
+        bool TraverseDecltypeTypeLoc(DecltypeTypeLoc loc, bool = true) {
+            if (const auto* dt = loc.getTypePtr(); dt && dt->getUnderlyingExpr()) {
+                llvm::SaveAndRestore<bool> guard(inside_unevaluated, true);
+                return TraverseStmt(dt->getUnderlyingExpr());
+            }
+            return true;
+        }
+
+        bool TraverseDecltypeType(DecltypeType* t, bool = true) {
+            if (t && t->getUnderlyingExpr()) {
+                llvm::SaveAndRestore<bool> guard(inside_unevaluated, true);
+                return TraverseStmt(t->getUnderlyingExpr());
+            }
+            return true;
+        }
+
+        bool TraverseStmt(Stmt* stmt) {
+            if (!stmt) return true;
+            if (inside_unevaluated || is_unevaluated_node(stmt)) {
+                out.insert(stmt);
+                llvm::SaveAndRestore<bool> guard(inside_unevaluated, true);
+                return RecursiveASTVisitor<UnevaluatedStmtCollector>::TraverseStmt(stmt);
+            }
+            return RecursiveASTVisitor<UnevaluatedStmtCollector>::TraverseStmt(stmt);
+        }
+    };
+
+    void analyze_function(const FunctionDecl* fn) {
+        if (!fn || !fn->hasBody() || fn->isDependentContext()) return;
+        if (!in_scope(fn->getLocation())) return;
+
+        // 1. Collect unevaluated sub-statements (sizeof, decltype, noexcept, requires, typeid).
+        llvm::DenseSet<const Stmt*> unevaluated_stmts;
+        UnevaluatedStmtCollector(context, unevaluated_stmts).TraverseStmt(fn->getBody());
+
+        // 2. Build entry state from parameter contracts.
+        FlowState entry_state;
+        for (unsigned i = 0; i < fn->getNumParams(); ++i) {
+            const ParmVarDecl* param = fn->getParamDecl(i);
+            if (!is_trackable_ptr_type(param->getType())) continue;
+            PointerKey key;
+            key.root = param;
+            if (is_function_param_nonnull(fn, i)) {
+                entry_state.proven_nonnull.insert(key);
+            } else if (is_decl_annotated_nullable(param, param->getType())) {
+                entry_state.may_be_null.insert(key);
+            }
+        }
+
+        // 2b. Check constructor member initializers (in declaration order).
+        if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
+            llvm::DenseSet<const Stmt*> empty_cfg;
+            for (const CXXCtorInitializer* init : ctor->inits()) {
+                if (!init || !init->isWritten() || !init->getInit()) continue;
+                StmtFlow init_flow(*this, fn, entry_state, /*diagnose=*/true, empty_cfg,
+                                   init->getInit());
+                init_flow.TraverseStmt(init->getInit());
+                if (const FieldDecl* fd = init->getMember();
+                    fd && is_trackable_ptr_type(fd->getType())) {
+                    if (is_decl_annotated_nonnull(fd, fd->getType())) {
+                        check_nonnull_expr(init->getInit(), init->getSourceRange(), entry_state,
+                                           "initialization of SAFECPP_NONNULL field '" +
+                                               fd->getNameAsString() + "'");
+                    }
+                    PointerKey fk;
+                    fk.root = nullptr;
+                    fk.fields.push_back(fd);
+                    set_key_status(entry_state, fk, classify_expr(init->getInit(), entry_state));
+                }
+            }
+        }
+
+        // 3. Build Clang CFG and run forward fixed-point dataflow with branch refinement.
+        CFG::BuildOptions opts;
+        opts.AddImplicitDtors = false;
+        opts.AddTemporaryDtors = false;
+        opts.PruneTriviallyFalseEdges = true;
+        std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, fn->getBody(), &context, opts);
+        if (!cfg) return;
+        if (cfg->size() > 4096) {
+            report(fn->getLocation(),
+                   "incomplete null-safety CFG analysis (function exceeds 4096 CFG blocks)");
+            return;
+        }
+
+        llvm::DenseSet<const Stmt*> cfg_stmts;
+        for (const CFGBlock* block : *cfg) {
+            if (!block) continue;
+            for (const CFGElement& elem : *block) {
+                if (auto cs = elem.getAs<CFGStmt>()) {
+                    if (const Stmt* s = cs->getStmt()) cfg_stmts.insert(s);
+                }
+            }
+        }
+
+        const unsigned nblocks = cfg->getNumBlockIDs();
+        std::vector<FlowState> in_states(nblocks);
+        std::vector<bool> visited(nblocks, false);
+        std::deque<const CFGBlock*> worklist;
+        const CFGBlock* entry = &cfg->getEntry();
+        in_states[entry->getBlockID()] = entry_state;
+        visited[entry->getBlockID()] = true;
+        worklist.push_back(entry);
+
+        unsigned steps = 0;
+        while (!worklist.empty() && steps < 65536) {
+            ++steps;
+            const CFGBlock* block = worklist.front();
+            worklist.pop_front();
+            FlowState state = in_states[block->getBlockID()];
+            for (const CFGElement& elem : *block) {
+                if (auto cs = elem.getAs<CFGStmt>()) {
+                    const Stmt* s = cs->getStmt();
+                    if (!s || unevaluated_stmts.count(s) != 0) continue;
+                    StmtFlow flow(*this, fn, state, /*diagnose=*/false, cfg_stmts, s);
+                    flow.TraverseStmt(const_cast<Stmt*>(s));
+                }
+            }
+
+            const Expr* term_cond =
+                dyn_cast_or_null<Expr>(block->getTerminatorCondition(/*StripParens=*/true));
+            const bool is_cond_branch = term_cond != nullptr && block->succ_size() == 2;
+            unsigned edge_idx = 0;
+            for (const CFGBlock::AdjacentBlock& adj : block->succs()) {
+                const unsigned cur_edge = edge_idx++;
+                const CFGBlock* succ = adj.getReachableBlock();
+                if (!succ) continue;
+
+                FlowState edge_state = state;
+                bool feasible = true;
+                if (is_cond_branch) {
+                    const bool branch_val = (cur_edge == 0);
+                    refine_condition(term_cond, branch_val, edge_state, feasible);
+                }
+                if (!feasible) continue;
+
+                const unsigned sid = succ->getBlockID();
+                const bool first = !visited[sid];
+                if (merge_state_into(in_states[sid], edge_state, first)) {
+                    visited[sid] = true;
+                    worklist.push_back(succ);
+                }
+            }
+        }
+
+        // 4. Diagnostic pass over every reachable CFG block at fixed point.
+        for (const CFGBlock* block : *cfg) {
+            if (!block || !visited[block->getBlockID()]) continue;
+            FlowState state = in_states[block->getBlockID()];
+            for (const CFGElement& elem : *block) {
+                if (auto cs = elem.getAs<CFGStmt>()) {
+                    const Stmt* s = cs->getStmt();
+                    if (!s || unevaluated_stmts.count(s) != 0) continue;
+                    StmtFlow flow(*this, fn, state, /*diagnose=*/true, cfg_stmts, s);
+                    flow.TraverseStmt(const_cast<Stmt*>(s));
+                }
+            }
+        }
+    }
+
+public:
+    static constexpr llvm::StringLiteral gate_name = "null";
+    UafWarnings warnings;
+
+    NullSafetyVisitor(ASTContext& context, std::string checkout)
+        : context(context), checkout(std::move(checkout)) {}
+
+    bool shouldVisitTemplateInstantiations() const { return true; }
+
+    bool TraverseConceptDecl(ConceptDecl*) { return true; }
+    bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
+    bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+    bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+    bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
+    bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
+    bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc, bool = true) { return true; }
+    bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
+
+    bool TraverseCXXTypeidExpr(CXXTypeidExpr* expr) {
+        if (!expr || expr->isTypeOperand() || !expr->isPotentiallyEvaluated()) return true;
+        return TraverseStmt(expr->getExprOperand());
+    }
+
+    bool TraverseCallExpr(CallExpr* call) {
+        if (!call) return true;
+        if (call->isUnevaluatedBuiltinCall(context)) return true;
+        return RecursiveASTVisitor<NullSafetyVisitor>::TraverseCallExpr(call);
+    }
+
+    bool TraverseIfStmt(IfStmt* stmt) {
+        if (!stmt) return true;
+        if (stmt->isConsteval()) {
+            Stmt* runtime_branch =
+                stmt->isNonNegatedConsteval() ? stmt->getElse() : stmt->getThen();
+            return !runtime_branch || TraverseStmt(runtime_branch);
+        }
+        if (stmt->isConstexpr()) {
+            if (auto selected = stmt->getNondiscardedCase(context)) {
+                if (stmt->getInit() && !TraverseStmt(stmt->getInit())) return false;
+                if (stmt->getConditionVariableDeclStmt() &&
+                    !TraverseStmt(stmt->getConditionVariableDeclStmt()))
+                    return false;
+                return !*selected || TraverseStmt(*selected);
+            }
+        }
+        return RecursiveASTVisitor<NullSafetyVisitor>::TraverseIfStmt(stmt);
+    }
+
+    bool VisitVarDecl(VarDecl* v) {
+        if (!v || v->isLocalVarDeclOrParm() || !v->hasInit() ||
+            v->getDeclContext()->isDependentContext() || v->getType()->isDependentType() ||
+            v->getInit()->isValueDependent() || v->getInit()->isTypeDependent())
+            return true;
+        if (!in_scope(v->getLocation())) return true;
+        FlowState empty_state;
+        llvm::DenseSet<const Stmt*> empty_cfg;
+        if (is_decl_annotated_nonnull(v, v->getType())) {
+            check_nonnull_expr(v->getInit(), v->getInit()->getSourceRange(), empty_state,
+                               "initialization of SAFECPP_NONNULL variable '" +
+                                   v->getNameAsString() + "'");
+        }
+        StmtFlow flow(*this, nullptr, empty_state, /*diagnose=*/true, empty_cfg, v->getInit());
+        flow.TraverseStmt(v->getInit());
+        return true;
+    }
+
+    bool VisitFunctionDecl(FunctionDecl* fn) {
+        if (fn->isThisDeclarationADefinition()) analyze_function(fn);
+        return true;
+    }
+};

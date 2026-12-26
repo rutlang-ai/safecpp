@@ -12,6 +12,8 @@ CASES = [
     ('slot_after_destroy_const', 'typed_slot accessed before construction'),
     ('range_inc_oob', 'range_int increment exceeds upper bound'),
     ('range_dec_oob', 'range_int decrement exceeds lower bound'),
+    ('non_null_assume_null', 'safecpp::non_null::assume_non_null received nullptr'),
+    ('nullable_unwrap_null', 'safecpp::nullable_ptr::unwrap_or_trap called on nullptr'),
 ]
 
 

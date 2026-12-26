@@ -126,6 +126,11 @@ if(SAFECPP_BUILD_TESTS)
     target_compile_options(test_safecpp_cstring_view PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
     add_test(NAME test_safecpp_cstring_view COMMAND test_safecpp_cstring_view)
 
+    add_executable(test_safecpp_non_null tests/test_non_null.cc)
+    target_link_libraries(test_safecpp_non_null PRIVATE safecpp::headers)
+    target_compile_options(test_safecpp_non_null PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+    add_test(NAME test_safecpp_non_null COMMAND test_safecpp_non_null)
+
     add_executable(test_safecpp_trap_death_bin tests/test_trap_death.cc)
     target_link_libraries(test_safecpp_trap_death_bin PRIVATE safecpp::headers)
     target_compile_options(test_safecpp_trap_death_bin PRIVATE -O2 -fno-exceptions -fno-rtti -Wall -Wextra)
@@ -204,6 +209,12 @@ if(SAFECPP_BUILD_TESTS)
                 -I${CMAKE_CURRENT_SOURCE_DIR}/include
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cstring_view_compile_fail.cc
         )
+        add_test(NAME test_safecpp_non_null_compile_fail
+            COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only
+                -Werror=unused-result -Xclang -verify -Xclang -verify-ignore-unexpected=note
+                -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_non_null_compile_fail.cc
+        )
         add_test(NAME test_safecpp_sensitive_context_codegen
             COMMAND ${CMAKE_COMMAND}
                 -DCOMPILER=${CMAKE_CXX_COMPILER}
@@ -274,6 +285,14 @@ if(SAFECPP_BUILD_TESTS)
                     -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
                     -Xclang -add-plugin -Xclang safecpp-uaf-cstring-gate
                     -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/cstring_safety_cases.cc
+            )
+            add_test(NAME test_safecpp_null_safety_gate
+                COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0
+                    -Wno-null-dereference -Wno-nonnull -Wno-fortify-source
+                    -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                    -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
+                    -Xclang -add-plugin -Xclang safecpp-uaf-null-gate
+                    -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/null_safety_cases.cc
             )
             foreach(suite IN ITEMS contract resource view init_contract span loop interval input callback storage_invalidation reentrant)
                 add_test(NAME test_safecpp_uaf_${suite}s

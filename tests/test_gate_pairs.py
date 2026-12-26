@@ -85,6 +85,10 @@ PAIRS = {
         '__SIZE_TYPE__ measure(const char* ok SAFECPP_NUL_TERMINATED, '
         'const char* raw SAFECPP_NON_NUL_BYTES){ return strlen(@); }',
         "ok", "raw", "non-NUL-terminated SAFECPP_NON_NUL_BYTES buffer 'raw' passed to C-string function 'strlen'"),
+    "uaf-null-gate": (
+        '#include "safecpp/non_null.h"\n'
+        'int read_val(int* ok SAFECPP_NONNULL, int* raw){ return *@; }',
+        "ok", "raw", "dereference of unchecked pointer 'raw'"),
 }
 
 

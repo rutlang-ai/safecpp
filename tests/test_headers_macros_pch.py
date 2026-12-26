@@ -17,6 +17,7 @@ HEADER_VIOLATIONS = r'''#pragma once
 #include "safecpp/linear_type.h"
 #include "safecpp/complete_reset.h"
 #include "safecpp/cstring_view.h"
+#include "safecpp/non_null.h"
 #include "safecpp/shard_affinity.h"
 #include "safecpp/sensitive_context.h"
 
@@ -25,7 +26,7 @@ extern "C" unsigned long strlen(const char*);
 namespace rut { struct SlicePool { void alloc(); }; }
 
 struct SAFECPP_SLOT HdrCell {
-    SAFECPP_VIEW const char* read() const;
+    SAFECPP_VIEW SAFECPP_NONNULL const char* read() const;
     SAFECPP_INVALIDATES void reset();
 };
 
@@ -73,8 +74,12 @@ inline void hdr_sensitive_bad(const char* tok SAFECPP_SENSITIVE) {
     hdr_log_sink(tok);
 }
 
-inline unsigned long hdr_cstring_bad(const char* raw SAFECPP_NON_NUL_BYTES) {
+inline unsigned long hdr_cstring_bad(const char* raw SAFECPP_NON_NUL_BYTES SAFECPP_NONNULL) {
     return strlen(raw);
+}
+
+inline int hdr_null_bad(int* raw) {
+    return *raw;
 }
 '''
 
@@ -121,7 +126,7 @@ class HeadersMacrosAndPch(unittest.TestCase):
             'safecpp/cfg', 'safecpp/borrow', 'safecpp/pointer',
             'safecpp/heap', 'safecpp/allocator', 'safecpp/init',
             'safecpp/reset', 'safecpp/lifetime', 'safecpp/shard',
-            'safecpp/sensitive', 'safecpp/cstring',
+            'safecpp/sensitive', 'safecpp/cstring', 'safecpp/null',
         }
         seen_rules = {r['ruleId'] for r in results}
         self.assertEqual(seen_rules, expected_rules, f'missing={expected_rules - seen_rules}')
@@ -134,11 +139,12 @@ class HeadersMacrosAndPch(unittest.TestCase):
         inc.mkdir()
         (inc / 'contracts.h').write_text(r'''#pragma once
 #include "safecpp/linear_type.h"
+#include "safecpp/non_null.h"
 #include "safecpp/sensitive_context.h"
 
 struct SAFECPP_SLOT SAFECPP_OWNER_KIND(Session) SessionBuf {
-    SAFECPP_VIEW_REGION(head) const char* head() const;
-    SAFECPP_VIEW_REGION(tail) const char* tail() const;
+    SAFECPP_VIEW_REGION(head) SAFECPP_NONNULL const char* head() const;
+    SAFECPP_VIEW_REGION(tail) SAFECPP_NONNULL const char* tail() const;
     SAFECPP_INVALIDATES_REGION(head) void drop_head();
 };
 
@@ -208,11 +214,12 @@ void bad_retain() {
         pch = self.root / 'prefix.h.pch'
         hdr.write_text(r'''#pragma once
 #include "safecpp/linear_type.h"
+#include "safecpp/non_null.h"
 #include "safecpp/sensitive_context.h"
 #include "safecpp/shard_affinity.h"
 
 struct SAFECPP_SLOT PchSlot {
-    SAFECPP_VIEW const char* view() const;
+    SAFECPP_VIEW SAFECPP_NONNULL const char* view() const;
     SAFECPP_INVALIDATES void clear();
 };
 SAFECPP_LOG_SINK void pch_log(const char*);

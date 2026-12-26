@@ -1,0 +1,542 @@
+#include "safecpp/cstring_view.h"
+#include "safecpp/non_null.h"
+
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <new>
+#include <string>
+#include <string_view>
+
+struct Node {
+    int val = 0;
+    Node* next = nullptr;
+    int arr[4]{1, 2, 3, 4};
+};
+
+struct Ctx {
+    int* ptr = nullptr;
+    int* nn_ptr SAFECPP_NONNULL;
+    int* opt_ptr SAFECPP_NULLABLE = nullptr;
+
+    explicit Ctx(int& x) : ptr(&x), nn_ptr(&x) {}
+    void reset() { ptr = nullptr; }
+    int inspect() const { return 1; }
+    int read_this_safe() {
+        if (!ptr) return 0;
+        return *ptr;
+    }
+    int read_this_after_reset() {
+        if (!ptr) return 0;
+        reset();
+        return *ptr;  // expected-warning {{[null] dereference of pointer 'this.ptr' that may be null on at least one path}}
+    }
+    int read_this_after_const_call() {
+        if (!ptr) return 0;
+        (void)inspect();
+        return *ptr;
+    }
+    int read_nonnull_field() {
+        return *nn_ptr;
+    }
+};
+
+struct BadCtorInit {
+    int* nn_ptr SAFECPP_NONNULL;
+    explicit BadCtorInit(int* raw)
+        : nn_ptr(raw) {}  // expected-warning {{[null] initialization of SAFECPP_NONNULL field 'nn_ptr' of unchecked pointer 'raw'}}
+};
+
+int* get_raw_ptr();
+SAFECPP_NONNULL int* get_nonnull_ptr();
+SAFECPP_NULLABLE int* get_nullable_ptr();
+__attribute__((returns_nonnull)) int* get_attr_nonnull_ptr();
+void take_nonnull(int* p SAFECPP_NONNULL);
+void take_attr_nonnull(int* p) __attribute__((nonnull(1)));
+void maybe_clear_ptr(int** pp);
+void mutate_ctx(Ctx* c);
+void read_ctx(const Ctx* c);
+
+struct Base {
+    virtual ~Base() = default;
+    int tag = 1;
+};
+struct Derived : Base {
+    int extra = 2;
+};
+
+// --- 1. Definite null dereferences & UB ---
+
+int bad_definite_null_deref() {
+    int* p = nullptr;
+    return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+int bad_definite_null_member() {
+    Node* n = nullptr;
+    return n->val;  // expected-warning {{[null] definite null pointer member access of 'n'}}
+}
+
+int bad_definite_null_subscript() {
+    int* p = nullptr;
+    return p[0];  // expected-warning {{[null] definite null pointer subscript of 'p'}}
+}
+
+int bad_definite_null_cast() {
+    return *reinterpret_cast<int*>(0);  // expected-warning {{[null] definite null pointer dereference of pointer expression}}
+}
+
+int bad_definite_null_fn_ptr() {
+    int (*fp)() = nullptr;
+    return fp();  // expected-warning {{[null] definite null pointer function pointer call of 'fp'}}
+}
+
+int bad_definite_null_ptr_to_member() {
+    Node* n = nullptr;
+    int Node::*pm = &Node::val;
+    return n->*pm;  // expected-warning {{[null] definite null pointer pointer-to-member dereference of 'n'}}
+}
+
+int* bad_definite_null_arith() {
+    int* p = nullptr;
+    return p + 1;  // expected-warning {{[null] pointer arithmetic on definite null pointer 'p'}}
+}
+
+int* ok_null_plus_zero() {
+    int* p = nullptr;
+    return p + 0;
+}
+
+int* bad_addr_of_null_member() {
+    Node* n = nullptr;
+    return &n->val;  // expected-warning {{[null] definite null pointer member access of 'n'}}
+}
+
+// --- 2. Strict unchecked raw pointers vs CFG guards ---
+
+int bad_unchecked_param(int* p) {
+    return *p;  // expected-warning {{[null] dereference of unchecked pointer 'p'}}
+}
+
+int bad_unchecked_return() {
+    int* p = get_raw_ptr();
+    return *p;  // expected-warning {{[null] dereference of unchecked pointer 'p'}}
+}
+
+int bad_unchecked_direct_return_deref() {
+    return *get_raw_ptr();  // expected-warning {{[null] dereference of unchecked pointer return value of 'get_raw_ptr'}}
+}
+
+int bad_unchecked_fn_ptr(int (*cb)(int)) {
+    return cb(1);  // expected-warning {{[null] function pointer call of unchecked pointer 'cb'}}
+}
+
+int ok_guarded_early_return(int* p) {
+    if (!p) return 0;
+    return *p;
+}
+
+int ok_guarded_ne_nullptr(int* p) {
+    if (p != nullptr) {
+        return *p;
+    }
+    return 0;
+}
+
+int ok_guarded_fallback_assign(int* p) {
+    int fallback = 7;
+    if (p == nullptr) {
+        p = &fallback;
+    }
+    return *p;
+}
+
+int ok_guarded_trap(int* p) {
+    if (!p) SAFECPP_TRAP("null p");
+    return *p;
+}
+
+int ok_guarded_fn_ptr(int (*cb)(int)) {
+    if (cb != nullptr) return cb(1);
+    return 0;
+}
+
+int ok_init_in_if() {
+    if (int* p = get_raw_ptr()) {
+        return *p;
+    }
+    return 0;
+}
+
+int ok_cxx17_if_init() {
+    if (int* p = get_raw_ptr(); p != nullptr) {
+        return *p;
+    }
+    return 0;
+}
+
+// --- 3. Inverted null checks & short-circuit / ternary ---
+
+int bad_inverted_if_not(int* p) {
+    if (!p) {
+        return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+    }
+    return 0;
+}
+
+int bad_inverted_else(int* p) {
+    if (p != nullptr) {
+        return 1;
+    } else {
+        return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+    }
+}
+
+bool bad_short_circuit_inverted_and(int* p) {
+    return !p && *p > 0;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+bool bad_short_circuit_inverted_or(int* p) {
+    return p || *p > 0;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+int bad_ternary_inverted(int* p) {
+    return p ? 0 : *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+bool ok_short_circuit_and(int* p) {
+    return p && *p > 0;
+}
+
+bool ok_short_circuit_or(int* p) {
+    return !p || *p > 0;
+}
+
+int ok_ternary_guarded(int* p) {
+    return p ? *p : 0;
+}
+
+int ok_ternary_fallback_ptr(int* p) {
+    int fb = 9;
+    int* safe = p ? p : &fb;
+    return *safe;
+}
+
+bool ok_chained_members(Node* head) {
+    return head && head->next && head->next->val > 0;
+}
+
+// --- 4. Partial CFG paths ---
+
+int bad_partial_path_init(bool cond) {
+    int x = 1;
+    int* p = nullptr;
+    if (cond) p = &x;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_partial_path_overwrite(bool cond) {
+    int x = 1;
+    int* p = &x;
+    if (cond) p = nullptr;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int ok_all_paths_assigned(bool cond) {
+    int a = 1, b = 2;
+    int* p = nullptr;
+    if (cond)
+        p = &a;
+    else
+        p = &b;
+    return *p;
+}
+
+int bad_deref_before_check(Node* n) {
+    int v = n->val;  // expected-warning {{[null] member access of unchecked pointer 'n'}}
+    if (!n) return 0;
+    return v;
+}
+
+// --- 5. Loops & linked-list traversal ---
+
+int ok_linked_list_while(Node* head) {
+    int sum = 0;
+    Node* cur = head;
+    while (cur != nullptr) {
+        sum += cur->val;
+        cur = cur->next;
+    }
+    return sum;
+}
+
+int ok_linked_list_for(Node* head) {
+    int sum = 0;
+    for (Node* cur = head; cur; cur = cur->next) {
+        sum += cur->val;
+    }
+    return sum;
+}
+
+int bad_after_null_terminating_loop(Node* head) {
+    Node* cur = head;
+    while (cur != nullptr) {
+        cur = cur->next;
+    }
+    return cur->val;  // expected-warning {{[null] definite null pointer member access of 'cur'}}
+}
+
+int bad_loop_reassigned_unchecked(int n) {
+    int x = 1;
+    int* p = &x;
+    int sum = 0;
+    for (int i = 0; i < n; ++i) {
+        sum += *p;  // expected-warning {{[null] dereference of unchecked pointer 'p'}}
+        p = get_raw_ptr();
+    }
+    return sum;
+}
+
+// --- 6. Known-nullable APIs & dynamic_cast & nothrow new ---
+
+int bad_malloc_deref() {
+    int* p = static_cast<int*>(std::malloc(sizeof(int)));
+    int v = *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+    std::free(p);
+    return v;
+}
+
+int ok_malloc_checked() {
+    int* p = static_cast<int*>(std::malloc(sizeof(int)));
+    if (!p) return 0;
+    *p = 5;
+    int v = *p;
+    std::free(p);
+    return v;
+}
+
+int bad_dynamic_cast(Base& b) {
+    Derived* d = dynamic_cast<Derived*>(&b);
+    return d->extra;  // expected-warning {{[null] member access of pointer 'd' that may be null on at least one path}}
+}
+
+int ok_dynamic_cast_checked(Base& b) {
+    if (Derived* d = dynamic_cast<Derived*>(&b)) {
+        return d->extra;
+    }
+    return 0;
+}
+
+char bad_strchr_deref(const char* s SAFECPP_NONNULL) {
+    const char* hit = std::strchr(s, '/');
+    return *hit;  // expected-warning {{[null] dereference of pointer 'hit' that may be null on at least one path}}
+}
+
+char ok_strchr_checked(const char* s SAFECPP_NONNULL) {
+    const char* hit = std::strchr(s, '/');
+    if (!hit) return '\0';
+    return *hit;
+}
+
+int bad_nothrow_new() {
+    int* p = new (std::nothrow) int(5);
+    int v = *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+    delete p;
+    return v;
+}
+
+int bad_nullable_annotated_return() {
+    int* p = get_nullable_ptr();
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+// std::string_view::data() can be nullptr when empty!
+char bad_string_view_data(std::string_view sv) {
+    return *sv.data();  // expected-warning {{[null] dereference of unchecked pointer return value of 'data'}}
+}
+
+// --- 7. Intrinsically non-null sources & contracts ---
+
+int ok_intrinsically_nonnull() {
+    int x = 10;
+    int* p = &x;
+    int arr[3] = {1, 2, 3};
+    int* ap = arr;
+    const char* lit = "hello";
+    std::string s = "world";
+    std::array<int, 2> sa{3, 4};
+    safecpp::c_string_view csv = safecpp::c_string_view::from_literal("ok");
+    return *p + ap[1] + lit[0] + s.c_str()[0] + sa.data()[0] + csv.c_str()[0];
+}
+
+int ok_nonnull_contracts(int* a SAFECPP_NONNULL, int* _Nonnull b) {
+    int* r1 = get_nonnull_ptr();
+    int* r2 = get_attr_nonnull_ptr();
+    take_nonnull(a);
+    take_attr_nonnull(b);
+    return *a + *b + *r1 + *r2;
+}
+
+int bad_nonnull_param_reassigned_null(int* p SAFECPP_NONNULL) {
+    p = nullptr;  // expected-warning {{[null] definite null pointer assignment to SAFECPP_NONNULL variable 'p'}}
+    return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+void bad_pass_unchecked_to_nonnull(int* raw) {
+    take_nonnull(raw);       // expected-warning {{[null] argument 1 to non-null parameter of 'take_nonnull' of unchecked pointer 'raw'}}
+    take_attr_nonnull(raw);  // expected-warning {{[null] argument 1 to non-null parameter of 'take_attr_nonnull' of unchecked pointer 'raw'}}
+}
+
+SAFECPP_NONNULL int* bad_return_null_from_nonnull() {
+    return nullptr;  // expected-warning {{[null] definite null pointer return from non-null function 'bad_return_null_from_nonnull' of pointer expression}}
+}
+
+__attribute__((returns_nonnull)) int* bad_return_unchecked_from_attr_nonnull(int* raw) {
+    return raw;  // expected-warning {{[null] return from non-null function 'bad_return_unchecked_from_attr_nonnull' of unchecked pointer 'raw'}}
+}
+
+// --- 8. C standard library non-null sinks & well-defined null allowances ---
+
+void bad_c_library_sinks(char* dst, const char* src) {
+    (void)std::strlen(src);          // expected-warning {{[null] argument 1 to}}
+    (void)std::memcpy(dst, src, 4);  // expected-warning {{[null] argument 1 to}} expected-warning {{[null] argument 2 to}}
+    (void)std::snprintf(nullptr, 8, "%s", "hi");  // expected-warning {{[null] definite null pointer argument 1 to C function 'snprintf' of pointer expression}}
+}
+
+void ok_c_library_allowances(char* maybe_null, const char* num SAFECPP_NONNULL) {
+    std::free(nullptr);
+    std::free(maybe_null);
+    delete maybe_null;
+    void* grown = std::realloc(nullptr, 16);
+    std::free(grown);
+    (void)std::strtol(num, nullptr, 10);
+    (void)std::snprintf(nullptr, 0, "%d", 42);
+    std::fprintf(stderr, "ok\n");
+}
+
+// --- 9. Sound alias / escape / mutation invalidation ---
+
+int bad_addr_escape_invalidation() {
+    int x = 1;
+    int* p = &x;
+    maybe_clear_ptr(&p);
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_indirect_slot_write() {
+    int x = 1;
+    int* p = &x;
+    int** pp = &p;
+    *pp = nullptr;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_ref_alias_write() {
+    int x = 1;
+    int* p = &x;
+    int*& ref = p;
+    ref = nullptr;
+    return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+int bad_lambda_ref_capture_mutation() {
+    int x = 1;
+    int* p = &x;
+    auto resetter = [&p]() { p = nullptr; };
+    resetter();
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_member_invalidated_by_base_reassign(Node* a, Node* b) {
+    if (!a || !a->next) return 0;
+    a = b;
+    return a->next->val;  // expected-warning {{[null] member access of unchecked pointer 'a'}} expected-warning {{[null] member access of unchecked pointer 'a.next'}}
+}
+
+int bad_member_invalidated_by_nonconst_call(Ctx& c) {
+    if (!c.ptr) return 0;
+    mutate_ctx(&c);
+    return *c.ptr;  // expected-warning {{[null] dereference of pointer 'c.ptr' that may be null on at least one path}}
+}
+
+int ok_member_preserved_by_const_call(Ctx& c) {
+    if (!c.ptr) return 0;
+    read_ctx(&c);
+    return *c.ptr;
+}
+
+// --- 10. safecpp::non_null<T*> & safecpp::nullable_ptr<T*> ---
+
+int ok_non_null_wrapper(safecpp::non_null<int*> p) {
+    return *p.get() + *p;
+}
+
+int bad_nullable_ptr_unchecked(safecpp::nullable_ptr<int*> np) {
+    return *np.try_get();  // expected-warning {{[null] dereference of nullable pointer 'np' (from 'try_get') without null check}}
+}
+
+int ok_nullable_ptr_checked(safecpp::nullable_ptr<int*> np) {
+    if (np.has_value()) return *np.try_get();
+    return 0;
+}
+
+int ok_nullable_ptr_is_null_guard(safecpp::nullable_ptr<int*> np) {
+    if (np.is_null()) return 0;
+    return *np.try_get();
+}
+
+int bad_nullable_ptr_after_reset(int& x) {
+    safecpp::nullable_ptr<int*> np(safecpp::non_null<int*>::from_ref(x));
+    np.reset();
+    return *np.try_get();  // expected-warning {{[null] definite null pointer dereference of 'np'}}
+}
+
+// --- 11. Smart pointers (std::unique_ptr / std::shared_ptr) ---
+
+void consume_unique(std::unique_ptr<int>);
+
+int bad_default_unique_ptr() {
+    std::unique_ptr<int> up;
+    return *up;  // expected-warning {{[null] definite null pointer smart pointer dereference of 'up'}}
+}
+
+int ok_make_unique() {
+    auto up = std::make_unique<int>(42);
+    return *up;
+}
+
+int bad_unique_after_reset() {
+    auto up = std::make_unique<int>(42);
+    up.reset();
+    return *up;  // expected-warning {{[null] definite null pointer smart pointer dereference of 'up'}}
+}
+
+int bad_unique_after_move() {
+    auto up = std::make_unique<int>(42);
+    consume_unique(std::move(up));
+    return *up;  // expected-warning {{[null] smart pointer dereference of pointer 'up' that may be null on at least one path}}
+}
+
+int bad_unchecked_shared_param(std::shared_ptr<int> sp) {
+    return *sp;  // expected-warning {{[null] smart pointer dereference of unchecked pointer 'sp'}}
+}
+
+int ok_checked_shared_param(std::shared_ptr<int> sp) {
+    if (!sp) return 0;
+    return *sp;
+}
+
+int ok_checked_unique_get(std::unique_ptr<int> up) {
+    if (up.get() != nullptr) return *up;
+    return 0;
+}
+
+// --- 12. Unevaluated contexts must never fire ---
+
+size_t ok_unevaluated_contexts(int* raw) {
+    using DerefT = decltype(*raw);
+    constexpr bool ne = noexcept(*raw);
+    return sizeof(*raw) + sizeof(DerefT) + (ne ? 1u : 0u);
+}

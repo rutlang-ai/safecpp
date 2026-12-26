@@ -10041,6 +10041,7 @@ static bool match_byte_write_op(const CallExpr* call, ByteWriteOp& out) {
 #include "shard_affinity.inc"
 #include "sensitive_data.inc"
 #include "cstring_safety.inc"
+#include "null_safety.inc"
 
 // In coverage mode the driver needs positive evidence from each visitor,
 // even when the translation unit produces no diagnostics.
@@ -10195,3 +10196,6 @@ static FrontendPluginRegistry::Add<UafGateAction<SensitiveDataVisitor>> sensitiv
 static FrontendPluginRegistry::Add<UafGateAction<CStringSafetyVisitor>> cstring_registration(
     "safecpp-uaf-cstring-gate",
     "Check non-NUL-terminated byte slices passed to C-string functions and off-by-one bounds");
+static FrontendPluginRegistry::Add<UafGateAction<NullSafetyVisitor>> null_registration(
+    "safecpp-uaf-null-gate",
+    "Check null pointer dereferences and require non-null proofs on all CFG paths");

@@ -1,3 +1,4 @@
+#include "safecpp/non_null.h"
 #include "safecpp/object_lifetime.h"
 #include "safecpp/range_int.h"
 #include "safecpp/shard_affinity.h"
@@ -68,6 +69,16 @@ int main(int argc, char** argv) {
         (void)r.try_set(0);
         --r;
         return static_cast<int>(r.value());
+    }
+    if (::strcmp(mode, "non_null_assume_null") == 0) {
+        int* volatile p = nullptr;
+        auto nn = non_null<int*>::assume_non_null(p);
+        return *nn;
+    }
+    if (::strcmp(mode, "nullable_unwrap_null") == 0) {
+        int* volatile p = nullptr;
+        nullable_ptr<int*> np(p);
+        return *np.unwrap_or_trap();
     }
 
     ::fprintf(stderr, "unknown mode: %s\n", mode);

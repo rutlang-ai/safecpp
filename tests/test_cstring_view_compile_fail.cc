@@ -31,6 +31,16 @@ void reject_private_c_string_view_ctor(const char* p) {
     (void)forged;
 }
 
+void reject_unterminated_literal_array() {
+    static constexpr char non_nul[2] = {'a', 'b'};
+    // expected-error@+1 {{call to consteval function 'safecpp::c_string_view::from_literal<2UL>' is not a constant expression}}
+    (void)c_string_view::from_literal(non_nul);
+
+    static constexpr char non_nul_single[1] = {'x'};
+    // expected-error@+1 {{call to consteval function 'safecpp::c_string_view::from_literal<1UL>' is not a constant expression}}
+    (void)c_string_view::from_literal(non_nul_single);
+}
+
 void reject_unchecked_tlv_methods(const u8 (&in)[16], u8 (&out)[16]) {
     bounded_reader r(in);
     bounded_writer w(out);

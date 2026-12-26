@@ -83,6 +83,10 @@ class c_string_view {
     size_t len_;
 
     constexpr c_string_view(const char* data, size_t len) noexcept : data_(data), len_(len) {}
+#if __cplusplus >= 202002L
+    // Never defined: calling this during consteval rejects non-NUL-terminated char arrays.
+    [[noreturn]] static void reject_unterminated_literal() noexcept;
+#endif
 
 public:
     constexpr c_string_view() noexcept : data_(""), len_(0) {}
@@ -95,10 +99,10 @@ public:
     template <size_t N>
         requires(N >= 1)
     SAFECPP_NODISCARD static consteval c_string_view from_literal(const char (&lit)[N]) noexcept {
-        for (size_t i = 0; i + 1 < N; ++i) {
+        for (size_t i = 0; i < N; ++i) {
             if (lit[i] == '\0') return c_string_view(lit, i);
         }
-        return c_string_view(lit, N - 1);
+        reject_unterminated_literal();
     }
 #endif
 

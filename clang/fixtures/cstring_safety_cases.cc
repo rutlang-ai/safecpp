@@ -1,6 +1,7 @@
 #include "safecpp/cstring_view.h"
 
 #include <array>
+#include <stdio.h>
 #include <span>
 #include <string>
 #include <string_view>
@@ -16,7 +17,12 @@ char* strncpy(char*, const char*, size_t);
 char* strncat(char*, const char*, size_t);
 int sprintf(char*, const char*, ...);
 int snprintf(char*, size_t, const char*, ...);
+int vsnprintf(char*, size_t, const char*, __builtin_va_list);
 int printf(const char*, ...);
+int vprintf(const char*, __builtin_va_list);
+int vfprintf(FILE*, const char*, __builtin_va_list);
+int vdprintf(int, const char*, __builtin_va_list);
+void vsyslog(int, const char*, __builtin_va_list);
 void* memcpy(void*, const void*, size_t);
 void* memset(void*, int, size_t);
 void bzero(void*, size_t);
@@ -321,6 +327,39 @@ void good_conditional_literal_fmt_and_unevaluated(bool flag, std::string_view sv
         dead[4] = '\0';
         strcpy(dead, "abc");
     }
+}
+
+// --- 5. va_list formatting functions (format/capacity checked, va_list not indexed as %s) ---
+
+size_t good_va_list_literal_percent_s(FILE* stream, int fd, int prio, __builtin_va_list args) {
+    char buf[32];
+    (void)vprintf("%s", args);
+    (void)vfprintf(stream, "%s", args);
+    (void)vdprintf(fd, "%s", args);
+    vsyslog(prio, "%s", args);
+    (void)vsnprintf(buf, sizeof(buf), "%s", args);
+    return strlen(buf);
+}
+
+void bad_va_list_format_and_capacity(char* dst, FILE* stream, int fd, int prio,
+                                     const char* user_fmt, __builtin_va_list args) {
+    char buf[32]{};
+    // expected-warning@+1 {{[cstring] non-literal format string passed to 'vprintf'}}
+    (void)vprintf(user_fmt, args);
+    // expected-warning@+1 {{[cstring] non-literal format string passed to 'vfprintf'}}
+    (void)vfprintf(stream, user_fmt, args);
+    // expected-warning@+1 {{[cstring] non-literal format string passed to 'vdprintf'}}
+    (void)vdprintf(fd, user_fmt, args);
+    // expected-warning@+1 {{[cstring] non-literal format string passed to 'vsyslog'}}
+    vsyslog(prio, user_fmt, args);
+    // expected-warning@+1 {{[cstring] non-literal format string passed to 'vsnprintf'}}
+    (void)vsnprintf(buf, sizeof(buf), user_fmt, args);
+    // expected-warning@+1 {{[cstring] sizeof pointer passed as buffer capacity to 'vsnprintf'}}
+    (void)vsnprintf(dst, sizeof(dst), "%s", args);
+    size_t pos = 0;
+    // expected-warning@+1 {{[cstring] unchecked accumulation of 'vsnprintf' return value can overflow on truncation or negative error}}
+    pos += static_cast<size_t>(vsnprintf(buf + pos, sizeof(buf) - pos, "%s", args));
+    (void)pos;
 }
 
 }  // namespace cstring_cases

@@ -16,7 +16,16 @@ using namespace safecpp;
 
 // Compile-time checks (C++20/23)
 constexpr c_string_view kLit = c_string_view::from_literal("hello");
+static constexpr char kNulArray[4] = {'a', 'b', 'c', '\0'};
+constexpr c_string_view kFromArray = c_string_view::from_literal(kNulArray);
+static constexpr char kEmbeddedLit[] = "a\0b";
+constexpr c_string_view kEmbedded = c_string_view::from_literal(kEmbeddedLit);
 static_assert(kLit.size() == 5);
+static_assert(kFromArray.size() == 3);
+static_assert(kFromArray.equals(c_string_view::from_literal("abc")));
+static_assert(kEmbedded.size() == 1);
+static_assert(kEmbedded.equals(c_string_view::from_literal("a")));
+static_assert(c_string_view::from_literal("").empty());
 static_assert(!kLit.empty());
 static_assert(kLit.equals(c_string_view::from_literal("hello")));
 static_assert(!kLit.equals(c_string_view::from_literal("world")));

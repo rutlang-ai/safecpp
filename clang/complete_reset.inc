@@ -156,14 +156,20 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
         const FunctionDecl* fn;
         const Record& record;
         struct AliasTargets {
+            bool receiver = false;
             std::set<const VarDecl*> locals;
             std::set<const Field*> fields;
 
-            bool empty() const { return locals.empty() && fields.empty(); }
+            bool empty() const { return !receiver && locals.empty() && fields.empty(); }
+            bool only_receiver() const {
+                return receiver && locals.empty() && fields.empty();
+            }
             bool operator==(const AliasTargets& other) const {
-                return locals == other.locals && fields == other.fields;
+                return receiver == other.receiver && locals == other.locals &&
+                       fields == other.fields;
             }
             void insert(const AliasTargets& other) {
+                receiver = receiver || other.receiver;
                 locals.insert(other.locals.begin(), other.locals.end());
                 fields.insert(other.fields.begin(), other.fields.end());
             }
@@ -305,6 +311,14 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
             }
         }
 
+        const Field* field_for_member_decl(const MemberExpr* mem) const {
+            if (!mem) return nullptr;
+            auto* f = dyn_cast<FieldDecl>(mem->getMemberDecl());
+            if (!f) return nullptr;
+            auto it = record.indices.find(f);
+            return it == record.indices.end() ? nullptr : &record.fields[it->second];
+        }
+
         const Field* member(const Expr* expr, unsigned depth = 0) const {
             if (depth > 32) return nullptr;
             if (const auto* v = variable(expr); v && v->getDeclContext() == fn &&
@@ -313,10 +327,7 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                 return member(v->getInit(), depth + 1);
             const auto* m = dyn_cast<MemberExpr>(expr->IgnoreParenImpCasts());
             if (!m || !owner(m->getBase())) return nullptr;
-            auto* f = dyn_cast<FieldDecl>(m->getMemberDecl());
-            if (!f) return nullptr;
-            auto it = record.indices.find(f);
-            return it == record.indices.end() ? nullptr : &record.fields[it->second];
+            return field_for_member_decl(m);
         }
 
         struct LocalWriteTarget {
@@ -454,9 +465,28 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
             if (const auto* bin = dyn_cast<BinaryOperator>(sub);
                 bin && bin->getOpcode() == BO_Comma)
                 return collect_addr_of_targets(bin->getRHS(), state, out, depth + 1);
+            if (owner(sub, depth + 1)) {
+                out.receiver = true;
+                return true;
+            }
             if (const auto* f = member(sub)) {
                 out.fields.insert(f);
                 return true;
+            }
+            if (const auto* uop = dyn_cast<UnaryOperator>(sub);
+                uop && uop->getOpcode() == UO_Deref) {
+                return collect_pointer_expr_targets(uop->getSubExpr(), state, out, depth + 1);
+            }
+            if (const auto* ref = dyn_cast<DeclRefExpr>(sub)) {
+                if (const auto* v = dyn_cast<VarDecl>(ref->getDecl());
+                    v && v->getType()->isReferenceType() && v->getDeclContext() == fn &&
+                    v->hasLocalStorage() && !lvalue_local_ref_target(v, depth + 1)) {
+                    if (auto it = state.ref_targets.find(v);
+                        it != state.ref_targets.end() && !it->second.empty()) {
+                        out.insert(it->second);
+                        return state.ref_unknown.count(v) == 0;
+                    }
+                }
             }
             llvm::SmallVector<LocalWriteTarget, 4> direct_locals;
             llvm::SmallVector<const Field*, 4> direct_fields;
@@ -470,11 +500,43 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
             return (local_ok || member_ok) && !out.empty();
         }
 
+        void classify_receiver_base(const Expr* base, bool is_arrow, const State& state,
+                                    bool& may_owner, bool& must_owner, unsigned depth = 0) const {
+            may_owner = false;
+            must_owner = false;
+            if (!base || depth > 16) return;
+            if (owner(base, depth)) {
+                may_owner = true;
+                must_owner = true;
+                return;
+            }
+            AliasTargets targets;
+            const bool ok = is_arrow
+                                ? collect_pointer_expr_targets(base, state, targets, depth + 1)
+                                : collect_addr_of_targets(base, state, targets, depth + 1);
+            if (targets.receiver) {
+                may_owner = true;
+                must_owner = ok && targets.only_receiver();
+            }
+        }
+
+        bool may_be_owner(const Expr* expr, const State& state, unsigned depth = 0) const {
+            bool may_owner = false;
+            bool must_owner = false;
+            classify_receiver_base(expr, expr && expr->getType()->isPointerType(), state, may_owner,
+                                   must_owner, depth);
+            return may_owner;
+        }
+
         bool collect_pointer_expr_targets(const Expr* expr, const State& state, AliasTargets& out,
                                           unsigned depth = 0) const {
             if (!expr || depth > 16) return false;
             expr = expr->IgnoreParenImpCasts();
             if (is_null_ptr_expr(expr)) return true;
+            if (isa<CXXThisExpr>(expr) && method(fn)) {
+                out.receiver = true;
+                return true;
+            }
             if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr))
                 return collect_pointer_expr_targets(cast->getSubExpr(), state, out, depth + 1);
             if (const auto* list = dyn_cast<InitListExpr>(expr)) {
@@ -604,6 +666,13 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
         }
 
         bool alias_targets_stale(const AliasTargets& targets, const State& state) const {
+            if (targets.receiver) {
+                for (const auto& f : record.fields) {
+                    if (f.policy == Policy::Reset &&
+                        !state.fields.test(record.indices.lookup(f.decl)))
+                        return true;
+                }
+            }
             for (const VarDecl* local : targets.locals) {
                 if (state.stale_locals.count(local) != 0) return true;
             }
@@ -866,6 +935,18 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                            !state.fields.test(record.indices.lookup(f->decl));
                 if (const auto* v = value_local(expr)) return state.stale_locals.count(v) != 0;
                 if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !owner(mem->getBase())) {
+                    if (const Field* f = field_for_member_decl(mem)) {
+                        bool may_owner = false;
+                        bool must_owner = false;
+                        classify_receiver_base(mem->getBase(), mem->isArrow(), state, may_owner,
+                                               must_owner, depth + 1);
+                        if (may_owner) {
+                            if (matches(f, Policy::Reset) &&
+                                !state.fields.test(record.indices.lookup(f->decl)))
+                                return true;
+                            if (must_owner) return false;
+                        }
+                    }
                     if (mem->isArrow()) {
                         AliasTargets targets;
                         const bool all_resolved =
@@ -982,6 +1063,22 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
             if (const auto* f = member(expr)) {
                 add_unique_field(out, f);
                 return true;
+            }
+            if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && state) {
+                if (const Field* f = field_for_member_decl(mem)) {
+                    bool may_owner = false;
+                    bool must_owner = false;
+                    classify_receiver_base(mem->getBase(), mem->isArrow(), *state, may_owner,
+                                           must_owner, depth + 1);
+                    if (may_owner) {
+                        if (!must_owner) {
+                            is_conditional = true;
+                            if (all_resolved) *all_resolved = false;
+                        }
+                        add_unique_field(out, f);
+                        return true;
+                    }
+                }
             }
             if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
                 is_conditional = true;
@@ -1169,6 +1266,13 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                 AliasTargets dst_targets;
                 const bool all_resolved =
                     collect_pointer_expr_targets(byte_op.dst, state, dst_targets);
+                if (dst_targets.receiver) {
+                    for (const auto& f : record.fields) {
+                        apply_member_store(&f, call, byte_op.src, /*compound=*/false,
+                                           /*increment=*/false, /*is_conditional=*/true, src_stale,
+                                           state, diagnose);
+                    }
+                }
                 for (const Field* f : dst_targets.fields) {
                     apply_member_store(f, call, byte_op.src, /*compound=*/false,
                                        /*increment=*/false, /*is_conditional=*/true, src_stale,
@@ -1187,26 +1291,38 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
             const auto* target = call->getDirectCallee();
             if (!target) return;
             if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
-                op && op->getOperator() == OO_Equal && owner(op->getArg(0))) {
+                op && op->getOperator() == OO_Equal && may_be_owner(op->getArg(0), state)) {
                 if (diagnose)
                     gate.report(call->getSourceRange(),
                                 "whole-object overwrite bypasses field policies");
                 return;
             }
             if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
-                op && op->getNumArgs() == 2 && !owner(op->getArg(0)) &&
+                op && op->getNumArgs() == 2 && !may_be_owner(op->getArg(0), state) &&
                 (op->getOperator() == OO_Equal || is_compound_assign_op(op->getOperator()))) {
                 store(op->getArg(0), op->getArg(1), op->getOperator() != OO_Equal, false, state,
                       diagnose);
                 return;
             }
+            bool may_recv = false;
+            bool must_recv = false;
             if (method(target)) {
                 const auto* m = dyn_cast<CXXMemberCallExpr>(call);
-                if (!m || !owner(m->getImplicitObjectArgument())) return;
-            } else if (!call->getNumArgs() || !owner(call->getArg(0)))
+                if (!m) return;
+                const Expr* recv = m->getImplicitObjectArgument();
+                classify_receiver_base(recv, recv && recv->getType()->isPointerType(), state,
+                                       may_recv, must_recv);
+                if (!may_recv) return;
+            } else if (!call->getNumArgs()) {
                 return;
+            } else {
+                const Expr* recv = call->getArg(0);
+                classify_receiver_base(recv, recv && recv->getType()->isPointerType(), state,
+                                       may_recv, must_recv);
+                if (!may_recv) return;
+            }
             if (has(target, "safecpp.publish") && diagnose) publish(call->getExprLoc(), state);
-            if (!target->getReturnType()->isVoidType()) return;
+            if (!must_recv || !target->getReturnType()->isVoidType()) return;
             for (const auto* attr : target->specific_attrs<AnnotateAttr>()) {
                 auto name = attr->getAnnotation();
                 const auto policy = effect(name);
@@ -1242,22 +1358,10 @@ class CompleteResetVisitor : public RecursiveASTVisitor<CompleteResetVisitor> {
                                 if (init && init->isLValue() &&
                                     !isa<ExprWithCleanups, MaterializeTemporaryExpr,
                                          CXXBindTemporaryExpr>(init)) {
-                                    llvm::SmallVector<LocalWriteTarget, 4> ref_locals;
-                                    llvm::SmallVector<const Field*, 4> ref_fields;
-                                    bool local_ok = true;
-                                    bool member_ok = true;
-                                    bool dummy_cond = false;
-                                    collect_local_write_targets(init, ref_locals, false, 0, &state,
-                                                                &local_ok);
-                                    collect_member_targets(init, ref_fields, dummy_cond, 0, &state,
-                                                           &member_ok);
                                     AliasTargets targets;
-                                    for (const LocalWriteTarget& t : ref_locals)
-                                        targets.locals.insert(t.var);
-                                    for (const Field* f : ref_fields) targets.fields.insert(f);
-                                    state.set_ref_targets(v, targets,
-                                                          (local_ok || member_ok) &&
-                                                              !targets.empty());
+                                    const bool ok =
+                                        collect_addr_of_targets(init, state, targets, 0);
+                                    state.set_ref_targets(v, targets, ok && !targets.empty());
                                 } else {
                                     state.erase_ref_targets(v);
                                 }

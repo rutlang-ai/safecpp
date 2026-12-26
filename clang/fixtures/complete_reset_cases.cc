@@ -1927,4 +1927,119 @@ struct SAFECPP_REUSABLE ByteCopyResetEntry {
         return true;
     }
 };
+
+struct SAFECPP_REUSABLE ReceiverAliasEntry {
+    SAFECPP_PRESERVE int preserved = 0;
+    SAFECPP_RESET_FIELD int value = 0;
+
+    SAFECPP_ACQUIRE bool good_reset_via_self() {
+        auto* const self = this;
+        self->value = 0;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool good_unrelated_other_ptr() {
+        int saved = value;
+        ReceiverAliasEntry other{};
+        auto* p = &other;
+        p->value = saved;
+        p->preserved = 1;
+        value = 0;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_restore_via_self() {
+        int saved = value;
+        value = 0;
+        auto* const self = this;
+        self->value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_cond_ptr_restore(ReceiverAliasEntry& other, bool flag) {
+        int saved = value;
+        value = 0;
+        auto* p = flag ? this : &other;
+        p->value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_cond_ptr_cannot_prove_reset(ReceiverAliasEntry& other, bool flag) {
+        auto* p = flag ? this : &other;
+        p->value = 0;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_preserved_write_via_self() {
+        value = 0;
+        auto* const self = this;
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        self->preserved = 1;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_preserved_write_via_cond_ptr(ReceiverAliasEntry& other, bool flag) {
+        value = 0;
+        auto* p = flag ? this : &other;
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        p->preserved = 1;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_preserved_write_via_deref_ref() {
+        value = 0;
+        auto* self = this;
+        auto& r = *self;
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        r.preserved = 1;
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_stale_read_via_self() {
+        auto* const self = this;
+        int saved = self->value;
+        value = 0;
+        value = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_field_ptr_from_self() {
+        int saved = value;
+        auto* const self = this;
+        int* vp = &self->value;
+        value = 0;
+        *vp = saved;
+        // expected-warning@+1 {{publication may not reset field 'value'}}
+        return true;
+    }
+
+    SAFECPP_ACQUIRE bool bad_memset_self() {
+        value = 0;
+        auto* const self = this;
+        // expected-warning@+1 {{write to preserved field 'preserved'}}
+        __builtin_memset(self, 0, sizeof(*self));
+        return true;
+    }
+};
+
+SAFECPP_ACQUIRE bool bad_free_fn_receiver_ptr_restore(ReceiverAliasEntry& slot) {
+    int saved = slot.value;
+    slot.value = 0;
+    auto* p = &slot;
+    p->value = saved;
+    // expected-warning@+1 {{publication may not reset field 'value'}}
+    return true;
+}
+
+SAFECPP_ACQUIRE bool bad_free_fn_receiver_ptr_preserved(ReceiverAliasEntry& slot) {
+    slot.value = 0;
+    auto* p = &slot;
+    // expected-warning@+1 {{write to preserved field 'preserved'}}
+    p->preserved = 1;
+    return true;
+}
 }  // namespace reset_cases

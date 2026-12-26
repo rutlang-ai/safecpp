@@ -2,6 +2,8 @@
 
 `safecpp` is a standalone, freestanding C++23 safety toolkit combining compile-time safe types, Clang AST / UAF / CFG static enforcement plugins, and TLA+ formal verification helpers.
 
+See the [safety check roadmap](docs/safety-check-roadmap.md) for lessons from public fixes, proposed checks and acceptance tests.
+
 ## Check C++ lifetimes and initialization with `safecpp check`
 
 Use Python 3, CMake and a Clang compiler matching the LLVM and Clang

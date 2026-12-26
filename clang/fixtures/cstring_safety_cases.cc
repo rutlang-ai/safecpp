@@ -108,7 +108,9 @@ size_t good_nul_terminated_sources(safecpp::c_string_view csv,
                                    std::string_view sv,
                                    bool flag) {
     char out[32]{};
-    (void)snprintf(out, sizeof(out), "%.*s", static_cast<int>(sv.size()), sv.data());
+    const int lim = sv.size() < sizeof(out) ? static_cast<int>(sv.size())
+                                            : static_cast<int>(sizeof(out) - 1);
+    (void)snprintf(out, sizeof(out), "%.*s", lim, sv.data());
     size_t blen = 0;
     (void)safecpp::bounded_strlen(sv.data(), sv.size(), &blen);
     const char* chosen = flag ? trusted : "fallback";
@@ -424,6 +426,113 @@ void bad_fortified_snprintf_chk(const char* raw, const char* user_fmt, __builtin
     // expected-warning@+2 {{[cstring] unbounded C-string function '__builtin___vsprintf_chk' risks buffer overflow}}
     // expected-warning@+1 {{[cstring] non-literal format string passed to '__builtin___vsprintf_chk'}}
     (void)__builtin___vsprintf_chk(buf, 0, sizeof(buf), user_fmt, args);
+}
+
+// --- 7. %n arg counting, %.*s nonnegative precision, and pointer-address escape ---
+
+void test_percent_n_arg_counting(const char* raw) {
+    int count = 0;
+    (void)printf("%n%s", &count, "ok");
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to unbounded '%s' in 'printf'}}
+    (void)printf("%n%s", &count, raw);
+}
+
+void test_dynamic_precision_nonnegative(int n, unsigned char u8_len, std::string_view sv,
+                                        const char* raw) {
+    char out[32]{};
+    // Positive: proven nonnegative precision or proven NUL-terminated string.
+    (void)printf("%.*s", 4, sv.data());
+    (void)printf("%.*s", n >= 0 ? n : 0, sv.data());
+    (void)printf("%.*s", static_cast<int>(u8_len), sv.data());
+    (void)printf("%.*s", n, "ok");
+
+    // Negative: negative, unvalidated, narrowing, or positional dynamic precision.
+    // expected-warning@+1 {{[cstring] non-NUL-terminated view 'std::basic_string_view::data()' passed to '%.*s' in 'printf' with precision not proven nonnegative}}
+    (void)printf("%.*s", -1, sv.data());
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to '%.*s' in 'printf' with precision not proven nonnegative}}
+    (void)printf("%.*s", n, raw);
+    // expected-warning@+1 {{[cstring] non-NUL-terminated view 'std::basic_string_view::data()' passed to '%.*s' in 'snprintf' with precision not proven nonnegative}}
+    (void)snprintf(out, sizeof(out), "%.*s", static_cast<int>(sv.size()), sv.data());
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to '%.*s' in 'printf' with precision not proven nonnegative}}
+    (void)printf("%2$.*1$s", n, raw);
+}
+
+void replace(const char** out);
+void replace_void(void* out);
+void replace_ref(const char*& out);
+void inspect_const(const char* const* p);
+
+size_t bad_pointer_address_escape_pp() {
+    const char* p = "ok";
+    replace(&p);
+    // expected-warning@+1 {{[cstring] buffer 'p' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(p);
+}
+
+size_t bad_pointer_address_escape_void() {
+    const char* p = "ok";
+    replace_void(&p);
+    // expected-warning@+1 {{[cstring] buffer 'p' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(p);
+}
+
+size_t bad_pointer_ref_escape() {
+    const char* p = "ok";
+    replace_ref(p);
+    // expected-warning@+1 {{[cstring] buffer 'p' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(p);
+}
+
+size_t bad_pointer_indirect_overwrite(const char* raw) {
+    const char* p = "ok";
+    const char** pp = &p;
+    *pp = raw;
+    // expected-warning@+1 {{[cstring] buffer 'p' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(p);
+}
+
+size_t good_pointer_const_inspect() {
+    const char* p = "ok";
+    inspect_const(&p);
+    return strlen(p);
+}
+
+size_t bad_raw_write_overwrites_pointer_slot(const char* raw) {
+    const char* p1 = "ok";
+    memcpy(&p1, &raw, sizeof(p1));
+    // expected-warning@+1 {{[cstring] buffer 'p1' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t a = strlen(p1);
+    const char* p2 = "ok";
+    memset(&p2, 0, sizeof(p2));
+    // expected-warning@+1 {{[cstring] buffer 'p2' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t b = strlen(p2);
+    const char* p3 = "ok";
+    bzero(&p3, sizeof(p3));
+    // expected-warning@+1 {{[cstring] buffer 'p3' without proven NUL termination passed to C-string function 'strlen'}}
+    return a + b + strlen(p3);
+}
+
+void bad_raw_write_overwrites_nonneg_int(const void* src, const char* raw) {
+    int n1 = 4;
+    memcpy(&n1, src, sizeof(n1));
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to '%.*s' in 'printf' with precision not proven nonnegative}}
+    (void)printf("%.*s", n1, raw);
+    int n2 = 4;
+    memset(&n2, 0xff, sizeof(n2));
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to '%.*s' in 'printf' with precision not proven nonnegative}}
+    (void)printf("%.*s", n2, raw);
+}
+
+struct Counter {
+    unsigned next_u();
+    int next_i();
+};
+
+void bad_non_const_member_clamp(Counter& c, const char* raw) {
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to '%.*s' in 'printf' with precision not proven nonnegative}}
+    (void)printf("%.*s", c.next_u() < 10 ? static_cast<int>(c.next_u()) : 0, raw);
+    // expected-warning@+1 {{[cstring] buffer 'raw' without proven NUL termination passed to '%.*s' in 'printf' with precision not proven nonnegative}}
+    (void)printf("%.*s", c.next_i() >= 0 ? c.next_i() : 0, raw);
 }
 
 }  // namespace cstring_cases

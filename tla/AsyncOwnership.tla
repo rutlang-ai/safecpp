@@ -73,6 +73,17 @@ CancelAfterComplete ==
     /\ state = "Completed"
     /\ UNCHANGED vars
 
+\* Cancel arriving from any state other than Submitted is a harmless no-op.
+CancelNoOp ==
+    /\ state # "Submitted"
+    /\ UNCHANGED vars
+
+\* Idempotent close when already closing and no Submitted op needs cancelling.
+CloseIdempotent ==
+    /\ closing
+    /\ state # "Submitted"
+    /\ UNCHANGED vars
+
 DeliverCompletion ==
     /\ state \in {"Submitted", "CancelRequested"}
     /\ completed_gen # gen
@@ -93,7 +104,7 @@ ReleaseUser ==
     /\ UNCHANGED <<state, gen, in_flight, closing, completed_gen, recycled_unsafe>>
 
 RequestClose ==
-    /\ ~closing
+    /\ (~closing \/ state = "Submitted")
     /\ closing' = TRUE
     /\ state' = IF state = "Submitted" THEN "CancelRequested" ELSE state
     /\ UNCHANGED <<gen, in_flight, active_users, completed_gen, recycled_unsafe>>
@@ -108,7 +119,7 @@ ProveQuiescentAndRecycle ==
          /\ closing' = FALSE
          /\ UNCHANGED <<in_flight, active_users, completed_gen>>
        ELSE
-         /\ (state = "Completed" \/ (state = "Idle" /\ closing))
+         /\ state \in {"Idle", "Completed"}
          /\ ~in_flight
          /\ active_users = 0
          /\ state' = "Idle"

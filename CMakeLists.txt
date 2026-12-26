@@ -377,6 +377,12 @@ if(SAFECPP_BUILD_TESTS)
         add_test(NAME test_safecpp_async_ownership_tla
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_async_ownership_tla.py
+                --trace-binary $<TARGET_FILE:test_safecpp_async_ownership>
+        )
+        add_test(NAME test_safecpp_async_ownership_lean
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_async_ownership_lean.py
+                --trace-binary $<TARGET_FILE:test_safecpp_async_ownership>
         )
         if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)

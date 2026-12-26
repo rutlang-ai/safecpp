@@ -20,6 +20,8 @@ char* strncpy(char*, const char*, size_t);
 char* strncat(char*, const char*, size_t);
 size_t strlcpy(char*, const char*, size_t);
 size_t strlcat(char*, const char*, size_t);
+long strtol(const char*, char**, int);
+double strtod(const char*, char**);
 int sprintf(char*, const char*, ...);
 int snprintf(char*, size_t, const char*, ...);
 int vsnprintf(char*, size_t, const char*, __builtin_va_list);
@@ -1134,6 +1136,68 @@ size_t test_operator_call_param_offsets() {
     MemberExplicitThisOp{}(b10, 0);
     // expected-warning@+1 {{[cstring] buffer 'b10' without proven NUL termination passed to C-string function 'strlen'}}
     return r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9 + strlen(b10);
+}
+
+// --- 16. Dereferenced pointer-to-pointer aliases and strto* endptr propagation ---
+
+size_t bad_deref_pp_backing_aliases() {
+    char b1[4] = "abc";
+    char* p1 = b1;
+    char** pp1 = &p1;
+    char* q1 = *pp1;
+    q1[3] = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'b1' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r1 = strlen(b1);
+
+    char b2[4] = "abc";
+    char* p2 = b2;
+    char** pp2 = &p2;
+    char* q2 = pp2[0];
+    q2[3] = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'b2' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r2 = strlen(b2);
+
+    char b3[4] = "abc";
+    char* p3 = b3;
+    char** pp3 = &p3;
+    (*pp3)[3] = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'b3' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r3 = strlen(b3);
+
+    char b4[4] = "abc";
+    char* p4 = b4;
+    char** pp4 = &p4;
+    pp4[0][3] = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'b4' without proven NUL termination passed to C-string function 'strlen'}}
+    return r1 + r2 + r3 + strlen(b4);
+}
+
+size_t test_strto_endptr_aliases() {
+    char b1[4] = "123";
+    char* end1 = nullptr;
+    (void)strtol(b1, &end1, 10);
+    *end1 = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'b1' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r1 = strlen(b1);
+
+    char b2[4] = "1.5";
+    char* end2 = nullptr;
+    char** pp2 = &end2;
+    (void)strtod(b2, pp2);
+    *end2 = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'b2' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r2 = strlen(b2);
+
+    char b3[4] = "123";
+    char* end3 = b3;
+    (void)strtol(end3, &end3, 10);
+    *end3 = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'b3' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r3 = strlen(b3);
+
+    char b4[4] = "123";
+    (void)strtol(b4, nullptr, 10);
+    return r1 + r2 + r3 + strlen(b4);
 }
 
 }  // namespace cstring_cases

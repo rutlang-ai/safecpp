@@ -524,6 +524,26 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                 collect_aliased_char_arrays(sub, state, fn, out, depth + 1);
             return;
         }
+        if (const auto* uo = dyn_cast<UnaryOperator>(inner); uo && uo->getOpcode() == UO_Deref) {
+            std::set<const VarDecl*> slots;
+            collect_aliased_local_ptrs_or_ints(uo->getSubExpr(), state, fn, slots, depth + 1);
+            for (const VarDecl* slot : slots) {
+                auto it = state.ptr_aliases.find(slot);
+                if (it != state.ptr_aliases.end())
+                    out.insert(it->second.begin(), it->second.end());
+            }
+            return;
+        }
+        if (const auto* sub = dyn_cast<ArraySubscriptExpr>(inner)) {
+            std::set<const VarDecl*> slots;
+            collect_aliased_local_ptrs_or_ints(sub->getBase(), state, fn, slots, depth + 1);
+            for (const VarDecl* slot : slots) {
+                auto it = state.ptr_aliases.find(slot);
+                if (it != state.ptr_aliases.end())
+                    out.insert(it->second.begin(), it->second.end());
+            }
+            return;
+        }
         if (const auto* ref = dyn_cast<DeclRefExpr>(inner)) {
             if (const auto* v = dyn_cast<VarDecl>(ref->getDecl());
                 v && (!fn || v->getDeclContext() == fn)) {
@@ -2366,11 +2386,48 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                            "'; use bounded_strlen, c_string_view, or SAFECPP_NUL_TERMINATED");
             }
         };
+        if (name == "strtol" || name == "strtoul" || name == "strtoll" || name == "strtoull" ||
+            name == "strtod" || name == "strtof" || name == "strtold" || name == "strtoimax" ||
+            name == "strtoumax") {
+            check_read_arg(0);
+            if (call->getNumArgs() >= 2) {
+                // Collect input-buffer aliases before modifying endptr slots so
+                // self-referential calls like strtol(end, &end, 10) keep them.
+                std::set<const VarDecl*> src_aliases;
+                collect_aliased_char_arrays(call->getArg(0), state, enclosing_fn, src_aliases);
+                std::set<const VarDecl*> end_slots;
+                collect_aliased_local_ptrs_or_ints(call->getArg(1), state, enclosing_fn,
+                                                   end_slots);
+                const bool strong_update = [&]() {
+                    if (end_slots.size() != 1) return false;
+                    bool crossed = false;
+                    const Expr* inner = unwrap_byte_casts(call->getArg(1), crossed);
+                    const Expr* addr = inner ? addr_of_operand(inner) : nullptr;
+                    if (!addr) return false;
+                    const auto* ref = dyn_cast<DeclRefExpr>(addr->IgnoreParenImpCasts());
+                    if (!ref) return false;
+                    const auto* v = dyn_cast<VarDecl>(ref->getDecl());
+                    return v && (!enclosing_fn || v->getDeclContext() == enclosing_fn) &&
+                           v->hasLocalStorage() && v->getType()->isPointerType();
+                }();
+                for (const VarDecl* slot : end_slots) {
+                    state.proven_nul.erase(slot);
+                    state.nonneg_ints.erase(slot);
+                    if (strong_update) {
+                        state.ptr_aliases.erase(slot);
+                        state.ptr_ptr_aliases.erase(slot);
+                    }
+                    if (slot->getType()->isPointerType() && !src_aliases.empty()) {
+                        auto& dst = state.ptr_aliases[slot];
+                        dst.insert(src_aliases.begin(), src_aliases.end());
+                    }
+                }
+            }
+            return;
+        }
         if (name == "strlen" || name == "__builtin_strlen" || name == "strdup" ||
             name == "__builtin_strdup" || name == "atoi" || name == "atol" || name == "atoll" ||
-            name == "atof" || name == "strtol" || name == "strtoul" || name == "strtoll" ||
-            name == "strtoull" || name == "strtod" || name == "strtof" || name == "strtold" ||
-            name == "puts" || name == "__builtin_puts" || name == "strchr" ||
+            name == "atof" || name == "puts" || name == "__builtin_puts" || name == "strchr" ||
             name == "__builtin_strchr" || name == "strrchr" || name == "__builtin_strrchr") {
             check_read_arg(0);
             return;

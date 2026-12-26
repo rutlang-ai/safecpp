@@ -1558,8 +1558,18 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         FlowState& state;
         bool diagnose;
 
-        StmtFlow(CStringSafetyVisitor& o, const FunctionDecl* f, FlowState& s, bool d)
-            : owner(o), fn(f), state(s), diagnose(d) {}
+        const llvm::DenseSet<const Stmt*>& cfg_stmts;
+        const Stmt* root_stmt = nullptr;
+
+        StmtFlow(CStringSafetyVisitor& o, const FunctionDecl* f, FlowState& s, bool d,
+                 const llvm::DenseSet<const Stmt*>& c, const Stmt* r)
+            : owner(o), fn(f), state(s), diagnose(d), cfg_stmts(c), root_stmt(r) {}
+
+        bool TraverseStmt(Stmt* stmt) {
+            if (!stmt) return true;
+            if (stmt != root_stmt && cfg_stmts.count(stmt) != 0) return true;
+            return RecursiveASTVisitor<StmtFlow>::TraverseStmt(stmt);
+        }
 
         bool TraverseConceptDecl(ConceptDecl*) { return true; }
         bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
@@ -1633,6 +1643,59 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
             return true;
         }
 
+        void invalidate_lvalue_mutation(const Expr* lhs) {
+            if (!lhs) return;
+            lhs = lhs->IgnoreParenImpCasts();
+            if (const auto* ref = dyn_cast<DeclRefExpr>(lhs)) {
+                if (const auto* v = dyn_cast<VarDecl>(ref->getDecl())) {
+                    if (v->getType()->isPointerType())
+                        state.proven_nul.erase(v);
+                    else if (v->getType()->isIntegerType())
+                        state.nonneg_ints.erase(v);
+                }
+                return;
+            }
+            if (const auto* sub = dyn_cast<ArraySubscriptExpr>(lhs)) {
+                if (const VarDecl* dv = direct_local_var(sub->getBase(), fn)) {
+                    uint64_t cap = 0;
+                    if (is_char_array_var(dv, cap)) {
+                        int64_t idx = 0;
+                        const bool const_idx = owner.eval_i64(sub->getIdx(), idx);
+                        const bool safe_interior =
+                            state.proven_nul_tail.count(dv) != 0 && const_idx && idx >= 0 &&
+                            static_cast<uint64_t>(idx) + 1 < cap;
+                        if (!safe_interior) {
+                            std::set<const VarDecl*> single{dv};
+                            invalidate_arrays(state, single);
+                        }
+                        return;
+                    }
+                }
+                std::set<const VarDecl*> touched_slots;
+                owner.collect_aliased_local_ptrs_or_ints(sub->getBase(), state, fn, touched_slots);
+                invalidate_local_vars(state, touched_slots);
+                std::set<const VarDecl*> touched;
+                owner.collect_aliased_char_arrays(sub->getBase(), state, fn, touched);
+                invalidate_arrays(state, touched);
+                return;
+            }
+            if (const auto* deref = dyn_cast<UnaryOperator>(lhs);
+                deref && deref->getOpcode() == UO_Deref) {
+                const Expr* pexpr = deref->getSubExpr()->IgnoreParenImpCasts();
+                if (const auto* inc = dyn_cast<UnaryOperator>(pexpr);
+                    inc && (inc->getOpcode() == UO_PostInc || inc->getOpcode() == UO_PreInc ||
+                            inc->getOpcode() == UO_PostDec || inc->getOpcode() == UO_PreDec)) {
+                    pexpr = inc->getSubExpr();
+                }
+                std::set<const VarDecl*> touched_slots;
+                owner.collect_aliased_local_ptrs_or_ints(pexpr, state, fn, touched_slots);
+                invalidate_local_vars(state, touched_slots);
+                std::set<const VarDecl*> touched;
+                owner.collect_aliased_char_arrays(pexpr, state, fn, touched);
+                invalidate_arrays(state, touched);
+            }
+        }
+
         bool VisitBinaryOperator(const BinaryOperator* bin) {
             if (bin->getOpcode() == BO_AddAssign) {
                 if (diagnose) {
@@ -1653,26 +1716,11 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                         }
                     }
                 }
-                // `p += k` moves pointer forward; compound ops on integers may wrap or go negative.
-                if (const auto* ref = dyn_cast<DeclRefExpr>(bin->getLHS()->IgnoreParenImpCasts())) {
-                    if (const auto* v = dyn_cast<VarDecl>(ref->getDecl())) {
-                        if (v->getType()->isPointerType())
-                            state.proven_nul.erase(v);
-                        else if (v->getType()->isIntegerType())
-                            state.nonneg_ints.erase(v);
-                    }
-                }
+                invalidate_lvalue_mutation(bin->getLHS());
                 return true;
             }
             if (bin->isCompoundAssignmentOp()) {
-                if (const auto* ref = dyn_cast<DeclRefExpr>(bin->getLHS()->IgnoreParenImpCasts())) {
-                    if (const auto* v = dyn_cast<VarDecl>(ref->getDecl())) {
-                        if (v->getType()->isPointerType())
-                            state.proven_nul.erase(v);
-                        else if (v->getType()->isIntegerType())
-                            state.nonneg_ints.erase(v);
-                    }
-                }
+                invalidate_lvalue_mutation(bin->getLHS());
                 return true;
             }
             if (bin->getOpcode() != BO_Assign) return true;
@@ -1725,7 +1773,8 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                 deref && deref->getOpcode() == UO_Deref) {
                 const Expr* pexpr = deref->getSubExpr()->IgnoreParenImpCasts();
                 if (const auto* inc = dyn_cast<UnaryOperator>(pexpr);
-                    inc && (inc->getOpcode() == UO_PostInc || inc->getOpcode() == UO_PreInc))
+                    inc && (inc->getOpcode() == UO_PostInc || inc->getOpcode() == UO_PreInc ||
+                            inc->getOpcode() == UO_PostDec || inc->getOpcode() == UO_PreDec))
                     pexpr = inc->getSubExpr();
                 std::set<const VarDecl*> touched_slots;
                 owner.collect_aliased_local_ptrs_or_ints(pexpr, state, fn, touched_slots);
@@ -1776,15 +1825,7 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         bool VisitUnaryOperator(const UnaryOperator* op) {
             if (op->getOpcode() == UO_PreInc || op->getOpcode() == UO_PostInc ||
                 op->getOpcode() == UO_PreDec || op->getOpcode() == UO_PostDec) {
-                if (const auto* ref =
-                        dyn_cast<DeclRefExpr>(op->getSubExpr()->IgnoreParenImpCasts())) {
-                    if (const auto* v = dyn_cast<VarDecl>(ref->getDecl())) {
-                        if (v->getType()->isPointerType())
-                            state.proven_nul.erase(v);
-                        else if (v->getType()->isIntegerType())
-                            state.nonneg_ints.erase(v);
-                    }
-                }
+                invalidate_lvalue_mutation(op->getSubExpr());
             }
             return true;
         }
@@ -1855,6 +1896,16 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                 entry_state.proven_nul.insert(param);
         }
 
+        llvm::DenseSet<const Stmt*> cfg_stmts;
+        for (const CFGBlock* block : *cfg) {
+            if (!block) continue;
+            for (const CFGElement& elem : *block) {
+                if (auto cs = elem.getAs<CFGStmt>()) {
+                    if (const Stmt* s = cs->getStmt()) cfg_stmts.insert(s);
+                }
+            }
+        }
+
         const unsigned nblocks = cfg->getNumBlockIDs();
         std::vector<FlowState> in_states(nblocks);
         std::vector<bool> visited(nblocks, false);
@@ -1872,8 +1923,9 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
             FlowState state = in_states[block->getBlockID()];
             for (const CFGElement& elem : *block) {
                 if (auto cs = elem.getAs<CFGStmt>()) {
-                    StmtFlow flow(*this, fn, state, false);
-                    flow.TraverseStmt(const_cast<Stmt*>(cs->getStmt()));
+                    const Stmt* s = cs->getStmt();
+                    StmtFlow flow(*this, fn, state, false, cfg_stmts, s);
+                    flow.TraverseStmt(const_cast<Stmt*>(s));
                 }
             }
             for (const CFGBlock::AdjacentBlock& adj : block->succs()) {
@@ -1893,8 +1945,9 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
             FlowState state = in_states[block->getBlockID()];
             for (const CFGElement& elem : *block) {
                 if (auto cs = elem.getAs<CFGStmt>()) {
-                    StmtFlow flow(*this, fn, state, true);
-                    flow.TraverseStmt(const_cast<Stmt*>(cs->getStmt()));
+                    const Stmt* s = cs->getStmt();
+                    StmtFlow flow(*this, fn, state, true, cfg_stmts, s);
+                    flow.TraverseStmt(const_cast<Stmt*>(s));
                 }
             }
         }

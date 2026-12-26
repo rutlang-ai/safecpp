@@ -535,4 +535,73 @@ void bad_non_const_member_clamp(Counter& c, const char* raw) {
     (void)printf("%.*s", c.next_i() >= 0 ? c.next_i() : 0, raw);
 }
 
+// --- 8. CFG non-replay on conditional arms & compound/inc/dec char mutations ---
+
+size_t good_conditional_read_and_mutate_true_arm(bool flag) {
+    char buf[8] = "ok";
+    return flag ? strlen(buf) : (external_fill_raw(buf, sizeof(buf)), size_t{0});
+}
+
+size_t good_conditional_read_and_mutate_false_arm(bool flag) {
+    char buf[8] = "ok";
+    return flag ? (external_fill_raw(buf, sizeof(buf)), size_t{0}) : strlen(buf);
+}
+
+size_t good_conditional_nested_read(bool flag) {
+    char buf[8] = "ok";
+    return flag ? (1 + strlen(buf)) : (external_fill_raw(buf, sizeof(buf)), size_t{0});
+}
+
+size_t bad_read_after_conditional_mutate_join(bool flag) {
+    char buf[8] = "ok";
+    (void)(flag ? 0 : (external_fill_raw(buf, sizeof(buf)), 1));
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_compound_assign_tail_nul() {
+    char buf[4] = "abc";
+    buf[3] += 1;
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_preinc_tail_nul() {
+    char buf[4] = "abc";
+    ++buf[3];
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_deref_postinc_tail_nul() {
+    char buf[4] = "abc";
+    char* p = buf + 3;
+    (*p)++;
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_alias_subscript_or_assign_tail_nul() {
+    char buf[4] = "abc";
+    char* p = buf;
+    p[3] |= 1;
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_deref_pp_preinc() {
+    const char* p = "ok";
+    const char** pp = &p;
+    ++(*pp);
+    // expected-warning@+1 {{[cstring] buffer 'p' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(p);
+}
+
+size_t good_compound_and_inc_interior_with_tail_nul() {
+    char buf[8]{};
+    buf[0] += 1;
+    ++buf[1];
+    return strlen(buf);
+}
+
 }  // namespace cstring_cases

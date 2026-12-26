@@ -1200,4 +1200,86 @@ size_t test_strto_endptr_aliases() {
     return r1 + r2 + r3 + strlen(b4);
 }
 
+// --- 17. Live pointer-reference aliases and rebound captured pointer slots ---
+
+void mutate_char_pp(char**);
+
+size_t test_live_pointer_ref_aliases() {
+    char b1[4] = "abc";
+    char* p1 = nullptr;
+    char*& ref1 = p1;
+    p1 = b1;
+    ref1[3] = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'b1' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r1 = strlen(b1);
+
+    char b2[4] = "abc";
+    char* p2 = nullptr;
+    char* const& cref2 = p2;
+    p2 = b2;
+    cref2[3] = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'b2' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r2 = strlen(b2);
+
+    char old_buf[4] = "abc";
+    char new_buf[4] = "def";
+    char* p3 = old_buf;
+    char*& ref3 = p3;
+    p3 = new_buf;
+    ref3[3] = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'new_buf' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r3 = strlen(old_buf) + strlen(new_buf);
+    return r1 + r2 + r3;
+}
+
+size_t test_rebound_captured_and_escaped_ptr_slots() {
+    char b1[4] = "abc";
+    char* p1 = nullptr;
+    auto mutate = [&p1] { p1[3] = 'x'; };
+    p1 = b1;
+    mutate();
+    // expected-warning@+1 {{[cstring] buffer 'b1' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r1 = strlen(b1);
+
+    char b2[4] = "abc";
+    char* p2 = nullptr;
+    char** pp2 = &p2;
+    auto m2 = [pp2] { (*pp2)[3] = 'x'; };
+    p2 = b2;
+    m2();
+    // expected-warning@+1 {{[cstring] buffer 'b2' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r2 = strlen(b2);
+
+    char b3[4] = "abc";
+    char* p3 = nullptr;
+    char* const& cref3 = p3;
+    auto m3 = [&] { cref3[3] = 'x'; };
+    p3 = b3;
+    m3();
+    // expected-warning@+1 {{[cstring] buffer 'b3' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r3 = strlen(b3);
+
+    char b4[4] = "abc";
+    char* p4 = b4;
+    mutate_char_pp(&p4);
+    // expected-warning@+1 {{[cstring] buffer 'b4' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r4 = strlen(b4);
+
+    char b5[4] = "abc";
+    char* p5 = b5;
+    char** pp5 = &p5;
+    char**& ppref5 = pp5;
+    mutate_char_pp(ppref5);
+    // expected-warning@+1 {{[cstring] buffer 'b5' without proven NUL termination passed to C-string function 'strlen'}}
+    size_t r5 = strlen(b5);
+
+    char b6[4] = "abc";
+    char* p6 = b6;
+    char** pp6 = &p6;
+    char** const& cppref6 = pp6;
+    mutate_char_pp(cppref6);
+    // expected-warning@+1 {{[cstring] buffer 'b6' without proven NUL termination passed to C-string function 'strlen'}}
+    return r1 + r2 + r3 + r4 + r5 + strlen(b6);
+}
+
 }  // namespace cstring_cases

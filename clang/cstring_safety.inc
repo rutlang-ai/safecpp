@@ -397,12 +397,14 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
             if (!(!fn || cv->getDeclContext() == fn) || !cv->hasLocalStorage()) continue;
             if (cap.getCaptureKind() == LCK_ByRef) {
                 const QualType nt = cv->getType().getNonReferenceType();
-                if (nt.isConstQualified() && !is_lambda_type(nt)) continue;
+                const bool mutable_pointee_ptr = is_non_const_pointee_ptr(nt);
+                if (nt.isConstQualified() && !is_lambda_type(nt) && !mutable_pointee_ptr) continue;
                 uint64_t cap_sz = 0;
                 if (is_char_array_var(cv, cap_sz)) arrays_out.insert(cv);
                 if (auto it = state.ptr_aliases.find(cv); it != state.ptr_aliases.end())
                     arrays_out.insert(it->second.begin(), it->second.end());
-                if (nt->isPointerType() || nt->isIntegerType()) slots_out.insert(cv);
+                if (!nt.isConstQualified() && (nt->isPointerType() || nt->isIntegerType()))
+                    slots_out.insert(cv);
                 if (auto it = state.ptr_ptr_aliases.find(cv); it != state.ptr_ptr_aliases.end())
                     slots_out.insert(it->second.begin(), it->second.end());
             } else if (is_non_const_pointee_ptr(cv->getType())) {
@@ -440,6 +442,26 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         }
     }
 
+    static void collect_slot_backing_arrays(const std::set<const VarDecl*>& slots,
+                                            const FlowState& state,
+                                            std::set<const VarDecl*>& arrays_out) {
+        std::vector<const VarDecl*> stack(slots.begin(), slots.end());
+        std::set<const VarDecl*> seen(slots.begin(), slots.end());
+        while (!stack.empty()) {
+            const VarDecl* slot = stack.back();
+            stack.pop_back();
+            if (is_non_const_pointee_ptr(slot->getType().getNonReferenceType())) {
+                if (auto it = state.ptr_aliases.find(slot); it != state.ptr_aliases.end())
+                    arrays_out.insert(it->second.begin(), it->second.end());
+            }
+            if (auto pit = state.ptr_ptr_aliases.find(slot); pit != state.ptr_ptr_aliases.end()) {
+                for (const VarDecl* inner_slot : pit->second) {
+                    if (seen.insert(inner_slot).second) stack.push_back(inner_slot);
+                }
+            }
+        }
+    }
+
     void invalidate_closure_arg(const Expr* expr, FlowState& state,
                                 const FunctionDecl* fn) const {
         if (!expr) return;
@@ -449,6 +471,10 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         std::set<const VarDecl*> cap_arrays;
         std::set<const VarDecl*> cap_slots;
         collect_closure_captures(inner, state, fn, cap_arrays, cap_slots);
+        // Resolve current backing arrays of captured pointer slots (including
+        // through captured pointer-to-pointer / pointer-reference slots) before
+        // clearing those slots' aliases.
+        collect_slot_backing_arrays(cap_slots, state, cap_arrays);
         invalidate_arrays(state, cap_arrays);
         invalidate_local_vars(state, cap_slots);
     }
@@ -552,6 +578,16 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                     out.insert(v);
                     return;
                 }
+                if (v->getType()->isReferenceType()) {
+                    if (auto pit = state.ptr_ptr_aliases.find(v);
+                        pit != state.ptr_ptr_aliases.end()) {
+                        for (const VarDecl* slot : pit->second) {
+                            auto ait = state.ptr_aliases.find(slot);
+                            if (ait != state.ptr_aliases.end())
+                                out.insert(ait->second.begin(), ait->second.end());
+                        }
+                    }
+                }
                 auto it = state.ptr_aliases.find(v);
                 if (it != state.ptr_aliases.end()) {
                     out.insert(it->second.begin(), it->second.end());
@@ -617,6 +653,21 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         }
         if (const auto* ref = dyn_cast<DeclRefExpr>(inner)) {
             if (const auto* v = dyn_cast<VarDecl>(ref->getDecl())) {
+                // A reference evaluates to its referent, not its address; `&ref`
+                // is handled by addr_of_operand() and ref params by
+                // collect_mutable_ref_targets(). For pointer-to-pointer refs
+                // (e.g. `char**&`), forward the referent's tracked pointee slots.
+                if (v->getType()->isReferenceType()) {
+                    if (auto pit = state.ptr_ptr_aliases.find(v);
+                        pit != state.ptr_ptr_aliases.end()) {
+                        for (const VarDecl* slot : pit->second) {
+                            auto sit = state.ptr_ptr_aliases.find(slot);
+                            if (sit != state.ptr_ptr_aliases.end())
+                                out.insert(sit->second.begin(), sit->second.end());
+                        }
+                    }
+                    return;
+                }
                 auto it = state.ptr_ptr_aliases.find(v);
                 if (it != state.ptr_ptr_aliases.end()) {
                     out.insert(it->second.begin(), it->second.end());
@@ -706,7 +757,6 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         if (!arg) return;
         std::set<const VarDecl*> touched_arrays;
         collect_aliased_char_arrays(arg, state, fn, touched_arrays);
-        invalidate_arrays(state, touched_arrays);
 
         std::set<const VarDecl*> touched_vars;
         if (is_ref) {
@@ -714,6 +764,8 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         } else {
             collect_aliased_local_ptrs_or_ints(arg, state, fn, touched_vars);
         }
+        collect_slot_backing_arrays(touched_vars, state, touched_arrays);
+        invalidate_arrays(state, touched_arrays);
         invalidate_local_vars(state, touched_vars);
     }
 
@@ -2652,14 +2704,39 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                 } else if (v->getType()->isReferenceType()) {
                     state.ptr_aliases.erase(v);
                     state.ptr_ptr_aliases.erase(v);
-                    if (v->hasInit() && !v->getType().getNonReferenceType().isConstQualified()) {
-                        std::set<const VarDecl*> arr_aliases;
-                        owner.collect_ref_array_aliases(v->getInit(), state, fn, arr_aliases);
-                        if (!arr_aliases.empty()) state.ptr_aliases[v] = std::move(arr_aliases);
-                        std::set<const VarDecl*> slot_aliases;
-                        owner.collect_mutable_ref_targets(v->getInit(), state, fn, slot_aliases);
-                        if (!slot_aliases.empty())
-                            state.ptr_ptr_aliases[v] = std::move(slot_aliases);
+                    if (v->hasInit()) {
+                        const QualType nt = v->getType().getNonReferenceType();
+                        if (!nt.isConstQualified()) {
+                            std::set<const VarDecl*> slot_aliases;
+                            owner.collect_mutable_ref_targets(v->getInit(), state, fn,
+                                                              slot_aliases);
+                            if (!slot_aliases.empty())
+                                state.ptr_ptr_aliases[v] = std::move(slot_aliases);
+                            // For pointer references backed by live local slots, resolve
+                            // backing arrays dynamically via ptr_ptr_aliases instead of
+                            // storing a snapshot that goes stale on reassignment.
+                            if (!nt->isPointerType() ||
+                                state.ptr_ptr_aliases.find(v) == state.ptr_ptr_aliases.end()) {
+                                std::set<const VarDecl*> arr_aliases;
+                                owner.collect_ref_array_aliases(v->getInit(), state, fn,
+                                                                arr_aliases);
+                                if (!arr_aliases.empty())
+                                    state.ptr_aliases[v] = std::move(arr_aliases);
+                            }
+                        } else if (is_non_const_pointee_ptr(nt)) {
+                            std::set<const VarDecl*> slot_aliases;
+                            owner.collect_mutable_ref_targets(v->getInit(), state, fn,
+                                                              slot_aliases);
+                            if (!slot_aliases.empty()) {
+                                state.ptr_ptr_aliases[v] = std::move(slot_aliases);
+                            } else {
+                                std::set<const VarDecl*> arr_aliases;
+                                owner.collect_ref_array_aliases(v->getInit(), state, fn,
+                                                                arr_aliases);
+                                if (!arr_aliases.empty())
+                                    state.ptr_aliases[v] = std::move(arr_aliases);
+                            }
+                        }
                     }
                 } else if (v->getType()->isIntegerType()) {
                     if (v->hasInit() && owner.expr_is_proven_nonnegative(v->getInit(), state, fn)) {
@@ -2828,14 +2905,13 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                     }
                 }
                 // Indirect write through pointer subscript `p[k] = ...`.
+                // Collect char-array aliases before any slot update can clear them.
+                std::set<const VarDecl*> touched;
+                owner.collect_aliased_char_arrays(sub->getBase(), state, fn, touched);
+                if (!is_zero_char_expr(rhs)) invalidate_arrays(state, touched);
                 std::set<const VarDecl*> touched_slots;
                 owner.collect_aliased_local_ptrs_or_ints(sub->getBase(), state, fn, touched_slots);
                 assign_indirect_slots(touched_slots, rhs);
-                if (!is_zero_char_expr(rhs)) {
-                    std::set<const VarDecl*> touched;
-                    owner.collect_aliased_char_arrays(sub->getBase(), state, fn, touched);
-                    invalidate_arrays(state, touched);
-                }
                 return true;
             }
 
@@ -2847,14 +2923,12 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                     inc && (inc->getOpcode() == UO_PostInc || inc->getOpcode() == UO_PreInc ||
                             inc->getOpcode() == UO_PostDec || inc->getOpcode() == UO_PreDec))
                     pexpr = inc->getSubExpr();
+                std::set<const VarDecl*> touched;
+                owner.collect_aliased_char_arrays(pexpr, state, fn, touched);
+                if (!is_zero_char_expr(rhs)) invalidate_arrays(state, touched);
                 std::set<const VarDecl*> touched_slots;
                 owner.collect_aliased_local_ptrs_or_ints(pexpr, state, fn, touched_slots);
                 assign_indirect_slots(touched_slots, rhs);
-                if (!is_zero_char_expr(rhs)) {
-                    std::set<const VarDecl*> touched;
-                    owner.collect_aliased_char_arrays(pexpr, state, fn, touched);
-                    invalidate_arrays(state, touched);
-                }
                 return true;
             }
 
@@ -2905,11 +2979,9 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                             std::set<const VarDecl*> rhs_char_aliases;
                             assign_indirect_slots(touched_slots, rhs, &rhs_char_aliases);
                             if (v->getType().getNonReferenceType()->isPointerType()) {
-                                if (touched_slots.size() == 1) state.ptr_aliases.erase(v);
-                                if (!rhs_char_aliases.empty()) {
-                                    auto& dst = state.ptr_aliases[v];
-                                    dst.insert(rhs_char_aliases.begin(), rhs_char_aliases.end());
-                                }
+                                state.ptr_aliases.erase(v);
+                                if (touched_slots.empty() && !rhs_char_aliases.empty())
+                                    state.ptr_aliases[v] = std::move(rhs_char_aliases);
                             }
                         }
                     } else if (v->getType()->isIntegerType()) {

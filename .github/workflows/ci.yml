@@ -69,3 +69,35 @@ jobs:
             -DSAFECPP_BUILD_CLANG_PLUGIN=OFF -DSAFECPP_BUILD_TESTS=ON
           cmake --build build --parallel 2
           ctest --test-dir build --output-on-failure --no-tests=error
+
+  formal-verification:
+    name: TLA+ & Lean 4 formal verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Build async_ownership C++ trace harness
+        run: |
+          cmake -S . -B build -DSAFECPP_BUILD_CLANG_PLUGIN=OFF -DSAFECPP_BUILD_TESTS=ON
+          cmake --build build --target test_safecpp_async_ownership --parallel 2
+
+      - name: Acquire pinned TLA+ tools and run TLC + C++ trace validation
+        run: |
+          python3 tla/acquire_tla2tools.py .builds/tla2tools.jar
+          SAFECPP_REQUIRE_TLA=1 TLA2TOOLS_JAR="$PWD/.builds/tla2tools.jar" \
+            python3 tests/test_async_ownership_tla.py --trace-binary build/test_safecpp_async_ownership
+
+      - name: Acquire pinned Lean 4 toolchain and verify unbounded proofs + C++ traces
+        run: |
+          lean_zip="$RUNNER_TEMP/lean-4.37.1-linux.zip"
+          curl -fsSL --retry 3 \
+            https://github.com/leanprover/lean4/releases/download/v4.37.1/lean-4.37.1-linux.zip \
+            -o "$lean_zip"
+          echo "989267d989e6fa830df3106dc5fccddc97abf63e3ad9e19e697f47df62e5094c  $lean_zip" | sha256sum -c -
+          unzip -q "$lean_zip" -d "$RUNNER_TEMP/lean-unpack"
+          mv "$RUNNER_TEMP/lean-unpack"/lean-* "$RUNNER_TEMP/lean"
+          SAFECPP_REQUIRE_LEAN=1 SAFECPP_LAKE="$RUNNER_TEMP/lean/bin/lake" \
+            python3 tests/test_async_ownership_lean.py --trace-binary build/test_safecpp_async_ownership

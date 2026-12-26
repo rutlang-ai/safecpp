@@ -190,10 +190,15 @@ Zero C++ standard library runtime dependencies, no exceptions, no RTTI, no heap 
 - Drivers & verification scripts (`scripts/`):
   - `check_ast_gates.py`, `check_32bit_types.py`, `check_runtime_arithmetic.py`, `check_uaf_inventory.py`, `check_range_int_codegen.py`, `bench_range_int_loop.py`, plus full gate self-test suites (`test_*_gate.py`).
 
-### 3. TLA+ Formal Verification Tooling (`tla/`)
-- `acquire_tla2tools.py`: Pinned, SHA-256 verified, atomic downloader for `tla2tools.jar`.
-- `tlc_runner.py`: Reusable TLC model-checking runner and verdict classifier (`success`, `safety`, `liveness`, `error`).
-- `AsyncOwnership.tla`: Formal model of asynchronous submission, cancellation racing completion, user leases, close, and quiescent recycling with positive and injected-fault TLC proofs.
+### 3. Formal Verification Tooling (`tla/` & `proofs/lean/`)
+- **TLA+ / TLC (`tla/`)**:
+  - `acquire_tla2tools.py`: Pinned, SHA-256 verified, atomic downloader for `tla2tools.jar`.
+  - `tlc_runner.py`: Reusable TLC model-checking runner and verdict classifier (`success`, `safety`, `liveness`, `error`).
+  - `AsyncOwnership.tla`: Bounded model of asynchronous submission, cancellation racing completion, user leases, close, and quiescent recycling with positive (`Safety` + `Settles`) and injected-fault TLC proofs.
+  - `AsyncOwnershipTrace.tla`: TLC trace validation spec that replays real `safecpp::async_slot` C++ execution traces (`test_safecpp_async_ownership --emit-trace-dir`) against `AsyncOwnership.tla` and verifies fault-injected traces are rejected.
+- **Lean 4 (`proofs/lean/`)**:
+  - `AsyncOwnership.lean`: Unbounded, zero-dependency, zero-`sorry` Lean 4 machine-checked proofs for `safecpp::async_slot` across arbitrary generations, concurrent user lease counts, and trace lengths (`reachable_safety`, `no_recycle_while_in_flight`, `no_recycle_while_active_users`, `cancel_never_recycles`, `double_completion_impossible`, `reachable_can_reach_quiescent`, representation refinement between C++ `completion_observed_` and TLA+ `completed_gen`, fault-injection counterexample theorems, and kernel-proved `validateTrace_sound`).
+  - `AsyncOwnershipTraceCheck.lean`: Executable trace validator compiled by `lake build` and checked against real C++ and fault-injected traces in `tests/test_async_ownership_lean.py` (offline / CI only; zero C++ runtime dependency).
 
 ## Bounded reads and writes
 

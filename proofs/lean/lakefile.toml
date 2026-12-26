@@ -1,0 +1,9 @@
+name = "safecpp_proofs"
+defaultTargets = ["AsyncOwnership", "async_ownership_trace_check"]
+
+[[lean_lib]]
+name = "AsyncOwnership"
+
+[[lean_exe]]
+name = "async_ownership_trace_check"
+root = "AsyncOwnershipTraceCheck"

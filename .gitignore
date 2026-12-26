@@ -5,3 +5,6 @@ __pycache__/
 .DS_Store
 compile_commands.json
 .cache/safecpp/
+proofs/lean/.lake/
+proofs/lean/lake-manifest.json
+

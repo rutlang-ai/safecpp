@@ -8,11 +8,15 @@ struct SAFECPP_SLOT SplitBuffer {
     SAFECPP_VIEW const char* whole() const;
     SAFECPP_VIEW_REGION(head) std::span<const char> head() const;
     SAFECPP_VIEW_REGION(tail) std::span<const char> tail() const;
+    SAFECPP_VIEW_REGION(meta) std::span<const char> meta() const;
     SAFECPP_VIEW_REGION(head) const char* head_ptr() const;
     SAFECPP_VIEW_REGION(tail) const char* tail_ptr() const;
 
     SAFECPP_INVALIDATES_REGION(head) void consume_head(unsigned n);
     SAFECPP_INVALIDATES_REGION(tail) void truncate_tail(unsigned n);
+    SAFECPP_INVALIDATES_REGION(head) SAFECPP_INVALIDATES_REGION(tail) void consume_head_and_tail();
+    SAFECPP_INVALIDATES_REGION(head) SAFECPP_INVALIDATES_REGION(all) void consume_head_and_all();
+    SAFECPP_INVALIDATES_REGION(head) SAFECPP_INVALIDATES void consume_head_and_invalidates();
     SAFECPP_REBINDS void rebind();
     SAFECPP_INVALIDATES_REGION(all) void arena_reset();
 };
@@ -32,6 +36,44 @@ std::span<const char> free_tail_view(const SplitBuffer& buf SAFECPP_VIEW_REGION(
 const char* mismatched_region(const SplitBuffer& buf SAFECPP_VIEW_REGION(head));
 // expected-error@+1 {{resource contract must be declared on the first declaration}}
 const char* mismatched_region(const SplitBuffer& buf SAFECPP_VIEW_REGION(tail));
+
+// Multi-region invalidation redeclaration: order-independent match is allowed,
+// adding a new region on a later declaration must be rejected.
+void multi_region_reordered(
+    SplitBuffer& buf SAFECPP_INVALIDATES_REGION(head) SAFECPP_INVALIDATES_REGION(tail));
+void multi_region_reordered(
+    SplitBuffer& buf SAFECPP_INVALIDATES_REGION(tail) SAFECPP_INVALIDATES_REGION(head));
+
+// expected-note@+1 {{first declaration is here}}
+void multi_region_widened(SplitBuffer& buf SAFECPP_INVALIDATES_REGION(head));
+// expected-error@+2 {{resource contract must be declared on the first declaration}}
+void multi_region_widened(
+    SplitBuffer& buf SAFECPP_INVALIDATES_REGION(head) SAFECPP_INVALIDATES_REGION(tail));
+
+void consume_head_and_tail_free(
+    SplitBuffer& buf SAFECPP_INVALIDATES_REGION(head) SAFECPP_INVALIDATES_REGION(tail));
+
+void wrap_head(SplitBuffer& buf) { buf.consume_head(1); }
+void wrap_head_outer(SplitBuffer& buf) { wrap_head(buf); }
+void wrap_head_and_tail(SplitBuffer& buf) {
+    buf.consume_head(1);
+    buf.truncate_tail(1);
+}
+void wrap_head_and_rebind(SplitBuffer& buf) {
+    buf.consume_head(1);
+    buf.rebind();
+}
+void wrap_rebind(SplitBuffer& buf) { buf.rebind(); }
+void wrap_head_cond(SplitBuffer& buf, bool flag) {
+    if (flag) buf.consume_head(1);
+}
+void wrap_head_or_tail_cond(SplitBuffer& buf, bool flag) {
+    if (flag)
+        buf.consume_head(1);
+    else
+        buf.truncate_tail(1);
+}
+void wrap_free_head_and_tail(SplitBuffer& buf) { consume_head_and_tail_free(buf); }
 
 struct PairView {
     std::span<const char> header;
@@ -183,6 +225,173 @@ char aggregate_invalidates_consumed_member(SplitBuffer& buf) {
     buf.consume_head(2);
     // expected-warning@+1 {{after owning lease/slot}}
     return pair.header.front();
+}
+
+char good_multi_region_method_preserves_meta(SplitBuffer& buf) {
+    auto m = buf.meta();
+    buf.consume_head_and_tail();
+    return m.front();
+}
+
+char bad_multi_region_method_invalidates_head(SplitBuffer& buf) {
+    auto h = buf.head();
+    buf.consume_head_and_tail();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return h.front();
+}
+
+char bad_multi_region_method_invalidates_tail(SplitBuffer& buf) {
+    auto t = buf.tail();
+    buf.consume_head_and_tail();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return t.front();
+}
+
+char good_multi_region_param_preserves_meta(SplitBuffer& buf) {
+    auto m = buf.meta();
+    consume_head_and_tail_free(buf);
+    return m.front();
+}
+
+char bad_multi_region_param_invalidates_head(SplitBuffer& buf) {
+    auto h = buf.head();
+    consume_head_and_tail_free(buf);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return h.front();
+}
+
+char bad_multi_region_param_invalidates_tail(SplitBuffer& buf) {
+    auto t = buf.tail();
+    consume_head_and_tail_free(buf);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return t.front();
+}
+
+char bad_region_plus_all_invalidates_meta(SplitBuffer& buf) {
+    auto m = buf.meta();
+    buf.consume_head_and_all();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return m.front();
+}
+
+char bad_region_plus_invalidates_kills_meta(SplitBuffer& buf) {
+    auto m = buf.meta();
+    buf.consume_head_and_invalidates();
+    // expected-warning@+1 {{after owning lease/slot}}
+    return m.front();
+}
+
+char good_wrap_head_preserves_tail(SplitBuffer& buf) {
+    auto t = buf.tail();
+    wrap_head(buf);
+    return t.front();
+}
+
+char bad_wrap_head_invalidates_head(SplitBuffer& buf) {
+    auto h = buf.head();
+    wrap_head(buf);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return h.front();
+}
+
+char good_wrap_head_outer_preserves_tail(SplitBuffer& buf) {
+    auto t = buf.tail();
+    wrap_head_outer(buf);
+    return t.front();
+}
+
+char bad_wrap_head_outer_invalidates_head(SplitBuffer& buf) {
+    auto h = buf.head();
+    wrap_head_outer(buf);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return h.front();
+}
+
+char good_wrap_head_and_tail_preserves_meta(SplitBuffer& buf) {
+    auto m = buf.meta();
+    wrap_head_and_tail(buf);
+    return m.front();
+}
+
+char bad_wrap_head_and_tail_invalidates_head(SplitBuffer& buf) {
+    auto h = buf.head();
+    wrap_head_and_tail(buf);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return h.front();
+}
+
+char bad_wrap_head_and_tail_invalidates_tail(SplitBuffer& buf) {
+    auto t = buf.tail();
+    wrap_head_and_tail(buf);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return t.front();
+}
+
+char good_wrap_free_multi_preserves_meta(SplitBuffer& buf) {
+    auto m = buf.meta();
+    wrap_free_head_and_tail(buf);
+    return m.front();
+}
+
+char bad_wrap_free_multi_invalidates_tail(SplitBuffer& buf) {
+    auto t = buf.tail();
+    wrap_free_head_and_tail(buf);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return t.front();
+}
+
+char bad_wrap_rebind_invalidates_meta(SplitBuffer& buf) {
+    auto m = buf.meta();
+    wrap_rebind(buf);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return m.front();
+}
+
+char bad_wrap_head_and_rebind_invalidates_meta(SplitBuffer& buf) {
+    auto m = buf.meta();
+    wrap_head_and_rebind(buf);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return m.front();
+}
+
+char good_wrap_head_cond_false_preserves_head_and_tail(SplitBuffer& buf) {
+    auto h = buf.head();
+    auto t = buf.tail();
+    wrap_head_cond(buf, false);
+    return h.front() + t.front();
+}
+
+char good_wrap_head_cond_unknown_preserves_tail(SplitBuffer& buf, bool flag) {
+    auto t = buf.tail();
+    wrap_head_cond(buf, flag);
+    return t.front();
+}
+
+char bad_wrap_head_cond_true_invalidates_head(SplitBuffer& buf) {
+    auto h = buf.head();
+    wrap_head_cond(buf, true);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return h.front();
+}
+
+char bad_wrap_head_cond_unknown_invalidates_head(SplitBuffer& buf, bool flag) {
+    auto h = buf.head();
+    wrap_head_cond(buf, flag);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return h.front();
+}
+
+char good_wrap_head_or_tail_cond_true_preserves_tail(SplitBuffer& buf) {
+    auto t = buf.tail();
+    wrap_head_or_tail_cond(buf, true);
+    return t.front();
+}
+
+char bad_wrap_head_or_tail_cond_false_invalidates_tail(SplitBuffer& buf) {
+    auto t = buf.tail();
+    wrap_head_or_tail_cond(buf, false);
+    // expected-warning@+1 {{after owning lease/slot}}
+    return t.front();
 }
 
 }  // namespace storage_invalidation_cases

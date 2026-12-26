@@ -1474,6 +1474,8 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
                 if (expr_is_sensitive(filler, tainted, depth + 1)) return true;
             return false;
         }
+        if (const auto* std_il = dyn_cast<CXXStdInitializerListExpr>(expr))
+            return expr_is_sensitive(std_il->getSubExpr(), tainted, depth + 1);
         if (const auto* new_expr = dyn_cast<CXXNewExpr>(expr))
             return expr_is_sensitive(new_expr->getInitializer(), tainted, depth + 1);
         return false;
@@ -2285,6 +2287,10 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(stmt)) {
             check_callee_arg_sinks(ctor->getConstructor(), {ctor->getArgs(), ctor->getNumArgs()},
                                    0, ctor->getSourceRange(), state, diagnose);
+        }
+        if (const auto* std_il = dyn_cast<CXXStdInitializerListExpr>(stmt)) {
+            if (const auto* agg = unwrap_agg_init_expr(std_il->getSubExpr()))
+                check_init_list(agg, state, diagnose, std_il->getSourceRange());
         }
         for (const Stmt* child : stmt->children())
             check_ctor_sinks_in_stmt(child, state, diagnose, depth + 1);

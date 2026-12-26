@@ -1169,6 +1169,20 @@ template <size_t I>
 struct tuple_element<I, sensitive_cases::PairLikeTuple> {
     using type = const char*;
 };
+
+template <typename T>
+class initializer_list {
+    const T* array_ = nullptr;
+    size_t len_ = 0;
+
+    constexpr initializer_list(const T* a, size_t l) noexcept : array_(a), len_(l) {}
+
+public:
+    constexpr initializer_list() noexcept = default;
+    constexpr const T* begin() const noexcept { return array_; }
+    constexpr const T* end() const noexcept { return array_ + len_; }
+    constexpr size_t size() const noexcept { return len_; }
+};
 }  // namespace std
 
 namespace sensitive_cases {
@@ -2822,6 +2836,77 @@ void bad_agg_pointer_field_aliases(const RequestSecrets& req, bool cond) {
     *wap->p = req.bearer_token[0];
     // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
     log_entry("agg-ptr-arr-arrow-write", arr_wbuf);
+}
+
+template <typename T>
+struct MiniVec {
+    T first{};
+    MiniVec() = default;
+    MiniVec(std::initializer_list<T> list) {
+        if (list.size() > 0) first = *list.begin();
+    }
+    void assign(std::initializer_list<T> list) {
+        if (list.size() > 0) first = *list.begin();
+    }
+    const T& front() const { return first; }
+};
+
+struct IlSinkBox {
+    explicit IlSinkBox(const char* v SAFECPP_LOG_SINK) : text(v) {}
+    const char* text;
+};
+
+struct IlSinkAgg {
+    SAFECPP_LOG_SINK const char* text;
+};
+
+void good_initializer_list_wrappers(const RequestSecrets& req) {
+    std::initializer_list<const char*> clean{req.public_path};
+    log_entry("il-clean", *clean.begin());
+
+    MiniVec<const char*> clean_vec{req.public_path};
+    log_entry("il-vec-clean", clean_vec.front());
+
+    MiniVec<const char*> clean_multi{req.public_path, req.public_path};
+    log_entry("il-vec-multi-clean", clean_multi.front());
+
+    std::initializer_list<IlSinkBox> clean_ctor{IlSinkBox{req.public_path}};
+    (void)clean_ctor;
+
+    std::initializer_list<IlSinkAgg> clean_agg{IlSinkAgg{req.public_path}};
+    (void)clean_agg;
+}
+
+void bad_initializer_list_wrappers(const RequestSecrets& req) {
+    std::initializer_list<const char*> values{req.bearer_token};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("il-direct", *values.begin());
+
+    MiniVec<const char*> vec{req.bearer_token};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("il-vec", vec.front());
+
+    MiniVec<const char*> vec2{req.public_path, req.bearer_token};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("il-vec-second", vec2.front());
+
+    std::initializer_list<const char*> assigned{req.public_path};
+    assigned = {req.bearer_token};
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("il-assign", *assigned.begin());
+
+    MiniVec<const char*> mut_vec;
+    mut_vec.assign({req.bearer_token});
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("il-vec-assign", mut_vec.front());
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    std::initializer_list<IlSinkBox> bad_ctor{IlSinkBox{req.bearer_token}};
+    (void)bad_ctor;
+
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value assigned to log sink field}}
+    std::initializer_list<IlSinkAgg> bad_agg{IlSinkAgg{req.bearer_token}};
+    (void)bad_agg;
 }
 
 }  // namespace sensitive_cases

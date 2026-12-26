@@ -1253,8 +1253,104 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         return false;
     }
 
-    static bool expr_is_sensitive(const Expr* expr, const TaintState& tainted, unsigned depth = 0,
-                                  bool check_pointees = true) {
+    static bool base_has_tainted_ptr_target(const VarDecl* base, const TaintState& tainted) {
+        for (auto it = tainted.ptr_targets.lower_bound({base, {}});
+             it != tainted.ptr_targets.end() && it->first.first == base; ++it) {
+            for (const WriteTarget& t : it->second) {
+                if (target_is_tainted(t, tainted)) return true;
+            }
+        }
+        return false;
+    }
+
+    static bool this_has_tainted_field(const TaintState& tainted) {
+        auto it = tainted.fields.lower_bound({nullptr, {}});
+        if (it != tainted.fields.end() && it->first == nullptr) return true;
+        return base_has_tainted_ptr_target(nullptr, tainted);
+    }
+
+    static bool enclosing_this_is_sensitive_type(const CXXRecordDecl* closure) {
+        const DeclContext* dc = closure ? closure->getDeclContext() : nullptr;
+        for (unsigned step = 0; dc && step < 16; ++step) {
+            if (const auto* m = dyn_cast<CXXMethodDecl>(dc)) {
+                if (m->getParent() && m->getParent()->isLambda()) {
+                    dc = m->getParent()->getDeclContext();
+                    continue;
+                }
+                return m->isImplicitObjectMemberFunction() &&
+                       record_has_annot(m->getParent(), "safecpp.sensitive");
+            }
+            dc = dc->getParent();
+        }
+        return false;
+    }
+
+    bool binding_is_sensitive(const BindingDecl* bd, const TaintState& tainted,
+                              unsigned depth) const {
+        if (!bd || depth > 24) return false;
+        if (const Expr* binding = bd->getBinding())
+            return expr_is_sensitive(binding, tainted, depth + 1);
+        if (const auto* holding = bd->getHoldingVar())
+            return var_is_sensitive_capture(holding, tainted, depth + 1);
+        if (const auto* decomp = dyn_cast_or_null<VarDecl>(bd->getDecomposedDecl()))
+            return var_is_sensitive_capture(decomp, tainted, depth + 1);
+        return false;
+    }
+
+    bool var_is_sensitive_capture(const VarDecl* var, const TaintState& tainted,
+                                  unsigned depth) const {
+        if (!var || depth > 24) return false;
+        if (is_intrinsically_sensitive_decl(var)) return true;
+        if (tainted.vars.count(var) || tainted.has_any_field_for(var) ||
+            base_has_tainted_ptr_target(var, tainted))
+            return true;
+        const auto* canonical = canonical_local_var(var);
+        if (canonical && canonical != var &&
+            (tainted.vars.count(canonical) || tainted.has_any_field_for(canonical) ||
+             base_has_tainted_ptr_target(canonical, tainted)))
+            return true;
+        if (const Expr* ref_target = local_ref_target_expr(var, depth + 1)) {
+            if (expr_is_sensitive(ref_target, tainted, depth + 1)) return true;
+        } else if (auto it = tainted.ref_targets.find(var); it != tainted.ref_targets.end()) {
+            for (const WriteTarget& t : it->second) {
+                if (target_is_tainted(t, tainted)) return true;
+            }
+        }
+        if (const auto* rec = var->getType().getNonReferenceType()->getAsCXXRecordDecl();
+            rec && rec->isLambda() &&
+            lambda_has_tainted_ref_or_this_capture(rec, tainted, depth + 1))
+            return true;
+        return false;
+    }
+
+    bool lambda_has_tainted_ref_or_this_capture(const CXXRecordDecl* closure,
+                                                const TaintState& tainted,
+                                                unsigned depth) const {
+        if (!closure || !closure->isLambda() || depth > 24) return false;
+        if (lambda_captures_this.count(closure) != 0 &&
+            (this_has_tainted_field(tainted) || enclosing_this_is_sensitive_type(closure)))
+            return true;
+        auto ref_it = lambda_ref_captures.find(closure);
+        if (ref_it == lambda_ref_captures.end()) return false;
+        for (const auto& rc : ref_it->second) {
+            if (rc.binding) {
+                if (binding_is_sensitive(rc.binding, tainted, depth + 1)) return true;
+                continue;
+            }
+            if (var_is_sensitive_capture(rc.captured, tainted, depth + 1)) return true;
+            if (rc.init) {
+                const auto* canonical = canonical_local_var(rc.captured);
+                const auto* init_var = unwrap_capture_init_var(rc.init);
+                if ((!init_var || (init_var != rc.captured && init_var != canonical)) &&
+                    expr_is_sensitive(rc.init, tainted, depth + 1))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    bool expr_is_sensitive(const Expr* expr, const TaintState& tainted, unsigned depth = 0,
+                           bool check_pointees = true) const {
         if (!expr || depth > 24) return false;
         expr = unwrap_value_wrappers(expr);
         if (!expr) return false;
@@ -1286,6 +1382,10 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         }
 
         if (is_sensitive_type(expr->getType())) return true;
+        if (const auto* rec = expr->getType().getNonReferenceType()->getAsCXXRecordDecl();
+            rec && rec->isLambda() &&
+            lambda_has_tainted_ref_or_this_capture(rec, tainted, depth + 1))
+            return true;
         if (check_pointees && expr->getType()->isPointerType()) {
             std::set<WriteTarget> ptr_targets;
             collect_pointer_expr_targets(expr, tainted, ptr_targets, depth + 1);
@@ -1474,6 +1574,28 @@ class SensitiveDataVisitor : public RecursiveASTVisitor<SensitiveDataVisitor> {
         }
         if (const auto* std_il = dyn_cast<CXXStdInitializerListExpr>(expr))
             return expr_is_sensitive(std_il->getSubExpr(), tainted, depth + 1);
+        if (const auto* lambda = dyn_cast<LambdaExpr>(expr)) {
+            auto init_it = lambda->capture_init_begin();
+            for (const auto& cap : lambda->captures()) {
+                const Expr* init = init_it != lambda->capture_init_end() ? *init_it++ : nullptr;
+                if (cap.capturesThis()) {
+                    if (this_has_tainted_field(tainted) ||
+                        enclosing_this_is_sensitive_type(lambda->getLambdaClass()))
+                        return true;
+                    continue;
+                }
+                if (init && expr_is_sensitive(init, tainted, depth + 1)) return true;
+                if (!cap.capturesVariable()) continue;
+                if (const auto* bd = dyn_cast<BindingDecl>(cap.getCapturedVar())) {
+                    if (binding_is_sensitive(bd, tainted, depth + 1)) return true;
+                    continue;
+                }
+                if (const auto* captured = dyn_cast<VarDecl>(cap.getCapturedVar())) {
+                    if (var_is_sensitive_capture(captured, tainted, depth + 1)) return true;
+                }
+            }
+            return false;
+        }
         if (const auto* new_expr = dyn_cast<CXXNewExpr>(expr))
             return expr_is_sensitive(new_expr->getInitializer(), tainted, depth + 1);
         return false;

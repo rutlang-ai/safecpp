@@ -2975,4 +2975,147 @@ void bad_byte_copy_primitives(const RequestSecrets& req) {
     __builtin_memcpy(sink_box.buf, req.bearer_token, 4);
 }
 
+struct LambdaThisHolder {
+    const char* secret_field = nullptr;
+    char* p = nullptr;
+
+    void good_star_this_before_taint(const RequestSecrets& req) {
+        auto get = [*this] { return secret_field; };
+        secret_field = req.bearer_token;
+        log_entry("lambda-star-this-clean", get());
+    }
+
+    void bad_this_tainted(const RequestSecrets& req) {
+        secret_field = req.bearer_token;
+        auto get = [this] { return secret_field; };
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("lambda-this-bad", get());
+    }
+
+    void bad_this_late_taint(const RequestSecrets& req) {
+        auto get = [this] { return secret_field; };
+        secret_field = req.bearer_token;
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("lambda-this-late-bad", get());
+    }
+
+    void bad_star_this_tainted(const RequestSecrets& req) {
+        secret_field = req.bearer_token;
+        auto get = [*this] { return secret_field; };
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("lambda-star-this-bad", get());
+    }
+
+    void bad_this_ptr_field_tainted(const RequestSecrets& req) {
+        char buf[2]{};
+        this->p = buf;
+        buf[0] = req.bearer_token[0];
+        auto get = [this] { return this->p; };
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("lambda-this-ptr-field-bad", get());
+    }
+
+    void bad_this_ptr_field_late_taint(const RequestSecrets& req) {
+        char buf[2]{};
+        this->p = buf;
+        auto get = [this] { return this->p; };
+        buf[0] = req.bearer_token[0];
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("lambda-this-ptr-field-late-bad", get());
+    }
+};
+
+struct SAFECPP_SENSITIVE SensitiveLambdaThis {
+    const char* data = "x";
+
+    void bad_sensitive_this_capture() {
+        auto get = [this] { return data; };
+        // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+        log_entry("lambda-sensitive-this-bad", get());
+    }
+};
+
+void good_lambda_closure_values(const RequestSecrets& req) {
+    const char* pub = req.public_path;
+    auto ok = [pub] { return pub; };
+    log_entry("lambda-closure-clean", ok());
+
+    const char* token = req.bearer_token;
+    auto get = [token] { return token; };
+    log_entry("lambda-closure-redacted", redact_raw(get()));
+
+    // By-ref capture called before referent becomes sensitive stays clean.
+    const char* s = req.public_path;
+    auto early = [&s] { return s; };
+    log_entry("lambda-closure-ref-early-clean", early());
+    s = req.bearer_token;
+}
+
+void bad_lambda_closure_values(const RequestSecrets& req) {
+    // Exact Codex case: by-value capture returned through closure value.
+    const char* token = req.bearer_token;
+    auto get_val = [token] { return token; };
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("lambda-closure-val", get_val());
+
+    // By-ref capture of already-sensitive variable.
+    auto get_ref = [&token] { return token; };
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("lambda-closure-ref", get_ref());
+
+    // Init-capture.
+    auto get_init = [x = token] { return x; };
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("lambda-closure-init", get_init());
+
+    // Immediately invoked lambda expression (IIFE).
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("lambda-closure-iife", [token] { return token; }());
+
+    // Copied closure value.
+    auto get_copy = get_val;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("lambda-closure-copy", get_copy());
+
+    // Late taint through by-reference capture (and copied closure).
+    const char* s = nullptr;
+    auto get_late = [&s] { return s; };
+    auto get_late_copy = get_late;
+    s = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("lambda-closure-late-ref", get_late());
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("lambda-closure-late-ref-copy", get_late_copy());
+
+    // Captured struct holding a pointer field pointing to a tainted buffer.
+    char hbuf[2]{};
+    AggPtrHolder h{hbuf};
+    hbuf[0] = req.bearer_token[0];
+    auto get_holder = [h] { return h.p; };
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("lambda-closure-struct-ptr-field", get_holder());
+
+    // Late-tainted closure invoked through struct member and pointer deref.
+    const char* s2 = nullptr;
+    auto late_mem = [&s2] { return s2; };
+    struct FnHolder {
+        decltype(late_mem) fn;
+    };
+    FnHolder fh{late_mem};
+    auto* fp = &late_mem;
+    s2 = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("lambda-closure-member-late-ref", fh.fn());
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("lambda-closure-ptr-late-ref", (*fp)());
+
+    // Nested by-ref capture over a late-tainted inner closure.
+    const char* s3 = nullptr;
+    auto inner = [&s3] { return s3; };
+    auto outer = [&inner] { return inner(); };
+    s3 = req.bearer_token;
+    // expected-warning@+1 {{[sensitive] unredacted sensitive value passed to log sink}}
+    log_entry("lambda-closure-nested-late-ref", outer());
+}
+
 }  // namespace sensitive_cases

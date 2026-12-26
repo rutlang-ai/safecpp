@@ -322,35 +322,108 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
         return nullptr;
     }
 
-    // Collect local char arrays that `expr` may point into (directly or via a local pointer).
+    static const VarDecl* direct_unadjusted_local_var(const Expr* expr, const FunctionDecl* fn) {
+        while (expr) {
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr)) {
+                expr = cleanups->getSubExpr();
+                continue;
+            }
+            break;
+        }
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* v = dyn_cast<VarDecl>(ref->getDecl());
+                v && (!fn || v->getDeclContext() == fn))
+                return v;
+        }
+        return nullptr;
+    }
+
+    // Collect local char arrays that `expr` may point into (directly, via
+    // conditionals/pointer arithmetic, or via a local pointer).
     void collect_aliased_char_arrays(const Expr* expr, const FlowState& state,
                                      const FunctionDecl* fn,
-                                     std::set<const VarDecl*>& out) const {
-        if (!expr) return;
+                                     std::set<const VarDecl*>& out,
+                                     unsigned depth = 0) const {
+        if (!expr || depth > 16) return;
         bool crossed = false;
         const Expr* inner = unwrap_byte_casts(expr, crossed);
-        const VarDecl* v = direct_local_var(inner, fn);
-        if (!v) return;
-        uint64_t cap = 0;
-        if (is_char_array_var(v, cap)) {
-            out.insert(v);
+        if (!inner) return;
+        if (const auto* cond = dyn_cast<ConditionalOperator>(inner)) {
+            collect_aliased_char_arrays(cond->getTrueExpr(), state, fn, out, depth + 1);
+            collect_aliased_char_arrays(cond->getFalseExpr(), state, fn, out, depth + 1);
             return;
         }
-        auto it = state.ptr_aliases.find(v);
-        if (it != state.ptr_aliases.end()) {
-            out.insert(it->second.begin(), it->second.end());
+        if (const auto* bin = dyn_cast<BinaryOperator>(inner)) {
+            if (bin->getOpcode() == BO_Comma) {
+                collect_aliased_char_arrays(bin->getRHS(), state, fn, out, depth + 1);
+                return;
+            }
+            if (bin->getOpcode() == BO_Add || bin->getOpcode() == BO_Sub) {
+                const Expr* lhs = bin->getLHS()->IgnoreParenImpCasts();
+                const Expr* rhs = bin->getRHS()->IgnoreParenImpCasts();
+                if (lhs->getType()->isPointerType() || lhs->getType()->isArrayType())
+                    collect_aliased_char_arrays(lhs, state, fn, out, depth + 1);
+                if (rhs->getType()->isPointerType() || rhs->getType()->isArrayType())
+                    collect_aliased_char_arrays(rhs, state, fn, out, depth + 1);
+                return;
+            }
+        }
+        if (const Expr* addr = addr_of_operand(inner)) {
+            const Expr* sub = addr->IgnoreParens();
+            if (const auto* arr = dyn_cast<ArraySubscriptExpr>(sub))
+                collect_aliased_char_arrays(arr->getBase(), state, fn, out, depth + 1);
+            else
+                collect_aliased_char_arrays(sub, state, fn, out, depth + 1);
+            return;
+        }
+        if (const auto* ref = dyn_cast<DeclRefExpr>(inner)) {
+            if (const auto* v = dyn_cast<VarDecl>(ref->getDecl());
+                v && (!fn || v->getDeclContext() == fn)) {
+                uint64_t cap = 0;
+                if (is_char_array_var(v, cap)) {
+                    out.insert(v);
+                    return;
+                }
+                auto it = state.ptr_aliases.find(v);
+                if (it != state.ptr_aliases.end()) {
+                    out.insert(it->second.begin(), it->second.end());
+                }
+            }
         }
     }
 
     // Collect local pointer or integer variables whose addresses `expr` may hold
-    // (directly via `&v` / `__builtin_addressof(v)` or through a tracked pointer-to-pointer).
+    // (directly via `&v` / `__builtin_addressof(v)`, through conditionals/pointer
+    // arithmetic, or through a tracked pointer-to-pointer).
     void collect_aliased_local_ptrs_or_ints(const Expr* expr, const FlowState& state,
                                             const FunctionDecl* fn,
-                                            std::set<const VarDecl*>& out) const {
-        if (!expr) return;
+                                            std::set<const VarDecl*>& out,
+                                            unsigned depth = 0) const {
+        if (!expr || depth > 16) return;
         bool crossed = false;
         const Expr* inner = unwrap_byte_casts(expr, crossed);
         if (!inner) return;
+        if (const auto* cond = dyn_cast<ConditionalOperator>(inner)) {
+            collect_aliased_local_ptrs_or_ints(cond->getTrueExpr(), state, fn, out, depth + 1);
+            collect_aliased_local_ptrs_or_ints(cond->getFalseExpr(), state, fn, out, depth + 1);
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(inner)) {
+            if (bin->getOpcode() == BO_Comma) {
+                collect_aliased_local_ptrs_or_ints(bin->getRHS(), state, fn, out, depth + 1);
+                return;
+            }
+            if (bin->getOpcode() == BO_Add || bin->getOpcode() == BO_Sub) {
+                const Expr* lhs = bin->getLHS()->IgnoreParenImpCasts();
+                const Expr* rhs = bin->getRHS()->IgnoreParenImpCasts();
+                if (lhs->getType()->isPointerType() || lhs->getType()->isArrayType())
+                    collect_aliased_local_ptrs_or_ints(lhs, state, fn, out, depth + 1);
+                if (rhs->getType()->isPointerType() || rhs->getType()->isArrayType())
+                    collect_aliased_local_ptrs_or_ints(rhs, state, fn, out, depth + 1);
+                return;
+            }
+        }
         if (const Expr* addr = addr_of_operand(inner)) {
             if (const auto* ref = dyn_cast<DeclRefExpr>(addr->IgnoreParenImpCasts())) {
                 if (const auto* v = dyn_cast<VarDecl>(ref->getDecl());
@@ -367,6 +440,38 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                 if (it != state.ptr_ptr_aliases.end()) {
                     out.insert(it->second.begin(), it->second.end());
                 }
+            }
+        }
+    }
+
+    void collect_mutable_ref_targets(const Expr* expr, const FlowState& state,
+                                     const FunctionDecl* fn,
+                                     std::set<const VarDecl*>& out,
+                                     unsigned depth = 0) const {
+        if (!expr || depth > 16) return;
+        expr = expr->IgnoreParenImpCasts();
+        if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr)) {
+            collect_mutable_ref_targets(cleanups->getSubExpr(), state, fn, out, depth + 1);
+            return;
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            collect_mutable_ref_targets(cond->getTrueExpr(), state, fn, out, depth + 1);
+            collect_mutable_ref_targets(cond->getFalseExpr(), state, fn, out, depth + 1);
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+            bin && bin->getOpcode() == BO_Comma) {
+            collect_mutable_ref_targets(bin->getRHS(), state, fn, out, depth + 1);
+            return;
+        }
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* v = dyn_cast<VarDecl>(ref->getDecl());
+                v && (!fn || v->getDeclContext() == fn) && v->hasLocalStorage()) {
+                if (v->getType()->isPointerType() || v->getType()->isIntegerType())
+                    out.insert(v);
+                auto it = state.ptr_ptr_aliases.find(v);
+                if (it != state.ptr_ptr_aliases.end())
+                    out.insert(it->second.begin(), it->second.end());
             }
         }
     }
@@ -393,17 +498,7 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
 
         std::set<const VarDecl*> touched_vars;
         if (is_ref) {
-            const Expr* stripped = arg->IgnoreParenImpCasts();
-            if (const auto* ref = dyn_cast<DeclRefExpr>(stripped)) {
-                if (const auto* v = dyn_cast<VarDecl>(ref->getDecl());
-                    v && (!fn || v->getDeclContext() == fn) && v->hasLocalStorage()) {
-                    if (v->getType()->isPointerType() || v->getType()->isIntegerType())
-                        touched_vars.insert(v);
-                    auto it = state.ptr_ptr_aliases.find(v);
-                    if (it != state.ptr_ptr_aliases.end())
-                        touched_vars.insert(it->second.begin(), it->second.end());
-                }
-            }
+            collect_mutable_ref_targets(arg, state, fn, touched_vars);
         } else {
             collect_aliased_local_ptrs_or_ints(arg, state, fn, touched_vars);
         }
@@ -455,7 +550,7 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                 base = bin->getRHS();
             if (base) {
                 if (off == 0) return expr_is_proven_nul(base, state, fn, depth + 1);
-                if (const VarDecl* v = direct_local_var(base, fn);
+                if (const VarDecl* v = direct_unadjusted_local_var(base, fn);
                     v && state.proven_nul_tail.count(v) != 0) {
                     uint64_t cap = 0;
                     if (is_char_array_var(v, cap) && off < cap) return true;
@@ -468,7 +563,7 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                 uint64_t idx = 0;
                 if (eval_u64(sub->getIdx(), idx)) {
                     if (idx == 0) return expr_is_proven_nul(sub->getBase(), state, fn, depth + 1);
-                    if (const VarDecl* v = direct_local_var(sub->getBase(), fn);
+                    if (const VarDecl* v = direct_unadjusted_local_var(sub->getBase(), fn);
                         v && state.proven_nul_tail.count(v) != 0) {
                         uint64_t cap = 0;
                         if (is_char_array_var(v, cap) && idx < cap) return true;
@@ -1303,10 +1398,11 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                 }
                 check_format_call(snprintf_fmt_idx, is_vsnprintf);
             }
-            // snprintf NUL-terminates direct destination buffer only when n is statically > 0.
+            // snprintf NUL-terminates direct unadjusted destination buffer only when n is statically > 0.
             uint64_t nval = 0;
             if (eval_u64(call->getArg(1), nval) && nval > 0) {
-                if (const VarDecl* dv = direct_local_var(call->getArg(0), enclosing_fn)) {
+                if (const VarDecl* dv =
+                        direct_unadjusted_local_var(call->getArg(0), enclosing_fn)) {
                     uint64_t cap = 0;
                     if (is_char_array_var(dv, cap)) {
                         state.proven_nul.insert(dv);
@@ -1388,7 +1484,8 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
             if (is_strlcpy) {
                 uint64_t nval = 0;
                 if (eval_u64(call->getArg(2), nval) && nval > 0) {
-                    if (const VarDecl* dv = direct_local_var(call->getArg(0), enclosing_fn)) {
+                    if (const VarDecl* dv =
+                            direct_unadjusted_local_var(call->getArg(0), enclosing_fn)) {
                         uint64_t cap = 0;
                         if (is_char_array_var(dv, cap)) {
                             state.proven_nul.insert(dv);
@@ -1499,7 +1596,8 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                 uint64_t ch = 1;
                 const bool is_zero_fill = eval_u64(call->getArg(1), ch) && ch == 0;
                 if (is_zero_fill && known_len && len_val > 0) {
-                    if (const VarDecl* dv = direct_local_var(call->getArg(0), enclosing_fn)) {
+                    if (const VarDecl* dv =
+                            direct_unadjusted_local_var(call->getArg(0), enclosing_fn)) {
                         uint64_t cap = 0;
                         if (is_char_array_var(dv, cap)) {
                             state.proven_nul.insert(dv);
@@ -1524,7 +1622,8 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                                                    touched_slots);
                 invalidate_local_vars(state, touched_slots);
                 if (known_len && len_val > 0) {
-                    if (const VarDecl* dv = direct_local_var(call->getArg(0), enclosing_fn)) {
+                    if (const VarDecl* dv =
+                            direct_unadjusted_local_var(call->getArg(0), enclosing_fn)) {
                         uint64_t cap = 0;
                         if (is_char_array_var(dv, cap)) {
                             state.proven_nul.insert(dv);
@@ -1656,7 +1755,7 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                 return;
             }
             if (const auto* sub = dyn_cast<ArraySubscriptExpr>(lhs)) {
-                if (const VarDecl* dv = direct_local_var(sub->getBase(), fn)) {
+                if (const VarDecl* dv = direct_unadjusted_local_var(sub->getBase(), fn)) {
                     uint64_t cap = 0;
                     if (is_char_array_var(dv, cap)) {
                         int64_t idx = 0;
@@ -1729,7 +1828,7 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
 
             // `buf[k] = ...`
             if (const auto* sub = dyn_cast<ArraySubscriptExpr>(lhs)) {
-                if (const VarDecl* dv = direct_local_var(sub->getBase(), fn)) {
+                if (const VarDecl* dv = direct_unadjusted_local_var(sub->getBase(), fn)) {
                     uint64_t cap = 0;
                     if (is_char_array_var(dv, cap)) {
                         int64_t idx = 0;
@@ -1792,20 +1891,25 @@ class CStringSafetyVisitor : public RecursiveASTVisitor<CStringSafetyVisitor> {
                 if (const auto* v = dyn_cast<VarDecl>(ref->getDecl());
                     v && v->hasLocalStorage()) {
                     if (v->getType()->isPointerType()) {
-                        state.ptr_aliases.erase(v);
-                        state.ptr_ptr_aliases.erase(v);
+                        // Compute new aliases and proof from the pre-assignment state so
+                        // self-referential updates like `p = p + 1` or `pp = pp + 0` retain
+                        // their backing targets.
                         std::set<const VarDecl*> aliases;
                         owner.collect_aliased_char_arrays(rhs, state, fn, aliases);
-                        if (!aliases.empty()) state.ptr_aliases[v] = std::move(aliases);
+                        std::set<const VarDecl*> slot_aliases;
                         if (is_non_const_pointee_ptr(v->getType())) {
-                            std::set<const VarDecl*> slot_aliases;
                             owner.collect_aliased_local_ptrs_or_ints(rhs, state, fn, slot_aliases);
-                            if (!slot_aliases.empty())
-                                state.ptr_ptr_aliases[v] = std::move(slot_aliases);
                         }
-                        if (!decl_has_annot_any_redecl(v, "safecpp.non_nul_bytes") &&
+                        const bool rhs_proven_nul =
+                            !decl_has_annot_any_redecl(v, "safecpp.non_nul_bytes") &&
                             (decl_has_annot_any_redecl(v, "safecpp.nul_terminated") ||
-                             owner.expr_is_proven_nul(rhs, state, fn))) {
+                             owner.expr_is_proven_nul(rhs, state, fn));
+                        state.ptr_aliases.erase(v);
+                        state.ptr_ptr_aliases.erase(v);
+                        if (!aliases.empty()) state.ptr_aliases[v] = std::move(aliases);
+                        if (!slot_aliases.empty())
+                            state.ptr_ptr_aliases[v] = std::move(slot_aliases);
+                        if (rhs_proven_nul) {
                             state.proven_nul.insert(v);
                         } else {
                             state.proven_nul.erase(v);

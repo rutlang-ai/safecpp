@@ -604,4 +604,98 @@ size_t good_compound_and_inc_interior_with_tail_nul() {
     return strlen(buf);
 }
 
+// --- 9. Adjusted subscript bases, self-referential alias updates, and conditional aliases ---
+
+size_t bad_adjusted_subscript_base_assign() {
+    char buf[4] = "abc";
+    (buf + 3)[0] = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_adjusted_subscript_base_compound() {
+    char buf[4] = "abc";
+    (buf + 3)[0] += 1;
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_adjusted_subscript_base_preinc() {
+    char buf[4] = "abc";
+    ++(buf + 3)[0];
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_adjusted_subscript_addr_of_elem() {
+    char buf[4] = "abc";
+    (&buf[3])[0] = 'x';
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_cursor_self_assign_keeps_alias(const char* src) {
+    char buf[8] = "hi";
+    char* p = buf;
+    p = p + 1;
+    memcpy(p, src, 7);
+    // expected-warning@+1 {{[cstring] buffer 'buf' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(buf);
+}
+
+size_t bad_pp_self_assign_keeps_alias(const char* raw) {
+    const char* s = "ok";
+    const char** pp = &s;
+    pp = pp + 0;
+    *pp = raw;
+    // expected-warning@+1 {{[cstring] buffer 's' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(s);
+}
+
+size_t bad_conditional_alias_var(bool flag) {
+    char a[8] = "ok";
+    char b[8] = "ok";
+    char* p = flag ? a : b;
+    external_fill_raw(p, 8);
+    // expected-warning@+2 {{[cstring] buffer 'a' without proven NUL termination passed to C-string function 'strlen'}}
+    // expected-warning@+1 {{[cstring] buffer 'b' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(a) + strlen(b);
+}
+
+size_t bad_conditional_alias_direct_call(bool flag) {
+    char a[8] = "ok";
+    char b[8] = "ok";
+    external_fill_raw(flag ? a : b, 8);
+    // expected-warning@+2 {{[cstring] buffer 'a' without proven NUL termination passed to C-string function 'strlen'}}
+    // expected-warning@+1 {{[cstring] buffer 'b' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(a) + strlen(b);
+}
+
+size_t bad_conditional_ptr_addr_escape(bool flag) {
+    const char* p1 = "ok";
+    const char* p2 = "ok";
+    replace(flag ? &p1 : &p2);
+    // expected-warning@+2 {{[cstring] buffer 'p1' without proven NUL termination passed to C-string function 'strlen'}}
+    // expected-warning@+1 {{[cstring] buffer 'p2' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(p1) + strlen(p2);
+}
+
+size_t bad_conditional_ptr_ref_escape(bool flag) {
+    const char* p1 = "ok";
+    const char* p2 = "ok";
+    replace_ref(flag ? p1 : p2);
+    // expected-warning@+2 {{[cstring] buffer 'p1' without proven NUL termination passed to C-string function 'strlen'}}
+    // expected-warning@+1 {{[cstring] buffer 'p2' without proven NUL termination passed to C-string function 'strlen'}}
+    return strlen(p1) + strlen(p2);
+}
+
+size_t bad_adjusted_offset_proven_nul() {
+    char buf[4] = "abc";
+    // expected-warning@+1 {{[cstring] pointer without proven NUL termination passed to C-string function 'strlen'}}
+    size_t a = strlen((buf + 3) + 1);
+    // expected-warning@+1 {{[cstring] pointer without proven NUL termination passed to C-string function 'strlen'}}
+    size_t b = strlen(&((buf + 3)[1]));
+    return a + b;
+}
+
 }  // namespace cstring_cases

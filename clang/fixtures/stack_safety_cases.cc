@@ -1,0 +1,556 @@
+#include "safecpp/stack_safety.h"
+
+extern "C" void* alloca(unsigned long);
+extern "C" void* _alloca(unsigned long);
+extern "C" char* strdupa(const char*);
+extern "C" char* strndupa(const char*, unsigned long);
+
+// === Rule A: Dynamic stack allocations (alloca / VLA) ===
+
+void bad_alloca(unsigned long n) {
+    void* p = alloca(n);  // expected-warning {{dynamic stack allocation via 'alloca' is prohibited}}
+    (void)p;
+}
+
+void bad_builtin_alloca(unsigned long n) {
+    void* p = __builtin_alloca(n);  // expected-warning {{dynamic stack allocation via '__builtin_alloca' is prohibited}}
+    (void)p;
+}
+
+void bad_builtin_alloca_align(unsigned long n) {
+    void* p = __builtin_alloca_with_align(n, 128);  // expected-warning {{dynamic stack allocation via '__builtin_alloca_with_align' is prohibited}}
+    (void)p;
+}
+
+void bad_underscore_alloca(unsigned long n) {
+    void* p = _alloca(n);  // expected-warning {{dynamic stack allocation via '_alloca' is prohibited}}
+    (void)p;
+}
+
+void bad_strdupa(const char* s) {
+    char* p = strdupa(s);  // expected-warning {{dynamic stack allocation via 'strdupa' is prohibited}}
+    (void)p;
+}
+
+void bad_strndupa(const char* s, unsigned long n) {
+    char* p = strndupa(s, n);  // expected-warning {{dynamic stack allocation via 'strndupa' is prohibited}}
+    (void)p;
+}
+
+void bad_vla_1d(int n) {
+    int arr[n];  // expected-warning {{variable-length array (VLA) 'arr' is prohibited}}
+    (void)arr;
+}
+
+void bad_vla_2d(int n) {
+    int mat[4][n];  // expected-warning {{variable-length array (VLA) 'mat' is prohibited}}
+    (void)mat;
+}
+
+unsigned long bad_vla_sizeof(int n) {
+    return sizeof(int[n]);  // expected-warning {{variable-length array (VLA) type in sizeof/alignof is prohibited}}
+}
+
+struct CustomAllocator {
+    void* alloca(unsigned long) { return nullptr; }
+};
+
+void ok_member_named_alloca(CustomAllocator& a, unsigned long n) {
+    void* p = a.alloca(n);
+    int fixed[16]{};
+    (void)p;
+    (void)fixed;
+    (void)sizeof(int[4]);
+}
+
+// === Rule B: Oversized stack frames ===
+
+void bad_huge_single_local() {
+    char buf[20000]{};  // expected-warning {{local variable 'buf' (20000 bytes) exceeds stack frame limit (16384 bytes)}}
+    (void)buf;
+}
+
+void bad_huge_cumulative_frame() {  // expected-warning {{stack frame size of 'bad_huge_cumulative_frame' (20000 bytes) exceeds limit (16384 bytes)}}
+    char a[10000]{};
+    char b[10000]{};
+    (void)a;
+    (void)b;
+}
+
+void ok_exact_frame_limit() {
+    char buf[16384]{};
+    (void)buf;
+}
+
+void ok_non_automatic_large_locals() {
+    static char sbuf[65536]{};
+    thread_local char tbuf[65536]{};
+    extern char ebuf[65536];
+    (void)sbuf;
+    (void)tbuf;
+    (void)ebuf;
+}
+
+SAFECPP_ALLOW_LARGE_STACK_FRAME
+void ok_opted_out_large_frame() {
+    char buf[32768]{};
+    (void)buf;
+}
+
+int ok_reference_to_huge_struct(const char (&ref)[32768]) {
+    const char (&alias)[32768] = ref;
+    return alias[0];
+}
+
+int bad_recursive_large_local(int d) {
+    char buf[4096]{};  // expected-warning {{local variable 'buf' (4096 bytes) in recursive function 'bad_recursive_large_local' exceeds recursive stack frame limit (2048 bytes)}}
+    if (d <= 0) return buf[0];
+    return bad_recursive_large_local(d - 1) + buf[0];
+}
+
+int bad_recursive_cumulative_frame(int d) {  // expected-warning {{stack frame size of recursive function 'bad_recursive_cumulative_frame' (2500 bytes) exceeds recursive stack frame limit (2048 bytes)}}
+    char a[1500]{};
+    char b[1000]{};
+    if (d <= 0) return a[0] + b[0];
+    return bad_recursive_cumulative_frame(d - 1) + a[0] + b[0];
+}
+
+int ok_recursive_exact_limit(int d) {
+    char buf[2048]{};
+    if (d <= 0) return buf[0];
+    return ok_recursive_exact_limit(d - 1) + buf[0];
+}
+
+SAFECPP_ALLOW_LARGE_STACK_FRAME
+int bad_recursive_opt_out_ignored(int d) {
+    char buf[4096]{};  // expected-warning {{local variable 'buf' (4096 bytes) in recursive function 'bad_recursive_opt_out_ignored' exceeds recursive stack frame limit (2048 bytes)}}
+    if (d <= 0) return buf[0];
+    return bad_recursive_opt_out_ignored(d - 1) + buf[0];
+}
+
+// === Rule C1: Direct recursion with safecpp::recursion_budget ===
+
+int ok_budget_early_return(safecpp::recursion_budget<32> b, int x) {
+    safecpp::recursion_budget<32> next;
+    if (!b.try_descend(&next)) return x;
+    return ok_budget_early_return(next, x + 1);
+}
+
+int ok_budget_true_branch(safecpp::depth_budget<16> b, int x) {
+    safecpp::depth_budget<16> next;
+    if (b.try_descend(&next)) {
+        return ok_budget_true_branch(next, x + 1);
+    }
+    return x;
+}
+
+int ok_budget_const_ref(const safecpp::recursion_budget<16>& b, int x) {
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return x;
+    return ok_budget_const_ref(next, x + 1) + ok_budget_const_ref(next, x + 2);
+}
+
+int ok_budget_const_ptr(const safecpp::recursion_budget<16>* b, int x) {
+    safecpp::recursion_budget<16> next;
+    if (!b || !b->try_descend(&next)) return x;
+    return ok_budget_const_ptr(&next, x + 1);
+}
+
+int ok_budget_bool_var(safecpp::recursion_budget<16> b, int x) {
+    safecpp::recursion_budget<16> next;
+    bool ok = b.try_descend(&next);
+    if (!ok) return x;
+    return ok_budget_bool_var(next, x + 1);
+}
+
+int ok_budget_and_or(safecpp::recursion_budget<16> b, bool flag, int x) {
+    safecpp::recursion_budget<16> next;
+    if (b.try_descend(&next) && flag) {
+        return ok_budget_and_or(next, flag, x + 1);
+    }
+    safecpp::recursion_budget<16> next2;
+    if (!b.try_descend(&next2) || flag) return x;
+    return ok_budget_and_or(next2, flag, x + 2);
+}
+
+int ok_budget_chained_and_copy(safecpp::recursion_budget<16> b, int x) {
+    safecpp::recursion_budget<16> n1;
+    safecpp::recursion_budget<16> n2;
+    if (!b.try_descend(&n1)) return x;
+    if (!n1.try_descend(&n2)) return x;
+    auto copy = n2;
+    return ok_budget_chained_and_copy(copy, x + 1);
+}
+
+int ok_budget_inplace_descend(safecpp::recursion_budget<16> b, int x) {
+    if (!b.try_descend(&b)) return x;
+    return ok_budget_inplace_descend(b, x + 1);
+}
+
+int ok_budget_ternary(safecpp::recursion_budget<16> b, int x) {
+    safecpp::recursion_budget<16> next;
+    return b.try_descend(&next) ? ok_budget_ternary(next, x + 1) : x;
+}
+
+int ok_budget_entry() {
+    auto root = safecpp::recursion_budget<32>::root();
+    return ok_budget_early_return(root, 0);
+}
+
+int ok_budget_in_loop(safecpp::recursion_budget<16> b, int k) {
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    int sum = 0;
+    for (int i = 0; i < k; ++i) sum += ok_budget_in_loop(next, k);
+    return sum;
+}
+
+int bad_budget_unchanged(safecpp::recursion_budget<16> b, int x) {
+    if (x > 0) return bad_budget_unchanged(b, x);  // expected-warning {{forwards recursion_budget parameter 'b' unchanged without descending}}
+    return x;
+}
+
+int bad_budget_unguarded_after_if(safecpp::recursion_budget<16> b, int x) {
+    safecpp::recursion_budget<16> next;
+    if (b.try_descend(&next)) {
+        x += 1;
+    }
+    return bad_budget_unguarded_after_if(next, x);  // expected-warning {{uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+int bad_budget_false_branch(safecpp::recursion_budget<16> b, int x) {
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) {
+        return bad_budget_false_branch(next, x);  // expected-warning {{uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+    }
+    return x;
+}
+
+int bad_budget_partial_path(safecpp::recursion_budget<16> b, bool flag, int x) {
+    safecpp::recursion_budget<16> next;
+    if (flag) {
+        if (!b.try_descend(&next)) return x;
+    }
+    return bad_budget_partial_path(next, flag, x);  // expected-warning {{uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+int bad_budget_or_guard(safecpp::recursion_budget<16> b, bool flag, int x) {
+    safecpp::recursion_budget<16> next;
+    if (b.try_descend(&next) || flag) {
+        return bad_budget_or_guard(next, flag, x);  // expected-warning {{uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+    }
+    return x;
+}
+
+int bad_budget_root_reset(safecpp::recursion_budget<16> b, int x) {
+    (void)b;
+    return bad_budget_root_reset(safecpp::recursion_budget<16>::root(), x);  // expected-warning {{resets recursion_budget via root()/try_create() instead of descending parameter}}
+}
+
+int bad_budget_try_create_reset(safecpp::recursion_budget<16> b, int x) {
+    (void)b;
+    safecpp::recursion_budget<16> fresh;
+    if (!safecpp::recursion_budget<16>::try_create(8, &fresh)) return x;
+    return bad_budget_try_create_reset(fresh, x);  // expected-warning {{resets recursion_budget via root()/try_create() instead of descending parameter}}
+}
+
+int bad_budget_overwritten_assign(safecpp::recursion_budget<16> b, int x) {
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return x;
+    next = safecpp::recursion_budget<16>::root();
+    return bad_budget_overwritten_assign(next, x);  // expected-warning {{resets recursion_budget via root()/try_create() instead of descending parameter}}
+}
+
+// === Rule C2: Direct recursion with integer depth parameter ===
+
+int ok_int_le_zero(int d) {
+    if (d <= 0) return 0;
+    return 1 + ok_int_le_zero(d - 1);
+}
+
+int ok_int_gt_zero(int d) {
+    if (d > 0) return 1 + ok_int_gt_zero(d - 1);
+    return 0;
+}
+
+int ok_int_ge_one(int d) {
+    if (d >= 1) return 1 + ok_int_ge_one(d - 1);
+    return 0;
+}
+
+int ok_int_lt_one(int d) {
+    if (d < 1) return 0;
+    return 1 + ok_int_lt_one(d - 1);
+}
+
+unsigned ok_uint_eq_zero(unsigned d) {
+    if (d == 0) return 0;
+    return 1 + ok_uint_eq_zero(d - 1);
+}
+
+unsigned ok_uint_not_d(unsigned d) {
+    if (!d) return 0;
+    return 1 + ok_uint_not_d(d - 1);
+}
+
+int ok_int_neg_then_zero(int d) {
+    if (d < 0) return 0;
+    if (d == 0) return 0;
+    return 1 + ok_int_neg_then_zero(d - 1);
+}
+
+int ok_int_lt_or_eq_zero(int d) {
+    if (d < 0 || d == 0) return 0;
+    return 1 + ok_int_lt_or_eq_zero(d - 1);
+}
+
+int ok_int_predec_stmt(int d) {
+    if (d <= 0) return 0;
+    --d;
+    return 1 + ok_int_predec_stmt(d);
+}
+
+int ok_int_predec_arg(int d) {
+    if (d <= 0) return 0;
+    return 1 + ok_int_predec_arg(--d);
+}
+
+int ok_int_local_next(int d) {
+    if (d <= 0) return 0;
+    int next = d - 1;
+    return 1 + ok_int_local_next(next);
+}
+
+int ok_int_step2_guarded(int d) {
+    if (d <= 0) return 0;
+    if (d == 1) return 1;
+    return 2 + ok_int_step2_guarded(d - 2);
+}
+
+int ok_int_div2(int d) {
+    if (d <= 0) return 0;
+    return 1 + ok_int_div2(d / 2);
+}
+
+int ok_int_shr1(int d) {
+    if (d <= 0) return 0;
+    return 1 + ok_int_shr1(d >> 1);
+}
+
+int ok_int_ternary(int d) {
+    return d > 0 ? 1 + ok_int_ternary(d - 1) : 0;
+}
+
+int ok_int_bool_var(int d) {
+    bool has_more = d > 0;
+    if (has_more) return 1 + ok_int_bool_var(d - 1);
+    return 0;
+}
+
+int ok_int_ascending_lt(int depth) {
+    if (depth < 16) return 1 + ok_int_ascending_lt(depth + 1);
+    return 0;
+}
+
+int ok_int_ascending_ge_return(int depth) {
+    if (depth >= 16) return 0;
+    return 1 + ok_int_ascending_ge_return(depth + 1);
+}
+
+int ok_int_ascending_flipped(int depth) {
+    if (16 > depth) return 1 + ok_int_ascending_flipped(depth + 1);
+    return 0;
+}
+
+unsigned ok_uint_switch(unsigned d) {
+    switch (d) {
+        case 0:
+            return 0;
+        default:
+            return 1 + ok_uint_switch(d - 1);
+    }
+}
+
+int bad_int_no_guard(int d) {
+    return 1 + bad_int_no_guard(d - 1);  // expected-warning {{decrements depth parameter 'd' without proving 'd >= 1' on all CFG paths}}
+}
+
+unsigned bad_uint_no_guard(unsigned d) {
+    return 1 + bad_uint_no_guard(d - 1);  // expected-warning {{decrements depth parameter 'd' by 1 without proving 'd >= 1' on all CFG paths}}
+}
+
+int bad_int_wrong_direction(int d) {
+    if (d > 0) return 1 + bad_int_wrong_direction(d + 1);  // expected-warning {{increases depth parameter 'd' without a constant upper bound guard}}
+    return 0;
+}
+
+int bad_int_unchanged(int d) {
+    if (d > 0) return 1 + bad_int_unchanged(d);  // expected-warning {{passes unchanged depth parameter 'd'}}
+    return 0;
+}
+
+int bad_signed_eq_zero(int d) {
+    if (d == 0) return 0;
+    return 1 + bad_signed_eq_zero(d - 1);  // expected-warning {{guarded only by '== 0'/'!= 0'; check '<= 0' instead}}
+}
+
+unsigned bad_uint_step2_only_gt_zero(unsigned d) {
+    if (d == 0) return 0;
+    return 2 + bad_uint_step2_only_gt_zero(d - 2);  // expected-warning {{decrements depth parameter 'd' by 2 without proving 'd >= 2' on all CFG paths}}
+}
+
+int bad_int_postdec(int d) {
+    if (d <= 0) return 0;
+    return 1 + bad_int_postdec(d--);  // expected-warning {{passes unchanged depth parameter 'd'}}
+}
+
+int bad_int_partial_path(int d, bool flag) {
+    if (flag) {
+        if (d <= 0) return 0;
+    }
+    return 1 + bad_int_partial_path(d - 1, flag);  // expected-warning {{decrements depth parameter 'd' without proving 'd >= 1' on all CFG paths}}
+}
+
+int bad_int_double_predec(int d) {
+    if (d <= 0) return 0;
+    int first = bad_int_double_predec(--d);
+    return first + bad_int_double_predec(--d);  // expected-warning {{has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+int bad_int_oscillate_params(int a, int b, bool flag) {
+    if (a <= 0 || b <= 0) return 0;
+    if (flag) return bad_int_oscillate_params(a - 1, b, flag);  // expected-warning {{does not advance a consistent depth or recursion_budget parameter}}
+    return bad_int_oscillate_params(a + 1, b - 1, flag);  // expected-warning {{does not advance a consistent depth or recursion_budget parameter}}
+}
+
+// === Rule C3: Mutual recursion (2-cycles and 3-cycles) ===
+
+int ok_even(int n);
+int ok_odd(int n) {
+    if (n <= 0) return 0;
+    return ok_even(n - 1);
+}
+int ok_even(int n) {
+    if (n <= 0) return 1;
+    return ok_odd(n - 1);
+}
+
+int ok_mut_b_g(int x, safecpp::recursion_budget<16> b);
+int ok_mut_b_f(int x, safecpp::recursion_budget<16> b) {
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return x;
+    return ok_mut_b_g(x + 1, next);
+}
+int ok_mut_b_g(int x, safecpp::recursion_budget<16> b) {
+    // Forwarding `b` unchanged is safe because `ok_mut_b_f` strictly descends on every cycle.
+    return ok_mut_b_f(x, b);
+}
+
+int ok_tri_b(int x, safecpp::recursion_budget<16> b);
+int ok_tri_c(int x, safecpp::recursion_budget<16> b);
+int ok_tri_a(int x, safecpp::recursion_budget<16> b) {
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return x;
+    return ok_tri_b(x + 1, next);
+}
+int ok_tri_b(int x, safecpp::recursion_budget<16> b) {
+    return ok_tri_c(x + 1, b);
+}
+int ok_tri_c(int x, safecpp::recursion_budget<16> b) {
+    return ok_tri_a(x, b);
+}
+
+int bad_mut_forward_g(safecpp::recursion_budget<16> b);
+int bad_mut_forward_f(safecpp::recursion_budget<16> b) {
+    return bad_mut_forward_g(b);  // expected-warning {{mutually recursive call to 'bad_mut_forward_g' participates in an unbounded cycle with 'bad_mut_forward_f'}}
+}
+int bad_mut_forward_g(safecpp::recursion_budget<16> b) {
+    return bad_mut_forward_f(b);  // expected-warning {{mutually recursive call to 'bad_mut_forward_f' participates in an unbounded cycle with 'bad_mut_forward_g'}}
+}
+
+int bad_mut_oscillate_g(int d);
+int bad_mut_oscillate_f(int d) {
+    if (d <= 0) return 0;
+    return bad_mut_oscillate_g(d - 1);  // expected-warning {{mutually recursive call to 'bad_mut_oscillate_g' participates in an unbounded cycle with 'bad_mut_oscillate_f'}}
+}
+int bad_mut_oscillate_g(int d) {
+    if (d >= 10) return 0;
+    return bad_mut_oscillate_f(d + 1);  // expected-warning {{mutually recursive call to 'bad_mut_oscillate_f' participates in an unbounded cycle with 'bad_mut_oscillate_g'}}
+}
+
+int bad_tri_b(int x);
+int bad_tri_c(int x);
+int bad_tri_a(int x) {
+    if (x <= 0) return 0;
+    return bad_tri_b(x);  // expected-warning {{mutually recursive call to 'bad_tri_b' participates in an unbounded cycle with 'bad_tri_a'}}
+}
+int bad_tri_b(int x) {
+    return bad_tri_c(x);  // expected-warning {{mutually recursive call to 'bad_tri_c' participates in an unbounded cycle with 'bad_tri_b'}}
+}
+int bad_tri_c(int x) {
+    return bad_tri_a(x);  // expected-warning {{mutually recursive call to 'bad_tri_a' participates in an unbounded cycle with 'bad_tri_c'}}
+}
+
+// === Rule C4: Members, overloads, lambdas, templates, annotations, unevaluated ===
+
+struct TreeNode {
+    int val = 0;
+    TreeNode* left = nullptr;
+
+    int ok_depth(int d) const {
+        if (d <= 0 || !left) return val;
+        return val + left->ok_depth(d - 1);
+    }
+
+    int bad_depth(int d) const {
+        if (!left) return val;
+        return val + left->bad_depth(d - 1);  // expected-warning {{decrements depth parameter 'd' without proving 'd >= 1' on all CFG paths}}
+    }
+};
+
+int ok_overload(int d) {
+    if (d <= 0) return 0;
+    return ok_overload(d - 1);
+}
+int ok_overload(double x) {
+    return static_cast<int>(x);
+}
+
+int bad_lambda_mutual(int n);
+int bad_lambda_mutual(int n) {
+    auto fn = [&](int k) { return bad_lambda_mutual(k); };  // expected-warning {{mutually recursive call to 'bad_lambda_mutual' participates in an unbounded cycle}}
+    return fn(n);  // expected-warning {{mutually recursive call to 'operator()' participates in an unbounded cycle}}
+}
+
+template <int N>
+int ok_constexpr_template_dag() {
+    if constexpr (N <= 0) {
+        return 0;
+    } else {
+        return 1 + ok_constexpr_template_dag<N - 1>();
+    }
+}
+int use_constexpr_dag() { return ok_constexpr_template_dag<4>(); }
+
+template <typename T>
+T bad_template_recursion(T n) {
+    return bad_template_recursion(n - 1);  // expected-warning {{decrements depth parameter 'n' without proving 'n >= 1' on all CFG paths}}
+}
+int use_bad_template() { return bad_template_recursion(5); }
+
+int ok_unevaluated_sizeof(int n) {
+    return static_cast<int>(sizeof(ok_unevaluated_sizeof(n))) + n;
+}
+
+SAFECPP_MAX_RECURSION_DEPTH(8)
+int bad_annot_budget_mismatch(safecpp::recursion_budget<16> b) {  // expected-warning {{recursion_budget max depth 16 exceeds SAFECPP_MAX_RECURSION_DEPTH(8)}}
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return bad_annot_budget_mismatch(next);
+}
+
+SAFECPP_MAX_RECURSION_DEPTH(8)
+int bad_annot_ascending_mismatch(int depth) {
+    if (depth < 16) return 1 + bad_annot_ascending_mismatch(depth + 1);  // expected-warning {{ascending recursion bound 16 exceeds SAFECPP_MAX_RECURSION_DEPTH(8)}}
+    return 0;
+}

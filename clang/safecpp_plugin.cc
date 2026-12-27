@@ -10043,7 +10043,7 @@ static bool match_byte_write_op(const CallExpr* call, ByteWriteOp& out) {
 #include "cstring_safety.inc"
 #include "null_safety.inc"
 #include "crypto_safety.inc"
-
+#include "stack_safety.inc"
 // In coverage mode the driver needs positive evidence from each visitor,
 // even when the translation unit produces no diagnostics.
 template <typename Visitor, bool (Visitor::*Finish)() = nullptr>
@@ -10203,3 +10203,84 @@ static FrontendPluginRegistry::Add<UafGateAction<NullSafetyVisitor>> null_regist
 static FrontendPluginRegistry::Add<UafGateAction<CryptoSafetyVisitor>> crypto_registration(
     "safecpp-uaf-crypto-gate",
     "Check crypto timing side-channels and DSE-safe secret erasure on sensitive data");
+
+class UafStackGateAction : public PluginASTAction {
+    std::string checkout;
+    bool report_completion = false;
+    uint64_t max_stack_bytes = 16384;
+    uint64_t max_recursive_stack_bytes = 2048;
+
+    class Consumer : public ASTConsumer {
+        std::string checkout;
+        bool report_completion;
+        uint64_t max_stack_bytes;
+        uint64_t max_recursive_stack_bytes;
+
+    public:
+        Consumer(std::string checkout,
+                 bool report_completion,
+                 uint64_t max_stack_bytes,
+                 uint64_t max_recursive_stack_bytes)
+            : checkout(std::move(checkout)),
+              report_completion(report_completion),
+              max_stack_bytes(max_stack_bytes),
+              max_recursive_stack_bytes(max_recursive_stack_bytes) {}
+
+        void HandleTranslationUnit(ASTContext& context) override {
+            StackSafetyVisitor visitor(context, checkout, max_stack_bytes,
+                                       max_recursive_stack_bytes);
+            if (!visitor.TraverseDecl(context.getTranslationUnitDecl())) return;
+            if (!visitor.finish_analysis()) return;
+            if (!report_completion) return;
+            const auto& source = context.getSourceManager();
+            const auto file = source.getFileEntryRefForID(source.getMainFileID());
+            if (file) {
+                llvm::errs() << "safecpp-uaf-complete: " << StackSafetyVisitor::gate_name << " "
+                             << visitor.warnings.size() << " " << file->getName() << "\n";
+            }
+        }
+    };
+
+    std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance&, llvm::StringRef) override {
+        return std::make_unique<Consumer>(checkout, report_completion, max_stack_bytes,
+                                          max_recursive_stack_bytes);
+    }
+
+    static bool parse_positive_u64(llvm::StringRef text, uint64_t& out) {
+        uint64_t value = 0;
+        if (text.empty() || text.getAsInteger(10, value) || value == 0) return false;
+        out = value;
+        return true;
+    }
+
+    bool ParseArgs(const CompilerInstance&, const std::vector<std::string>& args) override {
+        bool saw_checkout = false;
+        bool saw_completion = false;
+        bool saw_max_stack = false;
+        bool saw_max_rec = false;
+        for (const std::string& raw : args) {
+            llvm::StringRef arg(raw);
+            if (arg == "report-completion") {
+                if (saw_completion) return false;
+                report_completion = true;
+                saw_completion = true;
+            } else if (arg.consume_front("max-stack-bytes=")) {
+                if (saw_max_stack || !parse_positive_u64(arg, max_stack_bytes)) return false;
+                saw_max_stack = true;
+            } else if (arg.consume_front("max-recursive-stack-bytes=")) {
+                if (saw_max_rec || !parse_positive_u64(arg, max_recursive_stack_bytes)) return false;
+                saw_max_rec = true;
+            } else if (!saw_checkout) {
+                checkout = raw;
+                saw_checkout = true;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+static FrontendPluginRegistry::Add<UafStackGateAction> stack_registration(
+    "safecpp-uaf-stack-gate",
+    "Check dynamic stack allocations, oversized stack frames, and unbounded recursion");

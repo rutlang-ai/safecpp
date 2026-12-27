@@ -1,0 +1,2238 @@
+// Stack safety and bounded recursion gate (CWE-121 / CWE-770 / CWE-674):
+// - Rule A: Reject dynamic stack allocations (`alloca`, `__builtin_alloca*`,
+//   `_alloca`, `strdupa`, `strndupa`) and C99/GNU variable-length arrays (VLAs).
+// - Rule B: Reject oversized stack frames (conservative sum of local automatic
+//   variable sizes exceeding max_stack_bytes, default 16 KiB, unless a
+//   non-recursive function carries SAFECPP_ALLOW_LARGE_STACK_FRAME) and enforce
+//   a stricter limit (default 2 KiB) on recursive functions.
+// - Rule C: Build a TU-local call graph across all non-system defined functions
+//   (free functions, member functions, constructors, lambdas, template
+//   instantiations), compute strongly connected components (iterative Tarjan),
+//   and require every recursive cycle to prove termination on all CFG paths via
+//   either:
+//     * safecpp::recursion_budget<M>::try_descend() on the true branch, or
+//     * a guarded decreasing integer parameter (`d >= k` -> `d - k`, `d / k`,
+//       `d >> k`) or constant-bounded ascending integer parameter
+//       (`depth < MAX_CONST` -> `depth + k` without overflow).
+class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
+    ASTContext& context;
+    std::string checkout;
+    uint64_t max_stack_bytes;
+    uint64_t max_recursive_stack_bytes;
+    std::set<std::pair<unsigned, std::string>> reported;
+
+    std::vector<const FunctionDecl*> funcs;
+    llvm::DenseMap<const FunctionDecl*, unsigned> func_index;
+
+    enum class ProofKind { Budget, IntDesc, IntAsc };
+
+    struct Transition {
+        unsigned pu = 0;
+        unsigned pv = 0;
+        ProofKind kind = ProofKind::Budget;
+        bool is_strict = false;
+        uint64_t asc_bound = 0;
+    };
+
+    struct CallEdge {
+        unsigned u = 0;
+        unsigned v = 0;
+        const Expr* call_expr = nullptr;
+        bool in_ctor_init = false;
+        std::vector<Transition> transitions;
+        std::string failure_reason;
+    };
+
+    struct BudgetFact {
+        const ParmVarDecl* origin = nullptr;
+        bool strictly_smaller = false;
+        bool equals_origin = false;
+        bool from_factory = false;
+
+        bool operator==(const BudgetFact& o) const {
+            return origin == o.origin && strictly_smaller == o.strictly_smaller &&
+                   equals_origin == o.equals_origin && from_factory == o.from_factory;
+        }
+        bool operator!=(const BudgetFact& o) const { return !(*this == o); }
+    };
+
+    struct ParamIntState {
+        bool is_unsigned = false;
+        unsigned bit_width = 32;
+        std::optional<uint64_t> proven_min;
+        std::optional<uint64_t> proven_max;
+        bool nonzero = false;
+        bool strictly_less_than_entry = false;
+        std::optional<uint64_t> strictly_gt_entry_bounded_by;
+        bool equals_entry = true;
+        bool unknown = false;
+
+        bool operator==(const ParamIntState& o) const {
+            return is_unsigned == o.is_unsigned && bit_width == o.bit_width &&
+                   proven_min == o.proven_min && proven_max == o.proven_max &&
+                   nonzero == o.nonzero &&
+                   strictly_less_than_entry == o.strictly_less_than_entry &&
+                   strictly_gt_entry_bounded_by == o.strictly_gt_entry_bounded_by &&
+                   equals_entry == o.equals_entry && unknown == o.unknown;
+        }
+        bool operator!=(const ParamIntState& o) const { return !(*this == o); }
+    };
+
+    struct LocalIntFact {
+        const ParmVarDecl* origin = nullptr;
+        ParamIntState state;
+
+        bool operator==(const LocalIntFact& o) const {
+            return origin == o.origin && state == o.state;
+        }
+        bool operator!=(const LocalIntFact& o) const { return !(*this == o); }
+    };
+
+    enum class BoolFactKind { TryDescend, IntCmp };
+
+    struct BoolFact {
+        BoolFactKind kind = BoolFactKind::TryDescend;
+        bool negated = false;
+        // TryDescend payload:
+        const VarDecl* budget_dst = nullptr;
+        const ParmVarDecl* budget_origin = nullptr;
+        // IntCmp payload:
+        const VarDecl* int_var = nullptr;
+        BinaryOperatorKind cmp_op = BO_EQ;
+        bool rhs_is_const = true;
+        bool rhs_is_negative = false;
+        uint64_t rhs_mag = 0;
+
+        bool operator==(const BoolFact& o) const {
+            return kind == o.kind && negated == o.negated && budget_dst == o.budget_dst &&
+                   budget_origin == o.budget_origin && int_var == o.int_var &&
+                   cmp_op == o.cmp_op && rhs_is_const == o.rhs_is_const &&
+                   rhs_is_negative == o.rhs_is_negative && rhs_mag == o.rhs_mag;
+        }
+        bool operator!=(const BoolFact& o) const { return !(*this == o); }
+    };
+
+    struct FlowState {
+        std::map<const ParmVarDecl*, ParamIntState> param_ints;
+        std::map<const VarDecl*, LocalIntFact> local_ints;
+        std::map<const VarDecl*, BudgetFact> budgets;
+        std::map<const VarDecl*, BoolFact> bool_facts;
+
+        bool operator==(const FlowState& o) const {
+            return param_ints == o.param_ints && local_ints == o.local_ints &&
+                   budgets == o.budgets && bool_facts == o.bool_facts;
+        }
+        bool operator!=(const FlowState& o) const { return !(*this == o); }
+    };
+
+    struct PendingTryDescend {
+        const VarDecl* dst = nullptr;
+        const ParmVarDecl* origin = nullptr;
+    };
+
+    bool in_scope(SourceLocation loc) const {
+        const auto& source = context.getSourceManager();
+        loc = source.getExpansionLoc(loc);
+        if (loc.isInvalid() || source.isInSystemHeader(loc)) return false;
+        const auto file = source.getFileEntryRefForID(source.getFileID(loc));
+        if (!file) return false;
+        if (checkout.empty()) return true;
+        auto runtime = [&](llvm::StringRef path) {
+            return path.consume_front(checkout) && path.consume_front("/") &&
+                   (path.starts_with("src/runtime/") || path.starts_with("include/rut/runtime/"));
+        };
+        return runtime(file->getName()) || runtime(file->getFileEntry().tryGetRealPathName());
+    }
+
+    void report(SourceRange range, const std::string& reason) {
+        const auto& sm = context.getSourceManager();
+        const SourceLocation loc = sm.getExpansionLoc(range.getBegin());
+        if (!in_scope(loc)) return;
+        if (!reported.emplace(loc.getRawEncoding(), reason).second) return;
+        warnings.report(context, loc, ("[stack] " + reason).c_str(), sm.getExpansionRange(range));
+    }
+
+    static bool has_annot(const Decl* decl, llvm::StringRef tag) {
+        if (!decl) return false;
+        for (const auto* attr : decl->specific_attrs<AnnotateAttr>()) {
+            if (attr->getAnnotation() == tag) return true;
+        }
+        return false;
+    }
+
+    static bool decl_has_annot_any_redecl(const Decl* decl, llvm::StringRef tag) {
+        if (!decl) return false;
+        for (const auto* r : decl->redecls()) {
+            if (has_annot(r, tag)) return true;
+        }
+        return false;
+    }
+
+    static std::optional<uint64_t> get_max_recursion_depth_annot(const FunctionDecl* fn) {
+        if (!fn) return std::nullopt;
+        constexpr llvm::StringLiteral kPrefix = "safecpp.max_recursion_depth:";
+        for (const auto* r : fn->redecls()) {
+            for (const auto* attr : r->specific_attrs<AnnotateAttr>()) {
+                llvm::StringRef text = attr->getAnnotation();
+                if (!text.consume_front(kPrefix)) continue;
+                text = text.trim();
+                uint64_t value = 0;
+                if (!text.empty() && !text.getAsInteger(10, value) && value > 0) {
+                    return value;
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
+    static bool is_banned_alloca_name(llvm::StringRef name) {
+        return name == "alloca" || name == "__builtin_alloca" ||
+               name == "__builtin_alloca_with_align" ||
+               name == "__builtin_alloca_with_align_and_max" ||
+               name == "__builtin_alloca_uninitialized" || name == "_alloca" ||
+               name == "strdupa" || name == "strndupa";
+    }
+
+    static bool is_banned_alloca_call(const CallExpr* call, llvm::StringRef& matched_name) {
+        if (!call) return false;
+        const FunctionDecl* callee = call->getDirectCallee();
+        if (!callee || isa<CXXMethodDecl>(callee) || !callee->getIdentifier()) return false;
+        const llvm::StringRef name = callee->getIdentifier()->getName();
+        if (!is_banned_alloca_name(name)) return false;
+        const DeclContext* dc = callee->getDeclContext();
+        const bool global_or_builtin =
+            callee->getBuiltinID() != 0 || callee->isExternC() || callee->isInStdNamespace() ||
+            (dc && dc->getRedeclContext()->isTranslationUnit());
+        if (!global_or_builtin) return false;
+        matched_name = name;
+        return true;
+    }
+
+    static bool type_contains_vla(QualType type) {
+        unsigned depth = 0;
+        while (!type.isNull() && depth < 32) {
+            ++depth;
+            if (type->isDependentType()) return false;
+            type = type.getCanonicalType().getUnqualifiedType();
+            if (isa<VariableArrayType>(type.getTypePtr())) return true;
+            if (const auto* arr = dyn_cast<ArrayType>(type.getTypePtr())) {
+                type = arr->getElementType();
+                continue;
+            }
+            break;
+        }
+        return false;
+    }
+
+    static bool is_recursion_budget_record(const CXXRecordDecl* rec,
+                                           uint64_t* max_depth_out = nullptr) {
+        if (!rec) return false;
+        const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(rec);
+        if (!spec) return false;
+        const auto* tmpl = spec->getSpecializedTemplate();
+        if (!tmpl || tmpl->getQualifiedNameAsString() != "safecpp::recursion_budget") return false;
+        const TemplateArgumentList& args = spec->getTemplateArgs();
+        if (args.size() != 1 || args[0].getKind() != TemplateArgument::Integral) return false;
+        if (max_depth_out) {
+            const llvm::APSInt& val = args[0].getAsIntegral();
+            if (val.isNegative() || val.getActiveBits() > 64) return false;
+            *max_depth_out = val.getZExtValue();
+        }
+        return true;
+    }
+
+    static bool is_recursion_budget_type(QualType type,
+                                         uint64_t* max_depth_out = nullptr,
+                                         bool* is_ptr_out = nullptr) {
+        if (is_ptr_out) *is_ptr_out = false;
+        if (type.isNull()) return false;
+        type = type.getCanonicalType().getUnqualifiedType();
+        if (type->isReferenceType()) {
+            type = type->getPointeeType().getCanonicalType().getUnqualifiedType();
+        } else if (type->isPointerType()) {
+            if (is_ptr_out) *is_ptr_out = true;
+            type = type->getPointeeType().getCanonicalType().getUnqualifiedType();
+        }
+        return is_recursion_budget_record(type->getAsCXXRecordDecl(), max_depth_out);
+    }
+
+    static bool is_tracked_int_param_type(QualType type) {
+        if (type.isNull()) return false;
+        type = type.getCanonicalType().getUnqualifiedType();
+        return type->isIntegerType() && !type->isBooleanType() && !type->isEnumeralType() &&
+               !type->isAnyCharacterType();
+    }
+
+    static const Expr* strip_wrappers(const Expr* expr) {
+        while (expr) {
+            const Expr* next = expr->IgnoreParens();
+            if (const auto* imp = dyn_cast<ImplicitCastExpr>(next)) {
+                next = imp->getSubExpr();
+            } else if (const auto* expr_with_cleanups = dyn_cast<ExprWithCleanups>(next)) {
+                next = expr_with_cleanups->getSubExpr();
+            } else if (const auto* mat = dyn_cast<MaterializeTemporaryExpr>(next)) {
+                next = mat->getSubExpr();
+            } else if (const auto* bind = dyn_cast<CXXBindTemporaryExpr>(next)) {
+                next = bind->getSubExpr();
+            } else {
+                return next;
+            }
+            if (next == expr) return next;
+            expr = next;
+        }
+        return nullptr;
+    }
+
+    static const VarDecl* extract_local_var(const Expr* expr) {
+        expr = strip_wrappers(expr);
+        if (!expr) return nullptr;
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            return dyn_cast<VarDecl>(ref->getDecl());
+        }
+        return nullptr;
+    }
+
+    static const VarDecl* extract_deref_or_var(const Expr* expr) {
+        expr = strip_wrappers(expr);
+        if (!expr) return nullptr;
+        if (const auto* uo = dyn_cast<UnaryOperator>(expr); uo && uo->getOpcode() == UO_Deref) {
+            return extract_local_var(uo->getSubExpr());
+        }
+        return extract_local_var(expr);
+    }
+
+    static const VarDecl* extract_addrof_var(const Expr* expr) {
+        expr = strip_wrappers(expr);
+        if (!expr) return nullptr;
+        if (const auto* uo = dyn_cast<UnaryOperator>(expr); uo && uo->getOpcode() == UO_AddrOf) {
+            return extract_local_var(uo->getSubExpr());
+        }
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (callee && callee->getIdentifier() && call->getNumArgs() == 1 &&
+                (callee->getIdentifier()->getName() == "__builtin_addressof" ||
+                 (callee->isInStdNamespace() &&
+                  callee->getIdentifier()->getName() == "addressof"))) {
+                return extract_local_var(call->getArg(0));
+            }
+        }
+        return nullptr;
+    }
+
+    static bool is_try_descend_call(const Expr* expr,
+                                    const Expr** base_out = nullptr,
+                                    const Expr** arg_out = nullptr) {
+        const auto* mcall = dyn_cast_or_null<CXXMemberCallExpr>(strip_wrappers(expr));
+        if (!mcall || mcall->getNumArgs() != 1) return false;
+        const auto* method = mcall->getMethodDecl();
+        if (!method || !method->getIdentifier() ||
+            method->getIdentifier()->getName() != "try_descend") {
+            return false;
+        }
+        const Expr* obj = mcall->getImplicitObjectArgument();
+        if (!obj || !is_recursion_budget_type(obj->getType())) return false;
+        if (base_out) *base_out = obj;
+        if (arg_out) *arg_out = mcall->getArg(0);
+        return true;
+    }
+
+    static const Expr* strip_budget_wrappers(const Expr* expr) {
+        while (expr) {
+            const Expr* next = strip_wrappers(expr);
+            if (const auto* ctor_expr = dyn_cast_or_null<CXXConstructExpr>(next);
+                ctor_expr && ctor_expr->getNumArgs() == 1 && ctor_expr->getConstructor() &&
+                ctor_expr->getConstructor()->isCopyOrMoveConstructor()) {
+                expr = ctor_expr->getArg(0);
+                continue;
+            }
+            return next;
+        }
+        return nullptr;
+    }
+
+    static const VarDecl* extract_budget_var(const Expr* expr) {
+        const Expr* e = strip_budget_wrappers(expr);
+        if (const VarDecl* v = extract_deref_or_var(e)) return v;
+        return extract_addrof_var(e);
+    }
+
+    static bool is_budget_factory_call(const Expr* expr) {
+        const auto* call = dyn_cast_or_null<CallExpr>(strip_budget_wrappers(expr));
+        if (!call) return false;
+        const auto* method = dyn_cast_or_null<CXXMethodDecl>(call->getDirectCallee());
+        if (!method || !method->isStatic() || !method->getIdentifier()) return false;
+        const llvm::StringRef name = method->getIdentifier()->getName();
+        if (name != "root" && name != "try_create") return false;
+        return is_recursion_budget_record(method->getParent());
+    }
+
+    static bool is_const_budget_method_call(const CallExpr* call) {
+        const auto* mcall = dyn_cast_or_null<CXXMemberCallExpr>(call);
+        if (!mcall) return false;
+        const auto* method = mcall->getMethodDecl();
+        return method && method->isConst() &&
+               is_recursion_budget_type(mcall->getImplicitObjectArgument()->getType());
+    }
+
+    static const Expr* get_call_arg_for_param(const Expr* call_expr,
+                                              const FunctionDecl* callee,
+                                              unsigned param_idx) {
+        if (const auto* ctor_expr = dyn_cast<CXXConstructExpr>(call_expr)) {
+            return param_idx < ctor_expr->getNumArgs() ? ctor_expr->getArg(param_idx) : nullptr;
+        }
+        const auto* call = dyn_cast<CallExpr>(call_expr);
+        if (!call) return nullptr;
+        unsigned arg_idx = param_idx;
+        if (isa<CXXOperatorCallExpr>(call) && isa<CXXMethodDecl>(callee) &&
+            !cast<CXXMethodDecl>(callee)->isStatic()) {
+            arg_idx = param_idx + 1;
+        }
+        return arg_idx < call->getNumArgs() ? call->getArg(arg_idx) : nullptr;
+    }
+
+    static uint64_t type_max_for_width(bool is_unsigned, unsigned width) {
+        if (is_unsigned) {
+            if (width >= 64) return std::numeric_limits<uint64_t>::max();
+            if (width == 0) return 0;
+            return (uint64_t{1} << width) - 1;
+        }
+        if (width >= 64) return static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+        if (width <= 1) return 0;
+        return (uint64_t{1} << (width - 1)) - 1;
+    }
+
+    static bool eval_const_int(ASTContext& ctx,
+                               const Expr* expr,
+                               bool& is_negative,
+                               uint64_t& mag) {
+        if (!expr) return false;
+        const auto val = expr->getIntegerConstantExpr(ctx);
+        if (!val) return false;
+        if (val->isNegative()) {
+            is_negative = true;
+            // Handle INT_MIN safely via unsigned negation on APSInt bits.
+            llvm::APSInt abs_val = *val;
+            if (abs_val.isMinSignedValue()) {
+                if (abs_val.getBitWidth() > 64) return false;
+                mag = uint64_t{1} << (abs_val.getBitWidth() - 1);
+            } else {
+                abs_val = -abs_val;
+                if (abs_val.getActiveBits() > 64) return false;
+                mag = abs_val.getZExtValue();
+            }
+            return true;
+        }
+        is_negative = false;
+        if (val->getActiveBits() > 64) return false;
+        mag = val->getZExtValue();
+        return true;
+    }
+
+    static BinaryOperatorKind flip_cmp_op(BinaryOperatorKind op) {
+        switch (op) {
+            case BO_LT: return BO_GT;
+            case BO_LE: return BO_GE;
+            case BO_GT: return BO_LT;
+            case BO_GE: return BO_LE;
+            case BO_EQ: return BO_EQ;
+            case BO_NE: return BO_NE;
+            default: return op;
+        }
+    }
+
+    static BinaryOperatorKind negate_cmp_op(BinaryOperatorKind op) {
+        switch (op) {
+            case BO_LT: return BO_GE;
+            case BO_LE: return BO_GT;
+            case BO_GT: return BO_LE;
+            case BO_GE: return BO_LT;
+            case BO_EQ: return BO_NE;
+            case BO_NE: return BO_EQ;
+            default: return op;
+        }
+    }
+
+    static bool is_cmp_op(BinaryOperatorKind op) {
+        return op == BO_LT || op == BO_LE || op == BO_GT || op == BO_GE || op == BO_EQ ||
+               op == BO_NE;
+    }
+
+    static ParamIntState intersect_int_state(const ParamIntState& a, const ParamIntState& b) {
+        ParamIntState r;
+        r.is_unsigned = a.is_unsigned && b.is_unsigned;
+        r.bit_width = std::max(a.bit_width, b.bit_width);
+        if (a.proven_min && b.proven_min) {
+            r.proven_min = std::min(*a.proven_min, *b.proven_min);
+        }
+        if (a.proven_max && b.proven_max) {
+            r.proven_max = std::max(*a.proven_max, *b.proven_max);
+        }
+        r.nonzero = a.nonzero && b.nonzero;
+        if (r.nonzero && r.proven_min && *r.proven_min == 0) {
+            r.proven_min = 1;
+        }
+        r.strictly_less_than_entry = a.strictly_less_than_entry && b.strictly_less_than_entry;
+        if (a.strictly_gt_entry_bounded_by && b.strictly_gt_entry_bounded_by) {
+            r.strictly_gt_entry_bounded_by =
+                std::max(*a.strictly_gt_entry_bounded_by, *b.strictly_gt_entry_bounded_by);
+        }
+        r.equals_entry = a.equals_entry && b.equals_entry;
+        r.unknown = a.unknown || b.unknown;
+        return r;
+    }
+
+    static bool merge_state_into(FlowState& dst, const FlowState& src, bool first) {
+        if (first) {
+            dst = src;
+            return true;
+        }
+        FlowState merged;
+        for (const auto& [p, st] : dst.param_ints) {
+            auto it = src.param_ints.find(p);
+            if (it != src.param_ints.end()) {
+                merged.param_ints[p] = intersect_int_state(st, it->second);
+            }
+        }
+        for (const auto& [v, lf] : dst.local_ints) {
+            auto it = src.local_ints.find(v);
+            if (it != src.local_ints.end() && it->second.origin == lf.origin) {
+                merged.local_ints[v] = {lf.origin, intersect_int_state(lf.state, it->second.state)};
+            }
+        }
+        for (const auto& [v, bf] : dst.budgets) {
+            auto it = src.budgets.find(v);
+            if (it == src.budgets.end()) continue;
+            if (bf.from_factory && it->second.from_factory) {
+                merged.budgets[v] = bf;
+                continue;
+            }
+            if (!bf.origin || bf.origin != it->second.origin) continue;
+            BudgetFact m;
+            m.origin = bf.origin;
+            m.strictly_smaller = bf.strictly_smaller && it->second.strictly_smaller;
+            m.equals_origin = bf.equals_origin && it->second.equals_origin;
+            if (m.strictly_smaller || m.equals_origin) {
+                merged.budgets[v] = m;
+            }
+        }
+        for (const auto& [v, bf] : dst.bool_facts) {
+            auto it = src.bool_facts.find(v);
+            if (it != src.bool_facts.end() && it->second == bf) {
+                merged.bool_facts[v] = bf;
+            }
+        }
+        if (merged == dst) return false;
+        dst = std::move(merged);
+        return true;
+    }
+
+    static void invalidate_var_facts(FlowState& state, const VarDecl* var) {
+        if (!var) return;
+        for (auto it = state.bool_facts.begin(); it != state.bool_facts.end();) {
+            if (it->first == var || it->second.budget_dst == var ||
+                it->second.int_var == var) {
+                it = state.bool_facts.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    static ParamIntState* get_mutable_int_state(FlowState& state, const VarDecl* var) {
+        if (!var) return nullptr;
+        if (const auto* p = dyn_cast<ParmVarDecl>(var)) {
+            auto it = state.param_ints.find(p);
+            return it != state.param_ints.end() ? &it->second : nullptr;
+        }
+        auto it = state.local_ints.find(var);
+        return it != state.local_ints.end() ? &it->second.state : nullptr;
+    }
+
+    static bool get_int_origin_and_state(const FlowState& state,
+                                         const VarDecl* var,
+                                         const ParmVarDecl*& origin_out,
+                                         ParamIntState& st_out) {
+        if (!var) return false;
+        if (const auto* p = dyn_cast<ParmVarDecl>(var)) {
+            auto it = state.param_ints.find(p);
+            if (it == state.param_ints.end()) return false;
+            origin_out = p;
+            st_out = it->second;
+            return true;
+        }
+        auto it = state.local_ints.find(var);
+        if (it == state.local_ints.end()) return false;
+        origin_out = it->second.origin;
+        st_out = it->second.state;
+        return true;
+    }
+
+    static bool refine_int_cmp(ParamIntState& st,
+                               BinaryOperatorKind op,
+                               bool rhs_neg,
+                               uint64_t rhs_mag) {
+        if (st.unknown) return true;
+        auto set_min = [&](uint64_t v) -> bool {
+            if (st.proven_max && v > *st.proven_max) return false;
+            if (!st.proven_min || v > *st.proven_min) st.proven_min = v;
+            if (st.nonzero && *st.proven_min == 0) {
+                if (st.proven_max && *st.proven_max == 0) return false;
+                st.proven_min = 1;
+            }
+            return true;
+        };
+        auto set_max = [&](uint64_t v) -> bool {
+            if (st.proven_min && v < *st.proven_min) return false;
+            if (!st.proven_max || v < *st.proven_max) st.proven_max = v;
+            return true;
+        };
+
+        if (rhs_neg) {
+            if (st.is_unsigned) return true;
+            switch (op) {
+                case BO_GT:
+                case BO_GE:
+                    // Any value > -1 is >= 0; > -k for k >= 2 gives no non-negative bound.
+                    if (op == BO_GT && rhs_mag == 1) return set_min(0);
+                    return true;
+                case BO_LT:
+                case BO_LE:
+                case BO_EQ:
+                    // Value is strictly negative; infeasible if already proven >= 0.
+                    return !st.proven_min.has_value();
+                case BO_NE:
+                    return true;
+                default:
+                    return true;
+            }
+        }
+
+        switch (op) {
+            case BO_GT:
+                if (rhs_mag == std::numeric_limits<uint64_t>::max()) return false;
+                return set_min(rhs_mag + 1);
+            case BO_GE:
+                return set_min(rhs_mag);
+            case BO_LT:
+                if (rhs_mag == 0) return !st.proven_min.has_value();
+                return set_max(rhs_mag - 1);
+            case BO_LE:
+                return set_max(rhs_mag);
+            case BO_EQ:
+                return set_min(rhs_mag) && set_max(rhs_mag);
+            case BO_NE:
+                if (rhs_mag == 0) {
+                    st.nonzero = true;
+                    if (st.proven_min && *st.proven_min == 0) {
+                        if (st.proven_max && *st.proven_max == 0) return false;
+                        st.proven_min = 1;
+                    }
+                } else if (st.proven_min && *st.proven_min == rhs_mag) {
+                    if (rhs_mag == std::numeric_limits<uint64_t>::max()) return false;
+                    return set_min(rhs_mag + 1);
+                } else if (st.proven_max && *st.proven_max == rhs_mag) {
+                    if (rhs_mag == 0) return !st.proven_min.has_value();
+                    return set_max(rhs_mag - 1);
+                }
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    static bool apply_sub_step(const ParamIntState& in, uint64_t k, ParamIntState& out) {
+        if (in.unknown || k == 0) return false;
+        if (!in.equals_entry && !in.strictly_less_than_entry) return false;
+        if (!in.proven_min || *in.proven_min < k) return false;
+        out = in;
+        out.proven_min = *in.proven_min - k;
+        if (in.proven_max) {
+            out.proven_max = *in.proven_max >= k ? *in.proven_max - k : 0;
+        }
+        out.nonzero = false;
+        out.strictly_less_than_entry = true;
+        out.strictly_gt_entry_bounded_by = std::nullopt;
+        out.equals_entry = false;
+        out.unknown = false;
+        return true;
+    }
+
+    static bool apply_add_step(const ParamIntState& in, uint64_t k, ParamIntState& out) {
+        if (in.unknown || k == 0) return false;
+        if (!in.equals_entry && !in.strictly_gt_entry_bounded_by) return false;
+        if (!in.proven_max) return false;
+        const uint64_t tmax = type_max_for_width(in.is_unsigned, in.bit_width);
+        if (*in.proven_max > tmax || k > tmax - *in.proven_max) return false;
+        const uint64_t new_max = *in.proven_max + k;
+        out = in;
+        if (in.proven_min) {
+            if (*in.proven_min <= tmax && k <= tmax - *in.proven_min) {
+                out.proven_min = *in.proven_min + k;
+            } else {
+                out.proven_min = std::nullopt;
+            }
+        }
+        out.proven_max = new_max;
+        out.nonzero = false;
+        out.strictly_less_than_entry = false;
+        out.strictly_gt_entry_bounded_by =
+            in.strictly_gt_entry_bounded_by
+                ? std::max(*in.strictly_gt_entry_bounded_by, new_max)
+                : new_max;
+        out.equals_entry = false;
+        out.unknown = false;
+        return true;
+    }
+
+    static bool apply_div_or_shr_step(const ParamIntState& in,
+                                      uint64_t divisor,
+                                      bool is_shr,
+                                      ParamIntState& out) {
+        if (in.unknown) return false;
+        if (!in.equals_entry && !in.strictly_less_than_entry) return false;
+        if (!in.proven_min || *in.proven_min < 1) return false;
+        if (is_shr) {
+            if (divisor == 0 || divisor >= in.bit_width) return false;
+        } else {
+            if (divisor < 2) return false;
+        }
+        out = in;
+        if (is_shr) {
+            out.proven_min = *in.proven_min >> divisor;
+            if (in.proven_max) out.proven_max = *in.proven_max >> divisor;
+        } else {
+            out.proven_min = *in.proven_min / divisor;
+            if (in.proven_max) out.proven_max = *in.proven_max / divisor;
+        }
+        out.nonzero = false;
+        out.strictly_less_than_entry = true;
+        out.strictly_gt_entry_bounded_by = std::nullopt;
+        out.equals_entry = false;
+        out.unknown = false;
+        return true;
+    }
+
+    // Evaluate an integer expression relative to entry parameters for local assignment
+    // or recursive call arguments.
+    static bool eval_int_expr(ASTContext& ctx,
+                              const Expr* expr,
+                              const FlowState& state,
+                              const llvm::DenseMap<const UnaryOperator*, LocalIntFact>& post_ops,
+                              const ParmVarDecl*& origin_out,
+                              ParamIntState& state_out,
+                              std::string* fail_reason = nullptr) {
+        if (!expr) return false;
+        const Expr* raw = expr->IgnoreParens();
+        // Check post-increment/decrement saved pre-state before stripping casts.
+        if (const auto* uo = dyn_cast<UnaryOperator>(strip_wrappers(raw));
+            uo && (uo->getOpcode() == UO_PostDec || uo->getOpcode() == UO_PostInc)) {
+            auto it = post_ops.find(uo);
+            if (it == post_ops.end()) return false;
+            origin_out = it->second.origin;
+            state_out = it->second.state;
+            return !state_out.unknown;
+        }
+
+        // Guard against implicit narrowing casts that could truncate a guarded value.
+        if (const auto* imp = dyn_cast<ImplicitCastExpr>(raw);
+            imp && imp->getCastKind() == CK_IntegralCast) {
+            const QualType dst_t = imp->getType().getCanonicalType().getUnqualifiedType();
+            const QualType src_t =
+                imp->getSubExpr()->getType().getCanonicalType().getUnqualifiedType();
+            if (dst_t->isIntegerType() && src_t->isIntegerType()) {
+                const unsigned dst_w = ctx.getIntWidth(dst_t);
+                const unsigned src_w = ctx.getIntWidth(src_t);
+                const bool dst_u = dst_t->isUnsignedIntegerType();
+                const bool src_u = src_t->isUnsignedIntegerType();
+                const ParmVarDecl* inner_origin = nullptr;
+                ParamIntState inner_st;
+                if (!eval_int_expr(ctx, imp->getSubExpr(), state, post_ops, inner_origin, inner_st,
+                                   fail_reason)) {
+                    return false;
+                }
+                const bool safe_narrow =
+                    dst_w >= src_w && (dst_u == src_u || (dst_u && inner_st.proven_min.has_value()) ||
+                                       (!dst_u && src_u && dst_w > src_w));
+                if (!safe_narrow) {
+                    const uint64_t dst_max = type_max_for_width(dst_u, dst_w);
+                    if (!inner_st.proven_min.has_value() || !inner_st.proven_max.has_value() ||
+                        *inner_st.proven_max > dst_max) {
+                        if (fail_reason) {
+                            *fail_reason = "implicit narrowing/sign conversion of depth expression";
+                        }
+                        return false;
+                    }
+                }
+                origin_out = inner_origin;
+                state_out = inner_st;
+                return true;
+            }
+        }
+
+        const Expr* e = strip_wrappers(raw);
+        if (!e) return false;
+        if (const auto* ref = dyn_cast<DeclRefExpr>(e)) {
+            if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
+                if (get_int_origin_and_state(state, var, origin_out, state_out) &&
+                    !state_out.unknown) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(e);
+            uo && (uo->getOpcode() == UO_PreDec || uo->getOpcode() == UO_PreInc)) {
+            if (const auto* var = extract_local_var(uo->getSubExpr())) {
+                if (get_int_origin_and_state(state, var, origin_out, state_out) &&
+                    !state_out.unknown) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Sub) {
+                bool rhs_neg = false;
+                uint64_t rhs_mag = 0;
+                if (!eval_const_int(ctx, bo->getRHS(), rhs_neg, rhs_mag) || rhs_neg ||
+                    rhs_mag == 0) {
+                    return false;
+                }
+                const ParmVarDecl* lhs_origin = nullptr;
+                ParamIntState lhs_st;
+                if (!eval_int_expr(ctx, bo->getLHS(), state, post_ops, lhs_origin, lhs_st,
+                                   fail_reason)) {
+                    return false;
+                }
+                if (apply_sub_step(lhs_st, rhs_mag, state_out)) {
+                    origin_out = lhs_origin;
+                    return true;
+                }
+                if (fail_reason) {
+                    const std::string name = lhs_origin ? lhs_origin->getNameAsString() : "depth";
+                    if (!lhs_st.proven_min && lhs_st.nonzero && !lhs_st.is_unsigned) {
+                        *fail_reason = "decrements signed depth parameter '" + name +
+                                       "' guarded only by '== 0'/'!= 0'; check '<= 0' instead";
+                    } else if (!lhs_st.proven_min) {
+                        *fail_reason = "decrements depth parameter '" + name +
+                                       "' without proving '" + name + " >= " +
+                                       std::to_string(rhs_mag) + "' on all CFG paths";
+                    } else {
+                        *fail_reason = "decrements depth parameter '" + name + "' by " +
+                                       std::to_string(rhs_mag) + " without proving '" + name +
+                                       " >= " + std::to_string(rhs_mag) + "' on all CFG paths";
+                    }
+                }
+                return false;
+            }
+            if (bo->getOpcode() == BO_Add) {
+                bool neg = false;
+                uint64_t mag = 0;
+                const Expr* var_side = nullptr;
+                if (eval_const_int(ctx, bo->getRHS(), neg, mag) && !neg && mag > 0) {
+                    var_side = bo->getLHS();
+                } else if (eval_const_int(ctx, bo->getLHS(), neg, mag) && !neg && mag > 0) {
+                    var_side = bo->getRHS();
+                } else {
+                    return false;
+                }
+                const ParmVarDecl* base_origin = nullptr;
+                ParamIntState base_st;
+                if (!eval_int_expr(ctx, var_side, state, post_ops, base_origin, base_st,
+                                   fail_reason)) {
+                    return false;
+                }
+                if (apply_add_step(base_st, mag, state_out)) {
+                    origin_out = base_origin;
+                    return true;
+                }
+                if (fail_reason) {
+                    const std::string name = base_origin ? base_origin->getNameAsString() : "depth";
+                    *fail_reason = "increases depth parameter '" + name +
+                                   "' without a constant upper bound guard";
+                }
+                return false;
+            }
+            if (bo->getOpcode() == BO_Div || bo->getOpcode() == BO_Shr) {
+                bool neg = false;
+                uint64_t mag = 0;
+                if (!eval_const_int(ctx, bo->getRHS(), neg, mag) || neg) return false;
+                const ParmVarDecl* lhs_origin = nullptr;
+                ParamIntState lhs_st;
+                if (!eval_int_expr(ctx, bo->getLHS(), state, post_ops, lhs_origin, lhs_st,
+                                   fail_reason)) {
+                    return false;
+                }
+                if (apply_div_or_shr_step(lhs_st, mag, bo->getOpcode() == BO_Shr, state_out)) {
+                    origin_out = lhs_origin;
+                    return true;
+                }
+                if (fail_reason) {
+                    const std::string name = lhs_origin ? lhs_origin->getNameAsString() : "depth";
+                    *fail_reason = "shrinks depth parameter '" + name +
+                                   "' without proving '" + name + " >= 1' on all CFG paths";
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
+    static bool extract_bool_fact(ASTContext& ctx,
+                                  const Expr* expr,
+                                  const FlowState& state,
+                                  const llvm::DenseMap<const CallExpr*, PendingTryDescend>& calls,
+                                  BoolFact& out) {
+        expr = strip_wrappers(expr);
+        if (!expr) return false;
+        if (const auto* uo = dyn_cast<UnaryOperator>(expr); uo && uo->getOpcode() == UO_LNot) {
+            if (!extract_bool_fact(ctx, uo->getSubExpr(), state, calls, out)) return false;
+            out.negated = !out.negated;
+            return true;
+        }
+        if (const auto* var = extract_local_var(expr)) {
+            auto it = state.bool_facts.find(var);
+            if (it == state.bool_facts.end()) return false;
+            out = it->second;
+            return true;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            auto it = calls.find(call);
+            if (it == calls.end()) return false;
+            out = BoolFact{};
+            out.kind = BoolFactKind::TryDescend;
+            out.budget_dst = it->second.dst;
+            out.budget_origin = it->second.origin;
+            return true;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(expr); bo && is_cmp_op(bo->getOpcode())) {
+            bool neg = false;
+            uint64_t mag = 0;
+            if (eval_const_int(ctx, bo->getRHS(), neg, mag)) {
+                if (const auto* var = extract_local_var(bo->getLHS())) {
+                    out = BoolFact{};
+                    out.kind = BoolFactKind::IntCmp;
+                    out.int_var = var;
+                    out.cmp_op = bo->getOpcode();
+                    out.rhs_is_negative = neg;
+                    out.rhs_mag = mag;
+                    return true;
+                }
+            }
+            if (eval_const_int(ctx, bo->getLHS(), neg, mag)) {
+                if (const auto* var = extract_local_var(bo->getRHS())) {
+                    out = BoolFact{};
+                    out.kind = BoolFactKind::IntCmp;
+                    out.int_var = var;
+                    out.cmp_op = flip_cmp_op(bo->getOpcode());
+                    out.rhs_is_negative = neg;
+                    out.rhs_mag = mag;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static bool apply_bool_fact(const BoolFact& bf, bool truth, FlowState& state) {
+        const bool eff = bf.negated ? !truth : truth;
+        if (bf.kind == BoolFactKind::TryDescend) {
+            if (!bf.budget_dst) return true;
+            if (eff && bf.budget_origin) {
+                BudgetFact fact;
+                fact.origin = bf.budget_origin;
+                fact.strictly_smaller = true;
+                fact.equals_origin = false;
+                state.budgets[bf.budget_dst] = fact;
+            } else if (!eff) {
+                state.budgets.erase(bf.budget_dst);
+            }
+            return true;
+        }
+        if (bf.kind == BoolFactKind::IntCmp) {
+            ParamIntState* st = get_mutable_int_state(state, bf.int_var);
+            if (!st) return true;
+            const BinaryOperatorKind op = eff ? bf.cmp_op : negate_cmp_op(bf.cmp_op);
+            return refine_int_cmp(*st, op, bf.rhs_is_negative, bf.rhs_mag);
+        }
+        return true;
+    }
+
+    static void refine_condition(ASTContext& ctx,
+                                 const Expr* cond,
+                                 bool truth,
+                                 const llvm::DenseMap<const CallExpr*, PendingTryDescend>& calls,
+                                 FlowState& state,
+                                 bool& feasible) {
+        if (!cond || !feasible) return;
+        cond = strip_wrappers(cond);
+        if (!cond) return;
+        if (const auto* uo = dyn_cast<UnaryOperator>(cond); uo && uo->getOpcode() == UO_LNot) {
+            refine_condition(ctx, uo->getSubExpr(), !truth, calls, state, feasible);
+            return;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(cond)) {
+            if (bo->getOpcode() == BO_LAnd) {
+                if (truth) {
+                    refine_condition(ctx, bo->getLHS(), true, calls, state, feasible);
+                    refine_condition(ctx, bo->getRHS(), true, calls, state, feasible);
+                }
+                return;
+            }
+            if (bo->getOpcode() == BO_LOr) {
+                if (!truth) {
+                    refine_condition(ctx, bo->getLHS(), false, calls, state, feasible);
+                    refine_condition(ctx, bo->getRHS(), false, calls, state, feasible);
+                }
+                return;
+            }
+        }
+        BoolFact bf;
+        if (extract_bool_fact(ctx, cond, state, calls, bf)) {
+            if (!apply_bool_fact(bf, truth, state)) feasible = false;
+            return;
+        }
+        // Implicit truth test on an integer variable: `if (d)` / `if (!d)`.
+        if (const auto* var = extract_local_var(cond)) {
+            if (ParamIntState* st = get_mutable_int_state(state, var)) {
+                const BinaryOperatorKind op = truth ? BO_NE : BO_EQ;
+                if (!refine_int_cmp(*st, op, false, 0)) feasible = false;
+            }
+        }
+    }
+
+    class StmtFlow : public RecursiveASTVisitor<StmtFlow> {
+        ASTContext& ctx;
+        FlowState& state;
+        const llvm::DenseSet<const Stmt*>& cfg_stmts;
+        const Stmt* root;
+        llvm::DenseMap<const CallExpr*, PendingTryDescend>& try_descend_calls;
+        llvm::DenseMap<const UnaryOperator*, LocalIntFact>& post_ops;
+
+    public:
+        StmtFlow(ASTContext& ctx,
+                 FlowState& state,
+                 const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                 const Stmt* root,
+                 llvm::DenseMap<const CallExpr*, PendingTryDescend>& try_descend_calls,
+                 llvm::DenseMap<const UnaryOperator*, LocalIntFact>& post_ops)
+            : ctx(ctx),
+              state(state),
+              cfg_stmts(cfg_stmts),
+              root(root),
+              try_descend_calls(try_descend_calls),
+              post_ops(post_ops) {}
+
+        bool TraverseStmt(Stmt* s) {
+            if (!s) return true;
+            if (s != root && cfg_stmts.count(s) != 0) return true;
+            if (const auto* uett = dyn_cast<UnaryExprOrTypeTraitExpr>(s);
+                uett && (uett->getKind() == UETT_SizeOf || uett->getKind() == UETT_AlignOf ||
+                         uett->getKind() == UETT_PreferredAlignOf)) {
+                return true;
+            }
+            if (isa<CXXNoexceptExpr>(s) || isa<LambdaExpr>(s)) return true;
+            return RecursiveASTVisitor<StmtFlow>::TraverseStmt(s);
+        }
+
+        bool TraverseTypeLoc(TypeLoc, bool = true) { return true; }
+
+        bool VisitDeclStmt(DeclStmt* ds) {
+            for (Decl* d : ds->decls()) {
+                const auto* var = dyn_cast<VarDecl>(d);
+                if (!var) continue;
+                invalidate_var_facts(state, var);
+                state.local_ints.erase(var);
+                state.budgets.erase(var);
+                const Expr* init = var->getInit();
+                if (!init) continue;
+                if (is_recursion_budget_type(var->getType())) {
+                    if (is_budget_factory_call(init)) {
+                        BudgetFact bf;
+                        bf.from_factory = true;
+                        state.budgets[var] = bf;
+                    } else if (const auto* src = extract_budget_var(init)) {
+                        auto it = state.budgets.find(src);
+                        if (it != state.budgets.end()) {
+                            state.budgets[var] = it->second;
+                        }
+                    }
+                } else if (var->getType()->isBooleanType()) {
+                    BoolFact bf;
+                    if (extract_bool_fact(ctx, init, state, try_descend_calls, bf)) {
+                        state.bool_facts[var] = bf;
+                    }
+                } else if (is_tracked_int_param_type(var->getType())) {
+                    const ParmVarDecl* origin = nullptr;
+                    ParamIntState ist;
+                    if (eval_int_expr(ctx, init, state, post_ops, origin, ist)) {
+                        state.local_ints[var] = {origin, ist};
+                    }
+                }
+            }
+            return true;
+        }
+
+        bool VisitBinaryOperator(BinaryOperator* bo) {
+            const BinaryOperatorKind op = bo->getOpcode();
+            if (op == BO_Assign) {
+                const auto* lhs_var = extract_local_var(bo->getLHS());
+                if (!lhs_var) return true;
+                invalidate_var_facts(state, lhs_var);
+                if (is_recursion_budget_type(lhs_var->getType())) {
+                    state.budgets.erase(lhs_var);
+                    if (is_budget_factory_call(bo->getRHS())) {
+                        BudgetFact bf;
+                        bf.from_factory = true;
+                        state.budgets[lhs_var] = bf;
+                    } else if (const auto* src = extract_budget_var(bo->getRHS())) {
+                        auto it = state.budgets.find(src);
+                        if (it != state.budgets.end()) {
+                            state.budgets[lhs_var] = it->second;
+                        }
+                    }
+                    return true;
+                }
+                if (lhs_var->getType()->isBooleanType()) {
+                    BoolFact bf;
+                    if (extract_bool_fact(ctx, bo->getRHS(), state, try_descend_calls, bf)) {
+                        state.bool_facts[lhs_var] = bf;
+                    }
+                    return true;
+                }
+                if (is_tracked_int_param_type(lhs_var->getType())) {
+                    const ParmVarDecl* origin = nullptr;
+                    ParamIntState ist;
+                    if (eval_int_expr(ctx, bo->getRHS(), state, post_ops, origin, ist)) {
+                        if (const auto* p = dyn_cast<ParmVarDecl>(lhs_var); p && origin == p) {
+                            state.param_ints[p] = ist;
+                        } else if (isa<ParmVarDecl>(lhs_var)) {
+                            state.param_ints[cast<ParmVarDecl>(lhs_var)].unknown = true;
+                        } else {
+                            state.local_ints[lhs_var] = {origin, ist};
+                        }
+                    } else if (const auto* p = dyn_cast<ParmVarDecl>(lhs_var)) {
+                        state.param_ints[p].unknown = true;
+                    } else {
+                        state.local_ints.erase(lhs_var);
+                    }
+                }
+                return true;
+            }
+            if (bo->isCompoundAssignmentOp()) {
+                const auto* lhs_var = extract_local_var(bo->getLHS());
+                if (!lhs_var) return true;
+                invalidate_var_facts(state, lhs_var);
+                const ParmVarDecl* origin = nullptr;
+                ParamIntState in_st;
+                if (!get_int_origin_and_state(state, lhs_var, origin, in_st)) return true;
+                bool neg = false;
+                uint64_t mag = 0;
+                ParamIntState out_st;
+                bool ok = false;
+                if (eval_const_int(ctx, bo->getRHS(), neg, mag) && !neg) {
+                    if (op == BO_SubAssign) ok = apply_sub_step(in_st, mag, out_st);
+                    else if (op == BO_AddAssign) ok = apply_add_step(in_st, mag, out_st);
+                    else if (op == BO_DivAssign) ok = apply_div_or_shr_step(in_st, mag, false, out_st);
+                    else if (op == BO_ShrAssign) ok = apply_div_or_shr_step(in_st, mag, true, out_st);
+                }
+                if (ok) {
+                    if (const auto* p = dyn_cast<ParmVarDecl>(lhs_var)) {
+                        state.param_ints[p] = out_st;
+                    } else {
+                        state.local_ints[lhs_var] = {origin, out_st};
+                    }
+                } else if (const auto* p = dyn_cast<ParmVarDecl>(lhs_var)) {
+                    state.param_ints[p].unknown = true;
+                } else {
+                    state.local_ints.erase(lhs_var);
+                }
+            }
+            return true;
+        }
+
+        bool VisitUnaryOperator(UnaryOperator* uo) {
+            const UnaryOperatorKind op = uo->getOpcode();
+            if (op == UO_PreDec || op == UO_PostDec || op == UO_PreInc || op == UO_PostInc) {
+                const auto* var = extract_local_var(uo->getSubExpr());
+                if (!var) return true;
+                invalidate_var_facts(state, var);
+                const ParmVarDecl* origin = nullptr;
+                ParamIntState in_st;
+                if (!get_int_origin_and_state(state, var, origin, in_st)) return true;
+                if (op == UO_PostDec || op == UO_PostInc) {
+                    post_ops[uo] = {origin, in_st};
+                }
+                ParamIntState out_st;
+                const bool ok = (op == UO_PreDec || op == UO_PostDec)
+                                    ? apply_sub_step(in_st, 1, out_st)
+                                    : apply_add_step(in_st, 1, out_st);
+                if (ok) {
+                    if (const auto* p = dyn_cast<ParmVarDecl>(var)) {
+                        state.param_ints[p] = out_st;
+                    } else {
+                        state.local_ints[var] = {origin, out_st};
+                    }
+                } else if (const auto* p = dyn_cast<ParmVarDecl>(var)) {
+                    state.param_ints[p].unknown = true;
+                } else {
+                    state.local_ints.erase(var);
+                }
+            }
+            return true;
+        }
+
+        bool VisitCallExpr(CallExpr* call) {
+            const Expr* base = nullptr;
+            const Expr* arg = nullptr;
+            if (is_try_descend_call(call, &base, &arg)) {
+                const VarDecl* src = extract_deref_or_var(base);
+                const VarDecl* dst = extract_addrof_var(arg);
+                const ParmVarDecl* origin = nullptr;
+                if (src) {
+                    auto it = state.budgets.find(src);
+                    if (it != state.budgets.end() && !it->second.from_factory &&
+                        (it->second.equals_origin || it->second.strictly_smaller)) {
+                        origin = it->second.origin;
+                    }
+                }
+                if (dst) {
+                    // Record pre-call source origin (handles in-place `b.try_descend(&b)`).
+                    try_descend_calls[call] = {dst, origin};
+                    invalidate_var_facts(state, dst);
+                    state.budgets.erase(dst);
+                }
+                return true;
+            }
+            if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
+                op && op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
+                is_recursion_budget_type(op->getArg(0)->getType())) {
+                if (const auto* lhs_var = extract_local_var(op->getArg(0))) {
+                    invalidate_var_facts(state, lhs_var);
+                    state.budgets.erase(lhs_var);
+                    if (is_budget_factory_call(op->getArg(1))) {
+                        BudgetFact bf;
+                        bf.from_factory = true;
+                        state.budgets[lhs_var] = bf;
+                    } else if (const auto* src = extract_budget_var(op->getArg(1))) {
+                        auto it = state.budgets.find(src);
+                        if (it != state.budgets.end()) {
+                            state.budgets[lhs_var] = it->second;
+                        }
+                    }
+                }
+                return true;
+            }
+            if (is_budget_factory_call(call)) {
+                for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                    if (const VarDecl* dst = extract_addrof_var(call->getArg(i));
+                        dst && is_recursion_budget_type(dst->getType())) {
+                        invalidate_var_facts(state, dst);
+                        BudgetFact bf;
+                        bf.from_factory = true;
+                        state.budgets[dst] = bf;
+                    }
+                }
+                return true;
+            }
+            if (is_const_budget_method_call(call)) return true;
+
+            // Non-const pointer/reference escapes invalidate tracked state conservatively.
+            const FunctionDecl* callee = call->getDirectCallee();
+            for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                const Expr* a = call->getArg(i);
+                if (const auto* target = extract_addrof_var(a)) {
+                    QualType pt = a->getType().getCanonicalType();
+                    if (pt->isPointerType() && !pt->getPointeeType().isConstQualified()) {
+                        invalidate_var_facts(state, target);
+                        state.budgets.erase(target);
+                        if (const auto* p = dyn_cast<ParmVarDecl>(target)) {
+                            state.param_ints[p].unknown = true;
+                        } else {
+                            state.local_ints.erase(target);
+                        }
+                    }
+                } else if (callee) {
+                    unsigned pidx = i;
+                    if (isa<CXXOperatorCallExpr>(call) && isa<CXXMethodDecl>(callee) &&
+                        !cast<CXXMethodDecl>(callee)->isStatic()) {
+                        if (i == 0) continue;
+                        pidx = i - 1;
+                    }
+                    if (pidx < callee->getNumParams()) {
+                        const QualType pt = callee->getParamDecl(pidx)->getType();
+                        if (pt->isReferenceType() && !pt->getPointeeType().isConstQualified()) {
+                            if (const auto* target = extract_local_var(a)) {
+                                invalidate_var_facts(state, target);
+                                state.budgets.erase(target);
+                                if (const auto* p = dyn_cast<ParmVarDecl>(target)) {
+                                    state.param_ints[p].unknown = true;
+                                } else {
+                                    state.local_ints.erase(target);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+    };
+
+    class CallCollector : public RecursiveASTVisitor<CallCollector> {
+        ASTContext& ctx;
+        const llvm::DenseMap<const FunctionDecl*, unsigned>& func_index;
+        unsigned caller_idx;
+        std::vector<CallEdge>& edges;
+        bool in_ctor_init;
+
+    public:
+        CallCollector(ASTContext& ctx,
+                      const llvm::DenseMap<const FunctionDecl*, unsigned>& func_index,
+                      unsigned caller_idx,
+                      std::vector<CallEdge>& edges,
+                      bool in_ctor_init = false)
+            : ctx(ctx),
+              func_index(func_index),
+              caller_idx(caller_idx),
+              edges(edges),
+              in_ctor_init(in_ctor_init) {}
+
+        bool TraverseFunctionDecl(FunctionDecl*) { return true; }
+        bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
+        bool TraverseLambdaExpr(LambdaExpr*) { return true; }
+        bool TraverseBlockDecl(BlockDecl*) { return true; }
+        bool TraverseTypeLoc(TypeLoc, bool = true) { return true; }
+        bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+
+        bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr* e) {
+            if (!e) return true;
+            if (e->getKind() == UETT_SizeOf || e->getKind() == UETT_AlignOf ||
+                e->getKind() == UETT_PreferredAlignOf) {
+                return true;
+            }
+            return RecursiveASTVisitor<CallCollector>::TraverseUnaryExprOrTypeTraitExpr(e);
+        }
+
+        bool TraverseIfStmt(IfStmt* ifs) {
+            if (!ifs) return true;
+            if (ifs->isConstexpr() && ifs->getCond() && !ifs->getCond()->isValueDependent() &&
+                !ifs->getCond()->isTypeDependent()) {
+                bool cond_val = false;
+                if (ifs->getCond()->EvaluateAsBooleanCondition(cond_val, ctx)) {
+                    return TraverseStmt(cond_val ? ifs->getThen() : ifs->getElse());
+                }
+            }
+            return RecursiveASTVisitor<CallCollector>::TraverseIfStmt(ifs);
+        }
+
+        bool VisitCallExpr(CallExpr* call) {
+            const FunctionDecl* callee = call ? call->getDirectCallee() : nullptr;
+            if (!callee) return true;
+            auto it = func_index.find(callee->getCanonicalDecl());
+            if (it == func_index.end()) return true;
+            CallEdge e;
+            e.u = caller_idx;
+            e.v = it->second;
+            e.call_expr = call;
+            e.in_ctor_init = in_ctor_init;
+            edges.push_back(std::move(e));
+            return true;
+        }
+
+        bool VisitCXXConstructExpr(CXXConstructExpr* ctor_expr) {
+            const CXXConstructorDecl* ctor = ctor_expr ? ctor_expr->getConstructor() : nullptr;
+            if (!ctor) return true;
+            auto it = func_index.find(ctor->getCanonicalDecl());
+            if (it == func_index.end()) return true;
+            CallEdge e;
+            e.u = caller_idx;
+            e.v = it->second;
+            e.call_expr = ctor_expr;
+            e.in_ctor_init = in_ctor_init;
+            edges.push_back(std::move(e));
+            return true;
+        }
+    };
+
+    class FrameSizeCollector : public RecursiveASTVisitor<FrameSizeCollector> {
+        ASTContext& ctx;
+        llvm::DenseSet<const VarDecl*> seen;
+
+    public:
+        std::vector<std::pair<const VarDecl*, uint64_t>> locals;
+        uint64_t total_bytes = 0;
+
+        explicit FrameSizeCollector(ASTContext& ctx) : ctx(ctx) {}
+
+        bool TraverseFunctionDecl(FunctionDecl*) { return true; }
+        bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
+        bool TraverseLambdaExpr(LambdaExpr*) { return true; }
+        bool TraverseBlockDecl(BlockDecl*) { return true; }
+
+        bool VisitVarDecl(VarDecl* var) {
+            if (!var || var->isImplicit() || isa<ParmVarDecl>(var) || !var->hasLocalStorage()) {
+                return true;
+            }
+            if (!seen.insert(var).second) return true;
+            const QualType t = var->getType();
+            if (t.isNull() || t->isDependentType() || t->isIncompleteType() ||
+                t->isVariablyModifiedType() || type_contains_vla(t)) {
+                return true;
+            }
+            uint64_t bytes = 0;
+            if (t->isReferenceType()) {
+                if (const auto sz = ctx.getTypeSizeInCharsIfKnown(ctx.VoidPtrTy)) {
+                    bytes = static_cast<uint64_t>(sz->getQuantity());
+                }
+            } else {
+                if (const auto sz = ctx.getTypeSizeInCharsIfKnown(t)) {
+                    bytes = static_cast<uint64_t>(sz->getQuantity());
+                } else {
+                    return true;
+                }
+            }
+            locals.emplace_back(var, bytes);
+            const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+            total_bytes = bytes > max_u64 - total_bytes ? max_u64 : total_bytes + bytes;
+            return true;
+        }
+    };
+
+    static void compute_sccs_iterative(unsigned n,
+                                       const std::vector<std::vector<unsigned>>& adj,
+                                       std::vector<int>& scc_id,
+                                       std::vector<std::vector<unsigned>>& sccs) {
+        scc_id.assign(n, -1);
+        std::vector<int> disc(n, -1);
+        std::vector<int> low(n, -1);
+        std::vector<bool> on_stack(n, false);
+        std::vector<unsigned> tarjan_stack;
+        int timer = 0;
+
+        struct Frame {
+            unsigned v;
+            size_t next_idx;
+        };
+        std::vector<Frame> call_stack;
+
+        for (unsigned start = 0; start < n; ++start) {
+            if (disc[start] != -1) continue;
+            disc[start] = low[start] = timer++;
+            tarjan_stack.push_back(start);
+            on_stack[start] = true;
+            call_stack.push_back({start, 0});
+
+            while (!call_stack.empty()) {
+                Frame& f = call_stack.back();
+                const unsigned v = f.v;
+                if (f.next_idx < adj[v].size()) {
+                    const unsigned w = adj[v][f.next_idx++];
+                    if (disc[w] == -1) {
+                        disc[w] = low[w] = timer++;
+                        tarjan_stack.push_back(w);
+                        on_stack[w] = true;
+                        call_stack.push_back({w, 0});
+                    } else if (on_stack[w]) {
+                        low[v] = std::min(low[v], disc[w]);
+                    }
+                } else {
+                    if (low[v] == disc[v]) {
+                        const int id = static_cast<int>(sccs.size());
+                        std::vector<unsigned> comp;
+                        while (true) {
+                            const unsigned w = tarjan_stack.back();
+                            tarjan_stack.pop_back();
+                            on_stack[w] = false;
+                            scc_id[w] = id;
+                            comp.push_back(w);
+                            if (w == v) break;
+                        }
+                        sccs.push_back(std::move(comp));
+                    }
+                    call_stack.pop_back();
+                    if (!call_stack.empty()) {
+                        low[call_stack.back().v] = std::min(low[call_stack.back().v], low[v]);
+                    }
+                }
+            }
+        }
+    }
+
+    static bool has_cycle_iterative(unsigned n, const std::vector<std::vector<unsigned>>& adj) {
+        // 0 = unvisited, 1 = on current path, 2 = finished.
+        std::vector<unsigned char> color(n, 0);
+        std::vector<std::pair<unsigned, size_t>> st;
+        for (unsigned start = 0; start < n; ++start) {
+            if (color[start] != 0) continue;
+            color[start] = 1;
+            st.emplace_back(start, 0);
+            while (!st.empty()) {
+                auto& [v, idx] = st.back();
+                if (idx < adj[v].size()) {
+                    const unsigned w = adj[v][idx++];
+                    if (color[w] == 1) return true;
+                    if (color[w] == 0) {
+                        color[w] = 1;
+                        st.emplace_back(w, 0);
+                    }
+                } else {
+                    color[v] = 2;
+                    st.pop_back();
+                }
+            }
+        }
+        return false;
+    }
+
+    void analyze_function_calls(unsigned u,
+                                const std::vector<CallEdge*>& out_edges) {
+        const FunctionDecl* fn = funcs[u];
+        Stmt* body = fn->getBody();
+        if (!body) return;
+
+        const std::optional<uint64_t> annot_max_depth = get_max_recursion_depth_annot(fn);
+        if (annot_max_depth) {
+            for (const ParmVarDecl* p : fn->parameters()) {
+                uint64_t max_d = 0;
+                if (is_recursion_budget_type(p->getType(), &max_d) && max_d > *annot_max_depth) {
+                    report(fn->getLocation(),
+                           "recursion_budget max depth " + std::to_string(max_d) +
+                               " exceeds SAFECPP_MAX_RECURSION_DEPTH(" +
+                               std::to_string(*annot_max_depth) + ")");
+                }
+            }
+        }
+
+        CFG::BuildOptions opts;
+        opts.AddImplicitDtors = false;
+        opts.AddTemporaryDtors = false;
+        opts.AddInitializers = true;
+        opts.setAlwaysAdd(Stmt::UnaryOperatorClass);
+        opts.setAlwaysAdd(Stmt::CallExprClass);
+        opts.setAlwaysAdd(Stmt::CXXMemberCallExprClass);
+        opts.setAlwaysAdd(Stmt::CXXOperatorCallExprClass);
+        opts.setAlwaysAdd(Stmt::CXXConstructExprClass);
+        std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, body, &context, opts);
+        if (!cfg || cfg->size() > 4096) {
+            for (CallEdge* e : out_edges) {
+                e->failure_reason = "incomplete stack-safety CFG analysis (exceeded 4096 blocks)";
+            }
+            return;
+        }
+
+        FlowState entry_state;
+        for (const ParmVarDecl* p : fn->parameters()) {
+            if (is_recursion_budget_type(p->getType())) {
+                BudgetFact bf;
+                bf.origin = p;
+                bf.strictly_smaller = false;
+                bf.equals_origin = true;
+                entry_state.budgets[p] = bf;
+            } else if (is_tracked_int_param_type(p->getType())) {
+                ParamIntState ist;
+                const QualType qt = p->getType().getCanonicalType();
+                ist.is_unsigned = qt->isUnsignedIntegerType();
+                ist.bit_width = context.getIntWidth(qt);
+                if (ist.is_unsigned) ist.proven_min = 0;
+                ist.equals_entry = true;
+                entry_state.param_ints[p] = ist;
+            }
+        }
+
+        llvm::DenseSet<const Stmt*> cfg_stmts;
+        for (const CFGBlock* block : *cfg) {
+            if (!block) continue;
+            for (const CFGElement& elem : *block) {
+                if (auto cs = elem.getAs<CFGStmt>()) {
+                    if (const Stmt* s = cs->getStmt()) cfg_stmts.insert(s);
+                }
+            }
+        }
+
+        const unsigned num_blocks = cfg->getNumBlockIDs();
+        std::vector<FlowState> in_states(num_blocks);
+        std::vector<bool> visited(num_blocks, false);
+        std::deque<const CFGBlock*> worklist;
+
+        const CFGBlock& entry = cfg->getEntry();
+        in_states[entry.getBlockID()] = entry_state;
+        visited[entry.getBlockID()] = true;
+        worklist.push_back(&entry);
+
+        const size_t step_limit = static_cast<size_t>(num_blocks) * 16 + 256;
+        size_t steps = 0;
+        bool overflowed = false;
+
+        auto run_block = [&](const CFGBlock* block,
+                             FlowState& state,
+                             llvm::DenseMap<const CallExpr*, PendingTryDescend>& try_calls,
+                             llvm::DenseMap<const UnaryOperator*, LocalIntFact>& post_ops) {
+            for (const CFGElement& elem : *block) {
+                if (auto cs = elem.getAs<CFGStmt>()) {
+                    const Stmt* s = cs->getStmt();
+                    if (!s) continue;
+                    StmtFlow flow(context, state, cfg_stmts, s, try_calls, post_ops);
+                    flow.TraverseStmt(const_cast<Stmt*>(s));
+                }
+            }
+        };
+
+        while (!worklist.empty()) {
+            if (++steps > step_limit) {
+                overflowed = true;
+                break;
+            }
+            const CFGBlock* block = worklist.front();
+            worklist.pop_front();
+            FlowState state = in_states[block->getBlockID()];
+            llvm::DenseMap<const CallExpr*, PendingTryDescend> try_calls;
+            llvm::DenseMap<const UnaryOperator*, LocalIntFact> post_ops;
+            run_block(block, state, try_calls, post_ops);
+
+            const CFGTerminator term = block->getTerminator();
+            const auto* sw = dyn_cast_or_null<SwitchStmt>(term.getStmt());
+            const bool has_two_branch = term.isStmtBranch() && !sw && block->succ_size() == 2;
+            const Expr* cond =
+                has_two_branch
+                    ? dyn_cast_or_null<Expr>(block->getTerminatorCondition(/*StripParens=*/true))
+                    : nullptr;
+
+            unsigned idx = 0;
+            for (const CFGBlock::AdjacentBlock& adj : block->succs()) {
+                const unsigned edge_idx = idx++;
+                const CFGBlock* succ = adj.getReachableBlock();
+                if (!succ) continue;
+                FlowState edge_state = state;
+                bool feasible = true;
+                if (cond) {
+                    refine_condition(context, cond, edge_idx == 0, try_calls, edge_state, feasible);
+                } else if (sw && succ->pred_size() == 1) {
+                    if (const auto* var = extract_local_var(sw->getCond())) {
+                        if (ParamIntState* st = get_mutable_int_state(edge_state, var)) {
+                            if (const auto* cs = dyn_cast_or_null<CaseStmt>(succ->getLabel())) {
+                                bool neg = false;
+                                uint64_t mag = 0;
+                                if (!cs->getRHS() &&
+                                    eval_const_int(context, cs->getLHS(), neg, mag)) {
+                                    feasible = refine_int_cmp(*st, BO_EQ, neg, mag);
+                                }
+                            } else if (isa_and_nonnull<DefaultStmt>(succ->getLabel())) {
+                                // Exclude constant case values that definitely return/do not fall
+                                // through (succ->pred_size() == 1 ensures no fallthrough into
+                                // default).
+                                for (const SwitchCase* sc = sw->getSwitchCaseList(); sc;
+                                     sc = sc->getNextSwitchCase()) {
+                                    const auto* cstmt = dyn_cast<CaseStmt>(sc);
+                                    if (!cstmt || cstmt->getRHS()) continue;
+                                    bool neg = false;
+                                    uint64_t mag = 0;
+                                    if (eval_const_int(context, cstmt->getLHS(), neg, mag)) {
+                                        feasible = refine_int_cmp(*st, BO_NE, neg, mag) && feasible;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!feasible) continue;
+                const unsigned sid = succ->getBlockID();
+                const bool first = !visited[sid];
+                if (merge_state_into(in_states[sid], edge_state, first)) {
+                    visited[sid] = true;
+                    worklist.push_back(succ);
+                }
+            }
+        }
+
+        if (overflowed) {
+            for (CallEdge* e : out_edges) {
+                e->failure_reason = "incomplete stack-safety CFG analysis (iteration limit)";
+            }
+            return;
+        }
+
+        // Map call_expr -> CallEdge* for final converged evaluation pass.
+        llvm::DenseMap<const Expr*, CallEdge*> edge_by_expr;
+        for (CallEdge* e : out_edges) {
+            edge_by_expr[e->call_expr] = e;
+        }
+        llvm::DenseSet<const Expr*> seen_calls;
+
+        for (const CFGBlock* block : *cfg) {
+            if (!block || !visited[block->getBlockID()]) continue;
+            FlowState state = in_states[block->getBlockID()];
+            llvm::DenseMap<const CallExpr*, PendingTryDescend> try_calls;
+            llvm::DenseMap<const UnaryOperator*, LocalIntFact> post_ops;
+
+            for (const CFGElement& elem : *block) {
+                auto cs = elem.getAs<CFGStmt>();
+                if (!cs) continue;
+                const Stmt* s = cs->getStmt();
+                if (!s) continue;
+
+                // Evaluate any recursive call whose CFGStmt is `s` (or direct DeclStmt init)
+                // against the pre-call state (note: arguments like `--d` already ran in earlier
+                // CFGStmts).
+                if (const auto* expr = dyn_cast<Expr>(s)) {
+                    auto eit = edge_by_expr.find(expr);
+                    if (eit != edge_by_expr.end()) {
+                        CallEdge* e = eit->second;
+                        seen_calls.insert(expr);
+                        evaluate_call_edge(fn, e, state, post_ops, annot_max_depth);
+                    }
+                } else if (const auto* ds = dyn_cast<DeclStmt>(s)) {
+                    for (Decl* d : ds->decls()) {
+                        const auto* var = dyn_cast<VarDecl>(d);
+                        if (!var || !var->getInit()) continue;
+                        const Expr* init = strip_wrappers(var->getInit());
+                        auto eit = edge_by_expr.find(init);
+                        if (eit != edge_by_expr.end() && seen_calls.count(init) == 0) {
+                            CallEdge* e = eit->second;
+                            seen_calls.insert(init);
+                            evaluate_call_edge(fn, e, state, post_ops, annot_max_depth);
+                        }
+                    }
+                }
+
+                StmtFlow flow(context, state, cfg_stmts, s, try_calls, post_ops);
+                flow.TraverseStmt(const_cast<Stmt*>(s));
+            }
+        }
+
+        // Constructor member-initializer calls are not inside the CFG body; mark them
+        // conservatively unproven rather than dropping them as dead code.
+        // Body call edges never encountered in any reachable CFG block are unreachable dead code
+        // (e.g., inside `if (false)` or after an unconditional return); skip reporting them.
+        for (CallEdge* e : out_edges) {
+            if (e->in_ctor_init) {
+                e->failure_reason =
+                    "in constructor member initializer has no proven bounded depth guard";
+            } else if (seen_calls.count(e->call_expr) == 0) {
+                e->call_expr = nullptr;
+            }
+        }
+    }
+
+    void evaluate_call_edge(const FunctionDecl* caller,
+                            CallEdge* e,
+                            const FlowState& state,
+                            const llvm::DenseMap<const UnaryOperator*, LocalIntFact>& post_ops,
+                            const std::optional<uint64_t>& annot_max_depth) {
+        const FunctionDecl* callee = funcs[e->v];
+        std::string best_reason;
+
+        // Collect all valid parameter transitions established on every CFG path reaching the call.
+        for (unsigned pv = 0; pv < callee->getNumParams(); ++pv) {
+            const ParmVarDecl* callee_param = callee->getParamDecl(pv);
+            const Expr* arg = get_call_arg_for_param(e->call_expr, callee, pv);
+            if (!arg) continue;
+
+            uint64_t callee_budget_max = 0;
+            if (is_recursion_budget_type(callee_param->getType(), &callee_budget_max)) {
+                if (is_budget_factory_call(arg)) {
+                    best_reason = "resets recursion_budget via root()/try_create() instead of "
+                                  "descending parameter";
+                    continue;
+                }
+                if (const VarDecl* v = extract_budget_var(arg)) {
+                    auto it = state.budgets.find(v);
+                    if (it == state.budgets.end()) {
+                        best_reason = "uses recursion_budget '" + v->getNameAsString() +
+                                      "' not proven via try_descend() on all CFG paths";
+                        continue;
+                    }
+                    if (it->second.from_factory) {
+                        best_reason = "resets recursion_budget via root()/try_create() instead of "
+                                      "descending parameter";
+                        continue;
+                    }
+                    uint64_t caller_budget_max = 0;
+                    if (!it->second.origin ||
+                        !is_recursion_budget_type(it->second.origin->getType(),
+                                                  &caller_budget_max) ||
+                        caller_budget_max != callee_budget_max) {
+                        continue;
+                    }
+                    const unsigned pu = it->second.origin->getFunctionScopeIndex();
+                    if (it->second.strictly_smaller) {
+                        Transition t;
+                        t.pu = pu;
+                        t.pv = pv;
+                        t.kind = ProofKind::Budget;
+                        t.is_strict = true;
+                        e->transitions.push_back(t);
+                    } else if (it->second.equals_origin) {
+                        Transition t;
+                        t.pu = pu;
+                        t.pv = pv;
+                        t.kind = ProofKind::Budget;
+                        t.is_strict = false;
+                        e->transitions.push_back(t);
+                        if (best_reason.empty()) {
+                            best_reason = "forwards recursion_budget parameter '" +
+                                          it->second.origin->getNameAsString() +
+                                          "' unchanged without descending";
+                        }
+                    }
+                } else {
+                    best_reason = "passes unguarded recursion_budget expression instead of a "
+                                  "try_descend() child";
+                }
+                continue;
+            }
+
+            if (is_tracked_int_param_type(callee_param->getType())) {
+                const ParmVarDecl* origin = nullptr;
+                ParamIntState ist;
+                std::string arg_fail;
+                if (!eval_int_expr(context, arg, state, post_ops, origin, ist, &arg_fail)) {
+                    if (!arg_fail.empty() && best_reason.empty()) {
+                        best_reason = std::move(arg_fail);
+                    }
+                    continue;
+                }
+                if (!origin) continue;
+                const unsigned pu = origin->getFunctionScopeIndex();
+                if (ist.strictly_less_than_entry) {
+                    Transition t;
+                    t.pu = pu;
+                    t.pv = pv;
+                    t.kind = ProofKind::IntDesc;
+                    t.is_strict = true;
+                    e->transitions.push_back(t);
+                } else if (ist.strictly_gt_entry_bounded_by) {
+                    const uint64_t bound = *ist.strictly_gt_entry_bounded_by;
+                    if (annot_max_depth && bound > *annot_max_depth) {
+                        best_reason = "ascending recursion bound " + std::to_string(bound) +
+                                      " exceeds SAFECPP_MAX_RECURSION_DEPTH(" +
+                                      std::to_string(*annot_max_depth) + ")";
+                        continue;
+                    }
+                    Transition t;
+                    t.pu = pu;
+                    t.pv = pv;
+                    t.kind = ProofKind::IntAsc;
+                    t.is_strict = true;
+                    t.asc_bound = bound;
+                    e->transitions.push_back(t);
+                } else if (ist.equals_entry) {
+                    // Unchanged depth parameter can forward along a mutual cycle as long as
+                    // another edge in the cycle strictly moves toward the bound.
+                    Transition td;
+                    td.pu = pu;
+                    td.pv = pv;
+                    td.kind = ProofKind::IntDesc;
+                    td.is_strict = false;
+                    e->transitions.push_back(td);
+                    Transition ta;
+                    ta.pu = pu;
+                    ta.pv = pv;
+                    ta.kind = ProofKind::IntAsc;
+                    ta.is_strict = false;
+                    e->transitions.push_back(ta);
+                    if (best_reason.empty()) {
+                        best_reason = "passes unchanged depth parameter '" +
+                                      origin->getNameAsString() + "'";
+                    }
+                }
+            }
+        }
+
+        if (best_reason.empty()) {
+            const std::string callee_name = callee->getNameAsString();
+            best_reason = "has no bounded depth guard or safecpp::recursion_budget descent";
+            (void)caller;
+            (void)callee_name;
+        }
+        e->failure_reason = std::move(best_reason);
+    }
+
+    static bool check_scc_proof_with_kind(const std::vector<unsigned>& scc,
+                                          const std::vector<CallEdge*>& scc_edges,
+                                          ProofKind kind) {
+        const unsigned k = static_cast<unsigned>(scc.size());
+        llvm::DenseMap<unsigned, unsigned> local_idx;
+        for (unsigned i = 0; i < k; ++i) local_idx[scc[i]] = i;
+
+        std::vector<std::vector<CallEdge*>> out_edges(k);
+        for (CallEdge* e : scc_edges) {
+            out_edges[local_idx[e->u]].push_back(e);
+        }
+
+        if (k == 1) {
+            // Self-recursion: require a single consistent parameter strictly advancing on every
+            // self-call edge.
+            std::set<unsigned> candidates;
+            for (const Transition& t : scc_edges[0]->transitions) {
+                if (t.kind == kind && t.is_strict && t.pu == t.pv) {
+                    candidates.insert(t.pu);
+                }
+            }
+            for (unsigned p : candidates) {
+                bool all_ok = true;
+                for (CallEdge* e : scc_edges) {
+                    bool found = false;
+                    for (const Transition& t : e->transitions) {
+                        if (t.kind == kind && t.is_strict && t.pu == p && t.pv == p) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if (all_ok) return true;
+            }
+            return false;
+        }
+
+        // Mutual recursion: search for a parameter assignment param_of[i] across the SCC such
+        // that every edge has a matching transition and non-strict edges form a DAG.
+        std::vector<int> param_of(k, -1);
+        std::set<unsigned> root_candidates;
+        for (CallEdge* e : out_edges[0]) {
+            for (const Transition& t : e->transitions) {
+                if (t.kind == kind) root_candidates.insert(t.pu);
+            }
+        }
+
+        size_t expansions = 0;
+        constexpr size_t kMaxExpansions = 256;
+
+        auto verify_dag = [&]() -> bool {
+            std::vector<std::vector<unsigned>> eq_adj(k);
+            for (CallEdge* e : scc_edges) {
+                const unsigned lu = local_idx[e->u];
+                const unsigned lv = local_idx[e->v];
+                const unsigned pu = static_cast<unsigned>(param_of[lu]);
+                const unsigned pv = static_cast<unsigned>(param_of[lv]);
+                bool has_any = false;
+                bool has_strict = false;
+                for (const Transition& t : e->transitions) {
+                    if (t.kind == kind && t.pu == pu && t.pv == pv) {
+                        has_any = true;
+                        if (t.is_strict) has_strict = true;
+                    }
+                }
+                if (!has_any) return false;
+                if (!has_strict) eq_adj[lu].push_back(lv);
+            }
+            return !has_cycle_iterative(k, eq_adj);
+        };
+
+        auto dfs = [&](auto& self, unsigned node_idx) -> bool {
+            if (++expansions > kMaxExpansions) return false;
+            if (node_idx == k) return verify_dag();
+            if (param_of[node_idx] != -1) return self(self, node_idx + 1);
+            std::set<unsigned> candidates;
+            for (CallEdge* e : out_edges[node_idx]) {
+                for (const Transition& t : e->transitions) {
+                    if (t.kind == kind) candidates.insert(t.pu);
+                }
+            }
+            for (unsigned p : candidates) {
+                param_of[node_idx] = static_cast<int>(p);
+                bool feasible = true;
+                for (CallEdge* e : out_edges[node_idx]) {
+                    bool found = false;
+                    const int assigned_v = param_of[local_idx[e->v]];
+                    for (const Transition& t : e->transitions) {
+                        if (t.kind == kind && t.pu == p &&
+                            (assigned_v == -1 || static_cast<int>(t.pv) == assigned_v)) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        feasible = false;
+                        break;
+                    }
+                }
+                if (feasible && self(self, node_idx + 1)) return true;
+                param_of[node_idx] = -1;
+            }
+            return false;
+        };
+
+        for (unsigned p0 : root_candidates) {
+            std::fill(param_of.begin(), param_of.end(), -1);
+            param_of[0] = static_cast<int>(p0);
+            expansions = 0;
+            if (dfs(dfs, 1)) return true;
+        }
+        return false;
+    }
+
+    static std::string describe_func(const FunctionDecl* fn) {
+        if (!fn) return "<unknown>";
+        return fn->getNameAsString().empty() ? "<lambda>" : fn->getNameAsString();
+    }
+
+public:
+    static constexpr llvm::StringLiteral gate_name = "stack";
+    UafWarnings warnings;
+
+    StackSafetyVisitor(ASTContext& context,
+                       std::string checkout,
+                       uint64_t max_stack_bytes = 16384,
+                       uint64_t max_recursive_stack_bytes = 2048)
+        : context(context),
+          checkout(std::move(checkout)),
+          max_stack_bytes(max_stack_bytes),
+          max_recursive_stack_bytes(max_recursive_stack_bytes) {}
+
+    bool shouldVisitTemplateInstantiations() const { return true; }
+
+    // Rule A1: Reject banned alloca-family calls.
+    bool VisitCallExpr(const CallExpr* call) {
+        llvm::StringRef name;
+        if (is_banned_alloca_call(call, name)) {
+            report(call->getSourceRange(),
+                   "dynamic stack allocation via '" + name.str() +
+                       "' is prohibited (CWE-121/CWE-770)");
+        }
+        return true;
+    }
+
+    // Rule A2: Reject C99/GNU variable-length array declarations.
+    bool VisitVarDecl(const VarDecl* var) {
+        if (!var || var->isImplicit() || var->getType()->isDependentType()) return true;
+        if (type_contains_vla(var->getType())) {
+            report(var->getSourceRange(),
+                   "variable-length array (VLA) '" + var->getNameAsString() +
+                       "' is prohibited (CWE-121/CWE-770)");
+        }
+        return true;
+    }
+
+    // Rule A3: Reject VLA types inside sizeof/alignof.
+    bool VisitUnaryExprOrTypeTraitExpr(const UnaryExprOrTypeTraitExpr* expr) {
+        if (!expr || !expr->isArgumentType()) return true;
+        const QualType t = expr->getArgumentType();
+        if (!t.isNull() && !t->isDependentType() && type_contains_vla(t)) {
+            report(expr->getSourceRange(),
+                   "variable-length array (VLA) type in sizeof/alignof is prohibited "
+                   "(CWE-121/CWE-770)");
+        }
+        return true;
+    }
+
+    bool VisitLambdaExpr(LambdaExpr* lam) {
+        if (lam && lam->getCallOperator()) {
+            VisitFunctionDecl(lam->getCallOperator());
+        }
+        return true;
+    }
+
+    // Collect defined non-dependent, non-system functions for call-graph and frame analysis.
+    bool VisitFunctionDecl(const FunctionDecl* fn) {
+        if (!fn || !fn->isThisDeclarationADefinition() || !fn->hasBody() ||
+            fn->isDependentContext() || fn->isDefaulted() || fn->isDeleted()) {
+            return true;
+        }
+        const auto& sm = context.getSourceManager();
+        const SourceLocation loc = sm.getExpansionLoc(fn->getLocation());
+        if (loc.isInvalid() || sm.isInSystemHeader(loc)) return true;
+        const FunctionDecl* canon = fn->getCanonicalDecl();
+        if (func_index.count(canon) != 0) return true;
+        func_index[canon] = static_cast<unsigned>(funcs.size());
+        funcs.push_back(fn);
+        return true;
+    }
+
+    bool finish_analysis() {
+        const unsigned n = static_cast<unsigned>(funcs.size());
+        if (n == 0) return true;
+
+        // 1. Build TU-local call graph across all collected definitions.
+        std::vector<CallEdge> all_edges;
+        std::vector<std::vector<unsigned>> adj(n);
+        std::vector<bool> has_self_edge(n, false);
+
+        for (unsigned u = 0; u < n; ++u) {
+            const size_t before = all_edges.size();
+            if (const auto* ctor = dyn_cast<CXXConstructorDecl>(funcs[u])) {
+                CallCollector ctor_collector(context, func_index, u, all_edges,
+                                             /*in_ctor_init=*/true);
+                for (const CXXCtorInitializer* init : ctor->inits()) {
+                    if (init && init->isWritten() && init->getInit()) {
+                        ctor_collector.TraverseStmt(init->getInit());
+                    }
+                }
+            }
+            CallCollector collector(context, func_index, u, all_edges, /*in_ctor_init=*/false);
+            collector.TraverseStmt(funcs[u]->getBody());
+            for (size_t i = before; i < all_edges.size(); ++i) {
+                adj[u].push_back(all_edges[i].v);
+                if (all_edges[i].v == u) has_self_edge[u] = true;
+            }
+        }
+
+        // 2. Compute strongly connected components (iterative Tarjan).
+        std::vector<int> scc_id;
+        std::vector<std::vector<unsigned>> sccs;
+        compute_sccs_iterative(n, adj, scc_id, sccs);
+
+        std::vector<bool> is_recursive(n, false);
+        for (unsigned u = 0; u < n; ++u) {
+            const auto& comp = sccs[static_cast<size_t>(scc_id[u])];
+            if (comp.size() > 1 || has_self_edge[u]) is_recursive[u] = true;
+        }
+
+        // 3. Rule B: Check stack frame size (stricter threshold for recursive functions).
+        for (unsigned u = 0; u < n; ++u) {
+            const FunctionDecl* fn = funcs[u];
+            if (!in_scope(fn->getLocation())) continue;
+            const bool rec = is_recursive[u];
+            const bool allow_large =
+                !rec && decl_has_annot_any_redecl(fn, "safecpp.allow_large_stack_frame");
+            if (allow_large) continue;
+
+            const uint64_t limit = rec ? max_recursive_stack_bytes : max_stack_bytes;
+            FrameSizeCollector collector(context);
+            collector.TraverseStmt(fn->getBody());
+            bool flagged_individual = false;
+            const std::string fn_name = describe_func(fn);
+            for (const auto& [var, bytes] : collector.locals) {
+                if (bytes > limit) {
+                    flagged_individual = true;
+                    if (rec) {
+                        report(var->getSourceRange(),
+                               "local variable '" + var->getNameAsString() + "' (" +
+                                   std::to_string(bytes) + " bytes) in recursive function '" +
+                                   fn_name + "' exceeds recursive stack frame limit (" +
+                                   std::to_string(limit) + " bytes)");
+                    } else {
+                        report(var->getSourceRange(),
+                               "local variable '" + var->getNameAsString() + "' (" +
+                                   std::to_string(bytes) + " bytes) exceeds stack frame limit (" +
+                                   std::to_string(limit) + " bytes)");
+                    }
+                }
+            }
+            if (!flagged_individual && collector.total_bytes > limit) {
+                if (rec) {
+                    report(fn->getLocation(),
+                           "stack frame size of recursive function '" + fn_name + "' (" +
+                               std::to_string(collector.total_bytes) +
+                               " bytes) exceeds recursive stack frame limit (" +
+                               std::to_string(limit) + " bytes)");
+                } else {
+                    report(fn->getLocation(),
+                           "stack frame size of '" + fn_name + "' (" +
+                               std::to_string(collector.total_bytes) + " bytes) exceeds limit (" +
+                               std::to_string(limit) + " bytes)");
+                }
+            }
+        }
+
+        // 4. Rule C: Verify bounded depth proof on every recursive SCC.
+        std::vector<std::vector<CallEdge*>> edges_by_scc(sccs.size());
+        for (CallEdge& e : all_edges) {
+            if (scc_id[e.u] == scc_id[e.v]) {
+                const size_t sid = static_cast<size_t>(scc_id[e.u]);
+                if (sccs[sid].size() > 1 || e.u == e.v) {
+                    edges_by_scc[sid].push_back(&e);
+                }
+            }
+        }
+
+        for (size_t sid = 0; sid < sccs.size(); ++sid) {
+            auto& scc = sccs[sid];
+            auto& raw_edges = edges_by_scc[sid];
+            if (raw_edges.empty()) continue;
+
+            // Skip SCCs completely outside scope.
+            bool any_in_scope = false;
+            for (unsigned u : scc) {
+                if (in_scope(funcs[u]->getLocation())) {
+                    any_in_scope = true;
+                    break;
+                }
+            }
+            if (!any_in_scope) {
+                for (CallEdge* e : raw_edges) {
+                    if (e->call_expr && in_scope(e->call_expr->getBeginLoc())) {
+                        any_in_scope = true;
+                        break;
+                    }
+                }
+            }
+            if (!any_in_scope) continue;
+
+            // Run CFG analysis for each function in the SCC.
+            llvm::DenseMap<unsigned, std::vector<CallEdge*>> out_by_fn;
+            for (CallEdge* e : raw_edges) out_by_fn[e->u].push_back(e);
+            for (unsigned u : scc) {
+                auto it = out_by_fn.find(u);
+                if (it != out_by_fn.end()) {
+                    analyze_function_calls(u, it->second);
+                }
+            }
+
+            // Filter out dead/unreachable call edges (e.g. inside `if (false)`).
+            std::vector<CallEdge*> live_edges;
+            for (CallEdge* e : raw_edges) {
+                if (e->call_expr != nullptr) live_edges.push_back(e);
+            }
+            if (live_edges.empty()) continue;
+
+            // Recompute SCC connectivity on live edges so dead calls don't create fake cycles.
+            if (scc.size() > 1) {
+                llvm::DenseMap<unsigned, unsigned> lidx;
+                for (unsigned i = 0; i < scc.size(); ++i) lidx[scc[i]] = i;
+                std::vector<std::vector<unsigned>> ladj(scc.size());
+                for (CallEdge* e : live_edges) ladj[lidx[e->u]].push_back(lidx[e->v]);
+                if (!has_cycle_iterative(static_cast<unsigned>(scc.size()), ladj)) continue;
+            }
+
+            if (check_scc_proof_with_kind(scc, live_edges, ProofKind::Budget) ||
+                check_scc_proof_with_kind(scc, live_edges, ProofKind::IntDesc) ||
+                check_scc_proof_with_kind(scc, live_edges, ProofKind::IntAsc)) {
+                continue;
+            }
+
+            // Report unproven recursive call edges.
+            size_t emitted_for_scc = 0;
+            for (CallEdge* e : live_edges) {
+                const bool has_strict = llvm::any_of(
+                    e->transitions, [](const Transition& t) { return t.is_strict; });
+                if (scc.size() == 1) {
+                    const bool self_strict = llvm::any_of(
+                        e->transitions,
+                        [](const Transition& t) { return t.is_strict && t.pu == t.pv; });
+                    if (self_strict) continue;
+                    report(e->call_expr->getSourceRange(),
+                           "recursive call to '" + describe_func(funcs[e->v]) + "' " +
+                               e->failure_reason);
+                    ++emitted_for_scc;
+                } else {
+                    const std::string msg =
+                        has_strict
+                            ? ("mutually recursive call to '" + describe_func(funcs[e->v]) +
+                               "' participates in an unbounded cycle with '" +
+                               describe_func(funcs[e->u]) +
+                               "' (no consistent strictly decreasing depth or "
+                               "recursion_budget descent on cycle)")
+                            : ("mutually recursive call to '" + describe_func(funcs[e->v]) +
+                               "' participates in an unbounded cycle with '" +
+                               describe_func(funcs[e->u]) + "' (" + e->failure_reason + ")");
+                    report(e->call_expr->getSourceRange(), msg);
+                    ++emitted_for_scc;
+                }
+            }
+            if (emitted_for_scc == 0) {
+                for (CallEdge* e : live_edges) {
+                    report(e->call_expr->getSourceRange(),
+                           "recursive call to '" + describe_func(funcs[e->v]) +
+                               "' does not advance a consistent depth or recursion_budget "
+                               "parameter across all recursive calls");
+                }
+            }
+        }
+        return true;
+    }
+};

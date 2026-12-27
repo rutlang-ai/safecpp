@@ -5,7 +5,7 @@
 ## Supported C++ Standards
 
 - **`safecpp check` / Clang plugin gates (all 13 checks)**: **C++14, C++17, C++20, C++23, and C++26**. Pass `--std c++14` (or `c++17` / `c++20` / `c++23` / `c++26`), `-- -std=...`, or use your project's `compile_commands.json` via `-p`.
-- **Core freestanding headers (C++14, C++17, C++20, C++23, C++26)**: `integer_types.h`, `trap.h`, `linear_type.h`, `complete_reset.h`, `initialized_memory.h`, `checked_arithmetic.h`, `integer_conversion_base.h`, `async_ownership.h`, `validated_view.h`, `shard_affinity.h`, `object_lifetime.h`, `sensitive_context.h`, `cstring_view.h`, `non_null.h`, `crypto_safety.h`.
+- **Core freestanding headers (C++14, C++17, C++20, C++23, C++26)**: `integer_types.h`, `trap.h`, `linear_type.h`, `complete_reset.h`, `initialized_memory.h`, `checked_arithmetic.h`, `integer_conversion_base.h`, `async_ownership.h`, `validated_view.h`, `shard_affinity.h`, `object_lifetime.h`, `sensitive_context.h`, `cstring_view.h`, `non_null.h`, `crypto_safety.h`, `stack_safety.h`.
 - **Extended C++20+ headers (C++20, C++23, C++26)**: `range_int.h`, `modular_int.h`, `integer_conversion.h`, `checked_index_range.h`, `byte_span.h`, `semantic_int.h`, `bounded_io.h`, and hosted `bounded_io_span.h`.
 
 ## Check C++ lifetimes and initialization with `safecpp check`
@@ -29,7 +29,7 @@ build/safecpp/safecpp check --std c++17 example.cc
 build/safecpp/safecpp check --checks cfg,heap example.cc
 ```
 
-By default all twelve Clang visitors run in one compiler invocation per
+By default all thirteen Clang visitors run in one compiler invocation per
 command. Use `--checks` to select a comma-separated subset.
 
 | Check | What it covers |
@@ -43,6 +43,7 @@ command. Use `--checks` to select a comma-separated subset.
 | `cstring` | Strict whitelist NUL-termination proofs for C-string functions (`strlen`/`strcmp`/`strchr`/`%s`, rejecting unproven `const char*`, non-NUL views, byte-pointer casts like curl CVE-2024-7264, alias overwrites, and mutable escapes), unbounded C-string calls (`strcpy`/`strcat`/`sprintf`), non-literal format strings, and off-by-one bounds (`arr[N]`, `<= N` / `p <= end` loops like Nginx CVE-2021-23017, `strncat` NUL space, `sizeof(ptr)`, unchecked `+= snprintf`). |
 | `null` | Strict non-null-by-proof CFG dataflow check for raw pointers, function pointers, member pointer paths, and `std::unique_ptr`/`std::shared_ptr` (requiring null guards on all paths, intrinsically non-null sources, `SAFECPP_NONNULL`/`_Nonnull`/`__attribute__((nonnull))`, or `safecpp::non_null<T*>` before dereference, C non-null sinks, or `returns_nonnull` returns; catches definite nulls, inverted guards, partial-path nulls, `dynamic_cast`/`malloc`/`strchr`/`nothrow new`, moved-from/reset smart pointers, and alias/escape invalidation). |
 | `crypto` | Crypto timing side-channel and DSE-safe secret erasure gate (CWE-208 / CWE-14 / CWE-226): rejects non-constant-time comparisons (`memcmp`, `bcmp`, `strcmp`, `strncmp`, `strcasecmp`, `strncasecmp`, `std::equal`, `std::lexicographical_compare`, and direct comparison operators) on sensitive data, DSE-vulnerable erasures (`memset`, `bzero`, `std::fill`, `std::fill_n`, non-volatile zeroing loops), secret-dependent control flow and cache-timing table lookups (`table[secret]`), and unwiped local raw `SAFECPP_SENSITIVE` buffers/structs exiting scope. |
+| `stack` | Stack safety and bounded recursion gate (CWE-121 / CWE-770 / CWE-674): bans `alloca`/`__builtin_alloca*`/`_alloca`/`strdupa`/`strndupa` and C99/GNU VLAs (including pointer/reference-to-VLA types), enforces conservative local and by-value parameter stack frame limits (default 16 KiB; 2 KiB for recursive functions; configurable via `max-stack-bytes=<N>` / `max-recursive-stack-bytes=<N>`; opt-out for non-recursive functions via `SAFECPP_ALLOW_LARGE_STACK_FRAME`), and checks direct and mutual recursion cycles with TU-local call graph SCCs and CFG path proofs. It invalidates proofs on non-const reference, pointer, and lambda escapes. |
 | `pointer` | Persistent fields containing restricted raw pointer types or borrowed spans. |
 | `heap` | Raw heap operations such as `malloc`, `free`, `new` and `delete`. |
 | `allocator` | Direct calls to restricted Rut pool methods and lease ownership operations. |
@@ -181,6 +182,7 @@ Zero C++ standard library runtime dependencies, no exceptions, no RTTI, no heap 
 - `sensitive_context.h`: Typed `reuse_key` (destination + credential identity + verification policy), destination-aware `sensitive_value<Tag>` forwarding, explicit log redaction (`redact()`), `explicit_zero`, and auto-wiping `secret_buffer<N>`.
 - `cstring_view.h`: Guaranteed NUL-terminated `c_string_view`, off-by-one-safe `bounded_cstring_writer`, `bounded_strlen`, and NUL/CRLF/CTL validators (`SAFECPP_NUL_TERMINATED`, `SAFECPP_NON_NUL_BYTES`).
 - `non_null.h`: Freestanding C++14+ `safecpp::non_null<T*>` (cannot be default-constructed or initialized from `nullptr`, zero-overhead `from_ref`/`from_array`, fail-closed `assume_non_null`), `safecpp::nullable_ptr<T*>` (no raw `operator*`/`operator->`, forces `value_or`/`try_unwrap`/`try_apply`/`unwrap_or_trap`), and portable `SAFECPP_NONNULL` / `SAFECPP_NULLABLE` annotations.
+- `stack_safety.h`: Freestanding C++14+ `safecpp::recursion_budget<MaxDepth>` and `safecpp::recursion_guard`, with `SAFECPP_MAX_RECURSION_DEPTH(N)`, `SAFECPP_BOUNDED_RECURSION`, and `SAFECPP_ALLOW_LARGE_STACK_FRAME` annotations.
 - `crypto_safety.h`: Freestanding C++14+ constant-time primitives (`constant_time_equal` for raw pointers, fixed arrays, `sensitive_value<Tag>`, and `secret_buffer<N>`; `constant_time_is_zero`; branchless `constant_time_select`) with inline asm optimization barriers, `secure_zero` / `secure_zero_object`, and portable `SAFECPP_CONSTANT_TIME` / `SAFECPP_SECURE_ZERO` annotations.
 - [Bounded I/O](#bounded-reads-and-writes) for byte arrays and optional span views.
 
@@ -190,7 +192,7 @@ Zero C++ standard library runtime dependencies, no exceptions, no RTTI, no heap 
   - `safecpp-integer-arithmetic` / `safecpp-overflow-result` / `safecpp-mixed-sign-compare`
   - `safecpp-explicit-cast-style` / `safecpp-nodiscard` / `safecpp-u32-parameters`
   - `safecpp-signed-buffer-arithmetic` / `safecpp-address-addition` / `safecpp-numeric-accumulator` / `safecpp-str-bound`
-  - `safecpp-uaf-pointer-gate` / `safecpp-uaf-allocator-gate` / `safecpp-uaf-heap-gate` / `safecpp-uaf-cfg-gate` / `safecpp-uaf-init-gate` / `safecpp-uaf-reset-gate` / `safecpp-uaf-lifetime-gate` / `safecpp-uaf-shard-gate` / `safecpp-uaf-sensitive-gate` / `safecpp-uaf-cstring-gate` / `safecpp-uaf-null-gate` / `safecpp-uaf-crypto-gate`: compile-time UAF, definite-init, complete-reset, object-lifetime, shard-affinity, sensitive-data, C-string, null-safety, and crypto side-channel gates
+  - `safecpp-uaf-pointer-gate` / `safecpp-uaf-allocator-gate` / `safecpp-uaf-heap-gate` / `safecpp-uaf-cfg-gate` / `safecpp-uaf-init-gate` / `safecpp-uaf-reset-gate` / `safecpp-uaf-lifetime-gate` / `safecpp-uaf-shard-gate` / `safecpp-uaf-sensitive-gate` / `safecpp-uaf-cstring-gate` / `safecpp-uaf-null-gate` / `safecpp-uaf-crypto-gate` / `safecpp-uaf-stack-gate`: compile-time UAF, definite-init, complete-reset, object-lifetime, shard-affinity, sensitive-data, C-string, null-safety, crypto side-channel, and stack-safety gates
 - Drivers & verification scripts (`scripts/`):
   - `check_ast_gates.py`, `check_32bit_types.py`, `check_runtime_arithmetic.py`, `check_uaf_inventory.py`, `check_range_int_codegen.py`, `bench_range_int_loop.py`, plus full gate self-test suites (`test_*_gate.py`).
 

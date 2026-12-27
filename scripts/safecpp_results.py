@@ -128,6 +128,8 @@ def findings(result):
             gate = 'null'
         elif message.startswith('[crypto] '):
             gate = 'crypto'
+        elif message.startswith('[stack] '):
+            gate = 'stack'
         if gate:
             seen[gate] += 1
         elif severity == 'warning':

@@ -23,6 +23,7 @@ MULTI_GATE_TU = r'''
 #include "safecpp/cstring_view.h"
 #include "safecpp/crypto_safety.h"
 #include "safecpp/non_null.h"
+#include "safecpp/stack_safety.h"
 #include "safecpp/shard_affinity.h"
 #include "safecpp/sensitive_context.h"
 
@@ -187,6 +188,17 @@ bool test_crypto(const safecpp::u8* key SAFECPP_SENSITIVE, const safecpp::u8* ta
     return memcmp(key, tag, 16) == 0;
 #else
     return safecpp::constant_time_equal(key, tag, 16);
+#endif
+}
+
+int test_stack(int n, safecpp::recursion_budget<16> b) {
+#ifdef VIOLATE_STACK
+    if (n > 0) return test_stack(n, b);
+    return 0;
+#else
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return n;
+    return test_stack(n, next);
 #endif
 }
 '''
@@ -432,13 +444,15 @@ class LlvmUpgradeMatrix(unittest.TestCase):
             '-DVIOLATE_CFG', '-DVIOLATE_BORROW', '-DVIOLATE_POINTER',
             '-DVIOLATE_HEAP', '-DVIOLATE_ALLOCATOR', '-DVIOLATE_INIT',
             '-DVIOLATE_RESET', '-DVIOLATE_LIFETIME', '-DVIOLATE_SHARD',
-            '-DVIOLATE_SENSITIVE', '-DVIOLATE_CSTRING', '-DVIOLATE_NULL', '-DVIOLATE_CRYPTO',
+            '-DVIOLATE_SENSITIVE', '-DVIOLATE_CSTRING', '-DVIOLATE_NULL',
+            '-DVIOLATE_CRYPTO', '-DVIOLATE_STACK',
         ]
         expected_rules = {
             'safecpp/cfg', 'safecpp/borrow', 'safecpp/pointer',
             'safecpp/heap', 'safecpp/allocator', 'safecpp/init',
             'safecpp/reset', 'safecpp/lifetime', 'safecpp/shard',
-            'safecpp/sensitive', 'safecpp/cstring', 'safecpp/null', 'safecpp/crypto',
+            'safecpp/sensitive', 'safecpp/cstring', 'safecpp/null',
+            'safecpp/crypto', 'safecpp/stack',
         }
         flag_matrix = [
             ('cxx14', ['-std=c++14']),

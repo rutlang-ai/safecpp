@@ -3719,3 +3719,118 @@ void ok_default_arg_temp_ctor_guarded(bool c) {
     if (!g_default_arg_ptr) return;
     if (c) (void)DefaultArgCtorDeref();
 }
+
+// -----------------------------------------------------------------------------
+// 37. Const smart-ptr/wrapper refs & pure smart-ptr observers
+// -----------------------------------------------------------------------------
+
+struct MutablePtrHolder {
+    mutable int* p;
+    int value = 0;
+    void const_method() const { p = nullptr; }
+};
+
+inline void clear_const_unique_ref(const std::unique_ptr<AliasSlot>& s) {
+    if (s) s.get()->p = nullptr;
+}
+inline void clear_const_shared_ref(const std::shared_ptr<AliasSlot>& s) {
+    if (s) s.get()->p = nullptr;
+}
+inline void clear_const_raw_ptr_ref(AliasSlot* const& s) {
+    if (s) s->p = nullptr;
+}
+inline void clear_non_null_val(safecpp::non_null<AliasSlot*> s) {
+    s->p = nullptr;
+}
+inline void clear_const_non_null_ref(const safecpp::non_null<AliasSlot*>& s) {
+    s->p = nullptr;
+}
+inline void clear_const_unique_ptr_to_ptr_ref(const std::unique_ptr<int*>& pp) {
+    if (pp) *pp = nullptr;
+}
+inline void read_const_unique_const_pointee(const std::unique_ptr<const AliasSlot>& s) {
+    (void)s;
+}
+inline void clear_const_unique_arrow_slot(const std::unique_ptr<SmartArrowSlot>& s) {
+    if (s) s->p = nullptr;
+}
+
+int bad_const_unique_ref_mutates_pointee(std::unique_ptr<AliasSlot>& s) {
+    if (!s || !s.get()->p) return 0;
+    clear_const_unique_ref(s);
+    return *s.get()->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_const_shared_ref_mutates_pointee(std::shared_ptr<AliasSlot>& s) {
+    if (!s || !s.get()->p) return 0;
+    clear_const_shared_ref(s);
+    return *s.get()->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_const_raw_ptr_ref_mutates_pointee(AliasSlot* s) {
+    if (!s || !s->p) return 0;
+    clear_const_raw_ptr_ref(s);
+    return *s->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_non_null_val_arg_mutates_pointee(AliasSlot& obj) {
+    if (!obj.p) return 0;
+    auto s = safecpp::non_null<AliasSlot*>::from_ref(obj);
+    if (!s->p) return 0;
+    clear_non_null_val(s);
+    return *s->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_const_non_null_ref_mutates_pointee(AliasSlot& obj) {
+    if (!obj.p) return 0;
+    auto s = safecpp::non_null<AliasSlot*>::from_ref(obj);
+    if (!s->p) return 0;
+    clear_const_non_null_ref(s);
+    return *s->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_const_unique_ptr_to_ptr_ref_mutates_pointee(std::unique_ptr<int*>& pp) {
+    if (!pp || !*pp) return 0;
+    clear_const_unique_ptr_to_ptr_ref(pp);
+    return **pp;  // expected-warning {{[null] dereference of nullable pointer '*pp' (from '*pp') without null check}}
+}
+
+int ok_const_unique_ref_to_const_pointee_preserves_nonmutable(
+    const std::unique_ptr<const AliasSlot>& s) {
+    if (!s || !s->p) return 0;
+    read_const_unique_const_pointee(s);
+    return *s->p;
+}
+
+int ok_const_unique_ref_preserves_outer_nonnull(std::unique_ptr<SmartArrowSlot>& s) {
+    if (!s) return 0;
+    clear_const_unique_arrow_slot(s);
+    return s->value;
+}
+
+int ok_unique_get_preserves_mutable_pointee_field(std::unique_ptr<MutablePtrHolder>& s) {
+    if (!s || !s.get()->p) return 0;
+    return *s.get()->p;
+}
+
+int ok_unique_arrow_preserves_mutable_pointee_field(std::unique_ptr<MutablePtrHolder>& s) {
+    if (!s || !s->p) return 0;
+    return *s->p;
+}
+
+int ok_shared_get_and_arrow_preserves_mutable_pointee_field(std::shared_ptr<MutablePtrHolder>& s) {
+    if (!s || !s.get()->p) return 0;
+    return *s->p;
+}
+
+int bad_unique_const_method_still_invalidates_mutable_field(std::unique_ptr<MutablePtrHolder>& s) {
+    if (!s || !s->p) return 0;
+    s->const_method();
+    return *s->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int ok_unique_eq_nullptr_preserves_pointee_field(std::unique_ptr<AliasSlot>& s) {
+    if (s == nullptr || !s->p) return 0;
+    if (s == nullptr) return 0;
+    return *s->p;
+}

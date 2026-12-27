@@ -2581,3 +2581,152 @@ struct BadCondInitNonNullFieldAssign {
     BadCondInitNonNullFieldAssign(bool c)
         : x(1), p(&x), n(c ? (p = nullptr, 0) : 0) {}  // expected-warning {{[null] definite null pointer assignment to SAFECPP_NONNULL field 'p' of pointer expression}}
 };
+
+// -----------------------------------------------------------------------------
+// 28. Null-root `this` crash guard, value-init defaulted ctors, aggregate init
+// -----------------------------------------------------------------------------
+
+struct CrashMethodLocalEsc {
+    void f() {
+        AliasSlot s{&g_null_safety_int};
+        save_obj(&s);
+    }
+};
+
+struct SameTypeMethodLocalEsc {
+    int* p;
+    void f();
+};
+inline void touch_same(SameTypeMethodLocalEsc*) {}
+inline void SameTypeMethodLocalEsc::f() {
+    SameTypeMethodLocalEsc s{&g_null_safety_int};
+    if (!p) return;
+    touch_same(&s);
+    (void)*p;  // expected-warning {{[null] dereference of pointer 'this.p' that may be null on at least one path}}
+}
+
+struct ZeroDefCtorNN {
+    int* p SAFECPP_NONNULL;
+    ZeroDefCtorNN() = default;
+};
+
+struct ZeroDefCtorNNBase {
+    int* bp SAFECPP_NONNULL;
+};
+struct ZeroDefCtorNNDerived : ZeroDefCtorNNBase {
+    ZeroDefCtorNNDerived() = default;
+};
+
+struct ZeroDefCtorNNWithDefault {
+    int a;
+    int* p SAFECPP_NONNULL = &g_null_safety_int;
+    ZeroDefCtorNNWithDefault() = default;
+};
+
+struct ZeroDefCtorPtr {
+    int* p;
+    ZeroDefCtorPtr() = default;
+};
+
+struct ZeroDefCtorMixed {
+    int a;
+    int* p = &g_null_safety_int;
+    ZeroDefCtorMixed() = default;
+};
+
+ZeroDefCtorNN g_zero_def_ctor_nn{};  // expected-warning {{[null] definite null pointer implicit zero-initialization of SAFECPP_NONNULL field 'p' in value-initialized 'ZeroDefCtorNN'}}
+
+int bad_auto_value_init_def_ctor_nonnull() {
+    ZeroDefCtorNN s{};  // expected-warning {{[null] definite null pointer implicit zero-initialization of SAFECPP_NONNULL field 'p' in value-initialized 'ZeroDefCtorNN'}}
+    return *s.p;  // expected-warning {{[null] definite null pointer dereference of 's.p'}}
+}
+
+void bad_temp_and_new_value_init_def_ctor_nonnull() {
+    (void)ZeroDefCtorNN{};  // expected-warning {{[null] definite null pointer implicit zero-initialization of SAFECPP_NONNULL field 'p' in value-initialized 'ZeroDefCtorNN'}}
+    ZeroDefCtorNNDerived d{};  // expected-warning {{[null] definite null pointer implicit zero-initialization of SAFECPP_NONNULL field 'bp' in value-initialized 'ZeroDefCtorNNDerived'}}
+    (void)d;
+    ZeroDefCtorNN* hp = new ZeroDefCtorNN();  // expected-warning {{[null] definite null pointer implicit zero-initialization of SAFECPP_NONNULL field 'p' in value-initialized 'ZeroDefCtorNN'}}
+    delete hp;
+}
+
+int ok_auto_value_init_def_ctor_with_default() {
+    ZeroDefCtorNNWithDefault s{};
+    return *s.p;
+}
+
+int bad_auto_value_init_def_ctor_ptr() {
+    ZeroDefCtorPtr s{};
+    return *s.p;  // expected-warning {{[null] definite null pointer dereference of 's.p'}}
+}
+
+int ok_auto_value_init_def_ctor_mixed_default() {
+    ZeroDefCtorMixed s{};
+    return *s.p;
+}
+
+struct AggPtr {
+    int* p;
+};
+struct AggOuter {
+    AggPtr inner;
+};
+struct AggDefaultPtr {
+    int* p = &g_null_safety_int;
+    int* q;
+};
+struct AggUniquePtr {
+    std::unique_ptr<int> u;
+};
+union AggUnionPtr {
+    int* p;
+    int i;
+};
+
+int ok_agg_init_transfers_nonnull() {
+    int x = 1;
+    AggPtr s{&x};
+    return *s.p;
+}
+
+int ok_agg_init_nested_transfers_nonnull() {
+    int x = 1;
+    AggOuter o{{&x}};
+    return *o.inner.p;
+}
+
+int bad_agg_init_transfers_null() {
+    AggPtr s{nullptr};
+    return *s.p;  // expected-warning {{[null] definite null pointer dereference of 's.p'}}
+}
+
+int bad_agg_init_empty_transfers_null() {
+    AggPtr s{};
+    return *s.p;  // expected-warning {{[null] definite null pointer dereference of 's.p'}}
+}
+
+int ok_agg_init_default_member_transfers_nonnull() {
+    AggDefaultPtr s{};
+    return *s.p;
+}
+
+int bad_agg_init_omitted_member_transfers_null() {
+    AggDefaultPtr s{};
+    return *s.q;  // expected-warning {{[null] definite null pointer dereference of 's.q'}}
+}
+
+int ok_agg_init_union_transfers_nonnull() {
+    int x = 1;
+    AggUnionPtr u{&x};
+    return *u.p;
+}
+
+int bad_agg_init_union_inactive_member() {
+    AggUnionPtr u{.i = 0};
+    return *u.p;  // expected-warning {{[null] dereference of unchecked pointer 'u.p'}}
+}
+
+int ok_agg_init_move_unique_transfers_nonnull() {
+    auto u = std::make_unique<int>(1);
+    AggUniquePtr s{std::move(u)};
+    return *s.u;
+}

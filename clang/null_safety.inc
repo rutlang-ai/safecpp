@@ -2480,6 +2480,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         const llvm::DenseSet<const Stmt*>& cfg_stmts;
         const Stmt* root_stmt;
         PreMoveStatusMap& pre_move_ctor_status;
+        const llvm::SmallPtrSetImpl<const UnaryOperator*>* typeid_exempt_derefs = nullptr;
         unsigned default_init_depth = 0;
         unsigned default_arg_depth = 0;
         llvm::DenseSet<const CXXDefaultArgExpr*> visited_default_args;
@@ -3938,14 +3939,16 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                  bool diagnose,
                  const llvm::DenseSet<const Stmt*>& cfg_stmts,
                  const Stmt* root_stmt,
-                 PreMoveStatusMap& pre_move_ctor_status)
+                 PreMoveStatusMap& pre_move_ctor_status,
+                 const llvm::SmallPtrSetImpl<const UnaryOperator*>* typeid_exempt_derefs = nullptr)
             : owner(owner),
               enclosing_fn(enclosing_fn),
               state(state),
               diagnose(diagnose),
               cfg_stmts(cfg_stmts),
               root_stmt(root_stmt),
-              pre_move_ctor_status(pre_move_ctor_status) {}
+              pre_move_ctor_status(pre_move_ctor_status),
+              typeid_exempt_derefs(typeid_exempt_derefs) {}
 
         // Never recurse into nested lambda bodies here (lambdas are analyzed as their own
         // CXXMethodDecl operator()), but still record init-capture escapes.
@@ -4110,7 +4113,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                            rhs_feas);
                     if (rhs_feas) {
                         StmtFlow rhs_flow(owner, enclosing_fn, rhs_state, diagnose, cfg_stmts,
-                                          bo->getRHS(), pre_move_ctor_status);
+                                          bo->getRHS(), pre_move_ctor_status, typeid_exempt_derefs);
                         rhs_flow.TraverseStmt(bo->getRHS());
                     }
                     FlowState sc_state = state;
@@ -4190,7 +4193,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 owner.refine_condition(co->getCond(), true, t_state, t_feas);
                 if (t_feas) {
                     StmtFlow tf(owner, enclosing_fn, t_state, diagnose, cfg_stmts,
-                                co->getTrueExpr(), pre_move_ctor_status);
+                                co->getTrueExpr(), pre_move_ctor_status, typeid_exempt_derefs);
                     tf.TraverseStmt(co->getTrueExpr());
                 }
                 FlowState f_state = state;
@@ -4198,7 +4201,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 owner.refine_condition(co->getCond(), false, f_state, f_feas);
                 if (f_feas) {
                     StmtFlow ff(owner, enclosing_fn, f_state, diagnose, cfg_stmts,
-                                co->getFalseExpr(), pre_move_ctor_status);
+                                co->getFalseExpr(), pre_move_ctor_status, typeid_exempt_derefs);
                     ff.TraverseStmt(co->getFalseExpr());
                 }
                 const bool capture_res = is_trackable_ptr_type(co->getType());
@@ -4231,7 +4234,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 owner.refine_condition(co->getCond(), true, t_state, t_feas);
                 if (t_feas) {
                     StmtFlow tf(owner, enclosing_fn, t_state, diagnose, cfg_stmts,
-                                co->getTrueExpr(), pre_move_ctor_status);
+                                co->getTrueExpr(), pre_move_ctor_status, typeid_exempt_derefs);
                     tf.TraverseStmt(co->getTrueExpr());
                 }
             }
@@ -4241,7 +4244,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 owner.refine_condition(co->getCond(), false, f_state, f_feas);
                 if (f_feas) {
                     StmtFlow ff(owner, enclosing_fn, f_state, diagnose, cfg_stmts,
-                                co->getFalseExpr(), pre_move_ctor_status);
+                                co->getFalseExpr(), pre_move_ctor_status, typeid_exempt_derefs);
                     ff.TraverseStmt(co->getFalseExpr());
                 }
             }
@@ -4264,7 +4267,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 owner.refine_condition(bco->getCommon(), false, f_state, f_feas);
                 if (f_feas) {
                     StmtFlow ff(owner, enclosing_fn, f_state, diagnose, cfg_stmts,
-                                bco->getFalseExpr(), pre_move_ctor_status);
+                                bco->getFalseExpr(), pre_move_ctor_status, typeid_exempt_derefs);
                     ff.TraverseStmt(bco->getFalseExpr());
                 }
                 const bool capture_res = is_trackable_ptr_type(bco->getType());
@@ -4469,9 +4472,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     }
                 }
 
+                const QualType elem_ty = owner.unwrap_nonzero_array_type(vd->getType());
                 if (vd->hasGlobalStorage() &&
                     vd->isThisDeclarationADefinition() != VarDecl::DeclarationOnly &&
-                    vd->getType()->isRecordType() && diagnose &&
+                    !elem_ty.isNull() && elem_ty->isRecordType() && diagnose &&
                     (!init || !is_zero_init_ctor_expr(init))) {
                     owner.check_implicit_zero_init_record(vd);
                 }
@@ -4482,7 +4486,19 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     transfer_record_init_statuses(rec_key, init, /*depth=*/0);
                 }
 
-                if (!is_trackable_ptr_type(vd->getType())) continue;
+                if (!is_trackable_ptr_type(vd->getType())) {
+                    if (!init && vd->hasGlobalStorage() &&
+                        vd->isThisDeclarationADefinition() != VarDecl::DeclarationOnly &&
+                        !elem_ty.isNull() && is_trackable_ptr_type(elem_ty) && diagnose &&
+                        is_decl_annotated_nonnull(vd, vd->getType())) {
+                        owner.report(
+                            SourceRange(vd->getLocation(), vd->getLocation()),
+                            "definite null pointer implicit zero-initialization of "
+                            "SAFECPP_NONNULL variable '" +
+                                vd->getNameAsString() + "'");
+                    }
+                    continue;
+                }
 
                 PointerKey key;
                 key.root = vd;
@@ -4527,7 +4543,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         bool VisitUnaryOperator(UnaryOperator* uo) {
             if (!uo) return true;
             if (uo->getOpcode() == UO_Deref) {
-                if (diagnose && uo->getSubExpr()->getType()->isPointerType()) {
+                if (diagnose && uo->getSubExpr()->getType()->isPointerType() &&
+                    (!typeid_exempt_derefs || typeid_exempt_derefs->count(uo) == 0)) {
                     owner.check_nonnull_expr(uo->getSubExpr(), uo->getSourceRange(), state,
                                              "dereference", &pre_move_ctor_status);
                 }
@@ -4902,28 +4919,72 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             record_capture_escape(fd->getType(), elem);
         }
 
-        bool VisitInitListExpr(InitListExpr* ile) {
-            if (!ile) return true;
-            const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
-            if (!sem) return true;
-            // Process once per logical InitListExpr; RAV visits the syntactic form when it exists
-            // and shouldVisitImplicitCode() is false.
-            if (ile->isSemanticForm() && ile->getSyntacticForm()) return true;
+        void process_semantic_init_list(const InitListExpr* ile, const InitListExpr* sem) {
+            if (!ile || !sem) return;
+            if (sem->getType()->isArrayType()) {
+                if (!diagnose) return;
+                const QualType elem_ty = owner.unwrap_nonzero_array_type(sem->getType());
+                if (elem_ty.isNull() || !elem_ty->isRecordType()) return;
+                const Expr* filler = sem->getArrayFiller();
+                if (filler) {
+                    const Expr* fstrip = strip_trivial_wrappers(filler);
+                    if (const auto* f_ile = dyn_cast<InitListExpr>(fstrip)) {
+                        const InitListExpr* f_sem =
+                            f_ile->getSemanticForm() ? f_ile->getSemanticForm() : f_ile;
+                        process_semantic_init_list(ile, f_sem);
+                        return;
+                    }
+                    if (isa<ImplicitValueInitExpr>(fstrip) ||
+                        owner.is_zero_init_ctor_expr(fstrip)) {
+                        const RecordDecl* erd = elem_ty->getAsRecordDecl();
+                        const std::string rec_name = (erd && erd->getIdentifier())
+                                                         ? erd->getNameAsString()
+                                                         : "array element";
+                        const SourceLocation loc = ile->getBeginLoc().isValid()
+                                                       ? ile->getBeginLoc()
+                                                       : sem->getBeginLoc();
+                        owner.check_implicit_zero_init_record_fields(
+                            loc, "value-initialized '" + rec_name + "'", erd, /*depth=*/0);
+                        return;
+                    }
+                }
+                for (unsigned i = 0; i < sem->getNumInits(); ++i) {
+                    const Expr* elem = sem->getInit(i);
+                    if (!elem) continue;
+                    const Expr* estrip = strip_trivial_wrappers(elem);
+                    if (const auto* e_ile = dyn_cast<InitListExpr>(estrip)) {
+                        const InitListExpr* e_sem =
+                            e_ile->getSemanticForm() ? e_ile->getSemanticForm() : e_ile;
+                        process_semantic_init_list(ile, e_sem);
+                    } else if (isa<ImplicitValueInitExpr>(estrip)) {
+                        const RecordDecl* erd = elem_ty->getAsRecordDecl();
+                        const std::string rec_name = (erd && erd->getIdentifier())
+                                                         ? erd->getNameAsString()
+                                                         : "array element";
+                        const SourceLocation loc = ile->getBeginLoc().isValid()
+                                                       ? ile->getBeginLoc()
+                                                       : sem->getBeginLoc();
+                        owner.check_implicit_zero_init_record_fields(
+                            loc, "value-initialized '" + rec_name + "'", erd, /*depth=*/0);
+                        break;
+                    }
+                }
+                return;
+            }
             const RecordDecl* rd = sem->getType()->getAsRecordDecl();
-            if (!rd) return true;
+            if (!rd) return;
             if (rd->isUnion()) {
                 const FieldDecl* active = sem->getInitializedFieldInUnion();
-                if (!active) return true;
+                if (!active) return;
                 const Expr* init_expr = sem->getNumInits() > 0 ? sem->getInit(0) : nullptr;
                 if (const auto* die = dyn_cast_or_null<CXXDefaultInitExpr>(init_expr)) {
                     TraverseCXXDefaultInitExpr(const_cast<CXXDefaultInitExpr*>(die));
-                    return true;
+                    return;
                 }
                 if (init_expr) record_init_field_escape(active, init_expr);
-                if (!diagnose) return true;
+                if (!diagnose) return;
                 const QualType fty = active->getType();
-                if (!is_trackable_ptr_type(fty) || !is_decl_annotated_nonnull(active, fty))
-                    return true;
+                if (!is_trackable_ptr_type(fty) || !is_decl_annotated_nonnull(active, fty)) return;
                 const SourceRange fallback =
                     ile->getSourceRange().isValid() ? ile->getSourceRange() : sem->getSourceRange();
                 if (init_expr) {
@@ -4940,7 +5001,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                                active->getNameAsString() +
                                                "' of pointer expression");
                 }
-                return true;
+                return;
             }
             unsigned idx = 0;
             if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
@@ -4963,6 +5024,18 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 record_init_field_escape(fd, elem);
 
                 if (!diagnose) continue;
+                if (isa<ImplicitValueInitExpr>(strip_trivial_wrappers(elem))) {
+                    const QualType elem_ty = owner.unwrap_nonzero_array_type(fty);
+                    if (!elem_ty.isNull() && elem_ty->isRecordType()) {
+                        const RecordDecl* erd = elem_ty->getAsRecordDecl();
+                        const std::string rec_name =
+                            (erd && erd->getIdentifier()) ? erd->getNameAsString() : "object";
+                        const SourceLocation loc =
+                            ile->getBeginLoc().isValid() ? ile->getBeginLoc() : sem->getBeginLoc();
+                        owner.check_implicit_zero_init_record_fields(
+                            loc, "value-initialized '" + rec_name + "'", erd, /*depth=*/0);
+                    }
+                }
                 if (!is_trackable_ptr_type(fty)) continue;
                 if (!is_decl_annotated_nonnull(fd, fty)) continue;
                 const SourceRange range = elem->getSourceRange().isValid()
@@ -4975,6 +5048,15 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                              fd->getNameAsString() + "'",
                                          &pre_move_ctor_status);
             }
+        }
+
+        bool VisitInitListExpr(InitListExpr* ile) {
+            if (!ile) return true;
+            // Process once per logical InitListExpr; RAV visits the syntactic form when it exists
+            // and shouldVisitImplicitCode() is false.
+            if (ile->isSemanticForm() && ile->getSyntacticForm()) return true;
+            const InitListExpr* sem = ile->getSemanticForm() ? ile->getSemanticForm() : ile;
+            process_semantic_init_list(ile, sem);
             return true;
         }
 
@@ -5107,10 +5189,11 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 pre_move_ctor_status[ctor] = ctor_st;
             }
             const CXXConstructorDecl* cd = ctor->getConstructor();
+            const QualType ctor_elem_ty = owner.unwrap_nonzero_array_type(ctor->getType());
             if (diagnose && ctor->requiresZeroInitialization() && ctor->getNumArgs() == 0 &&
-                ctor->getType()->isRecordType() && cd && cd->isDefaulted() &&
-                !cd->isUserProvided()) {
-                const RecordDecl* rd = ctor->getType()->getAsRecordDecl();
+                !ctor_elem_ty.isNull() && ctor_elem_ty->isRecordType() && cd &&
+                cd->isDefaulted() && !cd->isUserProvided()) {
+                const RecordDecl* rd = ctor_elem_ty->getAsRecordDecl();
                 const std::string rec_name =
                     (rd && rd->getIdentifier()) ? rd->getNameAsString() : "object";
                 const SourceLocation loc =
@@ -5250,6 +5333,33 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         }
     };
 
+    class TypeidExemptDerefCollector : public RecursiveASTVisitor<TypeidExemptDerefCollector> {
+        llvm::SmallPtrSetImpl<const UnaryOperator*>& out;
+
+    public:
+        explicit TypeidExemptDerefCollector(llvm::SmallPtrSetImpl<const UnaryOperator*>& out)
+            : out(out) {}
+
+        bool TraverseLambdaExpr(LambdaExpr*) { return true; }
+        bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
+        bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+        bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+
+        bool TraverseCXXTypeidExpr(CXXTypeidExpr* te) {
+            if (!te) return true;
+            if (!te->isTypeOperand() && te->isPotentiallyEvaluated()) {
+                if (const Expr* op = te->getExprOperand()) {
+                    const Expr* stripped = op->IgnoreParenImpCasts();
+                    if (const auto* uo = dyn_cast_or_null<UnaryOperator>(stripped);
+                        uo && uo->getOpcode() == UO_Deref) {
+                        out.insert(uo);
+                    }
+                }
+            }
+            return RecursiveASTVisitor<TypeidExemptDerefCollector>::TraverseCXXTypeidExpr(te);
+        }
+    };
+
     void analyze_function(const FunctionDecl* fn) {
         if (!fn || !fn->hasBody() || fn->isDependentContext()) return;
         if (!in_scope(fn->getLocation())) return;
@@ -5260,9 +5370,12 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         }
         llvm::SaveAndRestore<const CXXRecordDecl*> this_rec_guard(current_this_rec, this_rec);
 
-        // 1. Collect unevaluated sub-statements (sizeof, decltype, noexcept, requires, typeid).
+        // 1. Collect unevaluated sub-statements (sizeof, decltype, noexcept, requires, typeid)
+        // and polymorphic `typeid(*p)` indirections (null-safe; throws std::bad_typeid).
         llvm::DenseSet<const Stmt*> unevaluated_stmts;
         UnevaluatedStmtCollector(context, unevaluated_stmts).TraverseStmt(fn->getBody());
+        llvm::SmallPtrSet<const UnaryOperator*, 4> typeid_exempt_derefs;
+        TypeidExemptDerefCollector(typeid_exempt_derefs).TraverseStmt(fn->getBody());
 
         // 2. Build entry state from parameter contracts and caller-supplied parameter aliasing.
         FlowState entry_state;
@@ -5448,7 +5561,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 }
                 PreMoveStatusMap init_pre_move;
                 StmtFlow init_flow(*this, fn, entry_state, /*diagnose=*/true, empty_cfg, init_expr,
-                                   init_pre_move);
+                                   init_pre_move, &typeid_exempt_derefs);
                 init_flow.TraverseStmt(const_cast<Expr*>(init_expr));
                 if (const FieldDecl* fd = init->getMember();
                     fd && is_trackable_ptr_type(fd->getType())) {
@@ -5739,7 +5852,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     const Stmt* s = cs->getStmt();
                     if (!s || unevaluated_stmts.count(s) != 0) continue;
                     StmtFlow flow(*this, fn, state, /*diagnose=*/false, cfg_stmts, s,
-                                  block_pre_move);
+                                  block_pre_move, &typeid_exempt_derefs);
                     flow.TraverseStmt(const_cast<Stmt*>(s));
                     capture_cond_arm_result(s, state, block_pre_move);
                 } else {
@@ -5793,7 +5906,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     const Stmt* s = cs->getStmt();
                     if (!s || unevaluated_stmts.count(s) != 0) continue;
                     StmtFlow flow(*this, fn, state, /*diagnose=*/true, cfg_stmts, s,
-                                  block_pre_move);
+                                  block_pre_move, &typeid_exempt_derefs);
                     flow.TraverseStmt(const_cast<Stmt*>(s));
                     capture_cond_arm_result(s, state, block_pre_move);
                 } else {
@@ -5822,7 +5935,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             break;
                         }
                         StmtFlow flow(*this, fn, exit_state, /*diagnose=*/false, cfg_stmts, s,
-                                      exit_pre_move);
+                                      exit_pre_move, &typeid_exempt_derefs);
                         flow.TraverseStmt(const_cast<Stmt*>(s));
                         capture_cond_arm_result(s, exit_state, exit_pre_move);
                     } else {
@@ -5969,6 +6082,19 @@ public:
         return false;
     }
 
+    // Unwraps array dimensions, returning QualType{} for zero-length ConstantArrayTypes (no
+    // elements are zero-initialized).
+    QualType unwrap_nonzero_array_type(QualType qt) const {
+        while (const ArrayType* at = context.getAsArrayType(qt)) {
+            if (const auto* cat = dyn_cast<ConstantArrayType>(at);
+                cat && cat->getSize().isZero()) {
+                return QualType{};
+            }
+            qt = at->getElementType();
+        }
+        return qt;
+    }
+
     void check_implicit_zero_init_record_fields(SourceLocation loc,
                                                 const std::string& owner_label,
                                                 const RecordDecl* rd,
@@ -5988,13 +6114,16 @@ public:
         for (const FieldDecl* fd : rd->fields()) {
             if (!fd || fd->hasInClassInitializer()) continue;
             const QualType fty = fd->getType();
-            if (is_trackable_ptr_type(fty) && is_decl_annotated_nonnull(fd, fty)) {
-                report(SourceRange(loc, loc),
-                       "definite null pointer implicit zero-initialization of SAFECPP_NONNULL "
-                       "field '" +
-                           fd->getNameAsString() + "' in " + owner_label);
-            } else if (const auto* sub_rd = fty->getAsRecordDecl()) {
-                check_implicit_zero_init_record_fields(loc, owner_label, sub_rd, depth + 1);
+            const QualType elem_ty = unwrap_nonzero_array_type(fty);
+            if (!elem_ty.isNull()) {
+                if (is_trackable_ptr_type(elem_ty) && is_decl_annotated_nonnull(fd, fty)) {
+                    report(SourceRange(loc, loc),
+                           "definite null pointer implicit zero-initialization of SAFECPP_NONNULL "
+                           "field '" +
+                               fd->getNameAsString() + "' in " + owner_label);
+                } else if (const auto* sub_rd = elem_ty->getAsRecordDecl()) {
+                    check_implicit_zero_init_record_fields(loc, owner_label, sub_rd, depth + 1);
+                }
             }
             if (rd->isUnion()) break;
         }
@@ -6002,9 +6131,10 @@ public:
 
     void check_implicit_zero_init_record(const VarDecl* v) {
         if (!v || !v->hasGlobalStorage() ||
-            v->isThisDeclarationADefinition() == VarDecl::DeclarationOnly ||
-            !v->getType()->isRecordType())
+            v->isThisDeclarationADefinition() == VarDecl::DeclarationOnly)
             return;
+        const QualType elem_ty = unwrap_nonzero_array_type(v->getType());
+        if (elem_ty.isNull() || !elem_ty->isRecordType()) return;
         if (v->hasInit()) {
             const Expr* init = v->getInit()->IgnoreParenImpCasts();
             const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(init);
@@ -6014,7 +6144,7 @@ public:
         }
         check_implicit_zero_init_record_fields(v->getLocation(),
                                                "variable '" + v->getNameAsString() + "'",
-                                               v->getType()->getAsRecordDecl(), 0);
+                                               elem_ty->getAsRecordDecl(), 0);
     }
 
     bool VisitVarDecl(VarDecl* v) {
@@ -6022,16 +6152,18 @@ public:
             v->getType()->isDependentType())
             return true;
         if (!in_scope(v->getLocation())) return true;
+        const QualType elem_ty = unwrap_nonzero_array_type(v->getType());
         if (!v->hasInit()) {
             if (v->hasGlobalStorage() &&
-                v->isThisDeclarationADefinition() != VarDecl::DeclarationOnly) {
-                if (is_trackable_ptr_type(v->getType()) &&
+                v->isThisDeclarationADefinition() != VarDecl::DeclarationOnly &&
+                !elem_ty.isNull()) {
+                if (is_trackable_ptr_type(elem_ty) &&
                     is_decl_annotated_nonnull(v, v->getType())) {
                     report(SourceRange(v->getLocation(), v->getLocation()),
                            "definite null pointer implicit zero-initialization of SAFECPP_NONNULL "
                            "variable '" +
                                v->getNameAsString() + "'");
-                } else if (v->getType()->isRecordType()) {
+                } else if (elem_ty->isRecordType()) {
                     check_implicit_zero_init_record(v);
                 }
             }
@@ -6040,7 +6172,7 @@ public:
         if (v->getInit()->isValueDependent() || v->getInit()->isTypeDependent()) return true;
         if (v->hasGlobalStorage() &&
             v->isThisDeclarationADefinition() != VarDecl::DeclarationOnly &&
-            v->getType()->isRecordType() && !is_zero_init_ctor_expr(v->getInit())) {
+            !elem_ty.isNull() && elem_ty->isRecordType() && !is_zero_init_ctor_expr(v->getInit())) {
             check_implicit_zero_init_record(v);
         }
         FlowState empty_state;

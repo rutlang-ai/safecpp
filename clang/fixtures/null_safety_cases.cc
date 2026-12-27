@@ -9,6 +9,7 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <typeinfo>
 
 struct Node {
     int val = 0;
@@ -3833,4 +3834,116 @@ int ok_unique_eq_nullptr_preserves_pointee_field(std::unique_ptr<AliasSlot>& s) 
     if (s == nullptr || !s->p) return 0;
     if (s == nullptr) return 0;
     return *s->p;
+}
+
+// -----------------------------------------------------------------------------
+// 38. Zero-initialized record arrays & polymorphic typeid(*p) exemption
+// -----------------------------------------------------------------------------
+
+struct ZeroInitArrElem {
+    int* p SAFECPP_NONNULL;
+};
+struct ZeroInitArrOuter {
+    ZeroInitArrElem arr[2];
+};
+struct OkZeroInitArrElem {
+    int x = 1;
+    int* p SAFECPP_NONNULL = &x;
+};
+
+ZeroInitArrElem g_zero_init_arr[1];  // expected-warning {{[null] definite null pointer implicit zero-initialization of SAFECPP_NONNULL field 'p' in variable 'g_zero_init_arr'}}
+ZeroInitArrElem g_zero_init_grid[2][2];  // expected-warning {{[null] definite null pointer implicit zero-initialization of SAFECPP_NONNULL field 'p' in variable 'g_zero_init_grid'}}
+ZeroInitArrOuter g_zero_init_outer;  // expected-warning {{[null] definite null pointer implicit zero-initialization of SAFECPP_NONNULL field 'p' in variable 'g_zero_init_outer'}}
+OkZeroInitArrElem ok_g_zero_init_arr[2];
+
+void bad_static_record_array_zero_init() {
+    static ZeroInitArrElem values[1];  // expected-warning {{[null] definite null pointer implicit zero-initialization of SAFECPP_NONNULL field 'p' in variable 'values'}}
+    (void)values;
+}
+
+void bad_local_record_array_value_init(int& x) {
+    ZeroInitArrElem values[1]{};  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p'}}
+    ZeroInitArrElem partial[2] = {ZeroInitArrElem{&x}};  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p'}}
+    (void)values;
+    (void)partial;
+}
+
+void bad_new_record_array_value_init() {
+    ZeroInitArrElem* a = new ZeroInitArrElem[2]{};  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p'}}
+    delete[] a;
+}
+
+void ok_local_record_array_with_default_init() {
+    OkZeroInitArrElem values[2]{};
+    (void)values;
+}
+
+struct PolyTypeidBase {
+    virtual ~PolyTypeidBase() = default;
+    int value = 0;
+};
+struct PolyTypeidHolder {
+    PolyTypeidBase* base = nullptr;
+};
+extern PolyTypeidBase* clear_and_return_poly_base();
+
+void ok_polymorphic_typeid_deref_unchecked(PolyTypeidBase* p) {
+    try {
+        (void)typeid(*p);
+    } catch (const std::bad_typeid&) {
+    }
+}
+
+void ok_polymorphic_typeid_deref_nullptr() {
+    PolyTypeidBase* p = nullptr;
+    try {
+        (void)typeid(*p);
+    } catch (const std::bad_typeid&) {
+    }
+}
+
+void ok_non_polymorphic_typeid_unevaluated() {
+    int* p = nullptr;
+    (void)typeid(*p);
+}
+
+void bad_polymorphic_typeid_nested_double_deref(PolyTypeidBase** pp) {
+    try {
+        (void)typeid(**pp);  // expected-warning {{[null] dereference of unchecked pointer 'pp'}}
+    } catch (const std::bad_typeid&) {
+    }
+}
+
+void bad_polymorphic_typeid_nested_member_deref(PolyTypeidHolder* s) {
+    try {
+        (void)typeid(*s->base);  // expected-warning {{[null] member access of unchecked pointer 's'}}
+    } catch (const std::bad_typeid&) {
+    }
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wpotentially-evaluated-expression"
+void bad_polymorphic_typeid_smart_ptr_deref(std::unique_ptr<PolyTypeidBase>& up) {
+    try {
+        (void)typeid(*up);  // expected-warning {{[null] smart pointer dereference of unchecked pointer 'up'}}
+    } catch (const std::bad_typeid&) {
+    }
+}
+
+int bad_polymorphic_typeid_side_effect_invalidates_global() {
+    if (!g_default_arg_ptr) return 0;
+    try {
+        (void)typeid(*clear_and_return_poly_base());
+    } catch (const std::bad_typeid&) {
+    }
+    return *g_default_arg_ptr;  // expected-warning {{[null] dereference of pointer 'g_default_arg_ptr' that may be null on at least one path}}
+}
+#pragma clang diagnostic pop
+
+int bad_polymorphic_typeid_does_not_prove_nonnull(PolyTypeidBase* p) {
+    try {
+        (void)typeid(*p);
+    } catch (const std::bad_typeid&) {
+    }
+    return p->value;  // expected-warning {{[null] member access of unchecked pointer 'p'}}
 }

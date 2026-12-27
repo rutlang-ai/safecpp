@@ -375,14 +375,34 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         return false;
     }
 
+    static bool is_function_return_nonnull(const FunctionDecl* fn) {
+        if (!fn) return false;
+        llvm::SmallPtrSet<const FunctionDecl*, 8> visited;
+        llvm::SmallVector<const FunctionDecl*, 8> stack;
+        stack.push_back(fn);
+        while (!stack.empty()) {
+            const FunctionDecl* cur = stack.pop_back_val();
+            if (!cur || !visited.insert(cur->getCanonicalDecl()).second) continue;
+            if (decl_has_annot_any_redecl(cur, "safecpp.nonnull") ||
+                decl_has_annot_any_redecl(cur, "safecpp.nul_terminated") ||
+                type_has_nonnull_qualifier(cur->getReturnType())) {
+                return true;
+            }
+            for (const auto* redecl : cur->redecls()) {
+                if (redecl->hasAttr<ReturnsNonNullAttr>()) return true;
+            }
+            if (const auto* md = dyn_cast<CXXMethodDecl>(cur)) {
+                for (const CXXMethodDecl* over : md->overridden_methods()) {
+                    if (over) stack.push_back(over);
+                }
+            }
+        }
+        return false;
+    }
+
     static bool is_trusted_nonnull_callee(const CallExpr* call, const FunctionDecl* fn) {
         if (!fn) return false;
-        if (decl_has_annot_any_redecl(fn, "safecpp.nonnull") ||
-            decl_has_annot_any_redecl(fn, "safecpp.nul_terminated") ||
-            fn->hasAttr<ReturnsNonNullAttr>() ||
-            type_has_nonnull_qualifier(fn->getReturnType())) {
-            return true;
-        }
+        if (is_function_return_nonnull(fn)) return true;
         if (const auto* md = dyn_cast<CXXMethodDecl>(fn)) {
             const CXXRecordDecl* rec = md->getParent();
             if (rec && rec->getIdentifier() && md->getIdentifier()) {
@@ -954,6 +974,25 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
         }
         return false;
+    }
+
+    static bool overrides_permit_nonnull_param(const FunctionDecl* fn, unsigned param_idx) {
+        const auto* md = dyn_cast_or_null<CXXMethodDecl>(fn);
+        if (!md) return true;
+        llvm::SmallPtrSet<const CXXMethodDecl*, 8> visited;
+        llvm::SmallVector<const CXXMethodDecl*, 8> stack;
+        for (const CXXMethodDecl* over : md->overridden_methods()) {
+            if (over) stack.push_back(over);
+        }
+        while (!stack.empty()) {
+            const CXXMethodDecl* cur = stack.pop_back_val();
+            if (!cur || !visited.insert(cur->getCanonicalDecl()).second) continue;
+            if (!is_function_param_nonnull(cur, param_idx)) return false;
+            for (const CXXMethodDecl* next : cur->overridden_methods()) {
+                if (next) stack.push_back(next);
+            }
+        }
+        return true;
     }
 
     // Standard C library functions where passing a null pointer is UB.
@@ -6446,78 +6485,134 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             record_capture_escape(fd->getType(), elem);
         }
 
-        void process_semantic_init_list(const InitListExpr* ile, const InitListExpr* sem) {
-            if (!ile || !sem) return;
-            if (sem->getType()->isArrayType()) {
+        void process_aggregate_inits(const Expr* origin,
+                                     QualType agg_ty,
+                                     const Expr* const* inits,
+                                     unsigned num_inits,
+                                     const Expr* array_filler,
+                                     const FieldDecl* union_field,
+                                     bool is_paren_init) {
+            if (!origin) return;
+            auto validate_default_init_nonnull = [&](const FieldDecl* fd,
+                                                     const CXXDefaultInitExpr* die) {
+                if (!diagnose || !fd || !die) return;
+                if (!is_trackable_ptr_type(fd->getType()) ||
+                    !is_decl_annotated_nonnull(fd, fd->getType())) {
+                    return;
+                }
+                if (state.pre_expr_status.count(die) == 0 &&
+                    pre_move_ctor_status.count(die) == 0) {
+                    return;
+                }
+                const SourceLocation used = die->getUsedLocation();
+                const SourceRange range =
+                    used.isValid() ? SourceRange(used, used) : origin->getSourceRange();
+                owner.check_nonnull_expr(die, range, state,
+                                         "initialization of SAFECPP_NONNULL field '" +
+                                             fd->getNameAsString() + "'",
+                                         &pre_move_ctor_status);
+            };
+            if (agg_ty->isArrayType()) {
                 if (!diagnose) return;
-                const QualType elem_ty = owner.unwrap_nonzero_array_type(sem->getType());
+                const QualType elem_ty = owner.unwrap_nonzero_array_type(agg_ty);
                 if (elem_ty.isNull() || !elem_ty->isRecordType()) return;
-                const Expr* filler = sem->getArrayFiller();
-                if (filler) {
-                    const Expr* fstrip = strip_trivial_wrappers(filler);
+                if (array_filler) {
+                    const Expr* fstrip = strip_trivial_wrappers(array_filler);
                     if (const auto* f_ile = dyn_cast<InitListExpr>(fstrip)) {
                         const InitListExpr* f_sem =
                             f_ile->getSemanticForm() ? f_ile->getSemanticForm() : f_ile;
-                        process_semantic_init_list(ile, f_sem);
+                        process_aggregate_inits(origin, f_sem->getType(), f_sem->getInits(),
+                                                f_sem->getNumInits(), f_sem->getArrayFiller(),
+                                                f_sem->getInitializedFieldInUnion(),
+                                                /*is_paren_init=*/false);
                         return;
                     }
+#if LLVM_VERSION_MAJOR >= 16
+                    if (const auto* f_pl = dyn_cast<CXXParenListInitExpr>(fstrip)) {
+                        const auto f_inits = f_pl->getInitExprs();
+                        process_aggregate_inits(origin, f_pl->getType(), f_inits.data(),
+                                                static_cast<unsigned>(f_inits.size()),
+                                                f_pl->getArrayFiller(),
+                                                f_pl->getInitializedFieldInUnion(),
+                                                /*is_paren_init=*/true);
+                        return;
+                    }
+#endif
                     if (isa<ImplicitValueInitExpr>(fstrip) ||
                         owner.is_zero_init_ctor_expr(fstrip)) {
                         const RecordDecl* erd = elem_ty->getAsRecordDecl();
                         const std::string rec_name = (erd && erd->getIdentifier())
                                                          ? erd->getNameAsString()
                                                          : "array element";
-                        const SourceLocation loc = ile->getBeginLoc().isValid()
-                                                       ? ile->getBeginLoc()
-                                                       : sem->getBeginLoc();
                         owner.check_implicit_zero_init_record_fields(
-                            loc, "value-initialized '" + rec_name + "'", erd, /*depth=*/0);
+                            origin->getBeginLoc(), "value-initialized '" + rec_name + "'", erd,
+                            /*depth=*/0);
                         return;
                     }
                 }
-                for (unsigned i = 0; i < sem->getNumInits(); ++i) {
-                    const Expr* elem = sem->getInit(i);
+                for (unsigned i = 0; i < num_inits; ++i) {
+                    const Expr* elem = inits[i];
                     if (!elem) continue;
                     const Expr* estrip = strip_trivial_wrappers(elem);
                     if (const auto* e_ile = dyn_cast<InitListExpr>(estrip)) {
                         const InitListExpr* e_sem =
                             e_ile->getSemanticForm() ? e_ile->getSemanticForm() : e_ile;
-                        process_semantic_init_list(ile, e_sem);
-                    } else if (isa<ImplicitValueInitExpr>(estrip)) {
+                        process_aggregate_inits(origin, e_sem->getType(), e_sem->getInits(),
+                                                e_sem->getNumInits(), e_sem->getArrayFiller(),
+                                                e_sem->getInitializedFieldInUnion(),
+                                                /*is_paren_init=*/false);
+                    }
+#if LLVM_VERSION_MAJOR >= 16
+                    else if (const auto* e_pl = dyn_cast<CXXParenListInitExpr>(estrip)) {
+                        const auto e_inits = e_pl->getInitExprs();
+                        process_aggregate_inits(origin, e_pl->getType(), e_inits.data(),
+                                                static_cast<unsigned>(e_inits.size()),
+                                                e_pl->getArrayFiller(),
+                                                e_pl->getInitializedFieldInUnion(),
+                                                /*is_paren_init=*/true);
+                    }
+#endif
+                    else if (isa<ImplicitValueInitExpr>(estrip)) {
                         const RecordDecl* erd = elem_ty->getAsRecordDecl();
                         const std::string rec_name = (erd && erd->getIdentifier())
                                                          ? erd->getNameAsString()
                                                          : "array element";
-                        const SourceLocation loc = ile->getBeginLoc().isValid()
-                                                       ? ile->getBeginLoc()
-                                                       : sem->getBeginLoc();
                         owner.check_implicit_zero_init_record_fields(
-                            loc, "value-initialized '" + rec_name + "'", erd, /*depth=*/0);
+                            origin->getBeginLoc(), "value-initialized '" + rec_name + "'", erd,
+                            /*depth=*/0);
                         break;
                     }
                 }
                 return;
             }
-            const RecordDecl* rd = sem->getType()->getAsRecordDecl();
+            const RecordDecl* rd = agg_ty->getAsRecordDecl();
             if (!rd) return;
             if (rd->isUnion()) {
-                const FieldDecl* active = sem->getInitializedFieldInUnion();
+                const FieldDecl* active = union_field;
+                if (!active && is_paren_init && num_inits > 0) {
+                    for (const FieldDecl* fd : rd->fields()) {
+                        if (!fd->isUnnamedBitField()) {
+                            active = fd;
+                            break;
+                        }
+                    }
+                }
                 if (!active) return;
-                const Expr* init_expr = sem->getNumInits() > 0 ? sem->getInit(0) : nullptr;
+                const Expr* init_expr = num_inits > 0 ? inits[0] : nullptr;
                 if (const auto* die = dyn_cast_or_null<CXXDefaultInitExpr>(init_expr)) {
                     TraverseCXXDefaultInitExpr(const_cast<CXXDefaultInitExpr*>(die));
+                    validate_default_init_nonnull(active, die);
                     return;
                 }
                 if (init_expr) record_init_field_escape(active, init_expr);
                 if (!diagnose) return;
                 const QualType fty = active->getType();
                 if (!is_trackable_ptr_type(fty) || !is_decl_annotated_nonnull(active, fty)) return;
-                const SourceRange fallback =
-                    ile->getSourceRange().isValid() ? ile->getSourceRange() : sem->getSourceRange();
+                const SourceRange fallback = origin->getSourceRange();
                 if (init_expr) {
-                    const SourceRange range = init_expr->getSourceRange().isValid()
-                                                  ? init_expr->getSourceRange()
-                                                  : fallback;
+                    const SourceRange range =
+                        init_expr->getSourceRange().isValid() ? init_expr->getSourceRange()
+                                                              : fallback;
                     owner.check_nonnull_expr(init_expr, range, state,
                                              "initialization of SAFECPP_NONNULL field '" +
                                                  active->getNameAsString() + "'",
@@ -6532,30 +6627,54 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
             unsigned idx = 0;
             if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
-                idx = cxx_rd->getNumBases();
+                for (const CXXBaseSpecifier& base : cxx_rd->bases()) {
+                    const unsigned bi = idx++;
+                    if (!diagnose || !is_paren_init) continue;
+                    const RecordDecl* brd = base.getType()->getAsRecordDecl();
+                    if (!brd) continue;
+                    const bool is_zero =
+                        bi >= num_inits || !inits[bi] ||
+                        isa<ImplicitValueInitExpr>(strip_trivial_wrappers(inits[bi])) ||
+                        owner.is_zero_init_ctor_expr(strip_trivial_wrappers(inits[bi]));
+                    if (is_zero) {
+                        const std::string base_name =
+                            brd->getIdentifier() ? brd->getNameAsString() : "base";
+                        owner.check_implicit_zero_init_record_fields(
+                            origin->getBeginLoc(), "value-initialized '" + base_name + "'", brd,
+                            /*depth=*/0);
+                    }
+                }
             }
             for (const FieldDecl* fd : rd->fields()) {
                 if (fd->isUnnamedBitField()) continue;
-                if (idx >= sem->getNumInits()) break;
-                const Expr* elem = sem->getInit(idx++);
+                if (idx >= num_inits) {
+                    if (is_paren_init && diagnose) {
+                        const QualType fty = fd->getType();
+                        if (is_trackable_ptr_type(fty) && is_decl_annotated_nonnull(fd, fty)) {
+                            owner.report(origin->getSourceRange(),
+                                         "definite null pointer initialization of "
+                                         "SAFECPP_NONNULL field '" +
+                                             fd->getNameAsString() + "' of pointer expression");
+                        } else if (!fty->isReferenceType()) {
+                            const QualType elem_ty = owner.unwrap_nonzero_array_type(fty);
+                            if (!elem_ty.isNull() && elem_ty->isRecordType()) {
+                                const RecordDecl* erd = elem_ty->getAsRecordDecl();
+                                const std::string rec_name = (erd && erd->getIdentifier())
+                                                                 ? erd->getNameAsString()
+                                                                 : "object";
+                                owner.check_implicit_zero_init_record_fields(
+                                    origin->getBeginLoc(), "value-initialized '" + rec_name + "'",
+                                    erd, /*depth=*/0);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                const Expr* elem = inits[idx++];
                 if (!elem) continue;
                 if (const auto* die = dyn_cast<CXXDefaultInitExpr>(elem)) {
                     TraverseCXXDefaultInitExpr(const_cast<CXXDefaultInitExpr*>(die));
-                    if (diagnose && is_trackable_ptr_type(fd->getType()) &&
-                        is_decl_annotated_nonnull(fd, fd->getType()) &&
-                        (state.pre_expr_status.count(die) != 0 ||
-                         pre_move_ctor_status.count(die) != 0)) {
-                        const SourceLocation used = die->getUsedLocation();
-                        const SourceRange range =
-                            used.isValid()
-                                ? SourceRange(used, used)
-                                : (ile->getSourceRange().isValid() ? ile->getSourceRange()
-                                                                   : sem->getSourceRange());
-                        owner.check_nonnull_expr(die, range, state,
-                                                 "initialization of SAFECPP_NONNULL field '" +
-                                                     fd->getNameAsString() + "'",
-                                                 &pre_move_ctor_status);
-                    }
+                    validate_default_init_nonnull(fd, die);
                     continue;
                 }
                 const QualType fty = fd->getType();
@@ -6566,30 +6685,36 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 record_init_field_escape(fd, elem);
 
                 if (!diagnose) continue;
-                if (isa<ImplicitValueInitExpr>(strip_trivial_wrappers(elem))) {
+                const Expr* estrip = strip_trivial_wrappers(elem);
+                if (isa<ImplicitValueInitExpr>(estrip) ||
+                    (is_paren_init && owner.is_zero_init_ctor_expr(estrip))) {
                     const QualType elem_ty = owner.unwrap_nonzero_array_type(fty);
                     if (!elem_ty.isNull() && elem_ty->isRecordType()) {
                         const RecordDecl* erd = elem_ty->getAsRecordDecl();
                         const std::string rec_name =
                             (erd && erd->getIdentifier()) ? erd->getNameAsString() : "object";
-                        const SourceLocation loc =
-                            ile->getBeginLoc().isValid() ? ile->getBeginLoc() : sem->getBeginLoc();
                         owner.check_implicit_zero_init_record_fields(
-                            loc, "value-initialized '" + rec_name + "'", erd, /*depth=*/0);
+                            origin->getBeginLoc(), "value-initialized '" + rec_name + "'", erd,
+                            /*depth=*/0);
                     }
                 }
                 if (!is_trackable_ptr_type(fty)) continue;
                 if (!is_decl_annotated_nonnull(fd, fty)) continue;
-                const SourceRange range = elem->getSourceRange().isValid()
-                                              ? elem->getSourceRange()
-                                              : (ile->getSourceRange().isValid()
-                                                     ? ile->getSourceRange()
-                                                     : sem->getSourceRange());
+                const SourceRange range =
+                    elem->getSourceRange().isValid() ? elem->getSourceRange()
+                                                     : origin->getSourceRange();
                 owner.check_nonnull_expr(elem, range, state,
                                          "initialization of SAFECPP_NONNULL field '" +
                                              fd->getNameAsString() + "'",
                                          &pre_move_ctor_status);
             }
+        }
+
+        void process_semantic_init_list(const InitListExpr* ile, const InitListExpr* sem) {
+            if (!ile || !sem) return;
+            process_aggregate_inits(ile, sem->getType(), sem->getInits(), sem->getNumInits(),
+                                    sem->getArrayFiller(), sem->getInitializedFieldInUnion(),
+                                    /*is_paren_init=*/false);
         }
 
         bool VisitInitListExpr(InitListExpr* ile) {
@@ -6601,6 +6726,17 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             process_semantic_init_list(ile, sem);
             return true;
         }
+
+#if LLVM_VERSION_MAJOR >= 16
+        bool VisitCXXParenListInitExpr(CXXParenListInitExpr* plie) {
+            if (!plie) return true;
+            const auto inits = plie->getInitExprs();
+            process_aggregate_inits(plie, plie->getType(), inits.data(),
+                                    static_cast<unsigned>(inits.size()), plie->getArrayFiller(),
+                                    plie->getInitializedFieldInUnion(), /*is_paren_init=*/true);
+            return true;
+        }
+#endif
 
         bool VisitCXXOperatorCallExpr(CXXOperatorCallExpr* op) {
             if (!op) return true;
@@ -6858,12 +6994,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             if (!ret || !diagnose || !enclosing_fn) return true;
             const Expr* val = ret->getRetValue();
             if (!val) return true;
-            const bool returns_nonnull =
-                decl_has_annot_any_redecl(enclosing_fn, "safecpp.nonnull") ||
-                decl_has_annot_any_redecl(enclosing_fn, "safecpp.nul_terminated") ||
-                enclosing_fn->hasAttr<ReturnsNonNullAttr>() ||
-                type_has_nonnull_qualifier(enclosing_fn->getReturnType());
-            if (returns_nonnull) {
+            if (is_function_return_nonnull(enclosing_fn)) {
                 owner.check_nonnull_expr(val, ret->getSourceRange(), state,
                                          "return from non-null function '" +
                                              enclosing_fn->getNameAsString() + "'",
@@ -7320,7 +7451,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             if (is_trackable_ptr_type(pt)) {
                 PointerKey key;
                 key.root = param;
-                if (is_function_param_nonnull(fn, i)) {
+                if (is_function_param_nonnull(fn, i) && overrides_permit_nonnull_param(fn, i)) {
                     entry_state.proven_nonnull.insert(key);
                 } else if (is_decl_annotated_nullable(param, pt)) {
                     entry_state.may_be_null.insert(key);

@@ -5421,3 +5421,139 @@ void bad_default_init_designated_nonnull(int& x) {
     (void)s;
 }
 #endif
+
+// -----------------------------------------------------------------------------
+// 51. C++20 parenthesized aggregate non-null validation & virtual overrides
+// -----------------------------------------------------------------------------
+
+#if __cplusplus >= 202002L
+struct ParenAggNN {
+    int* p SAFECPP_NONNULL;
+};
+struct ParenAggTwoNN {
+    int n;
+    int* p SAFECPP_NONNULL;
+};
+struct ParenAggOrderNN {
+    int* p SAFECPP_NONNULL;
+    int n;
+};
+struct ParenAggBaseNN {
+    int* bp SAFECPP_NONNULL;
+};
+struct ParenAggDerivedNN : ParenAggBaseNN {
+    int n;
+};
+union ParenAggUnionNN {
+    int* p SAFECPP_NONNULL;
+    int n;
+};
+
+ParenAggNN bad_paren_agg_return_null() {
+    return ParenAggNN(nullptr);  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p'}}
+}
+
+ParenAggNN bad_paren_agg_unchecked(int* p) {
+    return ParenAggNN(p);  // expected-warning {{[null] initialization of SAFECPP_NONNULL field 'p' of unchecked pointer 'p'}}
+}
+
+ParenAggNN ok_paren_agg_valid(int& x) {
+    return ParenAggNN(&x);
+}
+
+void bad_paren_agg_later_side_effect_nonnull(int& x) {
+    int* p = nullptr;
+    ParenAggOrderNN s(p, (p = &x, 0));  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p'}}
+    (void)s;
+}
+
+void ok_paren_agg_later_side_effect_reverse_nonnull(int& x) {
+    int* p = &x;
+    ParenAggOrderNN s(p, (p = nullptr, 0));
+    (void)s;
+}
+
+void bad_paren_agg_omitted_trailing_nonnull() {
+    ParenAggTwoNN s(1);  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p'}}
+    (void)s;
+}
+
+void bad_paren_agg_array_filler_nonnull(int& x) {
+    ParenAggNN arr[2](ParenAggNN{&x});  // expected-warning {{[null] definite null pointer implicit zero-initialization of SAFECPP_NONNULL field 'p' in value-initialized 'ParenAggNN'}}
+    (void)arr;
+}
+
+void bad_paren_agg_base_zero_init_nonnull() {
+    ParenAggDerivedNN d(ParenAggBaseNN(), 1);  // expected-warning {{[null] definite null pointer implicit zero-initialization of SAFECPP_NONNULL field 'bp' in value-initialized 'ParenAggBaseNN'}}
+    (void)d;
+}
+
+void bad_paren_agg_base_null_nonnull() {
+    ParenAggDerivedNN d(ParenAggBaseNN(nullptr), 1);  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'bp'}}
+    (void)d;
+}
+
+void bad_paren_agg_union_null() {
+    ParenAggUnionNN u(nullptr);  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p'}}
+    (void)u;
+}
+#endif
+
+struct VirtRetBaseNN {
+    SAFECPP_NONNULL virtual int* get() = 0;
+    virtual ~VirtRetBaseNN() = default;
+};
+struct VirtRetMid : VirtRetBaseNN {
+    int* get() override {
+        return nullptr;  // expected-warning {{[null] definite null pointer return from non-null function 'get'}}
+    }
+};
+struct VirtRetGrandChild : VirtRetMid {
+    int* get() override {
+        return nullptr;  // expected-warning {{[null] definite null pointer return from non-null function 'get'}}
+    }
+};
+struct VirtRetOk : VirtRetBaseNN {
+    int x = 1;
+    int* get() override {
+        return &x;
+    }
+};
+
+struct VirtRetBaseOther {
+    virtual int* get2() = 0;
+    virtual ~VirtRetBaseOther() = default;
+};
+struct VirtRetBaseNN2 {
+    SAFECPP_NONNULL virtual int* get2() = 0;
+    virtual ~VirtRetBaseNN2() = default;
+};
+struct VirtRetMultiBad : VirtRetBaseOther, VirtRetBaseNN2 {
+    int* get2() override {
+        return nullptr;  // expected-warning {{[null] definite null pointer return from non-null function 'get2'}}
+    }
+};
+
+int ok_virt_ret_inherited_trusted(VirtRetMid& m) {
+    return *m.get();
+}
+
+struct VirtParamBaseUnann {
+    virtual int read(int* p) = 0;
+    virtual ~VirtParamBaseUnann() = default;
+};
+struct VirtParamDerivedStrengthened : VirtParamBaseUnann {
+    int read(int* p SAFECPP_NONNULL) override {
+        return *p;  // expected-warning {{[null] dereference of unchecked pointer 'p'}}
+    }
+};
+
+struct VirtParamBaseNN {
+    virtual int read(int* p SAFECPP_NONNULL) = 0;
+    virtual ~VirtParamBaseNN() = default;
+};
+struct VirtParamDerivedOk : VirtParamBaseNN {
+    int read(int* p SAFECPP_NONNULL) override {
+        return *p;
+    }
+};

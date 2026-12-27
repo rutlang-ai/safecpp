@@ -2730,3 +2730,70 @@ int ok_agg_init_move_unique_transfers_nonnull() {
     AggUniquePtr s{std::move(u)};
     return *s.u;
 }
+
+// -----------------------------------------------------------------------------
+// 29. Callback-invoking safecpp wrapper methods & std stream global checks
+// -----------------------------------------------------------------------------
+
+int* g_try_apply_ptr = nullptr;
+void clear_try_apply_global(safecpp::non_null<int*>) { g_try_apply_ptr = nullptr; }
+void clear_saved_on_try_apply(safecpp::non_null<int*>) { clear_saved(); }
+
+int bad_nullable_try_apply_invalidates_global(safecpp::nullable_ptr<int*> n) {
+    if (!g_try_apply_ptr) return 0;
+    (void)n.try_apply(clear_try_apply_global);
+    return *g_try_apply_ptr;  // expected-warning {{[null] dereference of pointer 'g_try_apply_ptr' that may be null on at least one path}}
+}
+
+int bad_nullable_try_apply_invalidates_escaped(safecpp::nullable_ptr<int*> n) {
+    int x = 1;
+    int* p = &x;
+    save_ptr(&p);
+    if (!p) return 0;
+    (void)n.try_apply(clear_saved_on_try_apply);
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int ok_safecpp_wrappers_preserve_escaped_and_global(safecpp::nullable_ptr<int*> n,
+                                                    safecpp::non_null<int*> nn) {
+    int x = 1;
+    int* p = &x;
+    save_ptr(&p);
+    if (!p || !g_try_apply_ptr) return 0;
+    (void)n.has_value();
+    (void)n.is_null();
+    (void)n.try_get();
+    (void)nn.get();
+    (void)*nn;
+    return *p + *g_try_apply_ptr;
+}
+
+namespace fake_stdio {
+int* stdout = nullptr;
+struct FakeStream {
+    int* p;
+};
+FakeStream* stderr = nullptr;
+}  // namespace fake_stdio
+
+int bad_fake_namespace_stdout_unchecked() {
+    return *fake_stdio::stdout;  // expected-warning {{[null] dereference of unchecked pointer 'stdout'}}
+}
+
+int ok_fake_namespace_stdout_guarded() {
+    if (!fake_stdio::stdout) return 0;
+    return *fake_stdio::stdout;
+}
+
+int bad_fake_namespace_stderr_unchecked() {
+    return *fake_stdio::stderr->p;  // expected-warning {{[null] member access of unchecked pointer 'stderr'}} expected-warning {{[null] dereference of unchecked pointer 'stderr.p'}}
+}
+
+int bad_real_stdout_reassigned_null() {
+    stdout = nullptr;
+    return std::fprintf(stdout, "x");  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'fprintf'}}
+}
+
+void ok_real_stdout_still_nonnull() {
+    std::fprintf(stdout, "ok\n");
+}

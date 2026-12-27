@@ -257,12 +257,19 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         return false;
     }
 
-    static bool is_std_stream_global(const ValueDecl* vd) {
+    bool is_std_stream_global(const ValueDecl* vd) const {
         const auto* var = dyn_cast_or_null<VarDecl>(vd);
-        if (!var || !var->getIdentifier()) return false;
+        if (!var || !var->getIdentifier() || !var->hasGlobalStorage()) return false;
         const llvm::StringRef name = var->getName();
-        return (name == "stdin" || name == "stdout" || name == "stderr") &&
-               var->hasGlobalStorage();
+        if (name != "stdin" && name != "stdout" && name != "stderr") return false;
+        const auto* canon = cast<VarDecl>(var->getCanonicalDecl());
+        if (!canon->getDeclContext()->getRedeclContext()->isTranslationUnit()) return false;
+        if (!context.getSourceManager().isInSystemHeader(canon->getLocation()) &&
+            !canon->isExternC()) {
+            return false;
+        }
+        const QualType ty = canon->getType();
+        return ty->isPointerType() && ty->getPointeeType()->isRecordType();
     }
 
     static bool is_known_nullable_callee(const FunctionDecl* fn, std::string& label) {
@@ -1204,7 +1211,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         const bool is_escaped = state.escaped_keys.count(written) != 0;
         const bool is_mut_global =
             written.root && written.root->hasGlobalStorage() &&
-            !written.root->getType().isConstQualified() && !is_std_stream_global(written.root);
+            !written.root->getType().isConstQualified() &&
+            !(written.fields.empty() && is_std_stream_global(written.root));
         if (state.multi_ref_aliases.empty() && state.unknown_ref_vars.empty() && !is_escaped &&
             !is_mut_global) {
             return;
@@ -1358,11 +1366,13 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         }
     }
 
-    static void invalidate_mutable_globals(FlowState& state) {
+    void invalidate_mutable_globals(FlowState& state) const {
         std::vector<PointerKey> to_clear_nn;
         std::vector<PointerKey> to_clear_null;
         for (const PointerKey& k : state.proven_nonnull) {
-            if (!k.root || !k.root->hasGlobalStorage() || is_std_stream_global(k.root)) continue;
+            if (!k.root || !k.root->hasGlobalStorage() ||
+                (k.fields.empty() && is_std_stream_global(k.root)))
+                continue;
             const bool is_const = k.root->getType().isConstQualified();
             if (k.fields.empty()) {
                 if (!is_const) to_clear_nn.push_back(k);
@@ -1371,7 +1381,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
         }
         for (const PointerKey& k : state.proven_null) {
-            if (!k.root || !k.root->hasGlobalStorage() || is_std_stream_global(k.root)) continue;
+            if (!k.root || !k.root->hasGlobalStorage() ||
+                (k.fields.empty() && is_std_stream_global(k.root)))
+                continue;
             const bool is_const = k.root->getType().isConstQualified();
             if (k.fields.empty()) {
                 if (!is_const) to_clear_null.push_back(k);
@@ -1458,8 +1470,40 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             const llvm::StringRef rname = rec->getName();
             const auto* ns = dyn_cast_or_null<NamespaceDecl>(rec->getDeclContext());
             if (ns && ns->getName() == "safecpp") {
-                return rname == "non_null" || rname == "nullable_ptr" ||
-                       rname == "c_string_view" || rname == "bounded_cstring_writer";
+                const OverloadedOperatorKind oo = md->getOverloadedOperator();
+                const llvm::StringRef mname =
+                    md->getIdentifier() ? md->getName() : llvm::StringRef();
+                if (rname == "non_null") {
+                    if (oo == OO_Star || oo == OO_Arrow || oo == OO_EqualEqual ||
+                        oo == OO_ExclaimEqual || oo == OO_Equal) {
+                        return true;
+                    }
+                    return mname == "from_ref" || mname == "from_array" ||
+                           mname == "assume_non_null" || mname == "get" || mname == "ref";
+                }
+                if (rname == "nullable_ptr") {
+                    if (oo == OO_Equal) return true;
+                    if (const auto* cd = dyn_cast<CXXConversionDecl>(md);
+                        cd && cd->getConversionType()->isBooleanType()) {
+                        return true;
+                    }
+                    return mname == "is_null" || mname == "has_value" || mname == "reset" ||
+                           mname == "try_get" || mname == "value_or" || mname == "try_unwrap" ||
+                           mname == "unwrap_or_trap";
+                }
+                if (rname == "c_string_view") {
+                    return mname == "empty_view" || mname == "from_literal" ||
+                           mname == "try_from_buffer" || mname == "try_from_buffer_exact" ||
+                           mname == "try_from_array" || mname == "c_str" || mname == "size" ||
+                           mname == "empty" || mname == "equals";
+                }
+                if (rname == "bounded_cstring_writer") {
+                    return mname == "is_valid" || mname == "size" || mname == "capacity" ||
+                           mname == "remaining" || mname == "clear" || mname == "try_push_char" ||
+                           mname == "try_append_chars" || mname == "try_append_bytes" ||
+                           mname == "try_append_cstr" || mname == "c_str" || mname == "view";
+                }
+                return false;
             }
             if (rec->isInStdNamespace()) {
                 const OverloadedOperatorKind oo = md->getOverloadedOperator();
@@ -1786,9 +1830,12 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         // Local, parameter, global, static variable, or member path lookup in FlowState.
         PointerKey key;
         if (extract_pointer_key_raw(expr, state, key)) {
-            if (key.root && is_std_stream_global(key.root)) return NullStatus::ProvenNonNull;
             if (state.proven_nonnull.count(key) != 0) return NullStatus::ProvenNonNull;
             if (state.proven_null.count(key) != 0) return NullStatus::ProvenNull;
+            if (key.root && key.fields.empty() && is_std_stream_global(key.root) &&
+                state.may_be_null.count(key) == 0) {
+                return NullStatus::ProvenNonNull;
+            }
             // Annotated global/static variable (SAFECPP_NONNULL / _Nonnull) is trusted non-null
             // unless explicitly overwritten with null locally.
             if (key.root && key.fields.empty() && key.root->hasGlobalStorage() &&
@@ -2152,6 +2199,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                                 bool mutable_only) const {
             owner.invalidate_descendants_and_aliases(st, obj_key, allow_escaped_fallback,
                                                      mutable_only);
+        }
+
+        void invalidate_mutable_globals(FlowState& st) const {
+            owner.invalidate_mutable_globals(st);
         }
 
         void invalidate_all_escaped(FlowState& st) const { owner.invalidate_all_escaped(st); }

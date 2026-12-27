@@ -1,0 +1,2278 @@
+// Type confusion safety gate (CWE-843 / CWE-704):
+//
+// Part A — Untagged `union` active-member tracking (path-sensitive CFG dataflow):
+//   - Tracks active member state of local, struct-member, anonymous, and pointer-
+//     rooted union objects across CFG paths:
+//       * Uninitialized: local union never written (or explicitly destroyed).
+//       * Active(FieldDecl*): single proven active union member on all paths.
+//       * Unknown: conflicting branches at CFG join, external/parameter/global
+//         union, or union escaped via non-const address-of / reference / call.
+//   - Writing a union field directly (`u.a = ...`), aggregate/designated init
+//     (`{.a = ...}`), value-init (`U u{}` -> first member or in-class init), or
+//     placement new (`new (&u.a) T(...)`) sets active member to `a`.
+//   - Explicit destructor call (`u.a.~T()`) verifies `a` is active and resets to
+//     Uninitialized.
+//   - Reading an inactive member is diagnosed unless it accesses a member of the
+//     standard-layout common initial sequence (C++ [class.mem.general]).
+//
+// Part B — Unsafe downcast & unrelated pointer-cast detection:
+//   - Flags `static_cast<Derived*>(base)`, `static_cast<Derived&>(base)`,
+//     `static_cast<Derived&&>(base)`, C-style `(Derived*)base` / `(Derived&)base`,
+//     and `reinterpret_cast<Derived*>(base)` / `(Derived&)base` unless:
+//       * it uses `dynamic_cast`,
+//       * it is a standard CRTP `static_cast<Derived*>(this)` / `Derived&(*this)`
+//         inside a member function of `Base<Derived>`,
+//       * it is inside a `SAFECPP_CHECKED_DOWNCAST`-annotated helper function, or
+//       * all reaching CFG paths prove a matching type-tag guard:
+//           - `if (base->kind == Kind::Derived)` / `switch (base->kind)` (where
+//             `kind` is annotated `SAFECPP_TYPE_TAG` or is a recognized enum tag
+//             field/getter matching `Derived`),
+//           - `dynamic_cast<Derived*>(base) != nullptr` / `if (auto* d = dynamic_cast<Derived*>(base))`,
+//           - `SAFECPP_TYPE_GUARD(Derived)` predicate check.
+//     (`reinterpret_cast` downcast at a non-zero base offset still warns even
+//     when guarded because `reinterpret_cast` skips base-subobject adjustment.)
+//   - Flags `reinterpret_cast` / C-style bitcast between unrelated non-char,
+//     non-byte, non-void record pointer/reference types, and direct round-trips
+//     `static_cast<Bar*>(static_cast<void*>(foo))`.
+class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
+    ASTContext& context;
+    std::string checkout;
+    std::set<std::pair<unsigned, std::string>> reported;
+    const CXXMethodDecl* current_method = nullptr;
+
+    struct PathKey {
+        // nullptr represents `this` inside a member function.
+        const VarDecl* root = nullptr;
+        // nullptr entry represents a pointer dereference step (`->`).
+        llvm::SmallVector<const FieldDecl*, 4> fields;
+
+        bool operator<(const PathKey& o) const {
+            if (root != o.root) return root < o.root;
+            if (fields.size() != o.fields.size()) return fields.size() < o.fields.size();
+            for (size_t i = 0; i < fields.size(); ++i) {
+                if (fields[i] != o.fields[i]) return fields[i] < o.fields[i];
+            }
+            return false;
+        }
+
+        bool operator==(const PathKey& o) const {
+            return root == o.root && fields == o.fields;
+        }
+
+        bool has_prefix(const PathKey& prefix) const {
+            if (root != prefix.root || fields.size() < prefix.fields.size()) return false;
+            for (size_t i = 0; i < prefix.fields.size(); ++i) {
+                if (fields[i] != prefix.fields[i]) return false;
+            }
+            return true;
+        }
+
+        bool has_deref() const {
+            for (const FieldDecl* f : fields) {
+                if (f == nullptr) return true;
+            }
+            return false;
+        }
+
+        bool is_local_object() const {
+            return root != nullptr && root->hasLocalStorage() && !isa<ParmVarDecl>(root) &&
+                   !root->getType()->isReferenceType() && !has_deref();
+        }
+    };
+
+    struct UnionState {
+        enum class Kind { Uninitialized, Active, Unknown };
+        Kind kind = Kind::Uninitialized;
+        const FieldDecl* active_field = nullptr;
+
+        static UnionState uninitialized() { return {Kind::Uninitialized, nullptr}; }
+        static UnionState active(const FieldDecl* fd) {
+            return {Kind::Active, fd ? fd->getCanonicalDecl() : nullptr};
+        }
+        static UnionState unknown() { return {Kind::Unknown, nullptr}; }
+
+        bool operator==(const UnionState& o) const {
+            return kind == o.kind && active_field == o.active_field;
+        }
+        bool operator!=(const UnionState& o) const { return !(*this == o); }
+    };
+
+    static UnionState join_union(const UnionState& a, const UnionState& b) {
+        if (a == b) return a;
+        return UnionState::unknown();
+    }
+
+    struct FlowState {
+        std::map<PathKey, UnionState> unions;
+        std::set<PathKey> local_union_keys;
+        // MUST-sets (intersected at CFG joins):
+        std::map<PathKey, std::set<const CXXRecordDecl*>> proven_derived;
+        std::map<PathKey, std::set<const EnumConstantDecl*>> proven_tags;
+        std::map<PathKey, std::set<std::string>> proven_guard_names;
+        // MUST-aliases (kept only when identical across all incoming paths):
+        std::map<const VarDecl*, std::pair<PathKey, const CXXRecordDecl*>> dyn_cast_aliases;
+        std::map<const VarDecl*, PathKey> tag_aliases;
+
+        UnionState lookup_union(const PathKey& key, bool is_known_local) const {
+            auto it = unions.find(key);
+            if (it != unions.end()) return it->second;
+            if (is_known_local || local_union_keys.count(key) != 0) {
+                return UnionState::uninitialized();
+            }
+            return UnionState::unknown();
+        }
+
+        void set_union(const PathKey& key, UnionState st) {
+            if (key.is_local_object()) local_union_keys.insert(key);
+            unions[key] = st;
+        }
+
+        void invalidate_union_prefix(const PathKey& prefix) {
+            for (auto& kv : unions) {
+                if (kv.first.has_prefix(prefix)) {
+                    kv.second = UnionState::unknown();
+                }
+            }
+            for (const PathKey& k : local_union_keys) {
+                if (k.has_prefix(prefix)) {
+                    unions[k] = UnionState::unknown();
+                }
+            }
+        }
+
+        void invalidate_all_deref_unions() {
+            for (auto& kv : unions) {
+                if (kv.first.root == nullptr || kv.first.has_deref()) {
+                    kv.second = UnionState::unknown();
+                }
+            }
+        }
+
+        void invalidate_guards_prefix(const PathKey& prefix) {
+            auto erase_matching = [&](auto& map) {
+                for (auto it = map.begin(); it != map.end();) {
+                    if (it->first.has_prefix(prefix) || prefix.has_prefix(it->first)) {
+                        it = map.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            };
+            erase_matching(proven_derived);
+            erase_matching(proven_tags);
+            erase_matching(proven_guard_names);
+            for (auto it = dyn_cast_aliases.begin(); it != dyn_cast_aliases.end();) {
+                if (it->second.first.has_prefix(prefix) || prefix.has_prefix(it->second.first)) {
+                    it = dyn_cast_aliases.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (auto it = tag_aliases.begin(); it != tag_aliases.end();) {
+                if (it->second.has_prefix(prefix) || prefix.has_prefix(it->second)) {
+                    it = tag_aliases.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+
+        void invalidate_all_deref_guards() {
+            auto erase_deref = [](auto& map) {
+                for (auto it = map.begin(); it != map.end();) {
+                    if (it->first.root == nullptr || it->first.has_deref()) {
+                        it = map.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            };
+            erase_deref(proven_derived);
+            erase_deref(proven_tags);
+            erase_deref(proven_guard_names);
+        }
+
+        void invalidate_var_aliases(const VarDecl* vd) {
+            if (!vd) return;
+            vd = vd->getCanonicalDecl();
+            dyn_cast_aliases.erase(vd);
+            tag_aliases.erase(vd);
+        }
+
+        bool has_guard_for(const PathKey& obj, const CXXRecordDecl* derived) const {
+            if (!derived) return false;
+            const CXXRecordDecl* target = derived->getCanonicalDecl();
+            if (auto it = proven_derived.find(obj); it != proven_derived.end()) {
+                for (const CXXRecordDecl* proven : it->second) {
+                    if (proven == target ||
+                        (proven->hasDefinition() && target->hasDefinition() &&
+                         proven->isDerivedFrom(target))) {
+                        return true;
+                    }
+                }
+            }
+            if (auto it = proven_tags.find(obj); it != proven_tags.end()) {
+                for (const EnumConstantDecl* ecd : it->second) {
+                    if (enum_matches_class(ecd, target)) return true;
+                }
+            }
+            if (auto it = proven_guard_names.find(obj); it != proven_guard_names.end()) {
+                for (const std::string& gname : it->second) {
+                    if (guard_name_matches_class(gname, target)) return true;
+                }
+            }
+            return false;
+        }
+    };
+
+    bool in_scope(SourceLocation loc) const {
+        const auto& source = context.getSourceManager();
+        loc = source.getExpansionLoc(loc);
+        if (loc.isInvalid() || source.isInSystemHeader(loc)) return false;
+        const auto file = source.getFileEntryRefForID(source.getFileID(loc));
+        if (!file) return false;
+        const llvm::StringRef name = file->getName();
+        const llvm::StringRef real = file->getFileEntry().tryGetRealPathName();
+        if (name.ends_with("/safecpp/trap.h") || real.ends_with("/safecpp/trap.h")) return false;
+        if (checkout.empty()) return true;
+        auto runtime = [&](llvm::StringRef path) {
+            return path.consume_front(checkout) && path.consume_front("/") &&
+                   (path.starts_with("src/runtime/") || path.starts_with("include/rut/runtime/"));
+        };
+        return runtime(name) || runtime(real);
+    }
+
+    void report(SourceRange range, const std::string& reason) {
+        const auto& sm = context.getSourceManager();
+        const SourceLocation loc = sm.getExpansionLoc(range.getBegin());
+        if (!in_scope(loc)) return;
+        if (!reported.emplace(loc.getRawEncoding(), reason).second) return;
+        warnings.report(context, loc, ("[type] " + reason).c_str(), sm.getExpansionRange(range));
+    }
+
+    static bool has_annot(const Decl* decl, llvm::StringRef key) {
+        if (!decl) return false;
+        for (const auto* attr : decl->specific_attrs<AnnotateAttr>()) {
+            if (attr->getAnnotation() == key) return true;
+        }
+        return false;
+    }
+
+    static bool decl_has_annot_any_redecl(const Decl* decl, llvm::StringRef key) {
+        if (!decl) return false;
+        for (const auto* r : decl->redecls()) {
+            if (has_annot(r, key)) return true;
+        }
+        return false;
+    }
+
+    static void collect_type_guards(const Decl* decl, llvm::SmallVectorImpl<std::string>& out) {
+        if (!decl) return;
+        const llvm::StringRef prefix = "safecpp.type_guard.";
+        for (const auto* r : decl->redecls()) {
+            for (const auto* attr : r->specific_attrs<AnnotateAttr>()) {
+                llvm::StringRef ann = attr->getAnnotation();
+                if (ann.consume_front(prefix) && !ann.empty()) {
+                    out.push_back(ann.trim().str());
+                }
+            }
+        }
+    }
+
+    static bool is_tcb_decl(const Decl* decl) {
+        if (!decl) return false;
+        if (decl_has_annot_any_redecl(decl, "safecpp.type_confusion_tcb")) return true;
+        if (const auto* dc = decl->getDeclContext()) {
+            if (const auto* rd = dyn_cast<RecordDecl>(dc)) {
+                if (decl_has_annot_any_redecl(rd, "safecpp.type_confusion_tcb")) return true;
+            }
+        }
+        return false;
+    }
+
+    static bool is_raw_byte_or_void(QualType type) {
+        type = type.getCanonicalType().getUnqualifiedType();
+        if (type->isVoidType()) return true;
+        if (const auto* bt = type->getAs<BuiltinType>()) {
+            switch (bt->getKind()) {
+                case BuiltinType::Char_S:
+                case BuiltinType::Char_U:
+                case BuiltinType::SChar:
+                case BuiltinType::UChar:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+        if (const auto* ed = type->getAs<EnumType>()) {
+            const auto* decl = ed->getDecl();
+            return decl && decl->isInStdNamespace() && decl->getIdentifier() &&
+                   decl->getName() == "byte";
+        }
+        return false;
+    }
+
+    static std::string normalize_ident(llvm::StringRef s) {
+        std::string out;
+        out.reserve(s.size());
+        for (char ch : s) {
+            if (ch == '_') continue;
+            if (ch >= 'A' && ch <= 'Z') {
+                out.push_back(static_cast<char>(ch - 'A' + 'a'));
+            } else {
+                out.push_back(ch);
+            }
+        }
+        return out;
+    }
+
+    static bool enum_matches_class(const EnumConstantDecl* ecd, const CXXRecordDecl* cls) {
+        if (!ecd || !cls || !ecd->getIdentifier() || !cls->getIdentifier()) return false;
+        llvm::StringRef ename = ecd->getName();
+        const std::string target = normalize_ident(cls->getName());
+        if (target.empty()) return false;
+        if (normalize_ident(ename) == target) return true;
+        // Strip leading `k` in Google-style enumerators like `kDerived`.
+        if (ename.size() >= 2 && ename[0] == 'k' && ename[1] >= 'A' && ename[1] <= 'Z') {
+            if (normalize_ident(ename.drop_front(1)) == target) return true;
+        }
+        // Strip a single prefix before '_' (e.g. `KIND_DERIVED`, `NK_BinaryExpr`).
+        const size_t us = ename.find('_');
+        if (us != llvm::StringRef::npos && us + 1 < ename.size()) {
+            if (normalize_ident(ename.drop_front(us + 1)) == target) return true;
+        }
+        return false;
+    }
+
+    static bool guard_name_matches_class(const std::string& guard, const CXXRecordDecl* cls) {
+        if (!cls || guard.empty()) return false;
+        llvm::StringRef g(guard);
+        if (g.contains("::")) {
+            const std::string qname = cls->getQualifiedNameAsString();
+            return g == qname || llvm::StringRef(qname).ends_with(("::" + g).str());
+        }
+        return cls->getIdentifier() && cls->getName() == g;
+    }
+
+    static bool is_recognized_tag_name(llvm::StringRef name) {
+        std::string low = name.lower();
+        if (low.size() > 1 && low.back() == '_') low.pop_back();
+        if (low == "kind" || low == "type" || low == "tag" || low == "type_id" ||
+            low == "kind_id" || low == "get_kind" || low == "get_type" || low == "get_tag" ||
+            low == "getkind" || low == "gettype" || low == "gettag") {
+            return true;
+        }
+        llvm::StringRef r(low);
+        return r.ends_with("_kind") || r.ends_with("_type") || r.ends_with("_tag") ||
+               r.ends_with("kind") || r.ends_with("tag");
+    }
+
+    static bool is_tag_field_or_getter(const ValueDecl* decl, QualType val_type) {
+        if (!decl) return false;
+        if (decl_has_annot_any_redecl(decl, "safecpp.type_tag")) return true;
+        if (!val_type.getCanonicalType()->isEnumeralType()) return false;
+        return decl->getIdentifier() && is_recognized_tag_name(decl->getName());
+    }
+
+    static const Expr* strip_trivial(const Expr* e) {
+        while (e) {
+            e = e->IgnoreParens();
+            if (const auto* ec = dyn_cast<ExprWithCleanups>(e)) {
+                e = ec->getSubExpr();
+                continue;
+            }
+            if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(e)) {
+                e = mte->getSubExpr();
+                continue;
+            }
+            if (const auto* ce = dyn_cast<ConstantExpr>(e)) {
+                e = ce->getSubExpr();
+                continue;
+            }
+            if (const auto* ice = dyn_cast<ImplicitCastExpr>(e)) {
+                const auto ck = ice->getCastKind();
+                if (ck == CK_NoOp || ck == CK_LValueToRValue || ck == CK_DerivedToBase ||
+                    ck == CK_UncheckedDerivedToBase || ck == CK_IntegralCast ||
+                    ck == CK_IntegralToBoolean || ck == CK_PointerToBoolean ||
+                    ck == CK_NullToPointer || ck == CK_UserDefinedConversion ||
+                    ck == CK_ConstructorConversion) {
+                    e = ice->getSubExpr();
+                    continue;
+                }
+            }
+            break;
+        }
+        return e;
+    }
+
+    static bool is_null_ptr_literal(const Expr* e) {
+        if (!e) return false;
+        e = strip_trivial(e);
+        if (isa<CXXNullPtrLiteralExpr>(e) || isa<GNUNullExpr>(e)) return true;
+        if (const auto* il = dyn_cast<IntegerLiteral>(e)) {
+            return il->getValue() == 0;
+        }
+        return false;
+    }
+
+    static bool eval_bool_literal(const Expr* e, bool& out) {
+        if (!e) return false;
+        e = e->IgnoreParenImpCasts();
+        if (const auto* bl = dyn_cast<CXXBoolLiteralExpr>(e)) {
+            out = bl->getValue();
+            return true;
+        }
+        return false;
+    }
+
+    static bool extract_enum_const(const Expr* e, const EnumConstantDecl*& out) {
+        if (!e) return false;
+        e = strip_trivial(e);
+        if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+            if (const auto* ecd = dyn_cast<EnumConstantDecl>(dre->getDecl())) {
+                out = ecd->getCanonicalDecl();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Extracts a PathKey for a variable, `this`, or member path (including `->` derefs).
+    static bool extract_path_key(const Expr* expr, PathKey& out) {
+        out = PathKey{};
+        llvm::SmallVector<const FieldDecl*, 6> rev;
+        const Expr* cur = expr;
+        while (cur) {
+            cur = cur->IgnoreParens();
+            if (const auto* ec = dyn_cast<ExprWithCleanups>(cur)) {
+                cur = ec->getSubExpr();
+                continue;
+            }
+            if (const auto* ice = dyn_cast<ImplicitCastExpr>(cur)) {
+                const auto ck = ice->getCastKind();
+                if (ck == CK_NoOp || ck == CK_LValueToRValue || ck == CK_DerivedToBase ||
+                    ck == CK_UncheckedDerivedToBase) {
+                    cur = ice->getSubExpr();
+                    continue;
+                }
+            }
+            if (const auto* dre = dyn_cast<DeclRefExpr>(cur)) {
+                if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                    out.root = vd->getCanonicalDecl();
+                    out.fields.assign(rev.rbegin(), rev.rend());
+                    return true;
+                }
+                return false;
+            }
+            if (isa<CXXThisExpr>(cur)) {
+                out.root = nullptr;
+                out.fields.assign(rev.rbegin(), rev.rend());
+                return true;
+            }
+            if (const auto* me = dyn_cast<MemberExpr>(cur)) {
+                const ValueDecl* md = me->getMemberDecl();
+                if (const auto* ifd = dyn_cast<IndirectFieldDecl>(md)) {
+                    llvm::SmallVector<const FieldDecl*, 4> chain;
+                    for (const NamedDecl* nd : ifd->chain()) {
+                        if (const auto* fd = dyn_cast<FieldDecl>(nd)) {
+                            chain.push_back(fd->getCanonicalDecl());
+                        } else {
+                            return false;
+                        }
+                    }
+                    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+                        rev.push_back(*it);
+                    }
+                } else if (const auto* fd = dyn_cast<FieldDecl>(md)) {
+                    rev.push_back(fd->getCanonicalDecl());
+                } else {
+                    return false;
+                }
+                if (me->isArrow() && !isa<CXXThisExpr>(me->getBase()->IgnoreParenImpCasts())) {
+                    rev.push_back(nullptr);
+                }
+                cur = me->getBase();
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    // Extracts the guard object PathKey from a tag expression like `base->kind`,
+    // `base.kind`, `base->get_kind()`, or a local tag alias `k` initialized from `base->kind`.
+    static bool extract_tag_object(const Expr* expr, const FlowState& state, PathKey& out) {
+        if (!expr) return false;
+        expr = strip_trivial(expr);
+        if (const auto* dre = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                auto it = state.tag_aliases.find(vd->getCanonicalDecl());
+                if (it != state.tag_aliases.end()) {
+                    out = it->second;
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(expr)) {
+            const CXXMethodDecl* md = mcall->getMethodDecl();
+            if (!md || mcall->getNumArgs() != 0) return false;
+            if (!is_tag_field_or_getter(md, mcall->getType())) return false;
+            return extract_path_key(mcall->getImplicitObjectArgument(), out);
+        }
+        if (const auto* me = dyn_cast<MemberExpr>(expr)) {
+            const ValueDecl* md = me->getMemberDecl();
+            if (!is_tag_field_or_getter(md, me->getType())) return false;
+            return extract_path_key(me->getBase(), out);
+        }
+        return false;
+    }
+
+    struct AccessStep {
+        const FieldDecl* field = nullptr;
+        bool is_deref = false;
+        bool is_array_elem = false;
+    };
+
+    struct UnionAccessChain {
+        bool has_root = false;
+        const VarDecl* root = nullptr;  // nullptr if rooted at `this`
+        bool is_this_root = false;
+        llvm::SmallVector<AccessStep, 6> steps;
+    };
+
+    static UnionAccessChain extract_union_chain(const Expr* expr) {
+        UnionAccessChain result;
+        llvm::SmallVector<AccessStep, 6> rev;
+        const Expr* cur = expr;
+        while (cur) {
+            cur = cur->IgnoreParens();
+            if (const auto* ec = dyn_cast<ExprWithCleanups>(cur)) {
+                cur = ec->getSubExpr();
+                continue;
+            }
+            if (const auto* ice = dyn_cast<ImplicitCastExpr>(cur)) {
+                const auto ck = ice->getCastKind();
+                if (ck == CK_NoOp || ck == CK_LValueToRValue || ck == CK_ArrayToPointerDecay ||
+                    ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase) {
+                    cur = ice->getSubExpr();
+                    continue;
+                }
+            }
+            if (const auto* ase = dyn_cast<ArraySubscriptExpr>(cur)) {
+                rev.push_back({nullptr, false, true});
+                cur = ase->getBase();
+                continue;
+            }
+            if (const auto* me = dyn_cast<MemberExpr>(cur)) {
+                const ValueDecl* md = me->getMemberDecl();
+                if (const auto* ifd = dyn_cast<IndirectFieldDecl>(md)) {
+                    llvm::SmallVector<const FieldDecl*, 4> chain;
+                    for (const NamedDecl* nd : ifd->chain()) {
+                        if (const auto* fd = dyn_cast<FieldDecl>(nd)) {
+                            chain.push_back(fd->getCanonicalDecl());
+                        } else {
+                            return UnionAccessChain{};
+                        }
+                    }
+                    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+                        rev.push_back({*it, false, false});
+                    }
+                } else if (const auto* fd = dyn_cast<FieldDecl>(md)) {
+                    rev.push_back({fd->getCanonicalDecl(), false, false});
+                } else {
+                    break;
+                }
+                if (me->isArrow() && !isa<CXXThisExpr>(me->getBase()->IgnoreParenImpCasts())) {
+                    rev.push_back({nullptr, true, false});
+                }
+                cur = me->getBase();
+                continue;
+            }
+            if (const auto* dre = dyn_cast<DeclRefExpr>(cur)) {
+                if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                    result.has_root = true;
+                    result.root = vd->getCanonicalDecl();
+                }
+                break;
+            }
+            if (isa<CXXThisExpr>(cur)) {
+                result.has_root = true;
+                result.is_this_root = true;
+                break;
+            }
+            break;
+        }
+        result.steps.assign(rev.rbegin(), rev.rend());
+        return result;
+    }
+
+    static bool chain_has_union_member(const UnionAccessChain& chain) {
+        for (const AccessStep& st : chain.steps) {
+            if (st.field && st.field->getParent() && st.field->getParent()->isUnion()) return true;
+        }
+        return false;
+    }
+
+    static bool record_is_standard_layout_struct(const RecordDecl* rd) {
+        if (!rd || rd->isUnion() || !rd->isCompleteDefinition()) return false;
+        if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+            return cxx->isStandardLayout();
+        }
+        return true;
+    }
+
+    // Collect non-static data members in layout order (handles standard-layout
+    // classes with at most one base class containing data members).
+    static void collect_layout_fields(const RecordDecl* rd,
+                                      llvm::SmallVectorImpl<const FieldDecl*>& out) {
+        if (!rd || !rd->isCompleteDefinition()) return;
+        if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+            for (const CXXBaseSpecifier& base : cxx->bases()) {
+                if (const auto* brd = base.getType()->getAsRecordDecl()) {
+                    collect_layout_fields(brd, out);
+                }
+            }
+        }
+        for (const FieldDecl* fd : rd->fields()) {
+            out.push_back(fd->getCanonicalDecl());
+        }
+    }
+
+    unsigned bit_width(const FieldDecl* fd) const {
+#if LLVM_VERSION_MAJOR >= 20
+        return fd->getBitWidthValue();
+#else
+        return fd->getBitWidthValue(context);
+#endif
+    }
+
+    bool fields_compatible_in_cis(const FieldDecl* fa, const FieldDecl* fb, unsigned depth) const {
+        if (!fa || !fb || depth > 16) return false;
+        if (fa->isBitField() != fb->isBitField()) return false;
+        if (fa->isBitField() && bit_width(fa) != bit_width(fb)) return false;
+        if (context.getFieldOffset(fa) != context.getFieldOffset(fb)) return false;
+        return types_layout_compatible(fa->getType(), fb->getType(), depth + 1);
+    }
+
+    bool types_layout_compatible(QualType ta, QualType tb, unsigned depth) const {
+        if (depth > 16) return false;
+        ta = ta.getCanonicalType().getUnqualifiedType();
+        tb = tb.getCanonicalType().getUnqualifiedType();
+        if (context.hasSameUnqualifiedType(ta, tb)) return true;
+        const RecordDecl* ra = ta->getAsRecordDecl();
+        const RecordDecl* rb = tb->getAsRecordDecl();
+        if (!ra || !rb) return false;
+        if (!record_is_standard_layout_struct(ra) || !record_is_standard_layout_struct(rb)) {
+            return false;
+        }
+        llvm::SmallVector<const FieldDecl*, 8> fa, fb;
+        collect_layout_fields(ra, fa);
+        collect_layout_fields(rb, fb);
+        if (fa.size() != fb.size()) return false;
+        for (size_t i = 0; i < fa.size(); ++i) {
+            if (!fields_compatible_in_cis(fa[i], fb[i], depth + 1)) return false;
+        }
+        return true;
+    }
+
+    // Checks C++ [class.mem.general] standard-layout common initial sequence up to `subpath`.
+    bool is_valid_cis_access(const FieldDecl* active_field,
+                             const FieldDecl* read_field,
+                             llvm::ArrayRef<const FieldDecl*> subpath,
+                             unsigned depth = 0) const {
+        if (!active_field || !read_field || subpath.empty() || depth > 16) return false;
+        const RecordDecl* ra = active_field->getType().getCanonicalType()->getAsRecordDecl();
+        const RecordDecl* rb = read_field->getType().getCanonicalType()->getAsRecordDecl();
+        if (!record_is_standard_layout_struct(ra) || !record_is_standard_layout_struct(rb)) {
+            return false;
+        }
+        llvm::SmallVector<const FieldDecl*, 8> fa, fb;
+        collect_layout_fields(ra, fa);
+        collect_layout_fields(rb, fb);
+        const FieldDecl* target = subpath.front()->getCanonicalDecl();
+        const size_t n = std::min(fa.size(), fb.size());
+        for (size_t i = 0; i < n; ++i) {
+            const bool is_target = (fb[i] == target);
+            if (!is_target) {
+                if (!fields_compatible_in_cis(fa[i], fb[i], depth + 1)) return false;
+                continue;
+            }
+            if (fa[i]->isBitField() != fb[i]->isBitField()) return false;
+            if (fa[i]->isBitField() && bit_width(fa[i]) != bit_width(fb[i])) return false;
+            if (context.getFieldOffset(fa[i]) != context.getFieldOffset(fb[i])) return false;
+            if (subpath.size() == 1) {
+                return types_layout_compatible(fa[i]->getType(), fb[i]->getType(), depth + 1);
+            }
+            if (types_layout_compatible(fa[i]->getType(), fb[i]->getType(), depth + 1)) {
+                return true;
+            }
+            return is_valid_cis_access(fa[i], fb[i], subpath.drop_front(), depth + 1);
+        }
+        return false;
+    }
+
+    bool is_universal_cis_access(const RecordDecl* union_rd,
+                                 const FieldDecl* read_field,
+                                 llvm::ArrayRef<const FieldDecl*> subpath) const {
+        if (!union_rd || !union_rd->isUnion() || !union_rd->isCompleteDefinition() ||
+            subpath.empty()) {
+            return false;
+        }
+        unsigned count = 0;
+        for (const FieldDecl* fd : union_rd->fields()) {
+            ++count;
+            if (fd->getCanonicalDecl() == read_field->getCanonicalDecl()) continue;
+            if (!is_valid_cis_access(fd, read_field, subpath)) return false;
+        }
+        return count > 0;
+    }
+
+    static const FieldDecl* default_union_active_field(const RecordDecl* union_rd, bool value_init) {
+        if (!union_rd || !union_rd->isUnion() || !union_rd->isCompleteDefinition()) return nullptr;
+        const FieldDecl* first = nullptr;
+        for (const FieldDecl* fd : union_rd->fields()) {
+            if (!first) first = fd->getCanonicalDecl();
+            if (fd->hasInClassInitializer()) return fd->getCanonicalDecl();
+        }
+        if (value_init) {
+            if (const auto* cxx = dyn_cast<CXXRecordDecl>(union_rd)) {
+                if (cxx->hasUserProvidedDefaultConstructor()) return nullptr;
+            }
+            return first;
+        }
+        return nullptr;
+    }
+
+    static bool is_value_init_expr(const Expr* init) {
+        if (!init) return false;
+        init = init->IgnoreParens();
+        if (const auto* ile = dyn_cast<InitListExpr>(init)) {
+            return ile->getNumInits() == 0;
+        }
+        if (const auto* ce = dyn_cast<CXXConstructExpr>(init)) {
+            return ce->getNumArgs() == 0 && !ce->getConstructor()->isUserProvided() &&
+                   ce->requiresZeroInitialization();
+        }
+        return false;
+    }
+
+    // Seed union states from an aggregate/value initializer into `prefix`.
+    static void seed_union_from_init(FlowState& state,
+                                     const PathKey& prefix,
+                                     QualType obj_type,
+                                     const Expr* init) {
+        if (!init) return;
+        obj_type = obj_type.getCanonicalType().getUnqualifiedType();
+        const RecordDecl* rd = obj_type->getAsRecordDecl();
+        if (!rd || !rd->isCompleteDefinition()) return;
+
+        // Unwrap ExprWithCleanups / parens.
+        init = init->IgnoreParens();
+        if (const auto* ec = dyn_cast<ExprWithCleanups>(init)) {
+            init = ec->getSubExpr()->IgnoreParens();
+        }
+        if (const auto* ile = dyn_cast<InitListExpr>(init)) {
+            if (ile->isSyntacticForm() && ile->getSemanticForm()) {
+                ile = ile->getSemanticForm();
+            }
+            if (rd->isUnion()) {
+                if (ile->getNumInits() == 0) {
+                    if (const FieldDecl* df = default_union_active_field(rd, true)) {
+                        state.set_union(prefix, UnionState::active(df));
+                    } else {
+                        state.set_union(prefix, UnionState::unknown());
+                    }
+                    return;
+                }
+                if (const FieldDecl* active = ile->getInitializedFieldInUnion()) {
+                    state.set_union(prefix, UnionState::active(active));
+                    PathKey child = prefix;
+                    child.fields.push_back(active->getCanonicalDecl());
+                    if (ile->getNumInits() >= 1) {
+                        seed_union_from_init(state, child, active->getType(), ile->getInit(0));
+                    }
+                    return;
+                }
+                state.set_union(prefix, UnionState::unknown());
+                return;
+            }
+            unsigned idx = 0;
+            for (const FieldDecl* fd : rd->fields()) {
+                if (idx >= ile->getNumInits()) break;
+                const Expr* field_init = ile->getInit(idx++);
+                const RecordDecl* frd = fd->getType().getCanonicalType()->getAsRecordDecl();
+                if (!frd) continue;
+                PathKey child = prefix;
+                child.fields.push_back(fd->getCanonicalDecl());
+                seed_union_from_init(state, child, fd->getType(), field_init);
+            }
+            return;
+        }
+        if (rd->isUnion()) {
+            if (is_value_init_expr(init)) {
+                if (const FieldDecl* df = default_union_active_field(rd, true)) {
+                    state.set_union(prefix, UnionState::active(df));
+                } else {
+                    state.set_union(prefix, UnionState::uninitialized());
+                }
+                return;
+            }
+            if (const auto* ce = dyn_cast<CXXConstructExpr>(init)) {
+                if (ce->getNumArgs() == 0) {
+                    if (!ce->getConstructor()->isUserProvided()) {
+                        if (const FieldDecl* df =
+                                default_union_active_field(rd, ce->requiresZeroInitialization())) {
+                            state.set_union(prefix, UnionState::active(df));
+                        } else {
+                            state.set_union(prefix, UnionState::uninitialized());
+                        }
+                    } else {
+                        state.set_union(prefix, UnionState::uninitialized());
+                    }
+                    return;
+                }
+                if (ce->getNumArgs() == 1) {
+                    PathKey src_key;
+                    if (extract_path_key(ce->getArg(0), src_key)) {
+                        state.set_union(prefix,
+                                        state.lookup_union(src_key, src_key.is_local_object()));
+                        return;
+                    }
+                }
+            }
+            // Copy from another tracked union object.
+            PathKey src_key;
+            if (extract_path_key(init, src_key)) {
+                state.set_union(prefix, state.lookup_union(src_key, src_key.is_local_object()));
+                return;
+            }
+            // External return value or user-provided constructor.
+            state.set_union(prefix, UnionState::unknown());
+            return;
+        }
+        // Struct containing unions: recursively initialize from default/value-init.
+        if (is_value_init_expr(init)) {
+            seed_default_nested_unions(state, prefix, rd, true);
+            return;
+        }
+        // Copy from another tracked struct.
+        PathKey src_key;
+        if (extract_path_key(init, src_key)) {
+            copy_nested_unions(state, prefix, src_key, rd);
+            return;
+        }
+        if (const auto* ce = dyn_cast<CXXConstructExpr>(init)) {
+            if (ce->getConstructor()->isUserProvided()) {
+                set_nested_unions_unknown(state, prefix, rd);
+            }
+        }
+    }
+
+    static bool record_contains_union(const RecordDecl* rd, unsigned depth = 0) {
+        if (!rd || !rd->isCompleteDefinition() || depth > 8) return false;
+        if (rd->isUnion()) return true;
+        for (const FieldDecl* fd : rd->fields()) {
+            if (const auto* frd = fd->getType().getCanonicalType()->getAsRecordDecl()) {
+                if (record_contains_union(frd, depth + 1)) return true;
+            }
+        }
+        return false;
+    }
+
+    static void seed_default_nested_unions(FlowState& state,
+                                           const PathKey& prefix,
+                                           const RecordDecl* rd,
+                                           bool value_init,
+                                           unsigned depth = 0) {
+        if (!rd || !rd->isCompleteDefinition() || depth > 8) return;
+        if (rd->isUnion()) {
+            const FieldDecl* df = default_union_active_field(rd, value_init);
+            if (df) {
+                state.set_union(prefix, UnionState::active(df));
+            } else {
+                state.set_union(prefix, UnionState::uninitialized());
+            }
+            return;
+        }
+        for (const FieldDecl* fd : rd->fields()) {
+            const auto* frd = fd->getType().getCanonicalType()->getAsRecordDecl();
+            if (!frd || !record_contains_union(frd)) continue;
+            PathKey child = prefix;
+            child.fields.push_back(fd->getCanonicalDecl());
+            seed_default_nested_unions(state, child, frd, value_init, depth + 1);
+        }
+    }
+
+    static void set_nested_unions_unknown(FlowState& state,
+                                          const PathKey& prefix,
+                                          const RecordDecl* rd,
+                                          unsigned depth = 0) {
+        if (!rd || !rd->isCompleteDefinition() || depth > 8) return;
+        if (rd->isUnion()) {
+            state.set_union(prefix, UnionState::unknown());
+            return;
+        }
+        for (const FieldDecl* fd : rd->fields()) {
+            const auto* frd = fd->getType().getCanonicalType()->getAsRecordDecl();
+            if (!frd || !record_contains_union(frd)) continue;
+            PathKey child = prefix;
+            child.fields.push_back(fd->getCanonicalDecl());
+            set_nested_unions_unknown(state, child, frd, depth + 1);
+        }
+    }
+
+    static void copy_nested_unions(FlowState& state,
+                                   const PathKey& dst_prefix,
+                                   const PathKey& src_prefix,
+                                   const RecordDecl* rd,
+                                   unsigned depth = 0) {
+        if (!rd || !rd->isCompleteDefinition() || depth > 8) return;
+        if (rd->isUnion()) {
+            state.set_union(dst_prefix,
+                            state.lookup_union(src_prefix, src_prefix.is_local_object()));
+            return;
+        }
+        for (const FieldDecl* fd : rd->fields()) {
+            const auto* frd = fd->getType().getCanonicalType()->getAsRecordDecl();
+            if (!frd || !record_contains_union(frd)) continue;
+            PathKey dchild = dst_prefix;
+            dchild.fields.push_back(fd->getCanonicalDecl());
+            PathKey schild = src_prefix;
+            schild.fields.push_back(fd->getCanonicalDecl());
+            copy_nested_unions(state, dchild, schild, frd, depth + 1);
+        }
+    }
+
+    // Check every union step along `expr` for a read (or subobject write / dtor).
+    void check_union_access(const Expr* expr,
+                            const FlowState& state,
+                            bool allow_cis,
+                            const char* verb,
+                            SourceRange diag_range) {
+        const UnionAccessChain chain = extract_union_chain(expr);
+        if (!chain_has_union_member(chain)) return;
+
+        for (size_t i = 0; i < chain.steps.size(); ++i) {
+            const AccessStep& st = chain.steps[i];
+            if (!st.field || !st.field->getParent() || !st.field->getParent()->isUnion()) continue;
+
+            const RecordDecl* union_rd = st.field->getParent();
+            bool key_valid = chain.has_root;
+            PathKey union_key;
+            if (key_valid) {
+                union_key.root = chain.is_this_root ? nullptr : chain.root;
+                for (size_t j = 0; j < i; ++j) {
+                    if (chain.steps[j].is_array_elem) {
+                        key_valid = false;
+                        break;
+                    }
+                    union_key.fields.push_back(chain.steps[j].is_deref ? nullptr
+                                                                       : chain.steps[j].field);
+                }
+            }
+
+            llvm::SmallVector<const FieldDecl*, 4> subpath;
+            bool subpath_ok = true;
+            for (size_t j = i + 1; j < chain.steps.size(); ++j) {
+                if (chain.steps[j].is_deref || chain.steps[j].is_array_elem) {
+                    subpath_ok = false;
+                    break;
+                }
+                subpath.push_back(chain.steps[j].field);
+            }
+
+            const bool is_local = key_valid && union_key.is_local_object();
+            const UnionState ustate =
+                key_valid ? state.lookup_union(union_key, is_local) : UnionState::unknown();
+            const std::string mname = st.field->getNameAsString();
+
+            if (ustate.kind == UnionState::Kind::Uninitialized) {
+                report(diag_range, std::string(verb) + " from uninitialized union member '" +
+                                       mname + "'");
+                return;
+            }
+            if (ustate.kind == UnionState::Kind::Active) {
+                if (ustate.active_field == st.field->getCanonicalDecl()) {
+                    continue;
+                }
+                if (allow_cis && subpath_ok &&
+                    is_valid_cis_access(ustate.active_field, st.field, subpath)) {
+                    continue;
+                }
+                report(diag_range,
+                       std::string("union type confusion: ") +
+                           (llvm::StringRef(verb) == "read" ? "reading" : "accessing") +
+                           " inactive member '" + mname + "' (active member is '" +
+                           ustate.active_field->getNameAsString() + "')");
+                return;
+            }
+            // Unknown: allow only universal standard-layout CIS on reads.
+            if (allow_cis && subpath_ok && is_universal_cis_access(union_rd, st.field, subpath)) {
+                continue;
+            }
+            report(diag_range,
+                   "unproven active union member '" + mname + "' on " + std::string(verb));
+            return;
+        }
+    }
+
+    // If `lhs` is a direct write to a union member (e.g. `u.a` or `s.u.a`), check
+    // any outer unions along the path are active and return the union key + field.
+    bool handle_direct_union_write(const Expr* lhs,
+                                   FlowState& state,
+                                   bool diagnose,
+                                   SourceRange diag_range) {
+        const UnionAccessChain chain = extract_union_chain(lhs);
+        if (!chain_has_union_member(chain)) return false;
+
+        // If the last step is NOT a union member (e.g. `u.s.x = 1` or `u.buf[0] = 'a'`),
+        // this writes through a subobject of a union member; it does not activate it.
+        const AccessStep& last = chain.steps.back();
+        if (!last.field || !last.field->getParent() || !last.field->getParent()->isUnion()) {
+            if (diagnose) check_union_access(lhs, state, false, "write", diag_range);
+            return true;
+        }
+
+        // Verify any outer union enclosing the target union is active at the step selecting it.
+        for (size_t i = 0; i + 1 < chain.steps.size(); ++i) {
+            const AccessStep& st = chain.steps[i];
+            if (!st.field || !st.field->getParent() || !st.field->getParent()->isUnion()) continue;
+            bool key_valid = chain.has_root;
+            PathKey ukey;
+            if (key_valid) {
+                ukey.root = chain.is_this_root ? nullptr : chain.root;
+                for (size_t j = 0; j < i; ++j) {
+                    if (chain.steps[j].is_array_elem) {
+                        key_valid = false;
+                        break;
+                    }
+                    ukey.fields.push_back(chain.steps[j].is_deref ? nullptr : chain.steps[j].field);
+                }
+            }
+            const UnionState ustate =
+                key_valid ? state.lookup_union(ukey, ukey.is_local_object()) : UnionState::unknown();
+            if (ustate.kind != UnionState::Kind::Active ||
+                ustate.active_field != st.field->getCanonicalDecl()) {
+                if (diagnose) {
+                    if (ustate.kind == UnionState::Kind::Uninitialized) {
+                        report(diag_range, "write from uninitialized union member '" +
+                                               st.field->getNameAsString() + "'");
+                    } else if (ustate.kind == UnionState::Kind::Active) {
+                        report(diag_range,
+                               "union type confusion: accessing inactive member '" +
+                                   st.field->getNameAsString() + "' (active member is '" +
+                                   ustate.active_field->getNameAsString() + "')");
+                    } else {
+                        report(diag_range, "unproven active union member '" +
+                                               st.field->getNameAsString() + "' on write");
+                    }
+                }
+                return true;
+            }
+        }
+
+        // Direct write activates `last.field` on its owning union.
+        if (chain.has_root) {
+            PathKey ukey;
+            ukey.root = chain.is_this_root ? nullptr : chain.root;
+            bool key_valid = true;
+            for (size_t j = 0; j + 1 < chain.steps.size(); ++j) {
+                if (chain.steps[j].is_array_elem) {
+                    key_valid = false;
+                    break;
+                }
+                ukey.fields.push_back(chain.steps[j].is_deref ? nullptr : chain.steps[j].field);
+            }
+            if (key_valid) {
+                // Any nested union inside the newly activated member is overwritten/unknown
+                // unless handled by initializer seeding.
+                PathKey member_key = ukey;
+                member_key.fields.push_back(last.field->getCanonicalDecl());
+                if (const auto* frd = last.field->getType().getCanonicalType()->getAsRecordDecl()) {
+                    if (record_contains_union(frd)) {
+                        set_nested_unions_unknown(state, member_key, frd);
+                    }
+                }
+                state.set_union(ukey, UnionState::active(last.field));
+            }
+        }
+        return true;
+    }
+
+    // Extract `(obj_key, derived_record)` from a `dynamic_cast<Derived*>(obj)` expression.
+    static bool match_dynamic_cast_ptr(const Expr* expr,
+                                       PathKey& obj_out,
+                                       const CXXRecordDecl*& derived_out) {
+        if (!expr) return false;
+        expr = strip_trivial(expr);
+        const auto* dc = dyn_cast<CXXDynamicCastExpr>(expr);
+        if (!dc) return false;
+        const QualType dst = dc->getType().getCanonicalType();
+        if (!dst->isPointerType()) return false;
+        const auto* to_rd = dst->getPointeeCXXRecordDecl();
+        if (!to_rd) return false;
+        if (!extract_path_key(dc->getSubExpr(), obj_out)) return false;
+        derived_out = to_rd->getCanonicalDecl();
+        return true;
+    }
+
+    static bool is_crtp_downcast(const ExplicitCastExpr* cast,
+                                 const CXXMethodDecl* method,
+                                 const CXXRecordDecl* from_rd,
+                                 const CXXRecordDecl* to_rd) {
+        if (!isa<CXXStaticCastExpr>(cast) || !method || !from_rd || !to_rd) return false;
+        const CXXRecordDecl* parent = method->getParent();
+        if (!parent || parent->getCanonicalDecl() != from_rd->getCanonicalDecl()) return false;
+        const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(from_rd->getCanonicalDecl());
+        if (!cts) return false;
+
+        // Source expression must be `this` (for pointer cast) or `*this` (for reference cast).
+        const Expr* sub = strip_trivial(cast->getSubExpr());
+        bool is_this = isa<CXXThisExpr>(sub);
+        if (!is_this) {
+            if (const auto* uo = dyn_cast<UnaryOperator>(sub); uo && uo->getOpcode() == UO_Deref) {
+                is_this = isa<CXXThisExpr>(strip_trivial(uo->getSubExpr()));
+            }
+        }
+        if (!is_this) return false;
+
+        const TemplateArgumentList& args = cts->getTemplateArgs();
+        for (unsigned i = 0; i < args.size(); ++i) {
+            const TemplateArgument& arg = args[i];
+            if (arg.getKind() != TemplateArgument::Type) continue;
+            if (const auto* arg_rd = arg.getAsType().getCanonicalType()->getAsCXXRecordDecl()) {
+                if (arg_rd->getCanonicalDecl() == to_rd->getCanonicalDecl()) return true;
+            }
+        }
+        return false;
+    }
+
+    bool base_offset_is_zero(const CXXRecordDecl* derived, const CXXRecordDecl* base) const {
+        if (!derived || !base || !derived->hasDefinition() || !base->hasDefinition()) return false;
+        // Virtual bases never have a fixed compile-time offset.
+        if (derived->isVirtuallyDerivedFrom(base)) return false;
+        const ASTRecordLayout& layout = context.getASTRecordLayout(derived);
+        return layout.getBaseClassOffset(base).isZero();
+    }
+
+    static bool is_explicit_void_roundtrip(const ExplicitCastExpr* cast,
+                                           const RecordDecl*& from_out,
+                                           const RecordDecl*& to_out) {
+        if (!isa<CXXStaticCastExpr>(cast)) return false;
+        const QualType dst_q = cast->getType().getCanonicalType();
+        if (!dst_q->isPointerType()) return false;
+        const QualType dst_pt = dst_q->getPointeeType().getCanonicalType().getUnqualifiedType();
+        if (is_raw_byte_or_void(dst_pt)) return false;
+        const auto* to_rd = dst_pt->getAsRecordDecl();
+        if (!to_rd) return false;
+
+        const Expr* sub = strip_trivial(cast->getSubExpr());
+        const auto* inner_cast = dyn_cast<ExplicitCastExpr>(sub);
+        if (!inner_cast) return false;
+        const QualType mid_q = inner_cast->getType().getCanonicalType();
+        if (!mid_q->isPointerType() || !mid_q->getPointeeType()->isVoidType()) return false;
+        const QualType src_q = inner_cast->getSubExpr()->IgnoreParenImpCasts()->getType().getCanonicalType();
+        if (!src_q->isPointerType()) return false;
+        const QualType src_pt = src_q->getPointeeType().getCanonicalType().getUnqualifiedType();
+        if (is_raw_byte_or_void(src_pt)) return false;
+        const auto* from_rd = src_pt->getAsRecordDecl();
+        if (!from_rd || from_rd->getCanonicalDecl() == to_rd->getCanonicalDecl()) return false;
+        from_out = from_rd;
+        to_out = to_rd;
+        return true;
+    }
+
+    void check_explicit_cast(const ExplicitCastExpr* cast,
+                             const FlowState& state,
+                             const FunctionDecl* fn) {
+        if (!cast || isa<CXXDynamicCastExpr>(cast) || isa<CXXConstCastExpr>(cast)) return;
+        if (cast->getType()->isDependentType() || cast->getSubExpr()->isTypeDependent()) return;
+        if (fn && is_tcb_decl(fn)) return;
+
+        // Catch `static_cast<Bar*>(static_cast<void*>(foo))` bypass without flagging
+        // legitimate `static_cast<MyState*>(opaque_void_param)` callbacks.
+        const RecordDecl* rt_from = nullptr;
+        const RecordDecl* rt_to = nullptr;
+        if (is_explicit_void_roundtrip(cast, rt_from, rt_to)) {
+            report(cast->getSourceRange(),
+                   "type confusion: cast from '" + rt_from->getNameAsString() + "*' to '" +
+                       rt_to->getNameAsString() + "*' through void*");
+            return;
+        }
+
+        const QualType dst_canon = cast->getTypeAsWritten().getCanonicalType();
+        const QualType src_canon = cast->getSubExpr()->getType().getCanonicalType();
+
+        bool is_ptr = false;
+        QualType from_pt, to_pt;
+        if (dst_canon->isPointerType() && src_canon->isPointerType()) {
+            is_ptr = true;
+            from_pt = src_canon->getPointeeType().getCanonicalType().getUnqualifiedType();
+            to_pt = dst_canon->getPointeeType().getCanonicalType().getUnqualifiedType();
+        } else if (dst_canon->isReferenceType() && !src_canon->isPointerType()) {
+            from_pt = src_canon.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+            to_pt = dst_canon->getPointeeType().getCanonicalType().getUnqualifiedType();
+        } else {
+            return;
+        }
+
+        if (is_raw_byte_or_void(from_pt) || is_raw_byte_or_void(to_pt)) return;
+        const RecordDecl* from_rd = from_pt->getAsRecordDecl();
+        const RecordDecl* to_rd = to_pt->getAsRecordDecl();
+        if (!from_rd || !to_rd) return;
+        if (from_rd->getCanonicalDecl() == to_rd->getCanonicalDecl()) return;
+
+        const bool is_reinterpret = isa<CXXReinterpretCastExpr>(cast) ||
+                                    (isa<CStyleCastExpr>(cast) &&
+                                     (cast->getCastKind() == CK_BitCast ||
+                                      cast->getCastKind() == CK_LValueBitCast));
+        const char* cast_spelling = isa<CXXReinterpretCastExpr>(cast)
+                                        ? "reinterpret_cast"
+                                        : (isa<CStyleCastExpr>(cast) ? "C-style cast" : "static_cast");
+
+        const auto* from_cxx = dyn_cast<CXXRecordDecl>(from_rd);
+        const auto* to_cxx = dyn_cast<CXXRecordDecl>(to_rd);
+        const bool is_downcast = from_cxx && to_cxx && from_cxx->hasDefinition() &&
+                                 to_cxx->hasDefinition() && to_cxx->isDerivedFrom(from_cxx);
+
+        if (is_downcast) {
+            if (fn && decl_has_annot_any_redecl(fn, "safecpp.checked_downcast")) return;
+            if (is_crtp_downcast(cast, current_method, from_cxx, to_cxx)) return;
+
+            PathKey obj_key;
+            const bool has_key = extract_path_key(cast->getSubExpr(), obj_key);
+            const bool guarded = has_key && state.has_guard_for(obj_key, to_cxx);
+            if (guarded) {
+                if (is_reinterpret && !base_offset_is_zero(to_cxx, from_cxx)) {
+                    report(cast->getSourceRange(),
+                           "type confusion: guarded downcast from '" +
+                               from_cxx->getNameAsString() + "' to '" + to_cxx->getNameAsString() +
+                               "' via " + cast_spelling + " skips base-subobject offset adjustment");
+                }
+                return;
+            }
+            const std::string suffix = is_ptr ? "*" : (dst_canon->isRValueReferenceType() ? "&&" : "&");
+            report(cast->getSourceRange(),
+                   "type confusion: unsafe downcast from '" + from_cxx->getNameAsString() +
+                       suffix + "' to '" + to_cxx->getNameAsString() + suffix + "' via " +
+                       cast_spelling + " without verified type-tag guard");
+            return;
+        }
+
+        if (is_reinterpret) {
+            const std::string suffix = is_ptr ? "*" : (dst_canon->isRValueReferenceType() ? "&&" : "&");
+            report(cast->getSourceRange(),
+                   "type confusion: " + std::string(cast_spelling) + " between unrelated record "
+                   "types '" + from_rd->getNameAsString() + suffix + "' and '" +
+                       to_rd->getNameAsString() + suffix + "'");
+        }
+    }
+
+    static void apply_condition(FlowState& state, const Expr* cond, bool polarity) {
+        if (!cond) return;
+        cond = strip_trivial(cond);
+        if (const auto* uo = dyn_cast<UnaryOperator>(cond)) {
+            if (uo->getOpcode() == UO_LNot) {
+                apply_condition(state, uo->getSubExpr(), !polarity);
+            }
+            return;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(cond)) {
+            const auto op = bo->getOpcode();
+            if (op == BO_LAnd) {
+                if (polarity) {
+                    apply_condition(state, bo->getLHS(), true);
+                    apply_condition(state, bo->getRHS(), true);
+                }
+                return;
+            }
+            if (op == BO_LOr) {
+                if (!polarity) {
+                    apply_condition(state, bo->getLHS(), false);
+                    apply_condition(state, bo->getRHS(), false);
+                }
+                return;
+            }
+            if (op == BO_EQ || op == BO_NE) {
+                const bool eq_holds = (op == BO_EQ) ? polarity : !polarity;
+                const Expr* lhs = bo->getLHS();
+                const Expr* rhs = bo->getRHS();
+                bool bval = false;
+                if (eval_bool_literal(rhs, bval)) {
+                    apply_condition(state, lhs, bval ? eq_holds : !eq_holds);
+                    return;
+                }
+                if (eval_bool_literal(lhs, bval)) {
+                    apply_condition(state, rhs, bval ? eq_holds : !eq_holds);
+                    return;
+                }
+                // `dynamic_cast<Derived*>(base) != nullptr` / `d != nullptr`
+                if (!eq_holds) {
+                    if (is_null_ptr_literal(rhs)) {
+                        apply_condition(state, lhs, true);
+                        return;
+                    }
+                    if (is_null_ptr_literal(lhs)) {
+                        apply_condition(state, rhs, true);
+                        return;
+                    }
+                }
+                // `base->kind == Kind::Derived`
+                if (eq_holds) {
+                    PathKey obj_key;
+                    const EnumConstantDecl* ecd = nullptr;
+                    if (extract_tag_object(lhs, state, obj_key) && extract_enum_const(rhs, ecd)) {
+                        state.proven_tags[obj_key].insert(ecd);
+                    } else if (extract_tag_object(rhs, state, obj_key) &&
+                               extract_enum_const(lhs, ecd)) {
+                        state.proven_tags[obj_key].insert(ecd);
+                    }
+                }
+            }
+            return;
+        }
+        // `if (dynamic_cast<Derived*>(base))`
+        PathKey dc_obj;
+        const CXXRecordDecl* dc_derived = nullptr;
+        if (polarity && match_dynamic_cast_ptr(cond, dc_obj, dc_derived)) {
+            state.proven_derived[dc_obj].insert(dc_derived);
+            return;
+        }
+        // `if (d)` where `auto* d = dynamic_cast<Derived*>(base);`
+        if (polarity) {
+            if (const auto* dre = dyn_cast<DeclRefExpr>(cond)) {
+                if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                    auto it = state.dyn_cast_aliases.find(vd->getCanonicalDecl());
+                    if (it != state.dyn_cast_aliases.end()) {
+                        state.proven_derived[it->second.first].insert(it->second.second);
+                    }
+                }
+            }
+        }
+        // `if (base->is_derived())` / `if (is_derived(base))` with SAFECPP_TYPE_GUARD(Derived)
+        if (polarity) {
+            if (const auto* call = dyn_cast<CallExpr>(cond)) {
+                const FunctionDecl* callee = call->getDirectCallee();
+                llvm::SmallVector<std::string, 2> guards;
+                collect_type_guards(callee, guards);
+                if (!guards.empty()) {
+                    PathKey obj_key;
+                    bool has_obj = false;
+                    if (const auto* mc = dyn_cast<CXXMemberCallExpr>(call)) {
+                        has_obj = extract_path_key(mc->getImplicitObjectArgument(), obj_key);
+                    } else if (call->getNumArgs() >= 1) {
+                        has_obj = extract_path_key(call->getArg(0), obj_key);
+                    }
+                    if (has_obj) {
+                        for (const std::string& g : guards) {
+                            state.proven_guard_names[obj_key].insert(g);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    static bool merge_state_into(FlowState& dst, const FlowState& src, bool first) {
+        if (first) {
+            dst = src;
+            return true;
+        }
+        bool changed = false;
+        const size_t old_local_sz = dst.local_union_keys.size();
+        dst.local_union_keys.insert(src.local_union_keys.begin(), src.local_union_keys.end());
+        if (dst.local_union_keys.size() != old_local_sz) changed = true;
+
+        std::set<PathKey> all_union_keys;
+        for (const auto& kv : dst.unions) all_union_keys.insert(kv.first);
+        for (const auto& kv : src.unions) all_union_keys.insert(kv.first);
+        for (const PathKey& k : all_union_keys) {
+            const bool is_local = dst.local_union_keys.count(k) != 0;
+            const UnionState s1 = dst.lookup_union(k, is_local);
+            const UnionState s2 = src.lookup_union(k, is_local);
+            const UnionState joined = join_union(s1, s2);
+            auto it = dst.unions.find(k);
+            if (it == dst.unions.end() || it->second != joined) {
+                dst.unions[k] = joined;
+                changed = true;
+            }
+        }
+
+        auto intersect_map_of_sets = [&](auto& dm, const auto& sm) {
+            for (auto it = dm.begin(); it != dm.end();) {
+                auto sit = sm.find(it->first);
+                if (sit == sm.end()) {
+                    it = dm.erase(it);
+                    changed = true;
+                    continue;
+                }
+                for (auto vit = it->second.begin(); vit != it->second.end();) {
+                    if (sit->second.count(*vit) == 0) {
+                        vit = it->second.erase(vit);
+                        changed = true;
+                    } else {
+                        ++vit;
+                    }
+                }
+                if (it->second.empty()) {
+                    it = dm.erase(it);
+                    changed = true;
+                } else {
+                    ++it;
+                }
+            }
+        };
+        intersect_map_of_sets(dst.proven_derived, src.proven_derived);
+        intersect_map_of_sets(dst.proven_tags, src.proven_tags);
+        intersect_map_of_sets(dst.proven_guard_names, src.proven_guard_names);
+
+        auto intersect_aliases = [&](auto& dm, const auto& sm) {
+            for (auto it = dm.begin(); it != dm.end();) {
+                auto sit = sm.find(it->first);
+                if (sit == sm.end() || !(sit->second == it->second)) {
+                    it = dm.erase(it);
+                    changed = true;
+                } else {
+                    ++it;
+                }
+            }
+        };
+        intersect_aliases(dst.dyn_cast_aliases, src.dyn_cast_aliases);
+        intersect_aliases(dst.tag_aliases, src.tag_aliases);
+        return changed;
+    }
+
+    struct PreScan : public RecursiveASTVisitor<PreScan> {
+        ASTContext& ctx;
+        llvm::DenseSet<const Stmt*> unevaluated;
+        llvm::DenseSet<const Expr*> placement_new_addrs;
+        llvm::DenseSet<const Expr*> dtor_targets;
+        llvm::DenseSet<const Expr*> non_read_union_exprs;
+
+        explicit PreScan(ASTContext& ctx) : ctx(ctx) {}
+
+        void mark_subtree_unevaluated(Stmt* s) {
+            if (!s) return;
+            unevaluated.insert(s);
+            for (Stmt* child : s->children()) {
+                mark_subtree_unevaluated(child);
+            }
+        }
+
+        bool TraverseConceptDecl(ConceptDecl*) { return true; }
+        bool TraverseRequiresExpr(RequiresExpr* e) {
+            mark_subtree_unevaluated(e);
+            return true;
+        }
+        bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr* e) {
+            if (e && !e->isArgumentType()) mark_subtree_unevaluated(e->getArgumentExpr());
+            return true;
+        }
+        bool TraverseCXXNoexceptExpr(CXXNoexceptExpr* e) {
+            if (e) mark_subtree_unevaluated(e->getOperand());
+            return true;
+        }
+        bool TraverseDecltypeTypeLoc(DecltypeTypeLoc tl, bool = true) {
+            if (const auto* dt = tl.getTypePtr()) mark_subtree_unevaluated(dt->getUnderlyingExpr());
+            return true;
+        }
+        bool TraverseDecltypeType(DecltypeType* t, bool = true) {
+            if (t) mark_subtree_unevaluated(t->getUnderlyingExpr());
+            return true;
+        }
+        bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc tl, bool = true) {
+            if (const auto* tt = tl.getTypePtr()) mark_subtree_unevaluated(tt->getUnderlyingExpr());
+            return true;
+        }
+        bool TraverseTypeOfExprType(TypeOfExprType* t, bool = true) {
+            if (t) mark_subtree_unevaluated(t->getUnderlyingExpr());
+            return true;
+        }
+        bool TraverseCXXTypeidExpr(CXXTypeidExpr* e) {
+            if (e && !e->isTypeOperand() && !e->isPotentiallyEvaluated()) {
+                mark_subtree_unevaluated(e->getExprOperand());
+            }
+            return true;
+        }
+        bool TraverseIfStmt(IfStmt* stmt) {
+            if (!stmt) return true;
+            if (stmt->isConsteval()) {
+                Stmt* dead = stmt->isNonNegatedConsteval() ? stmt->getThen() : stmt->getElse();
+                mark_subtree_unevaluated(dead);
+                Stmt* live = stmt->isNonNegatedConsteval() ? stmt->getElse() : stmt->getThen();
+                return !live || TraverseStmt(live);
+            }
+            if (stmt->isConstexpr()) {
+                if (auto sel = stmt->getNondiscardedCase(ctx)) {
+                    if (stmt->getInit() && !TraverseStmt(stmt->getInit())) return false;
+                    if (stmt->getConditionVariableDeclStmt() &&
+                        !TraverseStmt(stmt->getConditionVariableDeclStmt()))
+                        return false;
+                    Stmt* dead = (*sel == stmt->getThen()) ? stmt->getElse() : stmt->getThen();
+                    mark_subtree_unevaluated(dead);
+                    return !*sel || TraverseStmt(*sel);
+                }
+            }
+            return RecursiveASTVisitor<PreScan>::TraverseIfStmt(stmt);
+        }
+        bool TraverseCallExpr(CallExpr* call) {
+            if (call && call->isUnevaluatedBuiltinCall(ctx)) {
+                mark_subtree_unevaluated(call);
+                return true;
+            }
+            return RecursiveASTVisitor<PreScan>::TraverseCallExpr(call);
+        }
+
+        bool VisitCXXNewExpr(CXXNewExpr* ne) {
+            if (ne && ne->getNumPlacementArgs() == 1) {
+                const Expr* arg = ne->getPlacementArg(0);
+                if (arg) {
+                    const Expr* stripped = strip_placement_arg(arg);
+                    placement_new_addrs.insert(stripped);
+                    if (const auto* uo = dyn_cast<UnaryOperator>(stripped);
+                        uo && uo->getOpcode() == UO_AddrOf) {
+                        non_read_union_exprs.insert(uo->getSubExpr()->IgnoreParens());
+                    } else if (const auto* call = dyn_cast<CallExpr>(stripped);
+                               call &&
+                               call->getBuiltinCallee() == Builtin::BI__builtin_addressof &&
+                               call->getNumArgs() == 1) {
+                        non_read_union_exprs.insert(call->getArg(0)->IgnoreParens());
+                    }
+                }
+            }
+            return true;
+        }
+
+        bool VisitCXXPseudoDestructorExpr(CXXPseudoDestructorExpr* pd) {
+            if (pd && pd->getBase()) dtor_targets.insert(pd->getBase()->IgnoreParens());
+            return true;
+        }
+
+        bool VisitCXXMemberCallExpr(CXXMemberCallExpr* mc) {
+            if (mc && isa_and_nonnull<CXXDestructorDecl>(mc->getMethodDecl())) {
+                if (mc->getImplicitObjectArgument()) {
+                    dtor_targets.insert(mc->getImplicitObjectArgument()->IgnoreParens());
+                }
+            }
+            return true;
+        }
+    };
+
+    static const Expr* strip_placement_arg(const Expr* e) {
+        while (e) {
+            e = strip_trivial(e);
+            if (const auto* ice = dyn_cast_or_null<ImplicitCastExpr>(e);
+                ice && ice->getCastKind() == CK_BitCast) {
+                e = ice->getSubExpr();
+                continue;
+            }
+            break;
+        }
+        return e;
+    }
+
+    static bool match_placement_new_target(const CXXNewExpr* ne, const Expr*& target_out) {
+        if (!ne || ne->getNumPlacementArgs() != 1) return false;
+        const Expr* arg = strip_placement_arg(ne->getPlacementArg(0));
+        if (!arg) return false;
+        if (const auto* uo = dyn_cast<UnaryOperator>(arg); uo && uo->getOpcode() == UO_AddrOf) {
+            target_out = uo->getSubExpr();
+            return true;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(arg);
+            call && call->getBuiltinCallee() == Builtin::BI__builtin_addressof &&
+            call->getNumArgs() == 1) {
+            target_out = call->getArg(0);
+            return true;
+        }
+        return false;
+    }
+
+    static bool is_const_ref_param(QualType param_type) {
+        return param_type->isLValueReferenceType() &&
+               param_type.getNonReferenceType().isConstQualified();
+    }
+
+    static bool is_const_ptr_param(QualType param_type) {
+        return param_type->isPointerType() && param_type->getPointeeType().isConstQualified();
+    }
+
+    class StmtFlow : public RecursiveASTVisitor<StmtFlow> {
+        TypeConfusionVisitor& self;
+        const FunctionDecl* fn;
+        FlowState& state;
+        bool diagnose;
+        const llvm::DenseSet<const Stmt*>& cfg_stmts;
+        const PreScan& pre;
+        const Stmt* root_stmt;
+        bool suppress_nested = false;
+
+        bool skip_cfg_child(Stmt* s) const {
+            return !suppress_nested && s && s != root_stmt && cfg_stmts.count(s) != 0;
+        }
+
+        void invalidate_escaped_expr(const Expr* e) {
+            PathKey key;
+            if (extract_path_key(e, key)) {
+                state.invalidate_union_prefix(key);
+                state.invalidate_guards_prefix(key);
+            }
+            const UnionAccessChain chain = extract_union_chain(e);
+            if (chain_has_union_member(chain) && chain.has_root) {
+                for (size_t i = 0; i < chain.steps.size(); ++i) {
+                    if (chain.steps[i].field && chain.steps[i].field->getParent() &&
+                        chain.steps[i].field->getParent()->isUnion()) {
+                        PathKey ukey;
+                        ukey.root = chain.is_this_root ? nullptr : chain.root;
+                        bool ok = true;
+                        for (size_t j = 0; j < i; ++j) {
+                            if (chain.steps[j].is_array_elem) {
+                                ok = false;
+                                break;
+                            }
+                            ukey.fields.push_back(chain.steps[j].is_deref ? nullptr
+                                                                          : chain.steps[j].field);
+                        }
+                        if (ok) state.invalidate_union_prefix(ukey);
+                        break;
+                    }
+                }
+            }
+        }
+
+    public:
+        StmtFlow(TypeConfusionVisitor& self,
+                 const FunctionDecl* fn,
+                 FlowState& state,
+                 bool diagnose,
+                 const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                 const PreScan& pre,
+                 const Stmt* root_stmt)
+            : self(self),
+              fn(fn),
+              state(state),
+              diagnose(diagnose),
+              cfg_stmts(cfg_stmts),
+              pre(pre),
+              root_stmt(root_stmt) {}
+
+        bool TraverseStmt(Stmt* s) {
+            if (!s || pre.unevaluated.count(s) != 0) return true;
+            if (skip_cfg_child(s)) return true;
+            return RecursiveASTVisitor<StmtFlow>::TraverseStmt(s);
+        }
+
+        bool TraverseConceptDecl(ConceptDecl*) { return true; }
+        bool TraverseLambdaExpr(LambdaExpr* le) {
+            if (!le) return true;
+            // Capturing a union or guarded pointer by non-const reference escapes it.
+            for (const LambdaCapture& cap : le->captures()) {
+                if (cap.capturesVariable() && cap.getCaptureKind() == LCK_ByRef) {
+                    if (const auto* vd = dyn_cast_or_null<VarDecl>(cap.getCapturedVar())) {
+                        PathKey k;
+                        k.root = vd->getCanonicalDecl();
+                        if (!vd->getType().getNonReferenceType().isConstQualified()) {
+                            state.invalidate_union_prefix(k);
+                            state.invalidate_guards_prefix(k);
+                        }
+                    }
+                } else if (cap.capturesThis()) {
+                    PathKey k;
+                    k.root = nullptr;
+                    state.invalidate_union_prefix(k);
+                    state.invalidate_guards_prefix(k);
+                }
+            }
+            return true;
+        }
+
+        bool VisitExplicitCastExpr(ExplicitCastExpr* cast) {
+            if (diagnose && !suppress_nested) {
+                self.check_explicit_cast(cast, state, fn);
+            }
+            return true;
+        }
+
+        bool VisitCXXConstCastExpr(CXXConstCastExpr* cc) {
+            if (!cc) return true;
+            invalidate_escaped_expr(cc->getSubExpr());
+            return true;
+        }
+
+        bool VisitDeclStmt(DeclStmt* ds) {
+            if (!ds) return true;
+            for (Decl* d : ds->decls()) {
+                auto* vd = dyn_cast<VarDecl>(d);
+                if (!vd) continue;
+                if (vd->isStaticLocal()) continue;
+                const VarDecl* canon = vd->getCanonicalDecl();
+                state.invalidate_var_aliases(canon);
+                PathKey vkey;
+                vkey.root = canon;
+                state.invalidate_guards_prefix(vkey);
+
+                const QualType vtype = vd->getType().getCanonicalType();
+                const Expr* init = vd->getInit();
+
+                // Track local aliases for dynamic_cast and tag fields.
+                if (init) {
+                    PathKey obj_key;
+                    const CXXRecordDecl* dc_cls = nullptr;
+                    if (match_dynamic_cast_ptr(init, obj_key, dc_cls)) {
+                        state.dyn_cast_aliases[canon] = {obj_key, dc_cls};
+                    } else if (extract_tag_object(init, state, obj_key)) {
+                        state.tag_aliases[canon] = obj_key;
+                    }
+                }
+
+                // Non-const reference binding escapes the referenced union/object.
+                if (vtype->isLValueReferenceType() &&
+                    !vtype.getNonReferenceType().isConstQualified() && init) {
+                    const UnionAccessChain chain = extract_union_chain(init);
+                    if (diagnose && chain_has_union_member(chain)) {
+                        const AccessStep& last = chain.steps.back();
+                        if (last.field && last.field->getParent() &&
+                            last.field->getParent()->isUnion()) {
+                            self.check_union_access(init, state, false, "read",
+                                                    init->getSourceRange());
+                        }
+                    }
+                    invalidate_escaped_expr(init);
+                    continue;
+                }
+
+                // Const reference binding to a union member observes/reads it.
+                if (vtype->isLValueReferenceType() && init) {
+                    if (diagnose) {
+                        self.check_union_access(init, state, true, "read", init->getSourceRange());
+                    }
+                    continue;
+                }
+
+                if (const RecordDecl* rd = vtype->getAsRecordDecl()) {
+                    if (record_contains_union(rd)) {
+                        if (!init) {
+                            seed_default_nested_unions(state, vkey, rd, false);
+                        } else {
+                            seed_union_from_init(state, vkey, vtype, init);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        bool VisitImplicitCastExpr(ImplicitCastExpr* ice) {
+            if (!ice || ice->getCastKind() != CK_LValueToRValue) return true;
+            if (!diagnose || suppress_nested) return true;
+            const Expr* sub = ice->getSubExpr();
+            if (!sub || pre.non_read_union_exprs.count(sub->IgnoreParens()) != 0) return true;
+            if (pre.dtor_targets.count(sub->IgnoreParens()) != 0) return true;
+            self.check_union_access(sub, state, true, "read", ice->getSourceRange());
+            return true;
+        }
+
+        bool VisitUnaryOperator(UnaryOperator* uo) {
+            if (!uo) return true;
+            const auto op = uo->getOpcode();
+            if (op == UO_AddrOf) {
+                const Expr* stripped = strip_trivial(uo);
+                if (pre.placement_new_addrs.count(stripped) != 0) return true;
+                const Expr* sub = uo->getSubExpr();
+                if (uo->getType()->isPointerType() &&
+                    !uo->getType()->getPointeeType().isConstQualified()) {
+                    invalidate_escaped_expr(sub);
+                } else if (diagnose && !suppress_nested) {
+                    self.check_union_access(sub, state, true, "read", uo->getSourceRange());
+                }
+                return true;
+            }
+            if (op == UO_PreInc || op == UO_PostInc || op == UO_PreDec || op == UO_PostDec) {
+                if (diagnose && !suppress_nested) {
+                    self.check_union_access(uo->getSubExpr(), state, false, "read",
+                                            uo->getSourceRange());
+                }
+                PathKey k;
+                if (extract_path_key(uo->getSubExpr(), k)) {
+                    state.invalidate_guards_prefix(k);
+                }
+            }
+            return true;
+        }
+
+        bool VisitCompoundAssignOperator(CompoundAssignOperator* cao) {
+            if (!cao) return true;
+            if (diagnose && !suppress_nested) {
+                self.check_union_access(cao->getLHS(), state, false, "read",
+                                        cao->getSourceRange());
+            }
+            PathKey k;
+            if (extract_path_key(cao->getLHS(), k)) {
+                state.invalidate_guards_prefix(k);
+            }
+            return true;
+        }
+
+        void handle_assignment(const Expr* lhs, const Expr* rhs, SourceRange range) {
+            PathKey lhs_key;
+            const bool has_lhs_key = extract_path_key(lhs, lhs_key);
+            if (has_lhs_key) {
+                if (lhs_key.fields.empty() && lhs_key.root) {
+                    state.invalidate_var_aliases(lhs_key.root);
+                }
+                state.invalidate_guards_prefix(lhs_key);
+                if (lhs->getType()->isPointerType()) {
+                    state.invalidate_all_deref_unions();
+                    state.invalidate_all_deref_guards();
+                }
+                if (lhs_key.fields.empty() && lhs_key.root) {
+                    PathKey obj_key;
+                    const CXXRecordDecl* dc_cls = nullptr;
+                    if (match_dynamic_cast_ptr(rhs, obj_key, dc_cls)) {
+                        state.dyn_cast_aliases[lhs_key.root] = {obj_key, dc_cls};
+                    } else if (extract_tag_object(rhs, state, obj_key)) {
+                        state.tag_aliases[lhs_key.root] = obj_key;
+                    }
+                }
+            }
+
+            if (self.handle_direct_union_write(lhs, state, diagnose, range)) {
+                const UnionAccessChain chain = extract_union_chain(lhs);
+                if (chain.has_root && !chain.steps.empty() && chain.steps.back().field &&
+                    chain.steps.back().field->getParent()->isUnion()) {
+                    const FieldDecl* mf = chain.steps.back().field;
+                    if (const RecordDecl* mrd = mf->getType().getCanonicalType()->getAsRecordDecl()) {
+                        if (record_contains_union(mrd)) {
+                            PathKey mkey;
+                            mkey.root = chain.is_this_root ? nullptr : chain.root;
+                            bool ok = true;
+                            for (const AccessStep& st : chain.steps) {
+                                if (st.is_array_elem) {
+                                    ok = false;
+                                    break;
+                                }
+                                mkey.fields.push_back(st.is_deref ? nullptr : st.field);
+                            }
+                            if (ok) seed_union_from_init(state, mkey, mf->getType(), rhs);
+                        }
+                    }
+                }
+                return;
+            }
+
+            if (const RecordDecl* rd = lhs->getType().getCanonicalType()->getAsRecordDecl()) {
+                if (record_contains_union(rd) && has_lhs_key) {
+                    seed_union_from_init(state, lhs_key, lhs->getType(), rhs);
+                }
+            }
+        }
+
+        bool VisitBinaryOperator(BinaryOperator* bo) {
+            if (!bo || bo->getOpcode() != BO_Assign) return true;
+            handle_assignment(bo->getLHS(), bo->getRHS(), bo->getSourceRange());
+            return true;
+        }
+
+        bool VisitCXXNewExpr(CXXNewExpr* ne) {
+            if (!ne) return true;
+            const Expr* target = nullptr;
+            if (!match_placement_new_target(ne, target)) return true;
+            const UnionAccessChain chain = extract_union_chain(target);
+            if (chain_has_union_member(chain)) {
+                self.handle_direct_union_write(target, state, diagnose, ne->getSourceRange());
+            } else {
+                PathKey k;
+                if (extract_path_key(target, k)) {
+                    state.invalidate_guards_prefix(k);
+                    if (const RecordDecl* rd =
+                            target->getType().getCanonicalType()->getAsRecordDecl()) {
+                        if (record_contains_union(rd)) {
+                            seed_union_from_init(state, k, target->getType(), ne->getInitializer());
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        bool VisitCXXPseudoDestructorExpr(CXXPseudoDestructorExpr* pd) {
+            if (!pd || !pd->getBase()) return true;
+            const Expr* base = pd->getBase();
+            if (diagnose && !suppress_nested) {
+                self.check_union_access(base, state, false, "destroy", pd->getSourceRange());
+            }
+            const UnionAccessChain chain = extract_union_chain(base);
+            if (chain_has_union_member(chain) && chain.has_root &&
+                chain.steps.back().field && chain.steps.back().field->getParent()->isUnion()) {
+                PathKey ukey;
+                ukey.root = chain.is_this_root ? nullptr : chain.root;
+                bool ok = true;
+                for (size_t j = 0; j + 1 < chain.steps.size(); ++j) {
+                    if (chain.steps[j].is_array_elem) {
+                        ok = false;
+                        break;
+                    }
+                    ukey.fields.push_back(chain.steps[j].is_deref ? nullptr : chain.steps[j].field);
+                }
+                if (ok) state.set_union(ukey, UnionState::uninitialized());
+            }
+            return true;
+        }
+
+        bool VisitCXXMemberCallExpr(CXXMemberCallExpr* mc) {
+            if (!mc) return true;
+            const CXXMethodDecl* md = mc->getMethodDecl();
+            const Expr* obj = mc->getImplicitObjectArgument();
+            if (md && isa<CXXDestructorDecl>(md) && obj) {
+                if (diagnose && !suppress_nested) {
+                    self.check_union_access(obj, state, false, "destroy", mc->getSourceRange());
+                }
+                const UnionAccessChain chain = extract_union_chain(obj);
+                if (chain_has_union_member(chain) && chain.has_root &&
+                    chain.steps.back().field && chain.steps.back().field->getParent()->isUnion()) {
+                    PathKey ukey;
+                    ukey.root = chain.is_this_root ? nullptr : chain.root;
+                    bool ok = true;
+                    for (size_t j = 0; j + 1 < chain.steps.size(); ++j) {
+                        if (chain.steps[j].is_array_elem) {
+                            ok = false;
+                            break;
+                        }
+                        ukey.fields.push_back(chain.steps[j].is_deref ? nullptr
+                                                                      : chain.steps[j].field);
+                    }
+                    if (ok) state.set_union(ukey, UnionState::uninitialized());
+                }
+                return true;
+            }
+            // Calling a member function on a union member requires it to be active.
+            if (diagnose && !suppress_nested && obj) {
+                self.check_union_access(obj, state, false, "read", mc->getSourceRange());
+            }
+            if (md && !md->isConst() && obj) {
+                PathKey obj_key;
+                if (extract_path_key(obj, obj_key)) {
+                    state.invalidate_union_prefix(obj_key);
+                    state.invalidate_guards_prefix(obj_key);
+                }
+                state.invalidate_all_deref_unions();
+                state.invalidate_all_deref_guards();
+            }
+            return true;
+        }
+
+        bool VisitCallExpr(CallExpr* call) {
+            if (!call) return true;
+            if (const auto* oce = dyn_cast<CXXOperatorCallExpr>(call)) {
+                if (oce->getOperator() == OO_Equal && oce->getNumArgs() == 2) {
+                    handle_assignment(oce->getArg(0), oce->getArg(1), oce->getSourceRange());
+                    return true;
+                }
+            }
+            if (call->getBuiltinCallee() == Builtin::BI__builtin_addressof &&
+                call->getNumArgs() == 1) {
+                if (pre.placement_new_addrs.count(strip_trivial(call)) != 0) return true;
+                if (call->getType()->isPointerType() &&
+                    !call->getType()->getPointeeType().isConstQualified()) {
+                    invalidate_escaped_expr(call->getArg(0));
+                } else if (diagnose && !suppress_nested) {
+                    self.check_union_access(call->getArg(0), state, true, "read",
+                                            call->getSourceRange());
+                }
+                return true;
+            }
+            const FunctionDecl* callee = call->getDirectCallee();
+            bool any_non_const_escape = false;
+            for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                const Expr* arg = call->getArg(i);
+                QualType ptype;
+                if (callee && i < callee->getNumParams()) {
+                    ptype = callee->getParamDecl(i)->getType();
+                }
+                const bool is_ref_param = !ptype.isNull() && ptype->isReferenceType();
+                const bool is_ptr_param = !ptype.isNull() && ptype->isPointerType();
+                if (is_ref_param) {
+                    const bool is_const = is_const_ref_param(ptype);
+                    if (diagnose && !suppress_nested) {
+                        self.check_union_access(arg, state, is_const, "read",
+                                                arg->getSourceRange());
+                    }
+                    if (!is_const) {
+                        invalidate_escaped_expr(arg);
+                        any_non_const_escape = true;
+                    }
+                } else if (is_ptr_param && !is_const_ptr_param(ptype)) {
+                    invalidate_escaped_expr(arg);
+                    any_non_const_escape = true;
+                } else if (ptype.isNull() && arg->getType()->isPointerType() &&
+                           !arg->getType()->getPointeeType().isConstQualified()) {
+                    invalidate_escaped_expr(arg);
+                    any_non_const_escape = true;
+                }
+            }
+            if (any_non_const_escape) {
+                state.invalidate_all_deref_unions();
+                state.invalidate_all_deref_guards();
+            }
+            return true;
+        }
+    };
+
+    void analyze_function(FunctionDecl* fn) {
+        if (!fn || !fn->hasBody() || fn->isDependentContext()) return;
+        if (fn->isDefaulted() || fn->isDeleted()) return;
+        if (!in_scope(fn->getLocation())) return;
+        if (is_tcb_decl(fn)) return;
+
+        llvm::SaveAndRestore<const CXXMethodDecl*> method_scope(
+            current_method, dyn_cast<CXXMethodDecl>(fn));
+
+        PreScan pre(context);
+        pre.TraverseStmt(fn->getBody());
+
+        FlowState entry_state;
+        // For constructors, inspect member initializers and seed `this->u` union fields.
+        if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
+            const CXXRecordDecl* parent = ctor->getParent();
+            for (const CXXCtorInitializer* ci : ctor->inits()) {
+                if (!ci) continue;
+                const Expr* init = ci->getInit();
+                if (init) {
+                    llvm::DenseSet<const Stmt*> empty_cfg;
+                    StmtFlow flow(*this, fn, entry_state, /*diagnose=*/true, empty_cfg, pre, init);
+                    flow.TraverseStmt(const_cast<Expr*>(init));
+                }
+                if (ci->isMemberInitializer() || ci->isIndirectMemberInitializer()) {
+                    const FieldDecl* fd = ci->getMember();
+                    if (fd && record_contains_union(fd->getType().getCanonicalType()->getAsRecordDecl())) {
+                        PathKey fkey;
+                        fkey.root = nullptr;
+                        fkey.fields.push_back(fd->getCanonicalDecl());
+                        if (init) {
+                            seed_union_from_init(entry_state, fkey, fd->getType(), init);
+                        } else {
+                            seed_default_nested_unions(
+                                entry_state, fkey, fd->getType().getCanonicalType()->getAsRecordDecl(),
+                                false);
+                        }
+                    }
+                }
+            }
+            if (parent) {
+                for (const FieldDecl* fd : parent->fields()) {
+                    if (const auto* frd = fd->getType().getCanonicalType()->getAsRecordDecl()) {
+                        if (!record_contains_union(frd)) continue;
+                        PathKey fkey;
+                        fkey.root = nullptr;
+                        fkey.fields.push_back(fd->getCanonicalDecl());
+                        if (entry_state.unions.count(fkey) == 0) {
+                            seed_default_nested_unions(entry_state, fkey, frd, false);
+                        }
+                    }
+                }
+            }
+        }
+
+        CFG::BuildOptions opts;
+        opts.AddImplicitDtors = false;
+        opts.AddTemporaryDtors = false;
+        std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, fn->getBody(), &context, opts);
+        if (!cfg || cfg->size() > 4096) return;
+
+        llvm::DenseSet<const Stmt*> cfg_stmts;
+        for (const CFGBlock* block : *cfg) {
+            if (!block) continue;
+            for (const CFGElement& elem : *block) {
+                if (auto cs = elem.getAs<CFGStmt>()) {
+                    if (const Stmt* s = cs->getStmt()) cfg_stmts.insert(s);
+                }
+            }
+        }
+
+        const unsigned nblocks = cfg->getNumBlockIDs();
+        std::vector<FlowState> in_states(nblocks);
+        std::vector<bool> visited(nblocks, false);
+        std::vector<unsigned> visits(nblocks, 0);
+        std::deque<const CFGBlock*> worklist;
+
+        const CFGBlock* entry = &cfg->getEntry();
+        in_states[entry->getBlockID()] = entry_state;
+        visited[entry->getBlockID()] = true;
+        worklist.push_back(entry);
+
+        auto propagate_edges = [&](const CFGBlock* block, const FlowState& state) {
+            const Stmt* term = block->getTerminatorStmt();
+            unsigned succ_idx = 0;
+            for (const CFGBlock::AdjacentBlock& adj : block->succs()) {
+                const unsigned cur_idx = succ_idx++;
+                const CFGBlock* succ = adj.getReachableBlock();
+                if (!succ) continue;
+                FlowState edge_state = state;
+                if (term) {
+                    if (const auto* sw = dyn_cast<SwitchStmt>(term)) {
+                        PathKey obj_key;
+                        const Expr* sw_cond = sw->getCond();
+                        if (const auto* cv = sw->getConditionVariable(); cv && cv->getInit()) {
+                            sw_cond = cv->getInit();
+                        }
+                        if (extract_tag_object(sw_cond, state, obj_key)) {
+                            if (const auto* cs = dyn_cast_or_null<CaseStmt>(succ->getLabel())) {
+                                if (!cs->getRHS()) {
+                                    const EnumConstantDecl* ecd = nullptr;
+                                    if (extract_enum_const(cs->getLHS(), ecd)) {
+                                        edge_state.proven_tags[obj_key].insert(ecd);
+                                    }
+                                }
+                            }
+                        }
+                    } else if (const auto* bo = dyn_cast<BinaryOperator>(term);
+                               bo && (bo->getOpcode() == BO_LAnd || bo->getOpcode() == BO_LOr)) {
+                        const Expr* peeled = strip_trivial(bo->getLHS());
+                        while (const auto* lbo = dyn_cast_or_null<BinaryOperator>(peeled)) {
+                            if (lbo->getOpcode() == BO_LAnd || lbo->getOpcode() == BO_LOr) {
+                                peeled = strip_trivial(lbo->getRHS());
+                            } else {
+                                break;
+                            }
+                        }
+                        if (cur_idx == 0) {
+                            apply_condition(edge_state, peeled, true);
+                        } else if (cur_idx == 1) {
+                            apply_condition(edge_state, peeled, false);
+                        }
+                    } else if (isa<IfStmt>(term) || isa<WhileStmt>(term) || isa<ForStmt>(term) ||
+                               isa<DoStmt>(term) || isa<ConditionalOperator>(term)) {
+                        const Expr* cond = dyn_cast_or_null<Expr>(block->getTerminatorCondition());
+                        // Clang's CFG already splits top-level `&&` / `||` into preceding
+                        // terminator blocks; peel down to the final RHS operand so a mutation
+                        // inside the RHS cannot be overwritten by a stale LHS guard.
+                        const Expr* peeled = strip_trivial(cond);
+                        while (const auto* lbo = dyn_cast_or_null<BinaryOperator>(peeled)) {
+                            if (lbo->getOpcode() == BO_LAnd || lbo->getOpcode() == BO_LOr) {
+                                peeled = strip_trivial(lbo->getRHS());
+                            } else {
+                                break;
+                            }
+                        }
+                        if (cur_idx == 0) {
+                            apply_condition(edge_state, peeled, true);
+                        } else if (cur_idx == 1) {
+                            apply_condition(edge_state, peeled, false);
+                        }
+                    }
+                }
+                const unsigned sid = succ->getBlockID();
+                const bool first = !visited[sid];
+                if (merge_state_into(in_states[sid], edge_state, first) && visits[sid] < 64) {
+                    visited[sid] = true;
+                    ++visits[sid];
+                    worklist.push_back(succ);
+                }
+            }
+        };
+
+        unsigned steps = 0;
+        while (!worklist.empty() && steps < 65536) {
+            ++steps;
+            const CFGBlock* block = worklist.front();
+            worklist.pop_front();
+            FlowState state = in_states[block->getBlockID()];
+            for (const CFGElement& elem : *block) {
+                if (auto cs = elem.getAs<CFGStmt>()) {
+                    const Stmt* s = cs->getStmt();
+                    if (!s || pre.unevaluated.count(s) != 0) continue;
+                    StmtFlow flow(*this, fn, state, /*diagnose=*/false, cfg_stmts, pre, s);
+                    flow.TraverseStmt(const_cast<Stmt*>(s));
+                }
+            }
+            propagate_edges(block, state);
+        }
+
+        // Second pass: diagnose with converged states.
+        for (const CFGBlock* block : *cfg) {
+            if (!block || !visited[block->getBlockID()]) continue;
+            FlowState state = in_states[block->getBlockID()];
+            for (const CFGElement& elem : *block) {
+                if (auto cs = elem.getAs<CFGStmt>()) {
+                    const Stmt* s = cs->getStmt();
+                    if (!s || pre.unevaluated.count(s) != 0) continue;
+                    StmtFlow flow(*this, fn, state, /*diagnose=*/true, cfg_stmts, pre, s);
+                    flow.TraverseStmt(const_cast<Stmt*>(s));
+                }
+            }
+        }
+    }
+
+public:
+    static constexpr llvm::StringLiteral gate_name = "type";
+    UafWarnings warnings;
+
+    TypeConfusionVisitor(ASTContext& context, std::string checkout)
+        : context(context), checkout(std::move(checkout)) {}
+
+    bool shouldVisitTemplateInstantiations() const { return true; }
+
+#if LLVM_VERSION_MAJOR >= 23
+    bool TraverseExplicitInstantiationDecl(ExplicitInstantiationDecl*) { return true; }
+#endif
+
+    bool TraverseConceptDecl(ConceptDecl*) { return true; }
+    bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
+    bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+    bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+    bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
+    bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
+    bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc, bool = true) { return true; }
+    bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
+
+    bool TraverseCXXTypeidExpr(CXXTypeidExpr* expr) {
+        if (!expr || expr->isTypeOperand() || !expr->isPotentiallyEvaluated()) return true;
+        return TraverseStmt(expr->getExprOperand());
+    }
+
+    bool TraverseCallExpr(CallExpr* call) {
+        if (!call) return true;
+        if (call->isUnevaluatedBuiltinCall(context)) return true;
+        return RecursiveASTVisitor<TypeConfusionVisitor>::TraverseCallExpr(call);
+    }
+
+    bool TraverseIfStmt(IfStmt* stmt) {
+        if (!stmt) return true;
+        if (stmt->isConsteval()) {
+            Stmt* runtime_branch =
+                stmt->isNonNegatedConsteval() ? stmt->getElse() : stmt->getThen();
+            return !runtime_branch || TraverseStmt(runtime_branch);
+        }
+        if (stmt->isConstexpr()) {
+            if (auto selected = stmt->getNondiscardedCase(context)) {
+                if (stmt->getInit() && !TraverseStmt(stmt->getInit())) return false;
+                if (stmt->getConditionVariableDeclStmt() &&
+                    !TraverseStmt(stmt->getConditionVariableDeclStmt()))
+                    return false;
+                return !*selected || TraverseStmt(*selected);
+            }
+        }
+        return RecursiveASTVisitor<TypeConfusionVisitor>::TraverseIfStmt(stmt);
+    }
+
+    bool VisitVarDecl(VarDecl* v) {
+        if (!v || v->isLocalVarDeclOrParm() || !v->hasInit() ||
+            v->getDeclContext()->isDependentContext() || v->getType()->isDependentType() ||
+            v->getInit()->isValueDependent() || v->getInit()->isTypeDependent())
+            return true;
+        if (!in_scope(v->getLocation())) return true;
+        FlowState empty_state;
+        llvm::DenseSet<const Stmt*> empty_cfg;
+        PreScan pre(context);
+        pre.TraverseStmt(v->getInit());
+        StmtFlow flow(*this, nullptr, empty_state, /*diagnose=*/true, empty_cfg, pre, v->getInit());
+        flow.TraverseStmt(v->getInit());
+        return true;
+    }
+
+    bool VisitFunctionDecl(FunctionDecl* fn) {
+        if (fn->isThisDeclarationADefinition()) analyze_function(fn);
+        return true;
+    }
+};

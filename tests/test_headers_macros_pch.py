@@ -92,6 +92,13 @@ inline int hdr_crypto_bad(const safecpp::u8* key SAFECPP_SENSITIVE, const safecp
 inline void* hdr_stack_bad(unsigned long n) {
     return __builtin_alloca(n);
 }
+
+union HdrUnion { int a; float b; };
+inline float hdr_type_bad() {
+    HdrUnion u;
+    u.a = 1;
+    return u.b;
+}
 '''
 
 
@@ -138,7 +145,7 @@ class HeadersMacrosAndPch(unittest.TestCase):
             'safecpp/heap', 'safecpp/allocator', 'safecpp/init',
             'safecpp/reset', 'safecpp/lifetime', 'safecpp/shard',
             'safecpp/sensitive', 'safecpp/cstring', 'safecpp/null',
-            'safecpp/crypto', 'safecpp/stack',
+            'safecpp/crypto', 'safecpp/stack', 'safecpp/type',
         }
         seen_rules = {r['ruleId'] for r in results}
         self.assertEqual(seen_rules, expected_rules, f'missing={expected_rules - seen_rules}')

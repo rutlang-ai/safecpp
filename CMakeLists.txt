@@ -139,6 +139,11 @@ if(SAFECPP_BUILD_TESTS)
     target_link_libraries(test_safecpp_stack_safety PRIVATE safecpp::headers)
     target_compile_options(test_safecpp_stack_safety PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
     add_test(NAME test_safecpp_stack_safety COMMAND test_safecpp_stack_safety)
+    add_executable(test_safecpp_tagged_union tests/test_tagged_union.cc)
+    target_link_libraries(test_safecpp_tagged_union PRIVATE safecpp::headers)
+    target_compile_options(test_safecpp_tagged_union PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+    add_test(NAME test_safecpp_tagged_union COMMAND test_safecpp_tagged_union)
+
     add_executable(test_safecpp_trap_death_bin tests/test_trap_death.cc)
     target_link_libraries(test_safecpp_trap_death_bin PRIVATE safecpp::headers)
     target_compile_options(test_safecpp_trap_death_bin PRIVATE -O2 -fno-exceptions -fno-rtti -Wall -Wextra)
@@ -240,6 +245,12 @@ if(SAFECPP_BUILD_TESTS)
                 -Werror=unused-result -Xclang -verify -Xclang -verify-ignore-unexpected=note
                 -I${CMAKE_CURRENT_SOURCE_DIR}/include
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stack_safety_compile_fail.cc
+        )
+        add_test(NAME test_safecpp_tagged_union_compile_fail
+            COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only
+                -Werror=unused-result -Xclang -verify -Xclang -verify-ignore-unexpected=note
+                -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tagged_union_compile_fail.cc
         )
         add_test(NAME test_safecpp_sensitive_context_codegen
             COMMAND ${CMAKE_COMMAND}
@@ -351,6 +362,14 @@ if(SAFECPP_BUILD_TESTS)
                     -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
                     -Xclang -add-plugin -Xclang safecpp-uaf-stack-gate
                     -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/stack_safety_win64_constructor_cases.cc
+            )
+            add_test(NAME test_safecpp_type_confusion_gate
+                COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0
+                    -Wno-reinterpret-base-class
+                    -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                    -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
+                    -Xclang -add-plugin -Xclang safecpp-uaf-type-gate
+                    -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/type_confusion_cases.cc
             )
             foreach(suite IN ITEMS contract resource view init_contract span loop interval input callback storage_invalidation reentrant)
                 add_test(NAME test_safecpp_uaf_${suite}s

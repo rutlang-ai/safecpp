@@ -14,6 +14,9 @@ CASES = [
     ('range_dec_oob', 'range_int decrement exceeds lower bound'),
     ('non_null_assume_null', 'safecpp::non_null::assume_non_null received nullptr'),
     ('nullable_unwrap_null', 'safecpp::nullable_ptr::unwrap_or_trap called on nullptr'),
+    ('tagged_union_wrong_tag', 'safecpp::tagged_union::get_or_trap called with inactive tag'),
+    ('tagged_union_empty_tag', 'safecpp::tagged_union::tag_or_trap called on empty union'),
+    ('tagged_union_empty_visit', 'safecpp::tagged_union::visit called on empty union'),
 ]
 
 

@@ -1,5 +1,6 @@
 // Check native integer conversions after Clang resolves aliases and promotions.
 #include "clang/AST/Attr.h"
+#include "clang/AST/CXXInheritance.h"
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/ExprConcepts.h"
@@ -10045,6 +10046,8 @@ static bool match_byte_write_op(const CallExpr* call, ByteWriteOp& out) {
 #include "null_safety.inc"
 #include "crypto_safety.inc"
 #include "stack_safety.inc"
+#include "type_confusion.inc"
+
 // In coverage mode the driver needs positive evidence from each visitor,
 // even when the translation unit produces no diagnostics.
 template <typename Visitor, bool (Visitor::*Finish)() = nullptr>
@@ -10285,3 +10288,6 @@ class UafStackGateAction : public PluginASTAction {
 static FrontendPluginRegistry::Add<UafStackGateAction> stack_registration(
     "safecpp-uaf-stack-gate",
     "Check dynamic stack allocations, oversized stack frames, and unbounded recursion");
+static FrontendPluginRegistry::Add<UafGateAction<TypeConfusionVisitor>> type_registration(
+    "safecpp-uaf-type-gate",
+    "Check untagged union active members, unsafe downcasts, and unrelated record pointer casts");

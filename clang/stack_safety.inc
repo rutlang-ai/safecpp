@@ -1688,10 +1688,12 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             const ParmVarDecl* param = dae->getParam();
             if (param && !active_default_args.insert(param).second) return true;
             const SourceRange used_range =
-                dae->getUsedLocation().isValid() ? SourceRange(dae->getUsedLocation())
-                                                 : fallback_range;
+                !default_arg_anchor && dae->getUsedLocation().isValid()
+                    ? SourceRange(dae->getUsedLocation())
+                    : fallback_range;
             llvm::SaveAndRestore<SourceRange> saved_range(fallback_range, used_range);
-            llvm::SaveAndRestore<const Expr*> saved_anchor(default_arg_anchor, dae);
+            llvm::SaveAndRestore<const Expr*> saved_anchor(
+                default_arg_anchor, default_arg_anchor ? default_arg_anchor : dae);
             const bool ok = TraverseStmt(dae->getExpr());
             if (param) active_default_args.erase(param);
             return ok;

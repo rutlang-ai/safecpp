@@ -1038,6 +1038,14 @@ int ok_unreachable_default_arg_rec() {
     return 0;
 }
 
+int bad_nested_default_arg_rec();
+void helper_inner_default_arg(int = bad_nested_default_arg_rec()) {}
+void helper_outer_default_arg(int = (helper_inner_default_arg(), 0)) {}
+int bad_nested_default_arg_rec() {
+    helper_outer_default_arg();  // expected-warning {{recursive call to 'bad_nested_default_arg_rec' via default argument calling 'bad_nested_default_arg_rec' has no bounded depth guard}}
+    return 0;
+}
+
 unsigned bad_const_ptr_join_const_cast(unsigned d, bool c) {
     if (!d) return 0;
     unsigned other = 0;

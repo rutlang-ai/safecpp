@@ -999,6 +999,112 @@ int bad_ptr_union_subobject_write_via_alias(SubObjUnion* p, SubObjUnion* alias) 
     return p->s.x;   // expected-warning {{[type] unproven active union member 's' on read}}
 }
 
+// Codex P2 regression 7: escaped local unions/guards invalidated on subsequent alias writes
+int bad_escaped_local_union_ptr_alias_write() {
+    RawPair u{};
+    RawPair* p = &u;
+    u.a = 1;
+    p->b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_escaped_local_union_ref_alias_write() {
+    RawPair u{};
+    RawPair& r = u;
+    u.a = 1;
+    r.b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+void bad_ref_param_union_alias_write(RawPair& u, RawPair* alias) {
+    u.a = 1;
+    alias->b = 2.0f;
+    (void)static_cast<int>(u.a);  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_escaped_local_guard_alias_write() {
+    Base b{};
+    Base* p = &b;
+    if (b.kind == NodeKind::Derived) {
+        p->kind = NodeKind::Other;
+        return static_cast<Derived&>(b).extra;  // expected-warning {{[type] type confusion: unsafe downcast from 'Base&' to 'Derived&' via static_cast without verified type-tag guard}}
+    }
+    return 0;
+}
+
+// Codex P2 regression 8: constructor arguments reading inactive union members / escaping refs
+struct CopyStruct {
+    int x;
+};
+union CopyUnion {
+    CopyStruct s;
+    int i;
+};
+
+CopyStruct bad_ctor_copy_inactive_union_member() {
+    CopyUnion v{.i = 1};
+    CopyStruct copied = v.s;  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'i')}}
+    return copied;
+}
+
+void take_copy_struct(CopyStruct);
+void bad_ctor_byval_arg_inactive_union_member() {
+    CopyUnion v{.i = 1};
+    take_copy_struct(v.s);  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'i')}}
+}
+
+CopyStruct ok_ctor_copy_active_union_member() {
+    CopyUnion v{.s = CopyStruct{42}};
+    CopyStruct copied = v.s;
+    return copied;
+}
+
+struct MutRefCtor {
+    explicit MutRefCtor(RawPair&);
+};
+
+int bad_ctor_nonconst_ref_escapes_union() {
+    RawPair u{.a = 1};
+    MutRefCtor m(u);
+    (void)m;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+// Codex P2 regression 9: propagate nested union facts through implicit copy/move ctors
+struct OuterUnionHolder {
+    RawPair u;
+};
+
+int ok_implicit_copy_nested_union() {
+    OuterUnionHolder a{{.a = 7}};
+    OuterUnionHolder b = a;
+    return b.u.a;
+}
+
+int ok_implicit_move_nested_union() {
+    OuterUnionHolder a{{.a = 7}};
+    OuterUnionHolder b(static_cast<OuterUnionHolder&&>(a));
+    return b.u.a;
+}
+
+int ok_implicit_functional_copy_nested_union() {
+    OuterUnionHolder a{{.a = 7}};
+    OuterUnionHolder b = OuterUnionHolder(a);
+    return b.u.a;
+}
+
+float bad_implicit_copy_nested_union_inactive() {
+    OuterUnionHolder a{{.a = 7}};
+    OuterUnionHolder b = a;
+    return b.u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_implicit_copy_nested_union_uninit() {
+    OuterUnionHolder a;
+    OuterUnionHolder b = a;
+    return b.u.a;  // expected-warning {{[type] read from uninitialized union member 'a'}}
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

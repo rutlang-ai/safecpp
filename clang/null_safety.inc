@@ -3624,6 +3624,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
     // Transfer-function & sink-checking visitor for a single CFG statement.
     class AggInitElemCollector;
     class StmtFlow : public RecursiveASTVisitor<StmtFlow> {
+        friend class NullSafetyVisitor;
         friend class AggInitElemCollector;
         NullSafetyVisitor& owner;
         const FunctionDecl* enclosing_fn;
@@ -8086,13 +8087,6 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         }
         llvm::SaveAndRestore<const CXXRecordDecl*> this_rec_guard(current_this_rec, this_rec);
 
-        // 1. Collect unevaluated sub-statements (sizeof, decltype, noexcept, requires, typeid)
-        // and polymorphic `typeid(*p)` indirections (null-safe; throws std::bad_typeid).
-        llvm::DenseSet<const Stmt*> unevaluated_stmts;
-        UnevaluatedStmtCollector(context, unevaluated_stmts).TraverseStmt(fn->getBody());
-        llvm::SmallPtrSet<const UnaryOperator*, 4> typeid_exempt_derefs;
-        TypeidExemptDerefCollector(typeid_exempt_derefs).TraverseStmt(fn->getBody());
-
         // 2. Build entry state from parameter contracts and caller-supplied parameter aliasing.
         FlowState entry_state;
         struct AliasParam {
@@ -8260,172 +8254,6 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
         }
 
-        // 2b. Check constructor member initializers (in declaration order), including in-class
-        // default member initializers.
-        if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
-            llvm::DenseSet<const Stmt*> empty_cfg;
-            for (const CXXCtorInitializer* init : ctor->inits()) {
-                if (!init || (!init->isWritten() && !init->isInClassMemberInitializer()) ||
-                    !init->getInit())
-                    continue;
-                const Expr* init_expr = init->getInit();
-                SourceRange diag_range = init->getSourceRange();
-                if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(init_expr)) {
-                    init_expr = def_init->getExpr();
-                    if (!init_expr) continue;
-                    diag_range = init_expr->getSourceRange();
-                }
-                PreMoveStatusMap init_pre_move;
-                StmtFlow init_flow(*this, fn, entry_state, /*diagnose=*/true, empty_cfg, init_expr,
-                                   init_pre_move, &typeid_exempt_derefs);
-                init_flow.TraverseStmt(const_cast<Expr*>(init_expr));
-                if (const FieldDecl* fd = init->getMember();
-                    fd && is_trackable_ptr_type(fd->getType())) {
-                    if (is_decl_annotated_nonnull(fd, fd->getType())) {
-                        check_nonnull_expr(init_expr, diag_range, entry_state,
-                                           "initialization of SAFECPP_NONNULL field '" +
-                                               fd->getNameAsString() + "'",
-                                           &init_pre_move);
-                    }
-                    PointerKey fk;
-                    fk.root = nullptr;
-                    fk.fields.push_back(fd);
-                    set_key_status(entry_state, fk,
-                                   classify_expr(init_expr, entry_state, nullptr, &init_pre_move));
-                }
-            }
-        }
-
-        // 2c. Track SAFECPP_NONNULL fields in user-provided constructors:
-        // - Omitted fields of non-delegating constructors start as may-be-null (never trusted at
-        //   entry before assignment) and must reach proven-non-null on every normal exit.
-        // - Initialized fields, delegating constructors, and embedded non-union record subobjects
-        //   must not exit in may-be-null / proven-null state without being re-established.
-        llvm::DenseSet<const FieldDecl*> omitted_nonnull_ctor_fields;
-        std::vector<PointerKey> checked_nonnull_ctor_fields;
-        const CXXConstructorDecl* checked_ctor = nullptr;
-        if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn);
-            ctor && !ctor->isDefaulted() && !ctor->isDeleted() && ctor->isUserProvided() &&
-            ctor->getParent() && ctor->getParent()->isCompleteDefinition() &&
-            !ctor->getParent()->isUnion()) {
-            checked_ctor = ctor;
-            llvm::DenseSet<const FieldDecl*> init_fields;
-            llvm::DenseSet<const FieldDecl*> explicit_init_fields;
-            llvm::DenseSet<const CXXRecordDecl*> written_base_inits;
-            if (!ctor->isDelegatingConstructor()) {
-                for (const CXXCtorInitializer* init : ctor->inits()) {
-                    if (!init) continue;
-                    if ((init->isMemberInitializer() || init->isInClassMemberInitializer()) &&
-                        init->getMember()) {
-                        init_fields.insert(init->getMember());
-                        if (init->isWritten() || init->isInClassMemberInitializer()) {
-                            explicit_init_fields.insert(init->getMember());
-                        }
-                    } else if (init->isBaseInitializer() && init->isWritten() &&
-                               init->getBaseClass()) {
-                        if (const auto* brd = init->getBaseClass()->getAsCXXRecordDecl()) {
-                            written_base_inits.insert(brd->getCanonicalDecl());
-                        }
-                    }
-                }
-            }
-            std::set<PointerKey> checked_set;
-            auto collect_ctor_nonnull_fields =
-                [&](const auto& self, const RecordDecl* rd, const CXXRecordDecl* outer_base_rec,
-                    const llvm::SmallVectorImpl<const CXXRecordDecl*>& cur_base_path,
-                    const PointerKey& prefix, unsigned depth, unsigned base_depth,
-                    bool in_base, bool in_array, bool all_unit_array,
-                    bool arr_omitted) -> void {
-                if (!rd || !rd->isCompleteDefinition() || rd->isUnion() || depth >= 4 ||
-                    base_depth >= 8) {
-                    return;
-                }
-                const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd);
-                const bool cur_arr_omitted =
-                    (depth > 0 || in_base) && arr_omitted &&
-                    !(cxx_rd && cxx_rd->hasDefinition() &&
-                      cxx_rd->hasUserProvidedDefaultConstructor());
-                if (cxx_rd) {
-                    for (const CXXBaseSpecifier& base : cxx_rd->bases()) {
-                        if (const auto* brd = base.getType()->getAsCXXRecordDecl()) {
-                            llvm::SmallVector<const CXXRecordDecl*, 4> next_path(
-                                cur_base_path.begin(), cur_base_path.end());
-                            next_path.push_back(brd->getCanonicalDecl());
-                            const bool base_arr_omitted =
-                                (depth == 0 && !in_base)
-                                    ? (!ctor->isDelegatingConstructor() &&
-                                       written_base_inits.count(brd->getCanonicalDecl()) == 0)
-                                    : cur_arr_omitted;
-                            self(self, brd, outer_base_rec, next_path, prefix, depth,
-                                 base_depth + 1, /*in_base=*/true, in_array, all_unit_array,
-                                 base_arr_omitted);
-                        }
-                    }
-                }
-                for (const FieldDecl* fd : rd->fields()) {
-                    if (!fd) continue;
-                    const QualType fty = fd->getType();
-                    if (fty->isReferenceType()) continue;
-                    PointerKey fk = prefix;
-                    const unsigned field_idx = static_cast<unsigned>(fk.fields.size());
-                    fk.fields.push_back(fd);
-                    if (!cur_base_path.empty() && outer_base_rec &&
-                        has_ambiguous_base(outer_base_rec, cur_base_path.back())) {
-                        for (const CXXRecordDecl* brd : cur_base_path) {
-                            fk.base_steps.push_back({field_idx, brd});
-                        }
-                    }
-                    const QualType elem_ty = unwrap_nonzero_array_type(fty);
-                    const bool is_array_field = !elem_ty.isNull() && elem_ty != fty;
-                    if (elem_ty.isNull()) continue;
-                    const bool next_in_array = in_array || is_array_field;
-                    const bool next_unit =
-                        is_array_field
-                            ? (in_array ? (all_unit_array && is_unit_array_type(fty))
-                                        : is_unit_array_type(fty))
-                            : all_unit_array;
-                    const bool field_omitted =
-                        (depth == 0 && !in_base && !ctor->isDelegatingConstructor() &&
-                         init_fields.count(fd) == 0);
-                    const bool explicit_field_omitted =
-                        (depth == 0 && !in_base)
-                            ? (!ctor->isDelegatingConstructor() &&
-                               explicit_init_fields.count(fd) == 0)
-                            : (cur_arr_omitted && !fd->hasInClassInitializer());
-                    if (is_trackable_ptr_type(elem_ty) && is_decl_annotated_nonnull(fd, fty)) {
-                        if (next_in_array) {
-                            if (explicit_field_omitted && !fd->hasInClassInitializer()) {
-                                entry_state.dirty_nonnull_contracts.insert(
-                                    {fk, /*is_array_elem=*/true, next_unit});
-                            }
-                        } else {
-                            if (checked_set.insert(fk).second) {
-                                checked_nonnull_ctor_fields.push_back(fk);
-                            }
-                            if (field_omitted) {
-                                omitted_nonnull_ctor_fields.insert(fd);
-                                entry_state.may_be_null.insert(fk);
-                                entry_state.proven_nonnull.erase(fk);
-                            }
-                        }
-                    } else if (const auto* sub_rd = elem_ty->getAsRecordDecl()) {
-                        llvm::SmallVector<const CXXRecordDecl*, 4> empty_path;
-                        self(self, sub_rd, dyn_cast<CXXRecordDecl>(sub_rd), empty_path, fk,
-                             depth + 1, /*base_depth=*/0, /*in_base=*/in_base, next_in_array,
-                             next_unit, explicit_field_omitted);
-                    }
-                }
-            };
-            PointerKey this_prefix;
-            this_prefix.root = nullptr;
-            llvm::SmallVector<const CXXRecordDecl*, 4> empty_base_path;
-            collect_ctor_nonnull_fields(collect_ctor_nonnull_fields, ctor->getParent(),
-                                        ctor->getParent(), empty_base_path, this_prefix,
-                                        /*depth=*/0, /*base_depth=*/0, /*in_base=*/false,
-                                        /*in_array=*/false, /*all_unit_array=*/false,
-                                        /*arr_omitted=*/false);
-        }
-
         // 3. Build Clang CFG and run forward fixed-point dataflow with branch refinement.
         CFG::BuildOptions opts;
         opts.AddImplicitDtors = true;
@@ -8449,13 +8277,24 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         opts.setAlwaysAdd(Stmt::CXXReinterpretCastExprClass);
         opts.setAlwaysAdd(Stmt::CXXConstCastExprClass);
         opts.setAlwaysAdd(Stmt::CXXFunctionalCastExprClass);
-        std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, fn->getBody(), &context, opts);
-        if (!cfg) return;
-        if (cfg->size() > 4096) {
-            report(fn->getLocation(),
-                   "incomplete null-safety CFG analysis (function exceeds 4096 CFG blocks)");
-            return;
-        }
+        auto run_cfg_on_stmt = [&](Stmt* root_stmt, const FlowState& start_state,
+                                   bool is_fn_body, FlowState* joined_exit_out,
+                                   bool* has_normal_exit_out,
+                                   const llvm::DenseSet<const FieldDecl*>* omitted_ctor_fields,
+                                   const std::vector<PointerKey>* checked_ctor_fields,
+                                   const CXXConstructorDecl* active_checked_ctor) -> bool {
+            if (!root_stmt) return true;
+            llvm::DenseSet<const Stmt*> unevaluated_stmts;
+            UnevaluatedStmtCollector(context, unevaluated_stmts).TraverseStmt(root_stmt);
+            llvm::SmallPtrSet<const UnaryOperator*, 4> typeid_exempt_derefs;
+            TypeidExemptDerefCollector(typeid_exempt_derefs).TraverseStmt(root_stmt);
+            std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, root_stmt, &context, opts);
+            if (!cfg) return !is_fn_body;
+            if (cfg->size() > 4096) {
+                report(fn->getLocation(),
+                       "incomplete null-safety CFG analysis (function exceeds 4096 CFG blocks)");
+                return false;
+            }
 
         auto apply_implicit_dtor = [&](const CFGElement& elem, FlowState& state) {
             auto id = elem.getAs<CFGImplicitDtor>();
@@ -8471,7 +8310,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         llvm::DenseMap<const Expr*, llvm::SmallVector<RecvTrigger, 1>> recv_triggers;
         llvm::DenseSet<const Expr*> arg_alias_exprs;
         AggInitElemCollector(context, agg_init_exprs, recv_triggers, arg_alias_exprs)
-            .TraverseStmt(fn->getBody());
+            .TraverseStmt(root_stmt);
         auto register_cond_arm = [&](const Expr* arm, const Expr* cond_op) {
             if (!arm || !cond_op) return;
             arm_to_conds[arm].push_back(cond_op);
@@ -8691,7 +8530,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         std::vector<bool> visited(nblocks, false);
         std::deque<const CFGBlock*> worklist;
         const CFGBlock* entry = &cfg->getEntry();
-        in_states[entry->getBlockID()] = entry_state;
+        in_states[entry->getBlockID()] = start_state;
         visited[entry->getBlockID()] = true;
         worklist.push_back(entry);
 
@@ -8838,7 +8677,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
         };
 
-        bool any_dirty_contract_seen = !entry_state.dirty_nonnull_contracts.empty();
+        bool any_dirty_contract_seen = !start_state.dirty_nonnull_contracts.empty();
         unsigned steps = 0;
         while (!worklist.empty() && steps < 65536) {
             ++steps;
@@ -8917,8 +8756,11 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
 
         // 5. Verify SAFECPP_NONNULL fields (including array elements) and invalidated persistent
         // contracts are established / upheld on every normal exit.
-        const bool check_ctor_fields = checked_ctor && !checked_nonnull_ctor_fields.empty();
-        if (check_ctor_fields || any_dirty_contract_seen) {
+        const bool check_ctor_fields =
+            is_fn_body && active_checked_ctor && checked_ctor_fields &&
+            !checked_ctor_fields->empty();
+        const bool check_dirty_exit = is_fn_body && any_dirty_contract_seen;
+        if (joined_exit_out || check_ctor_fields || check_dirty_exit) {
             const CFGBlock& exit_block = cfg->getExit();
             std::set<PointerKey> unestablished;
             std::set<NonNullContractKey> exit_dirty;
@@ -8967,11 +8809,15 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                                 empty_known, edge_exit, feasible);
                     }
                     if (!feasible) continue;
+                    if (joined_exit_out && has_normal_exit_out) {
+                        merge_state_into(*joined_exit_out, edge_exit, !*has_normal_exit_out);
+                        *has_normal_exit_out = true;
+                    }
                     if (check_ctor_fields) {
-                        for (const PointerKey& fk : checked_nonnull_ctor_fields) {
+                        for (const PointerKey& fk : *checked_ctor_fields) {
                             const bool is_omitted =
-                                fk.fields.size() == 1 &&
-                                omitted_nonnull_ctor_fields.count(fk.fields[0]) != 0;
+                                omitted_ctor_fields && fk.fields.size() == 1 &&
+                                omitted_ctor_fields->count(fk.fields[0]) != 0;
                             if (is_omitted) {
                                 if (edge_exit.proven_nonnull.count(fk) == 0) {
                                     unestablished.insert(fk);
@@ -8983,20 +8829,22 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             }
                         }
                     }
-                    exit_dirty.insert(edge_exit.dirty_nonnull_contracts.begin(),
-                                      edge_exit.dirty_nonnull_contracts.end());
+                    if (check_dirty_exit) {
+                        exit_dirty.insert(edge_exit.dirty_nonnull_contracts.begin(),
+                                          edge_exit.dirty_nonnull_contracts.end());
+                    }
                 }
             }
             if (check_ctor_fields) {
-                for (const PointerKey& fk : checked_nonnull_ctor_fields) {
+                for (const PointerKey& fk : *checked_ctor_fields) {
                     if (unestablished.count(fk) == 0) continue;
-                    const CXXRecordDecl* rec = checked_ctor->getParent();
+                    const CXXRecordDecl* rec = active_checked_ctor->getParent();
                     const std::string cname =
                         (rec && rec->getIdentifier()) ? rec->getNameAsString() : "constructor";
                     const std::string field_label =
                         (fk.fields.size() == 1 && fk.fields[0]) ? fk.fields[0]->getNameAsString()
                                                                 : fk.describe();
-                    report(SourceRange(checked_ctor->getLocation(), checked_ctor->getLocation()),
+                    report(SourceRange(active_checked_ctor->getLocation(), active_checked_ctor->getLocation()),
                            "constructor '" + cname +
                                "' exits without establishing non-null contract for SAFECPP_NONNULL "
                                "field '" +
@@ -9007,15 +8855,15 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 if (check_ctor_fields && !dk.is_array_elem && unestablished.count(dk.key) != 0) {
                     continue;
                 }
-                if (checked_ctor && !dk.key.root && !dk.key.fields.empty()) {
-                    const CXXRecordDecl* rec = checked_ctor->getParent();
+                if (active_checked_ctor && !dk.key.root && !dk.key.fields.empty()) {
+                    const CXXRecordDecl* rec = active_checked_ctor->getParent();
                     const std::string cname =
                         (rec && rec->getIdentifier()) ? rec->getNameAsString() : "constructor";
                     const std::string field_label =
                         (dk.key.fields.size() == 1 && dk.key.fields[0])
                             ? dk.key.fields[0]->getNameAsString()
                             : dk.key.describe();
-                    report(SourceRange(checked_ctor->getLocation(), checked_ctor->getLocation()),
+                    report(SourceRange(active_checked_ctor->getLocation(), active_checked_ctor->getLocation()),
                            "constructor '" + cname +
                                "' exits without establishing non-null contract for SAFECPP_NONNULL "
                                "field '" +
@@ -9032,6 +8880,191 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 }
             }
         }
+        return true;
+        };
+
+        // 2b. Analyze constructor member initializers through the CFG in declaration order
+        // (including in-class default member initializers) so side effects inside arguments run
+        // before parent non-null sink checks and earlier sibling expressions are snapshotted.
+        if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
+            llvm::DenseSet<const Stmt*> empty_cfg;
+            for (const CXXCtorInitializer* init : ctor->inits()) {
+                if (!init || (!init->isWritten() && !init->isInClassMemberInitializer()) ||
+                    !init->getInit())
+                    continue;
+                const Expr* init_expr = init->getInit();
+                SourceRange diag_range = init->getSourceRange();
+                if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(init_expr)) {
+                    init_expr = def_init->getExpr();
+                    if (!init_expr) continue;
+                    diag_range = init_expr->getSourceRange();
+                }
+                FlowState init_exit_state;
+                bool has_normal_exit = false;
+                if (!run_cfg_on_stmt(const_cast<Expr*>(init_expr), entry_state,
+                                     /*is_fn_body=*/false, &init_exit_state, &has_normal_exit,
+                                     nullptr, nullptr, nullptr)) {
+                    return;
+                }
+                if (!has_normal_exit) continue;
+                entry_state = std::move(init_exit_state);
+                if (const FieldDecl* fd = init->getMember()) {
+                    if (is_trackable_ptr_type(fd->getType())) {
+                        if (is_decl_annotated_nonnull(fd, fd->getType())) {
+                            check_nonnull_expr(init_expr, diag_range, entry_state,
+                                               "initialization of SAFECPP_NONNULL field '" +
+                                                   fd->getNameAsString() + "'");
+                        }
+                        PointerKey fk;
+                        fk.root = nullptr;
+                        fk.fields.push_back(fd);
+                        set_key_status(entry_state, fk, classify_expr(init_expr, entry_state));
+                    } else if (!fd->getType()->isReferenceType() && fd->getType()->isRecordType()) {
+                        PointerKey fk;
+                        fk.root = nullptr;
+                        fk.fields.push_back(fd);
+                        PreMoveStatusMap xfer_pre_move;
+                        StmtFlow xfer_flow(*this, fn, entry_state, /*diagnose=*/false, empty_cfg,
+                                           init_expr, xfer_pre_move);
+                        xfer_flow.transfer_record_init_statuses(fk, init_expr, /*depth=*/0);
+                    }
+                }
+            }
+        }
+
+        // 2c. Track SAFECPP_NONNULL fields in user-provided constructors:
+        // - Omitted fields of non-delegating constructors start as may-be-null (never trusted at
+        //   entry before assignment) and must reach proven-non-null on every normal exit.
+        // - Initialized fields, delegating constructors, and embedded non-union record subobjects
+        //   must not exit in may-be-null / proven-null state without being re-established.
+        llvm::DenseSet<const FieldDecl*> omitted_nonnull_ctor_fields;
+        std::vector<PointerKey> checked_nonnull_ctor_fields;
+        const CXXConstructorDecl* checked_ctor = nullptr;
+        if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn);
+            ctor && !ctor->isDefaulted() && !ctor->isDeleted() && ctor->isUserProvided() &&
+            ctor->getParent() && ctor->getParent()->isCompleteDefinition() &&
+            !ctor->getParent()->isUnion()) {
+            checked_ctor = ctor;
+            llvm::DenseSet<const FieldDecl*> init_fields;
+            llvm::DenseSet<const FieldDecl*> explicit_init_fields;
+            llvm::DenseSet<const CXXRecordDecl*> written_base_inits;
+            if (!ctor->isDelegatingConstructor()) {
+                for (const CXXCtorInitializer* init : ctor->inits()) {
+                    if (!init) continue;
+                    if ((init->isMemberInitializer() || init->isInClassMemberInitializer()) &&
+                        init->getMember()) {
+                        init_fields.insert(init->getMember());
+                        if (init->isWritten() || init->isInClassMemberInitializer()) {
+                            explicit_init_fields.insert(init->getMember());
+                        }
+                    } else if (init->isBaseInitializer() && init->isWritten() &&
+                               init->getBaseClass()) {
+                        if (const auto* brd = init->getBaseClass()->getAsCXXRecordDecl()) {
+                            written_base_inits.insert(brd->getCanonicalDecl());
+                        }
+                    }
+                }
+            }
+            std::set<PointerKey> checked_set;
+            auto collect_ctor_nonnull_fields =
+                [&](const auto& self, const RecordDecl* rd, const CXXRecordDecl* outer_base_rec,
+                    const llvm::SmallVectorImpl<const CXXRecordDecl*>& cur_base_path,
+                    const PointerKey& prefix, unsigned depth, unsigned base_depth,
+                    bool in_base, bool in_array, bool all_unit_array,
+                    bool arr_omitted) -> void {
+                if (!rd || !rd->isCompleteDefinition() || rd->isUnion() || depth >= 4 ||
+                    base_depth >= 8) {
+                    return;
+                }
+                const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd);
+                const bool cur_arr_omitted =
+                    (depth > 0 || in_base) && arr_omitted &&
+                    !(cxx_rd && cxx_rd->hasDefinition() &&
+                      cxx_rd->hasUserProvidedDefaultConstructor());
+                if (cxx_rd) {
+                    for (const CXXBaseSpecifier& base : cxx_rd->bases()) {
+                        if (const auto* brd = base.getType()->getAsCXXRecordDecl()) {
+                            llvm::SmallVector<const CXXRecordDecl*, 4> next_path(
+                                cur_base_path.begin(), cur_base_path.end());
+                            next_path.push_back(brd->getCanonicalDecl());
+                            const bool base_arr_omitted =
+                                (depth == 0 && !in_base)
+                                    ? (!ctor->isDelegatingConstructor() &&
+                                       written_base_inits.count(brd->getCanonicalDecl()) == 0)
+                                    : cur_arr_omitted;
+                            self(self, brd, outer_base_rec, next_path, prefix, depth,
+                                 base_depth + 1, /*in_base=*/true, in_array, all_unit_array,
+                                 base_arr_omitted);
+                        }
+                    }
+                }
+                for (const FieldDecl* fd : rd->fields()) {
+                    if (!fd) continue;
+                    const QualType fty = fd->getType();
+                    if (fty->isReferenceType()) continue;
+                    PointerKey fk = prefix;
+                    const unsigned field_idx = static_cast<unsigned>(fk.fields.size());
+                    fk.fields.push_back(fd);
+                    if (!cur_base_path.empty() && outer_base_rec &&
+                        has_ambiguous_base(outer_base_rec, cur_base_path.back())) {
+                        for (const CXXRecordDecl* brd : cur_base_path) {
+                            fk.base_steps.push_back({field_idx, brd});
+                        }
+                    }
+                    const QualType elem_ty = unwrap_nonzero_array_type(fty);
+                    const bool is_array_field = !elem_ty.isNull() && elem_ty != fty;
+                    if (elem_ty.isNull()) continue;
+                    const bool next_in_array = in_array || is_array_field;
+                    const bool next_unit =
+                        is_array_field
+                            ? (in_array ? (all_unit_array && is_unit_array_type(fty))
+                                        : is_unit_array_type(fty))
+                            : all_unit_array;
+                    const bool field_omitted =
+                        (depth == 0 && !in_base && !ctor->isDelegatingConstructor() &&
+                         init_fields.count(fd) == 0);
+                    const bool explicit_field_omitted =
+                        (depth == 0 && !in_base)
+                            ? (!ctor->isDelegatingConstructor() &&
+                               explicit_init_fields.count(fd) == 0)
+                            : (cur_arr_omitted && !fd->hasInClassInitializer());
+                    if (is_trackable_ptr_type(elem_ty) && is_decl_annotated_nonnull(fd, fty)) {
+                        if (next_in_array) {
+                            if (explicit_field_omitted && !fd->hasInClassInitializer()) {
+                                entry_state.dirty_nonnull_contracts.insert(
+                                    {fk, /*is_array_elem=*/true, next_unit});
+                            }
+                        } else {
+                            if (checked_set.insert(fk).second) {
+                                checked_nonnull_ctor_fields.push_back(fk);
+                            }
+                            if (field_omitted) {
+                                omitted_nonnull_ctor_fields.insert(fd);
+                                entry_state.may_be_null.insert(fk);
+                                entry_state.proven_nonnull.erase(fk);
+                            }
+                        }
+                    } else if (const auto* sub_rd = elem_ty->getAsRecordDecl()) {
+                        llvm::SmallVector<const CXXRecordDecl*, 4> empty_path;
+                        self(self, sub_rd, dyn_cast<CXXRecordDecl>(sub_rd), empty_path, fk,
+                             depth + 1, /*base_depth=*/0, /*in_base=*/in_base, next_in_array,
+                             next_unit, explicit_field_omitted);
+                    }
+                }
+            };
+            PointerKey this_prefix;
+            this_prefix.root = nullptr;
+            llvm::SmallVector<const CXXRecordDecl*, 4> empty_base_path;
+            collect_ctor_nonnull_fields(collect_ctor_nonnull_fields, ctor->getParent(),
+                                        ctor->getParent(), empty_base_path, this_prefix,
+                                        /*depth=*/0, /*base_depth=*/0, /*in_base=*/false,
+                                        /*in_array=*/false, /*all_unit_array=*/false,
+                                        /*arr_omitted=*/false);
+        }
+
+        run_cfg_on_stmt(fn->getBody(), entry_state, /*is_fn_body=*/true, nullptr, nullptr,
+                        &omitted_nonnull_ctor_fields, &checked_nonnull_ctor_fields,
+                        checked_ctor);
     }
 
 public:

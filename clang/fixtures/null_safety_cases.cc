@@ -5961,3 +5961,83 @@ int ok_custom_placement_new_obj_alias_mutated_by_init_other(int& x) {
     (void)new (a) R42ObjPlaceBox{(a = &t, 7)};  // expected-warning {{unsequenced modification and access to 'a'}}
     return *t.p;
 }
+
+// -----------------------------------------------------------------------------
+// 55. Constructor member-initializer CFG evaluation order
+// -----------------------------------------------------------------------------
+
+extern int g_r43_val;
+extern int r43_consume(int* q SAFECPP_NONNULL);
+extern int r43_consume2(int* q SAFECPP_NONNULL, int n);
+
+struct OkCtorInitArgSideEffectBeforeCall {
+    int* p;
+    int n;
+    OkCtorInitArgSideEffectBeforeCall() : p(nullptr), n(r43_consume((p = &g_r43_val, p))) {}
+};
+
+struct BadCtorInitArgSideEffectNullBeforeCall {
+    int* p;
+    int n;
+    BadCtorInitArgSideEffectNullBeforeCall()
+        : p(&g_r43_val),
+          n(r43_consume((p = nullptr, p))) {}  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'r43_consume' of 'this.p'}}
+};
+
+struct OkCtorInitDerefAfterCommaAssign {
+    int* p;
+    int n;
+    OkCtorInitDerefAfterCommaAssign() : p(nullptr), n(*(p = &g_r43_val, p)) {}
+};
+
+struct BadCtorInitDerefAfterCommaNull {
+    int* p;
+    int n;
+    BadCtorInitDerefAfterCommaNull()
+        : p(&g_r43_val),
+          n(*(p = nullptr, p)) {}  // expected-warning {{[null] definite null pointer dereference of 'this.p'}}
+};
+
+struct BadCtorInitEarlierArgNullLaterMutated {
+    int* p;
+    int n;
+    BadCtorInitEarlierArgNullLaterMutated()
+        : p(nullptr),
+          n(r43_consume2(p, (p = &g_r43_val, 0))) {}  // expected-warning {{unsequenced modification and access to 'p'}} expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'r43_consume2' of 'this.p'}}
+};
+
+struct OkCtorInitTernaryGuard {
+    int n;
+    explicit OkCtorInitTernaryGuard(int* q) : n(q ? *q : 0) {}
+};
+
+struct OkCtorInitCondCallAfterAssign {
+    int* p;
+    int n;
+    explicit OkCtorInitCondCallAfterAssign(bool c)
+        : p(nullptr), n(c ? r43_consume((p = &g_r43_val, p)) : 0) {}
+};
+
+struct R43AggNN {
+    int* p SAFECPP_NONNULL;
+    int n;
+};
+struct BadCtorInitAggEarlierElemNullLaterMutated {
+    int* p;
+    R43AggNN s;
+    BadCtorInitAggEarlierElemNullLaterMutated()  // expected-warning {{[null] constructor 'BadCtorInitAggEarlierElemNullLaterMutated' exits without establishing non-null contract for SAFECPP_NONNULL field 'this.s.p'}}
+        : p(nullptr),
+          s{p, (p = &g_r43_val, 0)} {}  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p' of 'this.p'}}
+};
+
+struct R43AggPlain {
+    int* p;
+    int n;
+};
+struct BadCtorInitPlainAggEarlierElemNullLaterMutated {
+    int* p;
+    R43AggPlain s;
+    BadCtorInitPlainAggEarlierElemNullLaterMutated() : p(nullptr), s{p, (p = &g_r43_val, 0)} {
+        (void)*s.p;  // expected-warning {{[null] definite null pointer dereference of 'this.s.p'}}
+    }
+};

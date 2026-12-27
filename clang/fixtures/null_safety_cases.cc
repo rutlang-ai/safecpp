@@ -2489,3 +2489,95 @@ int bad_unique_release_null_and_unchecked(int* raw) {
     std::unique_ptr<int> unk_p(raw);
     return *null_p.release() + *unk_p.release();  // expected-warning {{[null] definite null pointer dereference of return value of 'release'}} expected-warning {{[null] dereference of unchecked pointer return value of 'release'}}
 }
+
+// --- 27. Regression tests for indirect object-alias updates and conditional init effects ---
+
+int bad_indirect_obj_ptr_rebind_tracks_new_target(AliasSlot s, AliasSlot t) {
+    AliasSlot* a = &s;
+    AliasSlot** pp = &a;
+    *pp = &t;
+    if (!a || !a->p) return 0;
+    t.p = nullptr;
+    return *a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+int ok_indirect_obj_ptr_rebind_drops_old_target(AliasSlot s, AliasSlot t) {
+    AliasSlot* a = &s;
+    AliasSlot** pp = &a;
+    *pp = &t;
+    if (!a || !a->p) return 0;
+    s.p = nullptr;
+    return *a->p;
+}
+
+int bad_indirect_obj_ptr_opaque_rebind(AliasSlot s, AliasSlot t) {
+    AliasSlot* a = &s;
+    AliasSlot** pp = &a;
+    *pp = pick_alias(&t);
+    if (!a || !a->p) return 0;
+    t.p = nullptr;
+    return *a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+int bad_multi_ref_obj_ptr_rebind(AliasSlot s, AliasSlot t, AliasSlot u, bool c) {
+    AliasSlot* a1 = &s;
+    AliasSlot* a2 = &u;
+    AliasSlot*& r = c ? a1 : a2;
+    r = &t;
+    if (!a1 || !a1->p) return 0;
+    t.p = nullptr;
+    return *a1->p;  // expected-warning {{[null] dereference of pointer 'a1.p' that may be null on at least one path}}
+}
+
+struct CondInitTernaryMayBeNull {
+    int x;
+    int* p;
+    int n;
+    CondInitTernaryMayBeNull(bool c) : x(1), p(&x), n(c ? (p = nullptr, 0) : 0) {
+        (void)*p;  // expected-warning {{[null] dereference of pointer 'this.p' that may be null on at least one path}}
+    }
+};
+
+struct CondInitAndMayBeNull {
+    int x;
+    int* p;
+    int n;
+    CondInitAndMayBeNull(bool c) : x(1), p(&x), n(c && (p = nullptr, true)) {
+        (void)*p;  // expected-warning {{[null] dereference of pointer 'this.p' that may be null on at least one path}}
+    }
+};
+
+struct CondInitOrMayBeNull {
+    int x;
+    int* p;
+    int n;
+    CondInitOrMayBeNull(bool c) : x(1), p(&x), n(!c || (p = nullptr, false)) {
+        (void)*p;  // expected-warning {{[null] dereference of pointer 'this.p' that may be null on at least one path}}
+    }
+};
+
+struct CondInitTrueTernaryDefiniteNull {
+    int x;
+    int* p;
+    int n;
+    CondInitTrueTernaryDefiniteNull() : x(1), p(&x), n(true ? (p = nullptr, 0) : 0) {
+        (void)*p;  // expected-warning {{[null] definite null pointer dereference of 'this.p'}}
+    }
+};
+
+struct OkCondInitBothBranchesNonNull {
+    int x;
+    int* p;
+    int n;
+    OkCondInitBothBranchesNonNull(bool c) : x(1), p(nullptr), n(c ? (p = &x, 0) : (p = &x, 0)) {
+        (void)*p;
+    }
+};
+
+struct BadCondInitNonNullFieldAssign {
+    int x;
+    int* p SAFECPP_NONNULL;
+    int n;
+    BadCondInitNonNullFieldAssign(bool c)
+        : x(1), p(&x), n(c ? (p = nullptr, 0) : 0) {}  // expected-warning {{[null] definite null pointer assignment to SAFECPP_NONNULL field 'p' of pointer expression}}
+};

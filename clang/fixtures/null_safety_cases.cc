@@ -956,3 +956,288 @@ int ok_const_ptr_call_preserves_nonmutable(MutHolder* s) {
     touch_const_ptr(s);
     return *s->plain;
 }
+
+// --- 16. Regression tests for EH edges, const indirection fields, and object aliases ---
+
+void may_throw_fn();
+
+int bad_catch_definite_null() {
+    try {
+        may_throw_fn();
+    } catch (...) {
+        int* p = nullptr;
+        return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+    }
+    return 0;
+}
+
+int bad_catch_null_before_assign() {
+    int x = 1;
+    int* p = nullptr;
+    try {
+        may_throw_fn();
+        p = &x;
+    } catch (...) {
+        return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+    }
+    return *p;
+}
+
+int ok_catch_nonnull_before_try() {
+    int x = 1;
+    int* p = &x;
+    try {
+        may_throw_fn();
+    } catch (...) {
+        return *p;
+    }
+    return *p;
+}
+
+int ok_throw_guard(int* p) {
+    if (!p) throw 1;
+    return *p;
+}
+
+int bad_catch_after_null_throw(int* p) {
+    try {
+        if (!p) throw 1;
+    } catch (...) {
+        return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+    }
+    return *p;
+}
+
+int bad_catch_may_throw_after_assign() {
+    int x = 1;
+    int* p = &x;
+    try {
+        may_throw_fn();
+        p = nullptr;
+        may_throw_fn();
+    } catch (...) {
+        return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+    }
+    return 0;
+}
+
+int ok_try_if_else_branch(int* p) {
+    try {
+        if (p) {
+            return *p;
+        }
+    } catch (...) {
+        return 0;
+    }
+    return 0;
+}
+
+struct ConstIndirChild {
+    int* p = nullptr;
+    mutable int* mp = nullptr;
+};
+
+struct ConstIndirParent {
+    ConstIndirChild* child = nullptr;
+    const ConstIndirChild* cchild = nullptr;
+    std::unique_ptr<ConstIndirChild> uchild;
+    std::shared_ptr<const ConstIndirChild> csch;
+    safecpp::non_null<ConstIndirChild*> nn;
+    ConstIndirChild& cref;
+    const ConstIndirChild& ccref;
+    void reset() const;
+};
+
+int bad_const_call_invalidates_nonconst_ptr_pointee(ConstIndirParent& s) {
+    if (!s.child || !s.child->p) return 0;
+    s.reset();
+    return *s.child->p;  // expected-warning {{[null] dereference of pointer 's.child.p' that may be null on at least one path}}
+}
+
+int ok_const_call_preserves_const_ptr_pointee(ConstIndirParent& s) {
+    if (!s.cchild || !s.cchild->p) return 0;
+    s.reset();
+    return *s.cchild->p;
+}
+
+int bad_const_call_invalidates_mutable_behind_const_ptr(ConstIndirParent& s) {
+    if (!s.cchild || !s.cchild->mp) return 0;
+    s.reset();
+    return *s.cchild->mp;  // expected-warning {{[null] dereference of pointer 's.cchild.mp' that may be null on at least one path}}
+}
+
+int bad_const_call_invalidates_unique_pointee(ConstIndirParent& s) {
+    if (!s.uchild || !s.uchild.get()->p) return 0;
+    s.reset();
+    return *s.uchild.get()->p;  // expected-warning {{[null] dereference of pointer 's.uchild.p' that may be null on at least one path}}
+}
+
+int ok_const_call_preserves_const_shared_pointee(ConstIndirParent& s) {
+    if (!s.csch || !s.csch.get()->p) return 0;
+    s.reset();
+    return *s.csch.get()->p;
+}
+
+int bad_const_call_invalidates_non_null_wrapper_pointee(ConstIndirParent& s) {
+    if (!s.nn.get()->p) return 0;
+    s.reset();
+    return *s.nn.get()->p;  // expected-warning {{[null] dereference of pointer 's.nn.p' that may be null on at least one path}}
+}
+
+int bad_const_call_invalidates_nonconst_ref_member(ConstIndirParent& s) {
+    if (!s.cref.p) return 0;
+    s.reset();
+    return *s.cref.p;  // expected-warning {{[null] dereference of pointer 's.cref.p' that may be null on at least one path}}
+}
+
+int ok_const_call_preserves_const_ref_member(ConstIndirParent& s) {
+    if (!s.ccref.p) return 0;
+    s.reset();
+    return *s.ccref.p;
+}
+
+struct AliasSlot {
+    int* p = nullptr;
+    int* q = nullptr;
+    mutable int* mp = nullptr;
+    void mutate() { p = nullptr; }
+    void touch_const() const { mp = nullptr; }
+};
+
+AliasSlot* pick_alias(AliasSlot*);
+
+int bad_alias_field_write_invalidates_obj(AliasSlot s) {
+    AliasSlot* alias = &s;
+    if (!s.p) return 0;
+    alias->p = nullptr;
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_obj_field_write_invalidates_alias(AliasSlot s) {
+    AliasSlot* alias = &s;
+    if (!alias->p) return 0;
+    s.p = nullptr;
+    return *alias->p;  // expected-warning {{[null] dereference of pointer 'alias.p' that may be null on at least one path}}
+}
+
+int bad_chained_alias_write_invalidates_obj(AliasSlot s) {
+    AliasSlot* a = &s;
+    AliasSlot* b = a;
+    if (!s.p) return 0;
+    b->p = nullptr;
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_alias_whole_assign_invalidates_obj(AliasSlot s) {
+    AliasSlot* alias = &s;
+    if (!s.p) return 0;
+    *alias = AliasSlot{nullptr};
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_alias_nonconst_method_invalidates_obj(AliasSlot s) {
+    AliasSlot* alias = &s;
+    if (!s.p) return 0;
+    alias->mutate();
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_ref_alias_write_invalidates_obj(AliasSlot s) {
+    AliasSlot& ref = s;
+    if (!s.p) return 0;
+    ref.p = nullptr;
+    return *s.p;  // expected-warning {{[null] definite null pointer dereference of 's.p'}}
+}
+
+int bad_obj_write_invalidates_ref_alias(AliasSlot s) {
+    AliasSlot& ref = s;
+    if (!ref.p) return 0;
+    s.p = nullptr;
+    return *ref.p;  // expected-warning {{[null] definite null pointer dereference of 's.p'}}
+}
+
+int bad_opaque_alias_write_invalidates_escaped_obj(AliasSlot s) {
+    AliasSlot* alias = pick_alias(&s);
+    if (!alias || !s.p) return 0;
+    alias->p = nullptr;
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int ok_opaque_alias_write_preserves_other_field(AliasSlot s) {
+    AliasSlot* alias = pick_alias(&s);
+    if (!alias || !s.q) return 0;
+    alias->p = nullptr;
+    return *s.q;
+}
+
+int ok_alias_write_preserves_unrelated_obj(AliasSlot s1, AliasSlot s2) {
+    AliasSlot* alias = &s1;
+    if (!s2.p) return 0;
+    alias->p = nullptr;
+    return *s2.p;
+}
+
+int ok_alias_reassigned_preserves_old_obj(AliasSlot s1, AliasSlot s2) {
+    AliasSlot* alias = &s1;
+    if (!s1.p) return 0;
+    alias = &s2;
+    alias->p = nullptr;
+    return *s1.p;
+}
+
+int bad_const_method_invalidates_alias_mutable(AliasSlot s) {
+    AliasSlot* alias = &s;
+    if (!alias->mp) return 0;
+    s.touch_const();
+    return *alias->mp;  // expected-warning {{[null] dereference of pointer 'alias.mp' that may be null on at least one path}}
+}
+
+int bad_joined_opaque_alias(AliasSlot s1, AliasSlot s2, bool cond) {
+    AliasSlot* alias = &s1;
+    if (cond) alias = pick_alias(&s2);
+    if (!alias || !s2.p) return 0;
+    alias->p = nullptr;
+    return *s2.p;  // expected-warning {{[null] dereference of pointer 's2.p' that may be null on at least one path}}
+}
+
+struct OuterAlias {
+    AliasSlot inner;
+};
+
+int bad_outer_assign_invalidates_subobj_alias(OuterAlias o) {
+    AliasSlot* alias = &o.inner;
+    if (!alias->p) return 0;
+    o = OuterAlias{};
+    return *alias->p;  // expected-warning {{[null] dereference of pointer 'alias.p' that may be null on at least one path}}
+}
+
+struct OuterMut {
+    mutable AliasSlot mut_inner;
+    AliasSlot plain_inner;
+    void touch() const;
+};
+
+int bad_outer_const_method_invalidates_mutable_subobj_alias(OuterMut o) {
+    AliasSlot* alias = &o.mut_inner;
+    if (!alias->p) return 0;
+    o.touch();
+    return *alias->p;  // expected-warning {{[null] dereference of pointer 'alias.p' that may be null on at least one path}}
+}
+
+int ok_outer_const_method_preserves_nonmutable_subobj_alias(OuterMut o) {
+    AliasSlot* alias = &o.plain_inner;
+    if (!alias->p) return 0;
+    o.touch();
+    return *alias->p;
+}
+
+struct ConstRefToNonConstPtr {
+    ConstIndirChild* const& cptr_ref;
+    void reset() const;
+};
+
+int bad_const_call_invalidates_const_ref_to_nonconst_ptr(ConstRefToNonConstPtr& s) {
+    if (!s.cptr_ref || !s.cptr_ref->p) return 0;
+    s.reset();
+    return *s.cptr_ref->p;  // expected-warning {{[null] dereference of pointer 's.cptr_ref.p' that may be null on at least one path}}
+}

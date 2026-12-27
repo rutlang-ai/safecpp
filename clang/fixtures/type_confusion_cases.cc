@@ -1220,6 +1220,39 @@ int ok_static_cast_ref_active_union_read() {
     return static_cast<const int&>(u.a);
 }
 
+// Codex P2 regression 15: copy/assign of union propagates nested union active members
+union NestedInnerU {
+    int a;
+    float b;
+};
+struct NestedInnerS {
+    NestedInnerU i;
+};
+union NestedOuterU {
+    NestedInnerS s;
+    int n;
+};
+
+float bad_nested_union_assign_stale_member() {
+    NestedOuterU x{.s = {.i = {.a = 1}}};
+    NestedOuterU y{.s = {.i = {.b = 2.0f}}};
+    y = x;
+    return y.s.i.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int ok_nested_union_assign_copied_member() {
+    NestedOuterU x{.s = {.i = {.a = 1}}};
+    NestedOuterU y{.s = {.i = {.b = 2.0f}}};
+    y = x;
+    return y.s.i.a;
+}
+
+float bad_nested_union_copy_init_inactive() {
+    NestedOuterU x{.s = {.i = {.a = 1}}};
+    NestedOuterU y = x;
+    return y.s.i.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

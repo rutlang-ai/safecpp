@@ -119,6 +119,34 @@ static_assert(!__is_constructible(safecpp::tagged_union<MoveTag, int, Pinned>,
                                   safecpp::tagged_union<MoveTag, int, Pinned>&&),
               "pinned tagged_union must not be move-constructible");
 
+struct ThrowingCopyMove {
+    int v = 0;
+    ThrowingCopyMove() noexcept = default;
+    ThrowingCopyMove(const ThrowingCopyMove& o) noexcept(false) : v(o.v) {}
+    ThrowingCopyMove(ThrowingCopyMove&& o) noexcept(false) : v(o.v) {}
+};
+
+using NothrowUnion = safecpp::tagged_union<DupTag, int, Lifecycle>;
+using ThrowingTailUnion = safecpp::tagged_union<DupTag, int, ThrowingCopyMove>;
+static_assert(noexcept(NothrowUnion(safecpp::tagged_union_detail::declval_impl<const NothrowUnion&>())),
+              "all-noexcept tagged_union copy ctor must be noexcept");
+static_assert(noexcept(NothrowUnion(safecpp::tagged_union_detail::declval_impl<NothrowUnion&&>())),
+              "all-noexcept tagged_union move ctor must be noexcept");
+static_assert(
+    !noexcept(ThrowingTailUnion(safecpp::tagged_union_detail::declval_impl<const ThrowingTailUnion&>())),
+    "tagged_union copy ctor must not be noexcept when tail alternative may throw");
+static_assert(
+    !noexcept(ThrowingTailUnion(safecpp::tagged_union_detail::declval_impl<ThrowingTailUnion&&>())),
+    "tagged_union move ctor must not be noexcept when tail alternative may throw");
+static_assert(
+    !noexcept(safecpp::tagged_union_detail::lifecycle_ops<0, int, ThrowingCopyMove>::copy_construct(
+        0, nullptr, nullptr)),
+    "lifecycle_ops::copy_construct must include tail alternatives in noexcept");
+static_assert(
+    !noexcept(safecpp::tagged_union_detail::lifecycle_ops<0, int, ThrowingCopyMove>::move_construct(
+        0, nullptr, nullptr)),
+    "lifecycle_ops::move_construct must include tail alternatives in noexcept");
+
 }  // namespace
 
 int main() {

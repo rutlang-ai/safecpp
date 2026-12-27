@@ -951,8 +951,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     }
                     PathKey src_key;
                     if (extract_path_key(copy_src, src_key)) {
-                        state.set_union(prefix,
-                                        state.lookup_union(src_key, src_key.is_local_object()));
+                        copy_union_and_nested(state, prefix, src_key);
                         return;
                     }
                 }
@@ -960,10 +959,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             // Copy from another tracked union object.
             PathKey src_key;
             if (extract_path_key(init, src_key)) {
-                state.set_union(prefix, state.lookup_union(src_key, src_key.is_local_object()));
+                copy_union_and_nested(state, prefix, src_key);
                 return;
             }
             // External return value or user-provided constructor.
+            reset_strict_nested_unions(state, prefix, UnionState::unknown());
             state.set_union(prefix, UnionState::unknown());
             return;
         }
@@ -1064,6 +1064,50 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
     }
 
+    static void reset_strict_nested_unions(FlowState& state,
+                                           const PathKey& dst_key,
+                                           UnionState fill) {
+        const size_t base_len = dst_key.fields.size();
+        for (auto it = state.unions.begin(); it != state.unions.end();) {
+            if (it->first.has_prefix(dst_key) && it->first.fields.size() > base_len) {
+                it = state.unions.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (const PathKey& k : state.local_union_keys) {
+            if (k.has_prefix(dst_key) && k.fields.size() > base_len) {
+                state.unions[k] = fill;
+            }
+        }
+    }
+
+    static void copy_union_and_nested(FlowState& state,
+                                      const PathKey& dst_key,
+                                      const PathKey& src_key) {
+        const UnionState src_root = state.lookup_union(src_key, src_key.is_local_object());
+        const size_t src_len = src_key.fields.size();
+        // Snapshot before mutating `dst_key` so self-assignment (`u = u`) stays sound.
+        llvm::SmallVector<std::pair<PathKey, UnionState>, 8> nested_snapshot;
+        for (const auto& kv : state.unions) {
+            if (kv.first.has_prefix(src_key) && kv.first.fields.size() > src_len) {
+                nested_snapshot.push_back(kv);
+            }
+        }
+        const UnionState fill = src_root.kind == UnionState::Kind::Uninitialized
+                                    ? UnionState::uninitialized()
+                                    : UnionState::unknown();
+        reset_strict_nested_unions(state, dst_key, fill);
+        state.set_union(dst_key, src_root);
+        for (const auto& kv : nested_snapshot) {
+            PathKey dk = dst_key;
+            for (size_t i = src_len; i < kv.first.fields.size(); ++i) {
+                dk.fields.push_back(kv.first.fields[i]);
+            }
+            state.set_union(dk, kv.second);
+        }
+    }
+
     static void copy_nested_unions(FlowState& state,
                                    const PathKey& dst_prefix,
                                    const PathKey& src_prefix,
@@ -1071,8 +1115,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                    unsigned depth = 0) {
         if (!rd || !rd->isCompleteDefinition() || depth > 8) return;
         if (rd->isUnion()) {
-            state.set_union(dst_prefix,
-                            state.lookup_union(src_prefix, src_prefix.is_local_object()));
+            copy_union_and_nested(state, dst_prefix, src_prefix);
             return;
         }
         for (const FieldDecl* fd : rd->fields()) {

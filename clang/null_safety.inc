@@ -140,12 +140,19 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         return false;
     }
 
-    static bool is_smart_ptr_type(QualType qt) {
+    static bool is_shared_ptr_type(QualType qt) {
         qt = qt.getNonReferenceType().getCanonicalType().getUnqualifiedType();
         const auto* rec = qt->getAsCXXRecordDecl();
-        if (!rec || !rec->isInStdNamespace() || !rec->getIdentifier()) return false;
-        const llvm::StringRef n = rec->getName();
-        return n == "unique_ptr" || n == "shared_ptr";
+        return rec && rec->isInStdNamespace() && rec->getIdentifier() &&
+               rec->getName() == "shared_ptr";
+    }
+
+    static bool is_smart_ptr_type(QualType qt) {
+        if (is_shared_ptr_type(qt)) return true;
+        qt = qt.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        const auto* rec = qt->getAsCXXRecordDecl();
+        return rec && rec->isInStdNamespace() && rec->getIdentifier() &&
+               rec->getName() == "unique_ptr";
     }
 
     static bool is_nullable_ptr_type(QualType qt) {
@@ -723,6 +730,19 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
             if (is_smart_ptr_type(ctor->getType()) || is_nullable_ptr_type(ctor->getType())) {
                 if (ctor->getNumArgs() == 0) return NullStatus::ProvenNull;
+                // std::shared_ptr aliasing constructors store arg 1 (element_type*), not arg 0
+                // (the ownership control block).
+                if (is_shared_ptr_type(ctor->getType()) && ctor->getNumArgs() == 2 &&
+                    is_shared_ptr_type(ctor->getArg(0)->getType())) {
+                    const CXXConstructorDecl* cd = ctor->getConstructor();
+                    const bool param1_is_ptr =
+                        cd && cd->getNumParams() >= 2 &&
+                        cd->getParamDecl(1)->getType()->isPointerType();
+                    if (param1_is_ptr || ctor->getArg(1)->getType()->isPointerType() ||
+                        is_null_pointer_literal(context, ctor->getArg(1))) {
+                        return classify_expr(ctor->getArg(1), state, origin_out);
+                    }
+                }
                 const Expr* a0 = ctor->getArg(0);
                 if (isa<CXXDefaultArgExpr>(a0)) return NullStatus::ProvenNull;
                 return classify_expr(a0, state, origin_out);
@@ -1207,17 +1227,23 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 }
             }
 
+            invalidate_arg_escapes(callee, call->getArgs(), call->getNumArgs());
+        }
+
+        void invalidate_arg_escapes(const FunctionDecl* callee,
+                                    const Expr* const* args,
+                                    unsigned num_args) {
             // Inspect each argument for non-const pointer/reference escapes or std::move.
-            for (unsigned i = 0; i < call->getNumArgs(); ++i) {
-                const Expr* arg = call->getArg(i);
+            for (unsigned i = 0; i < num_args; ++i) {
+                const Expr* arg = args[i];
                 if (!arg) continue;
                 QualType param_ty;
                 if (callee && i < callee->getNumParams())
                     param_ty = callee->getParamDecl(i)->getType();
 
                 // std::move(smart_ptr) leaves smart pointer moved-from (may be null).
-                const Expr* stripped = arg->IgnoreParens();
-                if (const auto* move_call = dyn_cast<CallExpr>(stripped)) {
+                const Expr* stripped = strip_trivial_wrappers(arg);
+                if (const auto* move_call = dyn_cast_or_null<CallExpr>(stripped)) {
                     if (const FunctionDecl* mfn = move_call->getDirectCallee();
                         mfn && mfn->isInStdNamespace() && mfn->getIdentifier() &&
                         mfn->getName() == "move" && move_call->getNumArgs() == 1) {
@@ -1757,6 +1783,45 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
 
             invalidate_call_escapes(call);
+            return true;
+        }
+
+        bool VisitCXXConstructExpr(CXXConstructExpr* ctor) {
+            if (!ctor) return true;
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            if (diagnose && cd) {
+                const CXXRecordDecl* rec = cd->getParent();
+                const std::string ctor_name =
+                    (rec && rec->getIdentifier()) ? rec->getNameAsString() : "constructor";
+                for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                    const Expr* arg = ctor->getArg(i);
+                    if (!arg) continue;
+                    if (!is_function_param_nonnull(cd, i)) continue;
+                    const Expr* check_arg = arg;
+                    SourceRange diag_range = arg->getSourceRange();
+                    if (const auto* def_arg = dyn_cast<CXXDefaultArgExpr>(arg)) {
+                        check_arg = def_arg->getExpr();
+                        if (!check_arg) continue;
+                        if (def_arg->getUsedLocation().isValid()) {
+                            diag_range = SourceRange(def_arg->getUsedLocation(),
+                                                     def_arg->getUsedLocation());
+                        } else {
+                            diag_range = ctor->getSourceRange();
+                        }
+                    } else if (!diag_range.isValid()) {
+                        diag_range = ctor->getSourceRange();
+                    }
+                    const bool param_is_ptr =
+                        i < cd->getNumParams() &&
+                        is_trackable_ptr_type(cd->getParamDecl(i)->getType());
+                    if (!param_is_ptr && !is_trackable_ptr_type(check_arg->getType())) continue;
+                    owner.check_nonnull_expr(
+                        check_arg, diag_range, state,
+                        "argument " + std::to_string(i + 1) + " to non-null parameter of '" +
+                            ctor_name + "'");
+                }
+            }
+            invalidate_arg_escapes(cd, ctor->getArgs(), ctor->getNumArgs());
             return true;
         }
 

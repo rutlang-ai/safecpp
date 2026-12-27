@@ -720,3 +720,87 @@ struct OkDefaultInit {
 struct OkDefaultInitAggregate {
     int* p SAFECPP_NONNULL = &g_null_safety_int;
 };
+
+// --- 14. Regression tests for shared_ptr aliasing ctors and ctor non-null contracts ---
+
+int bad_shared_aliasing_null() {
+    auto owner = std::make_shared<int>(1);
+    std::shared_ptr<int> p(owner, nullptr);
+    return *p;  // expected-warning {{[null] definite null pointer smart pointer dereference of 'p'}}
+}
+
+int bad_shared_aliasing_raw(int* raw) {
+    auto owner = std::make_shared<int>(1);
+    std::shared_ptr<int> p(owner, raw);
+    return *p;  // expected-warning {{[null] smart pointer dereference of unchecked pointer 'p'}}
+}
+
+int ok_shared_aliasing_addr() {
+    int x = 1;
+    auto owner = std::make_shared<int>(1);
+    std::shared_ptr<int> p(owner, &x);
+    return *p;
+}
+
+int ok_shared_aliasing_null_owner_nonnull_ptr() {
+    std::shared_ptr<int> empty;
+    int x = 1;
+    std::shared_ptr<int> p(empty, &x);
+    return *p;
+}
+
+int bad_shared_rvalue_aliasing_moves_owner() {
+    int x = 1;
+    auto owner = std::make_shared<int>(1);
+    std::shared_ptr<int> p(std::move(owner), &x);
+    return *p + *owner;  // expected-warning {{[null] smart pointer dereference of pointer 'owner' that may be null on at least one path}}
+}
+
+int bad_unique_move_ctor_invalidates_source() {
+    auto u1 = std::make_unique<int>(42);
+    std::unique_ptr<int> u2(std::move(u1));
+    (void)u2;
+    return *u1;  // expected-warning {{[null] smart pointer dereference of pointer 'u1' that may be null on at least one path}}
+}
+
+struct NonNullCtor {
+    explicit NonNullCtor(int* p SAFECPP_NONNULL) { (void)*p; }
+};
+
+struct AttrNonNullCtor {
+    explicit AttrNonNullCtor(int* p) __attribute__((nonnull(2))) { (void)*p; }
+};
+
+struct NonNullDefaultCtor {
+    explicit NonNullDefaultCtor(int* p SAFECPP_NONNULL = nullptr) { (void)*p; }
+};
+
+struct MemberInitBadNonNullCtor {
+    NonNullCtor m;
+    MemberInitBadNonNullCtor() : m(nullptr) {}  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'NonNullCtor' of pointer expression}}
+};
+
+struct BaseInitBadNonNullCtor : NonNullCtor {
+    BaseInitBadNonNullCtor() : NonNullCtor(nullptr) {}  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'NonNullCtor' of pointer expression}}
+};
+
+void bad_and_ok_nonnull_ctors(int* raw) {
+    int x = 1;
+    NonNullCtor a(nullptr);         // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'NonNullCtor' of pointer expression}}
+    NonNullCtor b(raw);             // expected-warning {{[null] argument 1 to non-null parameter of 'NonNullCtor' of unchecked pointer 'raw'}}
+    NonNullCtor c{nullptr};         // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'NonNullCtor' of pointer expression}}
+    (void)NonNullCtor(nullptr);     // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'NonNullCtor' of pointer expression}}
+    NonNullCtor ok(&x);
+    AttrNonNullCtor attr_bad(nullptr);  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'AttrNonNullCtor' of pointer expression}}
+    AttrNonNullCtor attr_ok(&x);
+    NonNullDefaultCtor def_bad;     // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'NonNullDefaultCtor' of pointer expression}}
+    NonNullDefaultCtor def_ok(&x);
+    (void)a;
+    (void)b;
+    (void)c;
+    (void)ok;
+    (void)attr_bad;
+    (void)attr_ok;
+    (void)def_bad;
+    (void)def_ok;
+}

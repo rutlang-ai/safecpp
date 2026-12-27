@@ -565,6 +565,71 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         return field ? field->getCanonicalDecl() : nullptr;
     }
 
+    static const FieldDecl* direct_this_root_field(const Expr* expr, bool& out_indirect,
+                                                     bool& out_whole_this) {
+        out_indirect = false;
+        out_whole_this = false;
+        const Expr* cur = unwrap_value_wrappers(expr);
+        const FieldDecl* outermost_this_field = nullptr;
+        for (unsigned step = 0; cur && step < 16; ++step) {
+            cur = unwrap_value_wrappers(cur);
+            if (const auto* cast = dyn_cast_or_null<ExplicitCastExpr>(cur)) {
+                cur = cast->getSubExpr();
+                continue;
+            }
+            if (const auto* sub = dyn_cast_or_null<ArraySubscriptExpr>(cur)) {
+                const Expr* base = unwrap_value_wrappers(sub->getBase());
+                if (base && base->getType()->isArrayType()) {
+                    cur = base;
+                    continue;
+                }
+                out_indirect = true;
+                return nullptr;
+            }
+            if (const auto* mem = dyn_cast_or_null<MemberExpr>(cur)) {
+                if (mem->isArrow()) {
+                    if (is_this_expr_unwrapped(mem->getBase())) {
+                        const auto* f = dyn_cast<FieldDecl>(mem->getMemberDecl());
+                        return f ? f->getCanonicalDecl() : nullptr;
+                    }
+                    out_indirect = true;
+                    return nullptr;
+                }
+                const auto* f = dyn_cast<FieldDecl>(mem->getMemberDecl());
+                if (is_this_expr_unwrapped(mem->getBase()))
+                    return f ? f->getCanonicalDecl() : nullptr;
+                outermost_this_field = f ? f->getCanonicalDecl() : outermost_this_field;
+                cur = mem->getBase();
+                continue;
+            }
+            if (const auto* uo = dyn_cast_or_null<UnaryOperator>(cur);
+                uo && uo->getOpcode() == UO_Deref) {
+                if (is_this_expr_unwrapped(uo->getSubExpr())) {
+                    out_whole_this = true;
+                    return nullptr;
+                }
+                out_indirect = true;
+                return nullptr;
+            }
+            if (const auto* ref = dyn_cast_or_null<DeclRefExpr>(cur)) {
+                if (const auto* var = dyn_cast<VarDecl>(ref->getDecl());
+                    var && var->getType()->isReferenceType()) {
+                    out_indirect = true;
+                }
+                return nullptr;
+            }
+            break;
+        }
+        return outermost_this_field;
+    }
+
+    static bool is_mutating_overloaded_op(OverloadedOperatorKind op) {
+        return op == OO_Equal || op == OO_PlusEqual || op == OO_MinusEqual || op == OO_StarEqual ||
+               op == OO_SlashEqual || op == OO_PercentEqual || op == OO_CaretEqual ||
+               op == OO_AmpEqual || op == OO_PipeEqual || op == OO_LessLessEqual ||
+               op == OO_GreaterGreaterEqual || op == OO_PlusPlus || op == OO_MinusMinus;
+    }
+
     bool method_unconditionally_wipes_object(const CXXRecordDecl* rec_def,
                                              const FunctionDecl* method_def,
                                              llvm::SmallPtrSetImpl<const FunctionDecl*>& seen,
@@ -590,6 +655,16 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             bool whole = false;
             std::set<const FieldDecl*> fields;
 
+            void invalidate_all() {
+                whole = false;
+                fields.clear();
+            }
+
+            void invalidate_field(const FieldDecl* field) {
+                whole = false;
+                if (field) fields.erase(field->getCanonicalDecl());
+            }
+
             bool intersect_from(const WipeState& other) {
                 if (whole && other.whole) return false;
                 if (other.whole) return false;
@@ -611,45 +686,140 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
         };
 
+        auto invalidate_expr = [&](const Expr* expr, WipeState& st) {
+            if (!expr) return;
+            const Expr* inner = unwrap_value_wrappers(expr);
+            if (const Expr* sub = safecpp_addr_of_operand(inner)) inner = sub;
+            if (is_this_expr_unwrapped(inner)) {
+                st.invalidate_all();
+                return;
+            }
+            bool indirect = false;
+            bool whole_this = false;
+            if (const FieldDecl* field = direct_this_root_field(inner, indirect, whole_this)) {
+                st.invalidate_field(field);
+            } else if (indirect || whole_this) {
+                st.invalidate_all();
+            }
+        };
+
+        auto invalidate_mutating_args = [&](const CallExpr* call, const FunctionDecl* callee,
+                                            unsigned arg_offset, WipeState& st) {
+            const unsigned num_params = callee ? callee->getNumParams() : 0;
+            for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
+                const unsigned p_idx = i - arg_offset;
+                const Expr* arg = call->getArg(i);
+                bool may_write = false;
+                if (callee && p_idx < num_params) {
+                    const QualType pt = callee->getParamDecl(p_idx)->getType();
+                    if (pt->isPointerType() && !pt->getPointeeType().isConstQualified() &&
+                        !pt->isFunctionPointerType())
+                        may_write = true;
+                    else if (pt->isLValueReferenceType() &&
+                             !pt.getNonReferenceType().isConstQualified())
+                        may_write = true;
+                } else if (!callee || callee->isVariadic()) {
+                    const QualType at = arg->getType().getNonReferenceType();
+                    if (at->isPointerType() && !at->getPointeeType().isConstQualified())
+                        may_write = true;
+                }
+                if (may_write) invalidate_expr(arg, st);
+            }
+        };
+
         auto apply_wipe_stmt = [&](const Stmt* stmt, WipeState& st) {
-            const auto* call = dyn_cast_or_null<CallExpr>(stmt);
+            if (!stmt) return;
+            if (const auto* bin = dyn_cast<BinaryOperator>(stmt)) {
+                if (bin->isAssignmentOp()) invalidate_expr(bin->getLHS(), st);
+                return;
+            }
+            if (const auto* uo = dyn_cast<UnaryOperator>(stmt)) {
+                if (uo->isIncrementDecrementOp()) invalidate_expr(uo->getSubExpr(), st);
+                return;
+            }
+            if (const auto* new_expr = dyn_cast<CXXNewExpr>(stmt)) {
+                if (new_expr->getNumPlacementArgs() > 0)
+                    invalidate_expr(new_expr->getPlacementArg(0), st);
+                return;
+            }
+            const auto* call = dyn_cast<CallExpr>(stmt);
             if (!call) return;
             const auto* callee = call->getDirectCallee();
-            if (!callee) return;
+
+            if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(call)) {
+                if (is_mutating_overloaded_op(op_call->getOperator()) &&
+                    op_call->getNumArgs() >= 1) {
+                    invalidate_expr(op_call->getArg(0), st);
+                    invalidate_mutating_args(call, callee, 1, st);
+                    return;
+                }
+            }
+
             if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
-                if (is_this_expr_unwrapped(mcall->getImplicitObjectArgument())) {
-                    if (has_annot(callee, "safecpp.secure_zero")) {
+                const Expr* obj = mcall->getImplicitObjectArgument();
+                const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
+                if (is_this_expr_unwrapped(obj)) {
+                    if (callee && has_annot(callee, "safecpp.secure_zero")) {
                         st.whole = true;
                         return;
                     }
                     const FunctionDecl* helper_def = nullptr;
-                    if (callee->hasBody(helper_def) && helper_def && seen.insert(helper_def).second) {
+                    if (callee && callee->hasBody(helper_def) && helper_def &&
+                        seen.insert(helper_def).second) {
                         const bool ok = method_unconditionally_wipes_object(
                             rec_def, helper_def, seen, depth + 1);
                         seen.erase(helper_def);
-                        if (ok) st.whole = true;
+                        if (ok) {
+                            st.whole = true;
+                            return;
+                        }
+                    }
+                    if (!method || !method->isConst()) st.invalidate_all();
+                    invalidate_mutating_args(call, callee, 0, st);
+                    return;
+                }
+                if (callee && has_annot(callee, "safecpp.secure_zero")) {
+                    if (const FieldDecl* field = direct_this_field(obj))
+                        st.fields.insert(field);
+                    return;
+                }
+                if (!method || !method->isConst()) invalidate_expr(obj, st);
+                invalidate_mutating_args(call, callee, 0, st);
+                return;
+            }
+
+            if (callee && is_secure_zero_callee(callee) && call->getNumArgs() >= 1) {
+                const Expr* dst = call->getArg(0);
+                if (is_this_expr_unwrapped(dst)) {
+                    if (verify_wipe_call_args(call, callee, obj_bytes)) st.whole = true;
+                    return;
+                }
+                if (const auto* uo = dyn_cast<UnaryOperator>(unwrap_value_wrappers(dst));
+                    uo && uo->getOpcode() == UO_Deref && is_this_expr_unwrapped(uo->getSubExpr())) {
+                    if (verify_wipe_call_args(call, callee, obj_bytes)) st.whole = true;
+                    return;
+                }
+                if (const FieldDecl* field = direct_this_field(dst)) {
+                    const QualType ft = field->getType();
+                    if (!ft.isNull() && !ft->isIncompleteType() && !ft->isDependentType()) {
+                        const int64_t fbytes = context.getTypeSizeInChars(ft).getQuantity();
+                        if (verify_wipe_call_args(call, callee, fbytes)) st.fields.insert(field);
                     }
                 }
                 return;
             }
-            if (!is_secure_zero_callee(callee) || call->getNumArgs() < 1) return;
-            const Expr* dst = call->getArg(0);
-            if (is_this_expr_unwrapped(dst)) {
-                if (verify_wipe_call_args(call, callee, obj_bytes)) st.whole = true;
+
+            ByteWriteOp byte_op;
+            if (match_byte_write_op(call, byte_op) && byte_op.dst) {
+                invalidate_expr(byte_op.dst, st);
                 return;
             }
-            if (const auto* uo = dyn_cast<UnaryOperator>(unwrap_value_wrappers(dst));
-                uo && uo->getOpcode() == UO_Deref && is_this_expr_unwrapped(uo->getSubExpr())) {
-                if (verify_wipe_call_args(call, callee, obj_bytes)) st.whole = true;
+
+            if (!callee) {
+                st.invalidate_all();
                 return;
             }
-            if (const FieldDecl* field = direct_this_field(dst)) {
-                const QualType ft = field->getType();
-                if (!ft.isNull() && !ft->isIncompleteType() && !ft->isDependentType()) {
-                    const int64_t fbytes = context.getTypeSizeInChars(ft).getQuantity();
-                    if (verify_wipe_call_args(call, callee, fbytes)) st.fields.insert(field);
-                }
-            }
+            invalidate_mutating_args(call, callee, 0, st);
         };
 
         std::map<const CFGBlock*, WipeState> incoming;
@@ -1156,10 +1326,37 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         return false;
     }
 
+    bool enclosing_this_is_sensitive_record() const {
+        const DeclContext* dc = current_fn;
+        for (unsigned step = 0; dc && step < 16; ++step) {
+            if (const auto* m = dyn_cast<CXXMethodDecl>(dc)) {
+                if (m->getParent() && m->getParent()->isLambda()) {
+                    dc = m->getParent()->getDeclContext();
+                    continue;
+                }
+                return !m->isStatic() && record_has_annot(m->getParent(), "safecpp.sensitive");
+            }
+            dc = dc->getParent();
+        }
+        return false;
+    }
+
+    bool is_sensitive_this_field_path(const FieldPath& path) const {
+        if (path.first != nullptr || path.second.empty()) return false;
+        if (is_sensitive_metadata_field(path.second.back())) return false;
+        if (const auto* owner = dyn_cast_or_null<CXXRecordDecl>(path.second.front()->getParent());
+            record_has_annot(owner, "safecpp.sensitive"))
+            return true;
+        return enclosing_this_is_sensitive_record();
+    }
+
     bool target_is_tainted(const WriteTarget& t, const CryptoState& state) const {
         if (t.is_field) {
+            if (!t.field.second.empty() && is_sensitive_metadata_field(t.field.second.back()))
+                return false;
             if (is_field_tainted(t.field, state)) return true;
             if (is_intrinsically_sensitive_decl(t.field.first)) return true;
+            if (is_sensitive_this_field_path(t.field)) return true;
             for (const auto* f : t.field.second)
                 if (is_intrinsically_sensitive_decl(f)) return true;
             return false;
@@ -1295,6 +1492,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (FieldPath path; member_path(mem, path, depth + 1)) {
                 if (is_field_tainted(path, state)) return true;
                 if (is_intrinsically_sensitive_decl(path.first)) return true;
+                if (is_sensitive_this_field_path(path)) return true;
                 for (const auto* f : path.second)
                     if (is_intrinsically_sensitive_decl(f)) return true;
                 return false;

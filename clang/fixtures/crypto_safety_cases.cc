@@ -2,6 +2,7 @@
 
 #include <array>
 #include <algorithm>
+#include <new>
 #include <string_view>
 
 extern "C" {
@@ -561,6 +562,7 @@ struct SAFECPP_SENSITIVE CondWipeDtorKey {
     bool do_wipe = false;
     u8 bytes[32]{};
     ~CondWipeDtorKey() noexcept {
+        // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
         if (do_wipe) safecpp::secure_zero(bytes, sizeof(bytes));
     }
 };
@@ -684,6 +686,185 @@ u8 good_tainted_offset_cleared_by_overwrite(const u8* sbox, u8 secret SAFECPP_SE
     const u8* p = sbox + secret;
     p = sbox;
     return *p;
+}
+
+// --- Codex review regression tests ---
+
+// Finding 1 (PRRT_kwDOWaTJHM7JZq28): preserve class-level sensitivity for accesses via `this`.
+struct UnannotatedBase {
+    u8 base_byte = 0;
+};
+
+struct SAFECPP_SENSITIVE SensitiveClass : UnannotatedBase {
+    u8 bytes[32]{};
+    struct Inner {
+        u8 val = 0;
+    } inner{};
+
+    int bad_this_memcmp(const u8* expected) const {
+        // expected-warning@+1 {{[crypto] non-constant-time comparison 'memcmp' on sensitive data}}
+        return memcmp(bytes, expected, sizeof(bytes));
+    }
+
+    int bad_this_explicit_branch() const {
+        // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+        if (this->bytes[0]) return 1;
+        // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+        if (inner.val) return 2;
+        // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+        if (base_byte) return 3;
+        return 0;
+    }
+
+    void bad_this_memset() {
+        // expected-warning@+1 {{[crypto] DSE-vulnerable erasure 'memset' on sensitive data}}
+        memset(this->bytes, 0, sizeof(bytes));
+    }
+
+    int bad_this_ptr_alias(const u8* expected) {
+        u8* p = this->bytes;
+        // expected-warning@+1 {{[crypto] non-constant-time comparison 'memcmp' on sensitive data}}
+        return memcmp(p, expected, sizeof(bytes));
+    }
+
+    int bad_this_lambda_capture(const u8* expected) const {
+        auto fn = [this, expected]() {
+            // expected-warning@+1 {{[crypto] non-constant-time comparison 'memcmp' on sensitive data}}
+            return memcmp(bytes, expected, sizeof(bytes));
+        };
+        return fn();
+    }
+
+    bool good_this_constant_time(const u8* expected) const {
+        return safecpp::constant_time_equal(bytes, expected, sizeof(bytes));
+    }
+};
+
+// Finding 2 (PRRT_kwDOWaTJHM7JZq2_): invalidate destructor wipe proofs on subsequent writes.
+struct SAFECPP_SENSITIVE WipeThenAssignKey {
+    u8 bytes[32]{};
+    ~WipeThenAssignKey() noexcept {
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        bytes[0] = 1;
+    }
+};
+
+struct SAFECPP_SENSITIVE WipeThenCompoundAssignKey {
+    u8 bytes[32]{};
+    ~WipeThenCompoundAssignKey() noexcept {
+        safecpp::secure_zero_object(*this);
+        bytes[0] ^= 0x5A;
+    }
+};
+
+struct SAFECPP_SENSITIVE WipeThenIncKey {
+    u8 bytes[32]{};
+    ~WipeThenIncKey() noexcept {
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        ++bytes[0];
+    }
+};
+
+struct SAFECPP_SENSITIVE WipeThenMemcpyKey {
+    u8 bytes[32]{};
+    ~WipeThenMemcpyKey() noexcept {
+        u8 src[32]{1};
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        memcpy(bytes, src, sizeof(bytes));
+    }
+};
+
+struct SAFECPP_SENSITIVE WipeThenMutatingMethodKey {
+    u8 bytes[32]{};
+    void dirty() noexcept;
+    ~WipeThenMutatingMethodKey() noexcept {
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        dirty();
+    }
+};
+
+struct SAFECPP_SENSITIVE WipeThenMutatingFreeCallKey {
+    u8 bytes[32]{};
+    ~WipeThenMutatingFreeCallKey() noexcept {
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        fill_bytes(bytes, sizeof(bytes));
+    }
+};
+
+struct SAFECPP_SENSITIVE WipeThenAliasWriteKey {
+    u8 bytes[32]{};
+    ~WipeThenAliasWriteKey() noexcept {
+        u8* p = bytes;
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        p[0] = 1;
+    }
+};
+
+struct SAFECPP_SENSITIVE WipeThenPlacementNewKey {
+    u8 bytes[32]{};
+    ~WipeThenPlacementNewKey() noexcept {
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        ::new (static_cast<void*>(bytes)) u8(1);
+    }
+};
+
+struct SAFECPP_SENSITIVE WipeThenRewipeKey {
+    u8 bytes[32]{};
+    ~WipeThenRewipeKey() noexcept {
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        bytes[0] = 1;
+        safecpp::secure_zero(bytes, sizeof(bytes));
+    }
+};
+
+struct SAFECPP_SENSITIVE WipeThenReadOnlyCallKey {
+    u8 bytes[32]{};
+    ~WipeThenReadOnlyCallKey() noexcept {
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        read_bytes(bytes, sizeof(bytes));
+    }
+};
+
+void bad_rule_d_wipe_then_write_dtors() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('a')}}
+    WipeThenAssignKey a{};
+    fill_bytes(a.bytes, sizeof(a.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('c')}}
+    WipeThenCompoundAssignKey c{};
+    fill_bytes(c.bytes, sizeof(c.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('i')}}
+    WipeThenIncKey i{};
+    fill_bytes(i.bytes, sizeof(i.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('m')}}
+    WipeThenMemcpyKey m{};
+    fill_bytes(m.bytes, sizeof(m.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('mm')}}
+    WipeThenMutatingMethodKey mm{};
+    fill_bytes(mm.bytes, sizeof(mm.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('fc')}}
+    WipeThenMutatingFreeCallKey fc{};
+    fill_bytes(fc.bytes, sizeof(fc.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('aw')}}
+    WipeThenAliasWriteKey aw{};
+    fill_bytes(aw.bytes, sizeof(aw.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('pn')}}
+    WipeThenPlacementNewKey pn{};
+    fill_bytes(pn.bytes, sizeof(pn.bytes));
+}
+
+void good_rule_d_rewipe_and_readonly_dtors() {
+    WipeThenRewipeKey rw{};
+    fill_bytes(rw.bytes, sizeof(rw.bytes));
+
+    WipeThenReadOnlyCallKey ro{};
+    fill_bytes(ro.bytes, sizeof(ro.bytes));
 }
 
 }  // namespace crypto_cases

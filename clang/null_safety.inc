@@ -4730,6 +4730,38 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             return true;
         }
 
+        static bool key_is_nonnull_contract(const PointerKey& k, std::string& reason_out) {
+            if (k.fields.empty()) {
+                if (k.root && is_decl_annotated_nonnull(k.root, k.root->getType())) {
+                    reason_out = "assignment to SAFECPP_NONNULL variable '" +
+                                 k.root->getNameAsString() + "'";
+                    return true;
+                }
+                return false;
+            }
+            const FieldDecl* fd = k.fields.back();
+            if (fd && is_decl_annotated_nonnull(fd, fd->getType())) {
+                reason_out =
+                    "assignment to SAFECPP_NONNULL field '" + fd->getNameAsString() + "'";
+                return true;
+            }
+            return false;
+        }
+
+        void check_nonnull_targets(const std::set<PointerKey>& targets,
+                                   const Expr* rhs,
+                                   SourceRange range,
+                                   bool& checked_nn) {
+            if (!diagnose || checked_nn) return;
+            for (const PointerKey& tk : targets) {
+                std::string reason;
+                if (!key_is_nonnull_contract(tk, reason)) continue;
+                owner.check_nonnull_expr(rhs, range, state, reason, &pre_move_ctor_status);
+                checked_nn = true;
+                break;
+            }
+        }
+
         bool VisitBinaryOperator(BinaryOperator* bo) {
             if (!bo) return true;
             const BinaryOperatorKind op = bo->getOpcode();
@@ -4823,12 +4855,35 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                             (state.unknown_ptr_slots.count(pp_key.root) != 0);
                         }
                     }
+                    bool checked_nn = false;
+                    check_nonnull_targets(pp_targets, rhs, bo->getSourceRange(), checked_nn);
                     for (const auto& target : pp_targets) {
-                        invalidate_key_and_descendants(state, target, true);
+                        invalidate_key_and_aliases(state, target, nullptr,
+                                                   /*allow_escaped_fallback=*/true);
                     }
                     if (is_unknown_pp) {
-                        for (const auto& esc : state.escaped_keys) {
-                            invalidate_key_and_descendants(state, esc, true);
+                        const std::set<PointerKey> esc_keys = state.escaped_keys;
+                        for (const auto& esc : esc_keys) {
+                            invalidate_key_and_aliases(state, esc, nullptr,
+                                                       /*allow_escaped_fallback=*/true);
+                        }
+                        const std::set<PointerKey> esc_objs = state.escaped_obj_keys;
+                        for (const auto& obj : esc_objs) {
+                            invalidate_descendants_and_aliases(state, obj,
+                                                               /*allow_escaped_fallback=*/false,
+                                                               /*mutable_only=*/false);
+                        }
+                        const std::set<PointerKey> cesc_objs = state.const_escaped_obj_keys;
+                        for (const auto& obj : cesc_objs) {
+                            invalidate_descendants_and_aliases(state, obj,
+                                                               /*allow_escaped_fallback=*/false,
+                                                               /*mutable_only=*/true);
+                        }
+                        const std::set<PointerKey> unk_objs = state.unknown_obj_ptrs;
+                        for (const auto& obj : unk_objs) {
+                            invalidate_descendants_and_aliases(state, obj,
+                                                               /*allow_escaped_fallback=*/false,
+                                                               /*mutable_only=*/false);
                         }
                         invalidate_mutable_globals(state);
                     }
@@ -4910,8 +4965,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 if (is_trackable_ptr_type(lhs->getType())) {
                     const NullStatus rhs_st =
                         owner.classify_expr(rhs, state, nullptr, &pre_move_ctor_status);
-                    // Writing to a SAFECPP_NONNULL field or variable requires non-null rhs.
+                    // Writing to a SAFECPP_NONNULL field or variable (directly or through a
+                    // reference alias / conditional / subscript lvalue) requires non-null rhs.
                     if (diagnose) {
+                        bool checked_nn = false;
                         if (const auto* me = dyn_cast<MemberExpr>(lhs)) {
                             if (const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
                                 fd && is_decl_annotated_nonnull(fd, fd->getType())) {
@@ -4919,6 +4976,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                                          "assignment to SAFECPP_NONNULL field '" +
                                                              fd->getNameAsString() + "'",
                                                          &pre_move_ctor_status);
+                                checked_nn = true;
                             }
                         } else if (const auto* dre = dyn_cast<DeclRefExpr>(lhs)) {
                             if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
@@ -4927,7 +4985,15 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                                          "assignment to SAFECPP_NONNULL variable '" +
                                                              vd->getNameAsString() + "'",
                                                          &pre_move_ctor_status);
+                                checked_nn = true;
                             }
+                        }
+                        if (!checked_nn) {
+                            std::set<PointerKey> resolved_targets;
+                            bool dummy_unknown = false;
+                            collect_ref_target_keys(lhs, state, resolved_targets, dummy_unknown);
+                            check_nonnull_targets(resolved_targets, rhs, bo->getSourceRange(),
+                                                  checked_nn);
                         }
                     }
                     PointerKey lk;
@@ -4982,11 +5048,24 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                 const std::set<PointerKey> esc_keys = state.escaped_keys;
                                 for (const auto& esc : esc_keys) {
                                     invalidate_key_and_aliases(state, esc, nullptr,
-                                                               /*allow_escaped_fallback=*/false);
+                                                               /*allow_escaped_fallback=*/true);
                                     if (is_rec_ptr && is_record_ptr_key(esc)) {
                                         union_obj_ptr_aliases_from_rhs(esc, lhs->getType(), rhs);
                                     }
                                 }
+                                const std::set<PointerKey> esc_objs = state.escaped_obj_keys;
+                                for (const auto& obj : esc_objs) {
+                                    invalidate_descendants_and_aliases(
+                                        state, obj, /*allow_escaped_fallback=*/false,
+                                        /*mutable_only=*/false);
+                                }
+                                const std::set<PointerKey> unk_objs = state.unknown_obj_ptrs;
+                                for (const auto& obj : unk_objs) {
+                                    invalidate_descendants_and_aliases(
+                                        state, obj, /*allow_escaped_fallback=*/false,
+                                        /*mutable_only=*/false);
+                                }
+                                invalidate_mutable_globals(state);
                             }
                         }
                     }

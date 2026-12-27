@@ -4038,3 +4038,88 @@ int bad_agg_default_init_two_sites_both_diagnose() {
     AggDefaultInitDeref s2{};  // expected-warning {{[null] dereference of unchecked pointer 'g_default_arg_ptr'}}
     return s1.n + s2.n;
 }
+
+// -----------------------------------------------------------------------------
+// 40. Indirect-write alias peers & non-null contract checks through aliases
+// -----------------------------------------------------------------------------
+
+int bad_indirect_write_invalidates_obj_alias_peer(int& x) {
+    AliasSlot s{&x};
+    AliasSlot* a = &s;
+    int** pp = &s.p;
+    if (!a->p) return 0;
+    *pp = nullptr;
+    return *a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+int bad_indirect_subscript_write_invalidates_obj_alias_peer(int& x) {
+    AliasSlot s{&x};
+    AliasSlot* a = &s;
+    int** pp = &s.p;
+    if (!a->p) return 0;
+    pp[0] = nullptr;
+    return *a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+void bad_unknown_pp_write_invalidates_obj_ptr_param_field(AliasSlot* a, int** pp) {
+    if (!a || !a->p || !pp) return;
+    *pp = nullptr;
+    (void)*a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+extern int** pick_int_pp(int** pp);
+
+int bad_escaped_indirect_write_invalidates_obj_alias_peer(int& x) {
+    AliasSlot s{&x};
+    AliasSlot* a = &s;
+    int** pp = pick_int_pp(&s.p);
+    if (!pp || !a->p) return 0;
+    *pp = nullptr;
+    return *a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+int ok_unknown_pp_write_preserves_unrelated_local(int& x, int** pp) {
+    int* q = &x;
+    AliasSlot local{&x};
+    if (!pp) return 0;
+    *pp = nullptr;
+    return *q + *local.p;
+}
+
+extern int g_nn_alias_val;
+int* g_nn_alias_ptr SAFECPP_NONNULL = &g_nn_alias_val;
+
+struct NonNullAliasField {
+    int* p SAFECPP_NONNULL;
+};
+
+void bad_nonnull_global_assigned_null_via_ref_alias() {
+    int*& alias = g_nn_alias_ptr;
+    alias = nullptr;  // expected-warning {{[null] definite null pointer assignment to SAFECPP_NONNULL variable 'g_nn_alias_ptr'}}
+}
+
+void bad_nonnull_field_assigned_null_via_ref_alias(int& x) {
+    NonNullAliasField s{&x};
+    int*& alias = s.p;
+    alias = nullptr;  // expected-warning {{[null] definite null pointer assignment to SAFECPP_NONNULL field 'p'}}
+}
+
+void bad_nonnull_assigned_null_via_cond_ref_alias(bool c, int*& other) {
+    int*& alias = c ? g_nn_alias_ptr : other;
+    alias = nullptr;  // expected-warning {{[null] definite null pointer assignment to SAFECPP_NONNULL variable 'g_nn_alias_ptr'}}
+}
+
+void bad_nonnull_assigned_null_via_cond_lvalue(bool c, int*& other) {
+    (c ? g_nn_alias_ptr : other) = nullptr;  // expected-warning {{[null] definite null pointer assignment to SAFECPP_NONNULL variable 'g_nn_alias_ptr'}}
+}
+
+void bad_nonnull_assigned_null_via_ptr_to_ptr() {
+    int** pp = &g_nn_alias_ptr;
+    *pp = nullptr;  // expected-warning {{[null] definite null pointer assignment to SAFECPP_NONNULL variable 'g_nn_alias_ptr'}}
+    pp[0] = nullptr;  // expected-warning {{[null] definite null pointer assignment to SAFECPP_NONNULL variable 'g_nn_alias_ptr'}}
+}
+
+void ok_nonnull_assigned_nonnull_via_ref_alias(int& x) {
+    int*& alias = g_nn_alias_ptr;
+    alias = &x;
+}

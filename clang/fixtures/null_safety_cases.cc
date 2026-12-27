@@ -804,3 +804,155 @@ void bad_and_ok_nonnull_ctors(int* raw) {
     (void)def_bad;
     (void)def_ok;
 }
+
+// --- 15. Regression tests for default args, member operator indices, and mutable fields ---
+
+void bad_default_arg_fn(int* p SAFECPP_NONNULL = nullptr) { (void)*p; }
+void ok_default_arg_fn(int* p SAFECPP_NONNULL = &g_null_safety_int) { (void)*p; }
+
+struct DefaultArgMethod {
+    void take(int* p SAFECPP_NONNULL = nullptr) const { (void)*p; }
+    void operator()(int* p SAFECPP_NONNULL = nullptr) const { (void)*p; }
+};
+
+void test_default_args_at_calls() {
+    int x = 1;
+    bad_default_arg_fn();  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'bad_default_arg_fn' of pointer expression}}
+    bad_default_arg_fn(&x);
+    ok_default_arg_fn();
+    DefaultArgMethod m;
+    m.take();  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'take' of pointer expression}}
+    m.take(&x);
+    m();  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'operator()' of pointer expression}}
+    m(&x);
+}
+
+struct NonNullOp {
+    int operator()(int* p SAFECPP_NONNULL) const { return *p; }
+    int operator+(int* p SAFECPP_NONNULL) const { return *p; }
+};
+
+struct AttrNonNullOp {
+    int operator()(int* p) const __attribute__((nonnull(2))) { return *p; }
+};
+
+struct EscapingOp {
+    int* p = nullptr;
+    void operator()(int*& out) { out = nullptr; }
+    void operator()() { p = nullptr; }
+};
+
+void test_member_operator_param_indices(int* raw) {
+    int x = 1;
+    NonNullOp op;
+    (void)op(nullptr);  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'operator()' of pointer expression}}
+    (void)op(raw);      // expected-warning {{[null] argument 1 to non-null parameter of 'operator()' of unchecked pointer 'raw'}}
+    (void)(op + nullptr);  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'operator+' of pointer expression}}
+    (void)(op + raw);      // expected-warning {{[null] argument 1 to non-null parameter of 'operator+' of unchecked pointer 'raw'}}
+    (void)op(&x);
+    (void)(op + &x);
+    AttrNonNullOp aop;
+    (void)aop(nullptr);  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'operator()' of pointer expression}}
+    (void)aop(&x);
+}
+
+int bad_member_op_ref_escape(int* q) {
+    if (!q) return 0;
+    EscapingOp esc;
+    esc(q);
+    return *q;  // expected-warning {{[null] dereference of pointer 'q' that may be null on at least one path}}
+}
+
+int bad_nonconst_member_op_invalidates_receiver(EscapingOp& esc) {
+    if (!esc.p) return 0;
+    esc();
+    return *esc.p;  // expected-warning {{[null] dereference of pointer 'esc.p' that may be null on at least one path}}
+}
+
+struct MutSub {
+    int* p = nullptr;
+    void touch() const {}
+};
+
+struct MutHolder {
+    int* plain = nullptr;
+    mutable int* mp = nullptr;
+    mutable MutSub msub;
+    void reset_mut() const {
+        mp = nullptr;
+        msub.p = nullptr;
+    }
+    void operator()() const {
+        mp = nullptr;
+        msub.p = nullptr;
+    }
+};
+
+void touch_const_ref(const MutHolder&);
+void touch_const_ptr(const MutHolder*);
+
+int bad_const_method_invalidates_mutable(MutHolder& s) {
+    if (!s.mp) return 0;
+    s.reset_mut();
+    return *s.mp;  // expected-warning {{[null] dereference of pointer 's.mp' that may be null on at least one path}}
+}
+
+int bad_const_method_invalidates_mutable_sub(MutHolder& s) {
+    if (!s.msub.p) return 0;
+    s.reset_mut();
+    return *s.msub.p;  // expected-warning {{[null] dereference of pointer 's.msub.p' that may be null on at least one path}}
+}
+
+int ok_const_method_preserves_nonmutable(MutHolder& s) {
+    if (!s.plain) return 0;
+    s.reset_mut();
+    return *s.plain;
+}
+
+int ok_const_method_on_mut_subobject_preserves_nonmutable_leaf(MutHolder& s) {
+    if (!s.msub.p) return 0;
+    s.msub.touch();
+    return *s.msub.p;
+}
+
+int bad_const_opcall_invalidates_mutable(MutHolder& s) {
+    if (!s.mp) return 0;
+    s();
+    return *s.mp;  // expected-warning {{[null] dereference of pointer 's.mp' that may be null on at least one path}}
+}
+
+int ok_const_opcall_preserves_nonmutable(MutHolder& s) {
+    if (!s.plain) return 0;
+    s();
+    return *s.plain;
+}
+
+int bad_const_ref_call_invalidates_mutable(MutHolder& s) {
+    if (!s.mp) return 0;
+    touch_const_ref(s);
+    return *s.mp;  // expected-warning {{[null] dereference of pointer 's.mp' that may be null on at least one path}}
+}
+
+int ok_const_ref_call_preserves_nonmutable(MutHolder& s) {
+    if (!s.plain) return 0;
+    touch_const_ref(s);
+    return *s.plain;
+}
+
+int bad_const_ptr_addr_call_invalidates_mutable(MutHolder& s) {
+    if (!s.mp) return 0;
+    touch_const_ptr(&s);
+    return *s.mp;  // expected-warning {{[null] dereference of pointer 's.mp' that may be null on at least one path}}
+}
+
+int bad_const_ptr_call_invalidates_mutable(MutHolder* s) {
+    if (!s || !s->mp) return 0;
+    touch_const_ptr(s);
+    return *s->mp;  // expected-warning {{[null] dereference of pointer 's.mp' that may be null on at least one path}}
+}
+
+int ok_const_ptr_call_preserves_nonmutable(MutHolder* s) {
+    if (!s || !s->plain) return 0;
+    touch_const_ptr(s);
+    return *s->plain;
+}

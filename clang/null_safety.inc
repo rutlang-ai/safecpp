@@ -564,6 +564,33 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         }
     }
 
+    static bool has_mutable_field_after(const PointerKey& key, size_t start_idx) {
+        for (size_t i = start_idx; i < key.fields.size(); ++i) {
+            if (key.fields[i] && key.fields[i]->isMutable()) return true;
+        }
+        return false;
+    }
+
+    static void invalidate_mutable_descendants(FlowState& state, const PointerKey& prefix) {
+        for (auto it = state.proven_nonnull.begin(); it != state.proven_nonnull.end();) {
+            if (it->has_prefix(prefix) && it->fields.size() > prefix.fields.size() &&
+                has_mutable_field_after(*it, prefix.fields.size())) {
+                state.may_be_null.insert(*it);
+                it = state.proven_nonnull.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = state.proven_null.begin(); it != state.proven_null.end();) {
+            if (it->has_prefix(prefix) && it->fields.size() > prefix.fields.size() &&
+                has_mutable_field_after(*it, prefix.fields.size())) {
+                it = state.proven_null.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     static void set_key_status(FlowState& state, const PointerKey& key, NullStatus st) {
         invalidate_key_and_descendants(state, key, false);
         switch (st) {
@@ -1206,6 +1233,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         }
                         if (!md->isConst()) {
                             invalidate_strict_descendants(state, recv_key, true);
+                        } else {
+                            invalidate_mutable_descendants(state, recv_key);
                         }
                     }
                 }
@@ -1227,19 +1256,91 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 }
             }
 
-            invalidate_arg_escapes(callee, call->getArgs(), call->getNumArgs());
+            // Non-static member operator calls (e.g. operator(), operator[], operator+) also
+            // receive an implicit `*this` in arg(0).
+            if (const auto* opcall = dyn_cast<CXXOperatorCallExpr>(call)) {
+                if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(callee);
+                    md && !md->isStatic() && opcall->getNumArgs() >= 1) {
+                    const Expr* recv = opcall->getArg(0)->IgnoreParenImpCasts();
+                    PointerKey recv_key;
+                    bool has_recv = false;
+                    if (const Expr* rstrip = strip_trivial_wrappers(recv)) {
+                        if (const auto* uo = dyn_cast<UnaryOperator>(rstrip);
+                            uo && uo->getOpcode() == UO_Deref) {
+                            const Expr* sub = strip_trivial_wrappers(uo->getSubExpr());
+                            if (sub && isa<CXXThisExpr>(sub)) {
+                                recv_key.root = nullptr;
+                                has_recv = true;
+                            }
+                        }
+                    }
+                    if (!has_recv && recv && extract_pointer_key_raw(recv, state, recv_key)) {
+                        has_recv = true;
+                    }
+                    if (has_recv) {
+                        if (!md->isConst()) {
+                            invalidate_strict_descendants(state, recv_key, true);
+                        } else {
+                            invalidate_mutable_descendants(state, recv_key);
+                        }
+                    }
+                }
+            }
+
+            invalidate_arg_escapes(callee, call->getArgs(), call->getNumArgs(),
+                                   member_operator_arg_offset(call, callee));
+        }
+
+        static unsigned member_operator_arg_offset(const CallExpr* call,
+                                                   const FunctionDecl* callee) {
+            if (isa<CXXOperatorCallExpr>(call)) {
+                if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(callee);
+                    md && !md->isStatic()) {
+                    return 1;
+                }
+            }
+            return 0;
+        }
+
+        void check_nonnull_arg(const Expr* arg,
+                               SourceRange fallback_range,
+                               const FunctionDecl* callee,
+                               unsigned param_idx,
+                               const std::string& reason) {
+            if (!arg) return;
+            const Expr* check_arg = arg;
+            SourceRange diag_range = arg->getSourceRange();
+            if (const auto* def_arg = dyn_cast<CXXDefaultArgExpr>(arg)) {
+                check_arg = def_arg->getExpr();
+                if (!check_arg) return;
+                if (def_arg->getUsedLocation().isValid()) {
+                    diag_range = SourceRange(def_arg->getUsedLocation(),
+                                             def_arg->getUsedLocation());
+                } else {
+                    diag_range = fallback_range;
+                }
+            } else if (!diag_range.isValid()) {
+                diag_range = fallback_range;
+            }
+            const bool param_is_ptr =
+                callee && param_idx < callee->getNumParams() &&
+                is_trackable_ptr_type(callee->getParamDecl(param_idx)->getType());
+            if (!param_is_ptr && !is_trackable_ptr_type(check_arg->getType())) return;
+            owner.check_nonnull_expr(check_arg, diag_range, state, reason);
         }
 
         void invalidate_arg_escapes(const FunctionDecl* callee,
                                     const Expr* const* args,
-                                    unsigned num_args) {
+                                    unsigned num_args,
+                                    unsigned arg_offset) {
             // Inspect each argument for non-const pointer/reference escapes or std::move.
-            for (unsigned i = 0; i < num_args; ++i) {
+            for (unsigned i = arg_offset; i < num_args; ++i) {
                 const Expr* arg = args[i];
                 if (!arg) continue;
+                const unsigned param_idx = i - arg_offset;
                 QualType param_ty;
-                if (callee && i < callee->getNumParams())
-                    param_ty = callee->getParamDecl(i)->getType();
+                if (callee && param_idx < callee->getNumParams())
+                    param_ty = callee->getParamDecl(param_idx)->getType();
 
                 // std::move(smart_ptr) leaves smart pointer moved-from (may be null).
                 const Expr* stripped = strip_trivial_wrappers(arg);
@@ -1257,20 +1358,24 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     }
                 }
 
-                // Non-const lvalue reference parameter: `mutate(p)` or `mutate(obj)`.
-                if (!param_ty.isNull() && param_ty->isLValueReferenceType() &&
-                    !param_ty.getNonReferenceType().isConstQualified()) {
+                // Lvalue reference parameter: `mutate(p)` / `mutate(obj)` (non-const) or
+                // `read(const Obj&)` (may still mutate `mutable` fields).
+                if (!param_ty.isNull() && param_ty->isLValueReferenceType()) {
                     PointerKey ak;
                     if (extract_pointer_key_raw(arg, state, ak)) {
-                        if (is_trackable_ptr_type(arg->getType())) {
-                            invalidate_key_and_descendants(state, ak, true);
-                        } else {
-                            invalidate_strict_descendants(state, ak, true);
+                        if (!param_ty.getNonReferenceType().isConstQualified()) {
+                            if (is_trackable_ptr_type(arg->getType())) {
+                                invalidate_key_and_descendants(state, ak, true);
+                            } else {
+                                invalidate_strict_descendants(state, ak, true);
+                            }
+                        } else if (!is_trackable_ptr_type(arg->getType())) {
+                            invalidate_mutable_descendants(state, ak);
                         }
                     }
                 }
 
-                // Passing `&p` or `&obj` to a non-const pointer parameter (T** / Obj* / void*).
+                // Passing `&p` or `&obj` to a pointer parameter (T** / Obj* / const Obj* / void*).
                 const Expr* arg_nop = strip_trivial_wrappers(arg);
                 if (const auto* imp = dyn_cast_or_null<ImplicitCastExpr>(arg_nop)) {
                     if (imp->getCastKind() == CK_BitCast || imp->getCastKind() == CK_NoOp)
@@ -1282,20 +1387,23 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     if (!param_ty.isNull() && param_ty->isPointerType()) {
                         is_const_pointee = param_ty->getPointeeType().isConstQualified();
                     }
-                    if (!is_const_pointee) {
-                        const Expr* target = uo->getSubExpr();
-                        PointerKey tk;
-                        if (extract_pointer_key_raw(target, state, tk)) {
+                    const Expr* target = uo->getSubExpr();
+                    PointerKey tk;
+                    if (extract_pointer_key_raw(target, state, tk)) {
+                        if (!is_const_pointee) {
                             if (is_trackable_ptr_type(target->getType())) {
                                 record_escape_of_addr(target);
                             } else {
                                 invalidate_strict_descendants(state, tk, true);
                             }
+                        } else if (!is_trackable_ptr_type(target->getType())) {
+                            invalidate_mutable_descendants(state, tk);
                         }
                     }
                 }
 
-                // Passing a non-const pointer `obj_ptr` (e.g. `mutate(req)`) may modify `req->field`.
+                // Passing a pointer `obj_ptr`: non-const may modify any field; const may still
+                // modify `mutable` fields.
                 if (arg->getType()->isPointerType()) {
                     bool is_const_pointee = false;
                     if (!param_ty.isNull() && param_ty->isPointerType()) {
@@ -1303,9 +1411,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     } else if (arg->getType()->getPointeeType().isConstQualified()) {
                         is_const_pointee = true;
                     }
-                    if (!is_const_pointee) {
-                        PointerKey ak;
-                        if (extract_pointer_key_raw(arg, state, ak)) {
+                    PointerKey ak;
+                    if (extract_pointer_key_raw(arg, state, ak)) {
+                        if (!is_const_pointee) {
                             invalidate_strict_descendants(state, ak, true);
                             // If `pp` is a pointer-to-pointer variable, callee may write `*pp`.
                             if (ak.root && ak.fields.empty()) {
@@ -1316,6 +1424,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                     }
                                 }
                             }
+                        } else {
+                            invalidate_mutable_descendants(state, ak);
                         }
                     }
                 }
@@ -1762,22 +1872,22 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
 
             // Check non-null argument requirements before applying post-call invalidation.
             if (diagnose && callee) {
-                for (unsigned i = 0; i < call->getNumArgs(); ++i) {
-                    const Expr* arg = call->getArg(i);
-                    if (!arg || isa<CXXDefaultArgExpr>(arg)) continue;
-                    if (!is_trackable_ptr_type(arg->getType())) continue;
-                    if (is_function_param_nonnull(callee, i)) {
-                        const std::string fn_name =
-                            callee->getIdentifier() ? callee->getNameAsString() : "callee";
-                        owner.check_nonnull_expr(
-                            arg, arg->getSourceRange(), state,
-                            "argument " + std::to_string(i + 1) + " to non-null parameter of '" +
-                                fn_name + "'");
-                    } else if (is_c_nonnull_arg(owner.context, call, callee, i)) {
-                        owner.check_nonnull_expr(
-                            arg, arg->getSourceRange(), state,
-                            "argument " + std::to_string(i + 1) + " to C function '" +
-                                callee->getNameAsString() + "'");
+                const unsigned arg_offset = member_operator_arg_offset(call, callee);
+                for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
+                    const unsigned param_idx = i - arg_offset;
+                    if (is_function_param_nonnull(callee, param_idx)) {
+                        std::string fn_name = callee->getNameAsString();
+                        if (fn_name.empty()) fn_name = "callee";
+                        check_nonnull_arg(call->getArg(i), call->getSourceRange(), callee,
+                                          param_idx,
+                                          "argument " + std::to_string(param_idx + 1) +
+                                              " to non-null parameter of '" + fn_name + "'");
+                    } else if (is_c_nonnull_arg(owner.context, call, callee, param_idx)) {
+                        check_nonnull_arg(call->getArg(i), call->getSourceRange(), callee,
+                                          param_idx,
+                                          "argument " + std::to_string(param_idx + 1) +
+                                              " to C function '" + callee->getNameAsString() +
+                                              "'");
                     }
                 }
             }
@@ -1794,34 +1904,13 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 const std::string ctor_name =
                     (rec && rec->getIdentifier()) ? rec->getNameAsString() : "constructor";
                 for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
-                    const Expr* arg = ctor->getArg(i);
-                    if (!arg) continue;
                     if (!is_function_param_nonnull(cd, i)) continue;
-                    const Expr* check_arg = arg;
-                    SourceRange diag_range = arg->getSourceRange();
-                    if (const auto* def_arg = dyn_cast<CXXDefaultArgExpr>(arg)) {
-                        check_arg = def_arg->getExpr();
-                        if (!check_arg) continue;
-                        if (def_arg->getUsedLocation().isValid()) {
-                            diag_range = SourceRange(def_arg->getUsedLocation(),
-                                                     def_arg->getUsedLocation());
-                        } else {
-                            diag_range = ctor->getSourceRange();
-                        }
-                    } else if (!diag_range.isValid()) {
-                        diag_range = ctor->getSourceRange();
-                    }
-                    const bool param_is_ptr =
-                        i < cd->getNumParams() &&
-                        is_trackable_ptr_type(cd->getParamDecl(i)->getType());
-                    if (!param_is_ptr && !is_trackable_ptr_type(check_arg->getType())) continue;
-                    owner.check_nonnull_expr(
-                        check_arg, diag_range, state,
-                        "argument " + std::to_string(i + 1) + " to non-null parameter of '" +
-                            ctor_name + "'");
+                    check_nonnull_arg(ctor->getArg(i), ctor->getSourceRange(), cd, i,
+                                      "argument " + std::to_string(i + 1) +
+                                          " to non-null parameter of '" + ctor_name + "'");
                 }
             }
-            invalidate_arg_escapes(cd, ctor->getArgs(), ctor->getNumArgs());
+            invalidate_arg_escapes(cd, ctor->getArgs(), ctor->getNumArgs(), /*arg_offset=*/0);
             return true;
         }
 

@@ -1197,6 +1197,52 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             has_unknown = true;
             return;
         }
+        const Expr* sub_base = nullptr;
+        const Expr* sub_idx = nullptr;
+        if (extract_ptr_subscript(expr, sub_base, sub_idx)) {
+            const bool idx_is_zero = is_literal_zero_index(sub_idx);
+            if (is_trackable_ptr_type(expr->getType())) {
+                PointerKey pp_key;
+                if (extract_pointer_key_raw(sub_base, state, pp_key) && pp_key.root &&
+                    pp_key.fields.empty()) {
+                    if (auto it = state.ptr_slot_aliases.find(pp_key.root);
+                        it != state.ptr_slot_aliases.end() && !it->second.empty()) {
+                        out.insert(it->second.begin(), it->second.end());
+                        if (!idx_is_zero || state.unknown_ptr_slots.count(pp_key.root) != 0) {
+                            has_unknown = true;
+                        }
+                        return;
+                    }
+                }
+                has_unknown = true;
+                return;
+            }
+            PointerKey target;
+            if (extract_pointer_key_raw(sub_base, state, target)) {
+                out.insert(target);
+                if (!idx_is_zero) has_unknown = true;
+                if (expr->getType()->isRecordType()) {
+                    for (const PointerKey& unk : state.unknown_obj_ptrs) {
+                        if (target.has_prefix(unk)) {
+                            has_unknown = true;
+                            break;
+                        }
+                    }
+                    for (const auto& kv : state.obj_ptr_aliases) {
+                        if (!target.has_prefix(kv.first)) continue;
+                        llvm::SmallVector<const FieldDecl*, 4> suffix(
+                            target.fields.begin() + kv.first.fields.size(), target.fields.end());
+                        for (const PointerKey& atgt : kv.second) {
+                            PointerKey mapped;
+                            if (append_fields(atgt, suffix, mapped)) out.insert(mapped);
+                        }
+                    }
+                }
+                return;
+            }
+            has_unknown = true;
+            return;
+        }
         if (const auto* dre = dyn_cast<DeclRefExpr>(expr)) {
             if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl()); is_trackable_var_decl(vd)) {
                 if (auto it = state.multi_ref_aliases.find(vd);
@@ -1288,12 +1334,58 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         }
     }
 
+    // Extracts pointer/smart-pointer base and index from `p[i]`, `i[p]`, or `smart_ptr[i]`.
+    static bool extract_ptr_subscript(const Expr* expr,
+                                      const Expr*& base_out,
+                                      const Expr*& idx_out) {
+        expr = strip_trivial_wrappers(expr);
+        if (!expr) return false;
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(expr)) {
+            const Expr* base = ase->getBase();
+            if (base && base->getType()->isPointerType()) {
+                base_out = base;
+                idx_out = ase->getIdx();
+                return true;
+            }
+        }
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
+            op && op->getOperator() == OO_Subscript && op->getNumArgs() == 2) {
+            const Expr* base = op->getArg(0)->IgnoreParenImpCasts();
+            if (base && is_smart_ptr_type(base->getType())) {
+                base_out = base;
+                idx_out = op->getArg(1);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool is_literal_zero_index(const Expr* idx) {
+        if (!idx) return false;
+        idx = idx->IgnoreParenImpCasts();
+        const auto* il = dyn_cast<IntegerLiteral>(idx);
+        return il && il->getValue().isZero();
+    }
+
     static bool is_conditional_lvalue(const Expr* expr) {
         expr = unwrap_rvalue_ref_expr(expr);
         if (!expr) return false;
         if (isa<ConditionalOperator>(expr) || isa<BinaryConditionalOperator>(expr)) return true;
         if (const auto* me = dyn_cast<MemberExpr>(expr)) {
             return is_conditional_lvalue(me->getBase());
+        }
+        return false;
+    }
+
+    static bool is_cond_or_subscript_lvalue(const Expr* expr) {
+        expr = unwrap_rvalue_ref_expr(expr);
+        if (!expr) return false;
+        if (isa<ConditionalOperator>(expr) || isa<BinaryConditionalOperator>(expr)) return true;
+        const Expr* sub_base = nullptr;
+        const Expr* sub_idx = nullptr;
+        if (extract_ptr_subscript(expr, sub_base, sub_idx)) return true;
+        if (const auto* me = dyn_cast<MemberExpr>(expr)) {
+            return is_cond_or_subscript_lvalue(me->getBase());
         }
         return false;
     }
@@ -1752,6 +1844,13 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
             if (const auto* op = dyn_cast<CXXOperatorCallExpr>(e)) {
                 if (op->getOperator() == OO_Star || op->getOperator() == OO_Arrow) return true;
+                if (op->getOperator() == OO_Subscript && op->getNumArgs() == 2 &&
+                    is_smart_ptr_type(op->getArg(0)->getType())) {
+                    return true;
+                }
+            }
+            if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+                if (ase->getBase() && ase->getBase()->getType()->isPointerType()) return true;
             }
             if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
                 return has_arrow_or_deref(co->getTrueExpr()) ||
@@ -2871,6 +2970,27 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 }
                 return;
             }
+            const Expr* sub_base = nullptr;
+            const Expr* sub_idx = nullptr;
+            if (extract_ptr_subscript(lhs, sub_base, sub_idx)) {
+                PointerKey ptr_key;
+                const bool found = extract_pointer_key_raw(sub_base, state, ptr_key);
+                if (found) {
+                    invalidate_descendants_and_aliases(state, ptr_key,
+                                                       /*allow_escaped_fallback=*/true,
+                                                       /*mutable_only=*/false);
+                }
+                if (!found || !is_literal_zero_index(sub_idx)) {
+                    const std::set<PointerKey> esc_objs = state.escaped_obj_keys;
+                    for (const auto& esc : esc_objs) {
+                        invalidate_descendants_and_aliases(state, esc,
+                                                           /*allow_escaped_fallback=*/false,
+                                                           /*mutable_only=*/false);
+                    }
+                    invalidate_mutable_globals(state);
+                }
+                return;
+            }
             PointerKey lk;
             if (extract_pointer_key_raw(lhs, state, lk)) {
                 invalidate_descendants_and_aliases(state, lk, has_arrow_or_deref(lhs),
@@ -3981,13 +4101,21 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             return RecursiveASTVisitor<StmtFlow>::TraverseStmt(s);
         }
 
-        // Traverse aggregate default member initializers at their evaluation point so calls and
-        // assignments inside them update enclosing state without polluting unescaped enclosing
-        // `this` proofs or emitting duplicate definition-site diagnostics.
+        // Traverse aggregate default member initializers at their evaluation point so dereferences,
+        // calls, and assignments inside them participate in the caller's state and report at the
+        // initialization site without polluting unescaped enclosing `this` proofs.
         bool TraverseCXXDefaultInitExpr(CXXDefaultInitExpr* die) {
             if (!die || default_init_depth >= 4) return true;
             Expr* init = die->getExpr();
             if (!init) return true;
+            const auto& sm = owner.context.getSourceManager();
+            const SourceLocation expr_loc = sm.getExpansionLoc(init->getBeginLoc());
+            const bool expr_in_sys = expr_loc.isValid() && sm.isInSystemHeader(expr_loc);
+            const SourceLocation used = die->getUsedLocation();
+            const SourceRange fallback_range =
+                used.isValid() ? SourceRange(used, used) : die->getSourceRange();
+            const SourceRange override_range =
+                owner.diag_range_override.isValid() ? owner.diag_range_override : fallback_range;
             const bool enclosing_is_method =
                 enclosing_fn && isa<CXXMethodDecl>(enclosing_fn) &&
                 !cast<CXXMethodDecl>(enclosing_fn)->isStatic();
@@ -4006,7 +4134,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
             const bool prev_diag = diagnose;
             const unsigned prev_depth = default_init_depth;
-            diagnose = false;
+            llvm::SaveAndRestore<SourceRange> range_guard(owner.diag_range_override,
+                                                          override_range);
+            diagnose = prev_diag && !expr_in_sys;
             default_init_depth = prev_depth + 1;
             const bool ok = TraverseStmt(init);
             default_init_depth = prev_depth;
@@ -4643,13 +4773,20 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 const Expr* lhs = bo->getLHS()->IgnoreParens();
                 const Expr* rhs = bo->getRHS();
 
-                // Indirect pointer write `*pp = rhs` / `*slot = rhs` / `slot.ref() = rhs`:
-                // invalidate aliased pointer variables and update object-pointer alias targets.
+                // Indirect pointer write `*pp = rhs` / `pp[i] = rhs` / `*slot = rhs` /
+                // `slot.ref() = rhs`: invalidate aliased pointer variables and update
+                // object-pointer alias targets.
                 const Expr* indirect_slot_sub = nullptr;
+                bool indirect_is_zero_idx = true;
                 if (lhs->getType()->isPointerType()) {
+                    const Expr* sub_base = nullptr;
+                    const Expr* sub_idx = nullptr;
                     if (const auto* deref = dyn_cast<UnaryOperator>(lhs);
                         deref && deref->getOpcode() == UO_Deref) {
                         indirect_slot_sub = deref->getSubExpr();
+                    } else if (extract_ptr_subscript(lhs, sub_base, sub_idx)) {
+                        indirect_slot_sub = sub_base;
+                        indirect_is_zero_idx = is_zero_int_constant(owner.context, sub_idx);
                     } else if (const auto* op_deref = dyn_cast<CXXOperatorCallExpr>(lhs);
                                op_deref && op_deref->getOperator() == OO_Star &&
                                op_deref->getNumArgs() == 1) {
@@ -4672,7 +4809,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     const NullStatus rhs_st =
                         owner.classify_expr(rhs, state, nullptr, &pre_move_ctor_status);
                     PointerKey slot_key;
-                    const bool has_slot_key = extract_pointer_key_raw(lhs, state, slot_key);
+                    const bool has_slot_key =
+                        indirect_is_zero_idx && extract_pointer_key_raw(lhs, state, slot_key);
                     PointerKey pp_key;
                     std::set<PointerKey> pp_targets;
                     bool is_unknown_pp = true;
@@ -4681,7 +4819,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         auto it = state.ptr_slot_aliases.find(pp_key.root);
                         if (it != state.ptr_slot_aliases.end()) {
                             pp_targets = it->second;
-                            is_unknown_pp = (state.unknown_ptr_slots.count(pp_key.root) != 0);
+                            is_unknown_pp = !indirect_is_zero_idx ||
+                                            (state.unknown_ptr_slots.count(pp_key.root) != 0);
                         }
                     }
                     for (const auto& target : pp_targets) {
@@ -4825,7 +4964,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         }
                     } else {
                         record_ptr_rhs_escape(rhs, lhs->getType());
-                        if (is_conditional_lvalue(lhs)) {
+                        if (is_cond_or_subscript_lvalue(lhs)) {
                             std::set<PointerKey> targets;
                             bool has_unknown = false;
                             collect_ref_target_keys(lhs, state, targets, has_unknown);
@@ -4869,7 +5008,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                 invalidate_overlapping_union_members(state, k);
                             }
                         }
-                    } else if (is_conditional_lvalue(lhs)) {
+                    } else if (is_cond_or_subscript_lvalue(lhs)) {
                         std::set<PointerKey> targets;
                         bool has_unknown = false;
                         collect_ref_target_keys(lhs, state, targets, has_unknown);

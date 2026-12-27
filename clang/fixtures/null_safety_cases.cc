@@ -3947,3 +3947,94 @@ int bad_polymorphic_typeid_does_not_prove_nonnull(PolyTypeidBase* p) {
     }
     return p->value;  // expected-warning {{[null] member access of unchecked pointer 'p'}}
 }
+
+// -----------------------------------------------------------------------------
+// 39. Subscript pointer/object writes & evaluated aggregate default member inits
+// -----------------------------------------------------------------------------
+
+int bad_subscript_zero_ptr_slot_assign_null(int& x) {
+    int* p = &x;
+    int** pp = &p;
+    pp[0] = nullptr;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_subscript_commutative_zero_ptr_slot_assign_null(int& x) {
+    int* p = &x;
+    int** pp = &p;
+    0 [pp] = nullptr;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_subscript_var_idx_ptr_slot_assign_null(int& x, int i) {
+    int* p = &x;
+    int** pp = &p;
+    pp[i] = nullptr;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_subscript_var_idx_does_not_prove_slot_nonnull(int& x, int i) {
+    int* p = &x;
+    int** pp = &p;
+    pp[i] = &x;
+    return **pp;  // expected-warning {{[null] dereference of unchecked pointer '*pp'}}
+}
+
+int bad_subscript_obj_member_assign_null(int& x) {
+    AliasSlot s{&x};
+    AliasSlot* sp = &s;
+    sp[0].p = nullptr;
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_subscript_whole_obj_assign(int& x) {
+    AliasSlot s{&x};
+    AliasSlot* sp = &s;
+    sp[0] = AliasSlot{nullptr};
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_subscript_ref_binding_assign_null(int& x) {
+    int* p = &x;
+    int** pp = &p;
+    int*& r = pp[0];
+    r = nullptr;
+    return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+int bad_subscript_unique_array_ptr_slot(int& x, std::unique_ptr<int*[]>& up) {
+    int* p = &x;
+    save_ptr(&p);
+    if (!up || !p) return 0;
+    up[0] = nullptr;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+struct AggDefaultInitDeref {
+    int n = *g_default_arg_ptr;
+};
+struct AggDefaultInitNestedDeref {
+    AggDefaultInitDeref inner{};
+};
+
+int bad_agg_default_init_deref_unchecked() {
+    AggDefaultInitDeref s{};  // expected-warning {{[null] dereference of unchecked pointer 'g_default_arg_ptr'}}
+    return s.n;
+}
+
+int ok_agg_default_init_deref_guarded() {
+    if (!g_default_arg_ptr) return 0;
+    AggDefaultInitDeref s{};
+    return s.n;
+}
+
+int bad_agg_nested_default_init_deref_unchecked() {
+    AggDefaultInitNestedDeref o{};  // expected-warning {{[null] dereference of unchecked pointer 'g_default_arg_ptr'}}
+    return o.inner.n;
+}
+
+int bad_agg_default_init_two_sites_both_diagnose() {
+    AggDefaultInitDeref s1{};  // expected-warning {{[null] dereference of unchecked pointer 'g_default_arg_ptr'}}
+    AggDefaultInitDeref s2{};  // expected-warning {{[null] dereference of unchecked pointer 'g_default_arg_ptr'}}
+    return s1.n + s2.n;
+}

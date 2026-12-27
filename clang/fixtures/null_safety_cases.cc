@@ -4992,3 +4992,103 @@ int bad_slot_alias_peer_invalidated_in_later_arg(int& x) {
     (void)c;
     return *alias->p;  // expected-warning {{[null] dereference of pointer 'alias.p' that may be null on at least one path}}
 }
+
+// -----------------------------------------------------------------------------
+// 48. Subscript base and standalone pointer-to-member LHS snapshots
+// -----------------------------------------------------------------------------
+
+int bad_subscript_base_null_mutated_by_index(int& x) {
+    int* p = nullptr;
+    return p[(p = &x, 0)];  // expected-warning {{[null] definite null pointer subscript of 'p'}}
+}
+
+int bad_subscript_base_nonnull_then_mutated_by_index(int& x) {
+    int* p = &x;
+    int v = p[(p = nullptr, 0)];
+    return v + *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+int bad_reversed_subscript_ptr_mutated_before_use(int& x) {
+    int* p = &x;
+    return (p = nullptr, 0)[p];  // expected-warning {{[null] definite null pointer subscript of 'p'}}
+}
+
+int bad_subscript_slot_alias_mutated_by_index(int& x) {
+    int* p = &x;
+    int* q = &x;
+    int** pp = &p;
+    pp[(pp = &q, 0)] = nullptr;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_subscript_slot_alias_escaped_by_index_other(int& x) {
+    int* p = &x;
+    int* q = &x;
+    int** pp = &p;
+    pp[(pp = &q, 0)] = nullptr;
+    // `pp = &q` escapes `q`, so `allow_escaped_fallback` on the indirect write still invalidates `q`.
+    return *q;  // expected-warning {{[null] dereference of pointer 'q' that may be null on at least one path}}
+}
+
+int bad_subscript_obj_alias_mutated_by_index(int& x) {
+    CastSlot s{&x}, t{&x};
+    CastSlot* a = &s;
+    a[(a = &t, 0)].p = nullptr;
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int ok_subscript_obj_alias_mutated_by_index_other(int& x) {
+    CastSlot s{&x}, t{&x};
+    CastSlot* a = &s;
+    a[(a = &t, 0)].p = nullptr;
+    return *t.p;
+}
+
+int* bad_ptrmem_lhs_null_mutated_by_rhs(int& x) {
+    CastSlot s{&x};
+    CastSlot* sp = nullptr;
+    int* CastSlot::*pm = &CastSlot::p;
+    return sp->*(sp = &s, pm);  // expected-warning {{[null] definite null pointer pointer-to-member dereference of 'sp'}}
+}
+
+int* ok_ptrmem_lhs_nonnull_mutated_by_rhs(int& x) {
+    CastSlot s{&x};
+    CastSlot* sp = &s;
+    int* CastSlot::*pm = &CastSlot::p;
+    return sp->*(sp = nullptr, pm);
+}
+
+int bad_ptrmem_lhs_alias_mutated_by_rhs(int& x) {
+    CastSlot s{&x}, t{&x};
+    CastSlot* a = &s;
+    int* CastSlot::*pm = &CastSlot::p;
+    a->*(a = &t, pm) = nullptr;
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int ok_ptrmem_lhs_alias_mutated_by_rhs_other(int& x) {
+    CastSlot s{&x}, t{&x};
+    CastSlot* a = &s;
+    int* CastSlot::*pm = &CastSlot::p;
+    a->*(a = &t, pm) = nullptr;
+    return *t.p;
+}
+
+int bad_unique_array_subscript_mutated_by_index() {
+    std::unique_ptr<int[]> up;
+    return up[(up.reset(new int[1]{1}), 0)];  // expected-warning {{[null] definite null pointer smart pointer subscript of 'up'}}
+}
+
+int bad_subscript_obj_assign_mutated_by_index(int& x) {
+    CastSlot s{&x}, t{&x};
+    CastSlot* a = &s;
+    a[(a = &t, 0)] = CastSlot{nullptr};
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int ok_subscript_obj_assign_mutated_by_index_other(int& x) {
+    CastSlot s{&x}, t{&x};
+    CastSlot* a = &s;
+    a[(a = &t, 0)] = CastSlot{nullptr};
+    return *t.p;
+}

@@ -1342,11 +1342,31 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             has_unknown = true;
             return;
         }
+        auto find_pre_arg = [&](const Expr* e) -> const FlowState::ArgAliasSnapshot* {
+            if (!e) return nullptr;
+            if (auto it = state.pre_arg_targets.find(e); it != state.pre_arg_targets.end()) {
+                return &it->second;
+            }
+            const Expr* stripped = strip_trivial_wrappers(e);
+            if (stripped && stripped != e) {
+                if (auto it = state.pre_arg_targets.find(stripped);
+                    it != state.pre_arg_targets.end()) {
+                    return &it->second;
+                }
+            }
+            return nullptr;
+        };
         const Expr* sub_base = nullptr;
         const Expr* sub_idx = nullptr;
         if (extract_ptr_subscript(expr, sub_base, sub_idx)) {
             const bool idx_is_zero = is_literal_zero_index(sub_idx);
             if (is_trackable_ptr_type(expr->getType())) {
+                if (const auto* snap = find_pre_arg(sub_base);
+                    snap && (!snap->slot_targets.empty() || snap->slot_has_unknown)) {
+                    out.insert(snap->slot_targets.begin(), snap->slot_targets.end());
+                    if (!idx_is_zero || snap->slot_has_unknown) has_unknown = true;
+                    return;
+                }
                 PointerKey pp_key;
                 if (extract_pointer_key_raw(sub_base, state, pp_key) && pp_key.root &&
                     pp_key.fields.empty()) {
@@ -1361,6 +1381,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 }
                 has_unknown = true;
                 return;
+            }
+            if (expr->getType()->isRecordType()) {
+                if (const auto* snap = find_pre_arg(sub_base);
+                    snap && (!snap->obj_targets.empty() || snap->obj_has_unknown)) {
+                    out.insert(snap->obj_targets.begin(), snap->obj_targets.end());
+                    if (!idx_is_zero || snap->obj_has_unknown) has_unknown = true;
+                    return;
+                }
             }
             PointerKey target;
             if (extract_pointer_key_raw(sub_base, state, target)) {
@@ -1433,6 +1461,12 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     if (const auto* uo = dyn_cast<UnaryOperator>(pe);
                         uo && uo->getOpcode() == UO_AddrOf) {
                         collect_ref_target_keys(uo->getSubExpr(), state, bases, base_unknown);
+                        return;
+                    }
+                    if (const auto* snap = find_pre_arg(pe);
+                        snap && (!snap->obj_targets.empty() || snap->obj_has_unknown)) {
+                        bases.insert(snap->obj_targets.begin(), snap->obj_targets.end());
+                        if (snap->obj_has_unknown) base_unknown = true;
                         return;
                     }
                     PointerKey target;
@@ -3315,17 +3349,47 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             const Expr* sub_base = nullptr;
             const Expr* sub_idx = nullptr;
             if (extract_ptr_subscript(lhs, sub_base, sub_idx)) {
-                PointerKey ptr_key;
-                const bool found = extract_pointer_key_raw(sub_base, state, ptr_key);
-                if (found) {
-                    invalidate_descendants_and_aliases(state, ptr_key,
-                                                       /*allow_escaped_fallback=*/true,
-                                                       /*mutable_only=*/false);
+                const FlowState::ArgAliasSnapshot* pre_obj_snap = nullptr;
+                if (auto sit = state.pre_arg_targets.find(sub_base);
+                    sit != state.pre_arg_targets.end()) {
+                    pre_obj_snap = &sit->second;
+                } else if (const Expr* stripped = strip_trivial_wrappers(sub_base);
+                           stripped && stripped != sub_base) {
+                    if (auto sit = state.pre_arg_targets.find(stripped);
+                        sit != state.pre_arg_targets.end()) {
+                        pre_obj_snap = &sit->second;
+                    }
                 }
-                if (!found || !is_literal_zero_index(sub_idx)) {
+                bool need_fallback = false;
+                if (pre_obj_snap &&
+                    (!pre_obj_snap->obj_targets.empty() || pre_obj_snap->obj_has_unknown)) {
+                    for (const auto& target : pre_obj_snap->obj_targets) {
+                        invalidate_descendants_and_aliases(state, target,
+                                                           /*allow_escaped_fallback=*/true,
+                                                           /*mutable_only=*/false);
+                    }
+                    need_fallback =
+                        pre_obj_snap->obj_has_unknown || !is_literal_zero_index(sub_idx);
+                } else {
+                    PointerKey ptr_key;
+                    const bool found = extract_pointer_key_raw(sub_base, state, ptr_key);
+                    if (found) {
+                        invalidate_descendants_and_aliases(state, ptr_key,
+                                                           /*allow_escaped_fallback=*/true,
+                                                           /*mutable_only=*/false);
+                    }
+                    need_fallback = !found || !is_literal_zero_index(sub_idx);
+                }
+                if (need_fallback) {
                     const std::set<PointerKey> esc_objs = state.escaped_obj_keys;
                     for (const auto& esc : esc_objs) {
                         invalidate_descendants_and_aliases(state, esc,
+                                                           /*allow_escaped_fallback=*/false,
+                                                           /*mutable_only=*/false);
+                    }
+                    const std::set<PointerKey> unk_objs = state.unknown_obj_ptrs;
+                    for (const auto& obj : unk_objs) {
+                        invalidate_descendants_and_aliases(state, obj,
                                                            /*allow_escaped_fallback=*/false,
                                                            /*mutable_only=*/false);
                     }
@@ -5666,8 +5730,23 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     PointerKey pp_key;
                     std::set<PointerKey> pp_targets;
                     bool is_unknown_pp = true;
-                    if (extract_pointer_key_raw(indirect_slot_sub, state, pp_key) &&
-                        pp_key.root && pp_key.fields.empty()) {
+                    const FlowState::ArgAliasSnapshot* pre_slot_snap = nullptr;
+                    if (auto sit = state.pre_arg_targets.find(indirect_slot_sub);
+                        sit != state.pre_arg_targets.end()) {
+                        pre_slot_snap = &sit->second;
+                    } else if (const Expr* stripped = strip_trivial_wrappers(indirect_slot_sub);
+                               stripped && stripped != indirect_slot_sub) {
+                        if (auto sit = state.pre_arg_targets.find(stripped);
+                            sit != state.pre_arg_targets.end()) {
+                            pre_slot_snap = &sit->second;
+                        }
+                    }
+                    if (pre_slot_snap &&
+                        (!pre_slot_snap->slot_targets.empty() || pre_slot_snap->slot_has_unknown)) {
+                        pp_targets = pre_slot_snap->slot_targets;
+                        is_unknown_pp = !indirect_is_zero_idx || pre_slot_snap->slot_has_unknown;
+                    } else if (extract_pointer_key_raw(indirect_slot_sub, state, pp_key) &&
+                               pp_key.root && pp_key.fields.empty()) {
                         auto it = state.ptr_slot_aliases.find(pp_key.root);
                         if (it != state.ptr_slot_aliases.end()) {
                             pp_targets = it->second;
@@ -6675,6 +6754,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     recv_triggers[trigger].push_back({ce, obj, is_member_call_arrow(mc)});
                 }
             } else if (const auto* opcall = dyn_cast<CXXOperatorCallExpr>(ce)) {
+                if (opcall->getOperator() == OO_Subscript && opcall->getNumArgs() >= 1) {
+                    const Expr* recv = opcall->getArg(0);
+                    if (recv && is_smart_ptr_type(recv->IgnoreParenImpCasts()->getType())) {
+                        record_elem(recv);
+                        record_elem(recv->IgnoreParenImpCasts());
+                        record_arg_alias(recv);
+                    }
+                }
                 if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(callee);
                     md && !md->isStatic() && opcall->getNumArgs() >= 1) {
                     const Expr* recv = opcall->getArg(0)->IgnoreParenImpCasts();
@@ -6753,6 +6840,28 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     !cd->getParamDecl(i)->getType()->isReferenceType() ||
                     cd->getParamDecl(i)->getType().getNonReferenceType().isConstQualified()) {
                     record_arg_alias(arg);
+                }
+            }
+            return true;
+        }
+
+        bool VisitArraySubscriptExpr(ArraySubscriptExpr* ase) {
+            if (!ase) return true;
+            const Expr* base = ase->getBase();
+            if (base && is_trackable_ptr_type(base->getType())) {
+                record_elem(base);
+                record_arg_alias(base);
+            }
+            return true;
+        }
+
+        bool VisitBinaryOperator(BinaryOperator* bo) {
+            if (!bo) return true;
+            if (bo->getOpcode() == BO_PtrMemI) {
+                const Expr* lhs = bo->getLHS();
+                if (lhs && is_trackable_ptr_type(lhs->getType())) {
+                    record_elem(lhs);
+                    record_arg_alias(lhs);
                 }
             }
             return true;

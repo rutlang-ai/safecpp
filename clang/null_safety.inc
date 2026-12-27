@@ -867,6 +867,30 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         return changed;
     }
 
+    static void mark_pointer_aliases_unknown(FlowState& state,
+                                             const PointerKey& prefix,
+                                             bool strict) {
+        auto matches = [&](const PointerKey& k) {
+            return k.has_prefix(prefix) && (!strict || k.fields.size() > prefix.fields.size());
+        };
+        for (auto it = state.obj_ptr_aliases.begin(); it != state.obj_ptr_aliases.end();) {
+            if (matches(it->first)) {
+                state.unknown_obj_ptrs.insert(it->first);
+                it = state.obj_ptr_aliases.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (!strict && prefix.root && prefix.fields.empty()) {
+            const bool erased = state.ptr_slot_aliases.erase(prefix.root) > 0;
+            const QualType rt = prefix.root->getType().getNonReferenceType();
+            if (erased ||
+                (!rt.isNull() && rt->isPointerType() && rt->getPointeeType()->isPointerType())) {
+                state.unknown_ptr_slots.insert(prefix.root);
+            }
+        }
+    }
+
     static void invalidate_key_and_descendants(FlowState& state,
                                                const PointerKey& prefix,
                                                bool mark_may_be_null) {
@@ -882,7 +906,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             else
                 ++it;
         }
-        if (mark_may_be_null) state.may_be_null.insert(prefix);
+        if (mark_may_be_null) {
+            state.may_be_null.insert(prefix);
+            mark_pointer_aliases_unknown(state, prefix, /*strict=*/false);
+        }
     }
 
     static void invalidate_strict_descendants(FlowState& state,
@@ -902,6 +929,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             else
                 ++it;
         }
+        if (mark_may_be_null) mark_pointer_aliases_unknown(state, prefix, /*strict=*/true);
     }
 
     static bool is_nonconst_indirection_type(QualType qt) {
@@ -1080,6 +1108,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 base_tgt.root = tgt.root;
                 const bool is_esc_or_global =
                     state.escaped_obj_keys.count(base_tgt) != 0 ||
+                    state.const_escaped_obj_keys.count(base_tgt) != 0 ||
                     (tgt.root && tgt.root->hasGlobalStorage() &&
                      !tgt.root->getType().isConstQualified() && !is_std_stream_global(tgt.root));
                 if (!is_esc_or_global) continue;
@@ -1685,6 +1714,15 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             if (it->has_prefix(prefix) && it->fields.size() > prefix.fields.size() &&
                 has_mutable_field_after(*it, prefix.fields.size())) {
                 it = state.proven_null.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = state.obj_ptr_aliases.begin(); it != state.obj_ptr_aliases.end();) {
+            if (it->first.has_prefix(prefix) && it->first.fields.size() > prefix.fields.size() &&
+                has_mutable_field_after(it->first, prefix.fields.size())) {
+                state.unknown_obj_ptrs.insert(it->first);
+                it = state.obj_ptr_aliases.erase(it);
             } else {
                 ++it;
             }
@@ -2358,6 +2396,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         const llvm::DenseSet<const Stmt*>& cfg_stmts;
         const Stmt* root_stmt;
         PreMoveStatusMap& pre_move_ctor_status;
+        unsigned default_init_depth = 0;
 
         std::set<PointerKey> expand_obj_aliases(const FlowState& st,
                                                 const PointerKey& key,
@@ -3547,6 +3586,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             if (!is_const_ref) {
                                 if (is_ptr_ref) {
                                     record_escape_key_and_aliases(ak, allow_esc);
+                                    const QualType pt =
+                                        extract_pointee_type(param_ty.getNonReferenceType());
+                                    if (!pt.isNull() && pt->isRecordType()) {
+                                        if (!pt.isConstQualified())
+                                            record_escape_obj_and_aliases(ak, allow_esc);
+                                        else
+                                            record_const_escape_obj_and_aliases(ak, allow_esc);
+                                    }
                                     if (!ak.fields.empty()) {
                                         invalidate_key_and_aliases(state, ak, nullptr, allow_esc);
                                     } else {
@@ -3716,6 +3763,57 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             if (!s) return true;
             if (s != root_stmt && cfg_stmts.count(s) != 0) return true;
             return RecursiveASTVisitor<StmtFlow>::TraverseStmt(s);
+        }
+
+        // Traverse aggregate default member initializers at their evaluation point so calls and
+        // assignments inside them update enclosing state without polluting unescaped enclosing
+        // `this` proofs or emitting duplicate definition-site diagnostics.
+        bool TraverseCXXDefaultInitExpr(CXXDefaultInitExpr* die) {
+            if (!die || default_init_depth >= 4) return true;
+            Expr* init = die->getExpr();
+            if (!init) return true;
+            const bool enclosing_is_method =
+                enclosing_fn && isa<CXXMethodDecl>(enclosing_fn) &&
+                !cast<CXXMethodDecl>(enclosing_fn)->isStatic();
+            const bool preserve_this =
+                enclosing_is_method && state.escaped_obj_keys.count(PointerKey{}) == 0;
+            std::set<PointerKey> saved_this_nn;
+            std::set<PointerKey> saved_this_null;
+            std::set<PointerKey> saved_this_mbn;
+            if (preserve_this) {
+                for (const auto& k : state.proven_nonnull)
+                    if (!k.root) saved_this_nn.insert(k);
+                for (const auto& k : state.proven_null)
+                    if (!k.root) saved_this_null.insert(k);
+                for (const auto& k : state.may_be_null)
+                    if (!k.root) saved_this_mbn.insert(k);
+            }
+            const bool prev_diag = diagnose;
+            const unsigned prev_depth = default_init_depth;
+            diagnose = false;
+            default_init_depth = prev_depth + 1;
+            const bool ok = TraverseStmt(init);
+            default_init_depth = prev_depth;
+            diagnose = prev_diag;
+            if (preserve_this || !enclosing_is_method) {
+                auto erase_this_keys = [](std::set<PointerKey>& set) {
+                    for (auto it = set.begin(); it != set.end();) {
+                        if (!it->root)
+                            it = set.erase(it);
+                        else
+                            ++it;
+                    }
+                };
+                erase_this_keys(state.proven_nonnull);
+                erase_this_keys(state.proven_null);
+                erase_this_keys(state.may_be_null);
+                if (preserve_this) {
+                    state.proven_nonnull.insert(saved_this_nn.begin(), saved_this_nn.end());
+                    state.proven_null.insert(saved_this_null.begin(), saved_this_null.end());
+                    state.may_be_null.insert(saved_this_mbn.begin(), saved_this_mbn.end());
+                }
+            }
+            return ok;
         }
 
         // Inline short-circuit && / || and post-order BO_Assign (evaluate RHS before mutating LHS!).
@@ -4505,7 +4603,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 const FieldDecl* active = sem->getInitializedFieldInUnion();
                 if (!active) return true;
                 const Expr* init_expr = sem->getNumInits() > 0 ? sem->getInit(0) : nullptr;
-                if (init_expr && isa<CXXDefaultInitExpr>(init_expr)) return true;
+                if (const auto* die = dyn_cast_or_null<CXXDefaultInitExpr>(init_expr)) {
+                    TraverseCXXDefaultInitExpr(const_cast<CXXDefaultInitExpr*>(die));
+                    return true;
+                }
                 if (init_expr) record_init_field_escape(active, init_expr);
                 if (!diagnose) return true;
                 const QualType fty = active->getType();
@@ -4537,7 +4638,11 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 if (fd->isUnnamedBitField()) continue;
                 if (idx >= sem->getNumInits()) break;
                 const Expr* elem = sem->getInit(idx++);
-                if (!elem || isa<CXXDefaultInitExpr>(elem)) continue;
+                if (!elem) continue;
+                if (const auto* die = dyn_cast<CXXDefaultInitExpr>(elem)) {
+                    TraverseCXXDefaultInitExpr(const_cast<CXXDefaultInitExpr*>(die));
+                    continue;
+                }
                 const QualType fty = fd->getType();
 
                 // Record escapes into aggregate fields (e.g. `Reset r{p};`, `ObjReset r{s};`,

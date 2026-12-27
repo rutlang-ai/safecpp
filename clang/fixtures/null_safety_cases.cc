@@ -3479,3 +3479,134 @@ int bad_unique_ptr_slot_write_invalidates_escaped(std::unique_ptr<int*> up) {
     *up = nullptr;
     return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
 }
+
+// -----------------------------------------------------------------------------
+// 35. Alias metadata invalidation on replaceable pointers & default member inits
+// -----------------------------------------------------------------------------
+
+inline void replace_obj_ptr_ref(AliasSlot*& a, AliasSlot* b) { a = b; }
+inline void replace_const_obj_ptr_ref(const AliasSlot*& a, const AliasSlot* b) { a = b; }
+inline void replace_obj_ptr_ptr(AliasSlot** a, AliasSlot* b) {
+    if (!a) return;
+    *a = b;
+}
+inline void replace_ptr_slot_ref(int**& pp, int** next) { pp = next; }
+inline void save_alias_slot_ptr_slot(AliasSlot** pp) { (void)pp; }
+inline void take_alias_slot_obj(AliasSlot* p) { (void)p; }
+
+int bad_replace_obj_ptr_ref_invalidates_alias(int& x) {
+    AliasSlot s{&x};
+    AliasSlot t{&x};
+    AliasSlot* a = &s;
+    replace_obj_ptr_ref(a, &t);
+    if (!a || !a->p) return 0;
+    t.p = nullptr;
+    return *a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+int bad_replace_const_obj_ptr_ref_invalidates_alias(int& x) {
+    AliasSlot s{&x};
+    AliasSlot t{&x};
+    const AliasSlot* a = &s;
+    replace_const_obj_ptr_ref(a, &t);
+    if (!a || !a->p) return 0;
+    t.p = nullptr;
+    return *a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+int bad_replace_obj_ptr_ptr_invalidates_alias(int& x) {
+    AliasSlot s{&x};
+    AliasSlot t{&x};
+    AliasSlot* a = &s;
+    replace_obj_ptr_ptr(&a, &t);
+    if (!a || !a->p) return 0;
+    t.p = nullptr;
+    return *a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+int bad_replace_ptr_slot_ref_invalidates_alias(int& x) {
+    int* p = &x;
+    int* q = &x;
+    int** pp = &p;
+    replace_ptr_slot_ref(pp, &q);
+    if (!pp) return 0;
+    int*& r = *pp;
+    r = nullptr;
+    return *q;  // expected-warning {{[null] dereference of pointer 'q' that may be null on at least one path}}
+}
+
+int bad_escaped_obj_ptr_replaced_by_opaque_call(int& x) {
+    AliasSlot s{&x};
+    AliasSlot t{&x};
+    AliasSlot* a = &s;
+    save_alias_slot_ptr_slot(&a);
+    take_alias_slot_obj(&t);
+    clear_saved();
+    if (!a || !a->p) return 0;
+    t.p = nullptr;
+    return *a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+int* g_agg_default_init_ptr = nullptr;
+inline int clear_agg_default_init_global() {
+    g_agg_default_init_ptr = nullptr;
+    return 0;
+}
+inline int clear_saved_for_default_init() {
+    clear_saved();
+    return 0;
+}
+
+struct AggDefaultInitCallGlobal {
+    int n = clear_agg_default_init_global();
+};
+struct AggDefaultInitAssignGlobal {
+    int n = (g_agg_default_init_ptr = nullptr, 0);
+};
+struct AggDefaultInitCallEscaped {
+    int n = clear_saved_for_default_init();
+};
+struct AggDefaultInitOuter {
+    AggDefaultInitCallGlobal in{};
+};
+struct AggDefaultInitPureLocal {
+    int x = 1;
+    int* p = &x;
+};
+
+int bad_agg_default_init_call_invalidates_global() {
+    if (!g_agg_default_init_ptr) return 0;
+    AggDefaultInitCallGlobal s{};
+    return *g_agg_default_init_ptr;  // expected-warning {{[null] dereference of pointer 'g_agg_default_init_ptr' that may be null on at least one path}}
+}
+
+int bad_agg_default_init_assign_invalidates_global() {
+    if (!g_agg_default_init_ptr) return 0;
+    AggDefaultInitAssignGlobal s{};
+    return *g_agg_default_init_ptr;  // expected-warning {{[null] definite null pointer dereference of 'g_agg_default_init_ptr'}}
+}
+
+int bad_agg_default_init_call_invalidates_escaped(int& x) {
+    int* p = &x;
+    save_ptr(&p);
+    if (!p) return 0;
+    AggDefaultInitCallEscaped s{};
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_agg_nested_default_init_invalidates_global() {
+    if (!g_agg_default_init_ptr) return 0;
+    AggDefaultInitOuter o{};
+    return *g_agg_default_init_ptr;  // expected-warning {{[null] dereference of pointer 'g_agg_default_init_ptr' that may be null on at least one path}}
+}
+
+struct OkAggDefaultInitPreservesThis {
+    int* p;
+    int read(int& x) {
+        int* q = &x;
+        if (!p) return 0;
+        AggDefaultInitPureLocal b{};
+        (void)b;
+        return *p + *q;
+    }
+};

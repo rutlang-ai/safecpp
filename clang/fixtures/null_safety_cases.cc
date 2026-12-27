@@ -4526,3 +4526,161 @@ int bad_member_ptr_invalidated_by_ptr_slot() {
     *ppm = nullptr;
     return s.*pm;  // expected-warning {{[null] member pointer dereference of pointer 'pm' that may be null on at least one path}}
 }
+
+// -----------------------------------------------------------------------------
+// 45. Member-pointer writes & indirect-callee / non-null-arg snapshots
+// -----------------------------------------------------------------------------
+
+struct PmSlot {
+    int* p;
+};
+struct PmSlotNN {
+    int* p SAFECPP_NONNULL;
+};
+struct PmUniqueSlot {
+    std::unique_ptr<int> up;
+};
+struct PmOuter {
+    PmSlot inner;
+    PmSlot* ptr;
+};
+extern void mutate_pm_ptr_ref(int*& r);
+
+int bad_ptrmem_dot_write_invalidates_field(int& x) {
+    PmSlot s{&x};
+    int* PmSlot::*pm = &PmSlot::p;
+    s.*pm = nullptr;
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_ptrmem_arrow_write_invalidates_field(PmSlot* sp) {
+    if (!sp || !sp->p) return 0;
+    int* PmSlot::*pm = &PmSlot::p;
+    sp->*pm = nullptr;
+    return *sp->p;  // expected-warning {{[null] dereference of pointer 'sp.p' that may be null on at least one path}}
+}
+
+int bad_ptrmem_dot_write_invalidates_alias(int& x) {
+    PmSlot s{&x};
+    PmSlot* a = &s;
+    if (!a->p) return 0;
+    int* PmSlot::*pm = &PmSlot::p;
+    s.*pm = nullptr;
+    return *a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+void bad_ptrmem_exact_addr_write_nonnull(PmSlotNN& s) {
+    s.*(&PmSlotNN::p) = nullptr;  // expected-warning {{[null] definite null pointer assignment to SAFECPP_NONNULL field 'p'}}
+}
+
+int bad_ptrmem_nested_dot_write(int& x) {
+    PmOuter o{PmSlot{&x}, nullptr};
+    PmSlot PmOuter::*pm = &PmOuter::inner;
+    (o.*pm).p = nullptr;
+    return *o.inner.p;  // expected-warning {{[null] dereference of pointer 'o.inner.p' that may be null on at least one path}}
+}
+
+int bad_ptrmem_nested_arrow_write(int& x) {
+    PmSlot s{&x};
+    PmOuter o{PmSlot{&x}, &s};
+    PmSlot* PmOuter::*pm = &PmOuter::ptr;
+    (o.*pm)->p = nullptr;  // expected-warning {{[null] member access of unchecked pointer pointer expression}}
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_ptrmem_unique_ptr_assign() {
+    PmUniqueSlot s{std::make_unique<int>(1)};
+    std::unique_ptr<int> PmUniqueSlot::*pm = &PmUniqueSlot::up;
+    s.*pm = nullptr;
+    return *s.up;  // expected-warning {{[null] smart pointer dereference of pointer 's.up' that may be null on at least one path}}
+}
+
+int bad_ptrmem_record_assign(int& x) {
+    PmOuter o{PmSlot{&x}, nullptr};
+    PmSlot PmOuter::*pm = &PmOuter::inner;
+    o.*pm = PmSlot{nullptr};
+    return *o.inner.p;  // expected-warning {{[null] dereference of pointer 'o.inner.p' that may be null on at least one path}}
+}
+
+int bad_ptrmem_smart_ptr_reset() {
+    PmUniqueSlot s{std::make_unique<int>(1)};
+    std::unique_ptr<int> PmUniqueSlot::*pm = &PmUniqueSlot::up;
+    (s.*pm).reset();
+    return *s.up;  // expected-warning {{[null] smart pointer dereference of pointer 's.up' that may be null on at least one path}}
+}
+
+int bad_ptrmem_ref_param_escape(int& x) {
+    PmSlot s{&x};
+    int* PmSlot::*pm = &PmSlot::p;
+    mutate_pm_ptr_ref(s.*pm);
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_ptrmem_addr_of_ptr_slot(int& x) {
+    PmSlot s{&x};
+    int* PmSlot::*pm = &PmSlot::p;
+    int** pp = &(s.*pm);
+    *pp = nullptr;
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_ptrmem_ref_binding(int& x) {
+    PmSlot s{&x};
+    int* PmSlot::*pm = &PmSlot::p;
+    int*& r = s.*pm;
+    r = nullptr;
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+void valid_indirect_callee(int) {}
+
+struct IndirectCalleeHolder {
+    void (*fp)(int);
+    void call(int) {}
+};
+
+extern void takes_nonnull_then_int(int* p SAFECPP_NONNULL, int n);
+extern void takes_int_then_nonnull(int n, int* p SAFECPP_NONNULL);
+
+void bad_indirect_callee_null_mutated_by_arg() {
+    void (*fp)(int) = nullptr;
+    fp((fp = &valid_indirect_callee, 0));  // expected-warning {{[null] definite null pointer function pointer call of 'fp'}}
+}
+
+void bad_indirect_callee_nonnull_then_mutated_by_arg() {
+    void (*fp)(int) = &valid_indirect_callee;
+    fp((fp = nullptr, 0));
+    fp(0);  // expected-warning {{[null] definite null pointer function pointer call of 'fp'}}
+}
+
+void bad_indirect_callee_struct_field_mutated_by_arg() {
+    IndirectCalleeHolder h{nullptr};
+    h.fp((h.fp = &valid_indirect_callee, 0));  // expected-warning {{[null] definite null pointer function pointer call of 'h.fp'}}
+}
+
+void bad_indirect_callee_deref_slot_mutated_by_arg() {
+    void (*fp)(int) = nullptr;
+    void (**pp)(int) = &fp;
+    (*pp)((*pp = &valid_indirect_callee, 0));  // expected-warning {{[null] function pointer call of unchecked pointer '*pp'}}
+}
+
+void bad_member_call_receiver_mutated_by_arg(IndirectCalleeHolder& obj) {
+    IndirectCalleeHolder* sp = nullptr;
+    sp->call((sp = &obj, 0));  // expected-warning {{[null] definite null pointer member access of 'sp'}}
+}
+
+void bad_member_ptr_callee_mutated_by_arg(IndirectCalleeHolder& obj) {
+    IndirectCalleeHolder* sp = nullptr;
+    void (IndirectCalleeHolder::*pm)(int) = nullptr;
+    (sp->*pm)((sp = &obj, pm = &IndirectCalleeHolder::call, 0));  // expected-warning {{[null] definite null pointer pointer-to-member dereference of 'sp'}} expected-warning {{[null] definite null pointer member pointer dereference of 'pm'}}
+}
+
+void bad_nonnull_arg_mutated_by_later_arg(int& x) {
+    int* p = nullptr;
+    takes_nonnull_then_int(p, (p = &x, 0));  // expected-warning {{unsequenced modification and access to 'p'}} expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'takes_nonnull_then_int'}}
+}
+
+void ok_nonnull_arg_initialized_by_earlier_arg(int& x) {
+    int* p = nullptr;
+    takes_int_then_nonnull((p = &x, 0), p);  // expected-warning {{unsequenced modification and access to 'p'}}
+}

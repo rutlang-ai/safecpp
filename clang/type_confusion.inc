@@ -1262,31 +1262,41 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         return offset.isZero();
     }
 
-    static bool is_explicit_void_roundtrip(const ExplicitCastExpr* cast,
+    static bool is_explicit_void_roundtrip(const Expr* src_expr,
+                                           QualType dst_canon,
+                                           const ExplicitCastExpr* outer_cast,
                                            const RecordDecl*& from_out,
                                            const RecordDecl*& to_out) {
-        if (!cast || isa<CXXDynamicCastExpr>(cast) || isa<CXXConstCastExpr>(cast)) return false;
-        const QualType dst_q = cast->getType().getCanonicalType();
-        if (!dst_q->isPointerType()) return false;
-        const QualType dst_pt = dst_q->getPointeeType().getCanonicalType().getUnqualifiedType();
+        if (outer_cast &&
+            (isa<CXXDynamicCastExpr>(outer_cast) || isa<CXXConstCastExpr>(outer_cast))) {
+            return false;
+        }
+        if (!dst_canon->isPointerType()) return false;
+        const QualType dst_pt = dst_canon->getPointeeType().getCanonicalType().getUnqualifiedType();
         if (is_raw_byte_or_void(dst_pt)) return false;
         const auto* to_rd = dst_pt->getAsRecordDecl();
         if (!to_rd) return false;
 
-        const Expr* sub = strip_trivial(cast->getSubExpr());
-        const ExplicitCastExpr* inner_cast = dyn_cast_or_null<ExplicitCastExpr>(sub);
-        if (!inner_cast) return false;
+        const Expr* cur = strip_trivial(src_expr);
         unsigned depth = 0;
         const Expr* origin = nullptr;
-        while (inner_cast && depth < 8) {
+        while (cur && depth < 8) {
             ++depth;
-            const QualType mid_q = inner_cast->getType().getCanonicalType();
-            if (!mid_q->isPointerType() || !mid_q->getPointeeType()->isVoidType()) return false;
-            origin = inner_cast->getSubExpr()->IgnoreParenImpCasts();
-            if (const auto* next = dyn_cast<ExplicitCastExpr>(origin)) {
-                const QualType next_q = next->getType().getCanonicalType();
-                if (next_q->isPointerType() && next_q->getPointeeType()->isVoidType()) {
-                    inner_cast = next;
+            if (const auto* inner_cast = dyn_cast<ExplicitCastExpr>(cur)) {
+                const QualType mid_q = inner_cast->getType().getCanonicalType();
+                if (!mid_q->isPointerType() || !mid_q->getPointeeType()->isVoidType()) break;
+                origin = inner_cast->getSubExpr()->IgnoreParenImpCasts();
+                cur = strip_trivial(origin);
+                continue;
+            }
+            if (const auto* call = dyn_cast<CallExpr>(cur)) {
+                const FunctionDecl* callee = call->getDirectCallee();
+                if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                    callee->getName() == "bit_cast" && call->getNumArgs() == 1) {
+                    const QualType mid_q = call->getType().getCanonicalType();
+                    if (!mid_q->isPointerType() || !mid_q->getPointeeType()->isVoidType()) break;
+                    origin = call->getArg(0)->IgnoreParenImpCasts();
+                    cur = strip_trivial(origin);
                     continue;
                 }
             }
@@ -1304,26 +1314,29 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         return true;
     }
 
-    void check_explicit_cast(const ExplicitCastExpr* cast,
-                             const FlowState& state,
-                             const FunctionDecl* fn) {
-        if (!cast || isa<CXXDynamicCastExpr>(cast) || isa<CXXConstCastExpr>(cast)) return;
-        if (cast->getType()->isDependentType() || cast->getSubExpr()->isTypeDependent()) return;
+    void check_cast_types(SourceRange range,
+                          QualType dst_canon,
+                          const Expr* src_expr,
+                          const FlowState& state,
+                          const FunctionDecl* fn,
+                          const ExplicitCastExpr* explicit_cast,
+                          bool is_reinterpret,
+                          const char* cast_spelling) {
+        if (!src_expr || dst_canon->isDependentType() || src_expr->isTypeDependent()) return;
         if (fn && is_tcb_decl(fn)) return;
 
-        // Catch `static_cast<Bar*>(static_cast<void*>(foo))` bypass without flagging
-        // legitimate `static_cast<MyState*>(opaque_void_param)` callbacks.
+        // Catch explicit `Foo* -> void* -> Bar*` round-trips (including C-style,
+        // reinterpret_cast, and std::bit_cast) without flagging opaque void* params.
         const RecordDecl* rt_from = nullptr;
         const RecordDecl* rt_to = nullptr;
-        if (is_explicit_void_roundtrip(cast, rt_from, rt_to)) {
-            report(cast->getSourceRange(),
+        if (is_explicit_void_roundtrip(src_expr, dst_canon, explicit_cast, rt_from, rt_to)) {
+            report(range,
                    "type confusion: cast from '" + rt_from->getNameAsString() + "*' to '" +
                        rt_to->getNameAsString() + "*' through void*");
             return;
         }
 
-        const QualType dst_canon = cast->getTypeAsWritten().getCanonicalType();
-        const QualType src_canon = cast->getSubExpr()->getType().getCanonicalType();
+        const QualType src_canon = src_expr->getType().getCanonicalType();
 
         bool is_ptr = false;
         QualType from_pt, to_pt;
@@ -1344,18 +1357,6 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         if (!from_rd || !to_rd) return;
         if (from_rd->getCanonicalDecl() == to_rd->getCanonicalDecl()) return;
 
-        const bool is_reinterpret = isa<CXXReinterpretCastExpr>(cast) ||
-                                    isa<BuiltinBitCastExpr>(cast) ||
-                                    (isa<CStyleCastExpr>(cast) &&
-                                     (cast->getCastKind() == CK_BitCast ||
-                                      cast->getCastKind() == CK_LValueBitCast));
-        const char* cast_spelling = isa<CXXReinterpretCastExpr>(cast)
-                                        ? "reinterpret_cast"
-                                        : (isa<BuiltinBitCastExpr>(cast)
-                                               ? "__builtin_bit_cast"
-                                               : (isa<CStyleCastExpr>(cast) ? "C-style cast"
-                                                                            : "static_cast"));
-
         const auto* from_cxx = dyn_cast<CXXRecordDecl>(from_rd);
         const auto* to_cxx = dyn_cast<CXXRecordDecl>(to_rd);
         const bool is_downcast = from_cxx && to_cxx && from_cxx->hasDefinition() &&
@@ -1363,10 +1364,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
         if (is_downcast) {
             if (fn && decl_has_annot_any_redecl(fn, "safecpp.checked_downcast")) return;
-            if (is_crtp_downcast(cast, current_method, from_cxx, to_cxx)) return;
+            if (explicit_cast && is_crtp_downcast(explicit_cast, current_method, from_cxx, to_cxx)) {
+                return;
+            }
 
             PathKey obj_key;
-            const Expr* guard_expr = cast->getSubExpr();
+            const Expr* guard_expr = src_expr;
             if (!is_ptr) {
                 const Expr* sub = strip_trivial(guard_expr);
                 if (const auto* uo = dyn_cast_or_null<UnaryOperator>(sub);
@@ -1383,7 +1386,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             const bool guarded = has_key && state.has_guard_for(obj_key, to_cxx);
             if (guarded) {
                 if (is_reinterpret && !base_offset_is_zero(to_cxx, from_cxx)) {
-                    report(cast->getSourceRange(),
+                    report(range,
                            "type confusion: guarded downcast from '" +
                                from_cxx->getNameAsString() + "' to '" + to_cxx->getNameAsString() +
                                "' via " + cast_spelling + " skips base-subobject offset adjustment");
@@ -1391,7 +1394,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 return;
             }
             const std::string suffix = is_ptr ? "*" : (dst_canon->isRValueReferenceType() ? "&&" : "&");
-            report(cast->getSourceRange(),
+            report(range,
                    "type confusion: unsafe downcast from '" + from_cxx->getNameAsString() +
                        suffix + "' to '" + to_cxx->getNameAsString() + suffix + "' via " +
                        cast_spelling + " without verified type-tag guard");
@@ -1400,11 +1403,58 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
         if (is_reinterpret) {
             const std::string suffix = is_ptr ? "*" : (dst_canon->isRValueReferenceType() ? "&&" : "&");
-            report(cast->getSourceRange(),
+            report(range,
                    "type confusion: " + std::string(cast_spelling) + " between unrelated record "
                    "types '" + from_rd->getNameAsString() + suffix + "' and '" +
                        to_rd->getNameAsString() + suffix + "'");
         }
+    }
+
+    void check_explicit_cast(const ExplicitCastExpr* cast,
+                             const FlowState& state,
+                             const FunctionDecl* fn) {
+        if (!cast || isa<CXXDynamicCastExpr>(cast) || isa<CXXConstCastExpr>(cast)) return;
+        const bool is_reinterpret = isa<CXXReinterpretCastExpr>(cast) ||
+                                    isa<BuiltinBitCastExpr>(cast) ||
+                                    (isa<CStyleCastExpr>(cast) &&
+                                     (cast->getCastKind() == CK_BitCast ||
+                                      cast->getCastKind() == CK_LValueBitCast));
+        const char* cast_spelling = isa<CXXReinterpretCastExpr>(cast)
+                                        ? "reinterpret_cast"
+                                        : (isa<BuiltinBitCastExpr>(cast)
+                                               ? "__builtin_bit_cast"
+                                               : (isa<CStyleCastExpr>(cast) ? "C-style cast"
+                                                                            : "static_cast"));
+        check_cast_types(cast->getSourceRange(), cast->getTypeAsWritten().getCanonicalType(),
+                         cast->getSubExpr(), state, fn, cast, is_reinterpret, cast_spelling);
+    }
+
+    static const FunctionProtoType* extract_callee_proto(const CallExpr* call) {
+        if (!call || !call->getCallee()) return nullptr;
+        const Expr* callee_expr = call->getCallee()->IgnoreParenImpCasts();
+        if (const auto* bo = dyn_cast<BinaryOperator>(callee_expr);
+            bo && (bo->getOpcode() == BO_PtrMemD || bo->getOpcode() == BO_PtrMemI)) {
+            callee_expr = bo->getRHS()->IgnoreParenImpCasts();
+        }
+        QualType ty = callee_expr->getType();
+        for (unsigned depth = 0; depth < 8 && !ty.isNull(); ++depth) {
+            ty = ty.getCanonicalType();
+            if (const auto* fpt = ty->getAs<FunctionProtoType>()) return fpt;
+            if (const auto* pt = ty->getAs<PointerType>()) {
+                ty = pt->getPointeeType();
+                continue;
+            }
+            if (const auto* mpt = ty->getAs<MemberPointerType>()) {
+                ty = mpt->getPointeeType();
+                continue;
+            }
+            if (const auto* rt = ty->getAs<ReferenceType>()) {
+                ty = rt->getPointeeType();
+                continue;
+            }
+            break;
+        }
+        return nullptr;
     }
 
     static void apply_condition(FlowState& state, const Expr* cond, bool polarity) {
@@ -1994,6 +2044,54 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
             }
 
+            // Check whether `lhs` is a subobject write inside an active member of a
+            // pointer-rooted or `this`-rooted union (e.g. `p->s.x = 3`). If so, verify
+            // pre-write union states first, invalidate all other potentially aliased
+            // deref unions/guards, and preserve the target union's own enclosing active
+            // member fact (writing `p->s.x` cannot change `p`'s active member `s`).
+            const UnionAccessChain lhs_chain = extract_union_chain(lhs);
+            const bool is_subobject_union_write =
+                chain_has_union_member(lhs_chain) && lhs_chain.has_root &&
+                !lhs_chain.steps.empty() &&
+                (!lhs_chain.steps.back().field || !lhs_chain.steps.back().field->getParent() ||
+                 !lhs_chain.steps.back().field->getParent()->isUnion());
+
+            if (is_subobject_union_write &&
+                (!has_lhs_key || lhs_key.has_deref() || lhs_key.root == nullptr)) {
+                llvm::SmallVector<std::pair<PathKey, UnionState>, 4> preserved_enclosing;
+                for (size_t i = 0; i + 1 < lhs_chain.steps.size(); ++i) {
+                    const AccessStep& st = lhs_chain.steps[i];
+                    if (!st.field || !st.field->getParent() || !st.field->getParent()->isUnion()) {
+                        continue;
+                    }
+                    PathKey ukey;
+                    ukey.root = lhs_chain.is_this_root ? nullptr : lhs_chain.root;
+                    bool key_ok = true;
+                    for (size_t j = 0; j < i; ++j) {
+                        if (lhs_chain.steps[j].is_array_elem) {
+                            key_ok = false;
+                            break;
+                        }
+                        ukey.fields.push_back(lhs_chain.steps[j].is_deref
+                                                  ? nullptr
+                                                  : lhs_chain.steps[j].field);
+                    }
+                    if (!key_ok) break;
+                    const UnionState pre_st = state.lookup_union(ukey, ukey.is_local_object());
+                    if (pre_st.kind == UnionState::Kind::Active &&
+                        pre_st.active_field == st.field->getCanonicalDecl()) {
+                        preserved_enclosing.push_back({ukey, pre_st});
+                    }
+                }
+                (void)self.handle_direct_union_write(lhs, state, diagnose, range);
+                state.invalidate_all_deref_unions();
+                state.invalidate_all_deref_guards();
+                for (const auto& entry : preserved_enclosing) {
+                    state.set_union(entry.first, entry.second);
+                }
+                return;
+            }
+
             // Writing through a pointer/this/unresolved lvalue may alias any other
             // pointee-rooted union or guarded object, so invalidate before recording
             // the newly written active member for `lhs` itself.
@@ -2148,6 +2246,15 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 return true;
             }
             const FunctionDecl* callee = call->getDirectCallee();
+            if (diagnose && !suppress_nested && callee && callee->isInStdNamespace() &&
+                callee->getIdentifier() && callee->getName() == "bit_cast" &&
+                call->getNumArgs() == 1) {
+                self.check_cast_types(call->getSourceRange(), call->getType().getCanonicalType(),
+                                      call->getArg(0), state, fn, /*explicit_cast=*/nullptr,
+                                      /*is_reinterpret=*/true, "std::bit_cast");
+                return true;
+            }
+            const FunctionProtoType* proto = callee ? nullptr : extract_callee_proto(call);
             unsigned param_offset = 0;
             if (isa<CXXOperatorCallExpr>(call)) {
                 if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(callee);
@@ -2169,6 +2276,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 QualType ptype;
                 if (callee && i >= param_offset && (i - param_offset) < callee->getNumParams()) {
                     ptype = callee->getParamDecl(i - param_offset)->getType();
+                } else if (proto && i < proto->getNumParams()) {
+                    ptype = proto->getParamType(i);
                 }
                 const bool is_ref_param = !ptype.isNull() && ptype->isReferenceType();
                 const bool is_ptr_param = !ptype.isNull() && ptype->isPointerType();
@@ -2187,6 +2296,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     any_non_const_escape = true;
                 } else if (ptype.isNull() && arg->getType()->isPointerType() &&
                            !arg->getType()->getPointeeType().isConstQualified()) {
+                    invalidate_escaped_expr(arg);
+                    any_non_const_escape = true;
+                } else if (!callee && !proto && arg->isLValue() &&
+                           !arg->getType().isConstQualified()) {
                     invalidate_escaped_expr(arg);
                     any_non_const_escape = true;
                 }

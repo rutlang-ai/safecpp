@@ -4,6 +4,8 @@ using safecpp::tagged_union;
 
 namespace std {
 enum class byte : unsigned char {};
+template <class To, class From>
+To bit_cast(const From&);
 }
 
 using size_t = __SIZE_TYPE__;
@@ -916,6 +918,79 @@ Derived& bad_ref_downcast_after_alias_invalidation(Base* b, Base* alias, Derived
         return static_cast<Derived&>(*b);  // expected-warning {{[type] type confusion: unsafe downcast from 'Base&' to 'Derived&' via static_cast without verified type-tag guard}}
     }
     return fallback;
+}
+
+// Codex P2 regression 4: indirect calls (function pointers / member function pointers)
+int bad_indirect_fn_ptr_mutates_union(void (*mutate)(RawPair&)) {
+    RawPair u{};
+    u.a = 1;
+    mutate(u);
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_indirect_fn_ptr_const_union(void (*inspect)(const RawPair&)) {
+    RawPair u{};
+    u.a = 1;
+    inspect(u);
+    return u.a;
+}
+
+struct FnHolder {
+    void mutate(RawPair&);
+    void inspect(const RawPair&);
+};
+
+int bad_member_fn_ptr_mutates_union(FnHolder& h, void (FnHolder::*pmf)(RawPair&)) {
+    RawPair u{};
+    u.a = 1;
+    (h.*pmf)(u);
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+// Codex P2 regression 5: std::bit_cast checked at call site
+Bar* bad_std_bit_cast_unrelated(Foo* f) {
+    return std::bit_cast<Bar*>(f);  // expected-warning {{[type] type confusion: std::bit_cast between unrelated record types 'Foo*' and 'Bar*'}}
+}
+
+Derived* bad_std_bit_cast_downcast(Base* b) {
+    return std::bit_cast<Derived*>(b);  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via std::bit_cast without verified type-tag guard}}
+}
+
+Bar* bad_std_bit_cast_void_roundtrip(Foo* f) {
+    return std::bit_cast<Bar*>(static_cast<void*>(f));  // expected-warning {{[type] type confusion: cast from 'Foo*' to 'Bar*' through void*}}
+}
+
+Bar* bad_std_bit_cast_nested_void_roundtrip(Foo* f) {
+    return std::bit_cast<Bar*>(std::bit_cast<void*>(f));  // expected-warning {{[type] type confusion: cast from 'Foo*' to 'Bar*' through void*}}
+}
+
+// Codex P2 regression 6: preserve target union active member on subobject writes
+union SubObjUnion {
+    PayloadS s;
+    float f;
+
+    int ok_this_subobject_write() {
+        this->s = PayloadS{1, 2};
+        this->s.x = 3;
+        return this->s.x;
+    }
+};
+
+int ok_ptr_union_subobject_write(SubObjUnion* p) {
+    p->s = PayloadS{1, 2};
+    p->s.x = 3;
+    return p->s.x;
+}
+
+void bad_ptr_union_subobject_write_inactive(SubObjUnion* p) {
+    p->f = 1.0f;
+    p->s.x = 3;  // expected-warning {{[type] union type confusion: accessing inactive member 's' (active member is 'f')}}
+}
+
+int bad_ptr_union_subobject_write_via_alias(SubObjUnion* p, SubObjUnion* alias) {
+    p->s = PayloadS{1, 2};
+    alias->s.x = 3;  // expected-warning {{[type] unproven active union member 's' on write}}
+    return p->s.x;   // expected-warning {{[type] unproven active union member 's' on read}}
 }
 
 Foo* ok_opaque_void_callback(void* ctx) {

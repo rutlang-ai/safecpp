@@ -2160,11 +2160,14 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     else if (targets[0].var)
                         state.tainted_offset_vars.erase(targets[0].var);
                 }
-            } else if (expr_is_sensitive(rhs_expr, state)) {
-                if (targets[0].is_field)
-                    state.tainted_offset_fields.insert(targets[0].field);
-                else if (targets[0].var)
-                    state.tainted_offset_vars.insert(targets[0].var);
+            } else {
+                weaken_ptr_targets(lhs_expr, state);
+                if (expr_is_sensitive(rhs_expr, state)) {
+                    if (targets[0].is_field)
+                        state.tainted_offset_fields.insert(targets[0].field);
+                    else if (targets[0].var)
+                        state.tainted_offset_vars.insert(targets[0].var);
+                }
             }
         } else if (is_plain_assign && lhs_type->isRecordType() && targets.size() == 1 &&
                    !targets[0].is_weak && !targets[0].via_indirection) {
@@ -2448,6 +2451,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (!diagnose) process_lambdas_in_stmt(ret, state);
             if (const VarDecl* returned = unwrap_returned_record_var(ret->getRetValue()))
                 state.dirty_locals.erase(returned);
+            if (ret->getRetValue()) weaken_nested_ptr_inc_dec(ret->getRetValue(), state);
             return;
         }
 
@@ -2546,6 +2550,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
                     if (is_rule_d_tracked_local(var) && !is_zero_or_empty_init(init))
                         state.dirty_locals.insert(var);
+                    weaken_nested_ptr_inc_dec(init, state);
                 } else {
                     if (is_intrinsically_sensitive_decl(var)) state.vars.insert(var);
                 }
@@ -2561,12 +2566,15 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (const auto* op = dyn_cast<BinaryOperator>(stmt)) {
             if (op->isAssignmentOp()) {
                 apply_assignment(op->getLHS(), op->getRHS(), op->getOpcode() == BO_Assign, state);
+                weaken_nested_ptr_inc_dec(op->getLHS(), state);
+                weaken_nested_ptr_inc_dec(op->getRHS(), state);
                 return;
             }
         }
 
         if (const auto* uop = dyn_cast<UnaryOperator>(stmt);
             uop && uop->isIncrementDecrementOp()) {
+            weaken_nested_ptr_inc_dec(uop, state);
             llvm::SmallVector<WriteTarget, 4> targets;
             collect_write_targets(uop->getSubExpr(), state, targets);
             dirty_write_targets(targets, state);
@@ -2576,6 +2584,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(stmt)) {
             if (op_call->getOperator() == OO_Equal && op_call->getNumArgs() == 2) {
                 apply_assignment(op_call->getArg(0), op_call->getArg(1), true, state);
+                weaken_nested_ptr_inc_dec(op_call, state);
                 return;
             }
         }
@@ -2583,9 +2592,235 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (const auto* call = dyn_cast<CallExpr>(stmt)) {
             if (!diagnose) process_lambdas_in_stmt(call, state);
             propagate_call_effects(call, call->getDirectCallee(), state);
+            weaken_nested_ptr_inc_dec(call, state);
             return;
         }
+        weaken_nested_ptr_inc_dec(stmt, state);
         if (!diagnose) process_lambdas_in_stmt(stmt, state);
+    }
+
+    void weaken_ptr_targets(const Expr* ptr_expr, CryptoState& state) const {
+        if (!ptr_expr || !ptr_expr->getType()->isPointerType()) return;
+        llvm::SmallVector<WriteTarget, 4> targets;
+        collect_write_targets(ptr_expr, state, targets);
+        for (const WriteTarget& t : targets) {
+            if (t.is_weak || t.via_indirection) continue;
+            const FieldPath key = t.is_field ? t.field : FieldPath{t.var, {}};
+            if (!key.first) continue;
+            if (auto it = state.ptr_targets.find(key); it != state.ptr_targets.end()) {
+                std::set<WriteTarget> weakened;
+                for (WriteTarget wt : it->second) {
+                    wt.is_weak = true;
+                    wt.via_indirection = true;
+                    weakened.insert(std::move(wt));
+                }
+                it->second = std::move(weakened);
+            }
+            state.ptr_unknown.insert(key);
+        }
+    }
+
+    void weaken_nested_ptr_inc_dec(const Stmt* stmt, CryptoState& state,
+                                   unsigned depth = 0) const {
+        if (!stmt || depth > 24) return;
+        if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt))
+            return;
+        if (const auto* uop = dyn_cast<UnaryOperator>(stmt);
+            uop && uop->isIncrementDecrementOp()) {
+            weaken_ptr_targets(uop->getSubExpr(), state);
+        }
+        for (const Stmt* child : stmt->children()) {
+            if (child) weaken_nested_ptr_inc_dec(child, state, depth + 1);
+        }
+    }
+
+    static bool block_ends_with_stmt(const CFGBlock* block, const Stmt* target) {
+        if (!block || !target) return false;
+        auto normalize = [](const Stmt* s) -> const Stmt* {
+            if (!s) return nullptr;
+            if (const auto* ewc = dyn_cast<ExprWithCleanups>(s)) s = ewc->getSubExpr();
+            if (const auto* e = dyn_cast<Expr>(s)) {
+                e = e->IgnoreImplicit();
+                if (const auto* paren = dyn_cast<ParenExpr>(e))
+                    e = paren->getSubExpr()->IgnoreImplicit();
+                return e;
+            }
+            return s;
+        };
+        const Stmt* norm_target = normalize(target);
+        for (auto it = block->rbegin(); it != block->rend(); ++it) {
+            if (auto item = it->getAs<CFGStmt>())
+                return normalize(item->getStmt()) == norm_target;
+        }
+        return false;
+    }
+
+    static bool is_var_ref(const Expr* expr, const VarDecl* target) {
+        if (!expr || !target) return false;
+        const auto* ref = dyn_cast<DeclRefExpr>(expr->IgnoreParenImpCasts());
+        return ref && ref->getDecl() == target;
+    }
+
+    bool is_const_one_expr(const Expr* expr) const {
+        if (!expr || expr->isTypeDependent() || expr->isValueDependent()) return false;
+        if (const auto val = expr->getIntegerConstantExpr(context))
+            return !val->isNegative() && val->getLimitedValue() == 1;
+        return false;
+    }
+
+    // Detects a provably complete volatile zeroing ForStmt (e.g.
+    // `for (size_t i = 0; i < sizeof(key); ++i) p[i] = 0;`) and returns the
+    // uniquely targeted Rule D local variable, or nullptr if incomplete/ambiguous.
+    const VarDecl* get_complete_volatile_zero_target(const ForStmt* for_s,
+                                                     const CryptoState& state,
+                                                     const CryptoState* loop_entry) const {
+        if (!for_s || !for_s->getInit() || !for_s->getCond() || !for_s->getInc() ||
+            !for_s->getBody())
+            return nullptr;
+
+        // 1. Loop counter initialized to constant 0.
+        const VarDecl* idx_var = nullptr;
+        if (const auto* ds = dyn_cast<DeclStmt>(for_s->getInit()); ds && ds->isSingleDecl()) {
+            idx_var = dyn_cast<VarDecl>(ds->getSingleDecl());
+            if (!idx_var || !idx_var->hasInit() || !is_zero_constant_expr(idx_var->getInit()))
+                return nullptr;
+        } else if (const auto* init_op = dyn_cast<BinaryOperator>(for_s->getInit());
+                   init_op && init_op->getOpcode() == BO_Assign &&
+                   is_zero_constant_expr(init_op->getRHS())) {
+            if (const auto* ref = dyn_cast<DeclRefExpr>(init_op->getLHS()->IgnoreParenImpCasts()))
+                idx_var = dyn_cast<VarDecl>(ref->getDecl());
+        }
+        if (!idx_var || !idx_var->hasLocalStorage() || idx_var->getType()->isReferenceType() ||
+            idx_var->getType().isVolatileQualified() ||
+            !idx_var->getType()->isIntegralOrEnumerationType())
+            return nullptr;
+
+        // 2. Loop condition bounds `idx_var` from 0 to a compile-time constant count.
+        const auto* cond = dyn_cast<BinaryOperator>(for_s->getCond()->IgnoreParenImpCasts());
+        if (!cond) return nullptr;
+        auto op = cond->getOpcode();
+        const Expr* bound_expr = nullptr;
+        if (is_var_ref(cond->getLHS(), idx_var)) {
+            bound_expr = cond->getRHS();
+        } else if (is_var_ref(cond->getRHS(), idx_var)) {
+            op = BinaryOperator::reverseComparisonOp(op);
+            bound_expr = cond->getLHS();
+        } else {
+            return nullptr;
+        }
+        if (op != BO_LT && op != BO_LE && op != BO_NE) return nullptr;
+        if (!bound_expr || bound_expr->isTypeDependent() || bound_expr->isValueDependent())
+            return nullptr;
+        const auto bound_val = bound_expr->getIntegerConstantExpr(context);
+        if (!bound_val || bound_val->isNegative() || bound_val->getActiveBits() > 64)
+            return nullptr;
+        const QualType idx_ty = idx_var->getType().getCanonicalType().getUnqualifiedType();
+        const unsigned idx_bits = context.getIntWidth(idx_ty);
+        if (idx_bits == 0) return nullptr;
+        const bool idx_unsigned = !idx_ty->isSignedIntegerOrEnumerationType();
+        const unsigned value_bits = idx_unsigned ? idx_bits : (idx_bits - 1);
+        const uint64_t idx_max = value_bits >= 64
+                                     ? std::numeric_limits<uint64_t>::max()
+                                     : ((uint64_t{1} << value_bits) - 1);
+        uint64_t elems_wiped = bound_val->getLimitedValue();
+        if (op == BO_LE ? (elems_wiped >= idx_max) : (elems_wiped > idx_max)) return nullptr;
+        if (op == BO_LE) {
+            if (elems_wiped == std::numeric_limits<uint64_t>::max()) return nullptr;
+            ++elems_wiped;
+        }
+        if (elems_wiped == 0) return nullptr;
+
+        // 3. Increment advances `idx_var` by exactly 1.
+        const Stmt* inc = for_s->getInc()->IgnoreImplicit();
+        if (const auto* paren = dyn_cast<ParenExpr>(inc)) inc = paren->getSubExpr()->IgnoreImplicit();
+        bool unit_step = false;
+        if (const auto* uo = dyn_cast<UnaryOperator>(inc)) {
+            unit_step = (uo->getOpcode() == UO_PreInc || uo->getOpcode() == UO_PostInc) &&
+                        is_var_ref(uo->getSubExpr(), idx_var);
+        } else if (const auto* cao = dyn_cast<CompoundAssignOperator>(inc)) {
+            unit_step = cao->getOpcode() == BO_AddAssign && is_var_ref(cao->getLHS(), idx_var) &&
+                        is_const_one_expr(cao->getRHS());
+        } else if (const auto* bo = dyn_cast<BinaryOperator>(inc);
+                   bo && bo->getOpcode() == BO_Assign && is_var_ref(bo->getLHS(), idx_var)) {
+            if (const auto* add = dyn_cast<BinaryOperator>(bo->getRHS()->IgnoreParenImpCasts());
+                add && add->getOpcode() == BO_Add) {
+                unit_step = (is_var_ref(add->getLHS(), idx_var) && is_const_one_expr(add->getRHS())) ||
+                            (is_var_ref(add->getRHS(), idx_var) && is_const_one_expr(add->getLHS()));
+            }
+        }
+        if (!unit_step) return nullptr;
+
+        // 4. Body must be a single unconditional volatile store of constant 0.
+        const Stmt* body = for_s->getBody();
+        if (const auto* cs = dyn_cast<CompoundStmt>(body)) {
+            if (cs->size() != 1) return nullptr;
+            body = cs->body_front();
+        }
+        const auto* assign = dyn_cast_or_null<BinaryOperator>(body);
+        if (!assign || assign->getOpcode() != BO_Assign ||
+            !is_zero_constant_expr(assign->getRHS()))
+            return nullptr;
+        const Expr* lhs = assign->getLHS()->IgnoreParens();
+        const QualType lhs_type = lhs->getType();
+        if (lhs_type.isNull() || !lhs_type.isVolatileQualified() ||
+            lhs_type->isIncompleteType() || lhs_type->isDependentType())
+            return nullptr;
+
+        const Expr* base = nullptr;
+        bool is_post_inc = false;
+        if (const auto* sub = dyn_cast<ArraySubscriptExpr>(lhs)) {
+            if (is_var_ref(sub->getIdx(), idx_var))
+                base = sub->getBase();
+            else if (is_var_ref(sub->getBase(), idx_var))
+                base = sub->getIdx();
+        } else if (const auto* deref = dyn_cast<UnaryOperator>(lhs);
+                   deref && deref->getOpcode() == UO_Deref) {
+            const Expr* inner = deref->getSubExpr()->IgnoreParenImpCasts();
+            if (const auto* add = dyn_cast<BinaryOperator>(inner);
+                add && add->getOpcode() == BO_Add) {
+                if (add->getLHS()->getType()->isPointerType() &&
+                    is_var_ref(add->getRHS(), idx_var))
+                    base = add->getLHS();
+                else if (add->getRHS()->getType()->isPointerType() &&
+                         is_var_ref(add->getLHS(), idx_var))
+                    base = add->getRHS();
+            } else if (const auto* pinc = dyn_cast<UnaryOperator>(inner);
+                       pinc && pinc->getOpcode() == UO_PostInc) {
+                const Expr* ptr_e = pinc->getSubExpr()->IgnoreParenImpCasts();
+                if (!ptr_e->getType().isVolatileQualified()) {
+                    base = ptr_e;
+                    is_post_inc = true;
+                }
+            }
+        }
+        if (!base) return nullptr;
+        if (const auto* bref = dyn_cast<DeclRefExpr>(base->IgnoreParenImpCasts())) {
+            if (const auto* bv = dyn_cast<VarDecl>(bref->getDecl());
+                bv && bv->getType()->isPointerType() && bv->getType().isVolatileQualified())
+                return nullptr;
+        }
+
+        const int64_t elem_bytes_signed = context.getTypeSizeInChars(lhs_type).getQuantity();
+        if (elem_bytes_signed <= 0) return nullptr;
+        const uint64_t elem_bytes = static_cast<uint64_t>(elem_bytes_signed);
+        const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+        const uint64_t total_bytes =
+            (elems_wiped > max_u64 / elem_bytes) ? max_u64 : (elems_wiped * elem_bytes);
+
+        const CryptoState* ptr_state = is_post_inc ? loop_entry : &state;
+        if (!ptr_state) return nullptr;
+        std::set<WriteTarget> ptr_targets;
+        if (!collect_pointer_expr_targets(base, *ptr_state, ptr_targets) || ptr_targets.size() != 1)
+            return nullptr;
+        const WriteTarget& t = *ptr_targets.begin();
+        if (t.is_weak || t.via_indirection || t.is_field || !t.var ||
+            !is_rule_d_tracked_local(t.var))
+            return nullptr;
+        const QualType var_type = t.var->getType();
+        if (var_type->isIncompleteType() || var_type->isDependentType()) return nullptr;
+        const int64_t var_bytes = context.getTypeSizeInChars(var_type).getQuantity();
+        if (var_bytes < 0 || total_bytes < static_cast<uint64_t>(var_bytes)) return nullptr;
+        return t.var;
     }
 
     void collect_loop_zero_assigns(Stmt* body) {
@@ -2690,6 +2925,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         collect_loop_zero_assigns(fn->getBody());
 
         std::map<const CFGBlock*, CryptoState> incoming;
+        std::map<const CFGBlock*, CryptoState> loop_entry_state;
         incoming.emplace(&graph->getEntry(), entry_state);
         std::deque<const CFGBlock*> work{&graph->getEntry()};
         unsigned steps = 0;
@@ -2740,8 +2976,27 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                         if (fresh || it->second.merge_all_from(eh_state)) work.push_back(next);
                     }
                 } else {
-                    auto [it, fresh] = incoming.try_emplace(next, out);
-                    if (fresh || it->second.merge_all_from(out)) work.push_back(next);
+                    bool loop_entry_changed = false;
+                    if (const auto* next_for =
+                            dyn_cast_or_null<ForStmt>(next->getTerminatorStmt())) {
+                        if (!block_ends_with_stmt(block, next_for->getInc())) {
+                            auto [lit, lfresh] = loop_entry_state.try_emplace(next, out);
+                            loop_entry_changed = lfresh || lit->second.merge_all_from(out);
+                        }
+                    }
+                    CryptoState edge_out = out;
+                    if (const auto* for_s = dyn_cast_or_null<ForStmt>(term);
+                        for_s && idx == 1) {
+                        const auto lit = loop_entry_state.find(block);
+                        const CryptoState* entry_ptr =
+                            lit != loop_entry_state.end() ? &lit->second : nullptr;
+                        if (const VarDecl* wiped =
+                                get_complete_volatile_zero_target(for_s, out, entry_ptr))
+                            edge_out.dirty_locals.erase(wiped);
+                    }
+                    auto [it, fresh] = incoming.try_emplace(next, edge_out);
+                    if (fresh || it->second.merge_all_from(edge_out) || loop_entry_changed)
+                        work.push_back(next);
                 }
             }
         }

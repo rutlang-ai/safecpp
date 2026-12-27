@@ -1067,4 +1067,91 @@ void bad_rule_d_lambda_ref_capture_unwiped_in_owner() {
     fill();
 }
 
+// Codex round 6 (PRRT_kwDOWaTJHM7JaERB): recognize complete volatile zeroing loops for Rule D.
+void good_rule_d_complete_volatile_loop_ptr() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    volatile u8* p = key;
+    for (size_t i = 0; i < sizeof(key); ++i) p[i] = 0;
+
+    SAFECPP_SENSITIVE u8 key2[32]{};
+    fill_bytes(key2, sizeof(key2));
+    volatile u8* p2 = &key2[0];
+    for (size_t i = 0; i < sizeof(key2); ++i) *p2++ = 0;
+}
+
+void good_rule_d_complete_volatile_loop_cast() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    for (size_t i = 0; i < sizeof(key); ++i) reinterpret_cast<volatile u8*>(key)[i] = 0;
+}
+
+void bad_rule_d_partial_volatile_loop() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[32]{};
+    fill_bytes(k1, sizeof(k1));
+    volatile u8* p1 = k1;
+    for (size_t i = 0; i < 16; ++i) p1[i] = 0;
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[32]{};
+    fill_bytes(k2, sizeof(k2));
+    volatile u8* p2 = k2;
+    for (size_t i = 1; i < sizeof(k2); ++i) p2[i] = 0;
+}
+
+void bad_rule_d_nonzero_volatile_loop() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    volatile u8* p = key;
+    for (size_t i = 0; i < sizeof(key); ++i) p[i] = 1;
+}
+
+void bad_rule_d_conditional_volatile_loop(bool flag) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    volatile u8* p = key;
+    for (size_t i = 0; i < sizeof(key); ++i) {
+        if (flag) p[i] = 0;
+    }
+}
+
+void bad_rule_d_preinc_and_offset_volatile_loops() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[32]{};
+    fill_bytes(k1, sizeof(k1));
+    volatile u8* p1 = k1;
+    for (size_t i = 0; i < sizeof(k1); ++i) *++p1 = 0;
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[32]{};
+    fill_bytes(k2, sizeof(k2));
+    volatile u8* p2 = k2;
+    ++p2;
+    for (size_t i = 0; i < sizeof(k2); ++i) p2[i] = 0;
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    SAFECPP_SENSITIVE u8 k3[32]{};
+    fill_bytes(k3, sizeof(k3));
+    volatile u8* p3 = k3;
+    p3 += 1;
+    for (size_t i = 0; i < sizeof(k3); ++i) p3[i] = 0;
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    SAFECPP_SENSITIVE u8 k4[32]{};
+    fill_bytes(k4, sizeof(k4));
+    volatile u8* p4 = k4;
+    for (size_t i = 0; i < sizeof(k4); ++i) *p4++ = 0;
+    fill_bytes(k4, sizeof(k4));
+    for (size_t i = 0; i < sizeof(k4); ++i) *p4++ = 0;
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k5')}}
+    SAFECPP_SENSITIVE u8 k5[32]{};
+    fill_bytes(k5, sizeof(k5));
+    volatile u8* p5 = k5;
+    for (unsigned char i = 0; i <= 255; ++i) p5[i] = 0;
+}
+
 }  // namespace crypto_cases

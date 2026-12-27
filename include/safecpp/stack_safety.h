@@ -1,8 +1,11 @@
 #pragma once
 
 #include "safecpp/integer_types.h"
-#include "safecpp/trap.h"
 
+// SAFECPP_BOUNDED_RECURSION marks a function that must satisfy a CFG-checked
+// bounded recursion proof (it never waives stack-safety recursion checks).
+// SAFECPP_MAX_RECURSION_DEPTH(N) additionally validates compile-time
+// recursion_budget<M> and ascending depth bounds against positive integer N.
 #if defined(__clang__)
 #define SAFECPP_MAX_RECURSION_DEPTH(N) \
     [[clang::annotate("safecpp.max_recursion_depth:" #N)]]

@@ -117,10 +117,14 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         std::map<const VarDecl*, LocalIntFact> local_ints;
         std::map<const VarDecl*, BudgetFact> budgets;
         std::map<const VarDecl*, BoolFact> bool_facts;
+        // Tracks const pointer/reference aliases to tracked vars so explicit
+        // const_cast / C-style casts can conservatively invalidate the target.
+        std::map<const VarDecl*, const VarDecl*> const_aliases;
 
         bool operator==(const FlowState& o) const {
             return param_ints == o.param_ints && local_ints == o.local_ints &&
-                   budgets == o.budgets && bool_facts == o.bool_facts;
+                   budgets == o.budgets && bool_facts == o.bool_facts &&
+                   const_aliases == o.const_aliases;
         }
         bool operator!=(const FlowState& o) const { return !(*this == o); }
     };
@@ -168,17 +172,23 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         return false;
     }
 
-    static std::optional<uint64_t> get_max_recursion_depth_annot(const FunctionDecl* fn) {
+    std::optional<uint64_t> get_max_recursion_depth_annot(const FunctionDecl* fn,
+                                                          bool diagnose = false) {
         if (!fn) return std::nullopt;
         constexpr llvm::StringLiteral kPrefix = "safecpp.max_recursion_depth:";
         for (const auto* r : fn->redecls()) {
             for (const auto* attr : r->specific_attrs<AnnotateAttr>()) {
                 llvm::StringRef text = attr->getAnnotation();
                 if (!text.consume_front(kPrefix)) continue;
-                text = text.trim();
+                llvm::StringRef trimmed = text.trim();
                 uint64_t value = 0;
-                if (!text.empty() && !text.getAsInteger(10, value) && value > 0) {
+                if (!trimmed.empty() && !trimmed.getAsInteger(10, value) && value > 0) {
                     return value;
+                }
+                if (diagnose) {
+                    report(attr->getLocation(),
+                           "malformed SAFECPP_MAX_RECURSION_DEPTH('" + trimmed.str() +
+                               "'); expected a positive integer constant");
                 }
             }
         }
@@ -217,6 +227,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (isa<VariableArrayType>(type.getTypePtr())) return true;
             if (const auto* arr = dyn_cast<ArrayType>(type.getTypePtr())) {
                 type = arr->getElementType();
+                continue;
+            }
+            if (type->isPointerType() || type->isReferenceType()) {
+                type = type->getPointeeType();
                 continue;
             }
             break;
@@ -521,6 +535,12 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 merged.bool_facts[v] = bf;
             }
         }
+        for (const auto& [v, target] : dst.const_aliases) {
+            auto it = src.const_aliases.find(v);
+            if (it != src.const_aliases.end() && it->second == target) {
+                merged.const_aliases[v] = target;
+            }
+        }
         if (merged == dst) return false;
         dst = std::move(merged);
         return true;
@@ -536,6 +556,67 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 ++it;
             }
         }
+        state.const_aliases.erase(var);
+    }
+
+    static void escape_var(FlowState& state, const VarDecl* target) {
+        if (!target) return;
+        invalidate_var_facts(state, target);
+        state.budgets.erase(target);
+        if (const auto* p = dyn_cast<ParmVarDecl>(target)) {
+            auto it = state.param_ints.find(p);
+            if (it != state.param_ints.end()) it->second.unknown = true;
+        } else {
+            state.local_ints.erase(target);
+        }
+    }
+
+    static bool is_nonconst_ref_type(QualType type) {
+        return !type.isNull() && type->isReferenceType() &&
+               !type.getNonReferenceType().isConstQualified();
+    }
+
+    static bool is_const_only_pointer_use(ASTContext& ctx, const Expr* addr_expr) {
+        if (!addr_expr) return false;
+        const QualType init_t = addr_expr->getType().getCanonicalType();
+        if (init_t->isPointerType() && init_t->getPointeeType().isConstQualified()) {
+            return true;
+        }
+        const Expr* cur = addr_expr;
+        bool saw_const_ptr = false;
+        for (unsigned depth = 0; depth < 8; ++depth) {
+            const auto parents = ctx.getParents(*cur);
+            if (parents.size() != 1) return false;
+            const auto& parent = parents[0];
+            if (const auto* paren = parent.get<ParenExpr>()) {
+                cur = paren;
+                continue;
+            }
+            if (const auto* ewc = parent.get<ExprWithCleanups>()) {
+                cur = ewc;
+                continue;
+            }
+            if (const auto* imp = parent.get<ImplicitCastExpr>()) {
+                if (imp->getCastKind() != CK_NoOp) return false;
+                const QualType qt = imp->getType().getCanonicalType();
+                if (qt->isPointerType() && qt->getPointeeType().isConstQualified()) {
+                    saw_const_ptr = true;
+                    cur = imp;
+                    continue;
+                }
+                return false;
+            }
+            return saw_const_ptr;
+        }
+        return false;
+    }
+
+    static bool is_addressof_builtin_call(const CallExpr* call) {
+        if (!call || call->getNumArgs() != 1) return false;
+        const FunctionDecl* callee = call->getDirectCallee();
+        if (!callee || !callee->getIdentifier()) return false;
+        const llvm::StringRef name = callee->getIdentifier()->getName();
+        return name == "__builtin_addressof" || (callee->isInStdNamespace() && name == "addressof");
     }
 
     static ParamIntState* get_mutable_int_state(FlowState& state, const VarDecl* var) {
@@ -1008,6 +1089,21 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         const Stmt* root;
         llvm::DenseMap<const CallExpr*, PendingTryDescend>& try_descend_calls;
         llvm::DenseMap<const UnaryOperator*, LocalIntFact>& post_ops;
+        const llvm::DenseSet<const Expr*>& exempted_addrof_exprs;
+
+        void escape_const_alias_or_var(const Expr* expr) {
+            const Expr* stripped = strip_wrappers(expr);
+            if (!stripped) return;
+            if (const VarDecl* v = extract_local_var(stripped)) {
+                auto it = state.const_aliases.find(v);
+                if (it != state.const_aliases.end()) {
+                    escape_var(state, it->second);
+                }
+                escape_var(state, v);
+            } else if (const VarDecl* target = extract_addrof_var(stripped)) {
+                escape_var(state, target);
+            }
+        }
 
     public:
         StmtFlow(ASTContext& ctx,
@@ -1015,13 +1111,15 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                  const llvm::DenseSet<const Stmt*>& cfg_stmts,
                  const Stmt* root,
                  llvm::DenseMap<const CallExpr*, PendingTryDescend>& try_descend_calls,
-                 llvm::DenseMap<const UnaryOperator*, LocalIntFact>& post_ops)
+                 llvm::DenseMap<const UnaryOperator*, LocalIntFact>& post_ops,
+                 const llvm::DenseSet<const Expr*>& exempted_addrof_exprs)
             : ctx(ctx),
               state(state),
               cfg_stmts(cfg_stmts),
               root(root),
               try_descend_calls(try_descend_calls),
-              post_ops(post_ops) {}
+              post_ops(post_ops),
+              exempted_addrof_exprs(exempted_addrof_exprs) {}
 
         bool TraverseStmt(Stmt* s) {
             if (!s) return true;
@@ -1031,7 +1129,28 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                          uett->getKind() == UETT_PreferredAlignOf)) {
                 return true;
             }
-            if (isa<CXXNoexceptExpr>(s) || isa<LambdaExpr>(s)) return true;
+            if (isa<CXXNoexceptExpr>(s)) return true;
+            if (const auto* lam = dyn_cast<LambdaExpr>(s)) {
+                for (const LambdaCapture& cap : lam->captures()) {
+                    if (cap.getCaptureKind() == LCK_ByRef && cap.capturesVariable()) {
+                        if (const auto* var = dyn_cast_or_null<VarDecl>(cap.getCapturedVar())) {
+                            if (!var->getType().getNonReferenceType().isConstQualified()) {
+                                escape_var(state, var);
+                                if (var->isInitCapture() && var->getInit()) {
+                                    escape_var(state, extract_budget_var(var->getInit()));
+                                }
+                            }
+                        }
+                    }
+                }
+                for (Expr* init : lam->capture_inits()) {
+                    if (!init) continue;
+                    StmtFlow init_flow(ctx, state, cfg_stmts, init, try_descend_calls, post_ops,
+                                       exempted_addrof_exprs);
+                    init_flow.TraverseStmt(init);
+                }
+                return true;
+            }
             return RecursiveASTVisitor<StmtFlow>::TraverseStmt(s);
         }
 
@@ -1046,6 +1165,29 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 state.budgets.erase(var);
                 const Expr* init = var->getInit();
                 if (!init) continue;
+                // Binding a non-const reference aliases the target; invalidate target immediately
+                // and never track the non-const reference as an independent value.
+                if (is_nonconst_ref_type(var->getType())) {
+                    escape_var(state, extract_budget_var(init));
+                    continue;
+                }
+                if (var->getType()->isReferenceType()) {
+                    if (const VarDecl* target = extract_budget_var(init)) {
+                        state.const_aliases[var] = target;
+                    }
+                    continue;
+                }
+                if (var->getType()->isPointerType() &&
+                    var->getType()->getPointeeType().isConstQualified()) {
+                    if (const VarDecl* target = extract_addrof_var(init)) {
+                        state.const_aliases[var] = target;
+                    } else if (const VarDecl* alias = extract_local_var(init)) {
+                        auto ait = state.const_aliases.find(alias);
+                        if (ait != state.const_aliases.end()) {
+                            state.const_aliases[var] = ait->second;
+                        }
+                    }
+                }
                 if (is_recursion_budget_type(var->getType())) {
                     if (is_budget_factory_call(init)) {
                         BudgetFact bf;
@@ -1068,6 +1210,58 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     if (eval_int_expr(ctx, init, state, post_ops, origin, ist)) {
                         state.local_ints[var] = {origin, ist};
                     }
+                }
+            }
+            return true;
+        }
+
+        bool VisitCXXConstCastExpr(CXXConstCastExpr* ce) {
+            if (!ce) return true;
+            const QualType dst = ce->getType().getCanonicalType();
+            const bool to_nonconst_ptr =
+                dst->isPointerType() && !dst->getPointeeType().isConstQualified();
+            if (to_nonconst_ptr || is_nonconst_ref_type(dst)) {
+                escape_const_alias_or_var(ce->getSubExpr());
+            }
+            return true;
+        }
+
+        bool VisitCStyleCastExpr(CStyleCastExpr* ce) {
+            if (!ce) return true;
+            const QualType dst = ce->getType().getCanonicalType();
+            const bool to_nonconst_ptr =
+                dst->isPointerType() && !dst->getPointeeType().isConstQualified();
+            if (to_nonconst_ptr || is_nonconst_ref_type(dst)) {
+                escape_const_alias_or_var(ce->getSubExpr());
+            }
+            return true;
+        }
+
+        bool VisitInitListExpr(InitListExpr* ile) {
+            if (!ile) return true;
+            const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            if (!sem) return true;
+            const CXXRecordDecl* rec = sem->getType()->getAsCXXRecordDecl();
+            if (!rec || !rec->isCompleteDefinition()) return true;
+            unsigned idx = rec->getNumBases();
+            for (const FieldDecl* field : rec->fields()) {
+                if (field->isUnnamedBitField()) continue;
+                if (idx >= sem->getNumInits()) break;
+                const Expr* init = sem->getInit(idx++);
+                if (is_nonconst_ref_type(field->getType())) {
+                    escape_var(state, extract_budget_var(init));
+                }
+            }
+            return true;
+        }
+
+        bool VisitCXXConstructExpr(CXXConstructExpr* ce) {
+            if (!ce) return true;
+            const CXXConstructorDecl* ctor = ce->getConstructor();
+            if (!ctor) return true;
+            for (unsigned i = 0; i < ce->getNumArgs() && i < ctor->getNumParams(); ++i) {
+                if (is_nonconst_ref_type(ctor->getParamDecl(i)->getType())) {
+                    escape_var(state, extract_budget_var(ce->getArg(i)));
                 }
             }
             return true;
@@ -1153,6 +1347,12 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
         bool VisitUnaryOperator(UnaryOperator* uo) {
             const UnaryOperatorKind op = uo->getOpcode();
+            if (op == UO_AddrOf) {
+                if (exempted_addrof_exprs.count(uo) == 0 && !is_const_only_pointer_use(ctx, uo)) {
+                    escape_var(state, extract_local_var(uo->getSubExpr()));
+                }
+                return true;
+            }
             if (op == UO_PreDec || op == UO_PostDec || op == UO_PreInc || op == UO_PostInc) {
                 const auto* var = extract_local_var(uo->getSubExpr());
                 if (!var) return true;
@@ -1235,6 +1435,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
                 return true;
             }
+            if (is_addressof_builtin_call(call)) {
+                if (exempted_addrof_exprs.count(call) == 0 &&
+                    !is_const_only_pointer_use(ctx, call)) {
+                    escape_var(state, extract_local_var(call->getArg(0)));
+                }
+                return true;
+            }
             if (is_const_budget_method_call(call)) return true;
 
             // Non-const pointer/reference escapes invalidate tracked state conservatively.
@@ -1244,13 +1451,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (const auto* target = extract_addrof_var(a)) {
                     QualType pt = a->getType().getCanonicalType();
                     if (pt->isPointerType() && !pt->getPointeeType().isConstQualified()) {
-                        invalidate_var_facts(state, target);
-                        state.budgets.erase(target);
-                        if (const auto* p = dyn_cast<ParmVarDecl>(target)) {
-                            state.param_ints[p].unknown = true;
-                        } else {
-                            state.local_ints.erase(target);
-                        }
+                        escape_var(state, target);
                     }
                 } else if (callee) {
                     unsigned pidx = i;
@@ -1260,17 +1461,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         pidx = i - 1;
                     }
                     if (pidx < callee->getNumParams()) {
-                        const QualType pt = callee->getParamDecl(pidx)->getType();
-                        if (pt->isReferenceType() && !pt->getPointeeType().isConstQualified()) {
-                            if (const auto* target = extract_local_var(a)) {
-                                invalidate_var_facts(state, target);
-                                state.budgets.erase(target);
-                                if (const auto* p = dyn_cast<ParmVarDecl>(target)) {
-                                    state.param_ints[p].unknown = true;
-                                } else {
-                                    state.local_ints.erase(target);
-                                }
-                            }
+                        if (is_nonconst_ref_type(callee->getParamDecl(pidx)->getType())) {
+                            escape_var(state, extract_local_var(a));
                         }
                     }
                 }
@@ -1359,26 +1551,12 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         ASTContext& ctx;
         llvm::DenseSet<const VarDecl*> seen;
 
-    public:
-        std::vector<std::pair<const VarDecl*, uint64_t>> locals;
-        uint64_t total_bytes = 0;
-
-        explicit FrameSizeCollector(ASTContext& ctx) : ctx(ctx) {}
-
-        bool TraverseFunctionDecl(FunctionDecl*) { return true; }
-        bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
-        bool TraverseLambdaExpr(LambdaExpr*) { return true; }
-        bool TraverseBlockDecl(BlockDecl*) { return true; }
-
-        bool VisitVarDecl(VarDecl* var) {
-            if (!var || var->isImplicit() || isa<ParmVarDecl>(var) || !var->hasLocalStorage()) {
-                return true;
-            }
-            if (!seen.insert(var).second) return true;
+        void record_var(const VarDecl* var, bool is_param) {
+            if (!var || !seen.insert(var).second) return;
             const QualType t = var->getType();
             if (t.isNull() || t->isDependentType() || t->isIncompleteType() ||
                 t->isVariablyModifiedType() || type_contains_vla(t)) {
-                return true;
+                return;
             }
             uint64_t bytes = 0;
             if (t->isReferenceType()) {
@@ -1389,12 +1567,34 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (const auto sz = ctx.getTypeSizeInCharsIfKnown(t)) {
                     bytes = static_cast<uint64_t>(sz->getQuantity());
                 } else {
-                    return true;
+                    return;
                 }
             }
             locals.emplace_back(var, bytes);
+            if (is_param) params.insert(var);
             const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
             total_bytes = bytes > max_u64 - total_bytes ? max_u64 : total_bytes + bytes;
+        }
+
+    public:
+        std::vector<std::pair<const VarDecl*, uint64_t>> locals;
+        llvm::DenseSet<const VarDecl*> params;
+        uint64_t total_bytes = 0;
+
+        explicit FrameSizeCollector(ASTContext& ctx) : ctx(ctx) {}
+
+        bool TraverseFunctionDecl(FunctionDecl*) { return true; }
+        bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
+        bool TraverseLambdaExpr(LambdaExpr*) { return true; }
+        bool TraverseBlockDecl(BlockDecl*) { return true; }
+
+        void add_param(const ParmVarDecl* param) { record_var(param, /*is_param=*/true); }
+
+        bool VisitVarDecl(VarDecl* var) {
+            if (!var || var->isImplicit() || isa<ParmVarDecl>(var) || !var->hasLocalStorage()) {
+                return true;
+            }
+            record_var(var, /*is_param=*/false);
             return true;
         }
     };
@@ -1541,11 +1741,22 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
 
         llvm::DenseSet<const Stmt*> cfg_stmts;
+        llvm::DenseSet<const Expr*> exempted_addrof_exprs;
         for (const CFGBlock* block : *cfg) {
             if (!block) continue;
             for (const CFGElement& elem : *block) {
                 if (auto cs = elem.getAs<CFGStmt>()) {
-                    if (const Stmt* s = cs->getStmt()) cfg_stmts.insert(s);
+                    if (const Stmt* s = cs->getStmt()) {
+                        cfg_stmts.insert(s);
+                        const Expr* base = nullptr;
+                        const Expr* arg = nullptr;
+                        if (const auto* e = dyn_cast<Expr>(s);
+                            e && is_try_descend_call(e, &base, &arg)) {
+                            if (const Expr* unwrapped = strip_wrappers(arg)) {
+                                exempted_addrof_exprs.insert(unwrapped);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1572,7 +1783,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (auto cs = elem.getAs<CFGStmt>()) {
                     const Stmt* s = cs->getStmt();
                     if (!s) continue;
-                    StmtFlow flow(context, state, cfg_stmts, s, try_calls, post_ops);
+                    StmtFlow flow(context, state, cfg_stmts, s, try_calls, post_ops,
+                                  exempted_addrof_exprs);
                     flow.TraverseStmt(const_cast<Stmt*>(s));
                 }
             }
@@ -1679,7 +1891,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     if (eit != edge_by_expr.end()) {
                         CallEdge* e = eit->second;
                         seen_calls.insert(expr);
-                        evaluate_call_edge(fn, e, state, post_ops, annot_max_depth);
+                        evaluate_call_edge(e, state, post_ops, annot_max_depth);
                     }
                 } else if (const auto* ds = dyn_cast<DeclStmt>(s)) {
                     for (Decl* d : ds->decls()) {
@@ -1690,12 +1902,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         if (eit != edge_by_expr.end() && seen_calls.count(init) == 0) {
                             CallEdge* e = eit->second;
                             seen_calls.insert(init);
-                            evaluate_call_edge(fn, e, state, post_ops, annot_max_depth);
+                            evaluate_call_edge(e, state, post_ops, annot_max_depth);
                         }
                     }
                 }
 
-                StmtFlow flow(context, state, cfg_stmts, s, try_calls, post_ops);
+                StmtFlow flow(context, state, cfg_stmts, s, try_calls, post_ops,
+                              exempted_addrof_exprs);
                 flow.TraverseStmt(const_cast<Stmt*>(s));
             }
         }
@@ -1714,8 +1927,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
     }
 
-    void evaluate_call_edge(const FunctionDecl* caller,
-                            CallEdge* e,
+    void evaluate_call_edge(CallEdge* e,
                             const FlowState& state,
                             const llvm::DenseMap<const UnaryOperator*, LocalIntFact>& post_ops,
                             const std::optional<uint64_t>& annot_max_depth) {
@@ -1840,10 +2052,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
 
         if (best_reason.empty()) {
-            const std::string callee_name = callee->getNameAsString();
             best_reason = "has no bounded depth guard or safecpp::recursion_budget descent";
-            (void)caller;
-            (void)callee_name;
         }
         e->failure_reason = std::move(best_reason);
     }
@@ -2082,10 +2291,12 @@ public:
             if (comp.size() > 1 || has_self_edge[u]) is_recursive[u] = true;
         }
 
-        // 3. Rule B: Check stack frame size (stricter threshold for recursive functions).
+        // 3. Rule B: Check stack frame size (stricter threshold for recursive functions),
+        //    and validate SAFECPP_MAX_RECURSION_DEPTH annotations on all in-scope functions.
         for (unsigned u = 0; u < n; ++u) {
             const FunctionDecl* fn = funcs[u];
             if (!in_scope(fn->getLocation())) continue;
+            (void)get_max_recursion_depth_annot(fn, /*diagnose=*/true);
             const bool rec = is_recursive[u];
             const bool allow_large =
                 !rec && decl_has_annot_any_redecl(fn, "safecpp.allow_large_stack_frame");
@@ -2093,21 +2304,26 @@ public:
 
             const uint64_t limit = rec ? max_recursive_stack_bytes : max_stack_bytes;
             FrameSizeCollector collector(context);
+            for (const ParmVarDecl* param : fn->parameters()) {
+                collector.add_param(param);
+            }
             collector.TraverseStmt(fn->getBody());
             bool flagged_individual = false;
             const std::string fn_name = describe_func(fn);
             for (const auto& [var, bytes] : collector.locals) {
                 if (bytes > limit) {
                     flagged_individual = true;
+                    const std::string kind =
+                        collector.params.count(var) != 0 ? "parameter '" : "local variable '";
                     if (rec) {
                         report(var->getSourceRange(),
-                               "local variable '" + var->getNameAsString() + "' (" +
+                               kind + var->getNameAsString() + "' (" +
                                    std::to_string(bytes) + " bytes) in recursive function '" +
                                    fn_name + "' exceeds recursive stack frame limit (" +
                                    std::to_string(limit) + " bytes)");
                     } else {
                         report(var->getSourceRange(),
-                               "local variable '" + var->getNameAsString() + "' (" +
+                               kind + var->getNameAsString() + "' (" +
                                    std::to_string(bytes) + " bytes) exceeds stack frame limit (" +
                                    std::to_string(limit) + " bytes)");
                     }
@@ -2196,28 +2412,38 @@ public:
             }
 
             // Report unproven recursive call edges.
+            const auto format_prefix = [&](const FunctionDecl* caller) {
+                if (decl_has_annot_any_redecl(caller, "safecpp.bounded_recursion")) {
+                    return "function '" + describe_func(caller) +
+                           "' annotated SAFECPP_BOUNDED_RECURSION has unproven ";
+                }
+                return std::string{};
+            };
             size_t emitted_for_scc = 0;
             for (CallEdge* e : live_edges) {
                 const bool has_strict = llvm::any_of(
                     e->transitions, [](const Transition& t) { return t.is_strict; });
+                const std::string prefix = format_prefix(funcs[e->u]);
                 if (scc.size() == 1) {
                     const bool self_strict = llvm::any_of(
                         e->transitions,
                         [](const Transition& t) { return t.is_strict && t.pu == t.pv; });
                     if (self_strict) continue;
                     report(e->call_expr->getSourceRange(),
-                           "recursive call to '" + describe_func(funcs[e->v]) + "' " +
+                           prefix + "recursive call to '" + describe_func(funcs[e->v]) + "' " +
                                e->failure_reason);
                     ++emitted_for_scc;
                 } else {
                     const std::string msg =
                         has_strict
-                            ? ("mutually recursive call to '" + describe_func(funcs[e->v]) +
+                            ? (prefix + "mutually recursive call to '" +
+                               describe_func(funcs[e->v]) +
                                "' participates in an unbounded cycle with '" +
                                describe_func(funcs[e->u]) +
                                "' (no consistent strictly decreasing depth or "
                                "recursion_budget descent on cycle)")
-                            : ("mutually recursive call to '" + describe_func(funcs[e->v]) +
+                            : (prefix + "mutually recursive call to '" +
+                               describe_func(funcs[e->v]) +
                                "' participates in an unbounded cycle with '" +
                                describe_func(funcs[e->u]) + "' (" + e->failure_reason + ")");
                     report(e->call_expr->getSourceRange(), msg);
@@ -2227,7 +2453,8 @@ public:
             if (emitted_for_scc == 0) {
                 for (CallEdge* e : live_edges) {
                     report(e->call_expr->getSourceRange(),
-                           "recursive call to '" + describe_func(funcs[e->v]) +
+                           format_prefix(funcs[e->u]) + "recursive call to '" +
+                               describe_func(funcs[e->v]) +
                                "' does not advance a consistent depth or recursion_budget "
                                "parameter across all recursive calls");
                 }

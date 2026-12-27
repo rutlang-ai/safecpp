@@ -385,7 +385,8 @@ int bad_crypto(const safecpp::u8* key SAFECPP_SENSITIVE SAFECPP_NONNULL,
                const safecpp::u8* tag SAFECPP_NONNULL) {
     return memcmp(key, tag, 16);
 }
-void* bad_stack(unsigned long n) { return __builtin_alloca(n); }'''
+void* bad_stack(unsigned long n) { return __builtin_alloca(n); }
+'''
         compiler_src = repo / 'src/compiler/outside.cc'
         runtime_src = repo / 'src/runtime/inside.cc'
         compiler_src.write_text(violation)

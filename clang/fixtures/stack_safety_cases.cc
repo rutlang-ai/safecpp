@@ -51,6 +51,11 @@ unsigned long bad_vla_sizeof(int n) {
     return sizeof(int[n]);  // expected-warning {{variable-length array (VLA) type in sizeof/alignof is prohibited}}
 }
 
+void bad_vla_pointer(int n) {
+    int (*p)[n] = nullptr;  // expected-warning {{variable-length array (VLA) 'p' is prohibited}}
+    (void)p;
+}
+
 struct CustomAllocator {
     void* alloca(unsigned long) { return nullptr; }
 };
@@ -102,13 +107,34 @@ int ok_reference_to_huge_struct(const char (&ref)[32768]) {
     return alias[0];
 }
 
+struct HugeByVal {
+    char data[20000];
+};
+
+struct RecursiveMedByVal {
+    char data[4096];
+};
+
+void bad_huge_byval_param(HugeByVal big) {  // expected-warning {{parameter 'big' (20000 bytes) exceeds stack frame limit (16384 bytes)}}
+    (void)big;
+}
+
+void ok_huge_const_ref_param(const HugeByVal& big) {
+    (void)big;
+}
+
+int bad_recursive_huge_byval_param(int d, RecursiveMedByVal med) {  // expected-warning {{parameter 'med' (4096 bytes) in recursive function 'bad_recursive_huge_byval_param' exceeds recursive stack frame limit (2048 bytes)}}
+    if (d <= 0) return med.data[0];
+    return bad_recursive_huge_byval_param(d - 1, med) + med.data[0];
+}
+
 int bad_recursive_large_local(int d) {
     char buf[4096]{};  // expected-warning {{local variable 'buf' (4096 bytes) in recursive function 'bad_recursive_large_local' exceeds recursive stack frame limit (2048 bytes)}}
     if (d <= 0) return buf[0];
     return bad_recursive_large_local(d - 1) + buf[0];
 }
 
-int bad_recursive_cumulative_frame(int d) {  // expected-warning {{stack frame size of recursive function 'bad_recursive_cumulative_frame' (2500 bytes) exceeds recursive stack frame limit (2048 bytes)}}
+int bad_recursive_cumulative_frame(int d) {  // expected-warning {{stack frame size of recursive function 'bad_recursive_cumulative_frame' (2504 bytes) exceeds recursive stack frame limit (2048 bytes)}}
     char a[1500]{};
     char b[1000]{};
     if (d <= 0) return a[0] + b[0];
@@ -116,7 +142,7 @@ int bad_recursive_cumulative_frame(int d) {  // expected-warning {{stack frame s
 }
 
 int ok_recursive_exact_limit(int d) {
-    char buf[2048]{};
+    char buf[2044]{};
     if (d <= 0) return buf[0];
     return ok_recursive_exact_limit(d - 1) + buf[0];
 }
@@ -553,4 +579,107 @@ SAFECPP_MAX_RECURSION_DEPTH(8)
 int bad_annot_ascending_mismatch(int depth) {
     if (depth < 16) return 1 + bad_annot_ascending_mismatch(depth + 1);  // expected-warning {{ascending recursion bound 16 exceeds SAFECPP_MAX_RECURSION_DEPTH(8)}}
     return 0;
+}
+
+// === Regression tests for Sol review soundness findings ===
+
+int bad_budget_ref_alias_reset(safecpp::recursion_budget<16> b) {
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    auto& alias = next;
+    alias = safecpp::recursion_budget<16>::root();
+    return bad_budget_ref_alias_reset(next);  // expected-warning {{uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+int bad_int_ref_alias_mutate(int d) {
+    if (d <= 0) return 0;
+    int& alias = d;
+    alias += 10;
+    return bad_int_ref_alias_mutate(d - 1);  // expected-warning {{has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+int bad_int_ref_holder_initlist(int d) {
+    struct RefHolder {
+        int& r;
+    };
+    if (d <= 0) return 0;
+    RefHolder holder{d};
+    holder.r += 10;
+    return bad_int_ref_holder_initlist(d - 1);  // expected-warning {{has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+int bad_int_ptr_escape_local(int d) {
+    if (d <= 0) return 0;
+    int* p = &d;
+    *p += 10;
+    return bad_int_ptr_escape_local(d - 1);  // expected-warning {{has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+int bad_int_ptr_escape_assign(int d) {
+    if (d <= 0) return 0;
+    int* p = nullptr;
+    p = &d;
+    *p += 10;
+    return bad_int_ptr_escape_assign(d - 1);  // expected-warning {{has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+int bad_int_const_cast_escape(int d) {
+    if (d <= 0) return 0;
+    const int* cp = &d;
+    *const_cast<int*>(cp) += 10;
+    return bad_int_const_cast_escape(d - 1);  // expected-warning {{has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+int bad_budget_ptr_escape(safecpp::recursion_budget<16> b) {
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    safecpp::recursion_budget<16>* p = &next;
+    *p = safecpp::recursion_budget<16>::root();
+    return bad_budget_ptr_escape(next);  // expected-warning {{uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+int bad_int_lambda_ref_capture(int d) {
+    if (d <= 0) return 0;
+    auto bump = [&]() { d += 10; };
+    bump();
+    return bad_int_lambda_ref_capture(d - 1);  // expected-warning {{has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+int bad_int_lambda_init_ref_capture(int d) {
+    if (d <= 0) return 0;
+    auto bump = [&r = d]() { r += 10; };
+    bump();
+    return bad_int_lambda_init_ref_capture(d - 1);  // expected-warning {{has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+int bad_budget_lambda_ref_capture(safecpp::recursion_budget<16> b) {
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    auto reset = [&]() { next = safecpp::recursion_budget<16>::root(); };
+    reset();
+    return bad_budget_lambda_ref_capture(next);  // expected-warning {{uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+int bad_int_lambda_ptr_init_capture(int d) {
+    if (d <= 0) return 0;
+    auto bump = [p = &d]() { *p += 10; };
+    bump();
+    return bad_int_lambda_ptr_init_capture(d - 1);  // expected-warning {{has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+SAFECPP_BOUNDED_RECURSION
+int bad_bounded_recursion_annot(int d) {
+    return bad_bounded_recursion_annot(d);  // expected-warning {{function 'bad_bounded_recursion_annot' annotated SAFECPP_BOUNDED_RECURSION has unproven recursive call to 'bad_bounded_recursion_annot' passes unchanged depth parameter 'd'}}
+}
+
+SAFECPP_MAX_RECURSION_DEPTH(0)  // expected-warning {{malformed SAFECPP_MAX_RECURSION_DEPTH('0'); expected a positive integer constant}}
+void bad_annot_zero() {}
+
+SAFECPP_MAX_RECURSION_DEPTH(abc)  // expected-warning {{malformed SAFECPP_MAX_RECURSION_DEPTH('abc'); expected a positive integer constant}}
+void bad_annot_non_numeric() {}
+
+int ok_int_by_value_lambda(int d) {
+    if (d <= 0) return 0;
+    auto read = [=]() { return d; };
+    return read() + ok_int_by_value_lambda(d - 1);
 }

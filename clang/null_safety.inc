@@ -939,7 +939,21 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         if (qt->isPointerType()) {
             return !qt->getPointeeType().isConstQualified();
         }
-        if (is_smart_ptr_type(qt) || is_non_null_wrapper_type(qt) || is_nullable_ptr_type(qt)) {
+        if (is_smart_ptr_type(qt)) {
+            if (const auto* rec = qt->getAsCXXRecordDecl()) {
+                if (const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(rec)) {
+                    const auto& targs = cts->getTemplateArgs();
+                    if (targs.size() >= 1 && targs[0].getKind() == TemplateArgument::Type) {
+                        QualType elem = targs[0].getAsType();
+                        while (elem->isArrayType())
+                            elem = elem->getAsArrayTypeUnsafe()->getElementType();
+                        return !elem.isConstQualified();
+                    }
+                }
+            }
+            return true;
+        }
+        if (is_non_null_wrapper_type(qt) || is_nullable_ptr_type(qt)) {
             if (const auto* rec = qt->getAsCXXRecordDecl()) {
                 if (const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(rec)) {
                     const auto& targs = cts->getTemplateArgs();
@@ -955,6 +969,17 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             return true;
         }
         return false;
+    }
+
+    static bool is_nonconst_indirection_var(const VarDecl* vd) {
+        if (!vd) return false;
+        QualType qt = vd->getType();
+        if (qt->isLValueReferenceType() || qt->isRValueReferenceType()) {
+            const QualType non_ref = qt.getNonReferenceType();
+            if (!non_ref.isConstQualified()) return true;
+            return is_nonconst_indirection_type(non_ref);
+        }
+        return is_nonconst_indirection_type(qt);
     }
 
     static bool is_nonconst_indirection_field(const FieldDecl* fd) {
@@ -1064,8 +1089,11 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             std::set<const VarDecl*> global_obj_roots;
             auto collect_global_obj = [&](const PointerKey& k) {
                 if (!k.root || !k.root->hasGlobalStorage() || is_std_stream_global(k.root)) return;
-                if (!k.root->getType()->isRecordType()) return;
-                if (k.root->getType().isConstQualified() && !has_mutable_field_after(k, 0)) return;
+                if (!k.root->getType()->isRecordType() && !is_nonconst_indirection_var(k.root))
+                    return;
+                if (k.root->getType().isConstQualified() && !is_nonconst_indirection_var(k.root) &&
+                    !has_mutable_field_after(k, 0))
+                    return;
                 global_obj_roots.insert(k.root);
             };
             for (const PointerKey& k : state.proven_nonnull) collect_global_obj(k);
@@ -1112,7 +1140,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     state.escaped_obj_keys.count(base_tgt) != 0 ||
                     state.const_escaped_obj_keys.count(base_tgt) != 0 ||
                     (tgt.root && tgt.root->hasGlobalStorage() &&
-                     !tgt.root->getType().isConstQualified() && !is_std_stream_global(tgt.root));
+                     (!tgt.root->getType().isConstQualified() ||
+                      is_nonconst_indirection_var(tgt.root)) &&
+                     !is_std_stream_global(tgt.root));
                 if (!is_esc_or_global) continue;
                 const CXXRecordDecl* trec = rec_type_of_key(base_tgt);
                 if (!trec) continue;
@@ -1597,7 +1627,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             const bool is_const = k.root->getType().isConstQualified();
             if (k.fields.empty()) {
                 if (!is_const) to_clear_nn.push_back(k);
-            } else if (!is_const || has_mutable_field_after(k, 0)) {
+            } else if (!is_const || is_nonconst_indirection_var(k.root) ||
+                       has_mutable_field_after(k, 0)) {
                 to_clear_nn.push_back(k);
             }
         }
@@ -1608,7 +1639,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             const bool is_const = k.root->getType().isConstQualified();
             if (k.fields.empty()) {
                 if (!is_const) to_clear_null.push_back(k);
-            } else if (!is_const || has_mutable_field_after(k, 0)) {
+            } else if (!is_const || is_nonconst_indirection_var(k.root) ||
+                       has_mutable_field_after(k, 0)) {
                 to_clear_null.push_back(k);
             }
         }

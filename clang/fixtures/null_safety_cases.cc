@@ -4123,3 +4123,71 @@ void ok_nonnull_assigned_nonnull_via_ref_alias(int& x) {
     int*& alias = g_nn_alias_ptr;
     alias = &x;
 }
+
+// -----------------------------------------------------------------------------
+// 41. Mutable pointee fields of const global pointers
+// -----------------------------------------------------------------------------
+
+struct ConstGlobalPtrSlot {
+    int* p = nullptr;
+    mutable int* mp = nullptr;
+    int v = 0;
+};
+struct ConstGlobalPtrHolder {
+    ConstGlobalPtrSlot* s = nullptr;
+};
+
+extern ConstGlobalPtrSlot* const g_const_ptr_mut_pointee;
+extern const std::unique_ptr<ConstGlobalPtrSlot> g_const_unique_mut_pointee;
+extern const ConstGlobalPtrHolder g_const_holder_nested_ptr;
+extern const ConstGlobalPtrSlot* const g_const_ptr_const_pointee;
+extern void clear_const_global_pointee();
+
+int bad_const_global_ptr_pointee_invalidated_by_call() {
+    if (!g_const_ptr_mut_pointee || !g_const_ptr_mut_pointee->p) return 0;
+    clear_const_global_pointee();
+    return *g_const_ptr_mut_pointee->p;  // expected-warning {{[null] dereference of pointer 'g_const_ptr_mut_pointee.p' that may be null on at least one path}}
+}
+
+int bad_const_global_unique_ptr_pointee_invalidated_by_call() {
+    if (!g_const_unique_mut_pointee || !g_const_unique_mut_pointee->p) return 0;
+    clear_const_global_pointee();
+    return *g_const_unique_mut_pointee->p;  // expected-warning {{[null] dereference of pointer 'g_const_unique_mut_pointee.p' that may be null on at least one path}}
+}
+
+int bad_const_global_holder_nested_ptr_pointee_invalidated_by_call() {
+    if (!g_const_holder_nested_ptr.s || !g_const_holder_nested_ptr.s->p) return 0;
+    clear_const_global_pointee();
+    return *g_const_holder_nested_ptr.s->p;  // expected-warning {{[null] dereference of pointer 'g_const_holder_nested_ptr.s.p' that may be null on at least one path}}
+}
+
+int bad_const_global_ptr_aliased_write() {
+    if (!g_const_ptr_mut_pointee || !g_const_ptr_mut_pointee->p) return 0;
+    ConstGlobalPtrSlot* a = g_const_ptr_mut_pointee;
+    a->p = nullptr;
+    return *g_const_ptr_mut_pointee->p;  // expected-warning {{[null] dereference of pointer 'g_const_ptr_mut_pointee.p' that may be null on at least one path}}
+}
+
+int bad_const_global_ptr_param_aliased_write(ConstGlobalPtrSlot* a) {
+    if (!g_const_ptr_mut_pointee || !g_const_ptr_mut_pointee->p || !a) return 0;
+    a->p = nullptr;
+    return *g_const_ptr_mut_pointee->p;  // expected-warning {{[null] dereference of pointer 'g_const_ptr_mut_pointee.p' that may be null on at least one path}}
+}
+
+int ok_const_global_ptr_itself_preserved_by_call() {
+    if (!g_const_ptr_mut_pointee) return 0;
+    clear_const_global_pointee();
+    return g_const_ptr_mut_pointee->v;
+}
+
+int ok_const_global_ptr_to_const_pointee_preserves_nonmutable() {
+    if (!g_const_ptr_const_pointee || !g_const_ptr_const_pointee->p) return 0;
+    clear_const_global_pointee();
+    return *g_const_ptr_const_pointee->p;
+}
+
+int bad_const_global_ptr_to_const_pointee_invalidates_mutable() {
+    if (!g_const_ptr_const_pointee || !g_const_ptr_const_pointee->mp) return 0;
+    clear_const_global_pointee();
+    return *g_const_ptr_const_pointee->mp;  // expected-warning {{[null] dereference of pointer 'g_const_ptr_const_pointee.mp' that may be null on at least one path}}
+}

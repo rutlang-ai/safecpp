@@ -2252,7 +2252,6 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 self.check_cast_types(call->getSourceRange(), call->getType().getCanonicalType(),
                                       call->getArg(0), state, fn, /*explicit_cast=*/nullptr,
                                       /*is_reinterpret=*/true, "std::bit_cast");
-                return true;
             }
             const FunctionProtoType* proto = callee ? nullptr : extract_callee_proto(call);
             unsigned param_offset = 0;

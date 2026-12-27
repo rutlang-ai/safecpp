@@ -964,6 +964,12 @@ Bar* bad_std_bit_cast_nested_void_roundtrip(Foo* f) {
     return std::bit_cast<Bar*>(std::bit_cast<void*>(f));  // expected-warning {{[type] type confusion: cast from 'Foo*' to 'Bar*' through void*}}
 }
 
+int bad_std_bit_cast_inactive_union_member() {
+    RawPair u{};
+    u.a = 1;
+    return std::bit_cast<int>(u.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
 // Codex P2 regression 6: preserve target union active member on subobject writes
 union SubObjUnion {
     PayloadS s;

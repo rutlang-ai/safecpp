@@ -24,6 +24,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
     std::set<std::pair<unsigned, std::string>> reported;
     const CXXRecordDecl* current_this_rec = nullptr;
     SourceRange diag_range_override;
+    unsigned default_init_depth = 0;
+    unsigned default_arg_depth = 0;
 
     struct PointerKey {
         // nullptr root represents `this` inside a member function; otherwise a local/global VarDecl.
@@ -3634,8 +3636,6 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         const Stmt* root_stmt;
         PreMoveStatusMap& pre_move_ctor_status;
         const llvm::SmallPtrSetImpl<const UnaryOperator*>* typeid_exempt_derefs = nullptr;
-        unsigned default_init_depth = 0;
-        unsigned default_arg_depth = 0;
         llvm::DenseSet<const CXXDefaultArgExpr*> visited_default_args;
 
         std::set<PointerKey> expand_obj_aliases(const FlowState& st,
@@ -4723,8 +4723,13 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             const Expr* check_arg = arg;
             SourceRange diag_range = arg->getSourceRange();
             if (const auto* def_arg = dyn_cast<CXXDefaultArgExpr>(arg)) {
-                check_arg = def_arg->getExpr();
-                if (!check_arg) return;
+                if (!def_arg->getExpr()) return;
+                if (state.pre_expr_status.count(def_arg) != 0 ||
+                    pre_move_ctor_status.count(def_arg) != 0) {
+                    check_arg = def_arg;
+                } else {
+                    check_arg = def_arg->getExpr();
+                }
                 if (def_arg->getUsedLocation().isValid()) {
                     diag_range = SourceRange(def_arg->getUsedLocation(),
                                              def_arg->getUsedLocation());
@@ -5676,7 +5681,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         // calls, and assignments inside them participate in the caller's state and report at the
         // initialization site without polluting unescaped enclosing `this` proofs.
         bool TraverseCXXDefaultInitExpr(CXXDefaultInitExpr* die) {
-            if (!die || default_init_depth >= 4) return true;
+            if (!die || owner.default_init_depth >= 4) return true;
             if (die != root_stmt && cfg_stmts.count(die) != 0) return true;
             Expr* init = die->getExpr();
             if (!init) return true;
@@ -5704,15 +5709,44 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 for (const auto& k : state.may_be_null)
                     if (!k.root) saved_this_mbn.insert(k);
             }
-            const bool prev_diag = diagnose;
-            const unsigned prev_depth = default_init_depth;
+            const bool emit_sub_diags = diagnose && !expr_in_sys;
             llvm::SaveAndRestore<SourceRange> range_guard(owner.diag_range_override,
                                                           override_range);
-            diagnose = prev_diag && !expr_in_sys;
-            default_init_depth = prev_depth + 1;
-            const bool ok = TraverseStmt(init);
-            default_init_depth = prev_depth;
-            diagnose = prev_diag;
+            llvm::SaveAndRestore<unsigned> depth_guard(owner.default_init_depth,
+                                                       owner.default_init_depth + 1);
+            auto saved_pre_expr = state.pre_expr_status;
+            auto saved_pre_recv = state.pre_receiver_targets;
+            auto saved_pre_arg = state.pre_arg_targets;
+            FlowState sub_in = state;
+            sub_in.pre_expr_status.clear();
+            sub_in.pre_receiver_targets.clear();
+            sub_in.pre_arg_targets.clear();
+            FlowState sub_exit;
+            bool has_normal_exit = false;
+            bool cfg_built = false;
+            owner.run_cfg_on_stmt(enclosing_fn, init, sub_in, /*is_fn_body=*/false,
+                                  emit_sub_diags, &sub_exit, &has_normal_exit, &cfg_built,
+                                  nullptr, nullptr, nullptr);
+            bool ok = true;
+            if (!cfg_built) {
+                const bool prev_diag = diagnose;
+                diagnose = emit_sub_diags;
+                ok = TraverseStmt(init);
+                diagnose = prev_diag;
+            } else if (has_normal_exit) {
+                const bool track_res = is_trackable_ptr_type(die->getType());
+                const NullStatus res_st =
+                    track_res ? owner.classify_expr(init, sub_exit) : NullStatus::Unchecked;
+                state = std::move(sub_exit);
+                state.pre_expr_status = std::move(saved_pre_expr);
+                state.pre_receiver_targets = std::move(saved_pre_recv);
+                state.pre_arg_targets = std::move(saved_pre_arg);
+                if (track_res) {
+                    state.pre_expr_status[die] = res_st;
+                    pre_move_ctor_status.erase(die);
+                    pre_move_ctor_status[die] = res_st;
+                }
+            }
             if (preserve_this || !enclosing_is_method) {
                 auto erase_this_keys = [](std::set<PointerKey>& set) {
                     for (auto it = set.begin(); it != set.end();) {
@@ -5737,7 +5771,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         // Traverse evaluated default argument expressions at the call site so dereferences and
         // side effects inside them participate in the caller's dataflow state.
         bool TraverseCXXDefaultArgExpr(CXXDefaultArgExpr* dae) {
-            if (!dae || default_arg_depth >= 4) return true;
+            if (!dae || owner.default_arg_depth >= 4) return true;
             if (dae != root_stmt && cfg_stmts.count(dae) != 0) return true;
             if (!visited_default_args.insert(dae).second) return true;
             Expr* inner = dae->getExpr();
@@ -5748,15 +5782,44 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             const SourceLocation used = dae->getUsedLocation();
             const SourceRange override_range =
                 used.isValid() ? SourceRange(used, used) : owner.diag_range_override;
-            const bool prev_diag = diagnose;
-            const unsigned prev_depth = default_arg_depth;
+            const bool emit_sub_diags = diagnose && !expr_in_sys;
             llvm::SaveAndRestore<SourceRange> range_guard(owner.diag_range_override,
                                                           override_range);
-            diagnose = prev_diag && !expr_in_sys;
-            default_arg_depth = prev_depth + 1;
-            const bool ok = TraverseStmt(inner);
-            default_arg_depth = prev_depth;
-            diagnose = prev_diag;
+            llvm::SaveAndRestore<unsigned> depth_guard(owner.default_arg_depth,
+                                                       owner.default_arg_depth + 1);
+            auto saved_pre_expr = state.pre_expr_status;
+            auto saved_pre_recv = state.pre_receiver_targets;
+            auto saved_pre_arg = state.pre_arg_targets;
+            FlowState sub_in = state;
+            sub_in.pre_expr_status.clear();
+            sub_in.pre_receiver_targets.clear();
+            sub_in.pre_arg_targets.clear();
+            FlowState sub_exit;
+            bool has_normal_exit = false;
+            bool cfg_built = false;
+            owner.run_cfg_on_stmt(enclosing_fn, inner, sub_in, /*is_fn_body=*/false,
+                                  emit_sub_diags, &sub_exit, &has_normal_exit, &cfg_built,
+                                  nullptr, nullptr, nullptr);
+            bool ok = true;
+            if (!cfg_built) {
+                const bool prev_diag = diagnose;
+                diagnose = emit_sub_diags;
+                ok = TraverseStmt(inner);
+                diagnose = prev_diag;
+            } else if (has_normal_exit) {
+                const bool track_res = is_trackable_ptr_type(dae->getType());
+                const NullStatus res_st =
+                    track_res ? owner.classify_expr(inner, sub_exit) : NullStatus::Unchecked;
+                state = std::move(sub_exit);
+                state.pre_expr_status = std::move(saved_pre_expr);
+                state.pre_receiver_targets = std::move(saved_pre_recv);
+                state.pre_arg_targets = std::move(saved_pre_arg);
+                if (track_res) {
+                    state.pre_expr_status[dae] = res_st;
+                    pre_move_ctor_status.erase(dae);
+                    pre_move_ctor_status[dae] = res_st;
+                }
+            }
             return ok;
         }
 
@@ -8077,184 +8140,19 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         }
     };
 
-    void analyze_function(const FunctionDecl* fn) {
-        if (!fn || !fn->hasBody() || fn->isDependentContext()) return;
-        if (!in_scope(fn->getLocation())) return;
-
-        const CXXRecordDecl* this_rec = nullptr;
-        if (const auto* md = dyn_cast<CXXMethodDecl>(fn); md && !md->isStatic()) {
-            this_rec = md->getParent();
-        }
-        llvm::SaveAndRestore<const CXXRecordDecl*> this_rec_guard(current_this_rec, this_rec);
-
-        // 2. Build entry state from parameter contracts and caller-supplied parameter aliasing.
-        FlowState entry_state;
-        struct AliasParam {
-            PointerKey key;
-            QualType ty;
-            const CXXRecordDecl* rec = nullptr;
-            bool is_record = false;
-            bool is_const = false;
-            bool is_ptr_ref = false;
-            bool is_ptr_to_ptr = false;
-        };
-        auto record_types_alias_compatible = [](const CXXRecordDecl* a, const CXXRecordDecl* b) {
-            if (!a || !b) return false;
-            a = a->getCanonicalDecl();
-            b = b->getCanonicalDecl();
-            if (a == b) return true;
-            if (!a->hasDefinition() || !b->hasDefinition()) return false;
-            return a->isDerivedFrom(b) || b->isDerivedFrom(a);
-        };
-        auto collect_subobject_paths =
-            [&](const auto& self, const CXXRecordDecl* owner_rec, const CXXRecordDecl* target_rec,
-                llvm::SmallVector<const FieldDecl*, 4>& path,
-                std::vector<llvm::SmallVector<const FieldDecl*, 4>>& out,
-                unsigned depth) -> void {
-            if (!owner_rec || !owner_rec->isCompleteDefinition() || !target_rec || depth >= 4)
-                return;
-            for (const FieldDecl* fd : owner_rec->fields()) {
-                if (!fd) continue;
-                const auto* frec = fd->getType()->getAsCXXRecordDecl();
-                if (!frec) continue;
-                path.push_back(fd);
-                if (record_types_alias_compatible(frec, target_rec)) {
-                    out.push_back(path);
-                } else {
-                    self(self, frec, target_rec, path, out, depth + 1);
-                }
-                path.pop_back();
-            }
-        };
-
-        std::vector<AliasParam> alias_params;
-        if (const auto* md = dyn_cast<CXXMethodDecl>(fn);
-            md && !md->isStatic() && md->getParent()) {
-            PointerKey this_key;
-            this_key.root = nullptr;
-            if (!isa<CXXConstructorDecl>(md)) {
-                entry_state.unknown_obj_ptrs.insert(this_key);
-            }
-            alias_params.push_back(AliasParam{this_key, QualType{}, md->getParent(),
-                                              /*is_record=*/true, /*is_const=*/md->isConst(),
-                                              false, false});
-        }
-        for (unsigned i = 0; i < fn->getNumParams(); ++i) {
-            const ParmVarDecl* param = fn->getParamDecl(i);
-            const QualType pt = param->getType();
-            if (is_trackable_ptr_type(pt)) {
-                PointerKey key;
-                key.root = param;
-                if (is_function_param_nonnull(fn, i) && overrides_permit_nonnull_param(fn, i)) {
-                    entry_state.proven_nonnull.insert(key);
-                } else if (is_decl_annotated_nullable(param, pt)) {
-                    entry_state.may_be_null.insert(key);
-                }
-            }
-            if (pt->isReferenceType()) {
-                const QualType non_ref = pt.getNonReferenceType();
-                PointerKey key;
-                key.root = param;
-                if (non_ref->isRecordType()) {
-                    entry_state.unknown_obj_ptrs.insert(key);
-                    alias_params.push_back(AliasParam{key, non_ref, non_ref->getAsCXXRecordDecl(),
-                                                      /*is_record=*/true,
-                                                      non_ref.isConstQualified(), false, false});
-                } else if (is_smart_ptr_type(non_ref) || is_non_null_wrapper_type(non_ref)) {
-                    const QualType pointee = extract_pointee_type(non_ref);
-                    if (!pointee.isNull() && pointee->isRecordType()) {
-                        entry_state.unknown_obj_ptrs.insert(key);
-                        if (is_shared_ptr_type(non_ref)) {
-                            if (!pointee.isConstQualified())
-                                entry_state.escaped_obj_keys.insert(key);
-                            else
-                                entry_state.const_escaped_obj_keys.insert(key);
-                        }
-                        alias_params.push_back(AliasParam{key, pointee,
-                                                          pointee->getAsCXXRecordDecl(),
-                                                          /*is_record=*/true,
-                                                          pointee.isConstQualified(), false,
-                                                          false});
-                    }
-                    if (is_trackable_ptr_type(non_ref)) {
-                        alias_params.push_back(AliasParam{key, non_ref, nullptr, false,
-                                                          non_ref.isConstQualified(),
-                                                          /*is_ptr_ref=*/true, false});
-                    }
-                } else if (is_trackable_ptr_type(non_ref)) {
-                    alias_params.push_back(AliasParam{key, non_ref, nullptr, false,
-                                                      non_ref.isConstQualified(),
-                                                      /*is_ptr_ref=*/true, false});
-                }
-            } else if (pt->isPointerType()) {
-                const QualType pointee = pt->getPointeeType();
-                PointerKey key;
-                key.root = param;
-                if (pointee->isRecordType()) {
-                    entry_state.unknown_obj_ptrs.insert(key);
-                    alias_params.push_back(AliasParam{key, pointee, pointee->getAsCXXRecordDecl(),
-                                                      /*is_record=*/true,
-                                                      pointee.isConstQualified(), false, false});
-                } else if (pointee->isPointerType() && !pointee.isConstQualified()) {
-                    entry_state.unknown_ptr_slots.insert(param);
-                    alias_params.push_back(AliasParam{key, pointee, nullptr, false, false, false,
-                                                      /*is_ptr_to_ptr=*/true});
-                }
-            } else if (is_smart_ptr_type(pt) || is_non_null_wrapper_type(pt)) {
-                const QualType pointee = extract_pointee_type(pt);
-                if (!pointee.isNull() && pointee->isRecordType()) {
-                    PointerKey key;
-                    key.root = param;
-                    entry_state.unknown_obj_ptrs.insert(key);
-                    if (is_shared_ptr_type(pt)) {
-                        if (!pointee.isConstQualified())
-                            entry_state.escaped_obj_keys.insert(key);
-                        else
-                            entry_state.const_escaped_obj_keys.insert(key);
-                    }
-                    alias_params.push_back(AliasParam{key, pointee, pointee->getAsCXXRecordDecl(),
-                                                      /*is_record=*/true,
-                                                      pointee.isConstQualified(), false, false});
-                }
-            }
-        }
-        // Seed pairwise possible-alias relationships among caller-supplied reference/pointer
-        // parameters (and `this`) without inserting them into `escaped_obj_keys`, so const calls
-        // and unrelated locals remain precise.
-        for (size_t i = 0; i < alias_params.size(); ++i) {
-            const AliasParam& src = alias_params[i];
-            for (size_t j = 0; j < alias_params.size(); ++j) {
-                if (i == j) continue;
-                const AliasParam& dst = alias_params[j];
-                if (src.is_record && dst.is_record) {
-                    const CXXRecordDecl* srec = src.rec;
-                    const CXXRecordDecl* drec = dst.rec;
-                    if (!srec || !drec) continue;
-                    if (record_types_alias_compatible(srec, drec)) {
-                        entry_state.obj_ptr_aliases[src.key].insert(dst.key);
-                    }
-                    llvm::SmallVector<const FieldDecl*, 4> path;
-                    std::vector<llvm::SmallVector<const FieldDecl*, 4>> subpaths;
-                    collect_subobject_paths(collect_subobject_paths, drec, srec, path, subpaths, 0);
-                    for (const auto& sp : subpaths) {
-                        PointerKey mapped;
-                        if (append_fields(dst.key, sp, mapped)) {
-                            entry_state.obj_ptr_aliases[src.key].insert(mapped);
-                        }
-                    }
-                } else if (src.is_ptr_ref && dst.is_ptr_ref && !src.is_const && src.key.root &&
-                           src.ty.getCanonicalType().getUnqualifiedType() ==
-                               dst.ty.getCanonicalType().getUnqualifiedType()) {
-                    entry_state.multi_ref_aliases[src.key.root].insert(dst.key);
-                } else if (src.is_ptr_to_ptr && dst.is_ptr_ref && src.key.root &&
-                           src.ty.getCanonicalType().getUnqualifiedType() ==
-                               dst.ty.getCanonicalType().getUnqualifiedType()) {
-                    entry_state.ptr_slot_aliases[src.key.root].insert(dst.key);
-                }
-            }
-        }
-
-        // 3. Build Clang CFG and run forward fixed-point dataflow with branch refinement.
+    bool run_cfg_on_stmt(const FunctionDecl* fn,
+                         Stmt* root_stmt,
+                         const FlowState& start_state,
+                         bool is_fn_body,
+                         bool emit_diags,
+                         FlowState* joined_exit_out,
+                         bool* has_normal_exit_out,
+                         bool* cfg_built_out,
+                         const llvm::DenseSet<const FieldDecl*>* omitted_ctor_fields,
+                         const std::vector<PointerKey>* checked_ctor_fields,
+                         const CXXConstructorDecl* active_checked_ctor) {
+        if (cfg_built_out) *cfg_built_out = false;
+        if (!root_stmt) return true;
         CFG::BuildOptions opts;
         opts.AddImplicitDtors = true;
         opts.AddTemporaryDtors = true;
@@ -8277,24 +8175,19 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         opts.setAlwaysAdd(Stmt::CXXReinterpretCastExprClass);
         opts.setAlwaysAdd(Stmt::CXXConstCastExprClass);
         opts.setAlwaysAdd(Stmt::CXXFunctionalCastExprClass);
-        auto run_cfg_on_stmt = [&](Stmt* root_stmt, const FlowState& start_state,
-                                   bool is_fn_body, FlowState* joined_exit_out,
-                                   bool* has_normal_exit_out,
-                                   const llvm::DenseSet<const FieldDecl*>* omitted_ctor_fields,
-                                   const std::vector<PointerKey>* checked_ctor_fields,
-                                   const CXXConstructorDecl* active_checked_ctor) -> bool {
-            if (!root_stmt) return true;
-            llvm::DenseSet<const Stmt*> unevaluated_stmts;
-            UnevaluatedStmtCollector(context, unevaluated_stmts).TraverseStmt(root_stmt);
-            llvm::SmallPtrSet<const UnaryOperator*, 4> typeid_exempt_derefs;
-            TypeidExemptDerefCollector(typeid_exempt_derefs).TraverseStmt(root_stmt);
-            std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, root_stmt, &context, opts);
-            if (!cfg) return !is_fn_body;
-            if (cfg->size() > 4096) {
-                report(fn->getLocation(),
-                       "incomplete null-safety CFG analysis (function exceeds 4096 CFG blocks)");
-                return false;
-            }
+        llvm::DenseSet<const Stmt*> unevaluated_stmts;
+        UnevaluatedStmtCollector(context, unevaluated_stmts).TraverseStmt(root_stmt);
+        llvm::SmallPtrSet<const UnaryOperator*, 4> typeid_exempt_derefs;
+        TypeidExemptDerefCollector(typeid_exempt_derefs).TraverseStmt(root_stmt);
+        std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, root_stmt, &context, opts);
+        if (!cfg) return !is_fn_body;
+        if (cfg_built_out) *cfg_built_out = true;
+        if (cfg->size() > 4096) {
+            const SourceLocation err_loc = fn ? fn->getLocation() : root_stmt->getBeginLoc();
+            report(err_loc,
+                   "incomplete null-safety CFG analysis (function exceeds 4096 CFG blocks)");
+            return false;
+        }
 
         auto apply_implicit_dtor = [&](const CFGElement& elem, FlowState& state) {
             auto id = elem.getAs<CFGImplicitDtor>();
@@ -8490,7 +8383,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
             if (agg_init_exprs.count(e) != 0 && !isa<CXXConstructExpr>(e) &&
                 !isa<ConditionalOperator>(e) && !isa<BinaryConditionalOperator>(e) &&
-                !isa<CXXNewExpr>(e) && !(isa<CXXMemberCallExpr>(e) && pm.count(e) != 0)) {
+                !isa<CXXNewExpr>(e) && !(isa<CXXMemberCallExpr>(e) && pm.count(e) != 0) &&
+                !(isa<CXXDefaultInitExpr>(e) && st.pre_expr_status.count(e) != 0)) {
                 st.pre_expr_status.erase(e);
                 pm.erase(e);
                 const Expr* classify_src = e;
@@ -8736,7 +8630,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         }
 
         // 4. Diagnostic pass over every reachable CFG block at fixed point.
-        for (const CFGBlock* block : *cfg) {
+        if (emit_diags) for (const CFGBlock* block : *cfg) {
             if (!block || !visited[block->getBlockID()]) continue;
             FlowState state = in_states[block->getBlockID()];
             PreMoveStatusMap block_pre_move;
@@ -8757,9 +8651,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         // 5. Verify SAFECPP_NONNULL fields (including array elements) and invalidated persistent
         // contracts are established / upheld on every normal exit.
         const bool check_ctor_fields =
-            is_fn_body && active_checked_ctor && checked_ctor_fields &&
+            is_fn_body && fn && active_checked_ctor && checked_ctor_fields &&
             !checked_ctor_fields->empty();
-        const bool check_dirty_exit = is_fn_body && any_dirty_contract_seen;
+        const bool check_dirty_exit = is_fn_body && fn && any_dirty_contract_seen;
         if (joined_exit_out || check_ctor_fields || check_dirty_exit) {
             const CFGBlock& exit_block = cfg->getExit();
             std::set<PointerKey> unestablished;
@@ -8881,7 +8775,184 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
         }
         return true;
+    }
+
+    void analyze_function(const FunctionDecl* fn) {
+        if (!fn || !fn->hasBody() || fn->isDependentContext()) return;
+        if (!in_scope(fn->getLocation())) return;
+
+        const CXXRecordDecl* this_rec = nullptr;
+        if (const auto* md = dyn_cast<CXXMethodDecl>(fn); md && !md->isStatic()) {
+            this_rec = md->getParent();
+        }
+        llvm::SaveAndRestore<const CXXRecordDecl*> this_rec_guard(current_this_rec, this_rec);
+
+        // 2. Build entry state from parameter contracts and caller-supplied parameter aliasing.
+        FlowState entry_state;
+        struct AliasParam {
+            PointerKey key;
+            QualType ty;
+            const CXXRecordDecl* rec = nullptr;
+            bool is_record = false;
+            bool is_const = false;
+            bool is_ptr_ref = false;
+            bool is_ptr_to_ptr = false;
         };
+        auto record_types_alias_compatible = [](const CXXRecordDecl* a, const CXXRecordDecl* b) {
+            if (!a || !b) return false;
+            a = a->getCanonicalDecl();
+            b = b->getCanonicalDecl();
+            if (a == b) return true;
+            if (!a->hasDefinition() || !b->hasDefinition()) return false;
+            return a->isDerivedFrom(b) || b->isDerivedFrom(a);
+        };
+        auto collect_subobject_paths =
+            [&](const auto& self, const CXXRecordDecl* owner_rec, const CXXRecordDecl* target_rec,
+                llvm::SmallVector<const FieldDecl*, 4>& path,
+                std::vector<llvm::SmallVector<const FieldDecl*, 4>>& out,
+                unsigned depth) -> void {
+            if (!owner_rec || !owner_rec->isCompleteDefinition() || !target_rec || depth >= 4)
+                return;
+            for (const FieldDecl* fd : owner_rec->fields()) {
+                if (!fd) continue;
+                const auto* frec = fd->getType()->getAsCXXRecordDecl();
+                if (!frec) continue;
+                path.push_back(fd);
+                if (record_types_alias_compatible(frec, target_rec)) {
+                    out.push_back(path);
+                } else {
+                    self(self, frec, target_rec, path, out, depth + 1);
+                }
+                path.pop_back();
+            }
+        };
+
+        std::vector<AliasParam> alias_params;
+        if (const auto* md = dyn_cast<CXXMethodDecl>(fn);
+            md && !md->isStatic() && md->getParent()) {
+            PointerKey this_key;
+            this_key.root = nullptr;
+            if (!isa<CXXConstructorDecl>(md)) {
+                entry_state.unknown_obj_ptrs.insert(this_key);
+            }
+            alias_params.push_back(AliasParam{this_key, QualType{}, md->getParent(),
+                                              /*is_record=*/true, /*is_const=*/md->isConst(),
+                                              false, false});
+        }
+        for (unsigned i = 0; i < fn->getNumParams(); ++i) {
+            const ParmVarDecl* param = fn->getParamDecl(i);
+            const QualType pt = param->getType();
+            if (is_trackable_ptr_type(pt)) {
+                PointerKey key;
+                key.root = param;
+                if (is_function_param_nonnull(fn, i) && overrides_permit_nonnull_param(fn, i)) {
+                    entry_state.proven_nonnull.insert(key);
+                } else if (is_decl_annotated_nullable(param, pt)) {
+                    entry_state.may_be_null.insert(key);
+                }
+            }
+            if (pt->isReferenceType()) {
+                const QualType non_ref = pt.getNonReferenceType();
+                PointerKey key;
+                key.root = param;
+                if (non_ref->isRecordType()) {
+                    entry_state.unknown_obj_ptrs.insert(key);
+                    alias_params.push_back(AliasParam{key, non_ref, non_ref->getAsCXXRecordDecl(),
+                                                      /*is_record=*/true,
+                                                      non_ref.isConstQualified(), false, false});
+                } else if (is_smart_ptr_type(non_ref) || is_non_null_wrapper_type(non_ref)) {
+                    const QualType pointee = extract_pointee_type(non_ref);
+                    if (!pointee.isNull() && pointee->isRecordType()) {
+                        entry_state.unknown_obj_ptrs.insert(key);
+                        if (is_shared_ptr_type(non_ref)) {
+                            if (!pointee.isConstQualified())
+                                entry_state.escaped_obj_keys.insert(key);
+                            else
+                                entry_state.const_escaped_obj_keys.insert(key);
+                        }
+                        alias_params.push_back(AliasParam{key, pointee,
+                                                          pointee->getAsCXXRecordDecl(),
+                                                          /*is_record=*/true,
+                                                          pointee.isConstQualified(), false,
+                                                          false});
+                    }
+                    if (is_trackable_ptr_type(non_ref)) {
+                        alias_params.push_back(AliasParam{key, non_ref, nullptr, false,
+                                                          non_ref.isConstQualified(),
+                                                          /*is_ptr_ref=*/true, false});
+                    }
+                } else if (is_trackable_ptr_type(non_ref)) {
+                    alias_params.push_back(AliasParam{key, non_ref, nullptr, false,
+                                                      non_ref.isConstQualified(),
+                                                      /*is_ptr_ref=*/true, false});
+                }
+            } else if (pt->isPointerType()) {
+                const QualType pointee = pt->getPointeeType();
+                PointerKey key;
+                key.root = param;
+                if (pointee->isRecordType()) {
+                    entry_state.unknown_obj_ptrs.insert(key);
+                    alias_params.push_back(AliasParam{key, pointee, pointee->getAsCXXRecordDecl(),
+                                                      /*is_record=*/true,
+                                                      pointee.isConstQualified(), false, false});
+                } else if (pointee->isPointerType() && !pointee.isConstQualified()) {
+                    entry_state.unknown_ptr_slots.insert(param);
+                    alias_params.push_back(AliasParam{key, pointee, nullptr, false, false, false,
+                                                      /*is_ptr_to_ptr=*/true});
+                }
+            } else if (is_smart_ptr_type(pt) || is_non_null_wrapper_type(pt)) {
+                const QualType pointee = extract_pointee_type(pt);
+                if (!pointee.isNull() && pointee->isRecordType()) {
+                    PointerKey key;
+                    key.root = param;
+                    entry_state.unknown_obj_ptrs.insert(key);
+                    if (is_shared_ptr_type(pt)) {
+                        if (!pointee.isConstQualified())
+                            entry_state.escaped_obj_keys.insert(key);
+                        else
+                            entry_state.const_escaped_obj_keys.insert(key);
+                    }
+                    alias_params.push_back(AliasParam{key, pointee, pointee->getAsCXXRecordDecl(),
+                                                      /*is_record=*/true,
+                                                      pointee.isConstQualified(), false, false});
+                }
+            }
+        }
+        // Seed pairwise possible-alias relationships among caller-supplied reference/pointer
+        // parameters (and `this`) without inserting them into `escaped_obj_keys`, so const calls
+        // and unrelated locals remain precise.
+        for (size_t i = 0; i < alias_params.size(); ++i) {
+            const AliasParam& src = alias_params[i];
+            for (size_t j = 0; j < alias_params.size(); ++j) {
+                if (i == j) continue;
+                const AliasParam& dst = alias_params[j];
+                if (src.is_record && dst.is_record) {
+                    const CXXRecordDecl* srec = src.rec;
+                    const CXXRecordDecl* drec = dst.rec;
+                    if (!srec || !drec) continue;
+                    if (record_types_alias_compatible(srec, drec)) {
+                        entry_state.obj_ptr_aliases[src.key].insert(dst.key);
+                    }
+                    llvm::SmallVector<const FieldDecl*, 4> path;
+                    std::vector<llvm::SmallVector<const FieldDecl*, 4>> subpaths;
+                    collect_subobject_paths(collect_subobject_paths, drec, srec, path, subpaths, 0);
+                    for (const auto& sp : subpaths) {
+                        PointerKey mapped;
+                        if (append_fields(dst.key, sp, mapped)) {
+                            entry_state.obj_ptr_aliases[src.key].insert(mapped);
+                        }
+                    }
+                } else if (src.is_ptr_ref && dst.is_ptr_ref && !src.is_const && src.key.root &&
+                           src.ty.getCanonicalType().getUnqualifiedType() ==
+                               dst.ty.getCanonicalType().getUnqualifiedType()) {
+                    entry_state.multi_ref_aliases[src.key.root].insert(dst.key);
+                } else if (src.is_ptr_to_ptr && dst.is_ptr_ref && src.key.root &&
+                           src.ty.getCanonicalType().getUnqualifiedType() ==
+                               dst.ty.getCanonicalType().getUnqualifiedType()) {
+                    entry_state.ptr_slot_aliases[src.key.root].insert(dst.key);
+                }
+            }
+        }
 
         // 2b. Analyze constructor member initializers through the CFG in declaration order
         // (including in-class default member initializers) so side effects inside arguments run
@@ -8901,8 +8972,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 }
                 FlowState init_exit_state;
                 bool has_normal_exit = false;
-                if (!run_cfg_on_stmt(const_cast<Expr*>(init_expr), entry_state,
-                                     /*is_fn_body=*/false, &init_exit_state, &has_normal_exit,
+                if (!run_cfg_on_stmt(fn, const_cast<Expr*>(init_expr), entry_state,
+                                     /*is_fn_body=*/false, /*emit_diags=*/true,
+                                     &init_exit_state, &has_normal_exit, nullptr,
                                      nullptr, nullptr, nullptr)) {
                     return;
                 }
@@ -9062,7 +9134,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                         /*arr_omitted=*/false);
         }
 
-        run_cfg_on_stmt(fn->getBody(), entry_state, /*is_fn_body=*/true, nullptr, nullptr,
+        run_cfg_on_stmt(fn, fn->getBody(), entry_state, /*is_fn_body=*/true,
+                        /*emit_diags=*/true, nullptr, nullptr, nullptr,
                         &omitted_nonnull_ctor_fields, &checked_nonnull_ctor_fields,
                         checked_ctor);
     }

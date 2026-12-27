@@ -6041,3 +6041,113 @@ struct BadCtorInitPlainAggEarlierElemNullLaterMutated {
         (void)*s.p;  // expected-warning {{[null] definite null pointer dereference of 'this.s.p'}}
     }
 };
+
+// -----------------------------------------------------------------------------
+// 56. Evaluation order & sub-CFG analysis for default args and default inits
+// -----------------------------------------------------------------------------
+
+int g_r44_val = 0;
+int* g_r44_p = nullptr;
+int r44_consume(int* p SAFECPP_NONNULL) { return *p; }
+int r44_consume2(int* p SAFECPP_NONNULL, int) { return *p; }
+
+void r44_target_bad(int n = r44_consume((g_r44_p = nullptr, g_r44_p))) { (void)n; }
+void r44_target_ok(int n = r44_consume((g_r44_p = &g_r44_val, g_r44_p))) { (void)n; }
+void r44_target_deref_bad(int n = *(g_r44_p = nullptr, g_r44_p)) { (void)n; }
+void r44_target_deref_ok(int n = *(g_r44_p = &g_r44_val, g_r44_p)) { (void)n; }
+void r44_target_ternary(int n = (g_r44_p ? *g_r44_p : 0)) { (void)n; }
+void r44_target_twice(int n = r44_consume((g_r44_p = g_r44_p, g_r44_p))) { (void)n; }
+int r44_nested_inner(int* p SAFECPP_NONNULL = (g_r44_p = nullptr, g_r44_p)) { return *p; }
+void r44_target_nested(int n = r44_nested_inner()) { (void)n; }
+void r44_target_ptr_ok(int* p SAFECPP_NONNULL = (g_r44_p = &g_r44_val, g_r44_p)) { (void)*p; }
+void r44_target_ptr_cond_bad(int* p SAFECPP_NONNULL = (g_r44_p ? (g_r44_p = nullptr) : &g_r44_val)) { (void)*p; }
+void r44_target_earlier_arg_bad(int n = r44_consume2(g_r44_p, (g_r44_p = &g_r44_val, 0))) { (void)n; }  // expected-warning {{unsequenced modification and access to 'g_r44_p'}}
+
+void bad_r44_default_arg_call_side_effect_null() {
+    g_r44_p = &g_r44_val;
+    r44_target_bad();  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'r44_consume' of 'g_r44_p'}}
+    (void)*g_r44_p;    // expected-warning {{[null] dereference of pointer 'g_r44_p' that may be null on at least one path}}
+}
+
+void ok_r44_default_arg_call_side_effect_nonnull() {
+    g_r44_p = nullptr;
+    r44_target_ok();
+}
+
+void bad_r44_default_arg_deref_side_effect_null() {
+    g_r44_p = &g_r44_val;
+    r44_target_deref_bad();  // expected-warning {{[null] definite null pointer dereference of 'g_r44_p'}}
+}
+
+void ok_r44_default_arg_deref_side_effect_nonnull() {
+    g_r44_p = nullptr;
+    r44_target_deref_ok();
+}
+
+void ok_r44_default_arg_ternary_guard() {
+    g_r44_p = nullptr;
+    r44_target_ternary();
+}
+
+void bad_r44_default_arg_twice_fresh_snapshot() {
+    g_r44_p = &g_r44_val;
+    r44_target_twice();
+    g_r44_p = nullptr;
+    r44_target_twice();  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'r44_consume' of 'g_r44_p'}}
+}
+
+void bad_r44_default_arg_nested_default_arg() {
+    g_r44_p = &g_r44_val;
+    r44_target_nested();  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'r44_nested_inner' of pointer expression}}
+}
+
+void ok_r44_default_arg_ptr_param_side_effect_nonnull() {
+    g_r44_p = nullptr;
+    r44_target_ptr_ok();
+}
+
+void bad_r44_default_arg_ptr_param_cond_mutates_cond() {
+    g_r44_p = &g_r44_val;
+    r44_target_ptr_cond_bad();  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'r44_target_ptr_cond_bad' of pointer expression}}
+}
+
+void bad_r44_default_arg_earlier_arg_null_later_mutated() {
+    g_r44_p = nullptr;
+    r44_target_earlier_arg_bad();  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'r44_consume2' of 'g_r44_p'}}
+}
+
+struct R44Fn {
+    void operator()(int n = r44_consume((g_r44_p = nullptr, g_r44_p))) { (void)n; }
+};
+void bad_r44_default_arg_operator_call() {
+    g_r44_p = &g_r44_val;
+    R44Fn fn;
+    fn();  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'r44_consume' of 'g_r44_p'}}
+}
+
+struct R44DefaultInitBadCtor {
+    int* p = &g_r44_val;
+    int n = r44_consume((p = nullptr, p));  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'r44_consume' of 'this.p'}}
+    R44DefaultInitBadCtor() {}
+};
+
+struct R44DefaultInitOkCtor {
+    int* p = nullptr;
+    int n = r44_consume((p = &g_r44_val, p));
+    R44DefaultInitOkCtor() {}
+};
+
+struct R44DefaultInitBadAgg {
+    int* p = &g_r44_val;
+    int n = r44_consume((p = nullptr, p));
+};
+struct R44DefaultInitOkAgg {
+    int* p = nullptr;
+    int n = r44_consume((p = &g_r44_val, p));
+};
+void test_r44_default_init_agg() {
+    R44DefaultInitBadAgg bad{};  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'r44_consume' of 'this.p'}}
+    R44DefaultInitOkAgg ok{};
+    (void)bad;
+    (void)ok;
+}

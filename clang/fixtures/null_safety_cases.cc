@@ -1535,3 +1535,225 @@ int bad_global_store_alias_invalidated_by_call(AliasSlot s) {
     clear_saved();
     return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
 }
+
+// --- 19. Regression tests for lambda IIFEs, overlapping union writes, and smart-ptr moves ---
+
+template <typename F>
+void run_cb(F&& f) {
+    (void)f;
+}
+
+int bad_iife_lambda_ref_ptr(int* p) {
+    if (!p) return 0;
+    [&] { p = nullptr; }();
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_iife_lambda_ref_obj(AliasSlot s) {
+    if (!s.p) return 0;
+    [&] { s.p = nullptr; }();
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+struct ThisLambdaBad {
+    int* p = nullptr;
+    int bad_iife() {
+        if (!p) return 0;
+        [&] { p = nullptr; }();
+        return *p;  // expected-warning {{[null] dereference of pointer 'this.p' that may be null on at least one path}}
+    }
+    int bad_named() {
+        auto fn = [&] { p = nullptr; };
+        if (!p) return 0;
+        fn();
+        return *p;  // expected-warning {{[null] dereference of pointer 'this.p' that may be null on at least one path}}
+    }
+};
+
+int bad_named_lambda_ref_obj(AliasSlot s) {
+    auto fn = [&] { s.p = nullptr; };
+    if (!s.p) return 0;
+    fn();
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_iife_lambda_init_capture_ptr(int* p) {
+    if (!p) return 0;
+    [q = &p] {
+        if (q) *q = nullptr;
+    }();
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_iife_lambda_init_capture_obj(AliasSlot s) {
+    if (!s.p) return 0;
+    [q = &s] {
+        if (q) q->p = nullptr;
+    }();
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_iife_lambda_ref_member_alias(AliasSlot s) {
+    if (!s.p) return 0;
+    [&r = s.p] { r = nullptr; }();
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_named_lambda_ref_member_alias(AliasSlot s) {
+    int*& ref = s.p;
+    auto fn = [&] { ref = nullptr; };
+    if (!s.p) return 0;
+    fn();
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_escaping_lambda_arg(int* p) {
+    if (!p) return 0;
+    run_cb([&] { p = nullptr; });
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int ok_unused_named_lambda_preserves_ptr(int* p) {
+    auto fn = [&] { p = nullptr; };
+    (void)fn;
+    if (!p) return 0;
+    clear_saved();
+    return *p;
+}
+
+union OverlapU {
+    struct A {
+        int* p;
+    } a;
+    struct B {
+        int* p;
+        int x;
+    } b;
+};
+
+union FlatOverlapU {
+    int* p;
+    int* q;
+};
+
+int bad_union_overlap_nested_ptr_write(OverlapU u) {
+    if (!u.a.p) return 0;
+    u.b.p = nullptr;
+    return *u.a.p;  // expected-warning {{[null] dereference of pointer 'u.a.p' that may be null on at least one path}}
+}
+
+int bad_union_overlap_flat_ptr_write(FlatOverlapU u) {
+    if (!u.p) return 0;
+    u.q = nullptr;
+    return *u.p;  // expected-warning {{[null] dereference of pointer 'u.p' that may be null on at least one path}}
+}
+
+int bad_union_overlap_whole_struct_write(OverlapU u) {
+    if (!u.a.p) return 0;
+    u.b = OverlapU::B{nullptr, 0};
+    return *u.a.p;  // expected-warning {{[null] dereference of pointer 'u.a.p' that may be null on at least one path}}
+}
+
+int bad_union_overlap_alias_write(OverlapU u) {
+    OverlapU* alias = &u;
+    if (!u.a.p) return 0;
+    alias->b.p = nullptr;
+    return *u.a.p;  // expected-warning {{[null] dereference of pointer 'u.a.p' that may be null on at least one path}}
+}
+
+OverlapU* pick_union(OverlapU*);
+
+int bad_union_overlap_int_write(OverlapU u) {
+    if (!u.a.p) return 0;
+    u.b.x = 1;
+    return *u.a.p;  // expected-warning {{[null] dereference of pointer 'u.a.p' that may be null on at least one path}}
+}
+
+int bad_union_overlap_opaque_alias_int_write(OverlapU u) {
+    OverlapU* alias = pick_union(&u);
+    if (!alias || !u.a.p) return 0;
+    alias->b.x = 1;
+    return *u.a.p;  // expected-warning {{[null] dereference of pointer 'u.a.p' that may be null on at least one path}}
+}
+
+struct StructWithUnion {
+    OverlapU u;
+    int* other_p;
+};
+
+int ok_union_write_preserves_sibling_struct_field(StructWithUnion s) {
+    if (!s.other_p || !s.u.a.p) return 0;
+    s.u.b.p = nullptr;
+    return *s.other_p;
+}
+
+int ok_union_same_member_assign_keeps_nonnull(OverlapU u) {
+    int x = 1;
+    u.a.p = &x;
+    return *u.a.p;
+}
+
+int ok_unique_move_ctor_transfers_nonnull() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::move(p);
+    return *q;
+}
+
+int ok_unique_move_init_nonnull_var() {
+    auto p = std::make_unique<int>(1);
+    std::unique_ptr<int> q SAFECPP_NONNULL = std::move(p);
+    return *q;
+}
+
+int bad_unique_move_ctor_still_invalidates_src() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::move(p);
+    return *q + *p;  // expected-warning {{[null] smart pointer dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_unique_move_ctor_null_src() {
+    std::unique_ptr<int> p;
+    auto q = std::move(p);
+    return *q;  // expected-warning {{[null] definite null pointer smart pointer dereference of 'q'}}
+}
+
+int bad_unique_move_ctor_unchecked_src(int* raw) {
+    std::unique_ptr<int> p(raw);
+    auto q = std::move(p);
+    return *q;  // expected-warning {{[null] smart pointer dereference of unchecked pointer 'q'}}
+}
+
+int ok_shared_move_ctor_transfers_nonnull() {
+    auto p = std::make_shared<int>(1);
+    auto q = std::move(p);
+    return *q;
+}
+
+int ok_unique_move_assign_transfers_nonnull() {
+    auto p = std::make_unique<int>(1);
+    std::unique_ptr<int> q;
+    q = std::move(p);
+    return *q;
+}
+
+int bad_unique_move_assign_invalidates_src() {
+    auto p = std::make_unique<int>(1);
+    std::unique_ptr<int> q;
+    q = std::move(p);
+    return *q + *p;  // expected-warning {{[null] smart pointer dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_unique_self_move_assign() {
+    auto p = std::make_unique<int>(1);
+    p = std::move(p);
+    return *p;  // expected-warning {{[null] smart pointer dereference of pointer 'p' that may be null on at least one path}}
+}
+
+void take_nonnull_uptr(std::unique_ptr<int> p SAFECPP_NONNULL);
+
+void ok_and_bad_pass_moved_unique_to_nonnull() {
+    auto p = std::make_unique<int>(1);
+    take_nonnull_uptr(std::move(p));
+    std::unique_ptr<int> null_p;
+    take_nonnull_uptr(std::move(null_p));  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'take_nonnull_uptr' of pointer expression}}
+}

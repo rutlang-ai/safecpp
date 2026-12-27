@@ -2072,3 +2072,128 @@ int bad_obj_deref_ref_after_rebind_invalidates_obj(AliasSlot s) {
     r.p = nullptr;
     return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
 }
+
+// --- 23. Regression tests for parameter aliasing and global/static pointer proofs ---
+
+int bad_param_ref_pair_alias(AliasSlot& a, AliasSlot& b) {
+    if (!a.p) return 0;
+    b.p = nullptr;
+    return *a.p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+int bad_param_const_and_mut_ref_alias(const AliasSlot& a, AliasSlot& b) {
+    if (!a.p) return 0;
+    b.p = nullptr;
+    return *a.p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+int bad_param_ptr_pair_alias(AliasSlot* a, AliasSlot* b) {
+    if (!a || !b || !a->p) return 0;
+    b->p = nullptr;
+    return *a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+struct ParamAliasThis {
+    int* p;
+    int bad_other_aliases_this(ParamAliasThis& other) {
+        if (!p) return 0;
+        other.p = nullptr;
+        return *p;  // expected-warning {{[null] dereference of pointer 'this.p' that may be null on at least one path}}
+    }
+};
+
+int bad_param_ptr_ref_pair_alias(int*& a, int*& b) {
+    if (!a) return 0;
+    b = nullptr;
+    return *a;  // expected-warning {{[null] dereference of pointer 'a' that may be null on at least one path}}
+}
+
+struct OuterParamAlias {
+    AliasSlot inner;
+};
+
+int bad_param_subobject_alias(OuterParamAlias& o, AliasSlot& s) {
+    if (!o.inner.p) return 0;
+    s.p = nullptr;
+    return *o.inner.p;  // expected-warning {{[null] dereference of pointer 'o.inner.p' that may be null on at least one path}}
+}
+
+int ok_by_value_params_do_not_alias(AliasSlot a, AliasSlot b) {
+    if (!a.p) return 0;
+    b.p = nullptr;
+    return *a.p;
+}
+
+extern int* g_ext_ptr;
+extern AliasSlot g_ext_slot;
+extern int* g_ext_nn SAFECPP_NONNULL;
+
+struct StaticPtrHolder {
+    static int* sp;
+};
+
+int ok_global_ptr_guarded() {
+    if (!g_ext_ptr) return 0;
+    return *g_ext_ptr;
+}
+
+int bad_global_ptr_unguarded() {
+    return *g_ext_ptr;  // expected-warning {{[null] dereference of unchecked pointer 'g_ext_ptr' (not proven non-null on all paths; add null check, SAFECPP_NONNULL, or safecpp::non_null)}}
+}
+
+int bad_global_ptr_invalidated_by_call() {
+    if (!g_ext_ptr) return 0;
+    clear_saved();
+    return *g_ext_ptr;  // expected-warning {{[null] dereference of pointer 'g_ext_ptr' that may be null on at least one path}}
+}
+
+int ok_global_ptr_assigned_addr() {
+    int x = 1;
+    g_ext_ptr = &x;
+    return *g_ext_ptr;
+}
+
+int bad_global_ptr_assigned_null() {
+    g_ext_ptr = nullptr;
+    return *g_ext_ptr;  // expected-warning {{[null] definite null pointer dereference of 'g_ext_ptr'}}
+}
+
+int ok_static_member_ptr_guarded() {
+    if (!StaticPtrHolder::sp) return 0;
+    return *StaticPtrHolder::sp;
+}
+
+int bad_static_member_ptr_invalidated_by_call() {
+    if (!StaticPtrHolder::sp) return 0;
+    clear_saved();
+    return *StaticPtrHolder::sp;  // expected-warning {{[null] dereference of pointer 'sp' that may be null on at least one path}}
+}
+
+int ok_global_struct_guarded() {
+    if (!g_ext_slot.p) return 0;
+    return *g_ext_slot.p;
+}
+
+int bad_global_struct_invalidated_by_call() {
+    if (!g_ext_slot.p) return 0;
+    clear_saved();
+    return *g_ext_slot.p;  // expected-warning {{[null] dereference of pointer 'g_ext_slot.p' that may be null on at least one path}}
+}
+
+int bad_global_struct_invalidated_by_param_ref(AliasSlot& sr) {
+    if (!g_ext_slot.p) return 0;
+    sr.p = nullptr;
+    return *g_ext_slot.p;  // expected-warning {{[null] dereference of pointer 'g_ext_slot.p' that may be null on at least one path}}
+}
+
+int bad_global_ptr_invalidated_by_indirect_write(int** pp) {
+    if (!g_ext_ptr || !pp) return 0;
+    *pp = nullptr;
+    return *g_ext_ptr;  // expected-warning {{[null] dereference of pointer 'g_ext_ptr' that may be null on at least one path}}
+}
+
+int ok_global_nonnull_before_and_after_call() {
+    int a = *g_ext_nn;
+    clear_saved();
+    return a + *g_ext_nn;
+}

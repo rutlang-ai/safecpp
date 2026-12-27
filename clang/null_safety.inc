@@ -104,6 +104,26 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         }
     };
 
+    struct NonNullContractKey {
+        PointerKey key;
+        // True when one or more array dimensions were traversed (e.g., `this.a.p` for `I a[N];`).
+        bool is_array_elem = false;
+        // True when `is_array_elem` and every traversed array dimension has constant size 1.
+        bool is_unit_array = false;
+
+        bool operator<(const NonNullContractKey& o) const {
+            if (key < o.key) return true;
+            if (o.key < key) return false;
+            if (is_array_elem != o.is_array_elem) return is_array_elem < o.is_array_elem;
+            return is_unit_array < o.is_unit_array;
+        }
+
+        bool operator==(const NonNullContractKey& o) const {
+            return key == o.key && is_array_elem == o.is_array_elem &&
+                   is_unit_array == o.is_unit_array;
+        }
+    };
+
     enum class NullStatus {
         ProvenNonNull,
         ProvenNull,
@@ -186,6 +206,12 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         std::map<const Expr*, ReceiverTargetSnapshot> pre_receiver_targets;
         // Pre-argument alias/pointee target snapshots (e.g. `Clear c{a, (a = &t, 0)}`).
         std::map<const Expr*, ArgAliasSnapshot> pre_arg_targets;
+        // Persistent SAFECPP_NONNULL contracts invalidated by mutable escapes or array writes.
+        std::set<NonNullContractKey> dirty_nonnull_contracts;
+        // Persistent (especially array-element) SAFECPP_NONNULL contracts aliased by ref/ptr-slot
+        // local variables.
+        std::map<const VarDecl*, std::set<NonNullContractKey>> ref_nonnull_contracts;
+        std::map<const VarDecl*, std::set<NonNullContractKey>> ptr_slot_nonnull_contracts;
 
         bool operator==(const FlowState& o) const {
             return proven_nonnull == o.proven_nonnull && proven_null == o.proven_null &&
@@ -203,7 +229,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                    lambda_ptr_captures == o.lambda_ptr_captures &&
                    pre_expr_status == o.pre_expr_status &&
                    pre_receiver_targets == o.pre_receiver_targets &&
-                   pre_arg_targets == o.pre_arg_targets;
+                   pre_arg_targets == o.pre_arg_targets &&
+                   dirty_nonnull_contracts == o.dirty_nonnull_contracts &&
+                   ref_nonnull_contracts == o.ref_nonnull_contracts &&
+                   ptr_slot_nonnull_contracts == o.ptr_slot_nonnull_contracts;
         }
     };
 
@@ -1278,6 +1307,21 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             if (kv.second.slot_has_unknown && !target.slot_has_unknown) {
                 target.slot_has_unknown = true;
                 changed = true;
+            }
+        }
+        for (const auto& dk : incoming.dirty_nonnull_contracts) {
+            if (dst.dirty_nonnull_contracts.insert(dk).second) changed = true;
+        }
+        for (const auto& kv : incoming.ref_nonnull_contracts) {
+            auto& target = dst.ref_nonnull_contracts[kv.first];
+            for (const auto& ck : kv.second) {
+                if (target.insert(ck).second) changed = true;
+            }
+        }
+        for (const auto& kv : incoming.ptr_slot_nonnull_contracts) {
+            auto& target = dst.ptr_slot_nonnull_contracts[kv.first];
+            for (const auto& ck : kv.second) {
+                if (target.insert(ck).second) changed = true;
             }
         }
         return changed;
@@ -2532,6 +2576,39 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         }
     }
 
+    static bool is_persistent_nonnull_key(const PointerKey& k) {
+        if (k.fields.empty()) {
+            return k.root && k.root->hasGlobalStorage() &&
+                   is_trackable_ptr_type(k.root->getType()) &&
+                   is_decl_annotated_nonnull(k.root, k.root->getType());
+        }
+        const FieldDecl* fd = k.fields.back();
+        return fd && is_trackable_ptr_type(fd->getType()) &&
+               is_decl_annotated_nonnull(fd, fd->getType());
+    }
+
+    static void clean_dirty_nonnull_contract(FlowState& state, const PointerKey& key) {
+        for (auto it = state.dirty_nonnull_contracts.begin();
+             it != state.dirty_nonnull_contracts.end();) {
+            if (!it->is_array_elem && it->key == key) {
+                it = state.dirty_nonnull_contracts.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    bool is_unit_array_type(QualType qt) const {
+        bool saw_array = false;
+        while (const ArrayType* at = context.getAsArrayType(qt)) {
+            saw_array = true;
+            const auto* cat = dyn_cast<ConstantArrayType>(at);
+            if (!cat || cat->getSize().getLimitedValue() != 1) return false;
+            qt = at->getElementType();
+        }
+        return saw_array;
+    }
+
     static void set_key_status(FlowState& state, const PointerKey& key, NullStatus st) {
         if (st == NullStatus::ProvenNull || st == NullStatus::MayBeNull) {
             for (const PointerKey& pn : state.proven_nonnull) {
@@ -2545,6 +2622,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         switch (st) {
             case NullStatus::ProvenNonNull:
                 state.proven_nonnull.insert(key);
+                clean_dirty_nonnull_contract(state, key);
                 break;
             case NullStatus::ProvenNull:
                 state.proven_null.insert(key);
@@ -2555,6 +2633,326 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 break;
             case NullStatus::Unchecked:
                 break;
+        }
+    }
+
+    bool extract_array_nonnull_contract_key(const Expr* expr,
+                                            const FlowState& state,
+                                            NonNullContractKey& out,
+                                            bool& all_zero_idx) const {
+        struct Step {
+            const FieldDecl* field = nullptr;
+            llvm::SmallVector<const CXXRecordDecl*, 2> base_path;
+        };
+        llvm::SmallVector<Step, 4> steps;
+        llvm::SmallVector<const CXXRecordDecl*, 2> pending_d2b;
+        bool saw_array = false;
+        bool all_unit_array = true;
+        bool cur_all_zero = true;
+        bool base_is_var = false;
+        const VarDecl* root_vd = nullptr;
+        const Expr* cur = expr;
+        unsigned depth = 0;
+        while (cur && depth < 32) {
+            ++depth;
+            if (const auto* pe = dyn_cast<ParenExpr>(cur)) {
+                cur = pe->getSubExpr();
+                continue;
+            }
+            if (const auto* ewc = dyn_cast<ExprWithCleanups>(cur)) {
+                cur = ewc->getSubExpr();
+                continue;
+            }
+            if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(cur)) {
+                cur = mte->getSubExpr();
+                continue;
+            }
+            if (const auto* ce = dyn_cast<CastExpr>(cur)) {
+                const CastKind ck = ce->getCastKind();
+                if (ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase) {
+                    if (!ce->path_empty()) {
+                        for (auto it = ce->path_end(); it != ce->path_begin();) {
+                            --it;
+                            if (*it) {
+                                if (const auto* brd = (*it)->getType()->getAsCXXRecordDecl()) {
+                                    pending_d2b.push_back(brd->getCanonicalDecl());
+                                }
+                            }
+                        }
+                    } else if (const auto* brd =
+                                   ce->getType().getNonReferenceType()->getAsCXXRecordDecl()) {
+                        pending_d2b.push_back(brd->getCanonicalDecl());
+                    }
+                    cur = ce->getSubExpr();
+                    continue;
+                }
+                if (ck == CK_NoOp || ck == CK_LValueToRValue || ck == CK_ArrayToPointerDecay ||
+                    ck == CK_BaseToDerived || ck == CK_LValueBitCast) {
+                    cur = ce->getSubExpr();
+                    continue;
+                }
+                return false;
+            }
+            if (const auto* ase = dyn_cast<ArraySubscriptExpr>(cur)) {
+                const Expr* base = ase->getBase();
+                if (!base) return false;
+                if (!is_literal_zero_index(ase->getIdx())) cur_all_zero = false;
+                const Expr* raw_base = base->IgnoreParenImpCasts();
+                if (!raw_base) return false;
+                const QualType base_ty = raw_base->getType().getNonReferenceType();
+                if (const ArrayType* at = context.getAsArrayType(base_ty)) {
+                    saw_array = true;
+                    const auto* cat = dyn_cast<ConstantArrayType>(at);
+                    if (!cat || cat->getSize().getLimitedValue() != 1) all_unit_array = false;
+                    cur = raw_base;
+                    continue;
+                }
+                return false;
+            }
+            if (const auto* me = dyn_cast<MemberExpr>(cur)) {
+                if (!pending_d2b.empty() && !steps.empty()) {
+                    steps.back().base_path.assign(pending_d2b.rbegin(), pending_d2b.rend());
+                    pending_d2b.clear();
+                }
+                const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
+                if (!fd) return false;
+                Step st;
+                st.field = fd;
+                steps.push_back(std::move(st));
+                if (me->isArrow()) {
+                    const Expr* base = strip_lvalue_wrappers(me->getBase());
+                    if (const auto* op = dyn_cast_or_null<CXXOperatorCallExpr>(base);
+                        op && op->getOperator() == OO_Arrow && op->getNumArgs() == 1) {
+                        cur = op->getArg(0);
+                        continue;
+                    }
+                }
+                cur = me->getBase();
+                continue;
+            }
+            if (const auto* dre = dyn_cast<DeclRefExpr>(cur)) {
+                if (const auto* bd = dyn_cast<BindingDecl>(dre->getDecl());
+                    bd && bd->getBinding()) {
+                    cur = bd->getBinding();
+                    continue;
+                }
+                if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                    root_vd = vd;
+                    base_is_var = true;
+                    break;
+                }
+                return false;
+            }
+            if (isa<CXXThisExpr>(cur)) {
+                root_vd = nullptr;
+                base_is_var = true;
+                break;
+            }
+            return false;
+        }
+        if (!base_is_var || !saw_array) return false;
+        if (!pending_d2b.empty() && !steps.empty()) {
+            steps.back().base_path.assign(pending_d2b.rbegin(), pending_d2b.rend());
+            pending_d2b.clear();
+        }
+        PointerKey pk;
+        pk.root = root_vd;
+        if (root_vd) {
+            if (auto rit = state.ref_aliases.find(root_vd); rit != state.ref_aliases.end()) {
+                pk = rit->second;
+            }
+        }
+        if (steps.empty()) {
+            if (!pk.root || !pk.fields.empty() || !pk.root->hasGlobalStorage()) return false;
+            const QualType et = unwrap_nonzero_array_type(pk.root->getType());
+            if (et.isNull() || !is_trackable_ptr_type(et) ||
+                !is_decl_annotated_nonnull(pk.root, pk.root->getType())) {
+                return false;
+            }
+        } else {
+            const CXXRecordDecl* cur_rec = nullptr;
+            if (!pk.fields.empty() && pk.fields.back()) {
+                QualType rt = pk.fields.back()->getType().getNonReferenceType();
+                const QualType pt = extract_pointee_type(rt);
+                if (!pt.isNull()) rt = pt;
+                cur_rec = rt->getAsCXXRecordDecl();
+            } else if (pk.root) {
+                QualType rt = pk.root->getType().getNonReferenceType();
+                const QualType pt = extract_pointee_type(rt);
+                if (!pt.isNull()) rt = pt;
+                cur_rec = rt->getAsCXXRecordDecl();
+            } else {
+                cur_rec = current_this_rec;
+            }
+            for (auto it = steps.rbegin(); it != steps.rend(); ++it) {
+                const unsigned fidx = static_cast<unsigned>(pk.fields.size());
+                const FieldDecl* fd = it->field;
+                if (cur_rec && fd) {
+                    const auto* target_rec = dyn_cast<CXXRecordDecl>(fd->getParent());
+                    if (target_rec &&
+                        target_rec->getCanonicalDecl() != cur_rec->getCanonicalDecl() &&
+                        !it->base_path.empty() &&
+                        has_ambiguous_base(cur_rec, it->base_path.back())) {
+                        for (const CXXRecordDecl* brd : it->base_path) {
+                            pk.base_steps.push_back({fidx, brd});
+                        }
+                    }
+                }
+                pk.fields.push_back(fd);
+                if (fd) {
+                    QualType ft = unwrap_nonzero_array_type(fd->getType().getNonReferenceType());
+                    if (!ft.isNull()) {
+                        const QualType pt = extract_pointee_type(ft);
+                        if (!pt.isNull()) ft = pt;
+                        cur_rec = ft->getAsCXXRecordDecl();
+                    } else {
+                        cur_rec = nullptr;
+                    }
+                }
+            }
+            const FieldDecl* leaf = pk.fields.back();
+            if (!leaf) return false;
+            const QualType et = unwrap_nonzero_array_type(leaf->getType());
+            if (et.isNull() || !is_trackable_ptr_type(et) ||
+                !is_decl_annotated_nonnull(leaf, leaf->getType())) {
+                return false;
+            }
+        }
+        out.key = std::move(pk);
+        out.is_array_elem = true;
+        out.is_unit_array = all_unit_array;
+        all_zero_idx = cur_all_zero;
+        return true;
+    }
+
+    void collect_nonnull_contract_keys(const Expr* expr,
+                                       const FlowState& state,
+                                       std::set<NonNullContractKey>& out,
+                                       unsigned depth = 0) const {
+        if (!expr || depth >= 16) return;
+        const Expr* e = unwrap_rvalue_ref_expr(expr);
+        if (!e) return;
+        if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+            collect_nonnull_contract_keys(co->getTrueExpr(), state, out, depth + 1);
+            collect_nonnull_contract_keys(co->getFalseExpr(), state, out, depth + 1);
+            return;
+        }
+        if (const auto* bco = dyn_cast<BinaryConditionalOperator>(e)) {
+            collect_nonnull_contract_keys(bco->getCommon(), state, out, depth + 1);
+            collect_nonnull_contract_keys(bco->getFalseExpr(), state, out, depth + 1);
+            return;
+        }
+        if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+            if (const auto* bd = dyn_cast<BindingDecl>(dre->getDecl()); bd && bd->getBinding()) {
+                collect_nonnull_contract_keys(bd->getBinding(), state, out, depth + 1);
+                return;
+            }
+            if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                if (auto cit = state.ref_nonnull_contracts.find(vd);
+                    cit != state.ref_nonnull_contracts.end()) {
+                    out.insert(cit->second.begin(), cit->second.end());
+                }
+            }
+        }
+        const Expr* slot_sub = nullptr;
+        if (const auto* uo = dyn_cast<UnaryOperator>(e);
+            uo && uo->getOpcode() == UO_Deref && is_trackable_ptr_type(uo->getType())) {
+            slot_sub = uo->getSubExpr();
+        } else {
+            const Expr* sub_base = nullptr;
+            const Expr* sub_idx = nullptr;
+            if (extract_ptr_subscript(e, sub_base, sub_idx) && is_trackable_ptr_type(e->getType())) {
+                slot_sub = sub_base;
+            }
+        }
+        if (slot_sub) {
+            PointerKey pp_key;
+            if (extract_pointer_key_raw(slot_sub, state, pp_key) && pp_key.root &&
+                pp_key.fields.empty()) {
+                if (auto cit = state.ptr_slot_nonnull_contracts.find(pp_key.root);
+                    cit != state.ptr_slot_nonnull_contracts.end()) {
+                    out.insert(cit->second.begin(), cit->second.end());
+                }
+                if (auto sit = state.ptr_slot_aliases.find(pp_key.root);
+                    sit != state.ptr_slot_aliases.end()) {
+                    for (const PointerKey& t : sit->second) {
+                        if (is_persistent_nonnull_key(t)) out.insert({t, false, false});
+                    }
+                }
+            }
+        }
+        NonNullContractKey ack;
+        bool dummy_zero = false;
+        if (extract_array_nonnull_contract_key(e, state, ack, dummy_zero)) {
+            out.insert(ack);
+            return;
+        }
+        std::set<PointerKey> targets;
+        bool has_unknown = false;
+        collect_ref_target_keys(e, state, targets, has_unknown);
+        (void)has_unknown;
+        for (const PointerKey& tk : targets) {
+            if (is_persistent_nonnull_key(tk)) {
+                out.insert({tk, false, false});
+            }
+        }
+    }
+
+    static std::string describe_nonnull_contract(const NonNullContractKey& ck,
+                                                 std::string& kind_out) {
+        if (ck.key.fields.empty()) {
+            kind_out = "variable";
+            return ck.key.root ? ck.key.root->getNameAsString() : "variable";
+        }
+        kind_out = "field";
+        return ck.key.describe();
+    }
+
+    void check_nonnull_addr_leak(const Expr* rhs,
+                                 QualType lhs_ptr_ty,
+                                 SourceRange range,
+                                 const FlowState& state) {
+        if (!rhs || lhs_ptr_ty.isNull() || !lhs_ptr_ty->isPointerType()) return;
+        const QualType pt = lhs_ptr_ty->getPointeeType();
+        if (pt.isConstQualified()) return;
+        if (!pt->isVoidType() && !pt->isPointerType() && !pt->isMemberPointerType()) return;
+        llvm::SmallVector<const Expr*, 4> branches;
+        collect_ptr_expr_branches(rhs, branches);
+        std::set<NonNullContractKey> leaked;
+        for (const Expr* b : branches) {
+            const Expr* stripped = strip_trivial_wrappers(b);
+            if (const auto* imp = dyn_cast_or_null<ImplicitCastExpr>(stripped);
+                imp && imp->getCastKind() == CK_BitCast) {
+                stripped = strip_trivial_wrappers(imp->getSubExpr());
+            }
+            if (!stripped) continue;
+            if (const auto* uo = dyn_cast<UnaryOperator>(stripped);
+                uo && uo->getOpcode() == UO_AddrOf) {
+                const Expr* target = uo->getSubExpr();
+                if (target && is_trackable_ptr_type(target->getType())) {
+                    collect_nonnull_contract_keys(target, state, leaked);
+                }
+                continue;
+            }
+            PointerKey pk;
+            if (extract_pointer_key_raw(stripped, state, pk) && pk.root && pk.fields.empty()) {
+                if (auto cit = state.ptr_slot_nonnull_contracts.find(pk.root);
+                    cit != state.ptr_slot_nonnull_contracts.end()) {
+                    leaked.insert(cit->second.begin(), cit->second.end());
+                }
+                if (auto sit = state.ptr_slot_aliases.find(pk.root);
+                    sit != state.ptr_slot_aliases.end()) {
+                    for (const PointerKey& t : sit->second) {
+                        if (is_persistent_nonnull_key(t)) leaked.insert({t, false, false});
+                    }
+                }
+            }
+        }
+        for (const NonNullContractKey& ck : leaked) {
+            std::string kind;
+            const std::string label = describe_nonnull_contract(ck, kind);
+            report(range, "escaping mutable address of SAFECPP_NONNULL " + kind + " '" + label +
+                              "'");
         }
     }
 
@@ -2879,7 +3277,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             // unless explicitly overwritten with null locally.
             if (key.root && key.fields.empty() && key.root->hasGlobalStorage() &&
                 is_decl_annotated_nonnull(key.root, key.root->getType()) &&
-                state.may_be_null.count(key) == 0) {
+                state.may_be_null.count(key) == 0 &&
+                state.dirty_nonnull_contracts.count({key, false, false}) == 0) {
                 return NullStatus::ProvenNonNull;
             }
             // Annotated member field (SAFECPP_NONNULL / _Nonnull) is trusted non-null unless
@@ -2887,7 +3286,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             if (!key.fields.empty() && key.fields.back()) {
                 const FieldDecl* leaf = key.fields.back();
                 if (is_decl_annotated_nonnull(leaf, leaf->getType()) &&
-                    state.may_be_null.count(key) == 0) {
+                    state.may_be_null.count(key) == 0 &&
+                    state.dirty_nonnull_contracts.count({key, false, false}) == 0) {
                     return NullStatus::ProvenNonNull;
                 }
                 if (is_decl_annotated_nullable(leaf, leaf->getType())) {
@@ -2906,6 +3306,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
 
         // Non-local variable / global / static field.
         const Expr* resolved_expr = strip_lvalue_wrappers(expr);
+        NonNullContractKey arr_ck;
+        bool arr_zero_idx = false;
+        if (extract_array_nonnull_contract_key(resolved_expr, state, arr_ck, arr_zero_idx)) {
+            if (state.dirty_nonnull_contracts.count(arr_ck) != 0) {
+                if (origin_out) *origin_out = arr_ck.key.describe();
+                return NullStatus::MayBeNull;
+            }
+        }
         if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(resolved_expr)) {
             const ValueDecl* vd = dre->getDecl();
             if (is_std_stream_global(vd)) return NullStatus::ProvenNonNull;
@@ -3138,6 +3546,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
             state.proven_nonnull.insert(key);
             state.proven_null.erase(key);
+            clean_dirty_nonnull_contract(state, key);
             // If `a->b` was evaluated to test non-nullness, every intermediate pointer prefix is
             // also non-null on this path.
             PointerKey prefix;
@@ -3987,8 +4396,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                     const PointerKey& recv_key = recv_targets[0].first;
                                     const bool is_arrow = recv_targets[0].second;
                                     const bool recv_clobbered = may_be_clobbered_by_call(recv_key);
-                                    set_key_status(state, recv_key,
-                                                   recv_clobbered ? NullStatus::MayBeNull : new_st);
+                                    const NullStatus eff_st =
+                                        recv_clobbered ? NullStatus::MayBeNull : new_st;
+                                    set_key_status(state, recv_key, eff_st);
+                                    if (eff_st != NullStatus::ProvenNonNull &&
+                                        is_persistent_nonnull_key(recv_key)) {
+                                        state.dirty_nonnull_contracts.insert(
+                                            {recv_key, false, false});
+                                    }
                                     invalidate_ptr_target(recv_key, is_arrow, &recv_key);
                                     if (has_reset_arg) {
                                         if (recv_clobbered) {
@@ -4035,6 +4450,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                     pre_move_ctor_status.erase(mc);
                                     pre_move_ctor_status[mc] = rel_st;
                                     set_key_status(state, recv_key, NullStatus::ProvenNull);
+                                    if (is_persistent_nonnull_key(recv_key)) {
+                                        state.dirty_nonnull_contracts.insert(
+                                            {recv_key, false, false});
+                                    }
                                     invalidate_ptr_target(recv_key, is_arrow, &recv_key);
                                     clear_ptr_aliases(recv_key);
                                 } else {
@@ -4095,9 +4514,17 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                 invalidate_all_escaped(state);
                                 for (const auto& rt : recv_targets) {
                                     invalidate_ptr_target(rt.first, rt.second, nullptr);
+                                    if (is_persistent_nonnull_key(rt.first)) {
+                                        state.dirty_nonnull_contracts.insert(
+                                            {rt.first, false, false});
+                                    }
                                 }
                                 for (const auto& ot : other_targets) {
                                     invalidate_ptr_target(ot.first, ot.second, nullptr);
+                                    if (is_persistent_nonnull_key(ot.first)) {
+                                        state.dirty_nonnull_contracts.insert(
+                                            {ot.first, false, false});
+                                    }
                                 }
                                 auto apply_saved = [&](const PointerKey& k,
                                                        const SavedAliasInfo& info,
@@ -4334,6 +4761,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
             if (is_trackable_ptr_type(ty)) {
                 if (also_escape) record_escape_key_and_aliases(ck, false);
+                if (is_persistent_nonnull_key(ck)) {
+                    state.dirty_nonnull_contracts.insert({ck, false, false});
+                }
                 invalidate_key_and_aliases(state, ck, nullptr, /*allow_escaped_fallback=*/false);
             } else if (ty->isRecordType()) {
                 if (also_escape) record_escape_obj_and_aliases(ck, false);
@@ -4862,6 +5292,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             mfn->getName() == "move" && move_call->getNumArgs() == 1) {
                             const Expr* moved = move_call->getArg(0);
                             if (is_smart_ptr_type(moved->getType())) {
+                                owner.collect_nonnull_contract_keys(
+                                    moved, state, state.dirty_nonnull_contracts);
                                 std::set<PointerKey> mkeys;
                                 bool m_unknown = false;
                                 collect_ref_target_keys(moved, state, mkeys, m_unknown);
@@ -4902,6 +5334,11 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         const bool is_rec_ref =
                             nonref_param->isRecordType() || ref_arg->getType()->isRecordType();
                         const bool allow_esc = has_arrow_or_deref(ref_arg);
+                        if (!is_const_ref && is_ptr_ref) {
+                            std::set<NonNullContractKey> ckeys;
+                            owner.collect_nonnull_contract_keys(ref_arg, state, ckeys);
+                            state.dirty_nonnull_contracts.insert(ckeys.begin(), ckeys.end());
+                        }
                         for (const auto& ak : targets) {
                             const bool ak_is_rec = is_pure_record_key(ak);
                             if (!is_const_ref) {
@@ -5039,6 +5476,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             bool has_unknown = false;
                             collect_ref_target_keys(target, state, targets, has_unknown);
                             const bool allow_esc = has_arrow_or_deref(target);
+                            if (!is_const_pointee && is_trackable_ptr_type(target->getType())) {
+                                owner.collect_nonnull_contract_keys(
+                                    target, state, state.dirty_nonnull_contracts);
+                            }
                             for (const auto& tk : targets) {
                                 if (!is_const_pointee) {
                                     if (is_trackable_ptr_type(target->getType())) {
@@ -5099,6 +5540,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                 if (is_ptr_slot) {
                                     for (const auto& sk : sit->second.slot_targets) {
                                         record_escape_key_and_aliases(sk, true);
+                                        if (is_persistent_nonnull_key(sk)) {
+                                            state.dirty_nonnull_contracts.insert(
+                                                {sk, false, false});
+                                        }
                                         invalidate_key_and_aliases(state, sk, nullptr, true);
                                     }
                                     if (sit->second.slot_has_unknown) {
@@ -5139,9 +5584,18 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                                                    /*mutable_only=*/false);
                                 // If `pp` is a pointer-to-pointer variable, callee may write `*pp`.
                                 if (ak.root && ak.fields.empty()) {
+                                    if (auto cit = state.ptr_slot_nonnull_contracts.find(ak.root);
+                                        cit != state.ptr_slot_nonnull_contracts.end()) {
+                                        state.dirty_nonnull_contracts.insert(cit->second.begin(),
+                                                                             cit->second.end());
+                                    }
                                     auto sit = state.ptr_slot_aliases.find(ak.root);
                                     if (sit != state.ptr_slot_aliases.end()) {
                                         for (const auto& aliased : sit->second) {
+                                            if (is_persistent_nonnull_key(aliased)) {
+                                                state.dirty_nonnull_contracts.insert(
+                                                    {aliased, false, false});
+                                            }
                                             invalidate_key_and_descendants(state, aliased, true);
                                         }
                                     }
@@ -5650,6 +6104,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     const Expr* ref_init = vd->getType()->isRValueReferenceType()
                                                ? unwrap_rvalue_ref_expr(init)
                                                : init;
+                    if (!vd->getType().getNonReferenceType().isConstQualified() &&
+                        is_trackable_ptr_type(vd->getType())) {
+                        std::set<NonNullContractKey> ckeys;
+                        owner.collect_nonnull_contract_keys(ref_init, state, ckeys);
+                        if (!ckeys.empty()) {
+                            state.ref_nonnull_contracts[vd].insert(ckeys.begin(), ckeys.end());
+                        }
+                    }
                     std::set<PointerKey> targets;
                     bool has_unknown = false;
                     collect_ref_target_keys(ref_init, state, targets, has_unknown);
@@ -5699,6 +6161,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     }
                     if (const auto* uo = dyn_cast_or_null<UnaryOperator>(stripped);
                         uo && uo->getOpcode() == UO_AddrOf) {
+                        if (is_trackable_ptr_type(uo->getSubExpr()->getType())) {
+                            std::set<NonNullContractKey> ckeys;
+                            owner.collect_nonnull_contract_keys(uo->getSubExpr(), state, ckeys);
+                            if (!ckeys.empty()) {
+                                state.ptr_slot_nonnull_contracts[vd].insert(ckeys.begin(),
+                                                                            ckeys.end());
+                            }
+                        }
                         PointerKey target;
                         if (extract_pointer_key_raw(uo->getSubExpr(), state, target)) {
                             const QualType t_ty = uo->getSubExpr()->getType();
@@ -5731,6 +6201,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     const Expr* stripped = strip_trivial_wrappers(init);
                     if (const auto* uo = dyn_cast_or_null<UnaryOperator>(stripped);
                         uo && uo->getOpcode() == UO_AddrOf) {
+                        if (is_trackable_ptr_type(uo->getSubExpr()->getType())) {
+                            std::set<NonNullContractKey> ckeys;
+                            owner.collect_nonnull_contract_keys(uo->getSubExpr(), state, ckeys);
+                            if (!ckeys.empty()) {
+                                state.ptr_slot_nonnull_contracts[vd].insert(ckeys.begin(),
+                                                                            ckeys.end());
+                            }
+                        }
                         PointerKey target;
                         if (extract_pointer_key_raw(uo->getSubExpr(), state, target)) {
                             state.ptr_slot_aliases[vd].insert(target);
@@ -5775,6 +6253,11 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         PointerKey rhs_key;
                         if (extract_pointer_key_raw(init, state, rhs_key) && rhs_key.root &&
                             rhs_key.fields.empty()) {
+                            if (auto cit = state.ptr_slot_nonnull_contracts.find(rhs_key.root);
+                                cit != state.ptr_slot_nonnull_contracts.end()) {
+                                state.ptr_slot_nonnull_contracts[vd].insert(cit->second.begin(),
+                                                                            cit->second.end());
+                            }
                             auto sit = state.ptr_slot_aliases.find(rhs_key.root);
                             if (sit != state.ptr_slot_aliases.end()) {
                                 state.ptr_slot_aliases[vd].insert(sit->second.begin(),
@@ -5868,6 +6351,13 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             }
                         }
                     }
+                }
+
+                if (init && diagnose && vd->hasGlobalStorage() &&
+                    vd->isThisDeclarationADefinition() != VarDecl::DeclarationOnly &&
+                    vd->getType()->isPointerType()) {
+                    owner.check_nonnull_addr_leak(init, vd->getType(), init->getSourceRange(),
+                                                  state);
                 }
 
                 if (!is_trackable_ptr_type(vd->getType())) {
@@ -6142,8 +6632,37 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                             (state.unknown_ptr_slots.count(pp_key.root) != 0);
                         }
                     }
+                    std::set<NonNullContractKey> pp_ckeys;
+                    if (pp_key.root && pp_key.fields.empty()) {
+                        if (auto cit = state.ptr_slot_nonnull_contracts.find(pp_key.root);
+                            cit != state.ptr_slot_nonnull_contracts.end()) {
+                            pp_ckeys = cit->second;
+                        }
+                    }
                     bool checked_nn = false;
                     check_nonnull_targets(pp_targets, rhs, bo->getSourceRange(), checked_nn);
+                    if (diagnose && !checked_nn && !pp_ckeys.empty()) {
+                        const NonNullContractKey& ck = *pp_ckeys.begin();
+                        std::string kind;
+                        const std::string label = describe_nonnull_contract(ck, kind);
+                        owner.check_nonnull_expr(rhs, bo->getSourceRange(), state,
+                                                 "assignment to SAFECPP_NONNULL " + kind + " '" +
+                                                     label + "'",
+                                                 &pre_move_ctor_status);
+                        checked_nn = true;
+                    }
+                    if (rhs_st != NullStatus::ProvenNonNull && !pp_ckeys.empty()) {
+                        const bool in_ctor = enclosing_fn && isa<CXXConstructorDecl>(enclosing_fn);
+                        for (const auto& ck : pp_ckeys) {
+                            if (ck.is_array_elem || in_ctor) {
+                                state.dirty_nonnull_contracts.insert(ck);
+                            }
+                        }
+                    }
+                    if (diagnose) {
+                        owner.check_nonnull_addr_leak(rhs, lhs->getType(), bo->getSourceRange(),
+                                                      state);
+                    }
                     for (const auto& target : pp_targets) {
                         invalidate_key_and_aliases(state, target, nullptr,
                                                    /*allow_escaped_fallback=*/true);
@@ -6214,6 +6733,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         }
                         if (const auto* uo = dyn_cast_or_null<UnaryOperator>(rstrip);
                             uo && uo->getOpcode() == UO_AddrOf) {
+                            if (is_trackable_ptr_type(uo->getSubExpr()->getType())) {
+                                std::set<NonNullContractKey> ckeys;
+                                owner.collect_nonnull_contract_keys(uo->getSubExpr(), state, ckeys);
+                                if (!ckeys.empty()) {
+                                    state.ptr_slot_nonnull_contracts[vk.root].insert(ckeys.begin(),
+                                                                                     ckeys.end());
+                                }
+                            }
                             PointerKey tgt;
                             if (extract_pointer_key_raw(uo->getSubExpr(), state, tgt)) {
                                 const QualType t_ty = uo->getSubExpr()->getType();
@@ -6249,6 +6776,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         const Expr* rstrip = strip_trivial_wrappers(rhs);
                         if (const auto* uo = dyn_cast_or_null<UnaryOperator>(rstrip);
                             uo && uo->getOpcode() == UO_AddrOf) {
+                            if (is_trackable_ptr_type(uo->getSubExpr()->getType())) {
+                                std::set<NonNullContractKey> ckeys;
+                                owner.collect_nonnull_contract_keys(uo->getSubExpr(), state, ckeys);
+                                if (!ckeys.empty()) {
+                                    state.ptr_slot_nonnull_contracts[pp_key.root].insert(
+                                        ckeys.begin(), ckeys.end());
+                                }
+                            }
                             PointerKey tgt;
                             if (extract_pointer_key_raw(uo->getSubExpr(), state, tgt)) {
                                 state.ptr_slot_aliases[pp_key.root].insert(tgt);
@@ -6293,6 +6828,11 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             PointerKey rhs_key;
                             if (extract_pointer_key_raw(rhs, state, rhs_key) && rhs_key.root &&
                                 rhs_key.fields.empty()) {
+                                if (auto cit = state.ptr_slot_nonnull_contracts.find(rhs_key.root);
+                                    cit != state.ptr_slot_nonnull_contracts.end()) {
+                                    state.ptr_slot_nonnull_contracts[pp_key.root].insert(
+                                        cit->second.begin(), cit->second.end());
+                                }
                                 auto sit = state.ptr_slot_aliases.find(rhs_key.root);
                                 if (sit != state.ptr_slot_aliases.end()) {
                                     state.ptr_slot_aliases[pp_key.root].insert(sit->second.begin(),
@@ -6315,6 +6855,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         owner.classify_expr(rhs, state, nullptr, &pre_move_ctor_status);
                     // Writing to a SAFECPP_NONNULL field or variable (directly or through a
                     // reference alias / conditional / subscript lvalue) requires non-null rhs.
+                    std::set<NonNullContractKey> lhs_ckeys;
+                    owner.collect_nonnull_contract_keys(lhs, state, lhs_ckeys);
                     if (diagnose) {
                         bool checked_nn = false;
                         if (const auto* me = dyn_cast<MemberExpr>(lhs)) {
@@ -6343,10 +6885,42 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             check_nonnull_targets(resolved_targets, rhs, bo->getSourceRange(),
                                                   checked_nn);
                         }
+                        if (!checked_nn && !lhs_ckeys.empty()) {
+                            const NonNullContractKey& ck = *lhs_ckeys.begin();
+                            std::string kind;
+                            const std::string label = describe_nonnull_contract(ck, kind);
+                            owner.check_nonnull_expr(rhs, bo->getSourceRange(), state,
+                                                     "assignment to SAFECPP_NONNULL " + kind +
+                                                         " '" + label + "'",
+                                                     &pre_move_ctor_status);
+                            checked_nn = true;
+                        }
+                    }
+                    if (rhs_st != NullStatus::ProvenNonNull && !lhs_ckeys.empty()) {
+                        const bool in_ctor = enclosing_fn && isa<CXXConstructorDecl>(enclosing_fn);
+                        for (const auto& ck : lhs_ckeys) {
+                            if (ck.is_array_elem || in_ctor) {
+                                state.dirty_nonnull_contracts.insert(ck);
+                            }
+                        }
+                    } else if (rhs_st == NullStatus::ProvenNonNull) {
+                        NonNullContractKey ack;
+                        bool all_zero_idx = false;
+                        if (owner.extract_array_nonnull_contract_key(lhs, state, ack,
+                                                                     all_zero_idx) &&
+                            ack.is_unit_array && all_zero_idx) {
+                            state.dirty_nonnull_contracts.erase(ack);
+                        }
                     }
                     PointerKey lk;
                     if (extract_pointer_key_raw(lhs, state, lk)) {
-                        if (!lk.fields.empty() || (lk.root && lk.root->hasGlobalStorage())) {
+                        if (!lk.fields.empty() ||
+                            (lk.root && (lk.root->hasGlobalStorage() ||
+                                         lk.root->getType()->isReferenceType()))) {
+                            if (diagnose) {
+                                owner.check_nonnull_addr_leak(rhs, lhs->getType(),
+                                                              bo->getSourceRange(), state);
+                            }
                             record_ptr_rhs_escape(rhs, lhs->getType());
                         }
                         set_key_status(state, lk, rhs_st);
@@ -6471,6 +7045,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 const bool is_const = fty.getNonReferenceType().isConstQualified();
                 const bool allow_fb = has_arrow_or_deref(ref_elem);
                 const QualType elem_ty = ref_elem->getType();
+                if (!is_const && is_trackable_ptr_type(elem_ty)) {
+                    owner.collect_nonnull_contract_keys(ref_elem, state,
+                                                        state.dirty_nonnull_contracts);
+                }
                 for (const PointerKey& ek : targets) {
                     const bool ek_is_rec = is_pure_record_key(ek);
                     if (!is_const) {
@@ -6484,6 +7062,46 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     }
                 }
                 return;
+            }
+            if (fty->isPointerType() && !fty->getPointeeType().isConstQualified() &&
+                (fty->getPointeeType()->isVoidType() || fty->getPointeeType()->isPointerType() ||
+                 fty->getPointeeType()->isMemberPointerType())) {
+                llvm::SmallVector<const Expr*, 4> branches;
+                collect_ptr_expr_branches(elem, branches);
+                for (const Expr* b : branches) {
+                    const Expr* stripped = strip_trivial_wrappers(b);
+                    if (const auto* imp = dyn_cast_or_null<ImplicitCastExpr>(stripped);
+                        imp && imp->getCastKind() == CK_BitCast) {
+                        stripped = strip_trivial_wrappers(imp->getSubExpr());
+                    }
+                    if (!stripped) continue;
+                    if (const auto* uo = dyn_cast<UnaryOperator>(stripped);
+                        uo && uo->getOpcode() == UO_AddrOf) {
+                        if (uo->getSubExpr() &&
+                            is_trackable_ptr_type(uo->getSubExpr()->getType())) {
+                            owner.collect_nonnull_contract_keys(
+                                uo->getSubExpr(), state, state.dirty_nonnull_contracts);
+                        }
+                        continue;
+                    }
+                    PointerKey pk;
+                    if (extract_pointer_key_raw(stripped, state, pk) && pk.root &&
+                        pk.fields.empty()) {
+                        if (auto cit = state.ptr_slot_nonnull_contracts.find(pk.root);
+                            cit != state.ptr_slot_nonnull_contracts.end()) {
+                            state.dirty_nonnull_contracts.insert(cit->second.begin(),
+                                                                 cit->second.end());
+                        }
+                        if (auto sit = state.ptr_slot_aliases.find(pk.root);
+                            sit != state.ptr_slot_aliases.end()) {
+                            for (const PointerKey& t : sit->second) {
+                                if (is_persistent_nonnull_key(t)) {
+                                    state.dirty_nonnull_contracts.insert({t, false, false});
+                                }
+                            }
+                        }
+                    }
+                }
             }
             record_ptr_rhs_escape(elem, fty);
         }
@@ -6769,6 +7387,33 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 if (lhs && is_trackable_ptr_type(lhs->getType())) {
                     const NullStatus rhs_st =
                         owner.classify_expr(rhs, state, nullptr, &pre_move_ctor_status);
+                    std::set<NonNullContractKey> lhs_ckeys;
+                    owner.collect_nonnull_contract_keys(lhs, state, lhs_ckeys);
+                    if (diagnose && !lhs_ckeys.empty()) {
+                        const NonNullContractKey& ck = *lhs_ckeys.begin();
+                        std::string kind;
+                        const std::string label = describe_nonnull_contract(ck, kind);
+                        owner.check_nonnull_expr(rhs, op->getSourceRange(), state,
+                                                 "assignment to SAFECPP_NONNULL " + kind + " '" +
+                                                     label + "'",
+                                                 &pre_move_ctor_status);
+                    }
+                    if (rhs_st != NullStatus::ProvenNonNull && !lhs_ckeys.empty()) {
+                        const bool in_ctor = enclosing_fn && isa<CXXConstructorDecl>(enclosing_fn);
+                        for (const auto& ck : lhs_ckeys) {
+                            if (ck.is_array_elem || in_ctor) {
+                                state.dirty_nonnull_contracts.insert(ck);
+                            }
+                        }
+                    } else if (rhs_st == NullStatus::ProvenNonNull) {
+                        NonNullContractKey ack;
+                        bool all_zero_idx = false;
+                        if (owner.extract_array_nonnull_contract_key(lhs, state, ack,
+                                                                     all_zero_idx) &&
+                            ack.is_unit_array && all_zero_idx) {
+                            state.dirty_nonnull_contracts.erase(ack);
+                        }
+                    }
                     PointerKey lk;
                     if (extract_pointer_key_raw(lhs, state, lk)) {
                         set_key_status(state, lk, rhs_st);
@@ -7007,6 +7652,21 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                          "return from non-null function '" +
                                              enclosing_fn->getNameAsString() + "'",
                                          &pre_move_ctor_status);
+            }
+            owner.check_nonnull_addr_leak(val, enclosing_fn->getReturnType(),
+                                          ret->getSourceRange(), state);
+            const QualType rty = enclosing_fn->getReturnType();
+            if (rty->isReferenceType() && !rty.getNonReferenceType().isConstQualified() &&
+                is_trackable_ptr_type(rty.getNonReferenceType())) {
+                std::set<NonNullContractKey> leaked;
+                owner.collect_nonnull_contract_keys(val, state, leaked);
+                for (const NonNullContractKey& ck : leaked) {
+                    std::string kind;
+                    const std::string label = describe_nonnull_contract(ck, kind);
+                    owner.report(ret->getSourceRange(),
+                                 "escaping mutable reference to SAFECPP_NONNULL " + kind + " '" +
+                                     label + "'");
+                }
             }
             return true;
         }
@@ -7631,12 +8291,22 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             !ctor->getParent()->isUnion()) {
             checked_ctor = ctor;
             llvm::DenseSet<const FieldDecl*> init_fields;
+            llvm::DenseSet<const FieldDecl*> explicit_init_fields;
+            llvm::DenseSet<const CXXRecordDecl*> written_base_inits;
             if (!ctor->isDelegatingConstructor()) {
                 for (const CXXCtorInitializer* init : ctor->inits()) {
-                    if (init &&
-                        (init->isMemberInitializer() || init->isInClassMemberInitializer()) &&
+                    if (!init) continue;
+                    if ((init->isMemberInitializer() || init->isInClassMemberInitializer()) &&
                         init->getMember()) {
                         init_fields.insert(init->getMember());
+                        if (init->isWritten() || init->isInClassMemberInitializer()) {
+                            explicit_init_fields.insert(init->getMember());
+                        }
+                    } else if (init->isBaseInitializer() && init->isWritten() &&
+                               init->getBaseClass()) {
+                        if (const auto* brd = init->getBaseClass()->getAsCXXRecordDecl()) {
+                            written_base_inits.insert(brd->getCanonicalDecl());
+                        }
                     }
                 }
             }
@@ -7645,19 +8315,31 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 [&](const auto& self, const RecordDecl* rd, const CXXRecordDecl* outer_base_rec,
                     const llvm::SmallVectorImpl<const CXXRecordDecl*>& cur_base_path,
                     const PointerKey& prefix, unsigned depth, unsigned base_depth,
-                    bool in_base) -> void {
+                    bool in_base, bool in_array, bool all_unit_array,
+                    bool arr_omitted) -> void {
                 if (!rd || !rd->isCompleteDefinition() || rd->isUnion() || depth >= 4 ||
                     base_depth >= 8) {
                     return;
                 }
-                if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
+                const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd);
+                const bool cur_arr_omitted =
+                    (depth > 0 || in_base) && arr_omitted &&
+                    !(cxx_rd && cxx_rd->hasDefinition() &&
+                      cxx_rd->hasUserProvidedDefaultConstructor());
+                if (cxx_rd) {
                     for (const CXXBaseSpecifier& base : cxx_rd->bases()) {
                         if (const auto* brd = base.getType()->getAsCXXRecordDecl()) {
                             llvm::SmallVector<const CXXRecordDecl*, 4> next_path(
                                 cur_base_path.begin(), cur_base_path.end());
                             next_path.push_back(brd->getCanonicalDecl());
+                            const bool base_arr_omitted =
+                                (depth == 0 && !in_base)
+                                    ? (!ctor->isDelegatingConstructor() &&
+                                       written_base_inits.count(brd->getCanonicalDecl()) == 0)
+                                    : cur_arr_omitted;
                             self(self, brd, outer_base_rec, next_path, prefix, depth,
-                                 base_depth + 1, /*in_base=*/true);
+                                 base_depth + 1, /*in_base=*/true, in_array, all_unit_array,
+                                 base_arr_omitted);
                         }
                     }
                 }
@@ -7674,20 +8356,44 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             fk.base_steps.push_back({field_idx, brd});
                         }
                     }
-                    if (is_trackable_ptr_type(fty) && is_decl_annotated_nonnull(fd, fty)) {
-                        if (checked_set.insert(fk).second) {
-                            checked_nonnull_ctor_fields.push_back(fk);
+                    const QualType elem_ty = unwrap_nonzero_array_type(fty);
+                    const bool is_array_field = !elem_ty.isNull() && elem_ty != fty;
+                    if (elem_ty.isNull()) continue;
+                    const bool next_in_array = in_array || is_array_field;
+                    const bool next_unit =
+                        is_array_field
+                            ? (in_array ? (all_unit_array && is_unit_array_type(fty))
+                                        : is_unit_array_type(fty))
+                            : all_unit_array;
+                    const bool field_omitted =
+                        (depth == 0 && !in_base && !ctor->isDelegatingConstructor() &&
+                         init_fields.count(fd) == 0);
+                    const bool explicit_field_omitted =
+                        (depth == 0 && !in_base)
+                            ? (!ctor->isDelegatingConstructor() &&
+                               explicit_init_fields.count(fd) == 0)
+                            : (cur_arr_omitted && !fd->hasInClassInitializer());
+                    if (is_trackable_ptr_type(elem_ty) && is_decl_annotated_nonnull(fd, fty)) {
+                        if (next_in_array) {
+                            if (explicit_field_omitted && !fd->hasInClassInitializer()) {
+                                entry_state.dirty_nonnull_contracts.insert(
+                                    {fk, /*is_array_elem=*/true, next_unit});
+                            }
+                        } else {
+                            if (checked_set.insert(fk).second) {
+                                checked_nonnull_ctor_fields.push_back(fk);
+                            }
+                            if (field_omitted) {
+                                omitted_nonnull_ctor_fields.insert(fd);
+                                entry_state.may_be_null.insert(fk);
+                                entry_state.proven_nonnull.erase(fk);
+                            }
                         }
-                        if (depth == 0 && !in_base && !ctor->isDelegatingConstructor() &&
-                            init_fields.count(fd) == 0) {
-                            omitted_nonnull_ctor_fields.insert(fd);
-                            entry_state.may_be_null.insert(fk);
-                            entry_state.proven_nonnull.erase(fk);
-                        }
-                    } else if (const auto* sub_rd = fty->getAsRecordDecl()) {
+                    } else if (const auto* sub_rd = elem_ty->getAsRecordDecl()) {
                         llvm::SmallVector<const CXXRecordDecl*, 4> empty_path;
                         self(self, sub_rd, dyn_cast<CXXRecordDecl>(sub_rd), empty_path, fk,
-                             depth + 1, /*base_depth=*/0, /*in_base=*/in_base);
+                             depth + 1, /*base_depth=*/0, /*in_base=*/in_base, next_in_array,
+                             next_unit, explicit_field_omitted);
                     }
                 }
             };
@@ -7696,7 +8402,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             llvm::SmallVector<const CXXRecordDecl*, 4> empty_base_path;
             collect_ctor_nonnull_fields(collect_ctor_nonnull_fields, ctor->getParent(),
                                         ctor->getParent(), empty_base_path, this_prefix,
-                                        /*depth=*/0, /*base_depth=*/0, /*in_base=*/false);
+                                        /*depth=*/0, /*base_depth=*/0, /*in_base=*/false,
+                                        /*in_array=*/false, /*all_unit_array=*/false,
+                                        /*arr_omitted=*/false);
         }
 
         // 3. Build Clang CFG and run forward fixed-point dataflow with branch refinement.
@@ -8111,6 +8819,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
         };
 
+        bool any_dirty_contract_seen = !entry_state.dirty_nonnull_contracts.empty();
         unsigned steps = 0;
         while (!worklist.empty() && steps < 65536) {
             ++steps;
@@ -8130,6 +8839,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     apply_implicit_dtor(elem, state);
                 }
             }
+            if (!state.dirty_nonnull_contracts.empty()) any_dirty_contract_seen = true;
 
             const CFGTerminator term = block->getTerminator();
             const Expr* term_cond =
@@ -8186,11 +8896,13 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
         }
 
-        // 5. Verify SAFECPP_NONNULL fields are established / not invalidated on every normal
-        // ctor exit.
-        if (checked_ctor && !checked_nonnull_ctor_fields.empty()) {
+        // 5. Verify SAFECPP_NONNULL fields (including array elements) and invalidated persistent
+        // contracts are established / upheld on every normal exit.
+        const bool check_ctor_fields = checked_ctor && !checked_nonnull_ctor_fields.empty();
+        if (check_ctor_fields || any_dirty_contract_seen) {
             const CFGBlock& exit_block = cfg->getExit();
             std::set<PointerKey> unestablished;
+            std::set<NonNullContractKey> exit_dirty;
             for (const CFGBlock::AdjacentBlock& padj : exit_block.preds()) {
                 const CFGBlock* pred = padj.getReachableBlock();
                 if (!pred || !visited[pred->getBlockID()] || pred->hasNoReturnElement()) continue;
@@ -8236,35 +8948,69 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                                 empty_known, edge_exit, feasible);
                     }
                     if (!feasible) continue;
-                    for (const PointerKey& fk : checked_nonnull_ctor_fields) {
-                        const bool is_omitted =
-                            fk.fields.size() == 1 &&
-                            omitted_nonnull_ctor_fields.count(fk.fields[0]) != 0;
-                        if (is_omitted) {
-                            if (edge_exit.proven_nonnull.count(fk) == 0) {
+                    if (check_ctor_fields) {
+                        for (const PointerKey& fk : checked_nonnull_ctor_fields) {
+                            const bool is_omitted =
+                                fk.fields.size() == 1 &&
+                                omitted_nonnull_ctor_fields.count(fk.fields[0]) != 0;
+                            if (is_omitted) {
+                                if (edge_exit.proven_nonnull.count(fk) == 0) {
+                                    unestablished.insert(fk);
+                                }
+                            } else if (edge_exit.proven_nonnull.count(fk) == 0 &&
+                                       (edge_exit.may_be_null.count(fk) != 0 ||
+                                        edge_exit.proven_null.count(fk) != 0)) {
                                 unestablished.insert(fk);
                             }
-                        } else if (edge_exit.proven_nonnull.count(fk) == 0 &&
-                                   (edge_exit.may_be_null.count(fk) != 0 ||
-                                    edge_exit.proven_null.count(fk) != 0)) {
-                            unestablished.insert(fk);
                         }
                     }
+                    exit_dirty.insert(edge_exit.dirty_nonnull_contracts.begin(),
+                                      edge_exit.dirty_nonnull_contracts.end());
                 }
             }
-            for (const PointerKey& fk : checked_nonnull_ctor_fields) {
-                if (unestablished.count(fk) == 0) continue;
-                const CXXRecordDecl* rec = checked_ctor->getParent();
-                const std::string cname =
-                    (rec && rec->getIdentifier()) ? rec->getNameAsString() : "constructor";
-                const std::string field_label =
-                    (fk.fields.size() == 1 && fk.fields[0]) ? fk.fields[0]->getNameAsString()
-                                                            : fk.describe();
-                report(SourceRange(checked_ctor->getLocation(), checked_ctor->getLocation()),
-                       "constructor '" + cname +
-                           "' exits without establishing non-null contract for SAFECPP_NONNULL "
-                           "field '" +
-                           field_label + "'");
+            if (check_ctor_fields) {
+                for (const PointerKey& fk : checked_nonnull_ctor_fields) {
+                    if (unestablished.count(fk) == 0) continue;
+                    const CXXRecordDecl* rec = checked_ctor->getParent();
+                    const std::string cname =
+                        (rec && rec->getIdentifier()) ? rec->getNameAsString() : "constructor";
+                    const std::string field_label =
+                        (fk.fields.size() == 1 && fk.fields[0]) ? fk.fields[0]->getNameAsString()
+                                                                : fk.describe();
+                    report(SourceRange(checked_ctor->getLocation(), checked_ctor->getLocation()),
+                           "constructor '" + cname +
+                               "' exits without establishing non-null contract for SAFECPP_NONNULL "
+                               "field '" +
+                               field_label + "'");
+                }
+            }
+            for (const NonNullContractKey& dk : exit_dirty) {
+                if (check_ctor_fields && !dk.is_array_elem && unestablished.count(dk.key) != 0) {
+                    continue;
+                }
+                if (checked_ctor && !dk.key.root && !dk.key.fields.empty()) {
+                    const CXXRecordDecl* rec = checked_ctor->getParent();
+                    const std::string cname =
+                        (rec && rec->getIdentifier()) ? rec->getNameAsString() : "constructor";
+                    const std::string field_label =
+                        (dk.key.fields.size() == 1 && dk.key.fields[0])
+                            ? dk.key.fields[0]->getNameAsString()
+                            : dk.key.describe();
+                    report(SourceRange(checked_ctor->getLocation(), checked_ctor->getLocation()),
+                           "constructor '" + cname +
+                               "' exits without establishing non-null contract for SAFECPP_NONNULL "
+                               "field '" +
+                               field_label + "'");
+                } else {
+                    std::string kind;
+                    const std::string label = describe_nonnull_contract(dk, kind);
+                    std::string fn_name = fn->getNameAsString();
+                    if (fn_name.empty()) fn_name = "function";
+                    report(SourceRange(fn->getLocation(), fn->getLocation()),
+                           "function '" + fn_name +
+                               "' exits without upholding non-null contract for SAFECPP_NONNULL " +
+                               kind + " '" + label + "'");
+                }
             }
         }
     }
@@ -8452,6 +9198,10 @@ public:
             check_nonnull_expr(v->getInit(), v->getInit()->getSourceRange(), empty_state,
                                "initialization of SAFECPP_NONNULL variable '" +
                                    v->getNameAsString() + "'");
+        }
+        if (v->hasGlobalStorage() && v->getType()->isPointerType()) {
+            check_nonnull_addr_leak(v->getInit(), v->getType(), v->getInit()->getSourceRange(),
+                                    empty_state);
         }
         PreMoveStatusMap pre_move;
         StmtFlow flow(*this, nullptr, empty_state, /*diagnose=*/true, empty_cfg, v->getInit(),

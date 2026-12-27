@@ -5615,3 +5615,281 @@ int ok_unique_ctor_obj_alias_mutated_by_later_arg_other(int& x) {
     t_obj.p = nullptr;
     return *sp->p;
 }
+
+// -----------------------------------------------------------------------------
+// 53. Persistent SAFECPP_NONNULL contracts on mutable escapes & array elements
+// -----------------------------------------------------------------------------
+
+extern int g_r41_val;
+int* g_r41_nn SAFECPP_NONNULL = &g_r41_val;
+int** g_r41_slot = nullptr;
+
+struct R41Slot {
+    int* p SAFECPP_NONNULL;
+};
+struct R41DefaultItem {
+    int* p SAFECPP_NONNULL = &g_r41_val;
+};
+struct R41UninitItem {
+    int* p SAFECPP_NONNULL;
+};
+struct R41UserCtorItem {
+    int* p SAFECPP_NONNULL;
+    R41UserCtorItem() : p(&g_r41_val) {}
+};
+struct R41ArrayOwner {
+    R41DefaultItem a[2];
+};
+extern R41DefaultItem g_r41_arr[2];
+
+extern void r41_clear(int*& p);
+extern void r41_clear_slot(int** pp);
+extern void r41_opaque();
+extern void r41_takes_slot_ref(R41Slot& s);
+
+void bad_nonnull_global_mutable_ref_escape() {  // expected-warning {{[null] function 'bad_nonnull_global_mutable_ref_escape' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r41_nn'}}
+    r41_clear(g_r41_nn);
+}
+
+void ok_nonnull_global_mutable_ref_escape_restored(int& x) {
+    r41_clear(g_r41_nn);
+    g_r41_nn = &x;
+}
+
+void ok_nonnull_global_unrelated_opaque_call() {
+    r41_opaque();
+}
+
+void bad_nonnull_field_mutable_ref_escape(R41Slot& s) {  // expected-warning {{[null] function 'bad_nonnull_field_mutable_ref_escape' exits without upholding non-null contract for SAFECPP_NONNULL field 's.p'}}
+    r41_clear(s.p);
+}
+
+void ok_nonnull_field_mutable_ref_escape_restored(R41Slot& s, int& x) {
+    r41_clear(s.p);
+    s.p = &x;
+}
+
+void ok_nonnull_record_ref_call(R41Slot& s) {
+    r41_takes_slot_ref(s);
+}
+
+void bad_nonnull_global_addr_of_escape() {  // expected-warning {{[null] function 'bad_nonnull_global_addr_of_escape' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r41_nn'}}
+    r41_clear_slot(&g_r41_nn);
+}
+
+void bad_nonnull_global_ptr_slot_escape() {  // expected-warning {{[null] function 'bad_nonnull_global_ptr_slot_escape' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r41_nn'}}
+    int** pp = &g_r41_nn;
+    r41_clear_slot(pp);
+}
+
+int** bad_nonnull_global_return_addr() {
+    return &g_r41_nn;  // expected-warning {{[null] escaping mutable address of SAFECPP_NONNULL variable 'g_r41_nn'}}
+}
+
+int* const* ok_nonnull_global_return_const_addr() {
+    return &g_r41_nn;
+}
+
+void bad_nonnull_global_store_addr_global() {
+    g_r41_slot = &g_r41_nn;  // expected-warning {{[null] escaping mutable address of SAFECPP_NONNULL variable 'g_r41_nn'}}
+}
+
+void bad_nonnull_global_local_ref_escape() {  // expected-warning {{[null] function 'bad_nonnull_global_local_ref_escape' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r41_nn'}}
+    int*& r = g_r41_nn;
+    r41_clear(r);
+}
+
+void bad_nonnull_global_cond_clear(bool c) {  // expected-warning {{[null] function 'bad_nonnull_global_cond_clear' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r41_nn'}}
+    if (c) r41_clear(g_r41_nn);
+}
+
+void ok_nonnull_global_clear_then_guard_throw() {
+    r41_clear(g_r41_nn);
+    if (!g_r41_nn) throw 1;
+}
+
+void bad_nonnull_global_clear_then_guard_return() {  // expected-warning {{[null] function 'bad_nonnull_global_clear_then_guard_return' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r41_nn'}}
+    r41_clear(g_r41_nn);
+    if (!g_r41_nn) return;
+}
+
+void bad_nonnull_field_escaping_ref_init_capture(R41Slot& s) {  // expected-warning {{[null] function 'bad_nonnull_field_escaping_ref_init_capture' exits without upholding non-null contract for SAFECPP_NONNULL field 's.p'}}
+    auto fn = [&r = s.p] { r = nullptr; };
+    fn();
+}
+
+R41Slot bad_nonnull_field_in_make_return(int& x) {  // expected-warning {{[null] function 'bad_nonnull_field_in_make_return' exits without upholding non-null contract for SAFECPP_NONNULL field 's.p'}}
+    R41Slot s{&x};
+    r41_clear(s.p);
+    return s;
+}
+
+struct BadCtorArrayElemClear {
+    R41DefaultItem a[1];
+    BadCtorArrayElemClear() { r41_clear(a[0].p); }  // expected-warning {{[null] constructor 'BadCtorArrayElemClear' exits without establishing non-null contract for SAFECPP_NONNULL field 'this.a.p'}}
+};
+
+struct OkCtorArrayElemDefaultInit {
+    R41DefaultItem a[1];
+    OkCtorArrayElemDefaultInit() {}
+};
+
+struct OkCtorArrayElemUnitRestored {
+    int x = 1;
+    R41DefaultItem a[1];
+    OkCtorArrayElemUnitRestored() {
+        r41_clear(a[0].p);
+        a[0].p = &x;
+    }
+};
+
+struct BadCtorArrayElemOmittedUninit {
+    R41UninitItem a[1];
+    BadCtorArrayElemOmittedUninit() {}  // expected-warning {{[null] constructor 'BadCtorArrayElemOmittedUninit' exits without establishing non-null contract for SAFECPP_NONNULL field 'this.a.p'}}
+};
+
+struct BadCtorArrayElemDirectNullAssign {
+    R41DefaultItem a[1];
+    BadCtorArrayElemDirectNullAssign() {  // expected-warning {{[null] constructor 'BadCtorArrayElemDirectNullAssign' exits without establishing non-null contract for SAFECPP_NONNULL field 'this.a.p'}}
+        a[0].p = nullptr;  // expected-warning {{[null] definite null pointer assignment to SAFECPP_NONNULL field 'p'}}
+    }
+};
+
+struct BadCtorArrayTwoElemsDifferentRestore {
+    int x = 1;
+    R41DefaultItem a[2];
+    BadCtorArrayTwoElemsDifferentRestore() {  // expected-warning {{[null] constructor 'BadCtorArrayTwoElemsDifferentRestore' exits without establishing non-null contract for SAFECPP_NONNULL field 'this.a.p'}}
+        r41_clear(a[0].p);
+        a[1].p = &x;
+    }
+};
+
+struct BadCtorArrayElemRefAliasClear {
+    R41DefaultItem a[2];
+    BadCtorArrayElemRefAliasClear() {  // expected-warning {{[null] constructor 'BadCtorArrayElemRefAliasClear' exits without establishing non-null contract for SAFECPP_NONNULL field 'this.a.p'}}
+        int*& r = a[0].p;
+        r41_clear(r);
+    }
+};
+
+struct BadCtorArrayElemRefAliasNullAssign {
+    R41DefaultItem a[2];
+    BadCtorArrayElemRefAliasNullAssign() {  // expected-warning {{[null] constructor 'BadCtorArrayElemRefAliasNullAssign' exits without establishing non-null contract for SAFECPP_NONNULL field 'this.a.p'}}
+        int*& r = a[0].p;
+        r = nullptr;  // expected-warning {{[null] definite null pointer assignment to SAFECPP_NONNULL field 'this.a.p' of pointer expression}}
+    }
+};
+
+struct BadCtorArrayElemPtrSlotClear {
+    R41DefaultItem a[2];
+    BadCtorArrayElemPtrSlotClear() { r41_clear_slot(&a[0].p); }  // expected-warning {{[null] constructor 'BadCtorArrayElemPtrSlotClear' exits without establishing non-null contract for SAFECPP_NONNULL field 'this.a.p'}}
+};
+
+struct BadCtorArrayGridClear {
+    R41DefaultItem grid[2][2];
+    BadCtorArrayGridClear() { r41_clear(grid[0][1].p); }  // expected-warning {{[null] constructor 'BadCtorArrayGridClear' exits without establishing non-null contract for SAFECPP_NONNULL field 'this.grid.p'}}
+};
+
+struct BadCtorArrayGridOmittedUninit {
+    R41UninitItem grid[2][2];
+    BadCtorArrayGridOmittedUninit() {}  // expected-warning {{[null] constructor 'BadCtorArrayGridOmittedUninit' exits without establishing non-null contract for SAFECPP_NONNULL field 'this.grid.p'}}
+};
+
+struct OkCtorArrayUserDefCtorElem {
+    R41UserCtorItem a[2];
+    OkCtorArrayUserDefCtorElem() {}
+};
+
+struct BadCtorArrayElemValueInit {
+    R41UninitItem a[1];
+    BadCtorArrayElemValueInit() : a{} {}  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p' of pointer expression}}
+};
+
+struct OkCtorArrayElemInitList {
+    R41UninitItem a[1];
+    OkCtorArrayElemInitList() : a{{&g_r41_val}} {}
+};
+
+struct OkCtorArrayUnitOmittedInit {
+    int x = 1;
+    R41UninitItem a[1];
+    OkCtorArrayUnitOmittedInit() { a[0].p = &x; }
+};
+
+struct BadCtorArrayTwoElemsOmittedOneInit {
+    int x = 1;
+    R41UninitItem a[2];
+    BadCtorArrayTwoElemsOmittedOneInit() { a[0].p = &x; }  // expected-warning {{[null] constructor 'BadCtorArrayTwoElemsOmittedOneInit' exits without establishing non-null contract for SAFECPP_NONNULL field 'this.a.p'}}
+};
+
+struct R41NestedUninitArr {
+    R41UninitItem a[1];
+};
+struct BadCtorNestedUninitArray {
+    R41NestedUninitArr in;
+    BadCtorNestedUninitArray() {}  // expected-warning {{[null] constructor 'BadCtorNestedUninitArray' exits without establishing non-null contract for SAFECPP_NONNULL field 'this.in.a.p'}}
+};
+
+struct BadCtorArrayElemStaticCastNullAssign {
+    R41DefaultItem a[1];
+    BadCtorArrayElemStaticCastNullAssign() {  // expected-warning {{[null] constructor 'BadCtorArrayElemStaticCastNullAssign' exits without establishing non-null contract for SAFECPP_NONNULL field 'this.a.p'}}
+        static_cast<int*&>(a[0].p) = nullptr;  // expected-warning {{[null] definite null pointer assignment to SAFECPP_NONNULL field 'p'}}
+    }
+};
+
+void bad_array_elem_nonnull_field_mutable_ref_escape(R41ArrayOwner& o) {  // expected-warning {{[null] function 'bad_array_elem_nonnull_field_mutable_ref_escape' exits without upholding non-null contract for SAFECPP_NONNULL field 'o.a.p'}}
+    r41_clear(o.a[0].p);
+}
+
+int bad_array_elem_nonnull_field_deref_after_clear(R41ArrayOwner& o) {  // expected-warning {{[null] function 'bad_array_elem_nonnull_field_deref_after_clear' exits without upholding non-null contract for SAFECPP_NONNULL field 'o.a.p'}}
+    r41_clear(o.a[0].p);
+    return *o.a[0].p;  // expected-warning {{[null] dereference of nullable pointer 'p' (from 'o.a.p') without null check}}
+}
+
+void bad_nonnull_global_array_elem_clear() {  // expected-warning {{[null] function 'bad_nonnull_global_array_elem_clear' exits without upholding non-null contract for SAFECPP_NONNULL field 'g_r41_arr.p'}}
+    r41_clear(g_r41_arr[0].p);
+}
+
+int*& bad_nonnull_global_return_ref() {
+    return g_r41_nn;  // expected-warning {{[null] escaping mutable reference to SAFECPP_NONNULL variable 'g_r41_nn'}}
+}
+
+int*& bad_nonnull_field_return_ref(R41Slot& s) {
+    return s.p;  // expected-warning {{[null] escaping mutable reference to SAFECPP_NONNULL field 's.p'}}
+}
+
+int*& bad_nonnull_array_elem_return_ref(R41ArrayOwner& o) {
+    return o.a[0].p;  // expected-warning {{[null] escaping mutable reference to SAFECPP_NONNULL field 'o.a.p'}}
+}
+
+int* const& ok_nonnull_global_return_const_ref() {
+    return g_r41_nn;
+}
+
+struct R41BaseWithUninitArr {
+    R41UninitItem a[1];
+};
+struct BadCtorDerivedOfBaseArray : R41BaseWithUninitArr {
+    BadCtorDerivedOfBaseArray() {}  // expected-warning {{[null] constructor 'BadCtorDerivedOfBaseArray' exits without establishing non-null contract for SAFECPP_NONNULL field 'this.a.p'}}
+};
+struct OkCtorDerivedOfBaseArrayExplicitInit : R41BaseWithUninitArr {
+    OkCtorDerivedOfBaseArrayExplicitInit() : R41BaseWithUninitArr{{{&g_r41_val}}} {}
+};
+struct R41BaseWithUserCtorArr {
+    R41UninitItem a[1];
+    R41BaseWithUserCtorArr() : a{{&g_r41_val}} {}
+};
+struct OkCtorDerivedOfBaseUserCtorArray : R41BaseWithUserCtorArr {
+    OkCtorDerivedOfBaseUserCtorArray() {}
+};
+
+struct R41RepDiamondNN : RepLeftNN, RepRightNN {
+    R41RepDiamondNN(int& x) : RepLeftNN(x), RepRightNN(x) {}
+};
+struct BadCtorArrayRepDiamond {
+    R41RepDiamondNN a[1];
+    explicit BadCtorArrayRepDiamond(int& x) : a{{x}} {  // expected-warning {{[null] constructor 'BadCtorArrayRepDiamond' exits without establishing non-null contract for SAFECPP_NONNULL field 'this.a.p'}}
+        r41_clear(a[0].RepLeftNN::p);
+        a[0].RepRightNN::p = &x;
+    }
+};

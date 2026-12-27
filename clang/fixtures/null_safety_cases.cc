@@ -5893,3 +5893,71 @@ struct BadCtorArrayRepDiamond {
         a[0].RepRightNN::p = &x;
     }
 };
+
+// -----------------------------------------------------------------------------
+// 54. Placement-new buffer snapshots before initializer side effects
+// -----------------------------------------------------------------------------
+
+int ok_placement_new_buf_nulled_by_init() {
+    alignas(int) unsigned char storage[sizeof(int)];
+    void* buf = storage;
+    int* p = new (buf) int((buf = nullptr, 7));  // expected-warning {{unsequenced modification and access to 'buf'}}
+    return *p;
+}
+
+int bad_placement_new_buf_set_by_init() {
+    alignas(int) unsigned char storage[sizeof(int)];
+    void* buf = nullptr;
+    int* p = new (buf) int((buf = storage, 7));  // expected-warning {{unsequenced modification and access to 'buf'}}
+    return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+int bad_placement_new_buf_alias_mutated_by_init(int& x) {
+    CastSlot s{&x}, t{&x};
+    void* buf = &s;
+    new (buf) CastSlot{(buf = &t, nullptr)};  // expected-warning {{unsequenced modification and access to 'buf'}}
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_placement_new_buf_escaped_by_init_other(int& x) {
+    CastSlot s{&x}, t{&x};
+    void* buf = &s;
+    new (buf) CastSlot{(buf = &t, nullptr)};  // expected-warning {{unsequenced modification and access to 'buf'}}
+    // `buf = &t` escapes `t` to `void*`, so placement new soundly invalidates `t.p` as well.
+    return *t.p;  // expected-warning {{[null] dereference of pointer 't.p' that may be null on at least one path}}
+}
+
+struct R42NonNullPlaceBox {
+    int v = 0;
+    static void* operator new(std::size_t, void* p SAFECPP_NONNULL) { return p; }
+    static void operator delete(void*, void*) {}
+};
+
+void bad_custom_placement_new_nonnull_arg_mutated_by_init() {
+    alignas(R42NonNullPlaceBox) unsigned char storage[sizeof(R42NonNullPlaceBox)];
+    void* buf = nullptr;
+    (void)new (buf) R42NonNullPlaceBox{(buf = storage, 7)};  // expected-warning {{unsequenced modification and access to 'buf'}} expected-warning {{[null] definite null pointer placement argument 1 to non-null parameter of 'operator new' of 'buf'}}
+}
+
+struct R42ObjPlaceBox {
+    int v = 0;
+    static void* operator new(std::size_t, CastSlot* s) {
+        if (s) s->p = nullptr;
+        return s;
+    }
+    static void operator delete(void*, CastSlot*) {}
+};
+
+int bad_custom_placement_new_obj_alias_mutated_by_init(int& x) {
+    CastSlot s{&x}, t{&x};
+    CastSlot* a = &s;
+    (void)new (a) R42ObjPlaceBox{(a = &t, 7)};  // expected-warning {{unsequenced modification and access to 'a'}}
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int ok_custom_placement_new_obj_alias_mutated_by_init_other(int& x) {
+    CastSlot s{&x}, t{&x};
+    CastSlot* a = &s;
+    (void)new (a) R42ObjPlaceBox{(a = &t, 7)};  // expected-warning {{unsequenced modification and access to 'a'}}
+    return *t.p;
+}

@@ -8028,6 +8028,25 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             return true;
         }
 
+        bool VisitCXXNewExpr(CXXNewExpr* ne) {
+            if (!ne) return true;
+            const unsigned n_place = ne->getNumPlacementArgs();
+            if (n_place == 0) return true;
+            const bool is_std_place = is_std_placement_new(ne);
+            const FunctionDecl* op_new = ne->getOperatorNew();
+            const unsigned place_offset = ne->passAlignment() ? 2u : 1u;
+            for (unsigned i = 0; i < n_place; ++i) {
+                const Expr* parg = ne->getPlacementArg(i);
+                if (!parg || isa<CXXDefaultArgExpr>(parg)) continue;
+                record_arg_alias(parg);
+                if ((is_std_place && i == 0) ||
+                    (op_new && is_function_param_nonnull(op_new, i + place_offset))) {
+                    record_elem(parg);
+                }
+            }
+            return true;
+        }
+
         bool VisitArraySubscriptExpr(ArraySubscriptExpr* ase) {
             if (!ase) return true;
             const Expr* base = ase->getBase();

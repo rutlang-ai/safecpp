@@ -5092,3 +5092,201 @@ int ok_subscript_obj_assign_mutated_by_index_other(int& x) {
     a[(a = &t, 0)] = CastSlot{nullptr};
     return *t.p;
 }
+
+// -----------------------------------------------------------------------------
+// 49. Structured bindings (C++17+) & repeated non-virtual base subobjects
+// -----------------------------------------------------------------------------
+
+#if __cplusplus >= 201703L
+extern void clear_sb_ptr_ref(int*& p);
+
+int bad_sb_ref_assign_null_invalidates_field(int& x) {
+    CastSlot s{&x};
+    auto& [p] = s;
+    p = nullptr;
+    return *s.p;  // expected-warning {{[null] definite null pointer dereference of 's.p'}}
+}
+
+int ok_sb_ref_guard_proves_field(CastSlot& s) {
+    auto& [p] = s;
+    if (!p) return 0;
+    return *s.p;
+}
+
+int bad_sb_ref_clear_invalidates_field(int& x) {
+    CastSlot s{&x};
+    auto& [p] = s;
+    clear_sb_ptr_ref(p);
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+void bad_sb_ref_nonnull_field_assign_null(CastSlotNN& s) {
+    auto& [p] = s;
+    p = nullptr;  // expected-warning {{[null] definite null pointer assignment to SAFECPP_NONNULL field 'p'}}
+}
+
+int ok_sb_value_copy_keeps_original(int& x) {
+    CastSlot s{&x};
+    auto [p] = s;
+    p = nullptr;
+    return *s.p;
+}
+
+int bad_sb_value_init_null() {
+    auto [p] = CastSlot{nullptr};
+    return *p;  // expected-warning {{[null] definite null pointer dereference of '.p'}}
+}
+
+int ok_sb_value_init_nonnull(int& x) {
+    auto [p] = CastSlot{&x};
+    return *p;
+}
+
+int bad_sb_ref_deref_smart_ptr(std::unique_ptr<CastSlot> sp) {
+    if (!sp || !sp->p) return 0;
+    auto& [p] = *sp;
+    p = nullptr;
+    return *sp->p;  // expected-warning {{[null] definite null pointer dereference of 'sp.p'}}
+}
+
+int bad_sb_array_and_pair_no_crash(int& x) {
+    int* arr[2] = {&x, nullptr};
+    auto& [a1, a2] = arr;
+    a1 = nullptr;
+    std::pair<int*, int*> pr{&x, nullptr};
+    auto& [t1, t2] = pr;
+    t1 = nullptr;
+    return *t1;  // expected-warning {{[null] definite null pointer dereference of 't1'}}
+}
+#endif
+
+struct RepBase {
+    int* p;
+};
+struct RepLeft : RepBase {};
+struct RepRight : RepBase {};
+struct RepDiamond : RepLeft, RepRight {};
+
+int bad_repeated_base_distinct_paths(int& x) {
+    RepDiamond d;
+    d.RepLeft::p = nullptr;
+    d.RepRight::p = &x;
+    return *d.RepLeft::p;  // expected-warning {{[null] definite null pointer dereference of 'd.p'}}
+}
+
+int ok_repeated_base_distinct_paths_right(int& x) {
+    RepDiamond d;
+    d.RepLeft::p = nullptr;
+    d.RepRight::p = &x;
+    return *d.RepRight::p;
+}
+
+int bad_repeated_base_alias_invalidation(int& x) {
+    RepDiamond d;
+    d.RepLeft::p = &x;
+    RepBase* bp = static_cast<RepLeft*>(&d);
+    bp->p = nullptr;
+    return *d.RepLeft::p;  // expected-warning {{[null] dereference of pointer 'd.p' that may be null on at least one path}}
+}
+
+struct VirtBase {
+    int* p;
+};
+struct VirtLeft : virtual VirtBase {};
+struct VirtRight : virtual VirtBase {};
+struct VirtDiamond : VirtLeft, VirtRight {};
+
+int ok_virtual_diamond_same_subobject(int& x) {
+    VirtDiamond d;
+    d.VirtLeft::p = nullptr;
+    d.VirtRight::p = &x;
+    return *d.VirtLeft::p;
+}
+
+int bad_virtual_diamond_same_subobject_null(int& x) {
+    VirtDiamond d;
+    d.VirtLeft::p = &x;
+    d.VirtRight::p = nullptr;
+    return *d.VirtLeft::p;  // expected-warning {{[null] definite null pointer dereference of 'd.p'}}
+}
+
+extern void clear_rep_nn_ref(int*& p);
+struct RepBaseNN {
+    int* p SAFECPP_NONNULL;
+    explicit RepBaseNN(int& x) : p(&x) {}
+};
+struct RepLeftNN : RepBaseNN {
+    explicit RepLeftNN(int& x) : RepBaseNN(x) {}
+};
+struct RepRightNN : RepBaseNN {
+    explicit RepRightNN(int& x) : RepBaseNN(x) {}
+};
+struct BadRepDiamondCtorNN : RepLeftNN, RepRightNN {
+    explicit BadRepDiamondCtorNN(int& x) : RepLeftNN(x), RepRightNN(x) {  // expected-warning {{[null] constructor 'BadRepDiamondCtorNN' exits without establishing non-null contract for SAFECPP_NONNULL field 'p'}}
+        clear_rep_nn_ref(RepLeftNN::p);
+    }
+};
+
+int bad_repeated_base_two_refs_distinct(int& x) {
+    RepDiamond d;
+    RepLeft& lr = d;
+    RepRight& rr = d;
+    rr.p = nullptr;
+    lr.p = &x;
+    return *rr.p;  // expected-warning {{[null] definite null pointer dereference of 'd.p'}}
+}
+
+int bad_repeated_base_ref_assign_null(int& x) {
+    RepDiamond d;
+    d.RepLeft::p = &x;
+    RepLeft& lr = d;
+    lr.p = nullptr;
+    return *d.RepLeft::p;  // expected-warning {{[null] definite null pointer dereference of 'd.p'}}
+}
+
+int ok_repeated_base_ref_assign_other(int& x) {
+    RepDiamond d;
+    RepLeft& lr = d;
+    lr.p = nullptr;
+    d.RepRight::p = &x;
+    return *d.RepRight::p;
+}
+
+int bad_repeated_base_ref_read_null() {
+    RepDiamond d;
+    d.RepLeft::p = nullptr;
+    RepLeft& lr = d;
+    return *lr.p;  // expected-warning {{[null] definite null pointer dereference of 'd.p'}}
+}
+
+int bad_repeated_base_base_ref_assign_null(int& x) {
+    RepDiamond d;
+    d.RepLeft::p = &x;
+    RepBase& br = static_cast<RepLeft&>(d);
+    br.p = nullptr;
+    return *d.RepLeft::p;  // expected-warning {{[null] definite null pointer dereference of 'd.p'}}
+}
+
+#if __cplusplus >= 201703L
+int bad_repeated_base_sb_ref_assign_null(int& x) {
+    RepDiamond d;
+    d.RepLeft::p = &x;
+    auto& [p] = static_cast<RepLeft&>(d);
+    p = nullptr;
+    return *d.RepLeft::p;  // expected-warning {{[null] definite null pointer dereference of 'd.p'}}
+}
+
+int bad_repeated_base_sb_value_init_null() {
+    RepDiamond d;
+    d.RepLeft::p = nullptr;
+    auto [p] = static_cast<RepLeft&>(d);
+    return *p;  // expected-warning {{[null] definite null pointer dereference of '.p'}}
+}
+#endif
+
+int bad_repeated_base_smart_ptr_distinct_paths(std::unique_ptr<RepDiamond> up, int& x) {
+    if (!up) return 0;
+    up->RepLeft::p = nullptr;
+    up->RepRight::p = &x;
+    return *up->RepLeft::p;  // expected-warning {{[null] definite null pointer dereference of 'up.p'}}
+}

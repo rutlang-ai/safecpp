@@ -30,6 +30,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         const VarDecl* root = nullptr;
         // nullptr entry represents a unary dereference step (`*`); otherwise a FieldDecl member.
         llvm::SmallVector<const FieldDecl*, 4> fields;
+        // Disambiguating non-virtual base-subobject path steps for repeated non-virtual bases:
+        // (index in `fields`, canonical CXXRecordDecl* along the derived-to-base path).
+        // Empty for unique/virtual base paths so canonical keys remain unchanged.
+        llvm::SmallVector<std::pair<unsigned, const CXXRecordDecl*>, 2> base_steps;
 
         bool operator<(const PointerKey& o) const {
             if (root != o.root) return root < o.root;
@@ -37,17 +41,48 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             for (size_t i = 0; i < fields.size(); ++i) {
                 if (fields[i] != o.fields[i]) return fields[i] < o.fields[i];
             }
+            if (base_steps.size() != o.base_steps.size()) {
+                return base_steps.size() < o.base_steps.size();
+            }
+            for (size_t i = 0; i < base_steps.size(); ++i) {
+                if (base_steps[i] != o.base_steps[i]) return base_steps[i] < o.base_steps[i];
+            }
             return false;
         }
 
         bool operator==(const PointerKey& o) const {
-            return root == o.root && fields == o.fields;
+            return root == o.root && fields == o.fields && base_steps == o.base_steps;
         }
 
         bool has_prefix(const PointerKey& prefix) const {
             if (root != prefix.root || fields.size() < prefix.fields.size()) return false;
             for (size_t i = 0; i < prefix.fields.size(); ++i) {
                 if (fields[i] != prefix.fields[i]) return false;
+            }
+            // Match base path at every field index specified in `prefix.base_steps`.
+            // Indices omitted from `prefix.base_steps` (e.g., whole-object prefixes or expanded
+            // base-pointer aliases) match any base path so indirect invalidations stay sound.
+            // At `idx == prefix.fields.size()` (pending base-ref alias path), match as a prefix.
+            size_t pi = 0;
+            while (pi < prefix.base_steps.size()) {
+                const unsigned idx = prefix.base_steps[pi].first;
+                size_t pe = pi;
+                while (pe < prefix.base_steps.size() && prefix.base_steps[pe].first == idx) ++pe;
+                size_t ti = 0;
+                while (ti < base_steps.size() && base_steps[ti].first < idx) ++ti;
+                size_t te = ti;
+                while (te < base_steps.size() && base_steps[te].first == idx) ++te;
+                if (idx == prefix.fields.size()) {
+                    if (pe - pi > te - ti) return false;
+                } else {
+                    if (pe - pi != te - ti) return false;
+                }
+                for (size_t k = 0; k < pe - pi; ++k) {
+                    if (prefix.base_steps[pi + k].second != base_steps[ti + k].second) {
+                        return false;
+                    }
+                }
+                pi = pe;
             }
             return true;
         }
@@ -421,10 +456,47 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         return e;
     }
 
-    static const Expr* strip_lvalue_wrappers(const Expr* e) {
-        while (e) {
+    static const Expr* strip_non_d2b_lvalue_wrappers(const Expr* e) {
+        for (unsigned depth = 0; depth < 16 && e; ++depth) {
             e = strip_trivial_wrappers(e);
             if (!e) return nullptr;
+            if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+                if (const auto* bd = dyn_cast<BindingDecl>(dre->getDecl())) {
+                    if (const Expr* binding = bd->getBinding()) {
+                        e = binding;
+                        continue;
+                    }
+                }
+            }
+            if (const auto* cast = dyn_cast<CastExpr>(e); cast && cast->isGLValue()) {
+                const CastKind ck = cast->getCastKind();
+                if (ck == CK_NoOp || ck == CK_BaseToDerived || ck == CK_LValueBitCast) {
+                    e = cast->getSubExpr();
+                    continue;
+                }
+            }
+            if (const auto* bo = dyn_cast<BinaryOperator>(e);
+                bo && bo->getOpcode() == BO_Comma && bo->isGLValue()) {
+                e = bo->getRHS();
+                continue;
+            }
+            break;
+        }
+        return e;
+    }
+
+    static const Expr* strip_lvalue_wrappers(const Expr* e) {
+        for (unsigned depth = 0; depth < 16 && e; ++depth) {
+            e = strip_trivial_wrappers(e);
+            if (!e) return nullptr;
+            if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+                if (const auto* bd = dyn_cast<BindingDecl>(dre->getDecl())) {
+                    if (const Expr* binding = bd->getBinding()) {
+                        e = binding;
+                        continue;
+                    }
+                }
+            }
             if (const auto* cast = dyn_cast<CastExpr>(e); cast && cast->isGLValue()) {
                 const CastKind ck = cast->getCastKind();
                 if (ck == CK_NoOp || ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase ||
@@ -443,8 +515,131 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         return e;
     }
 
+    static void count_base_paths(const CXXRecordDecl* derived,
+                                 const CXXRecordDecl* target_can,
+                                 unsigned& nonvirtual_count,
+                                 bool& has_virtual,
+                                 unsigned depth) {
+        if (!derived || !derived->hasDefinition() || !target_can || depth >= 8) return;
+        if (derived->getCanonicalDecl() == target_can) return;
+        for (const CXXBaseSpecifier& base : derived->bases()) {
+            const auto* brd = base.getType()->getAsCXXRecordDecl();
+            if (!brd) continue;
+            if (base.isVirtual()) {
+                if (brd->getCanonicalDecl() == target_can) {
+                    has_virtual = true;
+                } else {
+                    bool dummy_virt = false;
+                    unsigned sub_nv = 0;
+                    count_base_paths(brd, target_can, sub_nv, dummy_virt, depth + 1);
+                    if (sub_nv > 0 || dummy_virt) has_virtual = true;
+                }
+                continue;
+            }
+            if (brd->getCanonicalDecl() == target_can) {
+                ++nonvirtual_count;
+                if (nonvirtual_count >= 2) return;
+            } else {
+                count_base_paths(brd, target_can, nonvirtual_count, has_virtual, depth + 1);
+                if (nonvirtual_count >= 2) return;
+            }
+        }
+    }
+
+    static bool has_ambiguous_base(const CXXRecordDecl* derived,
+                                   const CXXRecordDecl* target_base) {
+        if (!derived || !target_base) return false;
+        const auto* t_can = target_base->getCanonicalDecl();
+        if (derived->getCanonicalDecl() == t_can) return false;
+        unsigned nonvirtual_count = 0;
+        bool has_virtual = false;
+        count_base_paths(derived, t_can, nonvirtual_count, has_virtual, 0);
+        return nonvirtual_count >= 2 || (nonvirtual_count >= 1 && has_virtual);
+    }
+
+    static bool path_reaches_ambiguous_base(const CXXRecordDecl* outer,
+                                            const CXXRecordDecl* cur,
+                                            unsigned depth = 0) {
+        if (!outer || !cur || !cur->hasDefinition() || depth >= 8) return false;
+        if (has_ambiguous_base(outer, cur)) return true;
+        for (const CXXBaseSpecifier& base : cur->bases()) {
+            if (const auto* brd = base.getType()->getAsCXXRecordDecl()) {
+                if (path_reaches_ambiguous_base(outer, brd, depth + 1)) return true;
+            }
+        }
+        return false;
+    }
+
+    static const Expr* peel_d2b_path(const Expr* expr,
+                                     llvm::SmallVectorImpl<const CXXRecordDecl*>& d2b_path) {
+        const Expr* base = strip_non_d2b_lvalue_wrappers(expr);
+        llvm::SmallVector<llvm::SmallVector<const CXXRecordDecl*, 2>, 2> path_chunks;
+        while (const auto* ce = dyn_cast_or_null<CastExpr>(base)) {
+            if (ce->getCastKind() != CK_DerivedToBase &&
+                ce->getCastKind() != CK_UncheckedDerivedToBase) {
+                break;
+            }
+            llvm::SmallVector<const CXXRecordDecl*, 2> chunk;
+            for (const CXXBaseSpecifier* bs : ce->path()) {
+                if (bs) {
+                    if (const auto* brd = bs->getType()->getAsCXXRecordDecl()) {
+                        chunk.push_back(brd->getCanonicalDecl());
+                    }
+                }
+            }
+            if (!chunk.empty()) path_chunks.push_back(std::move(chunk));
+            base = strip_non_d2b_lvalue_wrappers(ce->getSubExpr());
+        }
+        for (auto it = path_chunks.rbegin(); it != path_chunks.rend(); ++it) {
+            d2b_path.append(it->begin(), it->end());
+        }
+        return base;
+    }
+
+    static QualType extract_pointee_type(QualType qt) {
+        qt = qt.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        if (qt->isPointerType()) {
+            QualType pt = qt->getPointeeType();
+            while (pt->isArrayType()) pt = pt->getAsArrayTypeUnsafe()->getElementType();
+            return pt;
+        }
+        if (is_smart_ptr_type(qt) || is_non_null_wrapper_type(qt) || is_nullable_ptr_type(qt)) {
+            if (const auto* rec = qt->getAsCXXRecordDecl()) {
+                if (const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(rec)) {
+                    const auto& targs = cts->getTemplateArgs();
+                    if (targs.size() >= 1 && targs[0].getKind() == TemplateArgument::Type) {
+                        QualType elem = targs[0].getAsType();
+                        if (elem->isPointerType()) elem = elem->getPointeeType();
+                        while (elem->isArrayType())
+                            elem = elem->getAsArrayTypeUnsafe()->getElementType();
+                        return elem;
+                    }
+                }
+            }
+        }
+        return QualType{};
+    }
+
+    static const CXXRecordDecl* enclosing_record_of_key(const PointerKey& key,
+                                                        const Expr* fallback_base) {
+        QualType qt;
+        if (key.fields.empty() && key.root) {
+            qt = key.root->getType();
+        } else if (!key.fields.empty() && key.fields.back()) {
+            qt = key.fields.back()->getType();
+        } else if (fallback_base) {
+            qt = fallback_base->getType();
+        }
+        if (qt.isNull()) return nullptr;
+        qt = qt.getNonReferenceType();
+        if (const QualType pt = extract_pointee_type(qt); !pt.isNull()) {
+            qt = pt;
+        }
+        return qt->getAsCXXRecordDecl();
+    }
+
     static const Expr* unwrap_rvalue_ref_expr(const Expr* e) {
-        while (e) {
+        for (unsigned depth = 0; depth < 16 && e; ++depth) {
             e = e->IgnoreParens();
             if (const auto* exp = dyn_cast<ExprWithCleanups>(e)) {
                 e = exp->getSubExpr();
@@ -457,6 +652,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             if (const auto* bind = dyn_cast<CXXBindTemporaryExpr>(e)) {
                 e = bind->getSubExpr();
                 continue;
+            }
+            if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+                if (const auto* bd = dyn_cast<BindingDecl>(dre->getDecl())) {
+                    if (const Expr* binding = bd->getBinding()) {
+                        e = binding;
+                        continue;
+                    }
+                }
             }
             if (const auto* cast = dyn_cast<CastExpr>(e)) {
                 const CastKind ck = cast->getCastKind();
@@ -570,8 +773,43 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
     }
 
     static bool extract_pointer_key_raw(const Expr* expr, const FlowState& state, PointerKey& out) {
-        expr = strip_lvalue_wrappers(expr);
+        expr = strip_non_d2b_lvalue_wrappers(expr);
         if (!expr) return false;
+        if (const auto* ce = dyn_cast<CastExpr>(expr);
+            ce && (ce->getCastKind() == CK_DerivedToBase ||
+                   ce->getCastKind() == CK_UncheckedDerivedToBase)) {
+            llvm::SmallVector<const CXXRecordDecl*, 4> d2b_path;
+            const Expr* inner = peel_d2b_path(expr, d2b_path);
+            if (!inner) return false;
+            PointerKey base_key;
+            if (isa<CXXThisExpr>(inner)) {
+                base_key.root = nullptr;
+            } else if (!extract_pointer_key_raw(inner, state, base_key)) {
+                return false;
+            }
+            if (!d2b_path.empty()) {
+                const unsigned pending_idx = static_cast<unsigned>(base_key.fields.size());
+                llvm::SmallVector<const CXXRecordDecl*, 4> combined;
+                llvm::SmallVector<std::pair<unsigned, const CXXRecordDecl*>, 2> kept;
+                for (const auto& step : base_key.base_steps) {
+                    if (step.first == pending_idx) {
+                        combined.push_back(step.second);
+                    } else if (step.first < pending_idx) {
+                        kept.push_back(step);
+                    }
+                }
+                combined.append(d2b_path.begin(), d2b_path.end());
+                const CXXRecordDecl* outer_rec = enclosing_record_of_key(base_key, inner);
+                if (outer_rec && path_reaches_ambiguous_base(outer_rec, combined.back())) {
+                    for (const CXXRecordDecl* brd : combined) {
+                        kept.push_back({pending_idx, brd});
+                    }
+                }
+                base_key.base_steps = std::move(kept);
+            }
+            out = std::move(base_key);
+            return true;
+        }
         if (const auto* mc = dyn_cast<CXXMemberCallExpr>(expr)) {
             const CXXMethodDecl* md = mc->getMethodDecl();
             const Expr* obj = mc->getImplicitObjectArgument();
@@ -617,6 +855,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
             out.root = vd;
             out.fields.clear();
+            out.base_steps.clear();
             return true;
         }
         if (const auto* uo = dyn_cast<UnaryOperator>(expr); uo && uo->getOpcode() == UO_Deref) {
@@ -639,25 +878,48 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
             const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
             if (!fd) return false;
-            const Expr* base = strip_lvalue_wrappers(me->getBase());
-            while (const auto* imp = dyn_cast_or_null<ImplicitCastExpr>(base)) {
-                if (imp->getCastKind() != CK_DerivedToBase &&
-                    imp->getCastKind() != CK_UncheckedDerivedToBase) {
-                    break;
-                }
-                base = strip_lvalue_wrappers(imp->getSubExpr());
-            }
+            llvm::SmallVector<const CXXRecordDecl*, 4> d2b_path;
+            const Expr* base = peel_d2b_path(me->getBase(), d2b_path);
             if (!base) return false;
             if (isa<CXXThisExpr>(base)) {
+                QualType base_qt = base->getType();
+                if (base_qt->isPointerType()) base_qt = base_qt->getPointeeType();
+                const CXXRecordDecl* outer_rec = base_qt->getAsCXXRecordDecl();
                 out.root = nullptr;
                 out.fields.clear();
+                out.base_steps.clear();
                 out.fields.push_back(fd);
+                if (!d2b_path.empty() && outer_rec &&
+                    has_ambiguous_base(outer_rec, d2b_path.back())) {
+                    for (const CXXRecordDecl* brd : d2b_path) {
+                        out.base_steps.push_back({0, brd});
+                    }
+                }
                 return true;
             }
             PointerKey base_key;
             if (!extract_pointer_key_raw(base, state, base_key)) return false;
             if (base_key.fields.size() >= 4) return false;
+            const unsigned field_idx = static_cast<unsigned>(base_key.fields.size());
+            llvm::SmallVector<const CXXRecordDecl*, 4> combined;
+            llvm::SmallVector<std::pair<unsigned, const CXXRecordDecl*>, 2> kept;
+            for (const auto& step : base_key.base_steps) {
+                if (step.first == field_idx) {
+                    combined.push_back(step.second);
+                } else if (step.first < field_idx) {
+                    kept.push_back(step);
+                }
+            }
+            combined.append(d2b_path.begin(), d2b_path.end());
+            const CXXRecordDecl* outer_rec = enclosing_record_of_key(base_key, base);
             base_key.fields.push_back(fd);
+            if (!combined.empty() && outer_rec &&
+                has_ambiguous_base(outer_rec, combined.back())) {
+                for (const CXXRecordDecl* brd : combined) {
+                    kept.push_back({field_idx, brd});
+                }
+            }
+            base_key.base_steps = std::move(kept);
             out = std::move(base_key);
             return true;
         }
@@ -1287,6 +1549,17 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                         const FlowState& state,
                                         std::set<PointerKey>& out,
                                         bool& has_unknown) {
+        if (const Expr* d2b_expr = strip_non_d2b_lvalue_wrappers(expr)) {
+            if (const auto* ce = dyn_cast<CastExpr>(d2b_expr);
+                ce && (ce->getCastKind() == CK_DerivedToBase ||
+                       ce->getCastKind() == CK_UncheckedDerivedToBase)) {
+                PointerKey direct;
+                if (extract_pointer_key_raw(d2b_expr, state, direct)) {
+                    out.insert(direct);
+                    return;
+                }
+            }
+        }
         expr = unwrap_rvalue_ref_expr(expr);
         if (!expr) {
             has_unknown = true;
@@ -1579,39 +1852,15 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         has_unknown = true;
     }
 
-    static QualType extract_pointee_type(QualType qt) {
-        qt = qt.getNonReferenceType().getCanonicalType().getUnqualifiedType();
-        if (qt->isPointerType()) {
-            QualType pt = qt->getPointeeType();
-            while (pt->isArrayType()) pt = pt->getAsArrayTypeUnsafe()->getElementType();
-            return pt;
-        }
-        if (is_smart_ptr_type(qt) || is_non_null_wrapper_type(qt) || is_nullable_ptr_type(qt)) {
-            if (const auto* rec = qt->getAsCXXRecordDecl()) {
-                if (const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(rec)) {
-                    const auto& targs = cts->getTemplateArgs();
-                    if (targs.size() >= 1 && targs[0].getKind() == TemplateArgument::Type) {
-                        QualType elem = targs[0].getAsType();
-                        if (elem->isPointerType()) elem = elem->getPointeeType();
-                        while (elem->isArrayType())
-                            elem = elem->getAsArrayTypeUnsafe()->getElementType();
-                        return elem;
-                    }
-                }
-            }
-        }
-        return QualType{};
-    }
-
     static void collect_ptr_expr_branches(const Expr* e, llvm::SmallVectorImpl<const Expr*>& out) {
         while (e) {
             e = unwrap_rvalue_ref_expr(e);
             if (!e) return;
-            if (const auto* imp = dyn_cast<ImplicitCastExpr>(e)) {
-                const CastKind ck = imp->getCastKind();
+            if (const auto* cast = dyn_cast<CastExpr>(e)) {
+                const CastKind ck = cast->getCastKind();
                 if (ck == CK_BitCast || ck == CK_NoOp || ck == CK_DerivedToBase ||
                     ck == CK_UncheckedDerivedToBase || ck == CK_BaseToDerived) {
-                    e = imp->getSubExpr();
+                    e = cast->getSubExpr();
                     continue;
                 }
             }
@@ -2245,6 +2494,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
     }
 
     static void set_key_status(FlowState& state, const PointerKey& key, NullStatus st) {
+        if (st == NullStatus::ProvenNull || st == NullStatus::MayBeNull) {
+            for (const PointerKey& pn : state.proven_nonnull) {
+                if (!(pn == key) && pn.has_prefix(key) && pn.fields.size() == key.fields.size() &&
+                    !pn.base_steps.empty()) {
+                    state.may_be_null.insert(pn);
+                }
+            }
+        }
         invalidate_key_and_descendants(state, key, false);
         switch (st) {
             case NullStatus::ProvenNonNull:
@@ -2609,7 +2866,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         }
 
         // Non-local variable / global / static field.
-        if (const auto* dre = dyn_cast<DeclRefExpr>(expr)) {
+        const Expr* resolved_expr = strip_lvalue_wrappers(expr);
+        if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(resolved_expr)) {
             const ValueDecl* vd = dre->getDecl();
             if (is_std_stream_global(vd)) return NullStatus::ProvenNonNull;
             if (is_decl_annotated_nonnull(vd, vd->getType())) return NullStatus::ProvenNonNull;
@@ -2618,7 +2876,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 return NullStatus::MayBeNull;
             }
         }
-        if (const auto* me = dyn_cast<MemberExpr>(expr)) {
+        if (const auto* me = dyn_cast_or_null<MemberExpr>(resolved_expr)) {
             if (const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl())) {
                 if (is_decl_annotated_nonnull(fd, fd->getType())) return NullStatus::ProvenNonNull;
                 if (is_decl_annotated_nullable(fd, fd->getType())) {
@@ -3020,13 +3278,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 state.unknown_obj_ptrs.insert(ptr_key);
                 return;
             }
-            if (const auto* imp = dyn_cast<ImplicitCastExpr>(rstrip)) {
-                if (imp->getCastKind() == CK_BitCast || imp->getCastKind() == CK_NoOp ||
-                    imp->getCastKind() == CK_DerivedToBase ||
-                    imp->getCastKind() == CK_UncheckedDerivedToBase ||
-                    imp->getCastKind() == CK_BaseToDerived) {
-                    rstrip = strip_trivial_wrappers(imp->getSubExpr());
+            while (const auto* cast = dyn_cast_or_null<CastExpr>(rstrip)) {
+                const CastKind ck = cast->getCastKind();
+                if (ck == CK_BitCast || ck == CK_NoOp || ck == CK_DerivedToBase ||
+                    ck == CK_UncheckedDerivedToBase || ck == CK_BaseToDerived) {
+                    rstrip = strip_trivial_wrappers(cast->getSubExpr());
+                    continue;
                 }
+                break;
             }
             if (const auto* uo = dyn_cast_or_null<UnaryOperator>(rstrip);
                 uo && uo->getOpcode() == UO_AddrOf) {
@@ -5480,6 +5739,72 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     PointerKey rec_key;
                     rec_key.root = vd;
                     transfer_record_init_statuses(rec_key, init, /*depth=*/0);
+                    if (isa<DecompositionDecl>(vd)) {
+                        if (const auto* ctor =
+                                dyn_cast_or_null<CXXConstructExpr>(unwrap_record_init_expr(init));
+                            ctor && ctor->getNumArgs() >= 1 && ctor->getConstructor() &&
+                            (ctor->getConstructor()->isCopyConstructor() ||
+                             ctor->getConstructor()->isMoveConstructor())) {
+                            PointerKey src_rec;
+                            if (extract_pointer_key_raw(ctor->getArg(0), state, src_rec)) {
+                                const unsigned src_fields =
+                                    static_cast<unsigned>(src_rec.fields.size());
+                                size_t src_pending_steps = 0;
+                                for (const auto& [bidx, brd] : src_rec.base_steps) {
+                                    (void)brd;
+                                    if (bidx == src_fields) ++src_pending_steps;
+                                }
+                                const CXXRecordDecl* decomp_rec =
+                                    vd->getType().getNonReferenceType()->getAsCXXRecordDecl();
+                                auto copy_descendants = [&](const std::set<PointerKey>& src_set,
+                                                            std::set<PointerKey>& dst_set) {
+                                    std::vector<PointerKey> to_add;
+                                    for (const PointerKey& k : src_set) {
+                                        if (!k.has_prefix(src_rec) ||
+                                            k.fields.size() <= src_fields) {
+                                            continue;
+                                        }
+                                        PointerKey nk = rec_key;
+                                        for (size_t i = src_fields; i < k.fields.size(); ++i) {
+                                            nk.fields.push_back(k.fields[i]);
+                                        }
+                                        size_t skipped = 0;
+                                        llvm::SmallVector<const CXXRecordDecl*, 4> rem_at_src;
+                                        for (const auto& [bidx, brd] : k.base_steps) {
+                                            if (bidx == src_fields) {
+                                                if (skipped < src_pending_steps) {
+                                                    ++skipped;
+                                                } else {
+                                                    rem_at_src.push_back(brd);
+                                                }
+                                            }
+                                        }
+                                        if (!rem_at_src.empty() && decomp_rec &&
+                                            has_ambiguous_base(decomp_rec, rem_at_src.back())) {
+                                            const unsigned dst_idx =
+                                                static_cast<unsigned>(rec_key.fields.size());
+                                            for (const CXXRecordDecl* brd : rem_at_src) {
+                                                nk.base_steps.push_back({dst_idx, brd});
+                                            }
+                                        }
+                                        for (const auto& [bidx, brd] : k.base_steps) {
+                                            if (bidx > src_fields) {
+                                                nk.base_steps.push_back(
+                                                    {static_cast<unsigned>(bidx - src_fields +
+                                                                           rec_key.fields.size()),
+                                                     brd});
+                                            }
+                                        }
+                                        to_add.push_back(std::move(nk));
+                                    }
+                                    dst_set.insert(to_add.begin(), to_add.end());
+                                };
+                                copy_descendants(state.proven_nonnull, state.proven_nonnull);
+                                copy_descendants(state.proven_null, state.proven_null);
+                                copy_descendants(state.may_be_null, state.may_be_null);
+                            }
+                        }
+                    }
                 }
 
                 if (!is_trackable_ptr_type(vd->getType())) {
@@ -7112,17 +7437,23 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 }
             }
             std::set<PointerKey> checked_set;
-            auto collect_ctor_nonnull_fields = [&](const auto& self, const RecordDecl* rd,
-                                                   const PointerKey& prefix, unsigned depth,
-                                                   unsigned base_depth, bool in_base) -> void {
+            auto collect_ctor_nonnull_fields =
+                [&](const auto& self, const RecordDecl* rd, const CXXRecordDecl* outer_base_rec,
+                    const llvm::SmallVectorImpl<const CXXRecordDecl*>& cur_base_path,
+                    const PointerKey& prefix, unsigned depth, unsigned base_depth,
+                    bool in_base) -> void {
                 if (!rd || !rd->isCompleteDefinition() || rd->isUnion() || depth >= 4 ||
                     base_depth >= 8) {
                     return;
                 }
                 if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
                     for (const CXXBaseSpecifier& base : cxx_rd->bases()) {
-                        if (const RecordDecl* brd = base.getType()->getAsRecordDecl()) {
-                            self(self, brd, prefix, depth, base_depth + 1, /*in_base=*/true);
+                        if (const auto* brd = base.getType()->getAsCXXRecordDecl()) {
+                            llvm::SmallVector<const CXXRecordDecl*, 4> next_path(
+                                cur_base_path.begin(), cur_base_path.end());
+                            next_path.push_back(brd->getCanonicalDecl());
+                            self(self, brd, outer_base_rec, next_path, prefix, depth,
+                                 base_depth + 1, /*in_base=*/true);
                         }
                     }
                 }
@@ -7131,7 +7462,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     const QualType fty = fd->getType();
                     if (fty->isReferenceType()) continue;
                     PointerKey fk = prefix;
+                    const unsigned field_idx = static_cast<unsigned>(fk.fields.size());
                     fk.fields.push_back(fd);
+                    if (!cur_base_path.empty() && outer_base_rec &&
+                        has_ambiguous_base(outer_base_rec, cur_base_path.back())) {
+                        for (const CXXRecordDecl* brd : cur_base_path) {
+                            fk.base_steps.push_back({field_idx, brd});
+                        }
+                    }
                     if (is_trackable_ptr_type(fty) && is_decl_annotated_nonnull(fd, fty)) {
                         if (checked_set.insert(fk).second) {
                             checked_nonnull_ctor_fields.push_back(fk);
@@ -7143,13 +7481,17 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             entry_state.proven_nonnull.erase(fk);
                         }
                     } else if (const auto* sub_rd = fty->getAsRecordDecl()) {
-                        self(self, sub_rd, fk, depth + 1, /*base_depth=*/0, /*in_base=*/in_base);
+                        llvm::SmallVector<const CXXRecordDecl*, 4> empty_path;
+                        self(self, sub_rd, dyn_cast<CXXRecordDecl>(sub_rd), empty_path, fk,
+                             depth + 1, /*base_depth=*/0, /*in_base=*/in_base);
                     }
                 }
             };
             PointerKey this_prefix;
             this_prefix.root = nullptr;
-            collect_ctor_nonnull_fields(collect_ctor_nonnull_fields, ctor->getParent(), this_prefix,
+            llvm::SmallVector<const CXXRecordDecl*, 4> empty_base_path;
+            collect_ctor_nonnull_fields(collect_ctor_nonnull_fields, ctor->getParent(),
+                                        ctor->getParent(), empty_base_path, this_prefix,
                                         /*depth=*/0, /*base_depth=*/0, /*in_base=*/false);
         }
 

@@ -2797,3 +2797,154 @@ int bad_real_stdout_reassigned_null() {
 void ok_real_stdout_still_nonnull() {
     std::fprintf(stdout, "ok\n");
 }
+
+// -----------------------------------------------------------------------------
+// 30. Smart-pointer swap custom deleter escape & dereferenced pointer slots
+// -----------------------------------------------------------------------------
+
+int* g_swap_deleter_ptr = nullptr;
+
+struct MutatingSwapDeleter {
+    void operator()(int* p) const { delete p; }
+    friend void swap(MutatingSwapDeleter&, MutatingSwapDeleter&) noexcept {
+        g_swap_deleter_ptr = nullptr;
+        clear_saved();
+    }
+};
+
+int bad_unique_swap_invalidates_global(std::unique_ptr<int, MutatingSwapDeleter>& a,
+                                       std::unique_ptr<int, MutatingSwapDeleter>& b) {
+    if (!g_swap_deleter_ptr) return 0;
+    a.swap(b);
+    return *g_swap_deleter_ptr;  // expected-warning {{[null] dereference of pointer 'g_swap_deleter_ptr' that may be null on at least one path}}
+}
+
+int bad_unique_swap_invalidates_escaped(std::unique_ptr<int, MutatingSwapDeleter>& a,
+                                        std::unique_ptr<int, MutatingSwapDeleter>& b) {
+    int x = 1;
+    int* p = &x;
+    save_ptr(&p);
+    if (!p) return 0;
+    a.swap(b);
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int ok_deref_slot_or_guard(int** pp) {
+    if (!pp || !*pp) return 0;
+    return **pp;
+}
+
+int ok_deref_slot_and_guard(int** pp) {
+    if (pp && *pp) return **pp;
+    return 0;
+}
+
+int ok_deref_slot_ternary(int** pp) {
+    return (pp && *pp) ? **pp : 0;
+}
+
+int ok_deref_slot_copy_to_local(int** pp) {
+    if (!pp || !*pp) return 0;
+    int* q = *pp;
+    return *q;
+}
+
+int ok_deref_slot_triple_ptr(int*** ppp) {
+    if (!ppp || !*ppp || !**ppp) return 0;
+    return ***ppp;
+}
+
+int ok_deref_slot_struct_member(Slot** sp) {
+    if (!sp || !*sp || !(*sp)->p) return 0;
+    return *(*sp)->p;
+}
+
+int ok_deref_slot_assigned_nonnull(int** pp, int& x) {
+    if (!pp) return 0;
+    *pp = &x;
+    return **pp;
+}
+
+int ok_deref_slot_rewritten_after_null(int** pp, int& x) {
+    if (!pp) return 0;
+    *pp = nullptr;
+    *pp = &x;
+    return **pp;
+}
+
+int ok_deref_slot_local_copy_reassign(int** pp) {
+    if (!pp || !*pp) return 0;
+    int* q = *pp;
+    q = nullptr;
+    return **pp;
+}
+
+int bad_deref_slot_missing_outer_guard(int** pp) {
+    if (!*pp) return 0;  // expected-warning {{[null] dereference of unchecked pointer 'pp'}}
+    return **pp;
+}
+
+int bad_deref_slot_inverted_guard(int** pp) {
+    if (!pp) return 0;
+    if (!*pp) return **pp;  // expected-warning {{[null] definite null pointer dereference of '*pp'}}
+    return 0;
+}
+
+int bad_deref_slot_reassigned_null(int** pp) {
+    if (!pp || !*pp) return 0;
+    *pp = nullptr;
+    return **pp;  // expected-warning {{[null] definite null pointer dereference of '*pp'}}
+}
+
+int bad_deref_slot_outer_reassigned(int** pp, int** other) {
+    if (!pp || !*pp) return 0;
+    pp = other;
+    return **pp;  // expected-warning {{[null] dereference of unchecked pointer 'pp'}} expected-warning {{[null] dereference of unchecked pointer '*pp'}}
+}
+
+int bad_deref_slot_outer_advanced(int** pp) {
+    if (!pp || !*pp) return 0;
+    ++pp;
+    return **pp;  // expected-warning {{[null] dereference of pointer '*pp' that may be null on at least one path}}
+}
+
+int bad_deref_slot_invalidated_by_opaque_call(int** pp) {
+    if (!pp || !*pp) return 0;
+    clear_saved();
+    return **pp;  // expected-warning {{[null] dereference of pointer '*pp' that may be null on at least one path}}
+}
+
+int bad_deref_slot_invalidated_by_other_pp(int** a, int** b) {
+    if (!a || !*a || !b) return 0;
+    *b = nullptr;
+    return **a;  // expected-warning {{[null] dereference of pointer '*a' that may be null on at least one path}}
+}
+
+int bad_deref_slot_invalidated_by_aliased_var_write(int& x) {
+    int* p = &x;
+    int** pp = &p;
+    if (*pp) {
+        p = nullptr;
+        return **pp;  // expected-warning {{[null] dereference of pointer '*pp' that may be null on at least one path}}
+    }
+    return 0;
+}
+
+int bad_deref_slot_invalidated_by_ref_binding(int** pp) {
+    if (!pp || !*pp) return 0;
+    int*& r = *pp;
+    r = nullptr;
+    return **pp;  // expected-warning {{[null] dereference of pointer '*pp' that may be null on at least one path}}
+}
+
+int bad_deref_slot_invalidated_by_ref_param(int** pp, int*& r) {
+    if (!pp || !*pp) return 0;
+    r = nullptr;
+    return **pp;  // expected-warning {{[null] dereference of pointer '*pp' that may be null on at least one path}}
+}
+
+int bad_deref_slot_invalidated_by_other_struct_ptr(Slot** sp, Slot* other) {
+    if (!sp || !*sp || !(*sp)->p || !other) return 0;
+    other->p = nullptr;
+    return *(*sp)->p;  // expected-warning {{[null] member access of pointer '*sp' that may be null on at least one path}} expected-warning {{[null] dereference of pointer '(*sp).p' that may be null on at least one path}}
+}

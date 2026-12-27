@@ -25,8 +25,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
     const CXXRecordDecl* current_this_rec = nullptr;
 
     struct PointerKey {
-        // nullptr root represents `this` inside a member function; otherwise a local VarDecl.
+        // nullptr root represents `this` inside a member function; otherwise a local/global VarDecl.
         const VarDecl* root = nullptr;
+        // nullptr entry represents a unary dereference step (`*`); otherwise a FieldDecl member.
         llvm::SmallVector<const FieldDecl*, 4> fields;
 
         bool operator<(const PointerKey& o) const {
@@ -52,9 +53,16 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
 
         std::string describe() const {
             std::string s = root ? root->getNameAsString() : "this";
-            for (const FieldDecl* f : fields) {
-                s += ".";
-                s += f ? f->getNameAsString() : "?";
+            for (size_t i = 0; i < fields.size(); ++i) {
+                const FieldDecl* f = fields[i];
+                if (!f) {
+                    s = "*" + s;
+                } else if (i > 0 && !fields[i - 1]) {
+                    s = "(" + s + ")." + f->getNameAsString();
+                } else {
+                    s += ".";
+                    s += f->getNameAsString();
+                }
             }
             return s;
         }
@@ -522,6 +530,17 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             out.fields.clear();
             return true;
         }
+        if (const auto* uo = dyn_cast<UnaryOperator>(expr); uo && uo->getOpcode() == UO_Deref) {
+            if (!is_trackable_ptr_type(uo->getType()) && !uo->getType()->isRecordType()) return false;
+            const Expr* sub = uo->getSubExpr();
+            if (!sub || !sub->getType()->isPointerType()) return false;
+            PointerKey sub_key;
+            if (!extract_pointer_key_raw(sub, state, sub_key)) return false;
+            if (sub_key.fields.size() >= 4) return false;
+            sub_key.fields.push_back(nullptr);
+            out = std::move(sub_key);
+            return true;
+        }
         if (const auto* me = dyn_cast<MemberExpr>(expr)) {
             if (const auto* svd = dyn_cast<VarDecl>(me->getMemberDecl());
                 svd && svd->hasGlobalStorage()) {
@@ -892,10 +911,38 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         return is_nonconst_indirection_type(qt);
     }
 
+    static bool has_deref_step(const PointerKey& key) {
+        for (const FieldDecl* fd : key.fields) {
+            if (!fd) return true;
+        }
+        return false;
+    }
+
+    static void invalidate_all_deref_keys(FlowState& state, const PointerKey* skip_key) {
+        for (auto it = state.proven_nonnull.begin(); it != state.proven_nonnull.end();) {
+            if (has_deref_step(*it) && (!skip_key || !(*it == *skip_key))) {
+                state.may_be_null.insert(*it);
+                it = state.proven_nonnull.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = state.proven_null.begin(); it != state.proven_null.end();) {
+            if (has_deref_step(*it) && (!skip_key || !(*it == *skip_key))) {
+                it = state.proven_null.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     static bool has_mutable_field_after(const PointerKey& key, size_t start_idx) {
         for (size_t i = start_idx; i < key.fields.size(); ++i) {
             const FieldDecl* fd = key.fields[i];
-            if (!fd) continue;
+            if (!fd) {
+                if (i + 1 < key.fields.size()) return true;
+                continue;
+            }
             if (fd->isMutable()) return true;
             // A const receiver/ref/ptr protects the indirection field itself, not the pointee of
             // an intermediate non-const pointer/reference/smart-pointer/wrapper field.
@@ -1213,6 +1260,13 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             written.root && written.root->hasGlobalStorage() &&
             !written.root->getType().isConstQualified() &&
             !(written.fields.empty() && is_std_stream_global(written.root));
+        const bool is_ref_root = written.root && written.root->getType()->isReferenceType();
+        const bool is_unknown_ref =
+            written.root && written.fields.empty() &&
+            state.unknown_ref_vars.count(written.root) != 0;
+        if (is_escaped || is_mut_global || is_ref_root || is_unknown_ref) {
+            invalidate_all_deref_keys(state, skip_key);
+        }
         if (state.multi_ref_aliases.empty() && state.unknown_ref_vars.empty() && !is_escaped &&
             !is_mut_global) {
             return;
@@ -1254,7 +1308,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
             if (state.escaped_keys.count(seed) != 0 ||
                 (seed.root && seed.root->hasGlobalStorage() &&
-                 !seed.root->getType().isConstQualified() && !is_std_stream_global(seed.root))) {
+                 !seed.root->getType().isConstQualified() &&
+                 !(seed.fields.empty() && is_std_stream_global(seed.root)))) {
                 for (const auto& k : state.proven_nonnull) {
                     if (has_ref_member_in_key(k)) to_invalidate.insert(k);
                 }
@@ -1285,6 +1340,15 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                     const PointerKey* skip_key,
                                     bool allow_escaped_fallback) const {
         if (has_ref_member_in_key(key)) allow_escaped_fallback = true;
+        const bool may_alias_deref =
+            allow_escaped_fallback || has_deref_step(key) || is_leaf_ref_member(key) ||
+            state.escaped_keys.count(key) != 0 ||
+            (key.root &&
+             (key.root->hasGlobalStorage() || key.root->getType()->isReferenceType())) ||
+            state.escaped_obj_keys.count(PointerKey{key.root, {}}) != 0;
+        if (may_alias_deref) {
+            invalidate_all_deref_keys(state, skip_key);
+        }
         if (is_leaf_ref_member(key)) {
             const std::set<PointerKey> esc_keys = state.escaped_keys;
             for (const PointerKey& ek : esc_keys) {
@@ -1320,6 +1384,13 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                             bool allow_escaped_fallback,
                                             bool mutable_only) const {
         if (has_ref_member_in_key(obj_key)) allow_escaped_fallback = true;
+        if (!mutable_only &&
+            (allow_escaped_fallback || has_deref_step(obj_key) ||
+             state.escaped_obj_keys.count(PointerKey{obj_key.root, {}}) != 0 ||
+             (obj_key.root &&
+              (obj_key.root->hasGlobalStorage() || obj_key.root->getType()->isReferenceType())))) {
+            invalidate_all_deref_keys(state, nullptr);
+        }
         auto apply = [&](const PointerKey& k) {
             if (mutable_only)
                 invalidate_mutable_descendants(state, k);
@@ -1396,7 +1467,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             const bool nn_contract =
                 k.fields.empty()
                     ? is_decl_annotated_nonnull(k.root, k.root->getType())
-                    : is_decl_annotated_nonnull(k.fields.back(), k.fields.back()->getType());
+                    : (k.fields.back() &&
+                       is_decl_annotated_nonnull(k.fields.back(), k.fields.back()->getType()));
             if (!nn_contract) state.may_be_null.insert(k);
         }
         for (const PointerKey& k : to_clear_null) {
@@ -1404,7 +1476,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             const bool nn_contract =
                 k.fields.empty()
                     ? is_decl_annotated_nonnull(k.root, k.root->getType())
-                    : is_decl_annotated_nonnull(k.fields.back(), k.fields.back()->getType());
+                    : (k.fields.back() &&
+                       is_decl_annotated_nonnull(k.fields.back(), k.fields.back()->getType()));
             if (!nn_contract || state.may_be_null.count(k) != 0) state.may_be_null.insert(k);
         }
     }
@@ -1425,6 +1498,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                                /*mutable_only=*/true);
         }
         invalidate_mutable_globals(state);
+        invalidate_all_deref_keys(state, nullptr);
     }
 
     static bool is_known_pure_ctor(const CXXConstructorDecl* cd) {
@@ -1845,7 +1919,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
             // Annotated member field (SAFECPP_NONNULL / _Nonnull) is trusted non-null unless
             // explicitly overwritten with null locally.
-            if (!key.fields.empty()) {
+            if (!key.fields.empty() && key.fields.back()) {
                 const FieldDecl* leaf = key.fields.back();
                 if (is_decl_annotated_nonnull(leaf, leaf->getType()) &&
                     state.may_be_null.count(key) == 0) {
@@ -2099,7 +2173,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
             for (size_t i = 0; i + 1 < key.fields.size(); ++i) {
                 prefix.fields.push_back(key.fields[i]);
-                if (key.fields[i]->getType().getNonReferenceType()->isPointerType()) {
+                if (!key.fields[i] ||
+                    key.fields[i]->getType().getNonReferenceType()->isPointerType()) {
                     state.proven_nonnull.insert(prefix);
                     state.proven_null.erase(prefix);
                 }
@@ -2301,7 +2376,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         }
 
         static QualType leaf_type_of_key(const PointerKey& k) {
-            if (!k.fields.empty() && k.fields.back()) return k.fields.back()->getType();
+            if (!k.fields.empty()) return k.fields.back() ? k.fields.back()->getType() : QualType{};
             if (k.root) return k.root->getType();
             return QualType{};
         }
@@ -2620,6 +2695,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                 return;
                             }
                             if (mname == "swap" && call->getNumArgs() == 1) {
+                                invalidate_all_escaped(state);
                                 if (!recv_key.fields.empty()) {
                                     invalidate_key_and_aliases(state, recv_key, nullptr,
                                                                is_member_call_arrow(mc));
@@ -2752,7 +2828,11 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 return;
             }
             QualType ty;
-            if (!ck.fields.empty() && ck.fields.back()) {
+            if (!ck.fields.empty()) {
+                if (!ck.fields.back()) {
+                    invalidate_key_and_descendants(state, ck, true);
+                    return;
+                }
                 ty = ck.fields.back()->getType().getNonReferenceType();
             } else if (ck.root) {
                 ty = ck.root->getType().getNonReferenceType();
@@ -3867,6 +3947,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 if (const auto* deref = dyn_cast<UnaryOperator>(lhs);
                     deref && deref->getOpcode() == UO_Deref &&
                     lhs->getType()->isPointerType()) {
+                    const NullStatus rhs_st =
+                        owner.classify_expr(rhs, state, nullptr, &pre_move_ctor_status);
+                    PointerKey slot_key;
+                    const bool has_slot_key = extract_pointer_key_raw(lhs, state, slot_key);
                     PointerKey pp_key;
                     std::set<PointerKey> pp_targets;
                     bool is_unknown_pp = true;
@@ -3887,6 +3971,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         }
                         invalidate_mutable_globals(state);
                     }
+                    invalidate_all_deref_keys(state, nullptr);
                     if (lhs->getType()->getPointeeType()->isRecordType()) {
                         if (!is_unknown_pp && pp_targets.size() == 1) {
                             record_obj_ptr_init_or_assign(*pp_targets.begin(), lhs->getType(), rhs,
@@ -3906,6 +3991,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         }
                     }
                     record_ptr_rhs_escape(rhs, lhs->getType());
+                    if (has_slot_key) {
+                        set_key_status(state, slot_key, rhs_st);
+                    }
                     return true;
                 }
 
@@ -4675,6 +4763,24 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             refine_condition(cond, branch_val, edge_state, feasible);
         };
 
+        auto is_pure_logical_expr = [&](const auto& self, const Expr* e) -> bool {
+            if (!e) return true;
+            if (cfg_stmts.count(e) != 0) return true;
+            if (const auto* pe = dyn_cast<ParenExpr>(e)) return self(self, pe->getSubExpr());
+            if (const auto* imp = dyn_cast<ImplicitCastExpr>(e);
+                imp && imp->getCastKind() == CK_NoOp) {
+                return self(self, imp->getSubExpr());
+            }
+            if (const auto* uo = dyn_cast<UnaryOperator>(e); uo && uo->getOpcode() == UO_LNot) {
+                return self(self, uo->getSubExpr());
+            }
+            if (const auto* bo = dyn_cast<BinaryOperator>(e);
+                bo && (bo->getOpcode() == BO_LAnd || bo->getOpcode() == BO_LOr)) {
+                return self(self, bo->getLHS()) && self(self, bo->getRHS());
+            }
+            return false;
+        };
+
         auto is_pure_logical_block = [&](const CFGBlock* b) -> bool {
             if (!b || b->succ_size() != 2) return false;
             const CFGTerminator bterm = b->getTerminator();
@@ -4689,9 +4795,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 if (!s) continue;
                 if (const auto* bo = dyn_cast<BinaryOperator>(s);
                     bo && (bo->getOpcode() == BO_LAnd || bo->getOpcode() == BO_LOr)) {
+                    if (!is_pure_logical_expr(is_pure_logical_expr, bo->getLHS()) ||
+                        !is_pure_logical_expr(is_pure_logical_expr, bo->getRHS())) {
+                        return false;
+                    }
                     continue;
                 }
                 if (const auto* uo = dyn_cast<UnaryOperator>(s); uo && uo->getOpcode() == UO_LNot) {
+                    if (!is_pure_logical_expr(is_pure_logical_expr, uo->getSubExpr())) return false;
                     continue;
                 }
                 if (isa<ParenExpr>(s)) continue;

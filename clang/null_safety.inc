@@ -2922,7 +2922,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         void union_obj_ptr_aliases_from_rhs(const PointerKey& ptr_key,
                                             QualType ptr_ty,
                                             const Expr* rhs) {
-            if (!ptr_ty->isPointerType() || !ptr_ty->getPointeeType()->isRecordType()) return;
+            const QualType pt = extract_pointee_type(ptr_ty);
+            if (pt.isNull() || !pt->isRecordType()) return;
             if (!rhs || is_null_pointer_literal(owner.context, rhs)) return;
             llvm::SmallVector<const Expr*, 4> branches;
             collect_ptr_expr_branches(rhs, branches);
@@ -3177,23 +3178,143 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     if (!recv_targets.empty() || has_unknown) {
                         // Smart pointer mutations: reset() / release() / swap().
                         if (md && is_smart_ptr_type(obj->getType()) && md->getIdentifier()) {
+                            auto record_ptr_slot_assign = [&](const PointerKey& k, QualType ptr_ty,
+                                                              const Expr* rhs, bool is_reassign) {
+                                if (!k.root || !k.fields.empty()) return;
+                                QualType elem;
+                                if (is_smart_ptr_type(ptr_ty)) {
+                                    if (const auto* rec = ptr_ty.getNonReferenceType()
+                                                              .getCanonicalType()
+                                                              .getUnqualifiedType()
+                                                              ->getAsCXXRecordDecl()) {
+                                        if (const auto* cts =
+                                                dyn_cast<ClassTemplateSpecializationDecl>(rec)) {
+                                            const auto& targs = cts->getTemplateArgs();
+                                            if (targs.size() >= 1 &&
+                                                targs[0].getKind() == TemplateArgument::Type) {
+                                                elem = targs[0].getAsType();
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    elem = extract_pointee_type(ptr_ty);
+                                }
+                                if (elem.isNull() || !elem->isPointerType()) return;
+                                if (is_reassign) {
+                                    state.ptr_slot_aliases.erase(k.root);
+                                    state.unknown_ptr_slots.erase(k.root);
+                                }
+                                if (!rhs || is_null_pointer_literal(owner.context, rhs)) return;
+                                const Expr* rstrip = strip_trivial_wrappers(rhs);
+                                if (const auto* uo = dyn_cast_or_null<UnaryOperator>(rstrip);
+                                    uo && uo->getOpcode() == UO_AddrOf) {
+                                    PointerKey tgt;
+                                    if (extract_pointer_key_raw(uo->getSubExpr(), state, tgt)) {
+                                        state.ptr_slot_aliases[k.root].insert(tgt);
+                                        state.escaped_keys.insert(tgt);
+                                        if (is_reassign) state.unknown_ptr_slots.erase(k.root);
+                                    } else {
+                                        state.unknown_ptr_slots.insert(k.root);
+                                    }
+                                } else {
+                                    PointerKey rhs_key;
+                                    if (extract_pointer_key_raw(rhs, state, rhs_key) &&
+                                        rhs_key.root && rhs_key.fields.empty()) {
+                                        auto sit = state.ptr_slot_aliases.find(rhs_key.root);
+                                        if (sit != state.ptr_slot_aliases.end()) {
+                                            state.ptr_slot_aliases[k.root].insert(
+                                                sit->second.begin(), sit->second.end());
+                                        }
+                                        if (sit == state.ptr_slot_aliases.end() ||
+                                            state.unknown_ptr_slots.count(rhs_key.root) != 0) {
+                                            state.unknown_ptr_slots.insert(k.root);
+                                        }
+                                    } else {
+                                        state.unknown_ptr_slots.insert(k.root);
+                                    }
+                                }
+                            };
+                            auto clear_ptr_aliases = [&](const PointerKey& k) {
+                                state.obj_ptr_aliases.erase(k);
+                                state.unknown_obj_ptrs.erase(k);
+                                if (k.root && k.fields.empty()) {
+                                    state.ptr_slot_aliases.erase(k.root);
+                                    state.unknown_ptr_slots.erase(k.root);
+                                }
+                            };
+                            auto may_be_clobbered_by_call = [&](const PointerKey& k) {
+                                return state.escaped_keys.count(k) != 0 || !k.fields.empty() ||
+                                       (k.root && k.root->getType()->isReferenceType()) ||
+                                       (k.root && k.root->hasGlobalStorage() &&
+                                        !k.root->getType().isConstQualified());
+                            };
+                            auto is_ptr_slot_smart_ptr = [&](QualType ptr_ty) {
+                                if (!is_smart_ptr_type(ptr_ty)) return false;
+                                if (const auto* rec = ptr_ty.getNonReferenceType()
+                                                          .getCanonicalType()
+                                                          .getUnqualifiedType()
+                                                          ->getAsCXXRecordDecl()) {
+                                    if (const auto* cts =
+                                            dyn_cast<ClassTemplateSpecializationDecl>(rec)) {
+                                        const auto& targs = cts->getTemplateArgs();
+                                        if (targs.size() >= 1 &&
+                                            targs[0].getKind() == TemplateArgument::Type) {
+                                            return targs[0].getAsType()->isPointerType();
+                                        }
+                                    }
+                                }
+                                return false;
+                            };
                             const llvm::StringRef mname = md->getName();
                             if (mname == "reset") {
+                                const bool has_reset_arg =
+                                    call->getNumArgs() >= 1 &&
+                                    !isa<CXXDefaultArgExpr>(call->getArg(0));
+                                const Expr* reset_arg = has_reset_arg ? call->getArg(0) : nullptr;
+                                const QualType obj_ty = obj->getType();
                                 const NullStatus new_st =
-                                    (call->getNumArgs() == 0 ||
-                                     isa<CXXDefaultArgExpr>(call->getArg(0)))
-                                        ? NullStatus::ProvenNull
-                                        : owner.classify_expr(call->getArg(0), state, nullptr,
-                                                              &pre_move_ctor_status);
+                                    !has_reset_arg ? NullStatus::ProvenNull
+                                                   : owner.classify_expr(reset_arg, state, nullptr,
+                                                                         &pre_move_ctor_status);
                                 invalidate_all_escaped(state);
                                 if (!has_unknown && recv_targets.size() == 1) {
                                     const PointerKey& recv_key = recv_targets[0].first;
                                     const bool is_arrow = recv_targets[0].second;
-                                    set_key_status(state, recv_key, new_st);
+                                    const bool recv_clobbered = may_be_clobbered_by_call(recv_key);
+                                    set_key_status(state, recv_key,
+                                                   recv_clobbered ? NullStatus::MayBeNull : new_st);
                                     invalidate_ptr_target(recv_key, is_arrow, &recv_key);
+                                    if (has_reset_arg) {
+                                        if (recv_clobbered) {
+                                            record_ptr_rhs_escape(reset_arg, obj_ty);
+                                        }
+                                        record_obj_ptr_init_or_assign(
+                                            recv_key, obj_ty, reset_arg,
+                                            /*is_reassign=*/!recv_clobbered);
+                                        record_ptr_slot_assign(recv_key, obj_ty, reset_arg,
+                                                               /*is_reassign=*/!recv_clobbered);
+                                        if (recv_clobbered) {
+                                            const QualType pt = extract_pointee_type(obj_ty);
+                                            if (!pt.isNull() && pt->isRecordType()) {
+                                                state.unknown_obj_ptrs.insert(recv_key);
+                                            }
+                                            if (recv_key.root && recv_key.fields.empty() &&
+                                                is_ptr_slot_smart_ptr(obj_ty)) {
+                                                state.unknown_ptr_slots.insert(recv_key.root);
+                                            }
+                                        }
+                                    } else if (!recv_clobbered) {
+                                        clear_ptr_aliases(recv_key);
+                                    }
                                 } else {
                                     for (const auto& rt : recv_targets) {
                                         invalidate_ptr_target(rt.first, rt.second, nullptr);
+                                        if (has_reset_arg) {
+                                            union_obj_ptr_aliases_from_rhs(rt.first, obj_ty,
+                                                                           reset_arg);
+                                            record_ptr_slot_assign(rt.first, obj_ty, reset_arg,
+                                                                   /*is_reassign=*/false);
+                                        }
                                     }
                                 }
                                 return;
@@ -3209,6 +3330,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                     pre_move_ctor_status[mc] = rel_st;
                                     set_key_status(state, recv_key, NullStatus::ProvenNull);
                                     invalidate_ptr_target(recv_key, is_arrow, &recv_key);
+                                    clear_ptr_aliases(recv_key);
                                 } else {
                                     if (has_unknown) invalidate_all_escaped(state);
                                     for (const auto& rt : recv_targets) {
@@ -3218,17 +3340,96 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                 return;
                             }
                             if (mname == "swap" && call->getNumArgs() == 1) {
-                                invalidate_all_escaped(state);
-                                for (const auto& rt : recv_targets) {
-                                    invalidate_ptr_target(rt.first, rt.second, nullptr);
-                                }
                                 llvm::SmallVector<std::pair<PointerKey, bool>, 4> other_targets;
                                 bool other_unknown = false;
                                 collect_receiver_targets(call->getArg(0),
                                                          has_arrow_or_deref(call->getArg(0)),
                                                          other_targets, other_unknown);
+                                struct SavedAliasInfo {
+                                    std::set<PointerKey> obj_aliases;
+                                    bool obj_unknown = false;
+                                    std::set<PointerKey> slot_aliases;
+                                    bool slot_unknown = false;
+                                };
+                                auto save_targets =
+                                    [&](const llvm::SmallVectorImpl<std::pair<PointerKey, bool>>&
+                                            targets,
+                                        bool unk) {
+                                        SavedAliasInfo info;
+                                        info.obj_unknown = unk;
+                                        info.slot_unknown = unk;
+                                        for (const auto& t : targets) {
+                                            if (auto oit = state.obj_ptr_aliases.find(t.first);
+                                                oit != state.obj_ptr_aliases.end()) {
+                                                info.obj_aliases.insert(oit->second.begin(),
+                                                                        oit->second.end());
+                                            }
+                                            if (state.unknown_obj_ptrs.count(t.first) != 0) {
+                                                info.obj_unknown = true;
+                                            }
+                                            if (t.first.root && t.first.fields.empty()) {
+                                                if (auto sit = state.ptr_slot_aliases.find(
+                                                        t.first.root);
+                                                    sit != state.ptr_slot_aliases.end()) {
+                                                    info.slot_aliases.insert(sit->second.begin(),
+                                                                             sit->second.end());
+                                                }
+                                                if (state.unknown_ptr_slots.count(t.first.root) !=
+                                                    0) {
+                                                    info.slot_unknown = true;
+                                                }
+                                            }
+                                        }
+                                        return info;
+                                    };
+                                const SavedAliasInfo recv_saved =
+                                    save_targets(recv_targets, has_unknown);
+                                const SavedAliasInfo other_saved =
+                                    save_targets(other_targets, other_unknown);
+                                invalidate_all_escaped(state);
+                                for (const auto& rt : recv_targets) {
+                                    invalidate_ptr_target(rt.first, rt.second, nullptr);
+                                }
                                 for (const auto& ot : other_targets) {
                                     invalidate_ptr_target(ot.first, ot.second, nullptr);
+                                }
+                                auto apply_saved = [&](const PointerKey& k,
+                                                       const SavedAliasInfo& info,
+                                                       bool is_exact) {
+                                    if (is_exact) {
+                                        clear_ptr_aliases(k);
+                                    }
+                                    if (!info.obj_aliases.empty()) {
+                                        state.obj_ptr_aliases[k].insert(info.obj_aliases.begin(),
+                                                                        info.obj_aliases.end());
+                                    }
+                                    if (info.obj_unknown) {
+                                        state.unknown_obj_ptrs.insert(k);
+                                    }
+                                    if (k.root && k.fields.empty()) {
+                                        if (!info.slot_aliases.empty()) {
+                                            state.ptr_slot_aliases[k.root].insert(
+                                                info.slot_aliases.begin(),
+                                                info.slot_aliases.end());
+                                        }
+                                        if (info.slot_unknown) {
+                                            state.unknown_ptr_slots.insert(k.root);
+                                        }
+                                    }
+                                };
+                                if (!has_unknown && !other_unknown && recv_targets.size() == 1 &&
+                                    other_targets.size() == 1 &&
+                                    !may_be_clobbered_by_call(recv_targets[0].first) &&
+                                    !may_be_clobbered_by_call(other_targets[0].first)) {
+                                    apply_saved(recv_targets[0].first, other_saved, true);
+                                    apply_saved(other_targets[0].first, recv_saved, true);
+                                } else {
+                                    for (const auto& rt : recv_targets) {
+                                        apply_saved(rt.first, other_saved, false);
+                                    }
+                                    for (const auto& ot : other_targets) {
+                                        apply_saved(ot.first, recv_saved, false);
+                                    }
                                 }
                                 return;
                             }
@@ -3241,6 +3442,12 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                 const bool is_arrow = recv_targets[0].second;
                                 set_key_status(state, recv_key, NullStatus::ProvenNull);
                                 invalidate_ptr_target(recv_key, is_arrow, &recv_key);
+                                state.obj_ptr_aliases.erase(recv_key);
+                                state.unknown_obj_ptrs.erase(recv_key);
+                                if (recv_key.root && recv_key.fields.empty()) {
+                                    state.ptr_slot_aliases.erase(recv_key.root);
+                                    state.unknown_ptr_slots.erase(recv_key.root);
+                                }
                             } else {
                                 if (has_unknown) invalidate_all_escaped(state);
                                 for (const auto& rt : recv_targets) {
@@ -4776,6 +4983,18 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         bool VisitMemberExpr(MemberExpr* me) {
             if (!me) return true;
             if (me->isArrow() && diagnose) {
+                const ValueDecl* member = me->getMemberDecl();
+                if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(member);
+                    md && md->isStatic()) {
+                    return true;
+                }
+                if (const auto* vd = dyn_cast_or_null<VarDecl>(member);
+                    vd && vd->isStaticDataMember()) {
+                    return true;
+                }
+                if (isa_and_nonnull<EnumConstantDecl>(member)) {
+                    return true;
+                }
                 const Expr* base = me->getBase();
                 // VisitCXXOperatorCallExpr already diagnoses smart-pointer operator->().
                 if (const auto* op =

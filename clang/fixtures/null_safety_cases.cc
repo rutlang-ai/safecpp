@@ -4264,3 +4264,129 @@ int bad_std_placement_new_overwrites_aliased_void_buf(int& x) {
     new (buf) int*(nullptr);
     return *p_slot;  // expected-warning {{[null] dereference of pointer 'p_slot' that may be null on at least one path}}
 }
+
+// -----------------------------------------------------------------------------
+// 43. Smart-pointer reset/swap alias updates & static member arrow access
+// -----------------------------------------------------------------------------
+
+struct NoDeleteAlias {
+    template <typename T>
+    void operator()(T*) const noexcept {}
+};
+
+int bad_unique_reset_updates_obj_alias(int& x) {
+    AliasSlot s{&x};
+    AliasSlot t{&x};
+    std::unique_ptr<AliasSlot, NoDeleteAlias> a(&s);
+    a.reset(&t);
+    if (!a || !a->p) return 0;
+    t.p = nullptr;
+    return *a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+int bad_shared_reset_updates_obj_alias(int& x) {
+    AliasSlot s{&x};
+    AliasSlot t{&x};
+    std::shared_ptr<AliasSlot> a(&s, NoDeleteAlias{});
+    a.reset(&t, NoDeleteAlias{});
+    if (!a || !a->p) return 0;
+    t.p = nullptr;
+    return *a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+int bad_unique_reset_ptr_slot_alias(int& x) {
+    int* p = &x;
+    int* q = &x;
+    std::unique_ptr<int*, NoDeleteAlias> a(&p);
+    a.reset(&q);
+    if (!a || !*a) return 0;
+    q = nullptr;
+    return **a;  // expected-warning {{[null] dereference of nullable pointer '*a' (from '*a') without null check}}
+}
+
+int bad_unique_swap_updates_obj_alias(int& x) {
+    AliasSlot s{&x};
+    AliasSlot t{&x};
+    std::unique_ptr<AliasSlot, NoDeleteAlias> a(&s);
+    std::unique_ptr<AliasSlot, NoDeleteAlias> b(&t);
+    a.swap(b);
+    if (!a || !a->p) return 0;
+    t.p = nullptr;
+    return *a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+int bad_cond_unique_reset_updates_obj_alias(bool c, int& x) {
+    AliasSlot s{&x};
+    AliasSlot t{&x};
+    std::unique_ptr<AliasSlot, NoDeleteAlias> a(&s);
+    std::unique_ptr<AliasSlot, NoDeleteAlias> b(&s);
+    (c ? a : b).reset(&t);
+    if (!a || !a->p) return 0;
+    t.p = nullptr;
+    return *a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+struct StaticMemberAccess {
+    enum { K = 7 };
+    static int s_val;
+    static int read() { return 1; }
+};
+struct StaticMemberOuter {
+    StaticMemberAccess* s = nullptr;
+};
+extern StaticMemberAccess* clear_and_get_static_owner();
+
+int ok_arrow_static_method_unchecked_and_null(StaticMemberAccess* p) {
+    StaticMemberAccess* q = nullptr;
+    return p->read() + q->read();
+}
+
+int ok_arrow_static_data_member_unchecked_and_null(StaticMemberAccess* p) {
+    StaticMemberAccess* q = nullptr;
+    return p->s_val + q->s_val;
+}
+
+int ok_arrow_enum_constant_null() {
+    StaticMemberAccess* q = nullptr;
+    return q->K;
+}
+
+int bad_arrow_static_method_nested_unchecked_base(StaticMemberOuter* o) {
+    return o->s->read();  // expected-warning {{[null] member access of unchecked pointer 'o'}}
+}
+
+int bad_arrow_static_method_base_side_effect() {
+    if (!g_default_arg_ptr) return 0;
+    (void)clear_and_get_static_owner()->read();
+    return *g_default_arg_ptr;  // expected-warning {{[null] dereference of pointer 'g_default_arg_ptr' that may be null on at least one path}}
+}
+
+extern void save_unique_alias_slot(std::unique_ptr<AliasSlot, NoDeleteAlias>* slot);
+extern void save_obj_for_deleter(AliasSlot* u);
+
+int bad_escaped_unique_reset_updates_obj_alias(int& x) {
+    AliasSlot s{&x};
+    AliasSlot t{&x};
+    AliasSlot u{&x};
+    std::unique_ptr<AliasSlot, NoDeleteAlias> a(&s);
+    save_unique_alias_slot(&a);
+    save_obj_for_deleter(&u);
+    a.reset(&t);
+    if (!a || !a->p) return 0;
+    u.p = nullptr;
+    return *a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+int bad_escaped_unique_swap_updates_obj_alias(int& x) {
+    AliasSlot s{&x};
+    AliasSlot t{&x};
+    AliasSlot u{&x};
+    std::unique_ptr<AliasSlot, NoDeleteAlias> a(&s);
+    std::unique_ptr<AliasSlot, NoDeleteAlias> b(&t);
+    save_unique_alias_slot(&a);
+    save_obj_for_deleter(&u);
+    a.swap(b);
+    if (!a || !a->p) return 0;
+    u.p = nullptr;
+    return *a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}

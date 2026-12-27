@@ -5642,7 +5642,7 @@ struct R41ArrayOwner {
 };
 extern R41DefaultItem g_r41_arr[2];
 
-extern void r41_clear(int*& p);
+extern void r41_clear(int*& p) noexcept;
 extern void r41_clear_slot(int** pp);
 extern void r41_opaque();
 extern void r41_takes_slot_ref(R41Slot& s);
@@ -5703,7 +5703,7 @@ void bad_nonnull_global_cond_clear(bool c) {  // expected-warning {{[null] funct
     if (c) r41_clear(g_r41_nn);
 }
 
-void ok_nonnull_global_clear_then_guard_throw() {
+void bad_nonnull_global_clear_then_guard_throw() {  // expected-warning {{[null] function 'bad_nonnull_global_clear_then_guard_throw' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r41_nn'}}
     r41_clear(g_r41_nn);
     if (!g_r41_nn) throw 1;
 }
@@ -6150,4 +6150,193 @@ void test_r44_default_init_agg() {
     R44DefaultInitOkAgg ok{};
     (void)bad;
     (void)ok;
+}
+
+// -----------------------------------------------------------------------------
+// 57. Namespace-scope initializer CFG order & exceptional-exit contract checks
+// -----------------------------------------------------------------------------
+
+int g_r45_val = 0;
+int* g_r45_p = nullptr;
+int* g_r45_nn SAFECPP_NONNULL = &g_r45_val;
+int r45_consume(int* q SAFECPP_NONNULL) { return *q; }
+void r45_clear(int*& p) { p = nullptr; }
+void r45_clear_ne(int*& p) noexcept { p = nullptr; }
+extern void r45_may_throw();
+[[noreturn]] extern void r45_abort_noexcept() noexcept;
+[[noreturn]] extern void r45_fail_may_throw();
+
+int g_r45_ok_init = r45_consume((g_r45_p = &g_r45_val, g_r45_p));
+int g_r45_bad_init = r45_consume((g_r45_p = &g_r45_val, g_r45_p = nullptr, g_r45_p));  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'r45_consume' of 'g_r45_p'}}
+int* g_r45_nn_ok SAFECPP_NONNULL = (g_r45_p = &g_r45_val, g_r45_p);
+int* g_r45_nn_bad SAFECPP_NONNULL = (g_r45_p = &g_r45_val, g_r45_p = nullptr, g_r45_p);  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL variable 'g_r45_nn_bad' of 'g_r45_p'}}
+int g_r45_bad_escape = (r45_clear_ne(g_r45_nn), 0);  // expected-warning {{[null] initializer for 'g_r45_bad_escape' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r45_nn'}}
+int g_r45_ok_escape_restored = (r45_clear_ne(g_r45_nn), g_r45_nn = &g_r45_val, 0);
+int g_r45_bad_throw = (r45_clear_ne(g_r45_nn), throw 0, 0);  // expected-warning {{[null] initializer for 'g_r45_bad_throw' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r45_nn'}}
+
+struct R45FieldOkInit {
+    int* p SAFECPP_NONNULL = (g_r45_p = &g_r45_val, g_r45_p);
+};
+
+struct R45Box {
+    int* p SAFECPP_NONNULL = &g_r45_val;
+    void break_and_throw() {  // expected-warning {{[null] function 'break_and_throw' exits without upholding non-null contract for SAFECPP_NONNULL field 'this.p'}}
+        r45_clear_ne(p);
+        throw 0;
+    }
+};
+
+void bad_r45_throwing_clear_restored() {  // expected-warning {{[null] function 'bad_r45_throwing_clear_restored' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r45_nn'}}
+    r45_clear(g_r45_nn);
+    g_r45_nn = &g_r45_val;
+}
+
+void bad_r45_clear_global_then_throw() {  // expected-warning {{[null] function 'bad_r45_clear_global_then_throw' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r45_nn'}}
+    r45_clear_ne(g_r45_nn);
+    throw 0;
+}
+
+void bad_r45_clear_field_then_throw(R45Box& b) {  // expected-warning {{[null] function 'bad_r45_clear_field_then_throw' exits without upholding non-null contract for SAFECPP_NONNULL field 'b.p'}}
+    r45_clear_ne(b.p);
+    throw 0;
+}
+
+void ok_r45_clear_global_restored_in_throw_operand() {
+    r45_clear_ne(g_r45_nn);
+    throw (g_r45_nn = &g_r45_val, 0);
+}
+
+struct OkR45CtorClearSelfThenThrow {
+    int* self_p SAFECPP_NONNULL;
+    OkR45CtorClearSelfThenThrow() : self_p(&g_r45_val) {
+        r45_clear_ne(self_p);
+        throw 0;
+    }
+};
+
+struct BadR45CtorClearParamThenThrow {
+    int* self_p SAFECPP_NONNULL;
+    explicit BadR45CtorClearParamThenThrow(R45Box& b) : self_p(&g_r45_val) {  // expected-warning {{[null] function 'BadR45CtorClearParamThenThrow' exits without upholding non-null contract for SAFECPP_NONNULL field 'b.p'}}
+        r45_clear_ne(b.p);
+        throw 0;
+    }
+};
+
+struct BadR45CtorClearGlobalThenThrow {
+    int* self_p SAFECPP_NONNULL;
+    BadR45CtorClearGlobalThenThrow() : self_p(&g_r45_val) {  // expected-warning {{[null] function 'BadR45CtorClearGlobalThenThrow' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r45_nn'}}
+        r45_clear_ne(g_r45_nn);
+        throw 0;
+    }
+};
+
+struct BadR45CtorInitClearGlobalThenThrow {
+    int n;
+    int* self_p SAFECPP_NONNULL;
+    BadR45CtorInitClearGlobalThenThrow()  // expected-warning {{[null] function 'BadR45CtorInitClearGlobalThenThrow' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r45_nn'}}
+        : n((r45_clear_ne(g_r45_nn), throw 0, 0)), self_p(&g_r45_val) {}
+};
+
+struct OkR45CtorInitClearGlobalRestoredInBody {
+    int n;
+    int* self_p SAFECPP_NONNULL;
+    OkR45CtorInitClearGlobalRestoredInBody()
+        : n((r45_clear_ne(g_r45_nn), 0)), self_p(&g_r45_val) {
+        g_r45_nn = &g_r45_val;
+    }
+};
+
+void ok_r45_try_clear_throw_catch_restore() {
+    try {
+        r45_clear_ne(g_r45_nn);
+        throw 0;
+    } catch (...) {
+        g_r45_nn = &g_r45_val;
+    }
+}
+
+void bad_r45_try_clear_throw_catch_no_restore() {  // expected-warning {{[null] function 'bad_r45_try_clear_throw_catch_no_restore' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r45_nn'}}
+    try {
+        r45_clear_ne(g_r45_nn);
+        throw 0;
+    } catch (...) {
+    }
+}
+
+void ok_r45_try_clear_may_throw_catch_restore() {
+    try {
+        r45_clear_ne(g_r45_nn);
+        r45_may_throw();
+        g_r45_nn = &g_r45_val;
+    } catch (...) {
+        g_r45_nn = &g_r45_val;
+    }
+}
+
+void bad_r45_try_clear_may_throw_catch_no_restore() {  // expected-warning {{[null] function 'bad_r45_try_clear_may_throw_catch_no_restore' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r45_nn'}}
+    try {
+        r45_clear_ne(g_r45_nn);
+        r45_may_throw();
+        g_r45_nn = &g_r45_val;
+    } catch (...) {
+    }
+}
+
+void bad_r45_clear_ne_then_may_throw_then_restore() {  // expected-warning {{[null] function 'bad_r45_clear_ne_then_may_throw_then_restore' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r45_nn'}}
+    r45_clear_ne(g_r45_nn);
+    r45_may_throw();
+    g_r45_nn = &g_r45_val;
+}
+
+void ok_r45_clear_then_noexcept_noreturn() {
+    r45_clear_ne(g_r45_nn);
+    if (!g_r45_nn) r45_abort_noexcept();
+}
+
+void bad_r45_clear_then_throwing_noreturn() {  // expected-warning {{[null] function 'bad_r45_clear_then_throwing_noreturn' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r45_nn'}}
+    r45_clear_ne(g_r45_nn);
+    if (!g_r45_nn) r45_fail_may_throw();
+}
+
+void r45_def_throw(int n = (r45_clear_ne(g_r45_nn), throw 0, 0)) { (void)n; }
+void bad_r45_default_arg_clear_then_throw() {  // expected-warning {{[null] function 'bad_r45_default_arg_clear_then_throw' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r45_nn'}}
+    r45_def_throw();
+}
+
+void ok_r45_try_default_arg_catch_restore() {
+    try {
+        r45_def_throw();
+    } catch (...) {
+        g_r45_nn = &g_r45_val;
+    }
+}
+
+void bad_r45_try_default_arg_catch_no_restore() {  // expected-warning {{[null] function 'bad_r45_try_default_arg_catch_no_restore' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r45_nn'}}
+    try {
+        r45_def_throw();
+    } catch (...) {
+    }
+}
+
+struct R45AggDefInitThrow {
+    int n = (r45_clear_ne(g_r45_nn), throw 0, 0);
+};
+void bad_r45_agg_default_init_clear_then_throw() {  // expected-warning {{[null] function 'bad_r45_agg_default_init_clear_then_throw' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r45_nn'}}
+    R45AggDefInitThrow s{};
+    (void)s;
+}
+
+typedef void (*R45NoRetMayThrow)() __attribute__((noreturn));
+typedef void (*R45NoRetNoExcept)() noexcept __attribute__((noreturn));
+extern R45NoRetMayThrow g_r45_nr_fp SAFECPP_NONNULL;
+extern R45NoRetNoExcept g_r45_nr_ne_fp SAFECPP_NONNULL;
+
+void bad_r45_clear_then_indirect_throwing_noreturn() {  // expected-warning {{[null] function 'bad_r45_clear_then_indirect_throwing_noreturn' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r45_nn'}}
+    r45_clear_ne(g_r45_nn);
+    if (!g_r45_nn) g_r45_nr_fp();
+}
+
+void ok_r45_clear_then_indirect_noexcept_noreturn() {
+    r45_clear_ne(g_r45_nn);
+    if (!g_r45_nn) g_r45_nr_ne_fp();
 }

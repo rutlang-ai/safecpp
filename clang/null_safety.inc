@@ -3636,6 +3636,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         const Stmt* root_stmt;
         PreMoveStatusMap& pre_move_ctor_status;
         const llvm::SmallPtrSetImpl<const UnaryOperator*>* typeid_exempt_derefs = nullptr;
+        std::set<NonNullContractKey>* sub_exc_dirty = nullptr;
         llvm::DenseSet<const CXXDefaultArgExpr*> visited_default_args;
 
         std::set<PointerKey> expand_obj_aliases(const FlowState& st,
@@ -5636,7 +5637,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                  const llvm::DenseSet<const Stmt*>& cfg_stmts,
                  const Stmt* root_stmt,
                  PreMoveStatusMap& pre_move_ctor_status,
-                 const llvm::SmallPtrSetImpl<const UnaryOperator*>* typeid_exempt_derefs = nullptr)
+                 const llvm::SmallPtrSetImpl<const UnaryOperator*>* typeid_exempt_derefs = nullptr,
+                 std::set<NonNullContractKey>* sub_exc_dirty = nullptr)
             : owner(owner),
               enclosing_fn(enclosing_fn),
               state(state),
@@ -5644,7 +5646,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
               cfg_stmts(cfg_stmts),
               root_stmt(root_stmt),
               pre_move_ctor_status(pre_move_ctor_status),
-              typeid_exempt_derefs(typeid_exempt_derefs) {}
+              typeid_exempt_derefs(typeid_exempt_derefs),
+              sub_exc_dirty(sub_exc_dirty) {}
 
         // Never recurse into nested lambda bodies here (lambdas are analyzed as their own
         // CXXMethodDecl operator()), but still record init-capture escapes.
@@ -5724,9 +5727,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             FlowState sub_exit;
             bool has_normal_exit = false;
             bool cfg_built = false;
+            std::set<NonNullContractKey> exc_dirty;
             owner.run_cfg_on_stmt(enclosing_fn, init, sub_in, /*is_fn_body=*/false,
                                   emit_sub_diags, &sub_exit, &has_normal_exit, &cfg_built,
-                                  nullptr, nullptr, nullptr);
+                                  nullptr, nullptr, nullptr,
+                                  (!expr_in_sys && sub_exc_dirty) ? &exc_dirty : nullptr);
+            if (!expr_in_sys && sub_exc_dirty && !exc_dirty.empty()) {
+                sub_exc_dirty->insert(exc_dirty.begin(), exc_dirty.end());
+            }
             bool ok = true;
             if (!cfg_built) {
                 const bool prev_diag = diagnose;
@@ -5797,9 +5805,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             FlowState sub_exit;
             bool has_normal_exit = false;
             bool cfg_built = false;
+            std::set<NonNullContractKey> exc_dirty;
             owner.run_cfg_on_stmt(enclosing_fn, inner, sub_in, /*is_fn_body=*/false,
                                   emit_sub_diags, &sub_exit, &has_normal_exit, &cfg_built,
-                                  nullptr, nullptr, nullptr);
+                                  nullptr, nullptr, nullptr,
+                                  (!expr_in_sys && sub_exc_dirty) ? &exc_dirty : nullptr);
+            if (!expr_in_sys && sub_exc_dirty && !exc_dirty.empty()) {
+                sub_exc_dirty->insert(exc_dirty.begin(), exc_dirty.end());
+            }
             bool ok = true;
             if (!cfg_built) {
                 const bool prev_diag = diagnose;
@@ -5878,7 +5891,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                            rhs_feas);
                     if (rhs_feas) {
                         StmtFlow rhs_flow(owner, enclosing_fn, rhs_state, diagnose, cfg_stmts,
-                                          bo->getRHS(), pre_move_ctor_status, typeid_exempt_derefs);
+                                          bo->getRHS(), pre_move_ctor_status, typeid_exempt_derefs,
+                                          sub_exc_dirty);
                         rhs_flow.TraverseStmt(bo->getRHS());
                     }
                     FlowState sc_state = state;
@@ -5970,7 +5984,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 owner.refine_condition(co->getCond(), true, t_state, t_feas);
                 if (t_feas) {
                     StmtFlow tf(owner, enclosing_fn, t_state, diagnose, cfg_stmts,
-                                co->getTrueExpr(), pre_move_ctor_status, typeid_exempt_derefs);
+                                co->getTrueExpr(), pre_move_ctor_status, typeid_exempt_derefs,
+                                sub_exc_dirty);
                     tf.TraverseStmt(co->getTrueExpr());
                 }
                 FlowState f_state = state;
@@ -5978,7 +5993,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 owner.refine_condition(co->getCond(), false, f_state, f_feas);
                 if (f_feas) {
                     StmtFlow ff(owner, enclosing_fn, f_state, diagnose, cfg_stmts,
-                                co->getFalseExpr(), pre_move_ctor_status, typeid_exempt_derefs);
+                                co->getFalseExpr(), pre_move_ctor_status, typeid_exempt_derefs,
+                                sub_exc_dirty);
                     ff.TraverseStmt(co->getFalseExpr());
                 }
                 const bool capture_res = is_trackable_ptr_type(co->getType());
@@ -6011,7 +6027,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 owner.refine_condition(co->getCond(), true, t_state, t_feas);
                 if (t_feas) {
                     StmtFlow tf(owner, enclosing_fn, t_state, diagnose, cfg_stmts,
-                                co->getTrueExpr(), pre_move_ctor_status, typeid_exempt_derefs);
+                                co->getTrueExpr(), pre_move_ctor_status, typeid_exempt_derefs,
+                                sub_exc_dirty);
                     tf.TraverseStmt(co->getTrueExpr());
                 }
             }
@@ -6021,7 +6038,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 owner.refine_condition(co->getCond(), false, f_state, f_feas);
                 if (f_feas) {
                     StmtFlow ff(owner, enclosing_fn, f_state, diagnose, cfg_stmts,
-                                co->getFalseExpr(), pre_move_ctor_status, typeid_exempt_derefs);
+                                co->getFalseExpr(), pre_move_ctor_status, typeid_exempt_derefs,
+                                sub_exc_dirty);
                     ff.TraverseStmt(co->getFalseExpr());
                 }
             }
@@ -6044,7 +6062,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 owner.refine_condition(bco->getCommon(), false, f_state, f_feas);
                 if (f_feas) {
                     StmtFlow ff(owner, enclosing_fn, f_state, diagnose, cfg_stmts,
-                                bco->getFalseExpr(), pre_move_ctor_status, typeid_exempt_derefs);
+                                bco->getFalseExpr(), pre_move_ctor_status, typeid_exempt_derefs,
+                                sub_exc_dirty);
                     ff.TraverseStmt(bco->getFalseExpr());
                 }
                 const bool capture_res = is_trackable_ptr_type(bco->getType());
@@ -8150,7 +8169,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                          bool* cfg_built_out,
                          const llvm::DenseSet<const FieldDecl*>* omitted_ctor_fields,
                          const std::vector<PointerKey>* checked_ctor_fields,
-                         const CXXConstructorDecl* active_checked_ctor) {
+                         const CXXConstructorDecl* active_checked_ctor,
+                         std::set<NonNullContractKey>* exc_dirty_out = nullptr) {
         if (cfg_built_out) *cfg_built_out = false;
         if (!root_stmt) return true;
         CFG::BuildOptions opts;
@@ -8572,6 +8592,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         };
 
         bool any_dirty_contract_seen = !start_state.dirty_nonnull_contracts.empty();
+        std::set<NonNullContractKey> unhandled_exc_dirty;
         unsigned steps = 0;
         while (!worklist.empty() && steps < 65536) {
             ++steps;
@@ -8579,19 +8600,22 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             worklist.pop_front();
             FlowState state = in_states[block->getBlockID()];
             PreMoveStatusMap block_pre_move;
+            std::set<NonNullContractKey> block_exc_dirty;
             for (const CFGElement& elem : *block) {
                 if (auto cs = elem.getAs<CFGStmt>()) {
                     const Stmt* s = cs->getStmt();
                     if (!s || unevaluated_stmts.count(s) != 0) continue;
                     StmtFlow flow(*this, fn, state, /*diagnose=*/false, cfg_stmts, s,
-                                  block_pre_move, &typeid_exempt_derefs);
+                                  block_pre_move, &typeid_exempt_derefs, &block_exc_dirty);
                     flow.TraverseStmt(const_cast<Stmt*>(s));
                     capture_cond_arm_result(s, state, block_pre_move);
                 } else {
                     apply_implicit_dtor(elem, state);
                 }
             }
-            if (!state.dirty_nonnull_contracts.empty()) any_dirty_contract_seen = true;
+            if (!state.dirty_nonnull_contracts.empty() || !block_exc_dirty.empty()) {
+                any_dirty_contract_seen = true;
+            }
 
             const CFGTerminator term = block->getTerminator();
             const Expr* term_cond =
@@ -8602,6 +8626,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             const bool is_sc_term =
                 term_sc && (term_sc->getOpcode() == BO_LAnd || term_sc->getOpcode() == BO_LOr);
             const bool is_cond_branch = term_cond != nullptr && block->succ_size() == 2;
+            bool has_unwind_succ = false;
             unsigned edge_idx = 0;
             for (const CFGBlock::AdjacentBlock& adj : block->succs()) {
                 const unsigned cur_edge = edge_idx++;
@@ -8609,6 +8634,11 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 if (!succ) continue;
 
                 FlowState edge_state = state;
+                if (!term.getStmt() && block->succ_size() >= 2 && cur_edge > 0) {
+                    has_unwind_succ = true;
+                    edge_state.dirty_nonnull_contracts.insert(block_exc_dirty.begin(),
+                                                              block_exc_dirty.end());
+                }
                 bool feasible = true;
                 KnownBoolMap edge_known;
                 if (is_cond_branch) {
@@ -8626,6 +8656,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 if (!feasible) continue;
 
                 propagate_edge(propagate_edge, succ, edge_state, edge_known, /*depth=*/0);
+            }
+            if (!block_exc_dirty.empty() && !has_unwind_succ) {
+                unhandled_exc_dirty.insert(block_exc_dirty.begin(), block_exc_dirty.end());
             }
         }
 
@@ -8648,22 +8681,54 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
         }
 
-        // 5. Verify SAFECPP_NONNULL fields (including array elements) and invalidated persistent
-        // contracts are established / upheld on every normal exit.
+        // 5. Verify SAFECPP_NONNULL fields (including array elements) on normal exits and
+        // surviving persistent contracts on both normal and exceptional exits (exempting `*this`
+        // inside constructors and destructors when unwinding).
         const bool check_ctor_fields =
             is_fn_body && fn && active_checked_ctor && checked_ctor_fields &&
             !checked_ctor_fields->empty();
         const bool check_dirty_exit = is_fn_body && fn && any_dirty_contract_seen;
-        if (joined_exit_out || check_ctor_fields || check_dirty_exit) {
+        const bool check_exc_dirty = exc_dirty_out != nullptr && any_dirty_contract_seen;
+        if (joined_exit_out || check_ctor_fields || check_dirty_exit || check_exc_dirty) {
+            const bool exempt_this_on_exc =
+                fn && (isa<CXXConstructorDecl>(fn) || isa<CXXDestructorDecl>(fn));
             const CFGBlock& exit_block = cfg->getExit();
             std::set<PointerKey> unestablished;
             std::set<NonNullContractKey> exit_dirty;
+            auto record_exc_dirty_set = [&](const std::set<NonNullContractKey>& dirty) {
+                if (!check_dirty_exit && !check_exc_dirty) return;
+                for (const NonNullContractKey& dk : dirty) {
+                    if (exempt_this_on_exc && !dk.key.root) continue;
+                    if (check_dirty_exit) exit_dirty.insert(dk);
+                    if (check_exc_dirty) exc_dirty_out->insert(dk);
+                }
+            };
+            auto record_exc_dirty = [&](const FlowState& st) {
+                record_exc_dirty_set(st.dirty_nonnull_contracts);
+            };
+            record_exc_dirty_set(unhandled_exc_dirty);
+            auto call_may_unwind = [&](const CallExpr* call) -> bool {
+                if (!call || call->getBuiltinCallee() != 0) return false;
+                if (const FunctionDecl* callee = call->getDirectCallee()) {
+                    if (const auto* fpt = callee->getType()->getAs<FunctionProtoType>()) {
+                        return !fpt->isNothrow();
+                    }
+                    return true;
+                }
+                if (const auto* fpt = StmtFlow::extract_callee_proto(call)) {
+                    return !fpt->isNothrow();
+                }
+                return true;
+            };
             for (const CFGBlock::AdjacentBlock& padj : exit_block.preds()) {
                 const CFGBlock* pred = padj.getReachableBlock();
-                if (!pred || !visited[pred->getBlockID()] || pred->hasNoReturnElement()) continue;
+                if (!pred || !visited[pred->getBlockID()]) continue;
+                const bool is_noreturn_block = pred->hasNoReturnElement();
                 bool is_throw_block = false;
+                bool noreturn_may_unwind = false;
                 FlowState exit_state = in_states[pred->getBlockID()];
                 PreMoveStatusMap exit_pre_move;
+                std::set<NonNullContractKey> pred_exc_dirty;
                 for (const CFGElement& elem : *pred) {
                     if (auto cs = elem.getAs<CFGStmt>()) {
                         const Stmt* s = cs->getStmt();
@@ -8673,14 +8738,33 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             break;
                         }
                         StmtFlow flow(*this, fn, exit_state, /*diagnose=*/false, cfg_stmts, s,
-                                      exit_pre_move, &typeid_exempt_derefs);
+                                      exit_pre_move, &typeid_exempt_derefs, &pred_exc_dirty);
                         flow.TraverseStmt(const_cast<Stmt*>(s));
                         capture_cond_arm_result(s, exit_state, exit_pre_move);
+                        if (is_noreturn_block) {
+                            if (const auto* call = dyn_cast<CallExpr>(s)) {
+                                const FunctionDecl* callee = call->getDirectCallee();
+                                if (callee && callee->isNoReturn() && call_may_unwind(call)) {
+                                    noreturn_may_unwind = true;
+                                } else if (!callee) {
+                                    if (const auto* fpt = StmtFlow::extract_callee_proto(call);
+                                        fpt && fpt->getNoReturnAttr() && !fpt->isNothrow()) {
+                                        noreturn_may_unwind = true;
+                                    }
+                                }
+                            }
+                        }
                     } else {
                         apply_implicit_dtor(elem, exit_state);
                     }
                 }
-                if (is_throw_block) continue;
+                if (is_throw_block || is_noreturn_block) {
+                    if (is_throw_block || noreturn_may_unwind) {
+                        record_exc_dirty(exit_state);
+                    }
+                    record_exc_dirty_set(pred_exc_dirty);
+                    continue;
+                }
 
                 const CFGTerminator pterm = pred->getTerminator();
                 const Expr* pcond =
@@ -8694,7 +8778,11 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     if (sadj.getReachableBlock() != &exit_block) continue;
                     // With AddEHEdges enabled, a throwing call splits its block with no terminator
                     // statement: succ[0] is the normal fallthrough and succ[1..] are unwind edges.
-                    if (!pterm.getStmt() && pred->succ_size() >= 2 && cur_se > 0) continue;
+                    if (!pterm.getStmt() && pred->succ_size() >= 2 && cur_se > 0) {
+                        record_exc_dirty(exit_state);
+                        record_exc_dirty_set(pred_exc_dirty);
+                        continue;
+                    }
                     FlowState edge_exit = exit_state;
                     bool feasible = true;
                     if (p_is_cond) {
@@ -8972,11 +9060,25 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 }
                 FlowState init_exit_state;
                 bool has_normal_exit = false;
+                std::set<NonNullContractKey> init_exc_dirty;
                 if (!run_cfg_on_stmt(fn, const_cast<Expr*>(init_expr), entry_state,
                                      /*is_fn_body=*/false, /*emit_diags=*/true,
                                      &init_exit_state, &has_normal_exit, nullptr,
-                                     nullptr, nullptr, nullptr)) {
+                                     nullptr, nullptr, nullptr, &init_exc_dirty)) {
                     return;
+                }
+                if (!init_exc_dirty.empty()) {
+                    std::string fn_name = fn->getNameAsString();
+                    if (fn_name.empty()) fn_name = "constructor";
+                    for (const NonNullContractKey& dk : init_exc_dirty) {
+                        std::string kind;
+                        const std::string label = describe_nonnull_contract(dk, kind);
+                        report(SourceRange(fn->getLocation(), fn->getLocation()),
+                               "function '" + fn_name +
+                                   "' exits without upholding non-null contract for "
+                                   "SAFECPP_NONNULL " +
+                                   kind + " '" + label + "'");
+                    }
                 }
                 if (!has_normal_exit) continue;
                 entry_state = std::move(init_exit_state);
@@ -9199,13 +9301,26 @@ public:
             !is_decl_annotated_nonnull(fd, fd->getType()))
             return true;
         FlowState empty_state;
-        llvm::DenseSet<const Stmt*> empty_cfg;
-        check_nonnull_expr(init, init->getSourceRange(), empty_state,
-                           "initialization of SAFECPP_NONNULL field '" + fd->getNameAsString() +
-                               "'");
-        PreMoveStatusMap pre_move;
-        StmtFlow flow(*this, nullptr, empty_state, /*diagnose=*/true, empty_cfg, init, pre_move);
-        flow.TraverseStmt(init);
+        FlowState init_exit_state;
+        bool has_normal_exit = false;
+        bool cfg_built = false;
+        run_cfg_on_stmt(/*fn=*/nullptr, init, empty_state, /*is_fn_body=*/false,
+                        /*emit_diags=*/true, &init_exit_state, &has_normal_exit, &cfg_built,
+                        nullptr, nullptr, nullptr);
+        if (!cfg_built) {
+            llvm::DenseSet<const Stmt*> empty_cfg;
+            PreMoveStatusMap pre_move;
+            StmtFlow flow(*this, nullptr, empty_state, /*diagnose=*/true, empty_cfg, init,
+                          pre_move);
+            flow.TraverseStmt(init);
+            init_exit_state = empty_state;
+            has_normal_exit = true;
+        }
+        if (has_normal_exit) {
+            check_nonnull_expr(init, init->getSourceRange(), init_exit_state,
+                               "initialization of SAFECPP_NONNULL field '" + fd->getNameAsString() +
+                                   "'");
+        }
         return true;
     }
 
@@ -9318,20 +9433,43 @@ public:
             check_implicit_zero_init_record(v);
         }
         FlowState empty_state;
-        llvm::DenseSet<const Stmt*> empty_cfg;
-        if (is_decl_annotated_nonnull(v, v->getType())) {
-            check_nonnull_expr(v->getInit(), v->getInit()->getSourceRange(), empty_state,
-                               "initialization of SAFECPP_NONNULL variable '" +
-                                   v->getNameAsString() + "'");
+        FlowState init_exit_state;
+        bool has_normal_exit = false;
+        bool cfg_built = false;
+        std::set<NonNullContractKey> init_exc_dirty;
+        run_cfg_on_stmt(/*fn=*/nullptr, v->getInit(), empty_state, /*is_fn_body=*/false,
+                        /*emit_diags=*/true, &init_exit_state, &has_normal_exit, &cfg_built,
+                        nullptr, nullptr, nullptr, &init_exc_dirty);
+        if (!cfg_built) {
+            llvm::DenseSet<const Stmt*> empty_cfg;
+            PreMoveStatusMap pre_move;
+            StmtFlow flow(*this, nullptr, empty_state, /*diagnose=*/true, empty_cfg, v->getInit(),
+                          pre_move);
+            flow.TraverseStmt(v->getInit());
+            init_exit_state = empty_state;
+            has_normal_exit = true;
         }
-        if (v->hasGlobalStorage() && v->getType()->isPointerType()) {
-            check_nonnull_addr_leak(v->getInit(), v->getType(), v->getInit()->getSourceRange(),
-                                    empty_state);
+        if (has_normal_exit) {
+            if (is_decl_annotated_nonnull(v, v->getType())) {
+                check_nonnull_expr(v->getInit(), v->getInit()->getSourceRange(), init_exit_state,
+                                   "initialization of SAFECPP_NONNULL variable '" +
+                                       v->getNameAsString() + "'");
+            }
+            if (v->hasGlobalStorage() && v->getType()->isPointerType()) {
+                check_nonnull_addr_leak(v->getInit(), v->getType(), v->getInit()->getSourceRange(),
+                                        init_exit_state);
+            }
+            init_exc_dirty.insert(init_exit_state.dirty_nonnull_contracts.begin(),
+                                  init_exit_state.dirty_nonnull_contracts.end());
         }
-        PreMoveStatusMap pre_move;
-        StmtFlow flow(*this, nullptr, empty_state, /*diagnose=*/true, empty_cfg, v->getInit(),
-                      pre_move);
-        flow.TraverseStmt(v->getInit());
+        for (const NonNullContractKey& dk : init_exc_dirty) {
+            std::string kind;
+            const std::string label = describe_nonnull_contract(dk, kind);
+            report(SourceRange(v->getLocation(), v->getLocation()),
+                   "initializer for '" + v->getNameAsString() +
+                       "' exits without upholding non-null contract for SAFECPP_NONNULL " + kind +
+                       " '" + label + "'");
+        }
         return true;
     }
 

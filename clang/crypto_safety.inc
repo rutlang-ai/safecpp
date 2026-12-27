@@ -1384,6 +1384,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (!t.field.second.empty() && is_sensitive_metadata_field(t.field.second.back()))
                 return false;
             if (is_field_tainted(t.field, state)) return true;
+            if (t.field.first && state.vars.count(t.field.first) != 0) return true;
             if (is_intrinsically_sensitive_decl(t.field.first)) return true;
             if (is_sensitive_this_field_path(t.field)) return true;
             for (const auto* f : t.field.second)
@@ -1520,6 +1521,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (has_annot(mem->getMemberDecl(), "safecpp.sensitive")) return true;
             if (FieldPath path; member_path(mem, path, depth + 1)) {
                 if (is_field_tainted(path, state)) return true;
+                if (path.first && state.vars.count(path.first) != 0) return true;
                 if (is_intrinsically_sensitive_decl(path.first)) return true;
                 if (is_sensitive_this_field_path(path)) return true;
                 for (const auto* f : path.second)
@@ -2190,17 +2192,34 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         range_for_conds = std::move(saved_range_conds);
     }
 
-    static const VarDecl* unwrap_returned_record_var(const Expr* ret) {
+    const VarDecl* unwrap_returned_record_var(const Expr* ret) const {
+        if (!current_fn) return nullptr;
+        const QualType raw_ret = current_fn->getReturnType();
+        if (raw_ret.isNull() || raw_ret->isReferenceType()) return nullptr;
+        const QualType fn_ret = raw_ret.getCanonicalType().getUnqualifiedType();
+        if (!fn_ret->isRecordType()) return nullptr;
         while (ret) {
             ret = unwrap_value_wrappers(ret);
-            if (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(ret);
-                ctor && ctor->getNumArgs() == 1) {
+            if (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(ret)) {
+                const auto* cd = ctor->getConstructor();
+                if (!cd || ctor->getNumArgs() < 1 || !cd->isCopyOrMoveConstructor())
+                    return nullptr;
+                const QualType dst_ty =
+                    ctor->getType().getNonReferenceType().getCanonicalType().getUnqualifiedType();
+                const QualType arg_ty = ctor->getArg(0)
+                                            ->getType()
+                                            .getNonReferenceType()
+                                            .getCanonicalType()
+                                            .getUnqualifiedType();
+                if (dst_ty != fn_ret || arg_ty != fn_ret) return nullptr;
                 ret = ctor->getArg(0);
                 continue;
             }
             if (const auto* ref = dyn_cast_or_null<DeclRefExpr>(ret)) {
                 const auto* var = dyn_cast<VarDecl>(ref->getDecl());
-                if (var && var->getType()->isRecordType()) return var;
+                if (!var || var->getType()->isReferenceType()) return nullptr;
+                const QualType var_ty = var->getType().getCanonicalType().getUnqualifiedType();
+                if (var_ty == fn_ret) return var;
             }
             return nullptr;
         }

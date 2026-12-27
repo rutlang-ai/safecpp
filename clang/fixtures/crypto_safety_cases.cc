@@ -916,4 +916,48 @@ void bad_rule_d_array_of_raw_sensitive_structs() {
     fill_bytes(keys[0].bytes, sizeof(keys[0].bytes));
 }
 
+// Codex round 3, Finding 1 (PRRT_kwDOWaTJHM7JZ0oY): preserve whole-record taint on member reads.
+struct ByteHolder {
+    u8 byte;
+};
+
+struct PtrHolder {
+    const u8* p;
+};
+
+int bad_whole_record_taint_member_read(u8 secret SAFECPP_SENSITIVE) {
+    ByteHolder h{secret};
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (h.byte) return 1;
+    ByteHolder h2 = h;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (h2.byte) return 2;
+    return 0;
+}
+
+int bad_whole_record_taint_ptr_member(const u8* secret_ptr SAFECPP_SENSITIVE, const u8* other) {
+    PtrHolder ph{secret_ptr};
+    // expected-warning@+1 {{[crypto] non-constant-time comparison 'memcmp' on sensitive data}}
+    return memcmp(ph.p, other, 16);
+}
+
+// Codex round 3, Finding 2 (PRRT_kwDOWaTJHM7JZ0ob): reject converting-ctor returns for Rule D.
+struct ConvertedResult {
+    int summary = 0;
+    ConvertedResult(const RawKey&) noexcept : summary(1) {}
+};
+
+ConvertedResult bad_return_converting_ctor() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k')}}
+    RawKey k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+    return k;
+}
+
+RawKey good_return_same_type() {
+    RawKey k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+    return k;
+}
+
 }  // namespace crypto_cases

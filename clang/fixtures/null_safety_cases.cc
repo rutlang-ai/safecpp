@@ -656,14 +656,14 @@ int g_null_safety_int = 1;
 
 struct BadDefaultInitEmptyCtor {
     int* p SAFECPP_NONNULL = nullptr;  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p' of pointer expression}}
-    BadDefaultInitEmptyCtor() {}
+    BadDefaultInitEmptyCtor() {}  // expected-warning {{[null] constructor 'BadDefaultInitEmptyCtor' exits without establishing non-null contract for SAFECPP_NONNULL field 'p'}}
     int read() { return *p; }
 };
 
 struct BadDefaultInitMultiCtor {
     int* p SAFECPP_NONNULL = nullptr;  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p' of pointer expression}}
-    BadDefaultInitMultiCtor() {}
-    explicit BadDefaultInitMultiCtor(int) {}
+    BadDefaultInitMultiCtor() {}  // expected-warning {{[null] constructor 'BadDefaultInitMultiCtor' exits without establishing non-null contract for SAFECPP_NONNULL field 'p'}}
+    explicit BadDefaultInitMultiCtor(int) {}  // expected-warning {{[null] constructor 'BadDefaultInitMultiCtor' exits without establishing non-null contract for SAFECPP_NONNULL field 'p'}}
 };
 
 struct BadDefaultInitAggregate {
@@ -672,7 +672,7 @@ struct BadDefaultInitAggregate {
 
 struct BadDefaultInitCtorBody {
     int* p SAFECPP_NONNULL = nullptr;  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p' of pointer expression}}
-    BadDefaultInitCtorBody() {
+    BadDefaultInitCtorBody() {  // expected-warning {{[null] constructor 'BadDefaultInitCtorBody' exits without establishing non-null contract for SAFECPP_NONNULL field 'p'}}
         (void)*p;  // expected-warning {{[null] definite null pointer dereference of 'this.p'}}
     }
 };
@@ -2578,7 +2578,7 @@ struct BadCondInitNonNullFieldAssign {
     int x;
     int* p SAFECPP_NONNULL;
     int n;
-    BadCondInitNonNullFieldAssign(bool c)
+    BadCondInitNonNullFieldAssign(bool c)  // expected-warning {{[null] constructor 'BadCondInitNonNullFieldAssign' exits without establishing non-null contract for SAFECPP_NONNULL field 'p'}}
         : x(1), p(&x), n(c ? (p = nullptr, 0) : 0) {}  // expected-warning {{[null] definite null pointer assignment to SAFECPP_NONNULL field 'p' of pointer expression}}
 };
 
@@ -2948,3 +2948,146 @@ int bad_deref_slot_invalidated_by_other_struct_ptr(Slot** sp, Slot* other) {
     other->p = nullptr;
     return *(*sp)->p;  // expected-warning {{[null] member access of pointer '*sp' that may be null on at least one path}} expected-warning {{[null] dereference of pointer '(*sp).p' that may be null on at least one path}}
 }
+
+// -----------------------------------------------------------------------------
+// 31. Conditional arm result capture & initialized ctor field exit validation
+// -----------------------------------------------------------------------------
+
+int bad_cond_true_arm_mutates_cond_definite_null() {
+    int x = 1;
+    int* p = &x;
+    int* q = p ? (p = nullptr) : &x;
+    return *q;  // expected-warning {{[null] definite null pointer dereference of 'q'}}
+}
+
+int bad_cond_true_arm_mutates_cond_may_be_null(int* p) {
+    int x = 1;
+    int* q = p ? (p = nullptr) : &x;
+    return *q;  // expected-warning {{[null] dereference of pointer 'q' that may be null on at least one path}}
+}
+
+int ok_cond_null_selects_false_arm() {
+    int x = 1;
+    int* p = nullptr;
+    int* q = p ? (p = nullptr) : &x;
+    return *q;
+}
+
+int ok_cond_refine_self_or_fallback(int* p) {
+    int x = 1;
+    int* q = p ? p : &x;
+    return *q;
+}
+
+int ok_cond_false_arm_mutates_cond_returns_nonnull() {
+    int x = 1;
+    int* p = nullptr;
+    int* q = p ? &x : (p = &x);
+    return *q;
+}
+
+int bad_cond_false_arm_mutates_cond_returns_null() {
+    int x = 1;
+    int* p = nullptr;
+    int* q = p ? &x : (p = &x, nullptr);
+    return *q;  // expected-warning {{[null] definite null pointer dereference of 'q'}}
+}
+
+int bad_binary_cond_false_arm_mutates_cond_returns_null() {
+    int x = 1;
+    int* p = nullptr;
+    int* q = p ?: (p = &x, (int*)nullptr);
+    return *q;  // expected-warning {{[null] definite null pointer dereference of 'q'}}
+}
+
+int ok_binary_cond_fallback_nonnull(int* p) {
+    int x = 1;
+    int* q = p ?: &x;
+    return *q;
+}
+
+int bad_nested_cond_mutates_outer_cond() {
+    int x = 1;
+    int* p = &x;
+    bool c = true;
+    int* q = p ? (c ? (p = nullptr) : &x) : &x;
+    return *q;  // expected-warning {{[null] dereference of pointer 'q' that may be null on at least one path}}
+}
+
+inline void clear_nonnull_ref(int*& p) { p = nullptr; }
+
+struct BadCtorInitThenClear {
+    int x;
+    int* p SAFECPP_NONNULL;
+    BadCtorInitThenClear() : x(1), p(&x) { clear_nonnull_ref(p); }  // expected-warning {{[null] constructor 'BadCtorInitThenClear' exits without establishing non-null contract for SAFECPP_NONNULL field 'p'}}
+};
+
+struct BadCtorDefaultInitThenClear {
+    int x = 1;
+    int* p SAFECPP_NONNULL = &x;
+    BadCtorDefaultInitThenClear() { clear_nonnull_ref(p); }  // expected-warning {{[null] constructor 'BadCtorDefaultInitThenClear' exits without establishing non-null contract for SAFECPP_NONNULL field 'p'}}
+};
+
+struct BadCtorConditionalClear {
+    int x;
+    int* p SAFECPP_NONNULL;
+    BadCtorConditionalClear(bool c) : x(1), p(&x) {  // expected-warning {{[null] constructor 'BadCtorConditionalClear' exits without establishing non-null contract for SAFECPP_NONNULL field 'p'}}
+        if (c) clear_nonnull_ref(p);
+    }
+};
+
+struct BadCtorDelegatingClear {
+    int x;
+    int* p SAFECPP_NONNULL;
+    BadCtorDelegatingClear(int v) : x(v), p(&x) {}
+    BadCtorDelegatingClear() : BadCtorDelegatingClear(1) { clear_nonnull_ref(p); }  // expected-warning {{[null] constructor 'BadCtorDelegatingClear' exits without establishing non-null contract for SAFECPP_NONNULL field 'p'}}
+};
+
+struct OkCtorDelegating {
+    int x;
+    int* p SAFECPP_NONNULL;
+    OkCtorDelegating(int v) : x(v), p(&x) {}
+    OkCtorDelegating() : OkCtorDelegating(1) {}
+};
+
+struct OkCtorClearedThenRestored {
+    int x;
+    int* p SAFECPP_NONNULL;
+    OkCtorClearedThenRestored() : x(1), p(&x) {
+        clear_nonnull_ref(p);
+        p = &x;
+    }
+};
+
+struct BadCtorEscapeThis {
+    int x;
+    int* p SAFECPP_NONNULL;
+    BadCtorEscapeThis();
+};
+inline void mutate_ctor_this(BadCtorEscapeThis*) {}
+inline BadCtorEscapeThis::BadCtorEscapeThis() : x(1), p(&x) {  // expected-warning {{[null] constructor 'BadCtorEscapeThis' exits without establishing non-null contract for SAFECPP_NONNULL field 'p'}}
+    mutate_ctor_this(this);
+}
+
+struct CtorNestedInner {
+    int* p SAFECPP_NONNULL;
+};
+struct BadCtorNestedClear {
+    int x;
+    CtorNestedInner in;
+    BadCtorNestedClear() : x(1), in{&x} { clear_nonnull_ref(in.p); }  // expected-warning {{[null] constructor 'BadCtorNestedClear' exits without establishing non-null contract for SAFECPP_NONNULL field 'this.in.p'}}
+};
+struct OkCtorNestedPreserved {
+    int x;
+    CtorNestedInner in;
+    OkCtorNestedPreserved() : x(1), in{&x} {}
+};
+
+struct BadCtorInlineCondMutatesCond {
+    int x;
+    int* p;
+    int* q;
+    BadCtorInlineCondMutatesCond() : x(1), p(&x), q(p ? (p = nullptr) : &x) {
+        (void)*q;  // expected-warning {{[null] definite null pointer dereference of 'this.q'}}
+    }
+};

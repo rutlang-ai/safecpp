@@ -4684,3 +4684,127 @@ void ok_nonnull_arg_initialized_by_earlier_arg(int& x) {
     int* p = nullptr;
     takes_int_then_nonnull((p = &x, 0), p);  // expected-warning {{unsequenced modification and access to 'p'}}
 }
+
+// -----------------------------------------------------------------------------
+// 46. Receiver alias snapshots, ctor non-null arg snapshots, inherited ctor NN
+// -----------------------------------------------------------------------------
+
+struct RecvSnapSlot {
+    int* p;
+    void clear(int) { p = nullptr; }
+    void operator()(int) { p = nullptr; }
+};
+struct RecvSnapNoDelete {
+    void operator()(RecvSnapSlot*) const {}
+};
+
+int bad_recv_alias_reassigned_in_arg(int& x) {
+    RecvSnapSlot s{&x}, t{&x};
+    RecvSnapSlot* a = &s;
+    a->clear((a = &t, 0));
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int ok_recv_alias_reassigned_in_arg_other(int& x) {
+    RecvSnapSlot s{&x}, t{&x};
+    RecvSnapSlot* a = &s;
+    a->clear((a = &t, 0));
+    return *t.p;
+}
+
+int bad_recv_deref_reassigned_in_arg(int& x) {
+    RecvSnapSlot s{&x}, t{&x};
+    RecvSnapSlot* a = &s;
+    (*a).clear((a = &t, 0));
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_recv_ptrmem_reassigned_in_arg(int& x) {
+    RecvSnapSlot s{&x}, t{&x};
+    RecvSnapSlot* a = &s;
+    void (RecvSnapSlot::*pm)(int) = &RecvSnapSlot::clear;
+    (a->*pm)((a = &t, 0));
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_recv_operator_call_reassigned_in_arg(int& x) {
+    RecvSnapSlot s{&x}, t{&x};
+    RecvSnapSlot* a = &s;
+    (*a)((a = &t, 0));
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_recv_smart_ptr_reset_in_arg(int& x) {
+    RecvSnapSlot s{&x}, t{&x};
+    std::unique_ptr<RecvSnapSlot, RecvSnapNoDelete> sp(&s);
+    if (!sp || !s.p) return 0;
+    sp->clear((sp.reset(&t), 0));
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int ok_recv_smart_ptr_reset_in_arg_other(int& x) {
+    RecvSnapSlot s{&x}, t{&x};
+    std::unique_ptr<RecvSnapSlot, RecvSnapNoDelete> sp(&s);
+    if (!sp || !t.p) return 0;
+    sp->clear((sp.reset(&t), 0));
+    return *t.p;
+}
+
+struct CtorSnapNN {
+    CtorSnapNN(int* p SAFECPP_NONNULL, int) { *p = 1; }
+};
+
+void bad_ctor_list_init_nonnull_mutated_by_later_arg(int& x) {
+    int* p = nullptr;
+    CtorSnapNN c{p, (p = &x, 0)};  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'CtorSnapNN'}}
+    (void)c;
+}
+
+void ok_ctor_list_init_nonnull_reverse(int& x) {
+    int* p = &x;
+    CtorSnapNN c{p, (p = nullptr, 0)};
+    (void)c;
+}
+
+extern void clear_inherited_nn_ref(int*& p);
+
+struct InheritedCtorBaseNN {
+    int* p SAFECPP_NONNULL;
+    explicit InheritedCtorBaseNN(int& x) : p(&x) {}
+};
+
+struct OkDerivedPreservesInherited : InheritedCtorBaseNN {
+    explicit OkDerivedPreservesInherited(int& x) : InheritedCtorBaseNN(x) {}
+};
+
+struct BadDerivedClearsInherited : InheritedCtorBaseNN {
+    explicit BadDerivedClearsInherited(int& x) : InheritedCtorBaseNN(x) {  // expected-warning {{[null] constructor 'BadDerivedClearsInherited' exits without establishing non-null contract for SAFECPP_NONNULL field 'p'}}
+        clear_inherited_nn_ref(p);
+    }
+};
+
+struct BadDerivedNullsInherited : InheritedCtorBaseNN {
+    explicit BadDerivedNullsInherited(int& x) : InheritedCtorBaseNN(x) {  // expected-warning {{[null] constructor 'BadDerivedNullsInherited' exits without establishing non-null contract for SAFECPP_NONNULL field 'p'}}
+        p = nullptr;  // expected-warning {{[null] definite null pointer assignment to SAFECPP_NONNULL field 'p'}}
+    }
+};
+
+struct OkDerivedRestoresInherited : InheritedCtorBaseNN {
+    explicit OkDerivedRestoresInherited(int& x) : InheritedCtorBaseNN(x) {
+        clear_inherited_nn_ref(p);
+        p = &x;
+    }
+};
+
+struct BadGrandChildClearsInherited : OkDerivedPreservesInherited {
+    explicit BadGrandChildClearsInherited(int& x) : OkDerivedPreservesInherited(x) {  // expected-warning {{[null] constructor 'BadGrandChildClearsInherited' exits without establishing non-null contract for SAFECPP_NONNULL field 'p'}}
+        clear_inherited_nn_ref(p);
+    }
+};
+
+struct BadOuterClearsEmbeddedDerivedInherited {
+    OkDerivedPreservesInherited dm;
+    explicit BadOuterClearsEmbeddedDerivedInherited(int& x) : dm(x) {  // expected-warning {{[null] constructor 'BadOuterClearsEmbeddedDerivedInherited' exits without establishing non-null contract for SAFECPP_NONNULL field 'this.dm.p'}}
+        clear_inherited_nn_ref(dm.p);
+    }
+};

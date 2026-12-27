@@ -26,6 +26,69 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
     SourceRange diag_range_override;
     unsigned default_init_depth = 0;
     unsigned default_arg_depth = 0;
+    std::set<const CXXConstructorDecl*> checked_defaulted_ctors;
+
+    struct ThisDependencyFinder : public RecursiveASTVisitor<ThisDependencyFinder> {
+        const RecordDecl* owner_rd = nullptr;
+        bool found = false;
+
+        explicit ThisDependencyFinder(const RecordDecl* rd) : owner_rd(rd) {}
+
+        bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
+        bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+        bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+        bool TraverseRecordDecl(RecordDecl*) { return true; }
+
+        bool TraverseLambdaExpr(LambdaExpr* le) {
+            if (!le) return true;
+            for (const LambdaCapture& cap : le->captures()) {
+                if (cap.capturesThis()) {
+                    found = true;
+                    return false;
+                }
+            }
+            for (Expr* cinit : le->capture_inits()) {
+                if (cinit && !TraverseStmt(cinit)) return false;
+            }
+            return true;
+        }
+
+        bool VisitCXXThisExpr(CXXThisExpr* te) {
+            if (!te) return true;
+            if (!owner_rd) {
+                found = true;
+                return false;
+            }
+            const CXXRecordDecl* te_rec = te->getType()->getPointeeCXXRecordDecl();
+            const CXXRecordDecl* cxx_owner = dyn_cast<CXXRecordDecl>(owner_rd);
+            if (!te_rec || te_rec->getCanonicalDecl() == owner_rd->getCanonicalDecl() ||
+                (cxx_owner && cxx_owner->hasDefinition() && cxx_owner->isDerivedFrom(te_rec))) {
+                found = true;
+                return false;
+            }
+            return true;
+        }
+    };
+
+    static bool expr_uses_enclosing_this(const Expr* init, const RecordDecl* owner_rd) {
+        if (!init) return false;
+        ThisDependencyFinder finder(owner_rd);
+        finder.TraverseStmt(const_cast<Expr*>(init));
+        return finder.found;
+    }
+
+    static bool record_has_deferred_nonnull_field(const RecordDecl* rd) {
+        if (!rd || !rd->isCompleteDefinition()) return false;
+        for (const FieldDecl* fd : rd->fields()) {
+            if (!fd || !fd->hasInClassInitializer()) continue;
+            if (!is_trackable_ptr_type(fd->getType()) ||
+                !is_decl_annotated_nonnull(fd, fd->getType())) {
+                continue;
+            }
+            if (expr_uses_enclosing_this(fd->getInClassInitializer(), rd)) return true;
+        }
+        return false;
+    }
 
     struct PointerKey {
         // nullptr root represents `this` inside a member function; otherwise a local/global VarDecl.
@@ -214,6 +277,11 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         // local variables.
         std::map<const VarDecl*, std::set<NonNullContractKey>> ref_nonnull_contracts;
         std::map<const VarDecl*, std::set<NonNullContractKey>> ptr_slot_nonnull_contracts;
+        // Persistent SAFECPP_NONNULL contracts mutably aliased by an object (or subobject) that
+        // may execute a destructor or member call after a restoring assignment.
+        std::map<PointerKey, std::set<NonNullContractKey>> obj_nonnull_contracts;
+        // Same for temporary objects keyed by their CXXBindTemporaryExpr.
+        std::map<const CXXBindTemporaryExpr*, std::set<NonNullContractKey>> temp_nonnull_contracts;
 
         bool operator==(const FlowState& o) const {
             return proven_nonnull == o.proven_nonnull && proven_null == o.proven_null &&
@@ -234,7 +302,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                    pre_arg_targets == o.pre_arg_targets &&
                    dirty_nonnull_contracts == o.dirty_nonnull_contracts &&
                    ref_nonnull_contracts == o.ref_nonnull_contracts &&
-                   ptr_slot_nonnull_contracts == o.ptr_slot_nonnull_contracts;
+                   ptr_slot_nonnull_contracts == o.ptr_slot_nonnull_contracts &&
+                   obj_nonnull_contracts == o.obj_nonnull_contracts &&
+                   temp_nonnull_contracts == o.temp_nonnull_contracts;
         }
     };
 
@@ -1322,6 +1392,18 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         }
         for (const auto& kv : incoming.ptr_slot_nonnull_contracts) {
             auto& target = dst.ptr_slot_nonnull_contracts[kv.first];
+            for (const auto& ck : kv.second) {
+                if (target.insert(ck).second) changed = true;
+            }
+        }
+        for (const auto& kv : incoming.obj_nonnull_contracts) {
+            auto& target = dst.obj_nonnull_contracts[kv.first];
+            for (const auto& ck : kv.second) {
+                if (target.insert(ck).second) changed = true;
+            }
+        }
+        for (const auto& kv : incoming.temp_nonnull_contracts) {
+            auto& target = dst.temp_nonnull_contracts[kv.first];
             for (const auto& ck : kv.second) {
                 if (target.insert(ck).second) changed = true;
             }
@@ -2900,6 +2982,483 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         }
     }
 
+    static bool is_mutable_alias_holder_type(QualType ty) {
+        if (ty.isNull()) return false;
+        const QualType nonref = ty.getNonReferenceType();
+        if (ty->isReferenceType() && !nonref.isConstQualified() && is_trackable_ptr_type(nonref)) {
+            return true;
+        }
+        if (nonref->isPointerType()) {
+            const QualType pt = nonref->getPointeeType();
+            if (pt->isRecordType()) return true;
+            if (!pt.isConstQualified() &&
+                (pt->isPointerType() || pt->isVoidType() || pt->isMemberPointerType())) {
+                return true;
+            }
+        }
+        return nonref->isRecordType() || nonref->isArrayType() || is_smart_ptr_type(nonref);
+    }
+
+    static void collect_obj_nonnull_contracts_for_key(const FlowState& state,
+                                                      const PointerKey& rk,
+                                                      std::set<NonNullContractKey>& out) {
+        for (const auto& kv : state.obj_nonnull_contracts) {
+            if (kv.first.has_prefix(rk) || rk.has_prefix(kv.first)) {
+                out.insert(kv.second.begin(), kv.second.end());
+            }
+        }
+    }
+
+    static void redirty_obj_nonnull_contracts_for_key(FlowState& state, const PointerKey& rk) {
+        for (const auto& kv : state.obj_nonnull_contracts) {
+            if (kv.first.has_prefix(rk) || rk.has_prefix(kv.first)) {
+                state.dirty_nonnull_contracts.insert(kv.second.begin(), kv.second.end());
+            }
+        }
+    }
+
+    void redirty_obj_nonnull_contracts_with_aliases(FlowState& state,
+                                                    const PointerKey& rk,
+                                                    bool allow_escaped_fallback) const {
+        redirty_obj_nonnull_contracts_for_key(state, rk);
+        bool matched_alias = false;
+        bool is_unknown = false;
+        for (const PointerKey& unk : state.unknown_obj_ptrs) {
+            if (rk.has_prefix(unk)) {
+                is_unknown = true;
+                break;
+            }
+        }
+        for (const auto& kv : state.obj_ptr_aliases) {
+            if (!rk.has_prefix(kv.first)) continue;
+            matched_alias = true;
+            llvm::SmallVector<const FieldDecl*, 4> suffix(
+                rk.fields.begin() + kv.first.fields.size(), rk.fields.end());
+            for (const PointerKey& tgt : kv.second) {
+                PointerKey mapped;
+                if (append_fields(tgt, suffix, mapped)) {
+                    redirty_obj_nonnull_contracts_for_key(state, mapped);
+                }
+            }
+        }
+        if (is_unknown || (!matched_alias && allow_escaped_fallback)) {
+            for (const PointerKey& ek : state.escaped_obj_keys) {
+                redirty_obj_nonnull_contracts_for_key(state, ek);
+            }
+        }
+    }
+
+    void redirty_ptr_dtor_contracts(const CXXDeleteExpr* de, FlowState& state) const {
+        if (!de) return;
+        const QualType dt = context.getBaseElementType(de->getDestroyedType());
+        if (const CXXRecordDecl* rd = dt->getAsCXXRecordDecl()) {
+            if (rd->hasDefinition() && rd->hasTrivialDestructor() && !rd->isPolymorphic()) {
+                return;
+            }
+        }
+        const Expr* arg = de->getArgument();
+        if (!arg) return;
+        llvm::SmallVector<const Expr*, 4> branches;
+        collect_ptr_expr_branches(arg, branches);
+        for (const Expr* b : branches) {
+            PointerKey arg_key;
+            if (extract_pointer_key_raw(b, state, arg_key)) {
+                redirty_obj_nonnull_contracts_with_aliases(state, arg_key,
+                                                           /*allow_escaped_fallback=*/true);
+            }
+        }
+    }
+
+    void collect_expr_nonnull_contracts(const Expr* expr,
+                                        QualType slot_ty,
+                                        const FlowState& state,
+                                        std::set<NonNullContractKey>& out,
+                                        unsigned depth = 0) const {
+        if (!expr || depth >= 12) return;
+        const Expr* e = expr;
+        while (e) {
+            if (const auto* pe = dyn_cast<ParenExpr>(e)) {
+                e = pe->getSubExpr();
+            } else if (const auto* ewc = dyn_cast<ExprWithCleanups>(e)) {
+                e = ewc->getSubExpr();
+            } else if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(e)) {
+                e = mte->getSubExpr();
+            } else if (const auto* sil = dyn_cast<CXXStdInitializerListExpr>(e)) {
+                e = sil->getSubExpr();
+            } else if (const auto* imp = dyn_cast<ImplicitCastExpr>(e)) {
+                e = imp->getSubExpr();
+            } else if (const auto* die = dyn_cast<CXXDefaultInitExpr>(e)) {
+                e = die->getExpr();
+            } else {
+                break;
+            }
+        }
+        if (!e) return;
+        if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(e)) {
+            if (auto it = state.temp_nonnull_contracts.find(bte);
+                it != state.temp_nonnull_contracts.end()) {
+                out.insert(it->second.begin(), it->second.end());
+            }
+            collect_expr_nonnull_contracts(bte->getSubExpr(), slot_ty, state, out, depth + 1);
+            return;
+        }
+        if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+            collect_expr_nonnull_contracts(co->getTrueExpr(), slot_ty, state, out, depth + 1);
+            collect_expr_nonnull_contracts(co->getFalseExpr(), slot_ty, state, out, depth + 1);
+            return;
+        }
+        if (const auto* bco = dyn_cast<BinaryConditionalOperator>(e)) {
+            collect_expr_nonnull_contracts(bco->getCommon(), slot_ty, state, out, depth + 1);
+            collect_expr_nonnull_contracts(bco->getFalseExpr(), slot_ty, state, out, depth + 1);
+            return;
+        }
+        if (const auto* lam = dyn_cast<LambdaExpr>(e)) {
+            auto ci = lam->capture_init_begin();
+            for (const LambdaCapture& cap : lam->captures()) {
+                const Expr* cinit = (ci != lam->capture_init_end()) ? *ci++ : nullptr;
+                if (!cap.capturesVariable()) continue;
+                const auto* cv = dyn_cast_or_null<VarDecl>(cap.getCapturedVar());
+                if (cap.getCaptureKind() == LCK_ByRef) {
+                    if (lam->isInitCapture(&cap) && cinit) {
+                        const QualType cty = cv ? cv->getType() : QualType{};
+                        collect_expr_nonnull_contracts(cinit, cty, state, out, depth + 1);
+                    } else if (cv) {
+                        if (is_trackable_ptr_type(cv->getType())) {
+                            if (auto cit = state.ref_nonnull_contracts.find(cv);
+                                cit != state.ref_nonnull_contracts.end()) {
+                                out.insert(cit->second.begin(), cit->second.end());
+                            }
+                            if (is_persistent_nonnull_key(PointerKey{cv, {}})) {
+                                out.insert({PointerKey{cv, {}}, false, false});
+                            }
+                        } else if (cv->getType().getNonReferenceType()->isRecordType() ||
+                                   cv->getType().getNonReferenceType()->isArrayType()) {
+                            collect_obj_nonnull_contracts_for_key(state, PointerKey{cv, {}}, out);
+                        }
+                    }
+                } else if (cap.getCaptureKind() == LCK_ByCopy) {
+                    if (lam->isInitCapture(&cap) && cinit) {
+                        const QualType cty = cv ? cv->getType() : QualType{};
+                        if (is_mutable_alias_holder_type(cty)) {
+                            collect_expr_nonnull_contracts(cinit, cty, state, out, depth + 1);
+                        }
+                    } else if (cv && is_mutable_alias_holder_type(cv->getType())) {
+                        if (auto cit = state.ptr_slot_nonnull_contracts.find(cv);
+                            cit != state.ptr_slot_nonnull_contracts.end()) {
+                            out.insert(cit->second.begin(), cit->second.end());
+                        }
+                        collect_obj_nonnull_contracts_for_key(state, PointerKey{cv, {}}, out);
+                    }
+                }
+            }
+            return;
+        }
+        if (const auto* ne = dyn_cast<CXXNewExpr>(e)) {
+            if (ne->hasInitializer()) {
+                collect_expr_nonnull_contracts(ne->getInitializer(), QualType{}, state, out,
+                                               depth + 1);
+            }
+            return;
+        }
+        if (!slot_ty.isNull() && slot_ty->isReferenceType() &&
+            !slot_ty.getNonReferenceType().isConstQualified() &&
+            is_trackable_ptr_type(slot_ty.getNonReferenceType())) {
+            collect_nonnull_contract_keys(unwrap_rvalue_ref_expr(e), state, out);
+            return;
+        }
+        if (!slot_ty.isNull() && slot_ty->isPointerType() &&
+            !slot_ty->getPointeeType().isConstQualified() &&
+            (slot_ty->getPointeeType()->isPointerType() ||
+             slot_ty->getPointeeType()->isVoidType() ||
+             slot_ty->getPointeeType()->isMemberPointerType())) {
+            llvm::SmallVector<const Expr*, 4> branches;
+            collect_ptr_expr_branches(e, branches);
+            for (const Expr* b : branches) {
+                const Expr* stripped = strip_trivial_wrappers(b);
+                if (const auto* imp = dyn_cast_or_null<ImplicitCastExpr>(stripped);
+                    imp && imp->getCastKind() == CK_BitCast) {
+                    stripped = strip_trivial_wrappers(imp->getSubExpr());
+                }
+                if (!stripped) continue;
+                if (const auto* uo = dyn_cast<UnaryOperator>(stripped);
+                    uo && uo->getOpcode() == UO_AddrOf) {
+                    if (uo->getSubExpr() && is_trackable_ptr_type(uo->getSubExpr()->getType())) {
+                        collect_nonnull_contract_keys(uo->getSubExpr(), state, out);
+                    }
+                    continue;
+                }
+                PointerKey pk;
+                if (extract_pointer_key_raw(stripped, state, pk)) {
+                    if (pk.root && pk.fields.empty()) {
+                        if (auto cit = state.ptr_slot_nonnull_contracts.find(pk.root);
+                            cit != state.ptr_slot_nonnull_contracts.end()) {
+                            out.insert(cit->second.begin(), cit->second.end());
+                        }
+                        if (auto sit = state.ptr_slot_aliases.find(pk.root);
+                            sit != state.ptr_slot_aliases.end()) {
+                            for (const PointerKey& t : sit->second) {
+                                if (is_persistent_nonnull_key(t)) out.insert({t, false, false});
+                            }
+                        }
+                    }
+                    collect_obj_nonnull_contracts_for_key(state, pk, out);
+                }
+            }
+            return;
+        }
+        auto collect_agg = [&](QualType agg_ty, const Expr* const* inits, unsigned num_inits,
+                               const Expr* array_filler, const FieldDecl* union_field,
+                               bool is_paren_init) {
+            if (agg_ty->isArrayType()) {
+                const QualType elem_ty = context.getBaseElementType(agg_ty);
+                for (unsigned i = 0; i < num_inits; ++i) {
+                    if (inits[i]) {
+                        collect_expr_nonnull_contracts(inits[i], elem_ty, state, out, depth + 1);
+                    }
+                }
+                if (array_filler) {
+                    collect_expr_nonnull_contracts(array_filler, elem_ty, state, out, depth + 1);
+                }
+                return;
+            }
+            const RecordDecl* rd = agg_ty->getAsRecordDecl();
+            if (!rd || !rd->isCompleteDefinition()) return;
+            if (rd->isUnion()) {
+                const FieldDecl* active = union_field;
+                if (!active && is_paren_init && num_inits > 0) {
+                    for (const FieldDecl* fd : rd->fields()) {
+                        if (!fd->isUnnamedBitField()) {
+                            active = fd;
+                            break;
+                        }
+                    }
+                }
+                if (active && num_inits > 0 && inits[0] &&
+                    is_mutable_alias_holder_type(active->getType())) {
+                    collect_expr_nonnull_contracts(inits[0], active->getType(), state, out,
+                                                   depth + 1);
+                }
+                return;
+            }
+            unsigned idx = 0;
+            if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
+                for (const CXXBaseSpecifier& base : cxx_rd->bases()) {
+                    if (idx >= num_inits) return;
+                    if (inits[idx]) {
+                        collect_expr_nonnull_contracts(inits[idx], base.getType(), state, out,
+                                                       depth + 1);
+                    }
+                    ++idx;
+                }
+            }
+            for (const FieldDecl* fd : rd->fields()) {
+                if (fd->isUnnamedBitField()) continue;
+                if (idx >= num_inits) break;
+                const Expr* elem = inits[idx++];
+                if (elem && is_mutable_alias_holder_type(fd->getType())) {
+                    collect_expr_nonnull_contracts(elem, fd->getType(), state, out, depth + 1);
+                }
+            }
+        };
+        if (const auto* ile = dyn_cast<InitListExpr>(e)) {
+            const InitListExpr* sem = ile->getSemanticForm() ? ile->getSemanticForm() : ile;
+            collect_agg(sem->getType(), sem->getInits(), sem->getNumInits(), sem->getArrayFiller(),
+                        sem->getInitializedFieldInUnion(), /*is_paren_init=*/false);
+            return;
+        }
+#if LLVM_VERSION_MAJOR >= 16
+        if (const auto* pl = dyn_cast<CXXParenListInitExpr>(e)) {
+            const auto inits = pl->getInitExprs();
+            collect_agg(pl->getType(), inits.data(), static_cast<unsigned>(inits.size()),
+                        pl->getArrayFiller(), pl->getInitializedFieldInUnion(),
+                        /*is_paren_init=*/true);
+            return;
+        }
+#endif
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            if (cd && (cd->isCopyConstructor() || cd->isMoveConstructor()) &&
+                ctor->getNumArgs() >= 1) {
+                collect_expr_nonnull_contracts(ctor->getArg(0), QualType{}, state, out, depth + 1);
+                return;
+            }
+            for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                const QualType pty =
+                    (cd && i < cd->getNumParams()) ? cd->getParamDecl(i)->getType() : QualType{};
+                if (is_mutable_alias_holder_type(pty) ||
+                    (pty.isNull() && is_mutable_alias_holder_type(ctor->getArg(i)->getType()))) {
+                    collect_expr_nonnull_contracts(ctor->getArg(i), pty, state, out, depth + 1);
+                }
+            }
+            return;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                (callee->getName() == "move" || callee->getName() == "forward") &&
+                call->getNumArgs() == 1) {
+                collect_expr_nonnull_contracts(call->getArg(0), QualType{}, state, out, depth + 1);
+                return;
+            }
+            if (is_known_pure_non_mutating_call(call, callee)) return;
+            if (const auto* mc = dyn_cast<CXXMemberCallExpr>(call)) {
+                if (const Expr* obj = mc->getImplicitObjectArgument()) {
+                    collect_expr_nonnull_contracts(obj, QualType{}, state, out, depth + 1);
+                }
+            }
+            const unsigned arg_offset = StmtFlow::member_operator_arg_offset(call, callee);
+            for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
+                const unsigned pi = i - arg_offset;
+                const QualType pty = (callee && pi < callee->getNumParams())
+                                         ? callee->getParamDecl(pi)->getType()
+                                         : QualType{};
+                if (is_mutable_alias_holder_type(pty) ||
+                    (pty.isNull() && is_mutable_alias_holder_type(call->getArg(i)->getType()))) {
+                    collect_expr_nonnull_contracts(call->getArg(i), pty, state, out, depth + 1);
+                }
+            }
+            return;
+        }
+        if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+            if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                if (auto lit = state.lambda_ref_captures.find(vd);
+                    lit != state.lambda_ref_captures.end()) {
+                    for (const PointerKey& ck : lit->second) {
+                        if (is_persistent_nonnull_key(ck)) out.insert({ck, false, false});
+                    }
+                }
+            }
+        }
+        PointerKey pk;
+        if (extract_pointer_key_raw(e, state, pk)) {
+            collect_obj_nonnull_contracts_for_key(state, pk, out);
+            if (e->getType()->isPointerType()) {
+                for (const auto& kv : state.obj_ptr_aliases) {
+                    if (!pk.has_prefix(kv.first)) continue;
+                    llvm::SmallVector<const FieldDecl*, 4> suffix(
+                        pk.fields.begin() + kv.first.fields.size(), pk.fields.end());
+                    for (const PointerKey& tgt : kv.second) {
+                        PointerKey mapped;
+                        if (append_fields(tgt, suffix, mapped)) {
+                            collect_obj_nonnull_contracts_for_key(state, mapped, out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    void record_obj_nonnull_contracts(const PointerKey& prefix,
+                                      const Expr* init_expr,
+                                      FlowState& state,
+                                      unsigned depth = 0) const {
+        if (!init_expr || depth >= 4) return;
+        const Expr* e = init_expr;
+        while (e) {
+            if (const auto* pe = dyn_cast<ParenExpr>(e)) {
+                e = pe->getSubExpr();
+            } else if (const auto* ewc = dyn_cast<ExprWithCleanups>(e)) {
+                e = ewc->getSubExpr();
+            } else if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(e)) {
+                e = mte->getSubExpr();
+            } else if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(e)) {
+                e = bte->getSubExpr();
+            } else if (const auto* die = dyn_cast<CXXDefaultInitExpr>(e)) {
+                e = die->getExpr();
+            } else if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
+                e = fce->getSubExpr();
+            } else if (const auto* ctor = dyn_cast<CXXConstructExpr>(e);
+                       ctor && ctor->isElidable() && ctor->getNumArgs() == 1) {
+                e = ctor->getArg(0);
+            } else {
+                break;
+            }
+        }
+        if (!e) return;
+        auto record_agg = [&](QualType agg_ty, const Expr* const* inits, unsigned num_inits,
+                              const Expr* array_filler, const FieldDecl* union_field,
+                              bool is_paren_init) {
+            if (agg_ty->isArrayType()) {
+                std::set<NonNullContractKey> ckeys;
+                collect_expr_nonnull_contracts(e, QualType{}, state, ckeys, 0);
+                if (!ckeys.empty()) {
+                    state.obj_nonnull_contracts[prefix].insert(ckeys.begin(), ckeys.end());
+                }
+                (void)inits;
+                (void)num_inits;
+                (void)array_filler;
+                return;
+            }
+            const RecordDecl* rd = agg_ty->getAsRecordDecl();
+            if (!rd || !rd->isCompleteDefinition()) return;
+            if (rd->isUnion()) {
+                const FieldDecl* active = union_field;
+                if (!active && is_paren_init && num_inits > 0) {
+                    for (const FieldDecl* fd : rd->fields()) {
+                        if (!fd->isUnnamedBitField()) {
+                            active = fd;
+                            break;
+                        }
+                    }
+                }
+                if (active && num_inits > 0 && inits[0] &&
+                    is_mutable_alias_holder_type(active->getType())) {
+                    PointerKey fk = prefix;
+                    fk.fields.push_back(active);
+                    record_obj_nonnull_contracts(fk, inits[0], state, depth + 1);
+                }
+                return;
+            }
+            unsigned idx = 0;
+            if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
+                for (const CXXBaseSpecifier& base : cxx_rd->bases()) {
+                    if (idx >= num_inits) return;
+                    if (inits[idx]) {
+                        record_obj_nonnull_contracts(prefix, inits[idx], state, depth + 1);
+                    }
+                    ++idx;
+                }
+            }
+            for (const FieldDecl* fd : rd->fields()) {
+                if (fd->isUnnamedBitField()) continue;
+                if (idx >= num_inits) break;
+                const Expr* elem = inits[idx++];
+                if (!elem || !is_mutable_alias_holder_type(fd->getType())) continue;
+                PointerKey fk = prefix;
+                fk.fields.push_back(fd);
+                if (fd->getType()->isRecordType()) {
+                    record_obj_nonnull_contracts(fk, elem, state, depth + 1);
+                } else {
+                    std::set<NonNullContractKey> ckeys;
+                    collect_expr_nonnull_contracts(elem, fd->getType(), state, ckeys, 0);
+                    if (!ckeys.empty()) {
+                        state.obj_nonnull_contracts[fk].insert(ckeys.begin(), ckeys.end());
+                    }
+                }
+            }
+        };
+        if (const auto* ile = dyn_cast<InitListExpr>(e)) {
+            const InitListExpr* sem = ile->getSemanticForm() ? ile->getSemanticForm() : ile;
+            record_agg(sem->getType(), sem->getInits(), sem->getNumInits(), sem->getArrayFiller(),
+                       sem->getInitializedFieldInUnion(), /*is_paren_init=*/false);
+            return;
+        }
+#if LLVM_VERSION_MAJOR >= 16
+        if (const auto* pl = dyn_cast<CXXParenListInitExpr>(e)) {
+            const auto inits = pl->getInitExprs();
+            record_agg(pl->getType(), inits.data(), static_cast<unsigned>(inits.size()),
+                       pl->getArrayFiller(), pl->getInitializedFieldInUnion(),
+                       /*is_paren_init=*/true);
+            return;
+        }
+#endif
+        std::set<NonNullContractKey> ckeys;
+        collect_expr_nonnull_contracts(init_expr, QualType{}, state, ckeys, 0);
+        if (!ckeys.empty()) {
+            state.obj_nonnull_contracts[prefix].insert(ckeys.begin(), ckeys.end());
+        }
+    }
+
     static std::string describe_nonnull_contract(const NonNullContractKey& ck,
                                                  std::string& kind_out) {
         if (ck.key.fields.empty()) {
@@ -3637,6 +4196,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         PreMoveStatusMap& pre_move_ctor_status;
         const llvm::SmallPtrSetImpl<const UnaryOperator*>* typeid_exempt_derefs = nullptr;
         std::set<NonNullContractKey>* sub_exc_dirty = nullptr;
+        const FlowState* active_agg_this = nullptr;
         llvm::DenseSet<const CXXDefaultArgExpr*> visited_default_args;
 
         std::set<PointerKey> expand_obj_aliases(const FlowState& st,
@@ -4407,7 +4967,16 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                             {recv_key, false, false});
                                     }
                                     invalidate_ptr_target(recv_key, is_arrow, &recv_key);
+                                    owner.redirty_obj_nonnull_contracts_with_aliases(
+                                        state, recv_key, has_unknown);
                                     if (has_reset_arg) {
+                                        std::set<NonNullContractKey> rkeys;
+                                        owner.collect_expr_nonnull_contracts(
+                                            reset_arg, QualType{}, state, rkeys, 0);
+                                        if (!rkeys.empty()) {
+                                            state.obj_nonnull_contracts[recv_key].insert(
+                                                rkeys.begin(), rkeys.end());
+                                        }
                                         if (recv_clobbered) {
                                             record_ptr_rhs_escape(reset_arg, obj_ty);
                                         }
@@ -4430,7 +4999,18 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                         clear_ptr_aliases(recv_key);
                                     }
                                 } else {
+                                    std::set<NonNullContractKey> rkeys;
+                                    if (has_reset_arg) {
+                                        owner.collect_expr_nonnull_contracts(
+                                            reset_arg, QualType{}, state, rkeys, 0);
+                                    }
                                     for (const auto& rt : recv_targets) {
+                                        owner.redirty_obj_nonnull_contracts_with_aliases(
+                                            state, rt.first, has_unknown);
+                                        if (!rkeys.empty()) {
+                                            state.obj_nonnull_contracts[rt.first].insert(
+                                                rkeys.begin(), rkeys.end());
+                                        }
                                         invalidate_ptr_target(rt.first, rt.second, nullptr);
                                         if (has_reset_arg) {
                                             union_obj_ptr_aliases_from_rhs(rt.first, obj_ty,
@@ -4514,7 +5094,13 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                 const SavedAliasInfo other_saved =
                                     save_targets(other_targets, other_unknown);
                                 invalidate_all_escaped(state);
+                                std::set<NonNullContractKey> recv_ckeys;
+                                std::set<NonNullContractKey> other_ckeys;
                                 for (const auto& rt : recv_targets) {
+                                    owner.collect_obj_nonnull_contracts_for_key(state, rt.first,
+                                                                                recv_ckeys);
+                                    owner.redirty_obj_nonnull_contracts_with_aliases(
+                                        state, rt.first, has_unknown);
                                     invalidate_ptr_target(rt.first, rt.second, nullptr);
                                     if (is_persistent_nonnull_key(rt.first)) {
                                         state.dirty_nonnull_contracts.insert(
@@ -4522,10 +5108,26 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                     }
                                 }
                                 for (const auto& ot : other_targets) {
+                                    owner.collect_obj_nonnull_contracts_for_key(state, ot.first,
+                                                                                other_ckeys);
+                                    owner.redirty_obj_nonnull_contracts_with_aliases(
+                                        state, ot.first, other_unknown);
                                     invalidate_ptr_target(ot.first, ot.second, nullptr);
                                     if (is_persistent_nonnull_key(ot.first)) {
                                         state.dirty_nonnull_contracts.insert(
                                             {ot.first, false, false});
+                                    }
+                                }
+                                if (!other_ckeys.empty()) {
+                                    for (const auto& rt : recv_targets) {
+                                        state.obj_nonnull_contracts[rt.first].insert(
+                                            other_ckeys.begin(), other_ckeys.end());
+                                    }
+                                }
+                                if (!recv_ckeys.empty()) {
+                                    for (const auto& ot : other_targets) {
+                                        state.obj_nonnull_contracts[ot.first].insert(
+                                            recv_ckeys.begin(), recv_ckeys.end());
                                     }
                                 }
                                 auto apply_saved = [&](const PointerKey& k,
@@ -4598,8 +5200,25 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             } else if (const FunctionProtoType* proto = extract_callee_proto(mc)) {
                                 is_const_method = proto->isConst();
                             }
+                            std::set<NonNullContractKey> arg_ckeys;
+                            for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                                const QualType pty =
+                                    (md && i < md->getNumParams()) ? md->getParamDecl(i)->getType()
+                                                                   : QualType{};
+                                if (is_mutable_alias_holder_type(pty) ||
+                                    (pty.isNull() &&
+                                     is_mutable_alias_holder_type(call->getArg(i)->getType()))) {
+                                    owner.collect_expr_nonnull_contracts(call->getArg(i), pty,
+                                                                         state, arg_ckeys, 0);
+                                }
+                            }
                             if (pre_recv) {
                                 for (const auto& dk : pre_recv->direct_keys) {
+                                    owner.redirty_obj_nonnull_contracts_for_key(state, dk.first);
+                                    if (!arg_ckeys.empty()) {
+                                        state.obj_nonnull_contracts[dk.first].insert(
+                                            arg_ckeys.begin(), arg_ckeys.end());
+                                    }
                                     if (!is_const_method) {
                                         if (dk.second || has_deref_step(dk.first) ||
                                             state.escaped_obj_keys.count(
@@ -4616,20 +5235,37 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                     }
                                 }
                                 for (const auto& ok : pre_recv->obj_targets) {
+                                    owner.redirty_obj_nonnull_contracts_for_key(state, ok.first);
+                                    if (!arg_ckeys.empty()) {
+                                        state.obj_nonnull_contracts[ok.first].insert(
+                                            arg_ckeys.begin(), arg_ckeys.end());
+                                    }
                                     invalidate_descendants_and_aliases(
                                         state, ok.first, ok.second,
                                         /*mutable_only=*/is_const_method);
                                 }
                                 if (pre_recv->has_unknown || pre_recv->obj_has_unknown) {
+                                    for (const PointerKey& ek : state.escaped_obj_keys) {
+                                        owner.redirty_obj_nonnull_contracts_for_key(state, ek);
+                                    }
                                     invalidate_unknown_obj_receiver(is_const_method);
                                 }
                             } else {
                                 for (const auto& rt : recv_targets) {
+                                    owner.redirty_obj_nonnull_contracts_with_aliases(
+                                        state, rt.first, rt.second);
+                                    if (!arg_ckeys.empty()) {
+                                        state.obj_nonnull_contracts[rt.first].insert(
+                                            arg_ckeys.begin(), arg_ckeys.end());
+                                    }
                                     invalidate_descendants_and_aliases(
                                         state, rt.first, rt.second,
                                         /*mutable_only=*/is_const_method);
                                 }
                                 if (has_unknown) {
+                                    for (const PointerKey& ek : state.escaped_obj_keys) {
+                                        owner.redirty_obj_nonnull_contracts_for_key(state, ek);
+                                    }
                                     invalidate_unknown_obj_receiver(is_const_method);
                                 }
                             }
@@ -4652,10 +5288,27 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     md && !md->isStatic() && opcall->getNumArgs() >= 1 &&
                     !is_known_pure_observer_call(call, md)) {
                     const Expr* recv = opcall->getArg(0)->IgnoreParenImpCasts();
+                    std::set<NonNullContractKey> op_arg_ckeys;
+                    for (unsigned i = 1; i < call->getNumArgs(); ++i) {
+                        const unsigned pi = i - 1;
+                        const QualType pty =
+                            (pi < md->getNumParams()) ? md->getParamDecl(pi)->getType() : QualType{};
+                        if (is_mutable_alias_holder_type(pty) ||
+                            (pty.isNull() &&
+                             is_mutable_alias_holder_type(call->getArg(i)->getType()))) {
+                            owner.collect_expr_nonnull_contracts(call->getArg(i), pty, state,
+                                                                 op_arg_ckeys, 0);
+                        }
+                    }
                     if (auto sit = state.pre_receiver_targets.find(opcall);
                         sit != state.pre_receiver_targets.end()) {
                         const auto& pre_recv = sit->second;
                         for (const auto& dk : pre_recv.direct_keys) {
+                            owner.redirty_obj_nonnull_contracts_for_key(state, dk.first);
+                            if (!op_arg_ckeys.empty()) {
+                                state.obj_nonnull_contracts[dk.first].insert(op_arg_ckeys.begin(),
+                                                                             op_arg_ckeys.end());
+                            }
                             if (!md->isConst()) {
                                 if (dk.second || has_deref_step(dk.first) ||
                                     state.escaped_obj_keys.count(PointerKey{dk.first.root, {}}) !=
@@ -4672,10 +5325,18 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             }
                         }
                         for (const auto& ok : pre_recv.obj_targets) {
+                            owner.redirty_obj_nonnull_contracts_for_key(state, ok.first);
+                            if (!op_arg_ckeys.empty()) {
+                                state.obj_nonnull_contracts[ok.first].insert(op_arg_ckeys.begin(),
+                                                                             op_arg_ckeys.end());
+                            }
                             invalidate_descendants_and_aliases(state, ok.first, ok.second,
                                                                /*mutable_only=*/md->isConst());
                         }
                         if (pre_recv.has_unknown || pre_recv.obj_has_unknown) {
+                            for (const PointerKey& ek : state.escaped_obj_keys) {
+                                owner.redirty_obj_nonnull_contracts_for_key(state, ek);
+                            }
                             invalidate_unknown_obj_receiver(md->isConst());
                         }
                     } else {
@@ -4684,16 +5345,50 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         collect_receiver_targets(recv, has_arrow_or_deref(recv), recv_targets,
                                                  has_unknown);
                         for (const auto& rt : recv_targets) {
+                            owner.redirty_obj_nonnull_contracts_with_aliases(state, rt.first,
+                                                                               rt.second);
+                            if (!op_arg_ckeys.empty()) {
+                                state.obj_nonnull_contracts[rt.first].insert(op_arg_ckeys.begin(),
+                                                                             op_arg_ckeys.end());
+                            }
                             invalidate_descendants_and_aliases(state, rt.first, rt.second,
                                                                /*mutable_only=*/md->isConst());
                         }
                         if (has_unknown) {
+                            for (const PointerKey& ek : state.escaped_obj_keys) {
+                                owner.redirty_obj_nonnull_contracts_for_key(state, ek);
+                            }
                             invalidate_unknown_obj_receiver(md->isConst());
                         }
                     }
                 }
             }
 
+            if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                callee->getName() == "swap" && call->getNumArgs() == 2) {
+                std::set<NonNullContractKey> c0;
+                std::set<NonNullContractKey> c1;
+                owner.collect_expr_nonnull_contracts(call->getArg(0), QualType{}, state, c0, 0);
+                owner.collect_expr_nonnull_contracts(call->getArg(1), QualType{}, state, c1, 0);
+                std::set<PointerKey> t0;
+                std::set<PointerKey> t1;
+                bool u0 = false;
+                bool u1 = false;
+                collect_ref_target_keys(call->getArg(0), state, t0, u0);
+                collect_ref_target_keys(call->getArg(1), state, t1, u1);
+                (void)u0;
+                (void)u1;
+                if (!c1.empty()) {
+                    for (const PointerKey& k : t0) {
+                        state.obj_nonnull_contracts[k].insert(c1.begin(), c1.end());
+                    }
+                }
+                if (!c0.empty()) {
+                    for (const PointerKey& k : t1) {
+                        state.obj_nonnull_contracts[k].insert(c0.begin(), c0.end());
+                    }
+                }
+            }
             if (!is_known_pure_observer_call(call, callee)) {
                 invalidate_arg_escapes(callee, callee ? nullptr : extract_callee_proto(call),
                                        call->getArgs(), call->getNumArgs(),
@@ -5685,7 +6380,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         // initialization site without polluting unescaped enclosing `this` proofs.
         bool TraverseCXXDefaultInitExpr(CXXDefaultInitExpr* die) {
             if (!die || owner.default_init_depth >= 4) return true;
-            if (die != root_stmt && cfg_stmts.count(die) != 0) return true;
+            if (!active_agg_this && die != root_stmt && cfg_stmts.count(die) != 0) return true;
             Expr* init = die->getExpr();
             if (!init) return true;
             const auto& sm = owner.context.getSourceManager();
@@ -5701,10 +6396,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 !cast<CXXMethodDecl>(enclosing_fn)->isStatic();
             const bool preserve_this =
                 enclosing_is_method && state.escaped_obj_keys.count(PointerKey{}) == 0;
+            const bool saved_this_esc =
+                enclosing_is_method && state.escaped_obj_keys.count(PointerKey{}) != 0;
+            const bool saved_this_unk =
+                enclosing_is_method && state.unknown_obj_ptrs.count(PointerKey{}) != 0;
             std::set<PointerKey> saved_this_nn;
             std::set<PointerKey> saved_this_null;
             std::set<PointerKey> saved_this_mbn;
-            if (preserve_this) {
+            if (preserve_this || active_agg_this) {
                 for (const auto& k : state.proven_nonnull)
                     if (!k.root) saved_this_nn.insert(k);
                 for (const auto& k : state.proven_null)
@@ -5724,10 +6423,32 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             sub_in.pre_expr_status.clear();
             sub_in.pre_receiver_targets.clear();
             sub_in.pre_arg_targets.clear();
+            if (active_agg_this) {
+                auto erase_this_keys = [](std::set<PointerKey>& set) {
+                    for (auto it = set.begin(); it != set.end();) {
+                        if (!it->root)
+                            it = set.erase(it);
+                        else
+                            ++it;
+                    }
+                };
+                erase_this_keys(sub_in.proven_nonnull);
+                erase_this_keys(sub_in.proven_null);
+                erase_this_keys(sub_in.may_be_null);
+                sub_in.escaped_obj_keys.erase(PointerKey{});
+                sub_in.unknown_obj_ptrs.erase(PointerKey{});
+                sub_in.proven_nonnull.insert(active_agg_this->proven_nonnull.begin(),
+                                             active_agg_this->proven_nonnull.end());
+                sub_in.proven_null.insert(active_agg_this->proven_null.begin(),
+                                          active_agg_this->proven_null.end());
+                sub_in.may_be_null.insert(active_agg_this->may_be_null.begin(),
+                                          active_agg_this->may_be_null.end());
+            }
             FlowState sub_exit;
             bool has_normal_exit = false;
             bool cfg_built = false;
             std::set<NonNullContractKey> exc_dirty;
+            llvm::SaveAndRestore<const FlowState*> agg_this_guard(active_agg_this, nullptr);
             owner.run_cfg_on_stmt(enclosing_fn, init, sub_in, /*is_fn_body=*/false,
                                   emit_sub_diags, &sub_exit, &has_normal_exit, &cfg_built,
                                   nullptr, nullptr, nullptr,
@@ -5755,7 +6476,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     pre_move_ctor_status[die] = res_st;
                 }
             }
-            if (preserve_this || !enclosing_is_method) {
+            if (preserve_this || !enclosing_is_method || agg_this_guard.get()) {
                 auto erase_this_keys = [](std::set<PointerKey>& set) {
                     for (auto it = set.begin(); it != set.end();) {
                         if (!it->root)
@@ -5767,10 +6488,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 erase_this_keys(state.proven_nonnull);
                 erase_this_keys(state.proven_null);
                 erase_this_keys(state.may_be_null);
-                if (preserve_this) {
+                if (preserve_this || (agg_this_guard.get() && enclosing_is_method)) {
                     state.proven_nonnull.insert(saved_this_nn.begin(), saved_this_nn.end());
                     state.proven_null.insert(saved_this_null.begin(), saved_this_null.end());
                     state.may_be_null.insert(saved_this_mbn.begin(), saved_this_mbn.end());
+                }
+                if (agg_this_guard.get()) {
+                    if (saved_this_esc) state.escaped_obj_keys.insert(PointerKey{});
+                    if (saved_this_unk) state.unknown_obj_ptrs.insert(PointerKey{});
                 }
             }
             return ok;
@@ -6184,6 +6909,23 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 // `S& ref = *sp;` / `S&& r = std::move(s);` / `int*&& rp = std::move(p);` /
                 // `T*& r = c ? p : q;` / `S& r = c ? s1 : s2;` / `T*& r = pick_ref(&p);`.
                 if (vd->getType()->isReferenceType() && init) {
+                    if (vd->getType().getNonReferenceType()->isRecordType()) {
+                        const Expr* ext = init;
+                        while (ext) {
+                            if (const auto* pe = dyn_cast<ParenExpr>(ext))
+                                ext = pe->getSubExpr();
+                            else if (const auto* ewc = dyn_cast<ExprWithCleanups>(ext))
+                                ext = ewc->getSubExpr();
+                            else if (const auto* imp = dyn_cast<ImplicitCastExpr>(ext))
+                                ext = imp->getSubExpr();
+                            else
+                                break;
+                        }
+                        if (const auto* mte = dyn_cast_or_null<MaterializeTemporaryExpr>(ext);
+                            mte && mte->getExtendingDecl() == vd) {
+                            owner.record_obj_nonnull_contracts(PointerKey{vd, {}}, mte, state, 0);
+                        }
+                    }
                     const Expr* ref_init = vd->getType()->isRValueReferenceType()
                                                ? unwrap_rvalue_ref_expr(init)
                                                : init;
@@ -6364,6 +7106,19 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     owner.check_implicit_zero_init_record(vd);
                 }
 
+                if ((vd->getType()->isRecordType() || vd->getType()->isArrayType()) && init) {
+                    PointerKey rec_key;
+                    rec_key.root = vd;
+                    owner.record_obj_nonnull_contracts(rec_key, init, state, /*depth=*/0);
+                } else if (vd->getType()->isPointerType() &&
+                           vd->getType()->getPointeeType()->isRecordType() && init) {
+                    std::set<NonNullContractKey> pkeys;
+                    owner.collect_expr_nonnull_contracts(init, QualType{}, state, pkeys, 0);
+                    if (!pkeys.empty()) {
+                        state.obj_nonnull_contracts[PointerKey{vd, {}}].insert(pkeys.begin(),
+                                                                               pkeys.end());
+                    }
+                }
                 if (vd->getType()->isRecordType() && init) {
                     PointerKey rec_key;
                     rec_key.root = vd;
@@ -7009,6 +7764,28 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         set_key_status(state, lk, rhs_st);
                         record_obj_ptr_init_or_assign(lk, lhs->getType(), rhs,
                                                       /*is_reassign=*/true);
+                        if (lhs->getType()->isPointerType()) {
+                            const QualType pt = lhs->getType()->getPointeeType();
+                            const bool is_rec_ptr = pt->isRecordType();
+                            const bool is_mut_slot =
+                                !lk.fields.empty() && !pt.isConstQualified() &&
+                                (pt->isPointerType() || pt->isVoidType() ||
+                                 pt->isMemberPointerType());
+                            if (is_rec_ptr || is_mut_slot) {
+                                std::set<NonNullContractKey> rkeys;
+                                owner.collect_expr_nonnull_contracts(
+                                    rhs, is_mut_slot ? lhs->getType() : QualType{}, state, rkeys,
+                                    0);
+                                if (!rkeys.empty()) {
+                                    for (const PointerKey& ek :
+                                         expand_obj_aliases(state, lk, has_arrow_or_deref(lhs),
+                                                            /*include_escaped_suffix=*/true)) {
+                                        state.obj_nonnull_contracts[ek].insert(rkeys.begin(),
+                                                                               rkeys.end());
+                                    }
+                                }
+                            }
+                        }
                         if (!lk.fields.empty()) {
                             invalidate_key_and_aliases(state, lk, &lk, has_arrow_or_deref(lhs));
                         } else {
@@ -7082,6 +7859,21 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         }
                     }
                 } else if (lhs->getType()->isRecordType()) {
+                    PointerKey lk;
+                    if (extract_pointer_key_raw(lhs, state, lk)) {
+                        for (const PointerKey& ek :
+                             expand_obj_aliases(state, lk, has_arrow_or_deref(lhs),
+                                                /*include_escaped_suffix=*/true)) {
+                            owner.record_obj_nonnull_contracts(ek, rhs, state, /*depth=*/0);
+                        }
+                    } else if (is_cond_or_subscript_lvalue(lhs)) {
+                        std::set<PointerKey> targets;
+                        bool has_unknown = false;
+                        collect_ref_target_keys(lhs, state, targets, has_unknown);
+                        for (const auto& t : targets) {
+                            owner.record_obj_nonnull_contracts(t, rhs, state, /*depth=*/0);
+                        }
+                    }
                     invalidate_assigned_object(lhs);
                 } else if (isa<MemberExpr>(lhs)) {
                     PointerKey lk;
@@ -7354,6 +8146,61 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     }
                 }
             }
+            FlowState agg_this_state;
+            auto populate_agg_this = [&](const auto& self, const PointerKey& prefix,
+                                         const Expr* raw_elem, QualType fty,
+                                         unsigned depth) -> void {
+                if (depth >= 4 || fty->isReferenceType()) return;
+                if (is_trackable_ptr_type(fty)) {
+                    const NullStatus st =
+                        raw_elem ? owner.classify_expr(raw_elem, state, nullptr,
+                                                       &pre_move_ctor_status)
+                                 : NullStatus::ProvenNull;
+                    set_key_status(agg_this_state, prefix, st);
+                    return;
+                }
+                if (!fty->isRecordType() || !raw_elem) return;
+                const Expr* ue = unwrap_record_init_expr(raw_elem);
+                if (!ue) return;
+                auto walk_sub = [&](QualType sub_ty, const Expr* const* sub_inits,
+                                    unsigned sub_n, const FieldDecl* sub_union) {
+                    const RecordDecl* srd = sub_ty->getAsRecordDecl();
+                    if (!srd || !srd->isCompleteDefinition()) return;
+                    if (srd->isUnion()) {
+                        if (sub_union && sub_n > 0) {
+                            PointerKey fk = prefix;
+                            fk.fields.push_back(sub_union);
+                            self(self, fk, sub_inits[0], sub_union->getType(), depth + 1);
+                        }
+                        return;
+                    }
+                    unsigned sidx = 0;
+                    if (const auto* cxx_srd = dyn_cast<CXXRecordDecl>(srd)) {
+                        sidx = cxx_srd->getNumBases();
+                    }
+                    for (const FieldDecl* sfd : srd->fields()) {
+                        if (!sfd || sfd->isUnnamedBitField()) continue;
+                        const Expr* selem = sidx < sub_n ? sub_inits[sidx++] : nullptr;
+                        PointerKey fk = prefix;
+                        fk.fields.push_back(sfd);
+                        self(self, fk, selem, sfd->getType(), depth + 1);
+                    }
+                };
+                if (const auto* sub_ile = dyn_cast<InitListExpr>(ue)) {
+                    const InitListExpr* sub_sem =
+                        sub_ile->getSemanticForm() ? sub_ile->getSemanticForm() : sub_ile;
+                    walk_sub(sub_sem->getType(), sub_sem->getInits(), sub_sem->getNumInits(),
+                             sub_sem->getInitializedFieldInUnion());
+                }
+#if LLVM_VERSION_MAJOR >= 16
+                else if (const auto* sub_pl = dyn_cast<CXXParenListInitExpr>(ue)) {
+                    const auto sub_inits = sub_pl->getInitExprs();
+                    walk_sub(sub_pl->getType(), sub_inits.data(),
+                             static_cast<unsigned>(sub_inits.size()),
+                             sub_pl->getInitializedFieldInUnion());
+                }
+#endif
+            };
             for (const FieldDecl* fd : rd->fields()) {
                 if (fd->isUnnamedBitField()) continue;
                 if (idx >= num_inits) {
@@ -7382,11 +8229,30 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 const Expr* elem = inits[idx++];
                 if (!elem) continue;
                 if (const auto* die = dyn_cast<CXXDefaultInitExpr>(elem)) {
-                    TraverseCXXDefaultInitExpr(const_cast<CXXDefaultInitExpr*>(die));
+                    const bool uses_this = owner.expr_uses_enclosing_this(die->getExpr(), rd);
+                    {
+                        llvm::SaveAndRestore<const FlowState*> agg_guard(
+                            active_agg_this, uses_this ? &agg_this_state : active_agg_this);
+                        TraverseCXXDefaultInitExpr(const_cast<CXXDefaultInitExpr*>(die));
+                    }
                     validate_default_init_nonnull(fd, die);
+                    if (is_trackable_ptr_type(fd->getType()) && !fd->getType()->isReferenceType()) {
+                        PointerKey fk;
+                        fk.root = nullptr;
+                        fk.fields.push_back(fd);
+                        set_key_status(agg_this_state, fk,
+                                       owner.classify_expr(die, state, nullptr,
+                                                           &pre_move_ctor_status));
+                    }
                     continue;
                 }
                 const QualType fty = fd->getType();
+                {
+                    PointerKey fk;
+                    fk.root = nullptr;
+                    fk.fields.push_back(fd);
+                    populate_agg_this(populate_agg_this, fk, elem, fty, /*depth=*/0);
+                }
 
                 // Record escapes into aggregate fields (e.g. `Reset r{p};`, `ObjReset r{s};`,
                 // `ResetPtr r{&p};`). Aggregate init does not run user code yet, so defer
@@ -7502,6 +8368,28 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         set_key_status(state, lk, rhs_st);
                         record_obj_ptr_init_or_assign(lk, lhs->getType(), rhs,
                                                       /*is_reassign=*/true);
+                        if (lhs->getType()->isPointerType()) {
+                            const QualType pt = lhs->getType()->getPointeeType();
+                            const bool is_rec_ptr = pt->isRecordType();
+                            const bool is_mut_slot =
+                                !lk.fields.empty() && !pt.isConstQualified() &&
+                                (pt->isPointerType() || pt->isVoidType() ||
+                                 pt->isMemberPointerType());
+                            if (is_rec_ptr || is_mut_slot) {
+                                std::set<NonNullContractKey> rkeys;
+                                owner.collect_expr_nonnull_contracts(
+                                    rhs, is_mut_slot ? lhs->getType() : QualType{}, state, rkeys,
+                                    0);
+                                if (!rkeys.empty()) {
+                                    for (const PointerKey& ek :
+                                         expand_obj_aliases(state, lk, has_arrow_or_deref(lhs),
+                                                            /*include_escaped_suffix=*/true)) {
+                                        state.obj_nonnull_contracts[ek].insert(rkeys.begin(),
+                                                                               rkeys.end());
+                                    }
+                                }
+                            }
+                        }
                         if (!lk.fields.empty()) {
                             invalidate_key_and_aliases(state, lk, &lk, has_arrow_or_deref(lhs));
                         } else {
@@ -7550,8 +8438,15 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         }
                     }
                 } else if (lhs && lhs->getType()->isRecordType()) {
-                    invalidate_assigned_object(lhs);
                     PointerKey lk;
+                    if (extract_pointer_key_raw(lhs, state, lk)) {
+                        for (const PointerKey& ek :
+                             expand_obj_aliases(state, lk, has_arrow_or_deref(lhs),
+                                                /*include_escaped_suffix=*/true)) {
+                            owner.record_obj_nonnull_contracts(ek, rhs, state, /*depth=*/0);
+                        }
+                    }
+                    invalidate_assigned_object(lhs);
                     if (extract_pointer_key_raw(lhs, state, lk)) {
                         const Expr* urhs = unwrap_record_init_expr(rhs);
                         bool is_agg = isa_and_nonnull<InitListExpr>(urhs);
@@ -7629,8 +8524,28 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             return true;
         }
 
+        bool VisitCXXBindTemporaryExpr(CXXBindTemporaryExpr* bte) {
+            if (!bte || !bte->getSubExpr()) return true;
+            std::set<NonNullContractKey> ckeys;
+            owner.collect_expr_nonnull_contracts(bte->getSubExpr(), QualType{}, state, ckeys, 0);
+            if (!ckeys.empty()) {
+                state.temp_nonnull_contracts[bte].insert(ckeys.begin(), ckeys.end());
+            }
+            return true;
+        }
+
         bool VisitCXXConstructExpr(CXXConstructExpr* ctor) {
             if (!ctor) return true;
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            if (diagnose && cd && cd->isDefaultConstructor() && cd->isDefaulted() &&
+                cd->hasBody() && cd->getParent() &&
+                owner.record_has_deferred_nonnull_field(cd->getParent()) &&
+                owner.checked_defaulted_ctors.insert(cd).second) {
+                llvm::SaveAndRestore<SourceRange> rg(owner.diag_range_override, SourceRange());
+                llvm::SaveAndRestore<unsigned> di_guard(owner.default_init_depth, 0);
+                llvm::SaveAndRestore<unsigned> da_guard(owner.default_arg_depth, 0);
+                owner.analyze_function(cd);
+            }
             // Capture pre-move status before argument escape invalidation clears the source key.
             if ((is_smart_ptr_type(ctor->getType()) || is_nullable_ptr_type(ctor->getType())) &&
                 ctor->getNumArgs() >= 1) {
@@ -7641,7 +8556,6 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 state.pre_expr_status[ctor] = ctor_st;
                 pre_move_ctor_status[ctor] = ctor_st;
             }
-            const CXXConstructorDecl* cd = ctor->getConstructor();
             const QualType ctor_elem_ty = owner.unwrap_nonzero_array_type(ctor->getType());
             if (diagnose && ctor->requiresZeroInitialization() && ctor->getNumArgs() == 0 &&
                 !ctor_elem_ty.isNull() && ctor_elem_ty->isRecordType() && cd &&
@@ -7714,6 +8628,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
 
         bool VisitCXXDeleteExpr(CXXDeleteExpr* de) {
             if (!de) return true;
+            owner.redirty_ptr_dtor_contracts(de, state);
             if (const Expr* arg = de->getArgument()) {
                 PointerKey arg_key;
                 if (extract_pointer_key_raw(arg, state, arg_key)) {
@@ -8182,6 +9097,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         // `{p, (p = &x, 0)}` / `(p, (p = &x, 0))` are snapshotted at their exact evaluation point.
         opts.setAlwaysAdd(Stmt::InitListExprClass);
         opts.setAlwaysAdd(Stmt::CXXDefaultInitExprClass);
+        opts.setAlwaysAdd(Stmt::CXXBindTemporaryExprClass);
 #if LLVM_VERSION_MAJOR >= 16
         opts.setAlwaysAdd(Stmt::CXXParenListInitExprClass);
 #endif
@@ -8214,16 +9130,80 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             if (!id) return;
             const CXXDestructorDecl* dtor = id->getDestructorDecl(context);
             if (!dtor || dtor->isTrivial()) return;
+            if (auto aod = elem.getAs<CFGAutomaticObjDtor>()) {
+                if (const VarDecl* vd = aod->getVarDecl()) {
+                    redirty_obj_nonnull_contracts_for_key(state, PointerKey{vd, {}});
+                    for (auto it = state.obj_nonnull_contracts.begin();
+                         it != state.obj_nonnull_contracts.end();) {
+                        if (it->first.root == vd) {
+                            it = state.obj_nonnull_contracts.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
+            } else if (auto td = elem.getAs<CFGTemporaryDtor>()) {
+                if (const CXXBindTemporaryExpr* bte = td->getBindTemporaryExpr()) {
+                    if (auto it = state.temp_nonnull_contracts.find(bte);
+                        it != state.temp_nonnull_contracts.end()) {
+                        state.dirty_nonnull_contracts.insert(it->second.begin(),
+                                                             it->second.end());
+                        state.temp_nonnull_contracts.erase(it);
+                    }
+                }
+            } else if (auto md = elem.getAs<CFGMemberDtor>()) {
+                if (const FieldDecl* fd = md->getFieldDecl()) {
+                    PointerKey fk;
+                    fk.root = nullptr;
+                    fk.fields.push_back(fd);
+                    redirty_obj_nonnull_contracts_for_key(state, fk);
+                }
+            } else if (elem.getAs<CFGBaseDtor>()) {
+                redirty_obj_nonnull_contracts_for_key(state, PointerKey{nullptr, {}});
+            } else if (auto dd = elem.getAs<CFGDeleteDtor>()) {
+                if (const CXXDeleteExpr* de = dd->getDeleteExpr()) {
+                    redirty_ptr_dtor_contracts(de, state);
+                }
+            }
             invalidate_all_escaped(state);
         };
 
         llvm::DenseSet<const Stmt*> cfg_stmts;
+        llvm::DenseSet<const CXXDefaultInitExpr*> agg_this_default_inits;
         llvm::DenseMap<const Expr*, llvm::SmallVector<const Expr*, 2>> arm_to_conds;
         llvm::DenseSet<const Expr*> agg_init_exprs;
         llvm::DenseMap<const Expr*, llvm::SmallVector<RecvTrigger, 1>> recv_triggers;
         llvm::DenseSet<const Expr*> arg_alias_exprs;
         AggInitElemCollector(context, agg_init_exprs, recv_triggers, arg_alias_exprs)
             .TraverseStmt(root_stmt);
+        auto register_agg_this_default_inits = [&](const Stmt* s) {
+            if (!s) return;
+            auto scan_agg = [&](QualType agg_ty, const Expr* const* inits, unsigned n) {
+                const RecordDecl* rd = agg_ty->getAsRecordDecl();
+                if (!rd || rd->isUnion()) return;
+                for (unsigned i = 0; i < n; ++i) {
+                    if (const auto* die = dyn_cast_or_null<CXXDefaultInitExpr>(inits[i])) {
+                        if (expr_uses_enclosing_this(die->getExpr(), rd)) {
+                            agg_this_default_inits.insert(die);
+                        }
+                    }
+                }
+            };
+            if (const auto* ile = dyn_cast<InitListExpr>(s)) {
+                const InitListExpr* sem = ile->getSemanticForm() ? ile->getSemanticForm() : ile;
+                if (sem && sem->getType()->isRecordType()) {
+                    scan_agg(sem->getType(), sem->getInits(), sem->getNumInits());
+                }
+            }
+#if LLVM_VERSION_MAJOR >= 16
+            else if (const auto* pl = dyn_cast<CXXParenListInitExpr>(s)) {
+                if (pl->getType()->isRecordType()) {
+                    const auto inits = pl->getInitExprs();
+                    scan_agg(pl->getType(), inits.data(), static_cast<unsigned>(inits.size()));
+                }
+            }
+#endif
+        };
         auto register_cond_arm = [&](const Expr* arm, const Expr* cond_op) {
             if (!arm || !cond_op) return;
             arm_to_conds[arm].push_back(cond_op);
@@ -8249,6 +9229,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     if (const Stmt* s = cs->getStmt()) {
                         cfg_stmts.insert(s);
                         register_cond_stmt(s);
+                        register_agg_this_default_inits(s);
                     }
                 }
             }
@@ -8591,7 +9572,189 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
         };
 
-        bool any_dirty_contract_seen = !start_state.dirty_nonnull_contracts.empty();
+        auto proto_is_nothrow = [](const FunctionProtoType* fpt) -> bool {
+            if (!fpt) return false;
+            const ExceptionSpecificationType est = fpt->getExceptionSpecType();
+            return est == EST_BasicNoexcept || est == EST_NoexceptTrue ||
+                   est == EST_DynamicNone || est == EST_NoThrow;
+        };
+        auto call_may_unwind = [&](const CallExpr* call) -> bool {
+            if (!call || call->getBuiltinCallee() != 0) return false;
+            if (const FunctionDecl* callee = call->getDirectCallee()) {
+                if (callee->hasAttr<NoThrowAttr>()) return false;
+                if (const auto* fpt = callee->getType()->getAs<FunctionProtoType>()) {
+                    return !proto_is_nothrow(fpt);
+                }
+                return true;
+            }
+            if (const auto* fpt = StmtFlow::extract_callee_proto(call)) {
+                return !proto_is_nothrow(fpt);
+            }
+            return true;
+        };
+        auto delete_may_unwind = [&](const CXXDeleteExpr* de) -> bool {
+            if (!de) return false;
+            if (const FunctionDecl* op_del = de->getOperatorDelete()) {
+                if (!op_del->hasAttr<NoThrowAttr>()) {
+                    if (const auto* fpt = op_del->getType()->getAs<FunctionProtoType>();
+                        !proto_is_nothrow(fpt)) {
+                        return true;
+                    }
+                }
+            }
+            const QualType dt = context.getBaseElementType(de->getDestroyedType());
+            if (const CXXRecordDecl* rd = dt->getAsCXXRecordDecl()) {
+                if (!rd->hasDefinition() || rd->isPolymorphic()) return true;
+                const CXXDestructorDecl* dtor = rd->getDestructor();
+                if (!dtor) return true;
+                if (const auto* fpt = dtor->getType()->getAs<FunctionProtoType>();
+                    !proto_is_nothrow(fpt)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        struct ExprUnwindFinder : public RecursiveASTVisitor<ExprUnwindFinder> {
+            const decltype(call_may_unwind)& call_uw;
+            const decltype(proto_is_nothrow)& proto_nt;
+            const decltype(delete_may_unwind)& del_uw;
+            llvm::SmallPtrSet<const Expr*, 16> seen_defaults;
+            unsigned depth = 0;
+            bool found = false;
+
+            ExprUnwindFinder(const decltype(call_may_unwind)& c,
+                             const decltype(proto_is_nothrow)& p,
+                             const decltype(delete_may_unwind)& d)
+                : call_uw(c), proto_nt(p), del_uw(d) {}
+
+            bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
+            bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+            bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+            bool TraverseLambdaExpr(LambdaExpr* le) {
+                if (!le) return true;
+                for (Expr* cinit : le->capture_inits()) {
+                    if (cinit && !TraverseStmt(cinit)) return false;
+                }
+                return true;
+            }
+            bool VisitCXXThrowExpr(CXXThrowExpr*) {
+                found = true;
+                return false;
+            }
+            bool VisitCXXNewExpr(CXXNewExpr*) {
+                found = true;
+                return false;
+            }
+            bool VisitCXXDynamicCastExpr(CXXDynamicCastExpr*) {
+                found = true;
+                return false;
+            }
+            bool VisitCXXTypeidExpr(CXXTypeidExpr*) {
+                found = true;
+                return false;
+            }
+            bool VisitCallExpr(CallExpr* call) {
+                if (call_uw(call)) {
+                    found = true;
+                    return false;
+                }
+                return true;
+            }
+            bool VisitCXXConstructExpr(CXXConstructExpr* ctor) {
+                const CXXConstructorDecl* cd = ctor->getConstructor();
+                if (!cd || !proto_nt(cd->getType()->getAs<FunctionProtoType>())) {
+                    found = true;
+                    return false;
+                }
+                return true;
+            }
+            bool VisitCXXDeleteExpr(CXXDeleteExpr* de) {
+                if (del_uw(de)) {
+                    found = true;
+                    return false;
+                }
+                return true;
+            }
+            bool TraverseCXXDefaultArgExpr(CXXDefaultArgExpr* da) {
+                if (!da || !da->getExpr() || depth >= 8) return true;
+                if (!seen_defaults.insert(da).second) return true;
+                ++depth;
+                const bool cont = TraverseStmt(da->getExpr());
+                --depth;
+                return cont && !found;
+            }
+            bool TraverseCXXDefaultInitExpr(CXXDefaultInitExpr* die) {
+                if (!die || !die->getExpr() || depth >= 8) return true;
+                if (!seen_defaults.insert(die).second) return true;
+                ++depth;
+                const bool cont = TraverseStmt(die->getExpr());
+                --depth;
+                return cont && !found;
+            }
+        };
+        auto expr_may_unwind = [&](const Expr* e) -> bool {
+            if (!e) return false;
+            ExprUnwindFinder finder(call_may_unwind, proto_is_nothrow, delete_may_unwind);
+            finder.TraverseStmt(const_cast<Expr*>(e));
+            return finder.found;
+        };
+        auto args_default_may_unwind = [&](const Expr* const* args, unsigned n) -> bool {
+            for (unsigned i = 0; i < n; ++i) {
+                if (const auto* da = dyn_cast_or_null<CXXDefaultArgExpr>(args[i])) {
+                    if (expr_may_unwind(da)) return true;
+                }
+            }
+            return false;
+        };
+        auto agg_defaults_may_unwind = [&](const Expr* const* inits, unsigned n) -> bool {
+            for (unsigned i = 0; i < n; ++i) {
+                if (const auto* die = dyn_cast_or_null<CXXDefaultInitExpr>(inits[i])) {
+                    if (expr_may_unwind(die)) return true;
+                }
+            }
+            return false;
+        };
+        auto stmt_may_unwind = [&](const Stmt* s) -> bool {
+            if (!s) return false;
+            if (isa<CXXThrowExpr>(s) || isa<CXXNewExpr>(s) || isa<CXXDynamicCastExpr>(s) ||
+                isa<CXXTypeidExpr>(s)) {
+                return true;
+            }
+            if (const auto* call = dyn_cast<CallExpr>(s)) {
+                return call_may_unwind(call) ||
+                       args_default_may_unwind(call->getArgs(), call->getNumArgs());
+            }
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
+                const CXXConstructorDecl* cd = ctor->getConstructor();
+                if (!cd) return true;
+                const auto* fpt = cd->getType()->getAs<FunctionProtoType>();
+                return !proto_is_nothrow(fpt) ||
+                       args_default_may_unwind(ctor->getArgs(), ctor->getNumArgs());
+            }
+            if (const auto* de = dyn_cast<CXXDeleteExpr>(s)) {
+                return delete_may_unwind(de);
+            }
+            if (const auto* da = dyn_cast<CXXDefaultArgExpr>(s)) {
+                return expr_may_unwind(da);
+            }
+            if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s)) {
+                return expr_may_unwind(die);
+            }
+            if (const auto* ile = dyn_cast<InitListExpr>(s)) {
+                const InitListExpr* sem = ile->getSemanticForm() ? ile->getSemanticForm() : ile;
+                return sem && agg_defaults_may_unwind(sem->getInits(), sem->getNumInits());
+            }
+#if LLVM_VERSION_MAJOR >= 16
+            if (const auto* pl = dyn_cast<CXXParenListInitExpr>(s)) {
+                const auto inits = pl->getInitExprs();
+                return agg_defaults_may_unwind(inits.data(), static_cast<unsigned>(inits.size()));
+            }
+#endif
+            return false;
+        };
+        bool any_dirty_contract_seen = !start_state.dirty_nonnull_contracts.empty() ||
+                                       !start_state.obj_nonnull_contracts.empty() ||
+                                       !start_state.temp_nonnull_contracts.empty();
         std::set<NonNullContractKey> unhandled_exc_dirty;
         unsigned steps = 0;
         while (!worklist.empty() && steps < 65536) {
@@ -8601,19 +9764,34 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             FlowState state = in_states[block->getBlockID()];
             PreMoveStatusMap block_pre_move;
             std::set<NonNullContractKey> block_exc_dirty;
+            bool block_may_unwind = false;
             for (const CFGElement& elem : *block) {
                 if (auto cs = elem.getAs<CFGStmt>()) {
                     const Stmt* s = cs->getStmt();
                     if (!s || unevaluated_stmts.count(s) != 0) continue;
+                    if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s);
+                        die && agg_this_default_inits.count(die) != 0) {
+                        continue;
+                    }
+                    if (stmt_may_unwind(s)) block_may_unwind = true;
                     StmtFlow flow(*this, fn, state, /*diagnose=*/false, cfg_stmts, s,
                                   block_pre_move, &typeid_exempt_derefs, &block_exc_dirty);
                     flow.TraverseStmt(const_cast<Stmt*>(s));
                     capture_cond_arm_result(s, state, block_pre_move);
                 } else {
+                    if (auto id = elem.getAs<CFGImplicitDtor>()) {
+                        if (const CXXDestructorDecl* dtor = id->getDestructorDecl(context)) {
+                            if (const auto* fpt = dtor->getType()->getAs<FunctionProtoType>();
+                                !proto_is_nothrow(fpt)) {
+                                block_may_unwind = true;
+                            }
+                        }
+                    }
                     apply_implicit_dtor(elem, state);
                 }
             }
-            if (!state.dirty_nonnull_contracts.empty() || !block_exc_dirty.empty()) {
+            if (!state.dirty_nonnull_contracts.empty() || !block_exc_dirty.empty() ||
+                !state.obj_nonnull_contracts.empty() || !state.temp_nonnull_contracts.empty()) {
                 any_dirty_contract_seen = true;
             }
 
@@ -8635,6 +9813,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
 
                 FlowState edge_state = state;
                 if (!term.getStmt() && block->succ_size() >= 2 && cur_edge > 0) {
+                    if (!block_may_unwind && block_exc_dirty.empty()) continue;
                     has_unwind_succ = true;
                     edge_state.dirty_nonnull_contracts.insert(block_exc_dirty.begin(),
                                                               block_exc_dirty.end());
@@ -8671,6 +9850,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 if (auto cs = elem.getAs<CFGStmt>()) {
                     const Stmt* s = cs->getStmt();
                     if (!s || unevaluated_stmts.count(s) != 0) continue;
+                    if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s);
+                        die && agg_this_default_inits.count(die) != 0) {
+                        continue;
+                    }
                     StmtFlow flow(*this, fn, state, /*diagnose=*/true, cfg_stmts, s,
                                   block_pre_move, &typeid_exempt_derefs);
                     flow.TraverseStmt(const_cast<Stmt*>(s));
@@ -8706,26 +9889,32 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             auto record_exc_dirty = [&](const FlowState& st) {
                 record_exc_dirty_set(st.dirty_nonnull_contracts);
             };
-            record_exc_dirty_set(unhandled_exc_dirty);
-            auto call_may_unwind = [&](const CallExpr* call) -> bool {
-                if (!call || call->getBuiltinCallee() != 0) return false;
-                if (const FunctionDecl* callee = call->getDirectCallee()) {
-                    if (const auto* fpt = callee->getType()->getAs<FunctionProtoType>()) {
-                        return !fpt->isNothrow();
+            auto redirty_live_dtors = [&](const FlowState& st) {
+                // Clang's CFG can bypass automatic/temporary destructor blocks on direct
+                // `throw`/unwind edges without a local catch; re-dirty contracts held by live
+                // non-trivially destructible local objects and temporaries.
+                for (const auto& kv : st.obj_nonnull_contracts) {
+                    const VarDecl* vd = kv.first.root;
+                    if (!vd || !vd->hasLocalStorage()) continue;
+                    const QualType elem_ty =
+                        context.getBaseElementType(vd->getType().getNonReferenceType());
+                    if (const CXXRecordDecl* rd = elem_ty->getAsCXXRecordDecl();
+                        rd && rd->hasDefinition() && !rd->hasTrivialDestructor()) {
+                        record_exc_dirty_set(kv.second);
                     }
-                    return true;
                 }
-                if (const auto* fpt = StmtFlow::extract_callee_proto(call)) {
-                    return !fpt->isNothrow();
+                for (const auto& kv : st.temp_nonnull_contracts) {
+                    record_exc_dirty_set(kv.second);
                 }
-                return true;
             };
+            record_exc_dirty_set(unhandled_exc_dirty);
             for (const CFGBlock::AdjacentBlock& padj : exit_block.preds()) {
                 const CFGBlock* pred = padj.getReachableBlock();
                 if (!pred || !visited[pred->getBlockID()]) continue;
                 const bool is_noreturn_block = pred->hasNoReturnElement();
                 bool is_throw_block = false;
                 bool noreturn_may_unwind = false;
+                bool pred_may_unwind = false;
                 FlowState exit_state = in_states[pred->getBlockID()];
                 PreMoveStatusMap exit_pre_move;
                 std::set<NonNullContractKey> pred_exc_dirty;
@@ -8737,6 +9926,11 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             is_throw_block = true;
                             break;
                         }
+                        if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s);
+                            die && agg_this_default_inits.count(die) != 0) {
+                            continue;
+                        }
+                        if (stmt_may_unwind(s)) pred_may_unwind = true;
                         StmtFlow flow(*this, fn, exit_state, /*diagnose=*/false, cfg_stmts, s,
                                       exit_pre_move, &typeid_exempt_derefs, &pred_exc_dirty);
                         flow.TraverseStmt(const_cast<Stmt*>(s));
@@ -8755,12 +9949,21 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             }
                         }
                     } else {
+                        if (auto id = elem.getAs<CFGImplicitDtor>()) {
+                            if (const CXXDestructorDecl* dtor = id->getDestructorDecl(context)) {
+                                if (const auto* fpt = dtor->getType()->getAs<FunctionProtoType>();
+                                    !proto_is_nothrow(fpt)) {
+                                    pred_may_unwind = true;
+                                }
+                            }
+                        }
                         apply_implicit_dtor(elem, exit_state);
                     }
                 }
                 if (is_throw_block || is_noreturn_block) {
                     if (is_throw_block || noreturn_may_unwind) {
                         record_exc_dirty(exit_state);
+                        redirty_live_dtors(exit_state);
                     }
                     record_exc_dirty_set(pred_exc_dirty);
                     continue;
@@ -8779,7 +9982,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     // With AddEHEdges enabled, a throwing call splits its block with no terminator
                     // statement: succ[0] is the normal fallthrough and succ[1..] are unwind edges.
                     if (!pterm.getStmt() && pred->succ_size() >= 2 && cur_se > 0) {
+                        if (!pred_may_unwind && pred_exc_dirty.empty()) continue;
                         record_exc_dirty(exit_state);
+                        redirty_live_dtors(exit_state);
                         record_exc_dirty_set(pred_exc_dirty);
                         continue;
                     }
@@ -9093,14 +10298,30 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         fk.root = nullptr;
                         fk.fields.push_back(fd);
                         set_key_status(entry_state, fk, classify_expr(init_expr, entry_state));
-                    } else if (!fd->getType()->isReferenceType() && fd->getType()->isRecordType()) {
+                    } else if (!fd->getType()->isReferenceType() &&
+                               (fd->getType()->isRecordType() || fd->getType()->isArrayType())) {
                         PointerKey fk;
                         fk.root = nullptr;
                         fk.fields.push_back(fd);
-                        PreMoveStatusMap xfer_pre_move;
-                        StmtFlow xfer_flow(*this, fn, entry_state, /*diagnose=*/false, empty_cfg,
-                                           init_expr, xfer_pre_move);
-                        xfer_flow.transfer_record_init_statuses(fk, init_expr, /*depth=*/0);
+                        record_obj_nonnull_contracts(fk, init_expr, entry_state, /*depth=*/0);
+                        if (fd->getType()->isRecordType()) {
+                            PreMoveStatusMap xfer_pre_move;
+                            StmtFlow xfer_flow(*this, fn, entry_state, /*diagnose=*/false,
+                                               empty_cfg, init_expr, xfer_pre_move);
+                            xfer_flow.transfer_record_init_statuses(fk, init_expr, /*depth=*/0);
+                        }
+                    } else if (fd->getType()->isPointerType() &&
+                               fd->getType()->getPointeeType()->isRecordType()) {
+                        std::set<NonNullContractKey> pkeys;
+                        collect_expr_nonnull_contracts(init_expr, QualType{}, entry_state, pkeys,
+                                                       0);
+                        if (!pkeys.empty()) {
+                            PointerKey fk;
+                            fk.root = nullptr;
+                            fk.fields.push_back(fd);
+                            entry_state.obj_nonnull_contracts[fk].insert(pkeys.begin(),
+                                                                         pkeys.end());
+                        }
                     }
                 }
             }
@@ -9300,6 +10521,9 @@ public:
         if (!is_trackable_ptr_type(fd->getType()) ||
             !is_decl_annotated_nonnull(fd, fd->getType()))
             return true;
+        if (expr_uses_enclosing_this(init, dyn_cast<RecordDecl>(fd->getDeclContext()))) {
+            return true;
+        }
         FlowState empty_state;
         FlowState init_exit_state;
         bool has_normal_exit = false;

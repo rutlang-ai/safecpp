@@ -6340,3 +6340,330 @@ void ok_r45_clear_then_indirect_noexcept_noreturn() {
     r45_clear_ne(g_r45_nn);
     if (!g_r45_nn) g_r45_nr_ne_fp();
 }
+
+// --- Section 58: Round 46 — implicit destructor contract re-dirtying & this-dependent field inits ---
+int g_r46_val = 46;
+int* g_r46_nn SAFECPP_NONNULL = &g_r46_val;
+int* g_r46_nn2 SAFECPP_NONNULL = &g_r46_val;
+
+struct R46Box {
+    int* p SAFECPP_NONNULL = &g_r46_val;
+};
+
+struct R46Reset {
+    int*& p;
+    void clear() const { p = nullptr; }
+    ~R46Reset() { p = nullptr; }
+};
+
+struct R46Wrapper {
+    R46Reset inner;
+};
+
+struct R46Other {
+    int x = 0;
+    void noop() {}
+};
+
+struct R46WrapperSplit {
+    R46Reset inner;
+    R46Other other;
+};
+
+struct R46PtrReset {
+    int** pp;
+    ~R46PtrReset() {
+        if (pp) *pp = nullptr;
+    }
+};
+
+struct R46VoidPtrReset {
+    void* vp;
+    ~R46VoidPtrReset() {
+        if (vp) *static_cast<int**>(vp) = nullptr;
+    }
+};
+
+struct R46OpaqueReset {
+    int*& p;
+    explicit R46OpaqueReset(int*& q) : p(q) {}
+    ~R46OpaqueReset() { p = nullptr; }
+};
+
+struct R46MemberBindReset {
+    int** pp = nullptr;
+    void bind(int*& q) { pp = &q; }
+    ~R46MemberBindReset() {
+        if (pp) *pp = nullptr;
+    }
+};
+
+struct R46TrivialRef {
+    int*& p;
+    void clear_const() const noexcept { p = nullptr; }
+};
+
+struct R46Guard {
+    ~R46Guard();
+};
+
+struct R46GuardValArg {
+    explicit R46GuardValArg(int*) {}
+    ~R46GuardValArg();
+};
+
+void bad_r46_agg_reset_dtor_after_restore() {  // expected-warning {{[null] function 'bad_r46_agg_reset_dtor_after_restore' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r46_nn'}}
+    R46Reset r{g_r46_nn};
+    g_r46_nn = &g_r46_val;
+}
+
+void bad_r46_agg_reset_field_after_restore(R46Box& box) {  // expected-warning {{[null] function 'bad_r46_agg_reset_field_after_restore' exits without upholding non-null contract for SAFECPP_NONNULL field 'box.p'}}
+    R46Reset r{box.p};
+    box.p = &g_r46_val;
+}
+
+void bad_r46_agg_reset_throw_after_restore() {  // expected-warning {{[null] function 'bad_r46_agg_reset_throw_after_restore' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r46_nn'}}
+    R46Reset r{g_r46_nn};
+    g_r46_nn = &g_r46_val;
+    throw 0;
+}
+
+void bad_r46_agg_reset_return_after_restore(bool early) {  // expected-warning {{[null] function 'bad_r46_agg_reset_return_after_restore' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r46_nn'}}
+    R46Reset r{g_r46_nn};
+    g_r46_nn = &g_r46_val;
+    if (early) return;
+}
+
+void bad_r46_nested_wrapper_reset_dtor() {  // expected-warning {{[null] function 'bad_r46_nested_wrapper_reset_dtor' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r46_nn'}}
+    R46Wrapper w{{g_r46_nn}};
+    g_r46_nn = &g_r46_val;
+}
+
+void bad_r46_ptr_reset_dtor() {  // expected-warning {{[null] function 'bad_r46_ptr_reset_dtor' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r46_nn'}}
+    R46PtrReset r{&g_r46_nn};
+    g_r46_nn = &g_r46_val;
+}
+
+void bad_r46_void_ptr_reset_dtor() {  // expected-warning {{[null] function 'bad_r46_void_ptr_reset_dtor' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r46_nn'}}
+    R46VoidPtrReset r{&g_r46_nn};
+    g_r46_nn = &g_r46_val;
+}
+
+void bad_r46_opaque_ctor_reset_dtor() {  // expected-warning {{[null] function 'bad_r46_opaque_ctor_reset_dtor' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r46_nn'}}
+    R46OpaqueReset r(g_r46_nn);
+    g_r46_nn = &g_r46_val;
+}
+
+void bad_r46_member_bind_reset_dtor() {  // expected-warning {{[null] function 'bad_r46_member_bind_reset_dtor' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r46_nn'}}
+    R46MemberBindReset r;
+    r.bind(g_r46_nn);
+    g_r46_nn = &g_r46_val;
+}
+
+void bad_r46_copy_ctor_reset_dtor() {  // expected-warning {{[null] function 'bad_r46_copy_ctor_reset_dtor' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r46_nn'}}
+    R46Reset r1{g_r46_nn};
+    R46Reset r2(r1);
+    g_r46_nn = &g_r46_val;
+    (void)r2;
+}
+
+void bad_r46_copy_assign_ptr_reset_dtor() {  // expected-warning {{[null] function 'bad_r46_copy_assign_ptr_reset_dtor' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r46_nn'}}
+    R46PtrReset r1{&g_r46_nn};
+    R46PtrReset r2{nullptr};
+    r2 = r1;
+    g_r46_nn = &g_r46_val;
+}
+
+void bad_r46_temp_reset_dtor_after_restore() {  // expected-warning {{[null] function 'bad_r46_temp_reset_dtor_after_restore' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r46_nn'}}
+    ((void)R46Reset{g_r46_nn}, g_r46_nn = &g_r46_val);
+}
+
+void bad_r46_explicit_dtor_after_restore() {  // expected-warning {{[null] function 'bad_r46_explicit_dtor_after_restore' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r46_nn'}}
+    R46Reset r{g_r46_nn};
+    g_r46_nn = &g_r46_val;
+    r.~R46Reset();
+}
+
+void bad_r46_delete_reset_after_restore() {  // expected-warning {{[null] function 'bad_r46_delete_reset_after_restore' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r46_nn'}}
+    R46Reset* p = new R46Reset{g_r46_nn};
+    g_r46_nn = &g_r46_val;
+    delete p;
+}
+
+void bad_r46_trivial_ref_const_method_after_restore() {  // expected-warning {{[null] function 'bad_r46_trivial_ref_const_method_after_restore' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r46_nn'}}
+    R46TrivialRef r{g_r46_nn};
+    g_r46_nn = &g_r46_val;
+    r.clear_const();
+}
+
+void bad_r46_unique_ptr_reset_dtor_after_restore() {  // expected-warning {{[null] function 'bad_r46_unique_ptr_reset_dtor_after_restore' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r46_nn'}}
+    std::unique_ptr<R46Reset> u(new R46Reset{g_r46_nn});
+    g_r46_nn = &g_r46_val;
+}
+
+void bad_r46_wrapper_split_inner_clear() {  // expected-warning {{[null] function 'bad_r46_wrapper_split_inner_clear' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r46_nn'}}
+    R46WrapperSplit w{{g_r46_nn}, {}};
+    g_r46_nn = &g_r46_val;
+}
+
+void ok_r46_trivial_ref_restored() {
+    R46TrivialRef r{g_r46_nn};
+    g_r46_nn = &g_r46_val;
+}
+
+void ok_r46_unrelated_guard_dtor_after_restore() {
+    R46Guard guard;
+    r45_clear_ne(g_r46_nn);
+    g_r46_nn = &g_r46_val;
+}
+
+void ok_r46_guard_value_arg_after_restore() {
+    R46GuardValArg guard(g_r46_nn);
+    g_r46_nn = &g_r46_val;
+}
+
+void ok_r46_nested_scope_reset_then_restore() {
+    {
+        R46Reset r{g_r46_nn};
+    }
+    g_r46_nn = &g_r46_val;
+}
+
+void ok_r46_temp_reset_destroyed_before_restore() {
+    (void)R46Reset{g_r46_nn};
+    g_r46_nn = &g_r46_val;
+}
+
+void ok_r46_trivial_ref_clear_then_restore() {
+    R46TrivialRef r{g_r46_nn};
+    r.clear_const();
+    g_r46_nn = &g_r46_val;
+}
+
+void ok_r46_wrapper_split_other_noop_after_restore() {
+    struct TrivialSplit {
+        R46TrivialRef ref;
+        R46Other other;
+    };
+    TrivialSplit w{{g_r46_nn}, {}};
+    g_r46_nn = &g_r46_val;
+    w.other.noop();
+}
+
+void ok_r46_try_reset_catch_restore() {
+    try {
+        R46Reset r{g_r46_nn};
+        throw 0;
+    } catch (...) {
+        g_r46_nn = &g_r46_val;
+    }
+}
+
+void ok_r46_nested_scope_reset_then_throw() {
+    {
+        R46Reset r{g_r46_nn};
+    }
+    g_r46_nn = &g_r46_val;
+    throw 0;
+}
+
+void bad_r46_ptr_reset_field_assign_after_restore() {  // expected-warning {{[null] function 'bad_r46_ptr_reset_field_assign_after_restore' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r46_nn'}}
+    R46PtrReset r{nullptr};
+    r.pp = &g_r46_nn;  // expected-warning {{[null] escaping mutable address of SAFECPP_NONNULL variable 'g_r46_nn'}}
+    g_r46_nn = &g_r46_val;
+}
+
+struct R46DepOkCtor {
+    int* p;
+    int* q SAFECPP_NONNULL = p;
+    R46DepOkCtor() : p(&g_r46_val) {}
+};
+
+struct R46DepBadCtorNull {
+    int* p;
+    int* q SAFECPP_NONNULL = p;  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'q'}}
+    R46DepBadCtorNull() : p(nullptr) {}  // expected-warning {{[null] constructor 'R46DepBadCtorNull' exits without establishing non-null contract for SAFECPP_NONNULL field 'q'}}
+};
+
+struct R46DepBadCtorUninit {
+    int* p;
+    int* q SAFECPP_NONNULL = p;  // expected-warning {{[null] initialization of SAFECPP_NONNULL field 'q' of unchecked pointer 'this.p'}} expected-warning {{field 'p' is uninitialized when used here}}
+    R46DepBadCtorUninit() {}  // expected-note {{during field initialization in this constructor}}
+};
+
+struct R46DepBadDefaulted {
+    int* p = nullptr;
+    int* q SAFECPP_NONNULL = p;  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'q'}}
+};
+
+void bad_r46_use_defaulted_dep() {
+    R46DepBadDefaulted d;
+    (void)d;
+}
+
+void bad_r46_value_init_defaulted_dep() {
+    R46DepBadDefaulted d{};  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'q'}}
+    (void)d;
+}
+
+struct R46AggDep {
+    int* p;
+    int* q SAFECPP_NONNULL = p;
+};
+
+void ok_r46_agg_dep_nonnull() {
+    R46AggDep ok{&g_r46_val};
+    (void)ok;
+}
+
+void bad_r46_agg_dep_null() {
+    R46AggDep bad{nullptr};  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'q'}}
+    (void)bad;
+}
+
+struct R46AggDepChain {
+    int* p;
+    int* q SAFECPP_NONNULL = p;
+    int* r SAFECPP_NONNULL = q;
+};
+
+void ok_r46_agg_dep_chain_nonnull() {
+    R46AggDepChain ok{&g_r46_val};
+    (void)ok;
+}
+
+struct R46DepBadIndepField {
+    int* p = nullptr;
+    int* q SAFECPP_NONNULL = nullptr;  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'q'}}
+};
+
+struct R46DepNestedLocalThisIndep {
+    int* q SAFECPP_NONNULL = []() -> int* {  // expected-warning {{[null] initialization of SAFECPP_NONNULL field 'q' of unchecked pointer}}
+        struct Local {
+            int* x = nullptr;
+            int* f() { return this->x; }
+        };
+        return Local{}.f();
+    }();
+};
+
+void r46_ne_def_throw(int = (throw 0, 0)) noexcept;
+void r46_ne_def_trivial(int = 0) noexcept;
+
+void bad_r46_clear_before_ne_def_throw() {  // expected-warning {{[null] function 'bad_r46_clear_before_ne_def_throw' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r46_nn'}}
+    r45_clear_ne(g_r46_nn);
+    r46_ne_def_throw();
+    g_r46_nn = &g_r46_val;
+}
+
+void ok_r46_clear_before_ne_trivial_def_arg() {
+    r45_clear_ne(g_r46_nn);
+    r46_ne_def_trivial();
+    g_r46_nn = &g_r46_val;
+}
+
+void bad_r46_agg_reset_may_throw_after_restore() {  // expected-warning {{[null] function 'bad_r46_agg_reset_may_throw_after_restore' exits without upholding non-null contract for SAFECPP_NONNULL variable 'g_r46_nn'}}
+    R46Reset r{g_r46_nn};
+    g_r46_nn = &g_r46_val;
+    r45_may_throw();
+}

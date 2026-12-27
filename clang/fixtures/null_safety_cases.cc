@@ -3369,3 +3369,113 @@ void bad_unique_arrow_get_alias(std::unique_ptr<SmartArrowSlot> s) {
     raw->p = nullptr;
     (void)*s->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
 }
+
+// -----------------------------------------------------------------------------
+// 34. Conditional member-call receivers & non_null<int**> operator* / ref()
+// -----------------------------------------------------------------------------
+
+int bad_cond_member_call_invalidates_receiver(bool c, int& x) {
+    SmartArrowSlot s{0, &x, &x};
+    SmartArrowSlot t{0, &x, &x};
+    if (!s.p) return 0;
+    (c ? s : t).clear();
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_cond_ptr_member_call_invalidates_receiver(bool c, int& x) {
+    SmartArrowSlot s{0, &x, &x};
+    SmartArrowSlot t{0, &x, &x};
+    if (!s.p) return 0;
+    (c ? &s : &t)->clear();
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_cond_smart_ptr_reset_invalidates_both(bool c) {
+    auto a = std::make_unique<int>(1);
+    auto b = std::make_unique<int>(2);
+    (c ? a : b).reset();
+    return *a;  // expected-warning {{[null] smart pointer dereference of pointer 'a' that may be null on at least one path}}
+}
+
+int bad_cond_member_operator_assign_invalidates_receiver(bool c, int& x) {
+    NonTrivialSlot s{&x};
+    NonTrivialSlot t{&x};
+    if (!s.p) return 0;
+    (c ? s : t) = NonTrivialSlot{nullptr};
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int ok_cond_const_member_call_preserves_nonmutable(bool c, int& x) {
+    SmartArrowSlot s{0, &x, &x};
+    SmartArrowSlot t{0, &x, &x};
+    if (!s.p) return 0;
+    (c ? s : t).const_method();
+    return *s.p;
+}
+
+int bad_non_null_double_ptr_deref_unchecked() {
+    int* p = nullptr;
+    auto slot = safecpp::non_null<int**>::from_ref(p);
+    return **slot;  // expected-warning {{[null] dereference of unchecked pointer '*slot'}}
+}
+
+int bad_non_null_double_ptr_ref_unchecked() {
+    int* p = nullptr;
+    auto slot = safecpp::non_null<int**>::from_ref(p);
+    return *slot.ref();  // expected-warning {{[null] dereference of unchecked pointer return value of 'ref'}}
+}
+
+int ok_non_null_double_ptr_guarded_deref(int& x) {
+    int* p = &x;
+    auto slot = safecpp::non_null<int**>::from_ref(p);
+    if (*slot) return **slot;
+    return 0;
+}
+
+int bad_non_null_double_ptr_invalidated_by_backing_var(int& x) {
+    int* p = &x;
+    auto slot = safecpp::non_null<int**>::from_ref(p);
+    if (!*slot) return 0;
+    p = nullptr;
+    return **slot;  // expected-warning {{[null] dereference of nullable pointer '*slot' (from '*slot') without null check}}
+}
+
+int bad_deref_cond_addr_member_call_invalidates_receiver(bool c, int& x) {
+    SmartArrowSlot s{0, &x, &x};
+    SmartArrowSlot t{0, &x, &x};
+    if (!s.p) return 0;
+    (*(c ? &s : &t)).clear();
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_cond_unknown_smart_ptr_reset_may_be_null(bool c, std::unique_ptr<int> arr[], int i) {
+    if (!arr) return 0;
+    auto a = std::make_unique<int>(1);
+    (c ? a : arr[i]).reset();
+    return *a;  // expected-warning {{[null] smart pointer dereference of pointer 'a' that may be null on at least one path}}
+}
+
+int bad_non_null_slot_write_invalidates_backing(int& x) {
+    int* p = &x;
+    auto slot = safecpp::non_null<int**>::from_ref(p);
+    if (!p) return 0;
+    *slot = nullptr;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_non_null_ref_write_invalidates_backing(int& x) {
+    int* p = &x;
+    auto slot = safecpp::non_null<int**>::from_ref(p);
+    if (!p) return 0;
+    slot.ref() = nullptr;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_unique_ptr_slot_write_invalidates_escaped(std::unique_ptr<int*> up) {
+    int x = 1;
+    int* p = &x;
+    save_ptr(&p);
+    if (!up || !p) return 0;
+    *up = nullptr;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}

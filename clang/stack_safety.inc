@@ -273,8 +273,24 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
     static bool is_tracked_int_param_type(QualType type) {
         if (type.isNull()) return false;
         type = type.getCanonicalType().getUnqualifiedType();
-        return type->isIntegerType() && !type->isBooleanType() && !type->isEnumeralType() &&
-               !type->isAnyCharacterType();
+        if (!type->isIntegerType() || type->isBooleanType() || type->isEnumeralType()) {
+            return false;
+        }
+        if (const auto* bt = type->getAs<BuiltinType>()) {
+            switch (bt->getKind()) {
+                case BuiltinType::Char_S:
+                case BuiltinType::Char_U:
+                case BuiltinType::WChar_S:
+                case BuiltinType::WChar_U:
+                case BuiltinType::Char8:
+                case BuiltinType::Char16:
+                case BuiltinType::Char32:
+                    return false;
+                default:
+                    return true;
+            }
+        }
+        return !type->isAnyCharacterType();
     }
 
     static const Expr* strip_wrappers(const Expr* expr) {
@@ -793,6 +809,16 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         return true;
     }
 
+    static void normalize_int_state_for_type(ASTContext& ctx, QualType type, ParamIntState& st) {
+        const QualType qt = type.getCanonicalType().getUnqualifiedType();
+        if (!qt->isIntegerType()) return;
+        st.is_unsigned = qt->isUnsignedIntegerType();
+        st.bit_width = ctx.getIntWidth(qt);
+        if (st.is_unsigned && !st.proven_min.has_value()) {
+            st.proven_min = 0;
+        }
+    }
+
     // Evaluate an integer expression relative to entry parameters for local assignment
     // or recursive call arguments.
     static bool eval_int_expr(ASTContext& ctx,
@@ -846,6 +872,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
                 origin_out = inner_origin;
                 state_out = inner_st;
+                normalize_int_state_for_type(ctx, dst_t, state_out);
                 return true;
             }
         }
@@ -1208,6 +1235,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     const ParmVarDecl* origin = nullptr;
                     ParamIntState ist;
                     if (eval_int_expr(ctx, init, state, post_ops, origin, ist)) {
+                        normalize_int_state_for_type(ctx, var->getType(), ist);
                         state.local_ints[var] = {origin, ist};
                     }
                 }
@@ -1298,6 +1326,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     const ParmVarDecl* origin = nullptr;
                     ParamIntState ist;
                     if (eval_int_expr(ctx, bo->getRHS(), state, post_ops, origin, ist)) {
+                        normalize_int_state_for_type(ctx, lhs_var->getType(), ist);
                         if (const auto* p = dyn_cast<ParmVarDecl>(lhs_var); p && origin == p) {
                             state.param_ints[p] = ist;
                         } else if (isa<ParmVarDecl>(lhs_var)) {
@@ -1492,7 +1521,15 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
         bool TraverseFunctionDecl(FunctionDecl*) { return true; }
         bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
-        bool TraverseLambdaExpr(LambdaExpr*) { return true; }
+        bool TraverseLambdaExpr(LambdaExpr* lam) {
+            if (!lam) return true;
+            // Capture initializers execute in the enclosing caller; the lambda
+            // call operator body is collected and analyzed as its own function.
+            for (Expr* init : lam->capture_inits()) {
+                if (init && !TraverseStmt(init)) return false;
+            }
+            return true;
+        }
         bool TraverseBlockDecl(BlockDecl*) { return true; }
         bool TraverseTypeLoc(TypeLoc, bool = true) { return true; }
         bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }

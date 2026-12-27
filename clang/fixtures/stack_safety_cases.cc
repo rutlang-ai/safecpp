@@ -683,3 +683,69 @@ int ok_int_by_value_lambda(int d) {
     auto read = [=]() { return d; };
     return read() + ok_int_by_value_lambda(d - 1);
 }
+
+// === Regression tests for Codex P2 review findings ===
+
+unsigned bad_narrow_wrap_ascending(unsigned d) {
+    if (d < 256) {
+        unsigned char n = d;
+        n += 1;
+        return 1 + bad_narrow_wrap_ascending(n);  // expected-warning {{has no bounded depth guard or safecpp::recursion_budget descent}}
+    }
+    return 0;
+}
+
+unsigned bad_narrow_assign_wrap_ascending(unsigned d) {
+    if (d < 256) {
+        unsigned char n = 0;
+        n = d;
+        n += 1;
+        return 1 + bad_narrow_assign_wrap_ascending(n);  // expected-warning {{has no bounded depth guard or safecpp::recursion_budget descent}}
+    }
+    return 0;
+}
+
+unsigned ok_narrow_bounded_ascending(unsigned d) {
+    if (d < 255) {
+        unsigned char n = d;
+        n += 1;
+        return 1 + ok_narrow_bounded_ascending(n);
+    }
+    return 0;
+}
+
+unsigned bad_narrow_short_wrap_ascending(unsigned d) {
+    if (d < 65536) {
+        unsigned short n = d;
+        n += 1;
+        return 1 + bad_narrow_short_wrap_ascending(n);  // expected-warning {{has no bounded depth guard or safecpp::recursion_budget descent}}
+    }
+    return 0;
+}
+
+unsigned ok_narrow_short_bounded_ascending(unsigned d) {
+    if (d < 65535) {
+        unsigned short n = d;
+        n += 1;
+        return 1 + ok_narrow_short_bounded_ascending(n);
+    }
+    return 0;
+}
+
+int bad_capture_init_unbounded() {
+    auto fn = [x = bad_capture_init_unbounded()] { return x; };  // expected-warning {{recursive call to 'bad_capture_init_unbounded' has no bounded depth guard or safecpp::recursion_budget descent}}
+    return fn();
+}
+
+int ok_capture_init_bounded(int d) {
+    if (d <= 0) return 0;
+    auto fn = [x = ok_capture_init_bounded(d - 1)] { return x; };
+    return fn();
+}
+
+int bad_capture_init_recursive_large_frame(int d) {
+    char buf[4096]{};  // expected-warning {{local variable 'buf' (4096 bytes) in recursive function 'bad_capture_init_recursive_large_frame' exceeds recursive stack frame limit (2048 bytes)}}
+    if (d <= 0) return buf[0];
+    auto fn = [x = bad_capture_init_recursive_large_frame(d - 1)] { return x; };
+    return fn() + buf[0];
+}

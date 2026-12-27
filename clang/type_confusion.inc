@@ -2579,7 +2579,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     }
                 }
             }
-            if (parent) {
+            if (parent && !ctor->isDelegatingConstructor()) {
                 if (parent->isUnion()) {
                     const PathKey self_key{nullptr, {}};
                     if (entry_state.unions.count(self_key) == 0) {

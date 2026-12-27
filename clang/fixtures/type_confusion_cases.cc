@@ -1306,6 +1306,16 @@ union BadCtorInitUnion {
     }
 };
 
+union DelegatingCtorUnion {
+    int a;
+    float b = 2.0f;
+    explicit DelegatingCtorUnion(int x) : a(x) {}
+    DelegatingCtorUnion() : DelegatingCtorUnion(1) {
+        float y = b;  // expected-warning {{[type] unproven active union member 'b' on read}}
+        (void)y;
+    }
+};
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

@@ -965,3 +965,52 @@ int ok_unreachable_self_call_allow_large() {
     if (false) return ok_unreachable_self_call_allow_large();
     return static_cast<int>(sizeof(a));
 }
+
+// === Regression tests for round-5 Codex P2 review findings ===
+
+unsigned bad_const_ptr_assign_const_cast(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = nullptr;
+    p = &d;
+    *const_cast<unsigned*>(p) = 2;
+    return 1 + bad_const_ptr_assign_const_cast(d - 1);  // expected-warning {{has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned ok_const_ptr_assign_read(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = nullptr;
+    p = &d;
+    (void)*p;
+    return 1 + ok_const_ptr_assign_read(d - 1);
+}
+
+struct DeleteRec {
+    ~DeleteRec();
+};
+void bad_delete_dtor_rec() {
+    delete new DeleteRec;  // expected-warning {{mutually recursive call to '~DeleteRec' participates in an unbounded cycle with 'bad_delete_dtor_rec' (via implicit destructor '~DeleteRec' has no bounded depth guard)}}
+}
+DeleteRec::~DeleteRec() {
+    bad_delete_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_delete_dtor_rec' participates in an unbounded cycle with '~DeleteRec'}}
+}
+
+struct DeleteArrayRec {
+    ~DeleteArrayRec();
+};
+void bad_delete_array_dtor_rec() {
+    delete[] new DeleteArrayRec[2];  // expected-warning {{mutually recursive call to '~DeleteArrayRec' participates in an unbounded cycle with 'bad_delete_array_dtor_rec' (via implicit destructor '~DeleteArrayRec' has no bounded depth guard)}}
+}
+DeleteArrayRec::~DeleteArrayRec() {
+    bad_delete_array_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_delete_array_dtor_rec' participates in an unbounded cycle with '~DeleteArrayRec'}}
+}
+
+struct DeadDeleteRec {
+    ~DeadDeleteRec();
+};
+void ok_unreachable_delete_dtor_rec() {
+    return;
+    delete new DeadDeleteRec;
+}
+DeadDeleteRec::~DeadDeleteRec() {
+    ok_unreachable_delete_dtor_rec();
+}

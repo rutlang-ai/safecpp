@@ -1396,6 +1396,18 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 const auto* lhs_var = extract_local_var(bo->getLHS());
                 if (!lhs_var) return true;
                 invalidate_var_facts(state, lhs_var);
+                if (lhs_var->getType()->isPointerType() &&
+                    lhs_var->getType()->getPointeeType().isConstQualified()) {
+                    if (const VarDecl* target = extract_addrof_var(bo->getRHS())) {
+                        state.const_aliases[lhs_var] = target;
+                    } else if (const VarDecl* alias = extract_local_var(bo->getRHS())) {
+                        auto ait = state.const_aliases.find(alias);
+                        if (ait != state.const_aliases.end()) {
+                            state.const_aliases[lhs_var] = ait->second;
+                        }
+                    }
+                    return true;
+                }
                 if (is_recursion_budget_type(lhs_var->getType())) {
                     state.budgets.erase(lhs_var);
                     if (state.escaped_vars.count(lhs_var) != 0) return true;
@@ -1859,9 +1871,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         void record_implicit_dtor(QualType type,
                                   SourceRange range,
                                   bool always_live,
-                                  const VarDecl* anchor_var = nullptr) {
+                                  const VarDecl* anchor_var = nullptr,
+                                  const Stmt* anchor_stmt = nullptr) {
             llvm::SmallPtrSet<const CXXRecordDecl*, 16> visited;
-            record_implicit_dtor_impl(type, range, always_live, anchor_var, visited, 0);
+            record_implicit_dtor_impl(type, range, always_live, anchor_var, anchor_stmt, visited,
+                                      0);
         }
 
         void record_implicit_dtor_decl(const CXXDestructorDecl* dtor,
@@ -1885,6 +1899,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                        SourceRange range,
                                        bool always_live,
                                        const VarDecl* anchor_var,
+                                       const Stmt* anchor_stmt,
                                        llvm::SmallPtrSetImpl<const CXXRecordDecl*>& visited,
                                        unsigned depth) {
             if (type.isNull() || depth > 16) return;
@@ -1905,6 +1920,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     e.is_implicit_dtor = true;
                     e.implicit_dtor_always_live = always_live;
                     e.implicit_dtor_var = anchor_var;
+                    e.implicit_dtor_stmt = anchor_stmt;
                     e.implicit_range = range;
                     edges.push_back(std::move(e));
                     return;
@@ -1914,13 +1930,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             // walk their direct bases and fields to expose nested user destructors.
             if (!visited.insert(rec).second) return;
             for (const auto& base : rec->bases()) {
-                record_implicit_dtor_impl(base.getType(), range, always_live, anchor_var, visited,
-                                          depth + 1);
+                record_implicit_dtor_impl(base.getType(), range, always_live, anchor_var,
+                                          anchor_stmt, visited, depth + 1);
             }
             for (const FieldDecl* field : rec->fields()) {
                 if (field->isUnnamedBitField()) continue;
-                record_implicit_dtor_impl(field->getType(), range, always_live, anchor_var, visited,
-                                          depth + 1);
+                record_implicit_dtor_impl(field->getType(), range, always_live, anchor_var,
+                                          anchor_stmt, visited, depth + 1);
             }
         }
 
@@ -1934,6 +1950,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (!temp || !temp->getTemporary()) return true;
             record_implicit_dtor_decl(temp->getTemporary()->getDestructor(),
                                       temp->getSourceRange(), /*always_live=*/false, temp);
+            return true;
+        }
+
+        bool VisitCXXDeleteExpr(CXXDeleteExpr* del) {
+            if (!del) return true;
+            record_implicit_dtor(del->getDestroyedType(), del->getSourceRange(),
+                                 /*always_live=*/false, /*anchor_var=*/nullptr, del);
             return true;
         }
     };
@@ -2299,6 +2322,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
             bool VisitCXXBindTemporaryExpr(CXXBindTemporaryExpr* temp) {
                 if (temp) out.insert(temp);
+                return true;
+            }
+
+            bool VisitCXXDeleteExpr(CXXDeleteExpr* del) {
+                if (del) out.insert(del);
                 return true;
             }
         };
@@ -2725,7 +2753,6 @@ public:
         // 1. Build TU-local call graph across all collected definitions.
         std::vector<CallEdge> all_edges;
         std::vector<std::vector<unsigned>> adj(n);
-        std::vector<bool> has_self_edge(n, false);
 
         for (unsigned u = 0; u < n; ++u) {
             const size_t before = all_edges.size();
@@ -2761,7 +2788,6 @@ public:
             collector.TraverseStmt(funcs[u]->getBody());
             for (size_t i = before; i < all_edges.size(); ++i) {
                 adj[u].push_back(all_edges[i].v);
-                if (all_edges[i].v == u) has_self_edge[u] = true;
             }
         }
 

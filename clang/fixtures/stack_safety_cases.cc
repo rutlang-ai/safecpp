@@ -588,7 +588,7 @@ int bad_budget_ref_alias_reset(safecpp::recursion_budget<16> b) {
     if (!b.try_descend(&next)) return 0;
     auto& alias = next;
     alias = safecpp::recursion_budget<16>::root();
-    return bad_budget_ref_alias_reset(next);  // expected-warning {{uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+    return bad_budget_ref_alias_reset(next);  // expected-warning {{invalidated by an earlier mutable alias or pointer escape}}
 }
 
 int bad_int_ref_alias_mutate(int d) {
@@ -635,7 +635,7 @@ int bad_budget_ptr_escape(safecpp::recursion_budget<16> b) {
     if (!b.try_descend(&next)) return 0;
     safecpp::recursion_budget<16>* p = &next;
     *p = safecpp::recursion_budget<16>::root();
-    return bad_budget_ptr_escape(next);  // expected-warning {{uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+    return bad_budget_ptr_escape(next);  // expected-warning {{invalidated by an earlier mutable alias or pointer escape}}
 }
 
 int bad_int_lambda_ref_capture(int d) {
@@ -657,7 +657,7 @@ int bad_budget_lambda_ref_capture(safecpp::recursion_budget<16> b) {
     if (!b.try_descend(&next)) return 0;
     auto reset = [&]() { next = safecpp::recursion_budget<16>::root(); };
     reset();
-    return bad_budget_lambda_ref_capture(next);  // expected-warning {{uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+    return bad_budget_lambda_ref_capture(next);  // expected-warning {{invalidated by an earlier mutable alias or pointer escape}}
 }
 
 int bad_int_lambda_ptr_init_capture(int d) {
@@ -748,4 +748,103 @@ int bad_capture_init_recursive_large_frame(int d) {
     if (d <= 0) return buf[0];
     auto fn = [x = bad_capture_init_recursive_large_frame(d - 1)] { return x; };
     return fn() + buf[0];
+}
+
+// === Regression tests for round-2 Codex P2 review findings ===
+
+int bad_cmp_signed_vs_unsigned_shr(int d) {
+    if (d > 0u) return 1 + bad_cmp_signed_vs_unsigned_shr(d >> 1);  // expected-warning {{shrinks depth parameter 'd' without proving 'd >= 1' on all CFG paths}}
+    return 0;
+}
+
+int bad_cmp_signed_vs_unsigned_asc(int d) {
+    if (d < 10u) return 1 + bad_cmp_signed_vs_unsigned_asc(d + 1);  // expected-warning {{increases depth parameter 'd' without a constant upper bound guard}}
+    return 0;
+}
+
+int ok_cmp_same_signed_widening(int d) {
+    if (d > 0L) return 1 + ok_cmp_same_signed_widening(d >> 1);
+    return 0;
+}
+
+int bad_budget_ref_alias_before_descend(safecpp::recursion_budget<16> b) {
+    safecpp::recursion_budget<16> next;
+    auto& alias = next;
+    if (!b.try_descend(&next)) return 0;
+    alias = safecpp::recursion_budget<16>::root();
+    return 1 + bad_budget_ref_alias_before_descend(next);  // expected-warning {{invalidated by an earlier mutable alias or pointer escape}}
+}
+
+int bad_int_ptr_before_guard(int d) {
+    int* p = &d;
+    if (d > 0) {
+        *p = 100;
+        return 1 + bad_int_ptr_before_guard(d - 1);  // expected-warning {{has no bounded depth guard or safecpp::recursion_budget descent}}
+    }
+    return 0;
+}
+
+int bad_budget_ptr_before_descend(safecpp::recursion_budget<16> b) {
+    safecpp::recursion_budget<16> next;
+    safecpp::recursion_budget<16>* p = &next;
+    if (!b.try_descend(&next)) return 0;
+    *p = safecpp::recursion_budget<16>::root();
+    return 1 + bad_budget_ptr_before_descend(next);  // expected-warning {{invalidated by an earlier mutable alias or pointer escape}}
+}
+
+struct RecDtor {
+    ~RecDtor();
+};
+int bad_dtor_rec() {
+    RecDtor s;  // expected-warning {{mutually recursive call to '~RecDtor' participates in an unbounded cycle with 'bad_dtor_rec' (via implicit destructor '~RecDtor' has no bounded depth guard)}}
+    return 0;
+}
+RecDtor::~RecDtor() {
+    bad_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_dtor_rec' participates in an unbounded cycle with '~RecDtor'}}
+}
+
+struct TempRecDtor {
+    ~TempRecDtor();
+};
+int bad_temp_dtor_rec() {
+    (void)TempRecDtor{};  // expected-warning {{mutually recursive call to '~TempRecDtor' participates in an unbounded cycle with 'bad_temp_dtor_rec' (via implicit destructor '~TempRecDtor' has no bounded depth guard)}}
+    return 0;
+}
+TempRecDtor::~TempRecDtor() {
+    bad_temp_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_temp_dtor_rec' participates in an unbounded cycle with '~TempRecDtor'}}
+}
+
+struct RecDtorLarge {
+    ~RecDtorLarge();
+};
+int bad_dtor_rec_large_frame() {
+    char buf[4096]{};  // expected-warning {{local variable 'buf' (4096 bytes) in recursive function 'bad_dtor_rec_large_frame' exceeds recursive stack frame limit (2048 bytes)}}
+    RecDtorLarge s;  // expected-warning {{mutually recursive call to '~RecDtorLarge' participates in an unbounded cycle with 'bad_dtor_rec_large_frame'}}
+    return buf[0];
+}
+RecDtorLarge::~RecDtorLarge() {
+    bad_dtor_rec_large_frame();  // expected-warning {{mutually recursive call to 'bad_dtor_rec_large_frame' participates in an unbounded cycle with '~RecDtorLarge'}}
+}
+
+struct RecDtorInner {
+    ~RecDtorInner();
+};
+struct RecDtorWrapper {
+    RecDtorInner inner;
+};
+int bad_wrapper_dtor_rec() {
+    RecDtorWrapper w;  // expected-warning {{mutually recursive call to '~RecDtorInner' participates in an unbounded cycle with 'bad_wrapper_dtor_rec'}}
+    return 0;
+}
+RecDtorInner::~RecDtorInner() {
+    bad_wrapper_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_wrapper_dtor_rec' participates in an unbounded cycle with '~RecDtorInner'}}
+}
+
+struct CleanDtor {
+    ~CleanDtor() {}
+};
+int ok_nonrec_dtor() {
+    CleanDtor c;
+    (void)c;
+    return 0;
 }

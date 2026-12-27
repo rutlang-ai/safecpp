@@ -911,3 +911,57 @@ DeadDtorRec::~DeadDtorRec() {
     ok_unreachable_dtor_rec();
     ok_unreachable_temp_dtor_rec();
 }
+
+// === Regression tests for round-4 Codex P2 review findings ===
+
+struct DefaultedBaseRec {
+    DefaultedBaseRec();
+};
+struct DefaultedDerivedRec : DefaultedBaseRec {
+    DefaultedDerivedRec() = default;
+};
+int bad_defaulted_ctor_rec() {
+    DefaultedDerivedRec d;  // expected-warning {{mutually recursive call to 'DefaultedBaseRec' participates in an unbounded cycle with 'bad_defaulted_ctor_rec' (via defaulted constructor 'DefaultedBaseRec' has no bounded depth guard)}}
+    (void)d;
+    return 0;
+}
+DefaultedBaseRec::DefaultedBaseRec() {
+    bad_defaulted_ctor_rec();  // expected-warning {{mutually recursive call to 'bad_defaulted_ctor_rec' participates in an unbounded cycle with 'DefaultedBaseRec'}}
+}
+
+struct ImplicitWrapperBase {
+    ImplicitWrapperBase();
+};
+struct ImplicitWrapperRec {
+    ImplicitWrapperBase m;
+};
+int bad_implicit_wrapper_ctor_rec() {
+    ImplicitWrapperRec w;  // expected-warning {{mutually recursive call to 'ImplicitWrapperBase' participates in an unbounded cycle with 'bad_implicit_wrapper_ctor_rec' (via defaulted constructor 'ImplicitWrapperBase' has no bounded depth guard)}}
+    (void)w;
+    return 0;
+}
+ImplicitWrapperBase::ImplicitWrapperBase() {
+    bad_implicit_wrapper_ctor_rec();  // expected-warning {{mutually recursive call to 'bad_implicit_wrapper_ctor_rec' participates in an unbounded cycle with 'ImplicitWrapperBase'}}
+}
+
+struct CleanDefaultedDerived : CleanImplicitBase {
+    CleanDefaultedDerived() = default;
+};
+int ok_nonrec_defaulted_ctor() {
+    CleanDefaultedDerived d;
+    (void)d;
+    return 0;
+}
+
+int ok_unreachable_self_call_frame() {
+    char a[3000]{};
+    if (false) return ok_unreachable_self_call_frame();
+    return static_cast<int>(sizeof(a));
+}
+
+SAFECPP_ALLOW_LARGE_STACK_FRAME
+int ok_unreachable_self_call_allow_large() {
+    char a[20000]{};
+    if (false) return ok_unreachable_self_call_allow_large();
+    return static_cast<int>(sizeof(a));
+}

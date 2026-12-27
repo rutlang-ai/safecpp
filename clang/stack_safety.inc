@@ -39,6 +39,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         unsigned v = 0;
         const Expr* call_expr = nullptr;
         bool in_ctor_init = false;
+        bool is_implicit_ctor = false;
         bool is_implicit_dtor = false;
         bool implicit_dtor_always_live = false;
         bool implicit_dtor_dead = false;
@@ -1677,20 +1678,181 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return true;
         }
 
+        static const CXXConstructorDecl* find_special_ctor(const CXXRecordDecl* rec,
+                                                           const CXXConstructorDecl* kind_ctor) {
+            if (!rec || !rec->isCompleteDefinition() || !kind_ctor) return nullptr;
+            for (const CXXConstructorDecl* cand : rec->ctors()) {
+                if (!cand || cand->isDeleted()) continue;
+                if (kind_ctor->isDefaultConstructor() && cand->isDefaultConstructor()) return cand;
+                if (kind_ctor->isCopyConstructor() && cand->isCopyConstructor()) return cand;
+                if (kind_ctor->isMoveConstructor() && cand->isMoveConstructor()) return cand;
+            }
+            return nullptr;
+        }
+
+        void emit_implicit_ctor_edge(unsigned callee_idx,
+                                     const Expr* anchor_expr,
+                                     SourceRange range) {
+            CallEdge e;
+            e.u = caller_idx;
+            e.v = callee_idx;
+            e.call_expr = anchor_expr;
+            e.in_ctor_init = in_ctor_init;
+            e.is_implicit_ctor = true;
+            e.implicit_range = range;
+            edges.push_back(std::move(e));
+        }
+
+        void expand_in_class_init(Expr* init,
+                                  const Expr* anchor_expr,
+                                  SourceRange range,
+                                  llvm::SmallPtrSetImpl<const CXXConstructorDecl*>& visited,
+                                  unsigned depth) {
+            if (!init || depth > 16) return;
+            struct InitScanner : public RecursiveASTVisitor<InitScanner> {
+                CallCollector& owner;
+                const Expr* anchor_expr;
+                SourceRange range;
+                llvm::SmallPtrSetImpl<const CXXConstructorDecl*>& visited;
+                unsigned depth;
+
+                InitScanner(CallCollector& owner,
+                            const Expr* anchor_expr,
+                            SourceRange range,
+                            llvm::SmallPtrSetImpl<const CXXConstructorDecl*>& visited,
+                            unsigned depth)
+                    : owner(owner),
+                      anchor_expr(anchor_expr),
+                      range(range),
+                      visited(visited),
+                      depth(depth) {}
+
+                bool TraverseFunctionDecl(FunctionDecl*) { return true; }
+                bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
+                bool TraverseLambdaExpr(LambdaExpr* lam) {
+                    if (!lam) return true;
+                    for (Expr* cap_init : lam->capture_inits()) {
+                        if (cap_init && !TraverseStmt(cap_init)) return false;
+                    }
+                    return true;
+                }
+                bool TraverseBlockDecl(BlockDecl*) { return true; }
+                bool TraverseTypeLoc(TypeLoc, bool = true) { return true; }
+                bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+
+                bool VisitCallExpr(CallExpr* call) {
+                    const FunctionDecl* callee = call ? call->getDirectCallee() : nullptr;
+                    if (!callee) return true;
+                    auto it = owner.func_index.find(callee->getCanonicalDecl());
+                    if (it != owner.func_index.end()) {
+                        owner.emit_implicit_ctor_edge(it->second, anchor_expr, range);
+                    }
+                    return true;
+                }
+
+                bool VisitCXXConstructExpr(CXXConstructExpr* ce) {
+                    const CXXConstructorDecl* c = ce ? ce->getConstructor() : nullptr;
+                    if (!c) return true;
+                    auto it = owner.func_index.find(c->getCanonicalDecl());
+                    if (it != owner.func_index.end()) {
+                        owner.emit_implicit_ctor_edge(it->second, anchor_expr, range);
+                        return true;
+                    }
+                    if (!c->isTrivial() && !c->isDeleted()) {
+                        owner.expand_defaulted_ctor(c, anchor_expr, range, visited, depth + 1);
+                    }
+                    return true;
+                }
+            };
+            InitScanner scanner(*this, anchor_expr, range, visited, depth);
+            scanner.TraverseStmt(init);
+        }
+
+        void expand_defaulted_ctor(const CXXConstructorDecl* ctor,
+                                   const Expr* anchor_expr,
+                                   SourceRange range,
+                                   llvm::SmallPtrSetImpl<const CXXConstructorDecl*>& visited,
+                                   unsigned depth) {
+            if (!ctor || depth > 16) return;
+            const auto* canon = cast<CXXConstructorDecl>(ctor->getCanonicalDecl());
+            if (!visited.insert(canon).second) return;
+
+            if (ctor->getNumCtorInitializers() > 0) {
+                for (const CXXCtorInitializer* init : ctor->inits()) {
+                    if (init && init->getInit()) {
+                        expand_in_class_init(init->getInit(), anchor_expr, range, visited,
+                                             depth + 1);
+                    }
+                }
+                return;
+            }
+
+            const CXXRecordDecl* rec = ctor->getParent();
+            if (!rec || !rec->isCompleteDefinition()) return;
+
+            for (const auto& base : rec->bases()) {
+                const CXXRecordDecl* brec = base.getType()->getAsCXXRecordDecl();
+                if (const CXXConstructorDecl* bctor = find_special_ctor(brec, ctor)) {
+                    auto it = func_index.find(bctor->getCanonicalDecl());
+                    if (it != func_index.end()) {
+                        emit_implicit_ctor_edge(it->second, anchor_expr, range);
+                    } else if (!bctor->isTrivial()) {
+                        expand_defaulted_ctor(bctor, anchor_expr, range, visited, depth + 1);
+                    }
+                }
+            }
+            for (const FieldDecl* field : rec->fields()) {
+                if (field->isUnnamedBitField()) continue;
+                if (ctor->isDefaultConstructor() && field->hasInClassInitializer() &&
+                    field->getInClassInitializer()) {
+                    expand_in_class_init(field->getInClassInitializer(), anchor_expr, range,
+                                         visited, depth + 1);
+                    continue;
+                }
+                const QualType bt =
+                    ctx.getBaseElementType(field->getType()).getCanonicalType().getUnqualifiedType();
+                if (bt->isDependentType() || bt->isIncompleteType() || bt->isPointerType() ||
+                    bt->isReferenceType()) {
+                    continue;
+                }
+                const CXXRecordDecl* frec = bt->getAsCXXRecordDecl();
+                if (const CXXConstructorDecl* fctor = find_special_ctor(frec, ctor)) {
+                    auto it = func_index.find(fctor->getCanonicalDecl());
+                    if (it != func_index.end()) {
+                        emit_implicit_ctor_edge(it->second, anchor_expr, range);
+                    } else if (!fctor->isTrivial()) {
+                        expand_defaulted_ctor(fctor, anchor_expr, range, visited, depth + 1);
+                    }
+                }
+            }
+        }
+
         bool VisitCXXConstructExpr(CXXConstructExpr* ctor_expr) {
             const CXXConstructorDecl* ctor = ctor_expr ? ctor_expr->getConstructor() : nullptr;
             if (!ctor) return true;
             auto it = func_index.find(ctor->getCanonicalDecl());
-            if (it == func_index.end()) return true;
-            CallEdge e;
-            e.u = caller_idx;
-            e.v = it->second;
-            e.call_expr = ctor_expr;
-            e.in_ctor_init = in_ctor_init;
-            if (in_ctor_init && ctor_expr->getBeginLoc().isInvalid()) {
-                e.implicit_range = fallback_range;
+            if (it != func_index.end()) {
+                CallEdge e;
+                e.u = caller_idx;
+                e.v = it->second;
+                e.call_expr = ctor_expr;
+                e.in_ctor_init = in_ctor_init;
+                if (in_ctor_init && ctor_expr->getBeginLoc().isInvalid()) {
+                    e.implicit_range = fallback_range;
+                }
+                edges.push_back(std::move(e));
+                return true;
             }
-            edges.push_back(std::move(e));
+            // Defaulted / implicitly-declared non-trivial constructors are not in func_index;
+            // expand their direct base/member constructors and in-class initializers.
+            if (!ctor->isTrivial() && !ctor->isDeleted()) {
+                const SourceRange range =
+                    (in_ctor_init && ctor_expr->getBeginLoc().isInvalid())
+                        ? fallback_range
+                        : ctor_expr->getSourceRange();
+                llvm::SmallPtrSet<const CXXConstructorDecl*, 16> visited;
+                expand_defaulted_ctor(ctor, ctor_expr, range, visited, 0);
+            }
             return true;
         }
 
@@ -2094,10 +2256,12 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return;
         }
 
-        // Map call_expr -> CallEdge* for final converged evaluation pass.
-        llvm::DenseMap<const Expr*, CallEdge*> edge_by_expr;
+        // Map call_expr -> CallEdge* list for final converged evaluation pass.
+        llvm::DenseMap<const Expr*, llvm::SmallVector<CallEdge*, 2>> edges_by_expr;
         for (CallEdge* e : out_edges) {
-            if (!e->is_implicit_dtor && e->call_expr) edge_by_expr[e->call_expr] = e;
+            if (!e->is_implicit_dtor && e->call_expr) {
+                edges_by_expr[e->call_expr].push_back(e);
+            }
         }
         llvm::DenseSet<const Expr*> seen_calls;
         llvm::DenseSet<const VarDecl*> seen_dtor_vars;
@@ -2157,11 +2321,14 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 // against the pre-call state (note: arguments like `--d` already ran in earlier
                 // CFGStmts).
                 if (const auto* expr = dyn_cast<Expr>(s)) {
-                    auto eit = edge_by_expr.find(expr);
-                    if (eit != edge_by_expr.end()) {
-                        CallEdge* e = eit->second;
+                    auto eit = edges_by_expr.find(expr);
+                    if (eit != edges_by_expr.end()) {
                         seen_calls.insert(expr);
-                        evaluate_call_edge(e, state, post_ops, annot_max_depth);
+                        for (CallEdge* e : eit->second) {
+                            if (!e->is_implicit_ctor) {
+                                evaluate_call_edge(e, state, post_ops, annot_max_depth);
+                            }
+                        }
                     }
                 } else if (const auto* ds = dyn_cast<DeclStmt>(s)) {
                     for (Decl* d : ds->decls()) {
@@ -2170,11 +2337,14 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         seen_dtor_vars.insert(var);
                         if (!var->getInit()) continue;
                         const Expr* init = strip_wrappers(var->getInit());
-                        auto eit = edge_by_expr.find(init);
-                        if (eit != edge_by_expr.end() && seen_calls.count(init) == 0) {
-                            CallEdge* e = eit->second;
+                        auto eit = edges_by_expr.find(init);
+                        if (eit != edges_by_expr.end() && seen_calls.count(init) == 0) {
                             seen_calls.insert(init);
-                            evaluate_call_edge(e, state, post_ops, annot_max_depth);
+                            for (CallEdge* e : eit->second) {
+                                if (!e->is_implicit_ctor) {
+                                    evaluate_call_edge(e, state, post_ops, annot_max_depth);
+                                }
+                            }
                         }
                     }
                 }
@@ -2205,9 +2375,15 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
             } else if (e->in_ctor_init) {
                 e->failure_reason =
-                    "in constructor member initializer has no proven bounded depth guard";
+                    e->is_implicit_ctor
+                        ? ("via defaulted constructor '" + describe_func(funcs[e->v]) +
+                           "' in constructor member initializer has no proven bounded depth guard")
+                        : "in constructor member initializer has no proven bounded depth guard";
             } else if (seen_calls.count(e->call_expr) == 0) {
                 e->call_expr = nullptr;
+            } else if (e->is_implicit_ctor) {
+                e->failure_reason = "via defaulted constructor '" + describe_func(funcs[e->v]) +
+                                    "' has no bounded depth guard";
             }
         }
     }
@@ -2589,18 +2765,89 @@ public:
             }
         }
 
-        // 2. Compute strongly connected components (iterative Tarjan).
+        // 2. Compute initial strongly connected components (iterative Tarjan).
         std::vector<int> scc_id;
         std::vector<std::vector<unsigned>> sccs;
         compute_sccs_iterative(n, adj, scc_id, sccs);
 
-        std::vector<bool> is_recursive(n, false);
-        for (unsigned u = 0; u < n; ++u) {
-            const auto& comp = sccs[static_cast<size_t>(scc_id[u])];
-            if (comp.size() > 1 || has_self_edge[u]) is_recursive[u] = true;
+        // 3. Filter candidate recursive edges through CFG reachability BEFORE Rule B so
+        //    unreachable self/mutual calls (e.g. inside `if (false)`) do not misclassify
+        //    non-recursive functions as recursive.
+        std::vector<std::vector<CallEdge*>> edges_by_scc(sccs.size());
+        for (CallEdge& e : all_edges) {
+            if (scc_id[e.u] == scc_id[e.v]) {
+                const size_t sid = static_cast<size_t>(scc_id[e.u]);
+                if (sccs[sid].size() > 1 || e.u == e.v) {
+                    edges_by_scc[sid].push_back(&e);
+                }
+            }
         }
 
-        // 3. Rule B: Check stack frame size (stricter threshold for recursive functions),
+        const auto edge_range = [](const CallEdge* e) -> SourceRange {
+            if (e->implicit_range.isValid()) return e->implicit_range;
+            return e->call_expr ? e->call_expr->getSourceRange() : SourceRange{};
+        };
+
+        std::vector<std::vector<CallEdge*>> live_edges_by_scc(sccs.size());
+        std::vector<bool> scc_in_scope(sccs.size(), false);
+        std::vector<std::vector<unsigned>> live_adj(n);
+        std::vector<bool> live_has_self_edge(n, false);
+
+        for (size_t sid = 0; sid < sccs.size(); ++sid) {
+            auto& scc = sccs[sid];
+            auto& raw_edges = edges_by_scc[sid];
+            if (raw_edges.empty()) continue;
+
+            bool any_in_scope = false;
+            for (unsigned u : scc) {
+                if (in_scope(funcs[u]->getLocation())) {
+                    any_in_scope = true;
+                    break;
+                }
+            }
+            if (!any_in_scope) {
+                for (CallEdge* e : raw_edges) {
+                    const SourceLocation eloc = edge_range(e).getBegin();
+                    if (eloc.isValid() && in_scope(eloc)) {
+                        any_in_scope = true;
+                        break;
+                    }
+                }
+            }
+            if (!any_in_scope) continue;
+            scc_in_scope[sid] = true;
+
+            llvm::DenseMap<unsigned, std::vector<CallEdge*>> out_by_fn;
+            for (CallEdge* e : raw_edges) out_by_fn[e->u].push_back(e);
+            for (unsigned u : scc) {
+                auto it = out_by_fn.find(u);
+                if (it != out_by_fn.end()) {
+                    analyze_function_calls(u, it->second);
+                }
+            }
+
+            for (CallEdge* e : raw_edges) {
+                if ((e->is_implicit_dtor && !e->implicit_dtor_dead) ||
+                    (!e->is_implicit_dtor && e->call_expr != nullptr)) {
+                    live_edges_by_scc[sid].push_back(e);
+                    live_adj[e->u].push_back(e->v);
+                    if (e->u == e->v) live_has_self_edge[e->u] = true;
+                }
+            }
+        }
+
+        // Recompute SCCs on reachable edges for accurate recursive-frame classification.
+        std::vector<int> live_scc_id;
+        std::vector<std::vector<unsigned>> live_sccs;
+        compute_sccs_iterative(n, live_adj, live_scc_id, live_sccs);
+
+        std::vector<bool> is_recursive(n, false);
+        for (unsigned u = 0; u < n; ++u) {
+            const auto& comp = live_sccs[static_cast<size_t>(live_scc_id[u])];
+            if (comp.size() > 1 || live_has_self_edge[u]) is_recursive[u] = true;
+        }
+
+        // 4. Rule B: Check stack frame size (stricter threshold for truly recursive functions),
         //    and validate SAFECPP_MAX_RECURSION_DEPTH annotations on all in-scope functions.
         for (unsigned u = 0; u < n; ++u) {
             const FunctionDecl* fn = funcs[u];
@@ -2654,64 +2901,11 @@ public:
             }
         }
 
-        // 4. Rule C: Verify bounded depth proof on every recursive SCC.
-        std::vector<std::vector<CallEdge*>> edges_by_scc(sccs.size());
-        for (CallEdge& e : all_edges) {
-            if (scc_id[e.u] == scc_id[e.v]) {
-                const size_t sid = static_cast<size_t>(scc_id[e.u]);
-                if (sccs[sid].size() > 1 || e.u == e.v) {
-                    edges_by_scc[sid].push_back(&e);
-                }
-            }
-        }
-
+        // 5. Rule C: Verify bounded depth proof on every reachable recursive SCC.
         for (size_t sid = 0; sid < sccs.size(); ++sid) {
+            if (!scc_in_scope[sid]) continue;
             auto& scc = sccs[sid];
-            auto& raw_edges = edges_by_scc[sid];
-            if (raw_edges.empty()) continue;
-
-            // Skip SCCs completely outside scope.
-            bool any_in_scope = false;
-            for (unsigned u : scc) {
-                if (in_scope(funcs[u]->getLocation())) {
-                    any_in_scope = true;
-                    break;
-                }
-            }
-            const auto edge_range = [](const CallEdge* e) -> SourceRange {
-                if (e->implicit_range.isValid()) return e->implicit_range;
-                return e->call_expr ? e->call_expr->getSourceRange() : SourceRange{};
-            };
-            if (!any_in_scope) {
-                for (CallEdge* e : raw_edges) {
-                    const SourceLocation eloc = edge_range(e).getBegin();
-                    if (eloc.isValid() && in_scope(eloc)) {
-                        any_in_scope = true;
-                        break;
-                    }
-                }
-            }
-            if (!any_in_scope) continue;
-
-            // Run CFG analysis for each function in the SCC.
-            llvm::DenseMap<unsigned, std::vector<CallEdge*>> out_by_fn;
-            for (CallEdge* e : raw_edges) out_by_fn[e->u].push_back(e);
-            for (unsigned u : scc) {
-                auto it = out_by_fn.find(u);
-                if (it != out_by_fn.end()) {
-                    analyze_function_calls(u, it->second);
-                }
-            }
-
-            // Filter out dead/unreachable call edges (including unreachable local/temporary
-            // implicit destructors).
-            std::vector<CallEdge*> live_edges;
-            for (CallEdge* e : raw_edges) {
-                if ((e->is_implicit_dtor && !e->implicit_dtor_dead) ||
-                    (!e->is_implicit_dtor && e->call_expr != nullptr)) {
-                    live_edges.push_back(e);
-                }
-            }
+            auto& live_edges = live_edges_by_scc[sid];
             if (live_edges.empty()) continue;
 
             // Recompute SCC connectivity on live edges so dead calls don't create fake cycles.

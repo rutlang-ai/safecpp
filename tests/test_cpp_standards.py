@@ -44,6 +44,7 @@ CXX14_HEADERS = (
     'safecpp/object_lifetime.h',
     'safecpp/sensitive_context.h',
     'safecpp/cstring_view.h',
+    'safecpp/non_null.h',
 )
 
 CXX20_FREESTANDING_HEADERS = (
@@ -65,6 +66,7 @@ CXX14_RUNTIME_TEST = r'''
 #include "safecpp/checked_arithmetic.h"
 #include "safecpp/complete_reset.h"
 #include "safecpp/cstring_view.h"
+#include "safecpp/non_null.h"
 #include "safecpp/initialized_memory.h"
 #include "safecpp/integer_conversion_base.h"
 #include "safecpp/integer_types.h"
@@ -211,6 +213,15 @@ int main() {
     c_string_view parsed_cstr;
     if (!c_string_view::try_from_array(cbuf, &parsed_cstr) || parsed_cstr.size() != 5) return 40;
 
+    // 8. non_null & nullable_ptr
+    int nn_val = 7;
+    auto nn = non_null<int*>::from_ref(nn_val);
+    nullable_ptr<int*> np_empty;
+    if (*np_empty.value_or(nn) != 7) return 41;
+    nullable_ptr<int*> np_full(nn);
+    int* out_ptr = nullptr;
+    if (!np_full.try_unwrap(&out_ptr) || out_ptr != &nn_val) return 42;
+
     return 0;
 }
 '''
@@ -303,6 +314,7 @@ CLI_MULTI_STD_TU = r'''
 #include "safecpp/linear_type.h"
 #include "safecpp/complete_reset.h"
 #include "safecpp/cstring_view.h"
+#include "safecpp/non_null.h"
 #include "safecpp/shard_affinity.h"
 #include "safecpp/sensitive_context.h"
 
@@ -325,8 +337,8 @@ struct SlicePool { void alloc(); void ok(); };
 }
 
 struct SAFECPP_SLOT SplitBuf {
-    SAFECPP_VIEW_REGION(head) const char* head() const;
-    SAFECPP_VIEW_REGION(tail) const char* tail() const;
+    SAFECPP_VIEW_REGION(head) SAFECPP_NONNULL const char* head() const;
+    SAFECPP_VIEW_REGION(tail) SAFECPP_NONNULL const char* tail() const;
     SAFECPP_INVALIDATES_REGION(head) void consume_head();
 };
 
@@ -430,12 +442,22 @@ void test_sensitive(const char* tok SAFECPP_SENSITIVE, const char* pub) {
 #endif
 }
 
-unsigned long test_cstring(const unsigned char* raw, const char* ok SAFECPP_NUL_TERMINATED) {
+unsigned long test_cstring(const unsigned char* raw SAFECPP_NONNULL,
+                           const char* ok SAFECPP_NUL_TERMINATED) {
 #ifdef VIOLATE_CSTRING
     return strlen(reinterpret_cast<const char*>(raw));
 #else
     (void)raw;
     return strlen(ok);
+#endif
+}
+
+int test_null(int* raw, int* ok SAFECPP_NONNULL) {
+#ifdef VIOLATE_NULL
+    return *raw;
+#else
+    if (!raw) return *ok;
+    return *raw + *ok;
 #endif
 }
 '''
@@ -537,13 +559,13 @@ class CppStandardsMatrix(unittest.TestCase):
             '-DVIOLATE_CFG', '-DVIOLATE_BORROW', '-DVIOLATE_POINTER',
             '-DVIOLATE_HEAP', '-DVIOLATE_ALLOCATOR', '-DVIOLATE_INIT',
             '-DVIOLATE_RESET', '-DVIOLATE_LIFETIME', '-DVIOLATE_SHARD',
-            '-DVIOLATE_SENSITIVE', '-DVIOLATE_CSTRING',
+            '-DVIOLATE_SENSITIVE', '-DVIOLATE_CSTRING', '-DVIOLATE_NULL',
         ]
         expected_rules = {
             'safecpp/cfg', 'safecpp/borrow', 'safecpp/pointer',
             'safecpp/heap', 'safecpp/allocator', 'safecpp/init',
             'safecpp/reset', 'safecpp/lifetime', 'safecpp/shard',
-            'safecpp/sensitive', 'safecpp/cstring',
+            'safecpp/sensitive', 'safecpp/cstring', 'safecpp/null',
         }
         std_macros = {
             'c++14': '-DEXPECT_CXX14',

@@ -15,6 +15,7 @@
 #include "safecpp/integer_types.h"
 #include "safecpp/linear_type.h"
 #include "safecpp/modular_int.h"
+#include "safecpp/non_null.h"
 #include "safecpp/object_lifetime.h"
 #include "safecpp/range_int.h"
 #include "safecpp/semantic_int.h"
@@ -119,6 +120,15 @@ extern "C" int safecpp_freestanding_exercise(safecpp::u8 (&buf)[32]) noexcept {
     safecpp::bounded_reader tlv_r(buf);
     safecpp::u16 be16 = 0;
     if (!tlv_r.try_read_be16(&be16)) return -22;
+
+    // non_null + nullable_ptr
+    int nn_val = 5;
+    auto nn = safecpp::non_null<int*>::from_ref(nn_val);
+    safecpp::nullable_ptr<int*> np_empty;
+    if (*np_empty.value_or(nn) != 5) return -23;
+    safecpp::nullable_ptr<int*> np_set(nn);
+    int* unwrapped = nullptr;
+    if (!np_set.try_unwrap(&unwrapped) || unwrapped != &nn_val) return -24;
 
     return static_cast<int>(out[0] + obj->x);
 }

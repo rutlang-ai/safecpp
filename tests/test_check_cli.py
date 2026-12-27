@@ -19,7 +19,8 @@ class CheckCli(unittest.TestCase):
         self.root = Path(directory.name)
         self.source = self.root / 'check me.cc'
         self.source.write_text('''#include "safecpp/linear_type.h"
-struct SAFECPP_SLOT Cell { SAFECPP_VIEW const char* read() const; };
+#include "safecpp/non_null.h"
+struct SAFECPP_SLOT Cell { SAFECPP_VIEW SAFECPP_NONNULL const char* read() const; };
 void replace(Cell& source SAFECPP_INVALIDATES);
 #ifdef TEST_CFG
 char read(Cell& cell) {
@@ -64,7 +65,10 @@ void leak_secret(const char* token SAFECPP_SENSITIVE) { write_log(token); }
 #ifdef TEST_CSTRING
 #include "safecpp/cstring_view.h"
 extern "C" __SIZE_TYPE__ strlen(const char*);
-__SIZE_TYPE__ bad_cstr(const char* raw SAFECPP_NON_NUL_BYTES) { return strlen(raw); }
+__SIZE_TYPE__ bad_cstr(const char* raw SAFECPP_NON_NUL_BYTES SAFECPP_NONNULL) { return strlen(raw); }
+#endif
+#ifdef TEST_NULL
+int bad_null_deref(int* raw) { return *raw; }
 #endif
 #ifdef TEST_POINTER
 struct Storage { void* context; };
@@ -123,6 +127,7 @@ void encode() {
 using Read = int (*)(void*, unsigned);
 void consume(const char* p SAFECPP_READS, unsigned count);
 void forward(Read read SAFECPP_WRITER(0)) {
+    if (!read) return;
     SAFECPP_TRACK_INIT char data[16];
     auto n = read(data, sizeof data);
     if (n < 0) return;
@@ -160,10 +165,10 @@ void encode(bool flag) {
         self.run_cli(0, '--checks', 'cfg', self.source)
 
     def test_default_and_individual_checks(self):
-        self.assertIn('[cfg+borrow, pointer, heap, allocator, init, reset, lifetime, shard, sensitive, cstring]',
+        self.assertIn('[cfg+borrow, pointer, heap, allocator, init, reset, lifetime, shard, sensitive, cstring, null]',
                       self.run_cli(0, self.source))
         for name in ('cfg', 'pointer', 'heap', 'allocator', 'borrow', 'init',
-                     'reset', 'lifetime', 'shard', 'sensitive', 'cstring'):
+                     'reset', 'lifetime', 'shard', 'sensitive', 'cstring', 'null'):
             with self.subTest(name=name):
                 flags = [self.source, '--', '-DTEST_' + name.upper()]
                 diagnostic = 'asynchronous operation retains stack storage' if name == 'borrow' else name + '=1'
@@ -198,6 +203,7 @@ void encode(bool flag) {
             ('shard', '-DTEST_SHARD', 'cannot have shared global or static storage'),
             ('sensitive', '-DTEST_SENSITIVE', 'unredacted sensitive value passed to log sink'),
             ('cstring', '-DTEST_CSTRING', 'non-NUL-terminated SAFECPP_NON_NUL_BYTES'),
+            ('null', '-DTEST_NULL', "dereference of unchecked pointer 'raw'"),
         ]:
             with self.subTest(gate=gate):
                 report = self.root / f'{gate}.sarif'
@@ -340,6 +346,7 @@ void encode(bool flag) {
         (repo / 'src/compiler').mkdir(parents=True)
         violation = '''#include "safecpp/complete_reset.h"
 #include "safecpp/cstring_view.h"
+#include "safecpp/non_null.h"
 #include "safecpp/shard_affinity.h"
 #include "safecpp/sensitive_context.h"
 extern "C" void* memcpy(void*, const void*, unsigned long);
@@ -357,20 +364,21 @@ void leak(const char* secret SAFECPP_SENSITIVE) {
     const char* alias = secret;
     write_log(alias);
 }
-unsigned long bad_len(const char* raw SAFECPP_NON_NUL_BYTES) { return strlen(raw); }
+unsigned long bad_len(const char* raw SAFECPP_NON_NUL_BYTES SAFECPP_NONNULL) { return strlen(raw); }
+int bad_null(int* raw) { return *raw; }
 '''
         compiler_src = repo / 'src/compiler/outside.cc'
         runtime_src = repo / 'src/runtime/inside.cc'
         compiler_src.write_text(violation)
         runtime_src.write_text(violation)
 
-        # Outside src/runtime/ is skipped under --rut-root for all five new gates.
-        self.run_cli(0, '--rut-root', repo, '--checks', 'reset,lifetime,shard,sensitive,cstring',
+        # Outside src/runtime/ is skipped under --rut-root for all six new gates.
+        self.run_cli(0, '--rut-root', repo, '--checks', 'reset,lifetime,shard,sensitive,cstring,null',
                      compiler_src)
-        # Inside src/runtime/ fires all five new gates cleanly.
+        # Inside src/runtime/ fires all six new gates cleanly.
         inside_out = self.run_cli(1, '--rut-root', repo, '--checks',
-                                  'reset,lifetime,shard,sensitive,cstring', runtime_src)
-        for expected in ('reset=1', 'lifetime=1', 'shard=1', 'sensitive=1', 'cstring=1'):
+                                  'reset,lifetime,shard,sensitive,cstring,null', runtime_src)
+        for expected in ('reset=1', 'lifetime=1', 'shard=1', 'sensitive=1', 'cstring=1', 'null=1'):
             self.assertIn(expected, inside_out)
 
     def test_incremental_cache_invalidates_on_roadmap_contract_changes(self):
@@ -398,7 +406,7 @@ void handle(const char* value MAYBE_SENSITIVE) {
     def test_incomplete_or_duplicate_visitors(self):
         compiler = self.root / 'driver'
         all_gates = ['cfg', 'pointer', 'heap', 'allocator', 'init',
-                     'reset', 'lifetime', 'shard', 'sensitive', 'cstring']
+                     'reset', 'lifetime', 'shard', 'sensitive', 'cstring', 'null']
         for gates, diagnostic in [
             (['cfg', 'heap', 'pointer'], 'expected one ALLOCATOR completion'),
             ([g for g in all_gates if g != 'reset'], 'expected one RESET completion'),
@@ -406,9 +414,11 @@ void handle(const char* value MAYBE_SENSITIVE) {
             ([g for g in all_gates if g != 'shard'], 'expected one SHARD completion'),
             ([g for g in all_gates if g != 'sensitive'], 'expected one SENSITIVE completion'),
             ([g for g in all_gates if g != 'cstring'], 'expected one CSTRING completion'),
+            ([g for g in all_gates if g != 'null'], 'expected one NULL completion'),
             ([*all_gates, 'cfg'], 'unexpected CFG completion'),
             ([*all_gates, 'sensitive'], 'unexpected SENSITIVE completion'),
             ([*all_gates, 'cstring'], 'unexpected CSTRING completion'),
+            ([*all_gates, 'null'], 'unexpected NULL completion'),
         ]:
             with self.subTest(gates=gates):
                 compiler.write_text('#!/bin/sh\n' + ''.join(

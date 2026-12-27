@@ -517,6 +517,8 @@ public:
 
     void reset() noexcept { this->reset_impl(); }
 
+    // Destroys the currently active alternative (if any) before constructing
+    // the new `I`-th alternative in place (matching std::variant::emplace).
     template <size_t I, typename... Args>
     alternative_type<I>& emplace(Args&&... args) noexcept(
         noexcept(alternative_type<I>(static_cast<Args&&>(args)...))) {

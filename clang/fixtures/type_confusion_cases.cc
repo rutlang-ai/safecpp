@@ -681,6 +681,128 @@ Bar* bad_void_roundtrip(Foo* f) {
     return static_cast<Bar*>(static_cast<void*>(f));  // expected-warning {{[type] type confusion: cast from 'Foo*' to 'Bar*' through void*}}
 }
 
+void bad_void_roundtrip_all(Foo* f) {
+    (void)(Bar*)(void*)f;  // expected-warning {{[type] type confusion: cast from 'Foo*' to 'Bar*' through void*}}
+    (void)(Bar*)static_cast<void*>(f);  // expected-warning {{[type] type confusion: cast from 'Foo*' to 'Bar*' through void*}}
+    (void)reinterpret_cast<Bar*>(static_cast<void*>(f));  // expected-warning {{[type] type confusion: cast from 'Foo*' to 'Bar*' through void*}}
+    (void)reinterpret_cast<Bar*>(reinterpret_cast<void*>(f));  // expected-warning {{[type] type confusion: cast from 'Foo*' to 'Bar*' through void*}}
+    (void)static_cast<const Bar*>(static_cast<const void*>(static_cast<const void*>(f)));  // expected-warning {{[type] type confusion: cast from 'Foo*' to 'Bar*' through void*}}
+}
+
+Bar* bad_builtin_bit_cast_unrelated(Foo* f) {
+    return __builtin_bit_cast(Bar*, f);  // expected-warning {{[type] type confusion: __builtin_bit_cast between unrelated record types 'Foo*' and 'Bar*'}}
+}
+
+Derived* bad_builtin_bit_cast_downcast(Base* b) {
+    return __builtin_bit_cast(Derived*, b);  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via __builtin_bit_cast without verified type-tag guard}}
+}
+
+int bad_ptr_union_alias_write(RawPair* u, RawPair* alias) {
+    u->a = 1;
+    alias->b = 2.0f;
+    return u->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+Derived* bad_guard_alias_write(Base* b, Base* alias) {
+    if (b->kind == NodeKind::Derived) {
+        alias->kind = NodeKind::Other;
+        return static_cast<Derived*>(b);  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via static_cast without verified type-tag guard}}
+    }
+    return nullptr;
+}
+
+int bad_ptr_union_alias_compound_assign(RawPair* u, RawPair* alias) {
+    u->a = 1;
+    alias->b += 1.0f;  // expected-warning {{[type] unproven active union member 'b' on read}}
+    return u->a;       // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_ptr_union_alias_preinc(RawPair* u, RawPair* alias) {
+    u->a = 1;
+    ++alias->a;   // expected-warning {{[type] unproven active union member 'a' on read}}
+    return u->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+struct UnionMutator {
+    void operator()(RawPair& u) const { (void)u; }
+};
+
+int bad_functor_call_escapes_union() {
+    RawPair u;
+    u.a = 1;
+    UnionMutator mut;
+    mut(u);
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+void bad_static_local_cast(Base* b) {
+    static Derived* cached = static_cast<Derived*>(b);  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via static_cast without verified type-tag guard}}
+    (void)cached;
+}
+
+enum class StrictKind { OTHER_StrictDerived, SK_StrictDerived, STRICT_KIND_StrictDerived, kStrictDerived };
+struct StrictBase {
+    StrictKind kind;
+    virtual ~StrictBase() = default;
+};
+struct StrictDerived : StrictBase {
+    int v = 1;
+};
+
+StrictDerived* bad_enum_prefix_other_derived(StrictBase* b) {
+    if (b->kind == StrictKind::OTHER_StrictDerived) {
+        return static_cast<StrictDerived*>(b);  // expected-warning {{[type] type confusion: unsafe downcast from 'StrictBase*' to 'StrictDerived*' via static_cast without verified type-tag guard}}
+    }
+    return nullptr;
+}
+
+StrictDerived* ok_enum_prefix_strict_matches(StrictBase* b, int sel) {
+    if (sel == 0 && b->kind == StrictKind::kStrictDerived) return static_cast<StrictDerived*>(b);
+    if (sel == 1 && b->kind == StrictKind::SK_StrictDerived) return static_cast<StrictDerived*>(b);
+    if (sel == 2 && b->kind == StrictKind::STRICT_KIND_StrictDerived) return static_cast<StrictDerived*>(b);
+    return nullptr;
+}
+
+struct CisBfA {
+    int a;
+    int : 4;
+    int tail;
+};
+struct CisBfB {
+    int a;
+    int : 8;
+    int tail;
+};
+union CisBfUnion {
+    CisBfA a;
+    CisBfB b;
+};
+
+int bad_cis_unnamed_bitfield_mismatch() {
+    CisBfUnion u;
+    u.a = CisBfA{1, 2};
+    return u.b.tail;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+struct CisAlignA {
+    alignas(16) int kind;
+    int x;
+};
+struct CisAlignB {
+    int kind;
+    float y;
+};
+union CisAlignUnion {
+    CisAlignA a;
+    CisAlignB b;
+};
+
+int bad_cis_align_mismatch() {
+    CisAlignUnion u;
+    u.a = CisAlignA{1, 2};
+    return u.b.kind;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

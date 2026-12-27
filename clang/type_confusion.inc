@@ -178,9 +178,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
 
         void invalidate_all_deref_guards() {
-            auto erase_deref = [](auto& map) {
+            auto is_pointee_key = [](const PathKey& k) {
+                return k.root == nullptr || k.has_deref() || k.root->getType()->isPointerType() ||
+                       k.root->getType()->isReferenceType();
+            };
+            auto erase_deref = [&](auto& map) {
                 for (auto it = map.begin(); it != map.end();) {
-                    if (it->first.root == nullptr || it->first.has_deref()) {
+                    if (is_pointee_key(it->first)) {
                         it = map.erase(it);
                     } else {
                         ++it;
@@ -190,6 +194,34 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             erase_deref(proven_derived);
             erase_deref(proven_tags);
             erase_deref(proven_guard_names);
+            for (auto it = dyn_cast_aliases.begin(); it != dyn_cast_aliases.end();) {
+                if (is_pointee_key(it->second.first)) {
+                    it = dyn_cast_aliases.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (auto it = tag_aliases.begin(); it != tag_aliases.end();) {
+                if (is_pointee_key(it->second)) {
+                    it = tag_aliases.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+
+        void widen_all() {
+            for (auto& kv : unions) {
+                kv.second = UnionState::unknown();
+            }
+            for (const PathKey& k : local_union_keys) {
+                unions[k] = UnionState::unknown();
+            }
+            proven_derived.clear();
+            proven_tags.clear();
+            proven_guard_names.clear();
+            dyn_cast_aliases.clear();
+            tag_aliases.clear();
         }
 
         void invalidate_var_aliases(const VarDecl* vd) {
@@ -326,20 +358,57 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         return out;
     }
 
+    static bool is_allowed_enum_prefix(llvm::StringRef prefix, const EnumConstantDecl* ecd) {
+        const std::string pnorm = normalize_ident(prefix);
+        if (pnorm.empty()) return false;
+        if (pnorm == "k" || pnorm == "e" || pnorm == "kind" || pnorm == "type" || pnorm == "tag") {
+            return true;
+        }
+        if (const auto* ed = dyn_cast_or_null<EnumDecl>(ecd->getDeclContext())) {
+            if (ed->getIdentifier()) {
+                const llvm::StringRef ed_name = ed->getName();
+                if (pnorm == normalize_ident(ed_name)) return true;
+                // Compute camel/snake initials of enum name (e.g. `NodeKind` -> `nk`).
+                std::string initials;
+                bool take_next = true;
+                for (char ch : ed_name) {
+                    if (ch == '_') {
+                        take_next = true;
+                        continue;
+                    }
+                    if (take_next || (ch >= 'A' && ch <= 'Z')) {
+                        const char low =
+                            (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+                        initials.push_back(low);
+                        take_next = false;
+                    }
+                }
+                if (!initials.empty() && pnorm == initials) return true;
+            }
+        }
+        return false;
+    }
+
     static bool enum_matches_class(const EnumConstantDecl* ecd, const CXXRecordDecl* cls) {
         if (!ecd || !cls || !ecd->getIdentifier() || !cls->getIdentifier()) return false;
         llvm::StringRef ename = ecd->getName();
         const std::string target = normalize_ident(cls->getName());
         if (target.empty()) return false;
         if (normalize_ident(ename) == target) return true;
-        // Strip leading `k` in Google-style enumerators like `kDerived`.
-        if (ename.size() >= 2 && ename[0] == 'k' && ename[1] >= 'A' && ename[1] <= 'Z') {
+        // Strip leading `k` or `e` in conventional enumerators like `kDerived` / `eDerived`.
+        if (ename.size() >= 2 && (ename[0] == 'k' || ename[0] == 'e') && ename[1] >= 'A' &&
+            ename[1] <= 'Z') {
             if (normalize_ident(ename.drop_front(1)) == target) return true;
         }
-        // Strip a single prefix before '_' (e.g. `KIND_DERIVED`, `NK_BinaryExpr`).
-        const size_t us = ename.find('_');
-        if (us != llvm::StringRef::npos && us + 1 < ename.size()) {
-            if (normalize_ident(ename.drop_front(us + 1)) == target) return true;
+        // Only strip conventional prefixes or the owning EnumDecl's name/initials
+        // at '_' boundaries (rejects arbitrary prefixes like `OTHER_DERIVED`).
+        for (size_t us = ename.find('_'); us != llvm::StringRef::npos; us = ename.find('_', us + 1)) {
+            if (us + 1 >= ename.size()) break;
+            const llvm::StringRef prefix = ename.take_front(us);
+            const llvm::StringRef rest = ename.drop_front(us + 1);
+            if (is_allowed_enum_prefix(prefix, ecd) && normalize_ident(rest) == target) {
+                return true;
+            }
         }
         return false;
     }
@@ -647,11 +716,17 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 #endif
     }
 
+    static bool is_unnamed_bitfield(const FieldDecl* fd) {
+        return fd->isBitField() && !fd->getDeclName();
+    }
+
     bool fields_compatible_in_cis(const FieldDecl* fa, const FieldDecl* fb, unsigned depth) const {
         if (!fa || !fb || depth > 16) return false;
         if (fa->isBitField() != fb->isBitField()) return false;
+        if (is_unnamed_bitfield(fa) != is_unnamed_bitfield(fb)) return false;
         if (fa->isBitField() && bit_width(fa) != bit_width(fb)) return false;
         if (context.getFieldOffset(fa) != context.getFieldOffset(fb)) return false;
+        if (context.getDeclAlign(fa) != context.getDeclAlign(fb)) return false;
         return types_layout_compatible(fa->getType(), fb->getType(), depth + 1);
     }
 
@@ -666,6 +741,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         if (!record_is_standard_layout_struct(ra) || !record_is_standard_layout_struct(rb)) {
             return false;
         }
+        if (context.getTypeAlign(ta) != context.getTypeAlign(tb)) return false;
         llvm::SmallVector<const FieldDecl*, 8> fa, fb;
         collect_layout_fields(ra, fa);
         collect_layout_fields(rb, fb);
@@ -682,25 +758,30 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                              llvm::ArrayRef<const FieldDecl*> subpath,
                              unsigned depth = 0) const {
         if (!active_field || !read_field || subpath.empty() || depth > 16) return false;
-        const RecordDecl* ra = active_field->getType().getCanonicalType()->getAsRecordDecl();
-        const RecordDecl* rb = read_field->getType().getCanonicalType()->getAsRecordDecl();
+        const QualType ta = active_field->getType().getCanonicalType();
+        const QualType tb = read_field->getType().getCanonicalType();
+        const RecordDecl* ra = ta->getAsRecordDecl();
+        const RecordDecl* rb = tb->getAsRecordDecl();
         if (!record_is_standard_layout_struct(ra) || !record_is_standard_layout_struct(rb)) {
             return false;
         }
+        if (context.getTypeAlign(ta) != context.getTypeAlign(tb)) return false;
         llvm::SmallVector<const FieldDecl*, 8> fa, fb;
         collect_layout_fields(ra, fa);
         collect_layout_fields(rb, fb);
         const FieldDecl* target = subpath.front()->getCanonicalDecl();
         const size_t n = std::min(fa.size(), fb.size());
         for (size_t i = 0; i < n; ++i) {
-            const bool is_target = (fb[i] == target);
+            const bool is_target = !is_unnamed_bitfield(fb[i]) && (fb[i] == target);
             if (!is_target) {
                 if (!fields_compatible_in_cis(fa[i], fb[i], depth + 1)) return false;
                 continue;
             }
             if (fa[i]->isBitField() != fb[i]->isBitField()) return false;
+            if (is_unnamed_bitfield(fa[i]) != is_unnamed_bitfield(fb[i])) return false;
             if (fa[i]->isBitField() && bit_width(fa[i]) != bit_width(fb[i])) return false;
             if (context.getFieldOffset(fa[i]) != context.getFieldOffset(fb[i])) return false;
+            if (context.getDeclAlign(fa[i]) != context.getDeclAlign(fb[i])) return false;
             if (subpath.size() == 1) {
                 return types_layout_compatible(fa[i]->getType(), fb[i]->getType(), depth + 1);
             }
@@ -1159,7 +1240,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
     static bool is_explicit_void_roundtrip(const ExplicitCastExpr* cast,
                                            const RecordDecl*& from_out,
                                            const RecordDecl*& to_out) {
-        if (!isa<CXXStaticCastExpr>(cast)) return false;
+        if (!cast || isa<CXXDynamicCastExpr>(cast) || isa<CXXConstCastExpr>(cast)) return false;
         const QualType dst_q = cast->getType().getCanonicalType();
         if (!dst_q->isPointerType()) return false;
         const QualType dst_pt = dst_q->getPointeeType().getCanonicalType().getUnqualifiedType();
@@ -1168,11 +1249,26 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         if (!to_rd) return false;
 
         const Expr* sub = strip_trivial(cast->getSubExpr());
-        const auto* inner_cast = dyn_cast<ExplicitCastExpr>(sub);
+        const ExplicitCastExpr* inner_cast = dyn_cast_or_null<ExplicitCastExpr>(sub);
         if (!inner_cast) return false;
-        const QualType mid_q = inner_cast->getType().getCanonicalType();
-        if (!mid_q->isPointerType() || !mid_q->getPointeeType()->isVoidType()) return false;
-        const QualType src_q = inner_cast->getSubExpr()->IgnoreParenImpCasts()->getType().getCanonicalType();
+        unsigned depth = 0;
+        const Expr* origin = nullptr;
+        while (inner_cast && depth < 8) {
+            ++depth;
+            const QualType mid_q = inner_cast->getType().getCanonicalType();
+            if (!mid_q->isPointerType() || !mid_q->getPointeeType()->isVoidType()) return false;
+            origin = inner_cast->getSubExpr()->IgnoreParenImpCasts();
+            if (const auto* next = dyn_cast<ExplicitCastExpr>(origin)) {
+                const QualType next_q = next->getType().getCanonicalType();
+                if (next_q->isPointerType() && next_q->getPointeeType()->isVoidType()) {
+                    inner_cast = next;
+                    continue;
+                }
+            }
+            break;
+        }
+        if (!origin) return false;
+        const QualType src_q = origin->getType().getCanonicalType();
         if (!src_q->isPointerType()) return false;
         const QualType src_pt = src_q->getPointeeType().getCanonicalType().getUnqualifiedType();
         if (is_raw_byte_or_void(src_pt)) return false;
@@ -1224,12 +1320,16 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         if (from_rd->getCanonicalDecl() == to_rd->getCanonicalDecl()) return;
 
         const bool is_reinterpret = isa<CXXReinterpretCastExpr>(cast) ||
+                                    isa<BuiltinBitCastExpr>(cast) ||
                                     (isa<CStyleCastExpr>(cast) &&
                                      (cast->getCastKind() == CK_BitCast ||
                                       cast->getCastKind() == CK_LValueBitCast));
         const char* cast_spelling = isa<CXXReinterpretCastExpr>(cast)
                                         ? "reinterpret_cast"
-                                        : (isa<CStyleCastExpr>(cast) ? "C-style cast" : "static_cast");
+                                        : (isa<BuiltinBitCastExpr>(cast)
+                                               ? "__builtin_bit_cast"
+                                               : (isa<CStyleCastExpr>(cast) ? "C-style cast"
+                                                                            : "static_cast"));
 
         const auto* from_cxx = dyn_cast<CXXRecordDecl>(from_rd);
         const auto* to_cxx = dyn_cast<CXXRecordDecl>(to_rd);
@@ -1705,7 +1805,16 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             for (Decl* d : ds->decls()) {
                 auto* vd = dyn_cast<VarDecl>(d);
                 if (!vd) continue;
-                if (vd->isStaticLocal()) continue;
+                if (vd->isStaticLocal()) {
+                    if (diagnose && !suppress_nested && vd->hasInit()) {
+                        FlowState empty_state;
+                        llvm::DenseSet<const Stmt*> empty_cfg;
+                        StmtFlow init_flow(self, fn, empty_state, /*diagnose=*/true, empty_cfg, pre,
+                                           vd->getInit());
+                        init_flow.TraverseStmt(vd->getInit());
+                    }
+                    continue;
+                }
                 const VarDecl* canon = vd->getCanonicalDecl();
                 state.invalidate_var_aliases(canon);
                 PathKey vkey;
@@ -1794,8 +1903,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                             uo->getSourceRange());
                 }
                 PathKey k;
-                if (extract_path_key(uo->getSubExpr(), k)) {
+                const bool has_k = extract_path_key(uo->getSubExpr(), k);
+                if (has_k) {
                     state.invalidate_guards_prefix(k);
+                }
+                if (!has_k || k.has_deref() || k.root == nullptr) {
+                    state.invalidate_all_deref_unions();
+                    state.invalidate_all_deref_guards();
                 }
             }
             return true;
@@ -1808,8 +1922,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                         cao->getSourceRange());
             }
             PathKey k;
-            if (extract_path_key(cao->getLHS(), k)) {
+            const bool has_k = extract_path_key(cao->getLHS(), k);
+            if (has_k) {
                 state.invalidate_guards_prefix(k);
+            }
+            if (!has_k || k.has_deref() || k.root == nullptr) {
+                state.invalidate_all_deref_unions();
+                state.invalidate_all_deref_guards();
             }
             return true;
         }
@@ -1835,6 +1954,14 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         state.tag_aliases[lhs_key.root] = obj_key;
                     }
                 }
+            }
+
+            // Writing through a pointer/this/unresolved lvalue may alias any other
+            // pointee-rooted union or guarded object, so invalidate before recording
+            // the newly written active member for `lhs` itself.
+            if (!has_lhs_key || lhs_key.has_deref() || lhs_key.root == nullptr) {
+                state.invalidate_all_deref_unions();
+                state.invalidate_all_deref_guards();
             }
 
             if (self.handle_direct_union_write(lhs, state, diagnose, range)) {
@@ -1983,12 +2110,27 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 return true;
             }
             const FunctionDecl* callee = call->getDirectCallee();
+            unsigned param_offset = 0;
+            if (isa<CXXOperatorCallExpr>(call)) {
+                if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(callee);
+                    md && !md->isStatic()) {
+                    param_offset = 1;
+                }
+            }
             bool any_non_const_escape = false;
             for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                 const Expr* arg = call->getArg(i);
+                if (i == 0 && param_offset == 1) {
+                    const auto* md = cast<CXXMethodDecl>(callee);
+                    if (!md->isConst()) {
+                        invalidate_escaped_expr(arg);
+                        any_non_const_escape = true;
+                    }
+                    continue;
+                }
                 QualType ptype;
-                if (callee && i < callee->getNumParams()) {
-                    ptype = callee->getParamDecl(i)->getType();
+                if (callee && i >= param_offset && (i - param_offset) < callee->getNumParams()) {
+                    ptype = callee->getParamDecl(i - param_offset)->getType();
                 }
                 const bool is_ref_param = !ptype.isNull() && ptype->isReferenceType();
                 const bool is_ptr_param = !ptype.isNull() && ptype->isPointerType();
@@ -2078,7 +2220,16 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         opts.AddImplicitDtors = false;
         opts.AddTemporaryDtors = false;
         std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, fn->getBody(), &context, opts);
-        if (!cfg || cfg->size() > 4096) return;
+        if (!cfg) {
+            report(fn->getLocation(),
+                   "incomplete type confusion analysis: failed to build CFG");
+            return;
+        }
+        if (cfg->size() > 4096) {
+            report(fn->getLocation(),
+                   "incomplete type confusion analysis: CFG exceeds block limit");
+            return;
+        }
 
         llvm::DenseSet<const Stmt*> cfg_stmts;
         for (const CFGBlock* block : *cfg) {
@@ -2101,6 +2252,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         visited[entry->getBlockID()] = true;
         worklist.push_back(entry);
 
+        bool hit_cap = false;
         auto propagate_edges = [&](const CFGBlock* block, const FlowState& state) {
             const Stmt* term = block->getTerminatorStmt();
             unsigned succ_idx = 0;
@@ -2164,10 +2316,15 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
                 const unsigned sid = succ->getBlockID();
                 const bool first = !visited[sid];
-                if (merge_state_into(in_states[sid], edge_state, first) && visits[sid] < 64) {
+                if (merge_state_into(in_states[sid], edge_state, first)) {
                     visited[sid] = true;
-                    ++visits[sid];
-                    worklist.push_back(succ);
+                    if (visits[sid] < 64) {
+                        ++visits[sid];
+                        worklist.push_back(succ);
+                    } else {
+                        hit_cap = true;
+                        in_states[sid].widen_all();
+                    }
                 }
             }
         };
@@ -2187,6 +2344,16 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
             }
             propagate_edges(block, state);
+        }
+        if (!worklist.empty()) {
+            hit_cap = true;
+            for (unsigned bid = 0; bid < nblocks; ++bid) {
+                if (visited[bid]) in_states[bid].widen_all();
+            }
+        }
+        if (hit_cap) {
+            report(fn->getLocation(),
+                   "incomplete type confusion analysis: CFG dataflow did not converge");
         }
 
         // Second pass: diagnose with converged states.

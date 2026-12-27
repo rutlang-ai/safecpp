@@ -52,8 +52,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         std::set<FieldPath> ptr_unknown;
         std::map<const VarDecl*, std::set<WriteTarget>> ref_targets;
         std::set<const VarDecl*> ref_unknown;
-        // Pointer variables that may carry a secret-dependent offset (e.g. `sbox + secret`).
+        // Pointer variables and member fields that may carry a secret-dependent offset
+        // (e.g. `sbox + secret`, `holder.p = sbox + secret`).
         std::set<const VarDecl*> tainted_offset_vars;
+        std::set<FieldPath> tainted_offset_fields;
         // Rule D: local raw sensitive buffers/structs that may be written and not securely wiped.
         std::set<const VarDecl*> dirty_locals;
 
@@ -93,6 +95,11 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             tainted_offset_vars.insert(other.tainted_offset_vars.begin(),
                                        other.tainted_offset_vars.end());
             if (tainted_offset_vars.size() != to_before) changed = true;
+
+            const size_t tof_before = tainted_offset_fields.size();
+            tainted_offset_fields.insert(other.tainted_offset_fields.begin(),
+                                         other.tainted_offset_fields.end());
+            if (tainted_offset_fields.size() != tof_before) changed = true;
             return changed;
         }
 
@@ -128,6 +135,23 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             auto end = begin;
             while (end != fields.end() && end->first == var) ++end;
             fields.erase(begin, end);
+        }
+
+        void erase_all_tainted_offset_fields_for(const VarDecl* var) {
+            if (!var) return;
+            auto it = tainted_offset_fields.lower_bound({var, {}});
+            while (it != tainted_offset_fields.end() && it->first == var)
+                it = tainted_offset_fields.erase(it);
+        }
+
+        void erase_tainted_offset_fields_subtree(const FieldPath& path) {
+            auto it = tainted_offset_fields.lower_bound({path.first, {}});
+            while (it != tainted_offset_fields.end() && it->first == path.first) {
+                if (is_prefix(path.second, it->second))
+                    it = tainted_offset_fields.erase(it);
+                else
+                    ++it;
+            }
         }
 
         void erase_all_ptr_targets_for(const VarDecl* var) {
@@ -230,6 +254,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (source.tainted_offset_vars.count(from_var) &&
                 tainted_offset_vars.insert(to_var).second)
                 changed = true;
+            for (auto it = source.tainted_offset_fields.lower_bound({from_var, {}});
+                 it != source.tainted_offset_fields.end() && it->first == from_var; ++it) {
+                if (tainted_offset_fields.emplace(to_var, it->second).second) changed = true;
+            }
             return changed;
         }
     };
@@ -880,8 +908,9 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             return false;
         if (!type->isArrayType() && !type->isRecordType()) return false;
         if (!is_intrinsically_sensitive_decl(var)) return false;
-        if (is_non_owning_sensitive_wrapper(type)) return false;
-        if (record_has_wiping_dtor(type->getAsCXXRecordDecl())) return false;
+        const QualType elem_type = context.getBaseElementType(type);
+        if (is_non_owning_sensitive_wrapper(elem_type)) return false;
+        if (record_has_wiping_dtor(elem_type->getAsCXXRecordDecl())) return false;
         return true;
     }
 
@@ -1580,6 +1609,18 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                        (canonical && state.tainted_offset_vars.count(canonical) != 0);
             }
         }
+        if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
+            if (FieldPath path; member_path(mem, path, depth + 1)) {
+                for (auto it = state.tainted_offset_fields.lower_bound({path.first, {}});
+                     it != state.tainted_offset_fields.end() && it->first == path.first; ++it) {
+                    if (CryptoState::is_prefix(it->second, path.second) ||
+                        CryptoState::is_prefix(path.second, it->second))
+                        return true;
+                }
+                return false;
+            }
+            return expr_has_tainted_pointer_offset(mem->getBase(), state, depth + 1);
+        }
         return false;
     }
 
@@ -1816,6 +1857,97 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         }
     }
 
+    void copy_tainted_offset_subtree(const FieldPath& src, const FieldPath& dst,
+                                     const CryptoState& src_state, CryptoState& dst_state) const {
+        for (auto it = src_state.tainted_offset_fields.lower_bound({src.first, {}});
+             it != src_state.tainted_offset_fields.end() && it->first == src.first; ++it) {
+            if (!CryptoState::is_prefix(src.second, it->second)) continue;
+            std::vector<const FieldDecl*> mapped = dst.second;
+            mapped.insert(mapped.end(), it->second.begin() + src.second.size(), it->second.end());
+            dst_state.tainted_offset_fields.emplace(dst.first, std::move(mapped));
+        }
+    }
+
+    void apply_record_tainted_offset_fields(const Expr* init, const FieldPath& dst,
+                                            const CryptoState& src_state, CryptoState& dst_state,
+                                            bool strong, unsigned depth = 0) const {
+        if (!init || depth > 16) return;
+        if (strong) {
+            if (dst.second.empty())
+                dst_state.erase_all_tainted_offset_fields_for(dst.first);
+            else
+                dst_state.erase_tainted_offset_fields_subtree(dst);
+        }
+        const Expr* expr = unwrap_value_wrappers(init);
+        if (!expr) return;
+        if (const auto* list = dyn_cast<InitListExpr>(expr)) {
+            const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+            const InitListExpr* target = sem ? sem : list;
+            const auto* rec = target->getType()->getAsCXXRecordDecl();
+            const auto* def = rec ? rec->getDefinition() : nullptr;
+            if (!def) return;
+            unsigned idx = 0;
+            for (unsigned b = 0; b < def->getNumBases() && idx < target->getNumInits(); ++b) {
+                apply_record_tainted_offset_fields(target->getInit(idx++), dst, src_state,
+                                                   dst_state, /*strong=*/false, depth + 1);
+            }
+            for (const auto* field : def->fields()) {
+                if (field->isUnnamedBitField() || idx >= target->getNumInits()) continue;
+                const Expr* field_init = target->getInit(idx++);
+                FieldPath child = dst;
+                child.second.push_back(field->getCanonicalDecl());
+                if (field->getType()->isPointerType()) {
+                    if (expr_has_tainted_pointer_offset(field_init, src_state))
+                        dst_state.tainted_offset_fields.insert(std::move(child));
+                } else if (field->getType()->isRecordType()) {
+                    apply_record_tainted_offset_fields(field_init, child, src_state, dst_state,
+                                                       /*strong=*/false, depth + 1);
+                }
+            }
+            return;
+        }
+        if (const auto* paren = dyn_cast<CXXParenListInitExpr>(expr)) {
+            const auto* rec = paren->getType()->getAsCXXRecordDecl();
+            const auto* def = rec ? rec->getDefinition() : nullptr;
+            if (!def) return;
+            const auto inits = paren->getInitExprs();
+            unsigned idx = 0;
+            for (unsigned b = 0; b < def->getNumBases() && idx < inits.size(); ++b) {
+                apply_record_tainted_offset_fields(inits[idx++], dst, src_state, dst_state,
+                                                   /*strong=*/false, depth + 1);
+            }
+            for (const auto* field : def->fields()) {
+                if (field->isUnnamedBitField() || idx >= inits.size()) continue;
+                const Expr* field_init = inits[idx++];
+                FieldPath child = dst;
+                child.second.push_back(field->getCanonicalDecl());
+                if (field->getType()->isPointerType()) {
+                    if (expr_has_tainted_pointer_offset(field_init, src_state))
+                        dst_state.tainted_offset_fields.insert(std::move(child));
+                } else if (field->getType()->isRecordType()) {
+                    apply_record_tainted_offset_fields(field_init, child, src_state, dst_state,
+                                                       /*strong=*/false, depth + 1);
+                }
+            }
+            return;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr);
+            ctor && ctor->getNumArgs() == 1 && ctor->getConstructor() &&
+            (ctor->getConstructor()->isCopyConstructor() ||
+             ctor->getConstructor()->isMoveConstructor())) {
+            apply_record_tainted_offset_fields(ctor->getArg(0), dst, src_state, dst_state,
+                                               /*strong=*/false, depth + 1);
+            return;
+        }
+        if (FieldPath src_path; member_path(expr, src_path, depth + 1)) {
+            copy_tainted_offset_subtree(src_path, dst, src_state, dst_state);
+            return;
+        }
+        if (const VarDecl* src_var = direct_var(expr)) {
+            copy_tainted_offset_subtree({src_var, {}}, dst, src_state, dst_state);
+        }
+    }
+
     void apply_assignment(const Expr* lhs_expr, const Expr* rhs_expr, bool is_plain_assign,
                           CryptoState& state) {
         if (!lhs_expr || !rhs_expr) return;
@@ -1831,7 +1963,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             clear_taint_strong(targets[0], state);
         }
 
-        // Update pointer alias map and tainted-offset tracking on pointer assignments.
+        // Update pointer alias map and tainted-offset tracking on pointer/record assignments.
         const QualType lhs_type = lhs_expr->getType().getNonReferenceType();
         if (lhs_type->isPointerType() && targets.size() == 1 && !targets[0].is_weak &&
             !targets[0].via_indirection) {
@@ -1841,16 +1973,30 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 std::set<WriteTarget> ptr_targets;
                 const bool ptr_ok = collect_pointer_expr_targets(rhs_expr, state, ptr_targets);
                 state.set_ptr_targets(key, ptr_targets, ptr_ok);
-                if (!targets[0].is_field && targets[0].var) {
-                    if (expr_has_tainted_pointer_offset(rhs_expr, state))
+                if (expr_has_tainted_pointer_offset(rhs_expr, state)) {
+                    if (targets[0].is_field)
+                        state.tainted_offset_fields.insert(targets[0].field);
+                    else if (targets[0].var)
                         state.tainted_offset_vars.insert(targets[0].var);
-                    else
+                } else {
+                    if (targets[0].is_field)
+                        state.erase_tainted_offset_fields_subtree(targets[0].field);
+                    else if (targets[0].var)
                         state.tainted_offset_vars.erase(targets[0].var);
                 }
-            } else if (!targets[0].is_field && targets[0].var &&
-                       expr_is_sensitive(rhs_expr, state)) {
-                state.tainted_offset_vars.insert(targets[0].var);
+            } else if (expr_is_sensitive(rhs_expr, state)) {
+                if (targets[0].is_field)
+                    state.tainted_offset_fields.insert(targets[0].field);
+                else if (targets[0].var)
+                    state.tainted_offset_vars.insert(targets[0].var);
             }
+        } else if (is_plain_assign && lhs_type->isRecordType() && targets.size() == 1 &&
+                   !targets[0].is_weak && !targets[0].via_indirection) {
+            const FieldPath dst_path =
+                targets[0].is_field ? targets[0].field : FieldPath{targets[0].var, {}};
+            const CryptoState src_state = state;
+            apply_record_tainted_offset_fields(rhs_expr, dst_path, src_state, state,
+                                               /*strong=*/true);
         }
 
         dirty_write_targets(targets, state);
@@ -2147,6 +2293,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     } else if (!var->getType()->isReferenceType()) {
                         state.erase_all_ptr_targets_for(var);
                         state.tainted_offset_vars.erase(var);
+                        if (var->getType()->isRecordType()) {
+                            const CryptoState src_state = state;
+                            apply_record_tainted_offset_fields(init, {var, {}}, src_state, state,
+                                                               /*strong=*/true);
+                        } else {
+                            state.erase_all_tainted_offset_fields_for(var);
+                        }
                     }
 
                     if (is_rule_d_tracked_local(var) && !is_zero_or_empty_init(init))

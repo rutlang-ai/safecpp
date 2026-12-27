@@ -867,4 +867,53 @@ void good_rule_d_rewipe_and_readonly_dtors() {
     fill_bytes(ro.bytes, sizeof(ro.bytes));
 }
 
+// Codex round 2, Finding 1 (PRRT_kwDOWaTJHM7JZwb8): preserve pointer-offset taint in member fields.
+struct OffsetHolder {
+    const u8* p = nullptr;
+};
+
+u8 bad_field_tainted_offset_assign(OffsetHolder& holder, const u8* sbox, u8 secret SAFECPP_SENSITIVE) {
+    holder.p = sbox + secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *holder.p;
+}
+
+u8 bad_field_tainted_offset_compound(OffsetHolder& holder, const u8* sbox, u8 secret SAFECPP_SENSITIVE) {
+    holder.p = sbox;
+    holder.p += secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return holder.p[0];
+}
+
+u8 bad_field_tainted_offset_agg_init(const u8* sbox, u8 secret SAFECPP_SENSITIVE) {
+    OffsetHolder h{sbox + secret};
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *h.p;
+}
+
+u8 good_field_tainted_offset_cleared(OffsetHolder& holder, const u8* sbox, u8 secret SAFECPP_SENSITIVE) {
+    holder.p = sbox + secret;
+    holder.p = sbox;
+    return *holder.p;
+}
+
+// Codex round 2, Finding 2 (PRRT_kwDOWaTJHM7JZwb-): exempt arrays whose elements have wiping dtors.
+void good_rule_d_array_of_wiping_dtors() {
+    safecpp::secret_buffer<32> keys[2];
+    u8 src[32]{1};
+    (void)keys[0].try_assign(src, sizeof(src));
+
+    safecpp::secret_buffer<32> grid[2][2];
+    (void)grid[1][0].try_assign(src, sizeof(src));
+
+    BothBranchWipeDtorKey user_keys[2]{};
+    fill_bytes(user_keys[0].bytes, sizeof(user_keys[0].bytes));
+}
+
+void bad_rule_d_array_of_raw_sensitive_structs() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('keys')}}
+    RawKey keys[2]{};
+    fill_bytes(keys[0].bytes, sizeof(keys[0].bytes));
+}
+
 }  // namespace crypto_cases

@@ -3610,3 +3610,112 @@ struct OkAggDefaultInitPreservesThis {
         return *p + *q;
     }
 };
+
+// -----------------------------------------------------------------------------
+// 36. Conditional/unknown ref init-captures & call-site default arg traversal
+// -----------------------------------------------------------------------------
+
+template <typename Fn>
+inline void register_init_cap_cb(Fn&& fn) { (void)fn; }
+
+int bad_lambda_cond_ref_init_capture_stored(bool c, int& x) {
+    int* p = &x;
+    int* q = &x;
+    auto clear = [&r = (c ? p : q)] { r = nullptr; };
+    clear();
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_lambda_cond_ref_init_capture_iife(bool c, int& x) {
+    int* p = &x;
+    int* q = &x;
+    [&r = (c ? p : q)] { r = nullptr; }();
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_lambda_cond_ref_init_capture_escaped(bool c, int& x) {
+    int* p = &x;
+    int* q = &x;
+    register_init_cap_cb([&r = (c ? p : q)] { r = nullptr; });
+    if (!p) return 0;
+    clear_saved();
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_lambda_cond_record_ref_init_capture(bool c, int& x) {
+    AliasSlot s{&x};
+    AliasSlot t{&x};
+    auto clear = [&r = (c ? s : t)] { r.p = nullptr; };
+    clear();
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_lambda_cond_ptr_init_capture(bool c, int& x) {
+    AliasSlot s{&x};
+    AliasSlot t{&x};
+    auto clear = [ptr = (c ? &s : &t)] { ptr->p = nullptr; };
+    clear();
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_lambda_unknown_ref_init_capture(bool c, int& x, int** pp) {
+    int* p = &x;
+    if (!pp) return 0;
+    [&r = (c ? p : *pp)] { r = nullptr; }();
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_lambda_unknown_only_ref_init_capture(int& x, int** pp) {
+    int* p = &x;
+    save_ptr(&p);
+    if (!pp || !p) return 0;
+    [&r = *pp] { r = nullptr; }();
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int ok_lambda_const_record_ref_init_capture(bool c, int& x) {
+    AliasSlot s{&x};
+    AliasSlot t{&x};
+    const AliasSlot& cs = s;
+    const AliasSlot& ct = t;
+    auto read = [&r = (c ? cs : ct)] { return r.p ? *r.p : 0; };
+    (void)read();
+    return *s.p;
+}
+
+extern int* g_default_arg_ptr;
+void consume_default_arg_deref(int x = *g_default_arg_ptr);
+void consume_default_arg_pair(int a = (g_default_arg_ptr = nullptr, 0),
+                              int b = *g_default_arg_ptr);
+void consume_default_arg_guarded(int x = g_default_arg_ptr ? *g_default_arg_ptr : 0);
+
+struct DefaultArgCtorDeref {
+    DefaultArgCtorDeref(int x = *g_default_arg_ptr) { (void)x; }
+};
+
+void bad_default_arg_deref_unchecked() {
+    consume_default_arg_deref();  // expected-warning {{[null] dereference of unchecked pointer 'g_default_arg_ptr'}}
+}
+
+void ok_default_arg_deref_guarded() {
+    if (g_default_arg_ptr) consume_default_arg_deref();
+}
+
+void bad_default_arg_ctor_deref_unchecked() {
+    DefaultArgCtorDeref w;  // expected-warning {{[null] dereference of unchecked pointer 'g_default_arg_ptr'}}
+    (void)w;
+}
+
+void bad_default_arg_side_effect_then_deref_global() {
+    if (!g_default_arg_ptr) return;
+    consume_default_arg_pair();  // expected-warning {{[null] definite null pointer dereference of 'g_default_arg_ptr'}}
+}
+
+void ok_default_arg_self_guarded() {
+    consume_default_arg_guarded();
+}
+
+void ok_default_arg_temp_ctor_guarded(bool c) {
+    if (!g_default_arg_ptr) return;
+    if (c) (void)DefaultArgCtorDeref();
+}

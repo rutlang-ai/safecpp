@@ -23,6 +23,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
     std::string checkout;
     std::set<std::pair<unsigned, std::string>> reported;
     const CXXRecordDecl* current_this_rec = nullptr;
+    SourceRange diag_range_override;
 
     struct PointerKey {
         // nullptr root represents `this` inside a member function; otherwise a local/global VarDecl.
@@ -161,11 +162,12 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
     }
 
     void report(SourceRange range, const std::string& reason) {
+        const SourceRange eff_range = diag_range_override.isValid() ? diag_range_override : range;
         const auto& sm = context.getSourceManager();
-        const SourceLocation loc = sm.getExpansionLoc(range.getBegin());
+        const SourceLocation loc = sm.getExpansionLoc(eff_range.getBegin());
         if (!in_scope(loc)) return;
         if (!reported.emplace(loc.getRawEncoding(), reason).second) return;
-        warnings.report(context, loc, ("[null] " + reason).c_str(), sm.getExpansionRange(range));
+        warnings.report(context, loc, ("[null] " + reason).c_str(), sm.getExpansionRange(eff_range));
     }
 
     static bool has_annot(const Decl* decl, llvm::StringRef key) {
@@ -1677,6 +1679,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             if (const auto* op = dyn_cast<CXXOperatorCallExpr>(e)) {
                 if (op->getOperator() == OO_Star || op->getOperator() == OO_Arrow) return true;
             }
+            if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+                return has_arrow_or_deref(co->getTrueExpr()) ||
+                       has_arrow_or_deref(co->getFalseExpr());
+            }
+            if (const auto* bco = dyn_cast<BinaryConditionalOperator>(e)) {
+                return has_arrow_or_deref(bco->getCommon()) ||
+                       has_arrow_or_deref(bco->getFalseExpr());
+            }
             if (const auto* me = dyn_cast<MemberExpr>(e)) {
                 if (me->isArrow()) return true;
                 e = me->getBase();
@@ -2397,6 +2407,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         const Stmt* root_stmt;
         PreMoveStatusMap& pre_move_ctor_status;
         unsigned default_init_depth = 0;
+        unsigned default_arg_depth = 0;
+        llvm::DenseSet<const CXXDefaultArgExpr*> visited_default_args;
 
         std::set<PointerKey> expand_obj_aliases(const FlowState& st,
                                                 const PointerKey& key,
@@ -3371,9 +3383,30 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 if (cap.getCaptureKind() == LCK_ByRef && cap.capturesVariable()) {
                     PointerKey ck;
                     if (lam->isInitCapture(&cap) && cinit) {
+                        const auto* cv = dyn_cast_or_null<VarDecl>(cap.getCapturedVar());
                         const Expr* target = unwrap_rvalue_ref_expr(cinit);
-                        if (target && extract_pointer_key_raw(target, state, ck)) {
-                            invalidate_captured_key(ck, also_escape);
+                        if (target) {
+                            std::set<PointerKey> targets;
+                            bool has_unknown = false;
+                            collect_ref_target_keys(target, state, targets, has_unknown);
+                            const QualType nonref_ty =
+                                cv ? cv->getType().getNonReferenceType() : target->getType();
+                            const bool is_const = cv && nonref_ty.isConstQualified();
+                            if (is_const && nonref_ty->isRecordType()) {
+                                ptr_snap.const_obj_targets.insert(targets.begin(), targets.end());
+                                if (has_unknown) ptr_snap.unknown_const_obj = true;
+                            } else if (!is_const) {
+                                for (const PointerKey& tk : targets) {
+                                    invalidate_captured_key(tk, also_escape);
+                                }
+                                if (has_unknown) {
+                                    if (is_trackable_ptr_type(nonref_ty)) {
+                                        ptr_snap.unknown_ptr_slot = true;
+                                    } else if (nonref_ty->isRecordType()) {
+                                        ptr_snap.unknown_mut_obj = true;
+                                    }
+                                }
+                            }
                         }
                         continue;
                     }
@@ -3816,6 +3849,74 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             return ok;
         }
 
+        // Traverse evaluated default argument expressions at the call site so dereferences and
+        // side effects inside them participate in the caller's dataflow state.
+        bool TraverseCXXDefaultArgExpr(CXXDefaultArgExpr* dae) {
+            if (!dae || default_arg_depth >= 4) return true;
+            if (dae != root_stmt && cfg_stmts.count(dae) != 0) return true;
+            if (!visited_default_args.insert(dae).second) return true;
+            Expr* inner = dae->getExpr();
+            if (!inner) return true;
+            const auto& sm = owner.context.getSourceManager();
+            const SourceLocation expr_loc = sm.getExpansionLoc(inner->getBeginLoc());
+            const bool expr_in_sys = expr_loc.isValid() && sm.isInSystemHeader(expr_loc);
+            const SourceLocation used = dae->getUsedLocation();
+            const SourceRange override_range =
+                used.isValid() ? SourceRange(used, used) : owner.diag_range_override;
+            const bool prev_diag = diagnose;
+            const unsigned prev_depth = default_arg_depth;
+            llvm::SaveAndRestore<SourceRange> range_guard(owner.diag_range_override,
+                                                          override_range);
+            diagnose = prev_diag && !expr_in_sys;
+            default_arg_depth = prev_depth + 1;
+            const bool ok = TraverseStmt(inner);
+            default_arg_depth = prev_depth;
+            diagnose = prev_diag;
+            return ok;
+        }
+
+        // Evaluate CXXDefaultArgExpr arguments before pre-order VisitCallExpr/VisitCXXConstructExpr
+        // invalidates caller globals or escaped state.
+        bool traverse_default_args(Stmt* call) {
+            if (!call) return true;
+            for (Stmt* child : call->children()) {
+                if (auto* dae = dyn_cast_or_null<CXXDefaultArgExpr>(child)) {
+                    if (visited_default_args.count(dae) == 0) {
+                        if (!TraverseCXXDefaultArgExpr(dae)) return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        bool TraverseCallExpr(CallExpr* call) {
+            if (!call) return true;
+            if (call != root_stmt && cfg_stmts.count(call) != 0) return true;
+            if (!traverse_default_args(call)) return false;
+            return RecursiveASTVisitor<StmtFlow>::TraverseCallExpr(call);
+        }
+
+        bool TraverseCXXMemberCallExpr(CXXMemberCallExpr* call) {
+            if (!call) return true;
+            if (call != root_stmt && cfg_stmts.count(call) != 0) return true;
+            if (!traverse_default_args(call)) return false;
+            return RecursiveASTVisitor<StmtFlow>::TraverseCXXMemberCallExpr(call);
+        }
+
+        bool TraverseCXXConstructExpr(CXXConstructExpr* ctor) {
+            if (!ctor) return true;
+            if (ctor != root_stmt && cfg_stmts.count(ctor) != 0) return true;
+            if (!traverse_default_args(ctor)) return false;
+            return RecursiveASTVisitor<StmtFlow>::TraverseCXXConstructExpr(ctor);
+        }
+
+        bool TraverseCXXTemporaryObjectExpr(CXXTemporaryObjectExpr* ctor) {
+            if (!ctor) return true;
+            if (ctor != root_stmt && cfg_stmts.count(ctor) != 0) return true;
+            if (!traverse_default_args(ctor)) return false;
+            return RecursiveASTVisitor<StmtFlow>::TraverseCXXTemporaryObjectExpr(ctor);
+        }
+
         // Inline short-circuit && / || and post-order BO_Assign (evaluate RHS before mutating LHS!).
         bool TraverseBinaryOperator(BinaryOperator* bo) {
             if (!bo) return true;
@@ -3890,6 +3991,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 if (!op->isUnevaluatedBuiltinCall(owner.context)) invalidate_call_escapes(op);
                 return true;
             }
+            if (!traverse_default_args(op)) return false;
             return RecursiveASTVisitor<StmtFlow>::TraverseCXXOperatorCallExpr(op);
         }
 
@@ -4034,9 +4136,33 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             if (cap.getCaptureKind() == LCK_ByRef && cap.capturesVariable()) {
                                 PointerKey ck;
                                 if (lam->isInitCapture(&cap) && cinit) {
+                                    const auto* cv =
+                                        dyn_cast_or_null<VarDecl>(cap.getCapturedVar());
                                     const Expr* target = unwrap_rvalue_ref_expr(cinit);
-                                    if (target && extract_pointer_key_raw(target, state, ck)) {
-                                        state.lambda_ref_captures[vd].insert(ck);
+                                    if (target) {
+                                        std::set<PointerKey> targets;
+                                        bool has_unknown = false;
+                                        collect_ref_target_keys(target, state, targets,
+                                                                has_unknown);
+                                        const QualType nonref_ty =
+                                            cv ? cv->getType().getNonReferenceType()
+                                               : target->getType();
+                                        const bool is_const = cv && nonref_ty.isConstQualified();
+                                        if (is_const && nonref_ty->isRecordType()) {
+                                            ptr_snap.const_obj_targets.insert(targets.begin(),
+                                                                              targets.end());
+                                            if (has_unknown) ptr_snap.unknown_const_obj = true;
+                                        } else if (!is_const) {
+                                            state.lambda_ref_captures[vd].insert(targets.begin(),
+                                                                                 targets.end());
+                                            if (has_unknown) {
+                                                if (is_trackable_ptr_type(nonref_ty)) {
+                                                    ptr_snap.unknown_ptr_slot = true;
+                                                } else if (nonref_ty->isRecordType()) {
+                                                    ptr_snap.unknown_mut_obj = true;
+                                                }
+                                            }
+                                        }
                                     }
                                     continue;
                                 }
@@ -4568,16 +4694,22 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             if (fty->isReferenceType()) {
                 const Expr* ref_elem =
                     fty->isRValueReferenceType() ? unwrap_rvalue_ref_expr(elem) : elem;
-                PointerKey ek;
-                if (ref_elem && extract_pointer_key_raw(ref_elem, state, ek)) {
-                    if (!fty.getNonReferenceType().isConstQualified()) {
-                        if (is_trackable_ptr_type(ref_elem->getType())) {
-                            record_escape_key_and_aliases(ek, has_arrow_or_deref(ref_elem));
-                        } else if (ref_elem->getType()->isRecordType()) {
-                            record_escape_obj_and_aliases(ek, has_arrow_or_deref(ref_elem));
+                if (!ref_elem) return;
+                std::set<PointerKey> targets;
+                bool has_unknown = false;
+                collect_ref_target_keys(ref_elem, state, targets, has_unknown);
+                const bool is_const = fty.getNonReferenceType().isConstQualified();
+                const bool allow_fb = has_arrow_or_deref(ref_elem);
+                const QualType elem_ty = ref_elem->getType();
+                for (const PointerKey& ek : targets) {
+                    if (!is_const) {
+                        if (is_trackable_ptr_type(elem_ty)) {
+                            record_escape_key_and_aliases(ek, allow_fb);
+                        } else if (elem_ty->isRecordType()) {
+                            record_escape_obj_and_aliases(ek, allow_fb);
                         }
-                    } else if (ref_elem->getType()->isRecordType()) {
-                        record_const_escape_obj_and_aliases(ek, has_arrow_or_deref(ref_elem));
+                    } else if (elem_ty->isRecordType()) {
+                        record_const_escape_obj_and_aliases(ek, allow_fb);
                     }
                 }
                 return;

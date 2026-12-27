@@ -108,6 +108,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
 
         std::map<const VarDecl*, std::set<PointerKey>> lambda_ref_captures;
         std::map<const VarDecl*, PtrCaptureSnapshot> lambda_ptr_captures;
+        // Pre-mutation status snapshots (e.g. smart-ptr move ctors and release() calls) carried
+        // across CFG block boundaries (including AddEHEdges splits).
+        std::map<const Expr*, NullStatus> pre_expr_status;
 
         bool operator==(const FlowState& o) const {
             return proven_nonnull == o.proven_nonnull && proven_null == o.proven_null &&
@@ -122,7 +125,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                    const_escaped_obj_keys == o.const_escaped_obj_keys &&
                    unknown_obj_ptrs == o.unknown_obj_ptrs &&
                    lambda_ref_captures == o.lambda_ref_captures &&
-                   lambda_ptr_captures == o.lambda_ptr_captures;
+                   lambda_ptr_captures == o.lambda_ptr_captures &&
+                   pre_expr_status == o.pre_expr_status;
         }
     };
 
@@ -783,6 +787,27 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             if (kv.second.unknown_ptr_slot && !target.unknown_ptr_slot) {
                 target.unknown_ptr_slot = true;
                 changed = true;
+            }
+        }
+        auto join_null_status = [](NullStatus a, NullStatus b) {
+            if (a == b) return a;
+            if (a == NullStatus::ProvenNull || b == NullStatus::ProvenNull ||
+                a == NullStatus::MayBeNull || b == NullStatus::MayBeNull) {
+                return NullStatus::MayBeNull;
+            }
+            return NullStatus::Unchecked;
+        };
+        for (const auto& kv : incoming.pre_expr_status) {
+            auto it = dst.pre_expr_status.find(kv.first);
+            if (it == dst.pre_expr_status.end()) {
+                dst.pre_expr_status.emplace(kv.first, kv.second);
+                changed = true;
+            } else {
+                const NullStatus joined = join_null_status(it->second, kv.second);
+                if (joined != it->second) {
+                    it->second = joined;
+                    changed = true;
+                }
             }
         }
         return changed;
@@ -1513,13 +1538,19 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         return false;
     }
 
-    using PreMoveStatusMap = llvm::DenseMap<const CXXConstructExpr*, NullStatus>;
+    using PreMoveStatusMap = llvm::DenseMap<const Expr*, NullStatus>;
 
     NullStatus classify_expr(const Expr* expr,
                              const FlowState& state,
                              std::string* origin_out = nullptr,
                              const PreMoveStatusMap* pre_move_status = nullptr) const {
         if (!expr) return NullStatus::Unchecked;
+        if (auto it = state.pre_expr_status.find(expr); it != state.pre_expr_status.end())
+            return it->second;
+        if (pre_move_status) {
+            if (auto it = pre_move_status->find(expr); it != pre_move_status->end())
+                return it->second;
+        }
         if (is_null_pointer_literal(context, expr)) {
             if (origin_out) *origin_out = "nullptr";
             return NullStatus::ProvenNull;
@@ -1674,8 +1705,18 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             if (callee && is_trusted_nonnull_callee(call, callee)) {
                 return NullStatus::ProvenNonNull;
             }
-            // unique_ptr::get() / shared_ptr::get() / nullable_ptr::try_get() track receiver state.
+            // unique_ptr::get() / shared_ptr::get() / release() / nullable_ptr::try_get() track
+            // receiver state. (Pre-order RAV visits enclosing DeclStmt/UO_Deref before release()
+            // sets the receiver to ProvenNull, while pre_move_status handles post-release lookups.)
             if (const auto* mc = dyn_cast<CXXMemberCallExpr>(call)) {
+                if (const CXXMethodDecl* md = mc->getMethodDecl();
+                    md && md->getIdentifier() && md->getName() == "release") {
+                    const Expr* obj = mc->getImplicitObjectArgument();
+                    if (obj) obj = obj->IgnoreParenImpCasts();
+                    if (obj && is_smart_ptr_type(obj->getType())) {
+                        return classify_expr(obj, state, origin_out, pre_move_status);
+                    }
+                }
                 PointerKey key;
                 if (extract_pointer_key_raw(call, state, key)) {
                     if (state.proven_nonnull.count(key) != 0) return NullStatus::ProvenNonNull;
@@ -2234,6 +2275,11 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                 return;
                             }
                             if (mname == "release") {
+                                const NullStatus rel_st = owner.classify_expr(
+                                    obj, state, nullptr, &pre_move_ctor_status);
+                                state.pre_expr_status[mc] = rel_st;
+                                pre_move_ctor_status.erase(mc);
+                                pre_move_ctor_status[mc] = rel_st;
                                 set_key_status(state, recv_key, NullStatus::ProvenNull);
                                 if (!recv_key.fields.empty()) {
                                     invalidate_key_and_aliases(state, recv_key, &recv_key,
@@ -2322,7 +2368,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 }
             }
 
-            invalidate_arg_escapes(callee, call->getArgs(), call->getNumArgs(),
+            invalidate_arg_escapes(callee, callee ? nullptr : extract_callee_proto(call),
+                                   call->getArgs(), call->getNumArgs(),
                                    member_operator_arg_offset(call, callee));
             if (!is_known_pure_non_mutating_call(call, callee)) {
                 invalidate_all_escaped(state);
@@ -2764,7 +2811,27 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
         }
 
+        static const FunctionProtoType* extract_callee_proto(const CallExpr* call) {
+            if (!call) return nullptr;
+            const Expr* ce = strip_trivial_wrappers(call->getCallee());
+            if (!ce) return nullptr;
+            if (const auto* bo = dyn_cast<BinaryOperator>(ce);
+                bo && (bo->getOpcode() == BO_PtrMemD || bo->getOpcode() == BO_PtrMemI)) {
+                ce = strip_trivial_wrappers(bo->getRHS());
+                if (!ce) return nullptr;
+            }
+            QualType qt = ce->getType().getNonReferenceType().getCanonicalType();
+            if (const auto* mpt = qt->getAs<MemberPointerType>()) {
+                return mpt->getPointeeType()->getAs<FunctionProtoType>();
+            }
+            if (qt->isPointerType() || qt->isBlockPointerType()) {
+                qt = qt->getPointeeType().getCanonicalType();
+            }
+            return qt->getAs<FunctionProtoType>();
+        }
+
         void invalidate_arg_escapes(const FunctionDecl* callee,
+                                    const FunctionProtoType* proto,
                                     const Expr* const* args,
                                     unsigned num_args,
                                     unsigned arg_offset) {
@@ -2784,6 +2851,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 QualType param_ty;
                 if (callee && param_idx < callee->getNumParams())
                     param_ty = callee->getParamDecl(param_idx)->getType();
+                else if (proto && param_idx < proto->getNumParams())
+                    param_ty = proto->getParamType(param_idx);
 
                 // std::move(smart_ptr) passed by value (or to an unknown callee) leaves the smart
                 // pointer moved-from (may be null).
@@ -3297,7 +3366,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             if (uo->getOpcode() == UO_Deref) {
                 if (diagnose && uo->getSubExpr()->getType()->isPointerType()) {
                     owner.check_nonnull_expr(uo->getSubExpr(), uo->getSourceRange(), state,
-                                             "dereference");
+                                             "dereference", &pre_move_ctor_status);
                 }
                 return true;
             }
@@ -3305,7 +3374,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 uo->getOpcode() == UO_PreDec || uo->getOpcode() == UO_PostDec) {
                 if (uo->getSubExpr()->getType()->isPointerType()) {
                     if (diagnose &&
-                        owner.classify_expr(uo->getSubExpr(), state) == NullStatus::ProvenNull) {
+                        owner.classify_expr(uo->getSubExpr(), state, nullptr,
+                                            &pre_move_ctor_status) == NullStatus::ProvenNull) {
                         owner.report(uo->getSourceRange(),
                                      "pointer increment/decrement on definite null pointer " +
                                          describe_expr(uo->getSubExpr(), state));
@@ -3322,7 +3392,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 const Expr* base = me->getBase();
                 if (base && base->getType()->isPointerType() &&
                     !isa<CXXThisExpr>(strip_trivial_wrappers(base))) {
-                    owner.check_nonnull_expr(base, me->getSourceRange(), state, "member access");
+                    owner.check_nonnull_expr(base, me->getSourceRange(), state, "member access",
+                                             &pre_move_ctor_status);
                 }
             }
             return true;
@@ -3336,7 +3407,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             // Direct array subscript `buf[i]` (where `buf` is a ConstantArrayType / array) is not
             // a pointer dereference; `p[i]` where `p` is a pointer IS a dereference.
             if (raw_base->getType()->isPointerType()) {
-                owner.check_nonnull_expr(base, arr->getSourceRange(), state, "subscript");
+                owner.check_nonnull_expr(base, arr->getSourceRange(), state, "subscript",
+                                         &pre_move_ctor_status);
             }
             return true;
         }
@@ -3348,7 +3420,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             // Pointer-to-member dereference `p->*pm`.
             if (op == BO_PtrMemI && diagnose) {
                 owner.check_nonnull_expr(bo->getLHS(), bo->getSourceRange(), state,
-                                         "pointer-to-member dereference");
+                                         "pointer-to-member dereference", &pre_move_ctor_status);
                 return true;
             }
 
@@ -3366,7 +3438,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     int_op = bo->getLHS();
                 }
                 if (ptr_op && diagnose && !is_zero_int_constant(owner.context, int_op)) {
-                    if (owner.classify_expr(ptr_op, state) == NullStatus::ProvenNull) {
+                    if (owner.classify_expr(ptr_op, state, nullptr, &pre_move_ctor_status) ==
+                        NullStatus::ProvenNull) {
                         owner.report(bo->getSourceRange(),
                                      "pointer arithmetic on definite null pointer " +
                                          describe_expr(ptr_op, state));
@@ -3710,7 +3783,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 const Expr* callee_expr = call->getCallee();
                 if (callee_expr && callee_expr->getType()->isFunctionPointerType()) {
                     owner.check_nonnull_expr(callee_expr, call->getSourceRange(), state,
-                                             "function pointer call");
+                                             "function pointer call", &pre_move_ctor_status);
                 }
             }
 
@@ -3734,6 +3807,21 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                               "'");
                     }
                 }
+            } else if (diagnose) {
+                if (const FunctionProtoType* proto = extract_callee_proto(call)) {
+                    for (unsigned i = 0; i < call->getNumArgs() && i < proto->getNumParams(); ++i) {
+                        const QualType pty = proto->getParamType(i);
+                        if (!type_has_nonnull_qualifier(pty)) continue;
+                        const Expr* arg = call->getArg(i);
+                        SourceRange range =
+                            (arg && arg->getSourceRange().isValid()) ? arg->getSourceRange()
+                                                                     : call->getSourceRange();
+                        owner.check_nonnull_expr(arg, range, state,
+                                                 "argument " + std::to_string(i + 1) +
+                                                     " to non-null parameter of indirect callee",
+                                                 &pre_move_ctor_status);
+                    }
+                }
             }
         }
 
@@ -3751,9 +3839,12 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             // Capture pre-move status before argument escape invalidation clears the source key.
             if ((is_smart_ptr_type(ctor->getType()) || is_nullable_ptr_type(ctor->getType())) &&
                 ctor->getNumArgs() >= 1) {
+                state.pre_expr_status.erase(ctor);
                 pre_move_ctor_status.erase(ctor);
-                pre_move_ctor_status[ctor] =
+                const NullStatus ctor_st =
                     owner.classify_expr(ctor, state, nullptr, &pre_move_ctor_status);
+                state.pre_expr_status[ctor] = ctor_st;
+                pre_move_ctor_status[ctor] = ctor_st;
             }
             const CXXConstructorDecl* cd = ctor->getConstructor();
             if (diagnose && cd) {
@@ -3767,7 +3858,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                           " to non-null parameter of '" + ctor_name + "'");
                 }
             }
-            invalidate_arg_escapes(cd, ctor->getArgs(), ctor->getNumArgs(), /*arg_offset=*/0);
+            invalidate_arg_escapes(cd, nullptr, ctor->getArgs(), ctor->getNumArgs(),
+                                   /*arg_offset=*/0);
             if (!is_known_pure_ctor(cd)) {
                 invalidate_all_escaped(state);
             }
@@ -4016,6 +4108,37 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
         }
 
+        // 2c. Track SAFECPP_NONNULL fields omitted by user-provided non-delegating constructors:
+        // do not trust `this->f` inside the constructor body before assignment, and verify every
+        // normal exit path establishes `proven_nonnull`.
+        std::vector<const FieldDecl*> omitted_nonnull_ctor_fields;
+        const CXXConstructorDecl* checked_ctor = nullptr;
+        if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn);
+            ctor && !ctor->isDelegatingConstructor() && !ctor->isDefaulted() &&
+            !ctor->isDeleted() && ctor->isUserProvided() && ctor->getParent() &&
+            ctor->getParent()->isCompleteDefinition() && !ctor->getParent()->isUnion()) {
+            checked_ctor = ctor;
+            llvm::DenseSet<const FieldDecl*> init_fields;
+            for (const CXXCtorInitializer* init : ctor->inits()) {
+                if (init && (init->isMemberInitializer() || init->isInClassMemberInitializer()) &&
+                    init->getMember()) {
+                    init_fields.insert(init->getMember());
+                }
+            }
+            for (const FieldDecl* fd : ctor->getParent()->fields()) {
+                if (!fd || init_fields.count(fd) != 0) continue;
+                if (is_trackable_ptr_type(fd->getType()) &&
+                    is_decl_annotated_nonnull(fd, fd->getType())) {
+                    omitted_nonnull_ctor_fields.push_back(fd);
+                    PointerKey fk;
+                    fk.root = nullptr;
+                    fk.fields.push_back(fd);
+                    entry_state.may_be_null.insert(fk);
+                    entry_state.proven_nonnull.erase(fk);
+                }
+            }
+        }
+
         // 3. Build Clang CFG and run forward fixed-point dataflow with branch refinement.
         CFG::BuildOptions opts;
         opts.AddImplicitDtors = true;
@@ -4220,6 +4343,74 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 } else {
                     apply_implicit_dtor(elem, state);
                 }
+            }
+        }
+
+        // 5. Verify omitted SAFECPP_NONNULL fields are established on every normal ctor exit.
+        if (checked_ctor && !omitted_nonnull_ctor_fields.empty()) {
+            const CFGBlock& exit_block = cfg->getExit();
+            llvm::DenseSet<const FieldDecl*> unestablished;
+            for (const CFGBlock::AdjacentBlock& padj : exit_block.preds()) {
+                const CFGBlock* pred = padj.getReachableBlock();
+                if (!pred || !visited[pred->getBlockID()] || pred->hasNoReturnElement()) continue;
+                bool is_throw_block = false;
+                FlowState exit_state = in_states[pred->getBlockID()];
+                PreMoveStatusMap exit_pre_move;
+                for (const CFGElement& elem : *pred) {
+                    if (auto cs = elem.getAs<CFGStmt>()) {
+                        const Stmt* s = cs->getStmt();
+                        if (!s || unevaluated_stmts.count(s) != 0) continue;
+                        if (isa<CXXThrowExpr>(s)) {
+                            is_throw_block = true;
+                            break;
+                        }
+                        StmtFlow flow(*this, fn, exit_state, /*diagnose=*/false, cfg_stmts, s,
+                                      exit_pre_move);
+                        flow.TraverseStmt(const_cast<Stmt*>(s));
+                    } else {
+                        apply_implicit_dtor(elem, exit_state);
+                    }
+                }
+                if (is_throw_block) continue;
+
+                const CFGTerminator pterm = pred->getTerminator();
+                const Expr* pcond =
+                    pterm.isStmtBranch() && is_branch_terminator_stmt(pterm.getStmt())
+                        ? dyn_cast_or_null<Expr>(pred->getTerminatorCondition(/*StripParens=*/true))
+                        : nullptr;
+                const bool p_is_cond = pcond != nullptr && pred->succ_size() == 2;
+                unsigned sei = 0;
+                for (const CFGBlock::AdjacentBlock& sadj : pred->succs()) {
+                    const unsigned cur_se = sei++;
+                    if (sadj.getReachableBlock() != &exit_block) continue;
+                    FlowState edge_exit = exit_state;
+                    bool feasible = true;
+                    if (p_is_cond) {
+                        KnownBoolMap empty_known;
+                        refine_active_condition(refine_active_condition, pcond, cur_se == 0,
+                                                empty_known, edge_exit, feasible);
+                    }
+                    if (!feasible) continue;
+                    for (const FieldDecl* fd : omitted_nonnull_ctor_fields) {
+                        PointerKey fk;
+                        fk.root = nullptr;
+                        fk.fields.push_back(fd);
+                        if (edge_exit.proven_nonnull.count(fk) == 0) {
+                            unestablished.insert(fd);
+                        }
+                    }
+                }
+            }
+            for (const FieldDecl* fd : omitted_nonnull_ctor_fields) {
+                if (unestablished.count(fd) == 0) continue;
+                const CXXRecordDecl* rec = checked_ctor->getParent();
+                const std::string cname =
+                    (rec && rec->getIdentifier()) ? rec->getNameAsString() : "constructor";
+                report(SourceRange(checked_ctor->getLocation(), checked_ctor->getLocation()),
+                       "constructor '" + cname +
+                           "' exits without establishing non-null contract for SAFECPP_NONNULL "
+                           "field '" +
+                           fd->getNameAsString() + "'");
             }
         }
     }

@@ -2384,3 +2384,108 @@ int bad_cond_closure_ref_by_value_ptr_call(AliasSlot s, bool cond) {
     inv();
     return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
 }
+
+// --- 26. Regression tests for indirect-call signatures, omitted ctor fields, and release() ---
+
+int bad_indirect_ptr_ref_call(void (*clear)(int*&)) {
+    int x = 1;
+    int* p = &x;
+    if (!clear) return 0;
+    clear(p);
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_indirect_obj_ref_call(AliasSlot s, void (*clear_obj)(AliasSlot&)) {
+    if (!clear_obj || !s.p) return 0;
+    clear_obj(s);
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_and_ok_indirect_const_ref_call(MutCapSlot m, void (*take_const)(const MutCapSlot&)) {
+    if (!take_const || !m.mp || !m.plain) return 0;
+    take_const(m);
+    return *m.plain + *m.mp;  // expected-warning {{[null] dereference of pointer 'm.mp' that may be null on at least one path}}
+}
+
+struct IndirectMemFnTarget {
+    void clear_ptr(int*&);
+};
+
+int bad_member_ptr_ref_call(IndirectMemFnTarget& obj, void (IndirectMemFnTarget::*mf)(int*&)) {
+    int x = 1;
+    int* p = &x;
+    (obj.*mf)(p);
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+struct BadOmittedCtorEmpty {
+    int* p SAFECPP_NONNULL;
+    BadOmittedCtorEmpty() {}  // expected-warning {{[null] constructor 'BadOmittedCtorEmpty' exits without establishing non-null contract for SAFECPP_NONNULL field 'p'}}
+};
+
+struct OkOmittedCtorAssignsInBody {
+    int* p SAFECPP_NONNULL;
+    OkOmittedCtorAssignsInBody(int& x) { p = &x; }
+};
+
+struct BadOmittedCtorCondAssign {
+    int* p SAFECPP_NONNULL;
+    BadOmittedCtorCondAssign(int& x, bool c) {  // expected-warning {{[null] constructor 'BadOmittedCtorCondAssign' exits without establishing non-null contract for SAFECPP_NONNULL field 'p'}}
+        if (c) p = &x;
+    }
+};
+
+struct OkOmittedCtorThrowsIfNull {
+    int* p SAFECPP_NONNULL;
+    OkOmittedCtorThrowsIfNull(int* q) {
+        if (!q) throw 1;
+        p = q;
+    }
+};
+
+struct OkDelegatingCtor {
+    int* p SAFECPP_NONNULL;
+    OkDelegatingCtor(int& x) : p(&x) {}
+    OkDelegatingCtor() : OkDelegatingCtor(g_null_safety_int) {}
+};
+
+struct BadOmittedCtorReadsBeforeAssign {
+    int* p SAFECPP_NONNULL;
+    BadOmittedCtorReadsBeforeAssign(int& x) {
+        (void)*p;  // expected-warning {{[null] dereference of pointer 'this.p' that may be null on at least one path}}
+        p = &x;
+    }
+};
+
+void take_nonnull_raw(int* p SAFECPP_NONNULL);
+
+int ok_unique_release_preserves_nonnull() {
+    auto p = std::make_unique<int>(1);
+    int* q = p.release();
+    return *q;
+}
+
+int ok_unique_release_direct_deref() {
+    auto p = std::make_unique<int>(1);
+    return *p.release();
+}
+
+int bad_unique_release_invalidates_owner() {
+    auto p = std::make_unique<int>(1);
+    int* q = p.release();
+    return *q + *p;  // expected-warning {{[null] definite null pointer smart pointer dereference of 'p'}}
+}
+
+void ok_unique_release_to_nonnull_var_and_call() {
+    auto p = std::make_unique<int>(1);
+    int* q SAFECPP_NONNULL = p.release();
+    (void)*q;
+    auto p2 = std::make_unique<int>(2);
+    take_nonnull_raw(p2.release());
+}
+
+int bad_unique_release_null_and_unchecked(int* raw) {
+    std::unique_ptr<int> null_p;
+    std::unique_ptr<int> unk_p(raw);
+    return *null_p.release() + *unk_p.release();  // expected-warning {{[null] definite null pointer dereference of return value of 'release'}} expected-warning {{[null] dereference of unchecked pointer return value of 'release'}}
+}

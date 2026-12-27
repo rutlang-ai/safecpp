@@ -1025,4 +1025,46 @@ u8 bad_structured_binding_tainted_offset(const u8* sbox, u8 secret SAFECPP_SENSI
 }
 #endif
 
+// Codex round 5, Finding 1 (PRRT_kwDOWaTJHM7JZ_1Z): preserve pointer aliases in record inits/copies.
+struct MutPtrHolder {
+    u8* p = nullptr;
+};
+
+void bad_rule_d_ptr_field_agg_init() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    MutPtrHolder h{key};
+    fill_bytes(h.p, sizeof(key));
+}
+
+void bad_rule_d_ptr_field_copy_init() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    MutPtrHolder h{key};
+    MutPtrHolder h2 = h;
+    fill_bytes(h2.p, sizeof(key));
+}
+
+void good_rule_d_ptr_field_agg_init_wiped() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    MutPtrHolder h{key};
+    fill_bytes(h.p, sizeof(key));
+    safecpp::secure_zero(key, sizeof(key));
+}
+
+// Codex round 5, Finding 2 (PRRT_kwDOWaTJHM7JZ_1b): restrict Rule D obligations to owning function.
+void good_rule_d_lambda_ref_capture_wiped_in_owner() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    auto fill = [&] { fill_bytes(key, sizeof(key)); };
+    fill();
+    safecpp::secure_zero(key, sizeof(key));
+}
+
+void bad_rule_d_lambda_ref_capture_unwiped_in_owner() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    auto fill = [&] { fill_bytes(key, sizeof(key)); };
+    fill();
+}
+
 }  // namespace crypto_cases

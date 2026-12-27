@@ -265,6 +265,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     std::set<std::pair<unsigned, std::string>> reported;
     std::map<const FunctionDecl*, CryptoState> analyzed_entry_state;
     std::map<const CXXRecordDecl*, CryptoState> lambda_captured_state;
+    std::map<const CXXRecordDecl*, std::set<const VarDecl*>> lambda_dirty_caps;
 
     // Per-function state during CFG analysis.
     const FunctionDecl* current_fn = nullptr;
@@ -272,6 +273,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     bool current_fn_is_secure_zero = false;
     llvm::SmallPtrSet<const Stmt*, 16> loop_zero_assigns;
     llvm::SmallPtrSet<const Stmt*, 8> range_for_conds;
+    std::set<const VarDecl*> enclosing_dirty_writes;
 
     static bool decl_has_direct_annot(const Decl* decl, llvm::StringRef tag) {
         if (!decl) return false;
@@ -925,7 +927,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     }
 
     bool is_rule_d_tracked_local(const VarDecl* var) const {
-        if (!var || !var->hasLocalStorage() || isa<ParmVarDecl>(var) || var->isStaticLocal())
+        if (!var || !current_fn || var->getDeclContext() != current_fn ||
+            !var->hasLocalStorage() || isa<ParmVarDecl>(var) || var->isStaticLocal())
             return false;
         const QualType type = var->getType();
         if (type.isNull() || type->isReferenceType() || type->isPointerType() ||
@@ -1905,11 +1908,16 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         }
     }
 
-    void dirty_write_targets(llvm::ArrayRef<WriteTarget> targets, CryptoState& state) const {
+    void dirty_write_targets(llvm::ArrayRef<WriteTarget> targets, CryptoState& state) {
         if (current_fn_is_secure_zero) return;
         for (const WriteTarget& t : targets) {
             const VarDecl* v = t.is_field ? t.field.first : t.var;
-            if (v && is_rule_d_tracked_local(v)) state.dirty_locals.insert(v);
+            if (!v) continue;
+            if (is_rule_d_tracked_local(v)) {
+                state.dirty_locals.insert(v);
+            } else if (v->hasLocalStorage() && current_fn && v->getDeclContext() != current_fn) {
+                enclosing_dirty_writes.insert(v);
+            }
         }
     }
 
@@ -2014,6 +2022,108 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         }
     }
 
+    void copy_ptr_targets_subtree(const FieldPath& src, const FieldPath& dst,
+                                  const CryptoState& src_state, CryptoState& dst_state) const {
+        for (auto it = src_state.ptr_targets.lower_bound({src.first, {}});
+             it != src_state.ptr_targets.end() && it->first.first == src.first; ++it) {
+            if (!CryptoState::is_prefix(src.second, it->first.second)) continue;
+            std::vector<const FieldDecl*> mapped = dst.second;
+            mapped.insert(mapped.end(), it->first.second.begin() + src.second.size(),
+                          it->first.second.end());
+            auto& target_set = dst_state.ptr_targets[{dst.first, std::move(mapped)}];
+            target_set.insert(it->second.begin(), it->second.end());
+        }
+        for (auto it = src_state.ptr_unknown.lower_bound({src.first, {}});
+             it != src_state.ptr_unknown.end() && it->first == src.first; ++it) {
+            if (!CryptoState::is_prefix(src.second, it->second)) continue;
+            std::vector<const FieldDecl*> mapped = dst.second;
+            mapped.insert(mapped.end(), it->second.begin() + src.second.size(), it->second.end());
+            dst_state.ptr_unknown.emplace(dst.first, std::move(mapped));
+        }
+    }
+
+    void apply_record_ptr_field_targets(const Expr* init, const FieldPath& dst,
+                                        const CryptoState& src_state, CryptoState& dst_state,
+                                        bool strong, unsigned depth = 0) const {
+        if (!init || depth > 16) return;
+        if (strong) {
+            if (dst.second.empty())
+                dst_state.erase_all_ptr_targets_for(dst.first);
+            else
+                dst_state.erase_ptr_targets_subtree(dst);
+        }
+        const Expr* expr = unwrap_value_wrappers(init);
+        if (!expr) return;
+        if (const auto* list = dyn_cast<InitListExpr>(expr)) {
+            const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+            const InitListExpr* target = sem ? sem : list;
+            const auto* rec = target->getType()->getAsCXXRecordDecl();
+            const auto* def = rec ? rec->getDefinition() : nullptr;
+            if (!def) return;
+            unsigned idx = 0;
+            for (unsigned b = 0; b < def->getNumBases() && idx < target->getNumInits(); ++b) {
+                apply_record_ptr_field_targets(target->getInit(idx++), dst, src_state, dst_state,
+                                               /*strong=*/false, depth + 1);
+            }
+            for (const auto* field : def->fields()) {
+                if (field->isUnnamedBitField() || idx >= target->getNumInits()) continue;
+                const Expr* field_init = target->getInit(idx++);
+                FieldPath child = dst;
+                child.second.push_back(field->getCanonicalDecl());
+                if (field->getType()->isPointerType()) {
+                    std::set<WriteTarget> pt;
+                    const bool ok = collect_pointer_expr_targets(field_init, src_state, pt);
+                    dst_state.set_ptr_targets(child, pt, ok);
+                } else if (field->getType()->isRecordType()) {
+                    apply_record_ptr_field_targets(field_init, child, src_state, dst_state,
+                                                   /*strong=*/false, depth + 1);
+                }
+            }
+            return;
+        }
+        if (const auto* paren = dyn_cast<CXXParenListInitExpr>(expr)) {
+            const auto* rec = paren->getType()->getAsCXXRecordDecl();
+            const auto* def = rec ? rec->getDefinition() : nullptr;
+            if (!def) return;
+            const auto inits = paren->getInitExprs();
+            unsigned idx = 0;
+            for (unsigned b = 0; b < def->getNumBases() && idx < inits.size(); ++b) {
+                apply_record_ptr_field_targets(inits[idx++], dst, src_state, dst_state,
+                                               /*strong=*/false, depth + 1);
+            }
+            for (const auto* field : def->fields()) {
+                if (field->isUnnamedBitField() || idx >= inits.size()) continue;
+                const Expr* field_init = inits[idx++];
+                FieldPath child = dst;
+                child.second.push_back(field->getCanonicalDecl());
+                if (field->getType()->isPointerType()) {
+                    std::set<WriteTarget> pt;
+                    const bool ok = collect_pointer_expr_targets(field_init, src_state, pt);
+                    dst_state.set_ptr_targets(child, pt, ok);
+                } else if (field->getType()->isRecordType()) {
+                    apply_record_ptr_field_targets(field_init, child, src_state, dst_state,
+                                                   /*strong=*/false, depth + 1);
+                }
+            }
+            return;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr);
+            ctor && ctor->getNumArgs() == 1 && ctor->getConstructor() &&
+            (ctor->getConstructor()->isCopyConstructor() ||
+             ctor->getConstructor()->isMoveConstructor())) {
+            apply_record_ptr_field_targets(ctor->getArg(0), dst, src_state, dst_state,
+                                           /*strong=*/false, depth + 1);
+            return;
+        }
+        if (FieldPath src_path; member_path(expr, src_path, depth + 1)) {
+            copy_ptr_targets_subtree(src_path, dst, src_state, dst_state);
+            return;
+        }
+        if (const VarDecl* src_var = direct_var(expr)) {
+            copy_ptr_targets_subtree({src_var, {}}, dst, src_state, dst_state);
+        }
+    }
+
     void apply_assignment(const Expr* lhs_expr, const Expr* rhs_expr, bool is_plain_assign,
                           CryptoState& state) {
         if (!lhs_expr || !rhs_expr) return;
@@ -2063,6 +2173,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             const CryptoState src_state = state;
             apply_record_tainted_offset_fields(rhs_expr, dst_path, src_state, state,
                                                /*strong=*/true);
+            apply_record_ptr_field_targets(rhs_expr, dst_path, src_state, state, /*strong=*/true);
         }
 
         dirty_write_targets(targets, state);
@@ -2113,6 +2224,22 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (callee && is_secure_zero_callee(callee)) {
             handle_secure_zero_call(call, callee, state);
             return;
+        }
+
+        // Propagate mutations to by-ref captured locals when invoking a lambda.
+        if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
+            method && method->getParent() && method->getParent()->isLambda()) {
+            if (auto it = lambda_dirty_caps.find(method->getParent());
+                it != lambda_dirty_caps.end()) {
+                for (const VarDecl* v : it->second) {
+                    if (is_rule_d_tracked_local(v)) {
+                        state.dirty_locals.insert(v);
+                    } else if (v->hasLocalStorage() && current_fn &&
+                               v->getDeclContext() != current_fn) {
+                        enclosing_dirty_writes.insert(v);
+                    }
+                }
+            }
         }
 
         // Propagate pointer out-parameters of sensitive receivers (e.g. try_forward).
@@ -2242,12 +2369,23 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         const bool saved_sz = current_fn_is_secure_zero;
         llvm::SmallPtrSet<const Stmt*, 16> saved_loops = loop_zero_assigns;
         llvm::SmallPtrSet<const Stmt*, 8> saved_range_conds = range_for_conds;
+        std::set<const VarDecl*> saved_ext_dirty = std::move(enclosing_dirty_writes);
+        enclosing_dirty_writes.clear();
         if (const auto* tmpl = call_op->getDescribedFunctionTemplate()) {
             for (const auto* spec : tmpl->specializations()) {
                 analyze_function(spec);
             }
         } else {
             analyze_function(call_op);
+        }
+        std::set<const VarDecl*> lambda_mutated = std::move(enclosing_dirty_writes);
+        enclosing_dirty_writes = std::move(saved_ext_dirty);
+        for (const auto& cap : lambda->captures()) {
+            if (!cap.capturesVariable() || cap.getCaptureKind() != LCK_ByRef) continue;
+            if (const auto* var = dyn_cast<VarDecl>(cap.getCapturedVar());
+                var && lambda_mutated.count(var)) {
+                lambda_dirty_caps[closure].insert(var);
+            }
         }
         current_fn = saved_fn;
         current_fn_is_ct = saved_ct;
@@ -2374,13 +2512,15 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                         else
                             state.tainted_offset_vars.erase(var);
                     } else if (!var->getType()->isReferenceType()) {
-                        state.erase_all_ptr_targets_for(var);
                         state.tainted_offset_vars.erase(var);
                         if (var->getType()->isRecordType()) {
                             const CryptoState src_state = state;
                             apply_record_tainted_offset_fields(init, {var, {}}, src_state, state,
                                                                /*strong=*/true);
+                            apply_record_ptr_field_targets(init, {var, {}}, src_state, state,
+                                                           /*strong=*/true);
                         } else {
+                            state.erase_all_ptr_targets_for(var);
                             state.erase_all_tainted_offset_fields_for(var);
                         }
                     }

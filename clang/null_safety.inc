@@ -606,6 +606,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         expr = strip_trivial_wrappers(expr);
         if (!expr) return NullStatus::Unchecked;
 
+        if (isa<ImplicitValueInitExpr>(expr) && is_trackable_ptr_type(expr->getType())) {
+            if (origin_out) *origin_out = "nullptr";
+            return NullStatus::ProvenNull;
+        }
         if (is_non_null_wrapper_type(expr->getType())) return NullStatus::ProvenNonNull;
         if (isa<CXXThisExpr>(expr) || isa<StringLiteral>(expr) || isa<ObjCStringLiteral>(expr) ||
             isa<PredefinedExpr>(expr)) {
@@ -1077,6 +1081,51 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         const llvm::DenseSet<const Stmt*>& cfg_stmts;
         const Stmt* root_stmt;
 
+        void invalidate_advanced_pointer(const Expr* ptr_expr) {
+            PointerKey key;
+            if (!extract_pointer_key_raw(ptr_expr, state, key)) return;
+            // Keep ProvenNonNull if it was proven non-null; always invalidate descendant
+            // member-path proofs because the pointer now refers to a different object.
+            if (state.proven_nonnull.count(key) == 0) {
+                invalidate_key_and_descendants(state, key, false);
+            } else {
+                invalidate_strict_descendants(state, key, true);
+            }
+        }
+
+        void invalidate_assigned_object(const Expr* lhs) {
+            if (!lhs) return;
+            lhs = strip_trivial_wrappers(lhs);
+            if (!lhs) return;
+            if (const auto* deref = dyn_cast<UnaryOperator>(lhs);
+                deref && deref->getOpcode() == UO_Deref) {
+                const Expr* sub = strip_trivial_wrappers(deref->getSubExpr());
+                PointerKey ptr_key;
+                if (sub && isa<CXXThisExpr>(sub)) {
+                    ptr_key.root = nullptr;
+                    invalidate_strict_descendants(state, ptr_key, true);
+                } else if (extract_pointer_key_raw(sub, state, ptr_key)) {
+                    invalidate_strict_descendants(state, ptr_key, true);
+                }
+                return;
+            }
+            if (const auto* op_deref = dyn_cast<CXXOperatorCallExpr>(lhs);
+                op_deref && op_deref->getOperator() == OO_Star && op_deref->getNumArgs() == 1) {
+                PointerKey ptr_key;
+                // Strip derived-to-base casts (e.g. libstdc++ std::shared_ptr ->
+                // std::__shared_ptr_access).
+                if (extract_pointer_key_raw(op_deref->getArg(0)->IgnoreParenImpCasts(), state,
+                                            ptr_key)) {
+                    invalidate_strict_descendants(state, ptr_key, true);
+                }
+                return;
+            }
+            PointerKey lk;
+            if (extract_pointer_key_raw(lhs, state, lk)) {
+                invalidate_strict_descendants(state, lk, true);
+            }
+        }
+
         void record_escape_of_addr(const Expr* addr_operand) {
             PointerKey key;
             if (extract_pointer_key_raw(addr_operand, state, key)) {
@@ -1309,6 +1358,36 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             return RecursiveASTVisitor<StmtFlow>::TraverseBinaryOperator(bo);
         }
 
+        // RAV dispatches CompoundAssignOperator (+=, -=, ...) separately from BinaryOperator.
+        bool TraverseCompoundAssignOperator(CompoundAssignOperator* bo) {
+            if (!bo) return true;
+            if (bo != root_stmt && cfg_stmts.count(bo) != 0) return true;
+            if ((bo->getOpcode() == BO_AddAssign || bo->getOpcode() == BO_SubAssign) &&
+                bo->getLHS()->getType()->isPointerType()) {
+                // Evaluate RHS and LHS sub-expressions BEFORE invalidating LHS descendants, so
+                // self-referential advances like `s += *s->p` see pre-update state.
+                if (!TraverseStmt(bo->getRHS())) return false;
+                if (!TraverseStmt(bo->getLHS())) return false;
+                return WalkUpFromCompoundAssignOperator(bo);
+            }
+            return RecursiveASTVisitor<StmtFlow>::TraverseCompoundAssignOperator(bo);
+        }
+
+        bool TraverseCXXOperatorCallExpr(CXXOperatorCallExpr* op) {
+            if (!op) return true;
+            if (op != root_stmt && cfg_stmts.count(op) != 0) return true;
+            if (op->getOperator() == OO_Equal && op->getNumArgs() == 2) {
+                // Evaluate RHS and LHS sub-expressions BEFORE mutating LHS in FlowState, so
+                // self-referential assignments like `s = make_s(*s.p)` observe pre-assignment
+                // state.
+                if (!TraverseStmt(op->getCallee())) return false;
+                if (!TraverseStmt(op->getArg(1))) return false;
+                if (!TraverseStmt(op->getArg(0))) return false;
+                return WalkUpFromCXXOperatorCallExpr(op);
+            }
+            return RecursiveASTVisitor<StmtFlow>::TraverseCXXOperatorCallExpr(op);
+        }
+
         bool TraverseConditionalOperator(ConditionalOperator* co) {
             if (!co) return true;
             if (co != root_stmt && cfg_stmts.count(co) != 0) return true;
@@ -1426,14 +1505,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                      "pointer increment/decrement on definite null pointer " +
                                          describe_expr(uo->getSubExpr(), state));
                     }
-                    PointerKey key;
-                    if (extract_pointer_key_raw(uo->getSubExpr(), state, key)) {
-                        // Keep ProvenNonNull if it was proven non-null; otherwise remains
-                        // unchecked/may-be-null.
-                        if (state.proven_nonnull.count(key) == 0) {
-                            invalidate_key_and_descendants(state, key, false);
-                        }
-                    }
+                    invalidate_advanced_pointer(uo->getSubExpr());
                 }
             }
             return true;
@@ -1494,6 +1566,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                      "pointer arithmetic on definite null pointer " +
                                          describe_expr(ptr_op, state));
                     }
+                }
+                if (ptr_op && (op == BO_AddAssign || op == BO_SubAssign) &&
+                    !is_zero_int_constant(owner.context, int_op)) {
+                    invalidate_advanced_pointer(ptr_op);
                 }
             }
 
@@ -1570,7 +1646,41 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     if (extract_pointer_key_raw(lhs, state, lk)) {
                         set_key_status(state, lk, rhs_st);
                     }
+                } else if (lhs->getType()->isRecordType()) {
+                    invalidate_assigned_object(lhs);
                 }
+            }
+            return true;
+        }
+
+        bool VisitInitListExpr(InitListExpr* ile) {
+            if (!ile || !diagnose) return true;
+            const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            if (!sem) return true;
+            // Process once per logical InitListExpr; RAV visits the syntactic form when it exists
+            // and shouldVisitImplicitCode() is false.
+            if (ile->isSemanticForm() && ile->getSyntacticForm()) return true;
+            const RecordDecl* rd = sem->getType()->getAsRecordDecl();
+            if (!rd || rd->isUnion()) return true;
+            unsigned idx = 0;
+            if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
+                idx = cxx_rd->getNumBases();
+            }
+            for (const FieldDecl* fd : rd->fields()) {
+                if (fd->isUnnamedBitField()) continue;
+                if (idx >= sem->getNumInits()) break;
+                const Expr* elem = sem->getInit(idx++);
+                if (!elem || isa<CXXDefaultInitExpr>(elem)) continue;
+                if (!is_trackable_ptr_type(fd->getType())) continue;
+                if (!is_decl_annotated_nonnull(fd, fd->getType())) continue;
+                const SourceRange range = elem->getSourceRange().isValid()
+                                              ? elem->getSourceRange()
+                                              : (ile->getSourceRange().isValid()
+                                                     ? ile->getSourceRange()
+                                                     : sem->getSourceRange());
+                owner.check_nonnull_expr(elem, range, state,
+                                         "initialization of SAFECPP_NONNULL field '" +
+                                             fd->getNameAsString() + "'");
             }
             return true;
         }
@@ -1590,7 +1700,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                              "smart pointer " + act);
                 }
             }
-            // Smart-pointer / nullable_ptr assignment `up = rhs`.
+            // Smart-pointer / nullable_ptr assignment `up = rhs`, or whole-object assignment
+            // `s = rhs` / `*sp = rhs`.
             if (ok == OO_Equal && op->getNumArgs() == 2) {
                 const Expr* lhs = op->getArg(0)->IgnoreParenImpCasts();
                 const Expr* rhs = op->getArg(1);
@@ -1600,6 +1711,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     if (extract_pointer_key_raw(lhs, state, lk)) {
                         set_key_status(state, lk, rhs_st);
                     }
+                } else if (lhs && lhs->getType()->isRecordType()) {
+                    invalidate_assigned_object(lhs);
                 }
             }
             return true;
@@ -1736,25 +1849,35 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
         }
 
-        // 2b. Check constructor member initializers (in declaration order).
+        // 2b. Check constructor member initializers (in declaration order), including in-class
+        // default member initializers.
         if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
             llvm::DenseSet<const Stmt*> empty_cfg;
             for (const CXXCtorInitializer* init : ctor->inits()) {
-                if (!init || !init->isWritten() || !init->getInit()) continue;
+                if (!init || (!init->isWritten() && !init->isInClassMemberInitializer()) ||
+                    !init->getInit())
+                    continue;
+                const Expr* init_expr = init->getInit();
+                SourceRange diag_range = init->getSourceRange();
+                if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(init_expr)) {
+                    init_expr = def_init->getExpr();
+                    if (!init_expr) continue;
+                    diag_range = init_expr->getSourceRange();
+                }
                 StmtFlow init_flow(*this, fn, entry_state, /*diagnose=*/true, empty_cfg,
-                                   init->getInit());
-                init_flow.TraverseStmt(init->getInit());
+                                   init_expr);
+                init_flow.TraverseStmt(const_cast<Expr*>(init_expr));
                 if (const FieldDecl* fd = init->getMember();
                     fd && is_trackable_ptr_type(fd->getType())) {
                     if (is_decl_annotated_nonnull(fd, fd->getType())) {
-                        check_nonnull_expr(init->getInit(), init->getSourceRange(), entry_state,
+                        check_nonnull_expr(init_expr, diag_range, entry_state,
                                            "initialization of SAFECPP_NONNULL field '" +
                                                fd->getNameAsString() + "'");
                     }
                     PointerKey fk;
                     fk.root = nullptr;
                     fk.fields.push_back(fd);
-                    set_key_status(entry_state, fk, classify_expr(init->getInit(), entry_state));
+                    set_key_status(entry_state, fk, classify_expr(init_expr, entry_state));
                 }
             }
         }
@@ -1893,6 +2016,26 @@ public:
             }
         }
         return RecursiveASTVisitor<NullSafetyVisitor>::TraverseIfStmt(stmt);
+    }
+
+    bool VisitFieldDecl(FieldDecl* fd) {
+        if (!fd || !fd->hasInClassInitializer() ||
+            fd->getDeclContext()->isDependentContext() || fd->getType()->isDependentType())
+            return true;
+        Expr* init = fd->getInClassInitializer();
+        if (!init || init->isValueDependent() || init->isTypeDependent()) return true;
+        if (!in_scope(fd->getLocation())) return true;
+        if (!is_trackable_ptr_type(fd->getType()) ||
+            !is_decl_annotated_nonnull(fd, fd->getType()))
+            return true;
+        FlowState empty_state;
+        llvm::DenseSet<const Stmt*> empty_cfg;
+        check_nonnull_expr(init, init->getSourceRange(), empty_state,
+                           "initialization of SAFECPP_NONNULL field '" + fd->getNameAsString() +
+                               "'");
+        StmtFlow flow(*this, nullptr, empty_state, /*diagnose=*/true, empty_cfg, init);
+        flow.TraverseStmt(init);
+        return true;
     }
 
     bool VisitVarDecl(VarDecl* v) {

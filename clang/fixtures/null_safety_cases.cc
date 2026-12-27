@@ -540,3 +540,183 @@ size_t ok_unevaluated_contexts(int* raw) {
     constexpr bool ne = noexcept(*raw);
     return sizeof(*raw) + sizeof(DerefT) + (ne ? 1u : 0u);
 }
+
+// --- 13. Regression tests for pointer advancement, whole-object assignment, and default inits ---
+
+struct Slot {
+    int* p = nullptr;
+    int val = 0;
+};
+
+struct NonTrivialSlot {
+    int* p = nullptr;
+    int val = 0;
+    NonTrivialSlot() = default;
+    explicit NonTrivialSlot(int* ptr) : p(ptr) {}
+    NonTrivialSlot& operator=(const NonTrivialSlot& other) {
+        p = other.p;
+        val = other.val;
+        return *this;
+    }
+};
+
+Slot make_slot(int v);
+
+int bad_inc_invalidates_member(Slot* s) {
+    if (!s || !s->p) return 0;
+    ++s;
+    return *s->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_postinc_invalidates_member(Slot* s) {
+    if (!s || !s->p) return 0;
+    s++;
+    return *s->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_dec_invalidates_member(Slot* s) {
+    if (!s || !s->p) return 0;
+    --s;
+    return *s->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_addassign_invalidates_member(Slot* s) {
+    if (!s || !s->p) return 0;
+    s += 1;
+    return *s->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_subassign_invalidates_member(Slot* s) {
+    if (!s || !s->p) return 0;
+    s -= 1;
+    return *s->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_addassign_self_member_rhs_safe(Slot* s) {
+    if (!s || !s->p) return 0;
+    s += *s->p;
+    return *s->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int ok_addassign_zero_keeps_member(Slot* s) {
+    if (!s || !s->p) return 0;
+    s += 0;
+    return *s->p;
+}
+
+int ok_inc_keeps_pointer_nonnull(Slot* s) {
+    if (!s) return 0;
+    ++s;
+    return s->val;
+}
+
+int bad_whole_object_assign_invalidates_field(Slot s) {
+    if (!s.p) return 0;
+    s = Slot{nullptr};
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_deref_whole_object_assign_invalidates_field(Slot* s) {
+    if (!s || !s->p) return 0;
+    *s = Slot{nullptr};
+    return *s->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_nontrivial_assign_invalidates_field(NonTrivialSlot s) {
+    if (!s.p) return 0;
+    s = NonTrivialSlot{nullptr};
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_whole_object_assign_rhs_evaluated_first(Slot s) {
+    if (!s.p) return 0;
+    s = make_slot(*s.p);
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_unique_deref_assign_invalidates_field(std::unique_ptr<Slot> s) {
+    if (!s || !s.get()->p) return 0;
+    *s = Slot{nullptr};
+    return *s.get()->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_shared_deref_assign_invalidates_field(std::shared_ptr<Slot> s) {
+    if (!s || !s.get()->p) return 0;
+    *s = Slot{nullptr};
+    return *s.get()->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int ok_whole_object_assign_keeps_pointer_nonnull(Slot* s) {
+    if (!s || !s->p) return 0;
+    *s = Slot{nullptr};
+    return s->val;
+}
+
+int g_null_safety_int = 1;
+
+struct BadDefaultInitEmptyCtor {
+    int* p SAFECPP_NONNULL = nullptr;  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p' of pointer expression}}
+    BadDefaultInitEmptyCtor() {}
+    int read() { return *p; }
+};
+
+struct BadDefaultInitMultiCtor {
+    int* p SAFECPP_NONNULL = nullptr;  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p' of pointer expression}}
+    BadDefaultInitMultiCtor() {}
+    explicit BadDefaultInitMultiCtor(int) {}
+};
+
+struct BadDefaultInitAggregate {
+    int* p SAFECPP_NONNULL = nullptr;  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p' of pointer expression}}
+};
+
+struct BadDefaultInitCtorBody {
+    int* p SAFECPP_NONNULL = nullptr;  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p' of pointer expression}}
+    BadDefaultInitCtorBody() {
+        (void)*p;  // expected-warning {{[null] definite null pointer dereference of 'this.p'}}
+    }
+};
+
+struct BadDefaultInitRaw {
+    int* p SAFECPP_NONNULL = get_raw_ptr();  // expected-warning {{[null] initialization of SAFECPP_NONNULL field 'p' of unchecked pointer return value of 'get_raw_ptr'}}
+    BadDefaultInitRaw() {}
+};
+
+struct BadAggregateInit {
+    int* p SAFECPP_NONNULL;
+};
+
+struct AggBase {
+    int tag = 0;
+};
+
+struct BadAggDerived : AggBase {
+    int* p SAFECPP_NONNULL;
+};
+
+void bad_and_ok_aggregate_inits(int* raw) {
+    int x = 1;
+    BadAggregateInit b{nullptr};     // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p' of pointer expression}}
+    BadAggregateInit b2{raw};        // expected-warning {{[null] initialization of SAFECPP_NONNULL field 'p' of unchecked pointer 'raw'}}
+    BadAggregateInit b3{};           // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p' of pointer expression}}
+    BadAggregateInit b4{.p = nullptr};  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p' of pointer expression}}
+    BadAggregateInit ok{&x};
+    BadAggDerived bd{{1}, nullptr};  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p' of pointer expression}}
+    BadAggDerived bd_ok{{1}, &x};
+    (void)b;
+    (void)b2;
+    (void)b3;
+    (void)b4;
+    (void)ok;
+    (void)bd;
+    (void)bd_ok;
+}
+
+struct OkDefaultInit {
+    int* p SAFECPP_NONNULL = &g_null_safety_int;
+    OkDefaultInit() {}
+};
+
+struct OkDefaultInitAggregate {
+    int* p SAFECPP_NONNULL = &g_null_safety_int;
+};

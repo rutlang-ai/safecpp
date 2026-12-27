@@ -3241,3 +3241,131 @@ void ok_overaligned_placement_new_nonnull(int& x) {
     delete p;
 }
 #endif
+
+// -----------------------------------------------------------------------------
+// 33. Smart-pointer overloaded operator-> / operator* proofs & aliasing
+// -----------------------------------------------------------------------------
+
+struct SmartArrowSlot {
+    int value = 0;
+    int* p = nullptr;
+    mutable int* mp = nullptr;
+    void clear() { p = nullptr; }
+    void const_method() const { mp = nullptr; }
+};
+
+int ok_unique_arrow_value(std::unique_ptr<SmartArrowSlot> s) {
+    if (!s) return 0;
+    return s->value;
+}
+
+int ok_shared_arrow_value(std::shared_ptr<SmartArrowSlot> s) {
+    if (!s) return 0;
+    return s->value;
+}
+
+int ok_unique_arrow_ptr_field(std::unique_ptr<SmartArrowSlot> s) {
+    if (!s || !s->p) return 0;
+    return *s->p;
+}
+
+int ok_shared_arrow_ptr_field(std::shared_ptr<SmartArrowSlot> s) {
+    if (!s || !s->p) return 0;
+    return *s->p;
+}
+
+int ok_unique_star_member_ptr_field(std::unique_ptr<SmartArrowSlot> s) {
+    if (!s || !(*s).p) return 0;
+    return *(*s).p;
+}
+
+int ok_unique_star_ptr_to_ptr(std::unique_ptr<int*> s) {
+    if (!s || !*s) return 0;
+    return **s;
+}
+
+int ok_unique_arrow_const_preserves_nonmutable(std::unique_ptr<SmartArrowSlot> s) {
+    if (!s || !s->p) return 0;
+    s->const_method();
+    return *s->p;
+}
+
+int bad_unique_arrow_const_invalidates_mutable(std::unique_ptr<SmartArrowSlot> s) {
+    if (!s || !s->mp) return 0;
+    s->const_method();
+    return *s->mp;  // expected-warning {{[null] dereference of pointer 's.mp' that may be null on at least one path}}
+}
+
+int ok_non_null_wrapper_arrow(safecpp::non_null<SmartArrowSlot*> s) {
+    if (!s->p) return 0;
+    return *s->p + s->value;
+}
+
+int ok_make_unique_arrow() {
+    auto s = std::make_unique<SmartArrowSlot>();
+    return s->value;
+}
+
+int bad_unique_arrow_unguarded(std::unique_ptr<SmartArrowSlot> s) {
+    return s->value;  // expected-warning {{[null] smart pointer member access of unchecked pointer 's'}}
+}
+
+int bad_shared_arrow_unguarded(std::shared_ptr<SmartArrowSlot> s) {
+    return s->value;  // expected-warning {{[null] smart pointer member access of unchecked pointer 's'}}
+}
+
+int bad_unique_arrow_definite_null() {
+    std::unique_ptr<SmartArrowSlot> s = nullptr;
+    return s->value;  // expected-warning {{[null] definite null pointer smart pointer member access of 's'}}
+}
+
+int bad_unique_arrow_field_assigned_null(std::unique_ptr<SmartArrowSlot> s) {
+    if (!s || !s->p) return 0;
+    s->p = nullptr;
+    return *s->p;  // expected-warning {{[null] definite null pointer dereference of 's.p'}}
+}
+
+int bad_unique_arrow_after_reset(std::unique_ptr<SmartArrowSlot> s) {
+    if (!s || !s->p) return 0;
+    s.reset();
+    return *s->p;  // expected-warning {{[null] definite null pointer smart pointer member access of 's'}} expected-warning {{[null] dereference of unchecked pointer 's.p'}}
+}
+
+int bad_unique_arrow_after_nonconst_method(std::unique_ptr<SmartArrowSlot> s) {
+    if (!s || !s->p) return 0;
+    s->clear();
+    return *s->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+void bad_shared_arrow_param_alias(std::shared_ptr<SmartArrowSlot> a,
+                                  std::shared_ptr<SmartArrowSlot> b) {
+    if (!a || !a->p || !b) return;
+    b->p = nullptr;
+    (void)*a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+void bad_shared_arrow_copied_alias(std::shared_ptr<SmartArrowSlot> a) {
+    if (!a || !a->p) return;
+    std::shared_ptr<SmartArrowSlot> b = a;
+    b->p = nullptr;
+    (void)*a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+void bad_unique_arrow_raw_param_alias(std::unique_ptr<SmartArrowSlot> s, SmartArrowSlot* raw) {
+    if (!s || !s->p || !raw) return;
+    raw->p = nullptr;
+    (void)*s->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+void bad_shared_arrow_invalidated_by_opaque_call(std::shared_ptr<SmartArrowSlot> s) {
+    if (!s || !s->p) return;
+    clear_saved();
+    (void)*s->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+void bad_unique_arrow_get_alias(std::unique_ptr<SmartArrowSlot> s) {
+    if (!s || !s->p) return;
+    SmartArrowSlot* raw = s.get();
+    raw->p = nullptr;
+    (void)*s->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}

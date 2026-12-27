@@ -522,6 +522,28 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 }
             }
         }
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
+            op && op->getNumArgs() == 1 &&
+            (op->getOperator() == OO_Arrow || op->getOperator() == OO_Star)) {
+            const Expr* recv = op->getArg(0)->IgnoreParenImpCasts();
+            if (recv &&
+                (is_smart_ptr_type(recv->getType()) || is_non_null_wrapper_type(recv->getType()))) {
+                if (op->getOperator() == OO_Arrow) {
+                    return extract_pointer_key_raw(recv, state, out);
+                }
+                if (op->getType()->isRecordType()) {
+                    return extract_pointer_key_raw(recv, state, out);
+                }
+                if (is_trackable_ptr_type(op->getType())) {
+                    PointerKey sub_key;
+                    if (!extract_pointer_key_raw(recv, state, sub_key)) return false;
+                    if (sub_key.fields.size() >= 4) return false;
+                    sub_key.fields.push_back(nullptr);
+                    out = std::move(sub_key);
+                    return true;
+                }
+            }
+        }
         if (const auto* dre = dyn_cast<DeclRefExpr>(expr)) {
             const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
             if (!is_trackable_var_decl(vd)) return false;
@@ -1035,14 +1057,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         if (!state.unknown_obj_ptrs.empty()) {
             auto rec_type_of_key = [&](const PointerKey& k) -> const CXXRecordDecl* {
                 if (!k.root && k.fields.empty()) return current_this_rec;
-                QualType t = !k.fields.empty() && k.fields.back()
-                                 ? k.fields.back()->getType()
-                                 : (k.root ? k.root->getType() : QualType{});
+                if (!k.fields.empty() && !k.fields.back()) return nullptr;
+                QualType t = !k.fields.empty() ? k.fields.back()->getType()
+                                               : (k.root ? k.root->getType() : QualType{});
                 if (t.isNull()) return nullptr;
                 t = t.getNonReferenceType();
                 if (t.isNull()) return nullptr;
-                if (t->isPointerType()) t = t->getPointeeType();
-                if (t.isNull()) return nullptr;
+                const QualType pt = extract_pointee_type(t);
+                if (!pt.isNull()) t = pt;
                 return t->getAsCXXRecordDecl();
             };
             auto recs_compat = [](const CXXRecordDecl* a, const CXXRecordDecl* b) {
@@ -1784,6 +1806,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 ck == CK_AnyPointerToBlockPointerCast || ck == CK_NoOp || ck == CK_LValueToRValue) {
                 return classify_expr(imp->getSubExpr(), state, origin_out, pre_move_status);
             }
+            if (ck == CK_ConstructorConversion &&
+                (is_smart_ptr_type(imp->getType()) || is_nullable_ptr_type(imp->getType()))) {
+                return classify_expr(imp->getSubExpr(), state, origin_out, pre_move_status);
+            }
         }
         if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr)) {
             if (cast->getType()->isPointerType()) {
@@ -1935,6 +1961,29 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         else if (origin_out)
                             *origin_out = key.describe();
                         return NullStatus::MayBeNull;
+                    }
+                }
+            }
+            if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
+                op && op->getNumArgs() == 1 &&
+                (op->getOperator() == OO_Arrow || op->getOperator() == OO_Star)) {
+                const Expr* recv = op->getArg(0)->IgnoreParenImpCasts();
+                if (recv && is_non_null_wrapper_type(recv->getType())) {
+                    return NullStatus::ProvenNonNull;
+                }
+                if (recv && is_smart_ptr_type(recv->getType())) {
+                    if (op->getOperator() == OO_Arrow) {
+                        return classify_expr(recv, state, origin_out, pre_move_status);
+                    }
+                    PointerKey key;
+                    if (is_trackable_ptr_type(op->getType()) &&
+                        extract_pointer_key_raw(op, state, key)) {
+                        if (state.proven_nonnull.count(key) != 0) return NullStatus::ProvenNonNull;
+                        if (state.proven_null.count(key) != 0) return NullStatus::ProvenNull;
+                        if (state.may_be_null.count(key) != 0) {
+                            if (origin_out) *origin_out = key.describe();
+                            return NullStatus::MayBeNull;
+                        }
                     }
                 }
             }
@@ -2350,7 +2399,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                            QualType ptr_ty,
                                            const Expr* rhs,
                                            bool is_reassign) {
-            if (!ptr_ty->isPointerType() || !ptr_ty->getPointeeType()->isRecordType()) return;
+            const QualType pt = extract_pointee_type(ptr_ty);
+            if (pt.isNull() || !pt->isRecordType()) return;
             if (is_reassign) {
                 state.obj_ptr_aliases.erase(ptr_key);
                 state.unknown_obj_ptrs.erase(ptr_key);
@@ -2361,6 +2411,24 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 return;
             }
             const Expr* rstrip = strip_trivial_wrappers(rhs);
+            while (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(rstrip)) {
+                if (!is_smart_ptr_type(ctor->getType()) &&
+                    !is_non_null_wrapper_type(ctor->getType())) {
+                    break;
+                }
+                if (ctor->getNumArgs() == 0) {
+                    state.unknown_obj_ptrs.erase(ptr_key);
+                    return;
+                }
+                const Expr* next_arg = is_shared_ptr_aliasing_ctor(owner.context, ctor)
+                                           ? ctor->getArg(1)
+                                           : ctor->getArg(0);
+                if (isa<CXXDefaultArgExpr>(next_arg)) {
+                    state.unknown_obj_ptrs.erase(ptr_key);
+                    return;
+                }
+                rstrip = unwrap_rvalue_ref_expr(next_arg);
+            }
             if (!rstrip) {
                 state.unknown_obj_ptrs.insert(ptr_key);
                 return;
@@ -2405,23 +2473,26 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 }
                 return;
             }
-            if (rstrip && rstrip->getType()->isPointerType() &&
-                rstrip->getType()->getPointeeType()->isRecordType()) {
-                PointerKey rhs_key;
-                if (extract_pointer_key_raw(rstrip, state, rhs_key)) {
-                    auto it = state.obj_ptr_aliases.find(rhs_key);
-                    if (it != state.obj_ptr_aliases.end()) {
-                        state.obj_ptr_aliases[ptr_key].insert(it->second.begin(), it->second.end());
-                    } else if (!(rhs_key == ptr_key)) {
-                        state.obj_ptr_aliases[ptr_key].insert(rhs_key);
+            if (rstrip) {
+                const QualType rpt = extract_pointee_type(rstrip->getType());
+                if (!rpt.isNull() && rpt->isRecordType()) {
+                    PointerKey rhs_key;
+                    if (extract_pointer_key_raw(rstrip, state, rhs_key)) {
+                        auto it = state.obj_ptr_aliases.find(rhs_key);
+                        if (it != state.obj_ptr_aliases.end()) {
+                            state.obj_ptr_aliases[ptr_key].insert(it->second.begin(),
+                                                                  it->second.end());
+                        } else if (!(rhs_key == ptr_key)) {
+                            state.obj_ptr_aliases[ptr_key].insert(rhs_key);
+                        }
+                        if (state.unknown_obj_ptrs.count(rhs_key) != 0 ||
+                            it == state.obj_ptr_aliases.end()) {
+                            state.unknown_obj_ptrs.insert(ptr_key);
+                        } else {
+                            state.unknown_obj_ptrs.erase(ptr_key);
+                        }
+                        return;
                     }
-                    if (state.unknown_obj_ptrs.count(rhs_key) != 0 ||
-                        it == state.obj_ptr_aliases.end()) {
-                        state.unknown_obj_ptrs.insert(ptr_key);
-                    } else {
-                        state.unknown_obj_ptrs.erase(ptr_key);
-                    }
-                    return;
                 }
             }
             state.unknown_obj_ptrs.insert(ptr_key);
@@ -2436,8 +2507,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         static bool is_record_ptr_key(const PointerKey& k) {
             const QualType raw = leaf_type_of_key(k);
             if (raw.isNull()) return false;
-            const QualType ety = raw.getNonReferenceType();
-            return !ety.isNull() && ety->isPointerType() && ety->getPointeeType()->isRecordType();
+            const QualType pt = extract_pointee_type(raw);
+            return !pt.isNull() && pt->isRecordType();
         }
 
         static const Expr* unwrap_record_init_expr(const Expr* expr) {
@@ -3975,6 +4046,13 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             if (!me) return true;
             if (me->isArrow() && diagnose) {
                 const Expr* base = me->getBase();
+                // VisitCXXOperatorCallExpr already diagnoses smart-pointer operator->().
+                if (const auto* op =
+                        dyn_cast_or_null<CXXOperatorCallExpr>(strip_trivial_wrappers(base));
+                    op && op->getOperator() == OO_Arrow && op->getNumArgs() == 1 &&
+                    is_smart_ptr_type(op->getArg(0)->IgnoreParenImpCasts()->getType())) {
+                    return true;
+                }
                 if (base && base->getType()->isPointerType() &&
                     !isa<CXXThisExpr>(strip_trivial_wrappers(base))) {
                     owner.check_nonnull_expr(base, me->getSourceRange(), state, "member access",
@@ -4385,6 +4463,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     PointerKey lk;
                     if (extract_pointer_key_raw(lhs, state, lk)) {
                         set_key_status(state, lk, rhs_st);
+                        record_obj_ptr_init_or_assign(lk, lhs->getType(), rhs,
+                                                      /*is_reassign=*/true);
                         if (!lk.fields.empty()) {
                             invalidate_key_and_aliases(state, lk, &lk, has_arrow_or_deref(lhs));
                         } else {
@@ -4716,6 +4796,27 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     alias_params.push_back(AliasParam{key, non_ref, non_ref->getAsCXXRecordDecl(),
                                                       /*is_record=*/true,
                                                       non_ref.isConstQualified(), false, false});
+                } else if (is_smart_ptr_type(non_ref) || is_non_null_wrapper_type(non_ref)) {
+                    const QualType pointee = extract_pointee_type(non_ref);
+                    if (!pointee.isNull() && pointee->isRecordType()) {
+                        entry_state.unknown_obj_ptrs.insert(key);
+                        if (is_shared_ptr_type(non_ref)) {
+                            if (!pointee.isConstQualified())
+                                entry_state.escaped_obj_keys.insert(key);
+                            else
+                                entry_state.const_escaped_obj_keys.insert(key);
+                        }
+                        alias_params.push_back(AliasParam{key, pointee,
+                                                          pointee->getAsCXXRecordDecl(),
+                                                          /*is_record=*/true,
+                                                          pointee.isConstQualified(), false,
+                                                          false});
+                    }
+                    if (is_trackable_ptr_type(non_ref)) {
+                        alias_params.push_back(AliasParam{key, non_ref, nullptr, false,
+                                                          non_ref.isConstQualified(),
+                                                          /*is_ptr_ref=*/true, false});
+                    }
                 } else if (is_trackable_ptr_type(non_ref)) {
                     alias_params.push_back(AliasParam{key, non_ref, nullptr, false,
                                                       non_ref.isConstQualified(),
@@ -4734,6 +4835,22 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     entry_state.unknown_ptr_slots.insert(param);
                     alias_params.push_back(AliasParam{key, pointee, nullptr, false, false, false,
                                                       /*is_ptr_to_ptr=*/true});
+                }
+            } else if (is_smart_ptr_type(pt) || is_non_null_wrapper_type(pt)) {
+                const QualType pointee = extract_pointee_type(pt);
+                if (!pointee.isNull() && pointee->isRecordType()) {
+                    PointerKey key;
+                    key.root = param;
+                    entry_state.unknown_obj_ptrs.insert(key);
+                    if (is_shared_ptr_type(pt)) {
+                        if (!pointee.isConstQualified())
+                            entry_state.escaped_obj_keys.insert(key);
+                        else
+                            entry_state.const_escaped_obj_keys.insert(key);
+                    }
+                    alias_params.push_back(AliasParam{key, pointee, pointee->getAsCXXRecordDecl(),
+                                                      /*is_record=*/true,
+                                                      pointee.isConstQualified(), false, false});
                 }
             }
         }

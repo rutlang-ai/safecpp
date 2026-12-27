@@ -848,3 +848,66 @@ int ok_nonrec_dtor() {
     (void)c;
     return 0;
 }
+
+// === Regression tests for round-3 Codex P2 review findings ===
+
+unsigned char bad_postfix_narrow_wrap(unsigned char d) {
+    if (d <= 200) {
+        unsigned n = d;
+        n += 128;
+        return 1 + bad_postfix_narrow_wrap(n++);  // expected-warning {{implicit narrowing/sign conversion of depth expression}}
+    }
+    return 0;
+}
+
+unsigned char ok_postfix_bounded_narrow(unsigned char d) {
+    if (d <= 100) {
+        unsigned n = d;
+        n += 100;
+        return 1 + ok_postfix_bounded_narrow(n++);
+    }
+    return 0;
+}
+
+struct ImplicitBaseRec {
+    ImplicitBaseRec();
+};
+struct ImplicitDerivedRec : ImplicitBaseRec {
+    ImplicitDerivedRec() {}  // expected-warning {{mutually recursive call to 'ImplicitBaseRec' participates in an unbounded cycle with 'ImplicitDerivedRec'}}
+};
+int bad_implicit_base_init_rec() {
+    ImplicitDerivedRec d;  // expected-warning {{mutually recursive call to 'ImplicitDerivedRec' participates in an unbounded cycle with 'bad_implicit_base_init_rec'}}
+    (void)d;
+    return 0;
+}
+ImplicitBaseRec::ImplicitBaseRec() {
+    bad_implicit_base_init_rec();  // expected-warning {{mutually recursive call to 'bad_implicit_base_init_rec' participates in an unbounded cycle with 'ImplicitBaseRec'}}
+}
+
+struct CleanImplicitBase {
+    CleanImplicitBase() {}
+};
+struct CleanImplicitDerived : CleanImplicitBase {
+    CleanImplicitDerived() {}
+};
+int ok_nonrec_implicit_base() {
+    CleanImplicitDerived d;
+    (void)d;
+    return 0;
+}
+
+struct DeadDtorRec {
+    ~DeadDtorRec();
+};
+int ok_unreachable_dtor_rec() {
+    return 0;
+    DeadDtorRec s;
+}
+int ok_unreachable_temp_dtor_rec() {
+    return 0;
+    (void)DeadDtorRec{};
+}
+DeadDtorRec::~DeadDtorRec() {
+    ok_unreachable_dtor_rec();
+    ok_unreachable_temp_dtor_rec();
+}

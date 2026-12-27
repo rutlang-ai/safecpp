@@ -1897,3 +1897,116 @@ int bad_short_circuit_while_mutates_null(int* p) {
     while (p && (p = nullptr, true)) return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
     return 0;
 }
+
+// --- 21. Regression tests for conditional ref/ptr args and by-value pointer captures ---
+
+struct MutCapSlot {
+    mutable int* mp;
+    int* plain;
+};
+
+void clear_obj_ref_arg(AliasSlot&);
+void take_const_mut_cap_ref(const MutCapSlot&);
+void clear_obj_ptr_arg(AliasSlot*);
+void clear_ptr_addr_arg(int**);
+
+int bad_cond_obj_ref_arg(AliasSlot s, AliasSlot t, bool c) {
+    if (!s.p || !t.p) return 0;
+    clear_obj_ref_arg(c ? s : t);
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_cond_ptr_ref_arg(int* p, int* q, bool c) {
+    if (!p || !q) return 0;
+    clear_ptr_ref(c ? p : q);
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_and_ok_cond_const_ref_arg(MutCapSlot m1, MutCapSlot m2, bool c) {
+    if (!m1.mp || !m1.plain || !m2.mp || !m2.plain) return 0;
+    take_const_mut_cap_ref(c ? m1 : m2);
+    return *m1.plain + *m1.mp;  // expected-warning {{[null] dereference of pointer 'm1.mp' that may be null on at least one path}}
+}
+
+int bad_cond_obj_ptr_addr_arg(AliasSlot s, AliasSlot t, bool c) {
+    if (!s.p || !t.p) return 0;
+    clear_obj_ptr_arg(c ? &s : &t);
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_cond_ptr_addr_arg(int* p, int* q, bool c) {
+    if (!p || !q) return 0;
+    clear_ptr_addr_arg(c ? &p : &q);
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_by_value_ptr_capture_invalidates_obj_keeps_ptr(AliasSlot s) {
+    AliasSlot* ptr = &s;
+    auto clear = [ptr] {
+        if (ptr) ptr->p = nullptr;
+    };
+    if (!ptr || !s.p) return 0;
+    clear();
+    (void)*ptr;
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_by_value_ptr_capture_after_rebind_still_invalidates_obj(AliasSlot s) {
+    AliasSlot* ptr = &s;
+    auto clear = [ptr] {
+        if (ptr) ptr->p = nullptr;
+    };
+    ptr = nullptr;
+    if (!s.p) return 0;
+    clear();
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_iife_default_copy_ptr_capture(AliasSlot s) {
+    AliasSlot* ptr = &s;
+    if (!s.p) return 0;
+    [=] {
+        if (ptr) ptr->p = nullptr;
+    }();
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_and_ok_by_value_const_ptr_capture(MutCapSlot m) {
+    const MutCapSlot* cptr = &m;
+    auto fn = [cptr] {
+        if (cptr) cptr->mp = nullptr;
+    };
+    if (!cptr || !cptr->plain || !m.mp || !m.plain) return 0;
+    fn();
+    (void)*cptr;
+    (void)*cptr->plain;
+    return *m.plain + *m.mp;  // expected-warning {{[null] dereference of pointer 'm.mp' that may be null on at least one path}}
+}
+
+int bad_by_value_ptr_to_ptr_capture_keeps_pp(int* p) {
+    int** pp = &p;
+    auto fn = [pp] {
+        if (pp) *pp = nullptr;
+    };
+    if (!pp || !p) return 0;
+    fn();
+    (void)*pp;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_escaping_by_value_ptr_capture(AliasSlot s) {
+    AliasSlot* ptr = &s;
+    if (!s.p) return 0;
+    run_cb([ptr] {
+        if (ptr) ptr->p = nullptr;
+    });
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int ok_by_value_scalar_ptr_capture_preserves_ptr() {
+    int x = 1;
+    int* p = &x;
+    auto fn = [p] { (void)p; };
+    fn();
+    return *p;
+}

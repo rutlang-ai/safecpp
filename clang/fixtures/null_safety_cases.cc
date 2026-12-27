@@ -2256,3 +2256,131 @@ void bad_real_libc_still_warns() {
     (void)std::memcpy(nullptr, nullptr, 0);  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'memcpy' of pointer expression}} expected-warning {{[null] definite null pointer argument 2 to non-null parameter of 'memcpy' of pointer expression}}
     (void)std::snprintf(nullptr, 8, "%s", "hi");  // expected-warning {{[null] definite null pointer argument 1 to C function 'snprintf' of pointer expression}}
 }
+
+// --- 25. Regression tests for reference members and closure aliases ---
+
+struct PtrRefMember {
+    int*& slot;
+};
+
+struct UniqueRefMember {
+    std::unique_ptr<int>& slot;
+};
+
+struct ObjRefMember {
+    AliasSlot& s;
+};
+
+int bad_ref_member_write_invalidates_target() {
+    int x = 1;
+    int* p = &x;
+    PtrRefMember r{p};
+    r.slot = nullptr;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_target_write_invalidates_ref_member() {
+    int x = 1;
+    int* p = &x;
+    PtrRefMember r{p};
+    if (!r.slot) return 0;
+    p = nullptr;
+    return *r.slot;  // expected-warning {{[null] dereference of pointer 'r.slot' that may be null on at least one path}}
+}
+
+int bad_unique_ref_member_reset_invalidates_target() {
+    auto up = std::make_unique<int>(1);
+    UniqueRefMember r{up};
+    r.slot.reset();
+    return *up;  // expected-warning {{[null] smart pointer dereference of pointer 'up' that may be null on at least one path}}
+}
+
+int bad_obj_ref_member_field_write_invalidates_target(AliasSlot s) {
+    ObjRefMember r{s};
+    if (!s.p) return 0;
+    r.s.p = nullptr;
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_obj_ref_member_whole_assign_invalidates_target(AliasSlot s) {
+    ObjRefMember r{s};
+    if (!s.p) return 0;
+    r.s = AliasSlot{nullptr};
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int ok_ref_member_write_preserves_unescaped_ptr() {
+    int x = 1;
+    int* p = &x;
+    int* unescaped = &x;
+    PtrRefMember r{p};
+    r.slot = nullptr;
+    return *unescaped;
+}
+
+int bad_closure_lvalue_ref_alias_call() {
+    int x = 1;
+    int* p = &x;
+    auto clear = [&] { p = nullptr; };
+    auto& invoke = clear;
+    invoke();
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_closure_rvalue_ref_alias_call() {
+    int x = 1;
+    int* p = &x;
+    auto clear = [&] { p = nullptr; };
+    auto&& invoke = std::move(clear);
+    invoke();
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_closure_ptr_deref_call() {
+    int x = 1;
+    int* p = &x;
+    auto clear = [&] { p = nullptr; };
+    auto* cp = &clear;
+    (*cp)();
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_closure_ref_alias_escapes_to_call() {
+    int x = 1;
+    int* p = &x;
+    auto clear = [&] { p = nullptr; };
+    auto& invoke = clear;
+    run_cb(invoke);
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_closure_copy_call() {
+    int x = 1;
+    int* p = &x;
+    auto clear = [&] { p = nullptr; };
+    auto copy = clear;
+    copy();
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_cond_closure_ref_by_ref_call(bool cond) {
+    int x = 1;
+    int* p = &x;
+    auto c1 = [&] { p = nullptr; };
+    auto c2 = c1;
+    auto& inv = cond ? c1 : c2;
+    inv();
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_cond_closure_ref_by_value_ptr_call(AliasSlot s, bool cond) {
+    AliasSlot* ptr = &s;
+    auto c1 = [ptr] {
+        if (ptr) ptr->p = nullptr;
+    };
+    auto c2 = c1;
+    if (!s.p) return 0;
+    auto& inv = cond ? c1 : c2;
+    inv();
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}

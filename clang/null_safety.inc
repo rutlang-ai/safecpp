@@ -904,11 +904,22 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 if (append_fields(tgt, suffix, mapped)) canonical_targets.insert(mapped);
             }
         }
-        if ((allow_escaped_fallback && !matched_known_alias) || matched_unknown_ptr) {
+        size_t esc_suffix_start = 0;
+        bool has_ref_member = false;
+        for (size_t i = 0; i < key.fields.size(); ++i) {
+            if (key.fields[i] && key.fields[i]->getType()->isReferenceType()) {
+                has_ref_member = true;
+                esc_suffix_start = i + 1;
+            }
+        }
+        if ((allow_escaped_fallback && !matched_known_alias) || matched_unknown_ptr ||
+            has_ref_member) {
+            llvm::SmallVector<const FieldDecl*, 4> esc_suffix(
+                key.fields.begin() + esc_suffix_start, key.fields.end());
             for (const PointerKey& esc : state.escaped_obj_keys) {
                 if (include_escaped_suffix) {
                     PointerKey mapped;
-                    if (append_fields(esc, key.fields, mapped)) canonical_targets.insert(mapped);
+                    if (append_fields(esc, esc_suffix, mapped)) canonical_targets.insert(mapped);
                 } else {
                     canonical_targets.insert(esc);
                 }
@@ -927,7 +938,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 gk.root = gr;
                 if (include_escaped_suffix) {
                     PointerKey mapped;
-                    if (append_fields(gk, key.fields, mapped)) canonical_targets.insert(mapped);
+                    if (append_fields(gk, esc_suffix, mapped)) canonical_targets.insert(mapped);
                 } else {
                     canonical_targets.insert(gk);
                 }
@@ -1108,10 +1119,29 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         return false;
     }
 
+    static bool has_ref_member_in_key(const PointerKey& key) {
+        for (const FieldDecl* fd : key.fields) {
+            if (fd && fd->getType()->isReferenceType()) return true;
+        }
+        return false;
+    }
+
+    static bool is_leaf_ref_member(const PointerKey& key) {
+        return !key.fields.empty() && key.fields.back() &&
+               key.fields.back()->getType()->isReferenceType();
+    }
+
     static void invalidate_ref_peers(FlowState& state,
                                      const PointerKey& written,
                                      const PointerKey* skip_key) {
-        if (state.multi_ref_aliases.empty() && state.unknown_ref_vars.empty()) return;
+        const bool is_escaped = state.escaped_keys.count(written) != 0;
+        const bool is_mut_global =
+            written.root && written.root->hasGlobalStorage() &&
+            !written.root->getType().isConstQualified() && !is_std_stream_global(written.root);
+        if (state.multi_ref_aliases.empty() && state.unknown_ref_vars.empty() && !is_escaped &&
+            !is_mut_global) {
+            return;
+        }
         std::set<PointerKey> to_invalidate;
         std::set<PointerKey> seeds;
         seeds.insert(written);
@@ -1147,6 +1177,16 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     to_invalidate.insert(PointerKey{rv, {}});
                 }
             }
+            if (state.escaped_keys.count(seed) != 0 ||
+                (seed.root && seed.root->hasGlobalStorage() &&
+                 !seed.root->getType().isConstQualified() && !is_std_stream_global(seed.root))) {
+                for (const auto& k : state.proven_nonnull) {
+                    if (has_ref_member_in_key(k)) to_invalidate.insert(k);
+                }
+                for (const auto& k : state.proven_null) {
+                    if (has_ref_member_in_key(k)) to_invalidate.insert(k);
+                }
+            }
         }
         for (const auto& k : to_invalidate) {
             if (skip_key && k == *skip_key) continue;
@@ -1169,6 +1209,16 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                            const PointerKey& key,
                                            const PointerKey* skip_key,
                                            bool allow_escaped_fallback) {
+        if (has_ref_member_in_key(key)) allow_escaped_fallback = true;
+        if (is_leaf_ref_member(key)) {
+            const std::set<PointerKey> esc_keys = state.escaped_keys;
+            for (const PointerKey& ek : esc_keys) {
+                if (skip_key && ek == *skip_key) continue;
+                invalidate_overlapping_union_members(state, ek);
+                invalidate_key_and_descendants(state, ek, true);
+            }
+            invalidate_mutable_globals(state);
+        }
         if (state.obj_ptr_aliases.empty() && state.unknown_obj_ptrs.empty() &&
             (!allow_escaped_fallback || state.escaped_obj_keys.empty())) {
             invalidate_overlapping_union_members(state, key);
@@ -1194,6 +1244,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                                    const PointerKey& obj_key,
                                                    bool allow_escaped_fallback,
                                                    bool mutable_only) {
+        if (has_ref_member_in_key(obj_key)) allow_escaped_fallback = true;
         auto apply = [&](const PointerKey& k) {
             if (mutable_only)
                 invalidate_mutable_descendants(state, k);
@@ -2233,18 +2284,11 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 }
             }
 
-            // Calling a closure variable or immediately invoked lambda invalidates all pointer /
-            // record / `this` keys captured by reference.
+            // Calling a closure variable (or ref/ptr/conditional alias) or immediately invoked
+            // lambda invalidates captured pointer / record / `this` keys.
             if (const auto* opcall = dyn_cast<CXXOperatorCallExpr>(call);
                 opcall && opcall->getOperator() == OO_Call && opcall->getNumArgs() >= 1) {
-                const Expr* callee_obj = strip_trivial_wrappers(opcall->getArg(0));
-                if (const LambdaExpr* lam = unwrap_lambda_expr(callee_obj)) {
-                    invalidate_lambda_captures(lam, /*also_escape=*/false);
-                } else if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(callee_obj)) {
-                    if (const auto* lvar = dyn_cast<VarDecl>(dre->getDecl())) {
-                        invalidate_named_lambda_captures(lvar, /*also_escape=*/false);
-                    }
-                }
+                invalidate_closure_expr_captures(opcall->getArg(0), /*also_escape=*/false);
             }
 
             // Non-static member operator calls (e.g. operator(), operator[], operator+) also
@@ -2500,6 +2544,70 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
         }
 
+        void collect_closure_vars(const Expr* e, std::set<const VarDecl*>& out) const {
+            e = unwrap_rvalue_ref_expr(e);
+            if (!e) return;
+            std::set<PointerKey> targets;
+            bool has_unknown = false;
+            collect_ref_target_keys(e, state, targets, has_unknown);
+            for (const PointerKey& k : targets) {
+                if (k.root && k.fields.empty()) out.insert(k.root);
+                if (auto oit = state.obj_ptr_aliases.find(k); oit != state.obj_ptr_aliases.end()) {
+                    for (const PointerKey& at : oit->second) {
+                        if (at.root && at.fields.empty()) out.insert(at.root);
+                    }
+                }
+            }
+        }
+
+        void copy_lambda_captures_from_expr(const VarDecl* dst, const Expr* init) {
+            if (!dst || !init || !dst->getType()->isRecordType()) return;
+            const Expr* src = unwrap_rvalue_ref_expr(init);
+            if (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(src);
+                ctor && ctor->getNumArgs() == 1) {
+                src = unwrap_rvalue_ref_expr(ctor->getArg(0));
+            }
+            if (!src || unwrap_lambda_expr(src)) return;
+            std::set<const VarDecl*> src_vars;
+            collect_closure_vars(src, src_vars);
+            for (const VarDecl* sv : src_vars) {
+                if (sv == dst) continue;
+                if (auto rit = state.lambda_ref_captures.find(sv);
+                    rit != state.lambda_ref_captures.end()) {
+                    const std::set<PointerKey> caps = rit->second;
+                    state.lambda_ref_captures[dst].insert(caps.begin(), caps.end());
+                }
+                if (auto pit = state.lambda_ptr_captures.find(sv);
+                    pit != state.lambda_ptr_captures.end()) {
+                    const FlowState::PtrCaptureSnapshot snap = pit->second;
+                    auto& dst_snap = state.lambda_ptr_captures[dst];
+                    dst_snap.mut_obj_targets.insert(snap.mut_obj_targets.begin(),
+                                                    snap.mut_obj_targets.end());
+                    dst_snap.const_obj_targets.insert(snap.const_obj_targets.begin(),
+                                                      snap.const_obj_targets.end());
+                    dst_snap.ptr_slot_targets.insert(snap.ptr_slot_targets.begin(),
+                                                     snap.ptr_slot_targets.end());
+                    dst_snap.unknown_mut_obj |= snap.unknown_mut_obj;
+                    dst_snap.unknown_const_obj |= snap.unknown_const_obj;
+                    dst_snap.unknown_ptr_slot |= snap.unknown_ptr_slot;
+                }
+            }
+        }
+
+        void invalidate_closure_expr_captures(const Expr* e, bool also_escape) {
+            e = unwrap_rvalue_ref_expr(e);
+            if (!e) return;
+            if (const LambdaExpr* lam = unwrap_lambda_expr(e)) {
+                invalidate_lambda_captures(lam, also_escape);
+                return;
+            }
+            std::set<const VarDecl*> closure_vars;
+            collect_closure_vars(e, closure_vars);
+            for (const VarDecl* cvd : closure_vars) {
+                invalidate_named_lambda_captures(cvd, also_escape);
+            }
+        }
+
         void invalidate_named_lambda_captures(const VarDecl* lvar, bool also_escape) {
             if (auto it = state.lambda_ref_captures.find(lvar);
                 it != state.lambda_ref_captures.end()) {
@@ -2671,14 +2779,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             for (unsigned i = arg_offset; i < num_args; ++i) {
                 const Expr* arg = args[i];
                 if (!arg) continue;
-                const Expr* arg_unwrapped = unwrap_rvalue_ref_expr(arg);
-                if (const LambdaExpr* lam = unwrap_lambda_expr(arg_unwrapped)) {
-                    invalidate_lambda_captures(lam, /*also_escape=*/true);
-                } else if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(arg_unwrapped)) {
-                    if (const auto* lvar = dyn_cast<VarDecl>(dre->getDecl())) {
-                        invalidate_named_lambda_captures(lvar, /*also_escape=*/true);
-                    }
-                }
+                invalidate_closure_expr_captures(arg, /*also_escape=*/true);
                 const unsigned param_idx = i - arg_offset;
                 QualType param_ty;
                 if (callee && param_idx < callee->getNumParams())
@@ -3050,6 +3151,8 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         if (!ptr_snap.empty()) {
                             state.lambda_ptr_captures[vd] = std::move(ptr_snap);
                         }
+                    } else if (!vd->getType()->isReferenceType()) {
+                        copy_lambda_captures_from_expr(vd, init);
                     }
                 }
 
@@ -3417,8 +3520,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     invalidate_assigned_object(lhs);
                 } else if (isa<MemberExpr>(lhs)) {
                     PointerKey lk;
-                    const bool allow_escaped = has_arrow_or_deref(lhs);
-                    if (extract_pointer_key_raw(lhs, state, lk)) {
+                    const bool found_lk = extract_pointer_key_raw(lhs, state, lk);
+                    const bool allow_escaped =
+                        has_arrow_or_deref(lhs) || (found_lk && has_ref_member_in_key(lk));
+                    if (found_lk) {
                         if (state.obj_ptr_aliases.empty() && state.unknown_obj_ptrs.empty() &&
                             (!allow_escaped || state.escaped_obj_keys.empty())) {
                             invalidate_overlapping_union_members(state, lk);

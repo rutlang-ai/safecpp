@@ -1154,4 +1154,61 @@ void bad_rule_d_preinc_and_offset_volatile_loops() {
     for (unsigned char i = 0; i <= 255; ++i) p5[i] = 0;
 }
 
+// Codex round 7 (PRRT_kwDOWaTJHM7JaK_l): check secret-dependent offsets on arrow member accesses.
+struct LookupEntry {
+    u8 value;
+};
+
+u8 bad_arrow_tainted_offset_read(const LookupEntry* table, u8 secret SAFECPP_SENSITIVE) {
+    const LookupEntry* p = table + secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return p->value;
+}
+
+u8 bad_arrow_inline_tainted_offset_read(const LookupEntry* table, u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return (table + secret)->value;
+}
+
+void good_arrow_sensitive_ptr_read(const LookupEntry* secret_entry_ptr SAFECPP_SENSITIVE) {
+    const LookupEntry* p = secret_entry_ptr;
+    (void)p->value;
+}
+
+// Codex round 7 (PRRT_kwDOWaTJHM7JaK_o): honor SAFECPP_CONSTANT_TIME on overloaded comparison ops.
+struct SAFECPP_SENSITIVE CtComparableKey {
+    u8 bytes[16];
+    SAFECPP_CONSTANT_TIME bool operator==(const CtComparableKey& other) const noexcept {
+        return safecpp::constant_time_equal(bytes, other.bytes);
+    }
+};
+
+struct SAFECPP_SENSITIVE NonCtComparableKey {
+    u8 bytes[16];
+    bool operator==(const NonCtComparableKey& other) const noexcept {
+        return safecpp::constant_time_equal(bytes, other.bytes);
+    }
+};
+
+int good_ct_overloaded_eq(const CtComparableKey& a, const CtComparableKey& b) {
+    if (a == b) return 1;
+#if __cplusplus >= 202002L
+    if (a != b) return 3;
+#endif
+    bool eq = (a == b);
+    return eq ? 2 : 0;
+}
+
+SAFECPP_CONSTANT_TIME int good_ct_overloaded_eq_inside_ct(const CtComparableKey& a,
+                                                          const CtComparableKey& b) {
+    if (a == b) return 1;
+    return 0;
+}
+
+int bad_non_ct_overloaded_eq(const NonCtComparableKey& a, const NonCtComparableKey& b) {
+    // expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data}}
+    if (a == b) return 1;
+    return 0;
+}
+
 }  // namespace crypto_cases

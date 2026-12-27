@@ -432,7 +432,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     }
 
     static bool is_ct_verdict_callee(const FunctionDecl* callee) {
-        if (!callee || !callee->getIdentifier()) return false;
+        if (!callee) return false;
+        if (has_annot(callee, "safecpp.constant_time") && callee->getReturnType()->isBooleanType())
+            return true;
+        if (!callee->getIdentifier()) return false;
         const llvm::StringRef name = callee->getName();
         if (is_in_namespace(callee, "safecpp") &&
             (name == "constant_time_equal" || name == "constant_time_is_zero"))
@@ -440,8 +443,6 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!isa<CXXMethodDecl>(callee) &&
             (name == "CRYPTO_memcmp" || name == "sodium_memcmp" || name == "timingsafe_bcmp" ||
              name == "timingsafe_memcmp" || name == "mbedtls_ct_memcmp"))
-            return true;
-        if (has_annot(callee, "safecpp.constant_time") && callee->getReturnType()->isBooleanType())
             return true;
         return false;
     }
@@ -1737,7 +1738,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         }
         if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(peeled);
             op_call && is_comparison_op_call(op_call)) {
-            if (!current_fn_is_ct) return;
+            if (!current_fn_is_ct || is_ct_verdict_callee(op_call->getDirectCallee())) return;
             for (const Expr* arg : op_call->arguments()) {
                 if (expr_is_sensitive(arg, state)) {
                     report(op_call->getSourceRange(),
@@ -1810,6 +1811,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                            "secret-dependent array subscript (cache-timing side-channel)");
                 }
             } else if (is_comparison_op_call(op_call) && !current_fn_is_ct &&
+                       !is_ct_verdict_callee(op_call->getDirectCallee()) &&
                        !range_for_conds.count(op_call)) {
                 bool any_sens = false;
                 for (const Expr* arg : op_call->arguments())
@@ -1884,6 +1886,12 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                    uop && uop->getOpcode() == UO_Deref) {
             if (expr_has_tainted_pointer_offset(uop->getSubExpr(), state)) {
                 report(uop->getSourceRange(),
+                       "secret-dependent pointer offset dereference "
+                       "(cache-timing side-channel)");
+            }
+        } else if (const auto* mem = dyn_cast<MemberExpr>(stmt); mem && mem->isArrow()) {
+            if (expr_has_tainted_pointer_offset(mem->getBase(), state)) {
+                report(mem->getSourceRange(),
                        "secret-dependent pointer offset dereference "
                        "(cache-timing side-channel)");
             }

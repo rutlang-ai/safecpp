@@ -3286,19 +3286,25 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 state.unknown_obj_ptrs.erase(ptr_key);
             }
             if (!rhs) return;
-            if (auto sit = state.pre_arg_targets.find(rhs);
-                sit != state.pre_arg_targets.end() &&
-                (!sit->second.obj_targets.empty() || sit->second.obj_has_unknown)) {
-                state.obj_ptr_aliases[ptr_key].insert(sit->second.obj_targets.begin(),
-                                                      sit->second.obj_targets.end());
-                if (sit->second.obj_has_unknown) state.unknown_obj_ptrs.insert(ptr_key);
-                return;
-            }
+            auto apply_pre_arg = [&](const Expr* e) -> bool {
+                if (!e) return false;
+                auto sit = state.pre_arg_targets.find(e);
+                if (sit != state.pre_arg_targets.end() &&
+                    (!sit->second.obj_targets.empty() || sit->second.obj_has_unknown)) {
+                    state.obj_ptr_aliases[ptr_key].insert(sit->second.obj_targets.begin(),
+                                                          sit->second.obj_targets.end());
+                    if (sit->second.obj_has_unknown) state.unknown_obj_ptrs.insert(ptr_key);
+                    return true;
+                }
+                return false;
+            };
+            if (apply_pre_arg(rhs)) return;
             if (is_null_pointer_literal(owner.context, rhs)) {
                 state.unknown_obj_ptrs.erase(ptr_key);
                 return;
             }
             const Expr* rstrip = strip_trivial_wrappers(rhs);
+            if (apply_pre_arg(rstrip)) return;
             while (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(rstrip)) {
                 if (!is_smart_ptr_type(ctor->getType()) &&
                     !is_non_null_wrapper_type(ctor->getType())) {
@@ -3315,7 +3321,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     state.unknown_obj_ptrs.erase(ptr_key);
                     return;
                 }
+                if (apply_pre_arg(next_arg)) return;
                 rstrip = unwrap_rvalue_ref_expr(next_arg);
+                if (apply_pre_arg(rstrip)) return;
             }
             if (!rstrip) {
                 state.unknown_obj_ptrs.insert(ptr_key);
@@ -6648,7 +6656,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             for (const FieldDecl* fd : rd->fields()) {
                 if (fd->isUnnamedBitField()) continue;
                 if (idx >= num_inits) {
-                    if (is_paren_init && diagnose) {
+                    if (is_paren_init && diagnose && !fd->hasInClassInitializer()) {
                         const QualType fty = fd->getType();
                         if (is_trackable_ptr_type(fty) && is_decl_annotated_nonnull(fd, fty)) {
                             owner.report(origin->getSourceRange(),
@@ -7248,6 +7256,16 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 if (obj && trigger) {
                     recv_triggers[trigger].push_back({ce, obj, is_member_call_arrow(mc)});
                 }
+                if (const CXXMethodDecl* md = mc->getMethodDecl();
+                    obj && md && md->getIdentifier() && md->getName() == "reset" &&
+                    (is_smart_ptr_type(obj->getType()) || is_nullable_ptr_type(obj->getType())) &&
+                    mc->getNumArgs() >= 1) {
+                    const Expr* reset_arg = mc->getArg(0);
+                    if (reset_arg && !isa<CXXDefaultArgExpr>(reset_arg)) {
+                        record_elem(reset_arg);
+                        record_arg_alias(reset_arg);
+                    }
+                }
             } else if (const auto* opcall = dyn_cast<CXXOperatorCallExpr>(ce)) {
                 if (opcall->getOperator() == OO_Equal && opcall->getNumArgs() == 2) {
                     const Expr* rhs = opcall->getArg(1);
@@ -7332,10 +7350,13 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             if (!ce) return true;
             const CXXConstructorDecl* cd = ce->getConstructor();
             if (!cd) return true;
+            const bool is_ptr_wrapper_ctor =
+                is_smart_ptr_type(ce->getType()) || is_nullable_ptr_type(ce->getType()) ||
+                is_non_null_wrapper_type(ce->getType());
             for (unsigned i = 0; i < ce->getNumArgs(); ++i) {
                 const Expr* arg = ce->getArg(i);
                 if (!arg || isa<CXXDefaultArgExpr>(arg)) continue;
-                if (is_function_param_nonnull(cd, i)) {
+                if (is_ptr_wrapper_ctor || is_function_param_nonnull(cd, i)) {
                     record_elem(arg);
                 }
                 if (i >= cd->getNumParams() ||

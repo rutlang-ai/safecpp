@@ -5557,3 +5557,61 @@ struct VirtParamDerivedOk : VirtParamBaseNN {
         return *p;
     }
 };
+
+// -----------------------------------------------------------------------------
+// 52. Smart-pointer constructor and reset source snapshots
+// -----------------------------------------------------------------------------
+
+struct SnapNoDeleteInt {
+    void operator()(int*) const {}
+};
+
+int bad_unique_ctor_null_mutated_by_later_arg(int& x) {
+    int* p = nullptr;
+    std::unique_ptr<int, SnapNoDeleteInt> s{p, (p = &x, SnapNoDeleteInt{})};
+    return *s;  // expected-warning {{[null] definite null pointer smart pointer dereference of 's'}}
+}
+
+int bad_unique_ctor_nonnull_then_mutated_by_later_arg(int& x) {
+    int* p = &x;
+    std::unique_ptr<int, SnapNoDeleteInt> s{p, (p = nullptr, SnapNoDeleteInt{})};
+    return *s + *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+int bad_shared_ctor_null_mutated_by_later_arg(int& x) {
+    int* p = nullptr;
+    std::shared_ptr<int> s{p, (p = &x, SnapNoDeleteInt{})};
+    return *s;  // expected-warning {{[null] definite null pointer smart pointer dereference of 's'}}
+}
+
+int bad_shared_reset_null_mutated_by_later_arg(int& x) {
+    int* p = nullptr;
+    std::shared_ptr<int> sp;
+    sp.reset(p, (p = &x, SnapNoDeleteInt{}));  // expected-warning {{unsequenced modification and access to 'p'}}
+    return *sp;  // expected-warning {{[null] definite null pointer smart pointer dereference of 'sp'}}
+}
+
+int bad_shared_aliasing_ctor_null_mutated_by_later_arg(int& x) {
+    auto owner = std::make_shared<int>(1);
+    int* p = &x;
+    std::shared_ptr<int> s{(p = nullptr, owner), p};
+    return *s;  // expected-warning {{[null] definite null pointer smart pointer dereference of 's'}}
+}
+
+int bad_unique_ctor_obj_alias_mutated_by_later_arg(int& x) {
+    CastSlot s_obj{&x}, t_obj{&x};
+    CastSlot* a = &s_obj;
+    std::unique_ptr<CastSlot, CastNoDelete> sp{a, (a = &t_obj, CastNoDelete{})};
+    if (!sp || !sp->p) return 0;
+    s_obj.p = nullptr;
+    return *sp->p;  // expected-warning {{[null] dereference of pointer 'sp.p' that may be null on at least one path}}
+}
+
+int ok_unique_ctor_obj_alias_mutated_by_later_arg_other(int& x) {
+    CastSlot s_obj{&x}, t_obj{&x};
+    CastSlot* a = &s_obj;
+    std::unique_ptr<CastSlot, CastNoDelete> sp{a, (a = &t_obj, CastNoDelete{})};
+    if (!sp || !sp->p) return 0;
+    t_obj.p = nullptr;
+    return *sp->p;
+}

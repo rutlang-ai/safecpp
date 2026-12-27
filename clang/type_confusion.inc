@@ -2530,30 +2530,73 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     flow.TraverseStmt(const_cast<Expr*>(init));
                 }
                 if (ci->isMemberInitializer() || ci->isIndirectMemberInitializer()) {
-                    const FieldDecl* fd = ci->getMember();
-                    if (fd && record_contains_union(fd->getType().getCanonicalType()->getAsRecordDecl())) {
-                        PathKey fkey;
-                        fkey.root = nullptr;
-                        fkey.fields.push_back(fd->getCanonicalDecl());
-                        if (init) {
-                            seed_union_from_init(entry_state, fkey, fd->getType(), init);
-                        } else {
-                            seed_default_nested_unions(
-                                entry_state, fkey, fd->getType().getCanonicalType()->getAsRecordDecl(),
-                                false);
+                    if (const auto* ifd = ci->getIndirectMember()) {
+                        PathKey cur_key;
+                        cur_key.root = nullptr;
+                        const FieldDecl* last_fd = nullptr;
+                        for (const NamedDecl* nd : ifd->chain()) {
+                            const auto* step_fd = dyn_cast<FieldDecl>(nd);
+                            if (!step_fd) {
+                                last_fd = nullptr;
+                                break;
+                            }
+                            if (step_fd->getParent() && step_fd->getParent()->isUnion()) {
+                                entry_state.set_union(cur_key, UnionState::active(step_fd));
+                            }
+                            cur_key.fields.push_back(step_fd->getCanonicalDecl());
+                            last_fd = step_fd->getCanonicalDecl();
+                        }
+                        if (last_fd &&
+                            record_contains_union(
+                                last_fd->getType().getCanonicalType()->getAsRecordDecl())) {
+                            if (init) {
+                                seed_union_from_init(entry_state, cur_key, last_fd->getType(),
+                                                     init);
+                            } else {
+                                seed_default_nested_unions(
+                                    entry_state, cur_key,
+                                    last_fd->getType().getCanonicalType()->getAsRecordDecl(),
+                                    false);
+                            }
+                        }
+                    } else if (const FieldDecl* fd = ci->getMember()) {
+                        if (fd->getParent() && fd->getParent()->isUnion()) {
+                            entry_state.set_union(PathKey{nullptr, {}}, UnionState::active(fd));
+                        }
+                        if (record_contains_union(
+                                fd->getType().getCanonicalType()->getAsRecordDecl())) {
+                            PathKey fkey;
+                            fkey.root = nullptr;
+                            fkey.fields.push_back(fd->getCanonicalDecl());
+                            if (init) {
+                                seed_union_from_init(entry_state, fkey, fd->getType(), init);
+                            } else {
+                                seed_default_nested_unions(
+                                    entry_state, fkey,
+                                    fd->getType().getCanonicalType()->getAsRecordDecl(), false);
+                            }
                         }
                     }
                 }
             }
             if (parent) {
-                for (const FieldDecl* fd : parent->fields()) {
-                    if (const auto* frd = fd->getType().getCanonicalType()->getAsRecordDecl()) {
-                        if (!record_contains_union(frd)) continue;
-                        PathKey fkey;
-                        fkey.root = nullptr;
-                        fkey.fields.push_back(fd->getCanonicalDecl());
-                        if (entry_state.unions.count(fkey) == 0) {
-                            seed_default_nested_unions(entry_state, fkey, frd, false);
+                if (parent->isUnion()) {
+                    const PathKey self_key{nullptr, {}};
+                    if (entry_state.unions.count(self_key) == 0) {
+                        if (const FieldDecl* df = default_union_active_field(parent, false)) {
+                            entry_state.set_union(self_key, UnionState::active(df));
+                        }
+                    }
+                } else {
+                    for (const FieldDecl* fd : parent->fields()) {
+                        if (const auto* frd = fd->getType().getCanonicalType()->getAsRecordDecl()) {
+                            if (!record_contains_union(frd)) continue;
+                            PathKey fkey;
+                            fkey.root = nullptr;
+                            fkey.fields.push_back(fd->getCanonicalDecl());
+                            if (entry_state.unions.count(fkey) == 0) {
+                                seed_default_nested_unions(entry_state, fkey, frd, false);
+                            }
                         }
                     }
                 }
@@ -2561,8 +2604,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
 
         CFG::BuildOptions opts;
-        opts.AddImplicitDtors = false;
-        opts.AddTemporaryDtors = false;
+        opts.AddImplicitDtors = true;
+        opts.AddTemporaryDtors = true;
         std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, fn->getBody(), &context, opts);
         if (!cfg) {
             report(fn->getLocation(),
@@ -2685,6 +2728,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     if (!s || pre.unevaluated.count(s) != 0) continue;
                     StmtFlow flow(*this, fn, state, /*diagnose=*/false, cfg_stmts, pre, s);
                     flow.TraverseStmt(const_cast<Stmt*>(s));
+                } else if (auto dtor_elem = elem.getAs<CFGImplicitDtor>()) {
+                    const CXXDestructorDecl* dtor = dtor_elem->getDestructorDecl(context);
+                    if (dtor && !dtor->isTrivial()) {
+                        state.invalidate_all_deref_unions();
+                        state.invalidate_all_deref_guards();
+                    }
                 }
             }
             propagate_edges(block, state);
@@ -2710,6 +2759,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     if (!s || pre.unevaluated.count(s) != 0) continue;
                     StmtFlow flow(*this, fn, state, /*diagnose=*/true, cfg_stmts, pre, s);
                     flow.TraverseStmt(const_cast<Stmt*>(s));
+                } else if (auto dtor_elem = elem.getAs<CFGImplicitDtor>()) {
+                    const CXXDestructorDecl* dtor = dtor_elem->getDestructorDecl(context);
+                    if (dtor && !dtor->isTrivial()) {
+                        state.invalidate_all_deref_unions();
+                        state.invalidate_all_deref_guards();
+                    }
                 }
             }
         }

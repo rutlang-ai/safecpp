@@ -1253,6 +1253,59 @@ float bad_nested_union_copy_init_inactive() {
     return y.s.i.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
 }
 
+// Codex P2 regression 16: implicit destructors invalidate externally reachable facts
+struct ScopeMutator {
+    ~ScopeMutator();
+};
+
+static RawPair g_dtor_u;
+
+int bad_implicit_dtor_mutates_global() {
+    {
+        ScopeMutator m;
+        g_dtor_u.a = 1;
+    }
+    return g_dtor_u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_implicit_dtor_mutates_escaped() {
+    RawPair u{};
+    save_global_ptr(&u);
+    {
+        ScopeMutator m;
+        u.a = 1;
+    }
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_implicit_dtor_preserves_unescaped_local() {
+    RawPair u{};
+    {
+        ScopeMutator m;
+        u.a = 1;
+    }
+    return u.a;
+}
+
+// Codex P2 regression 17: union constructor member initializer activates `this` union state
+union CtorInitUnion {
+    int a;
+    float b;
+    CtorInitUnion() : a(1) {
+        int x = a;
+        (void)x;
+    }
+};
+
+union BadCtorInitUnion {
+    int a;
+    float b;
+    BadCtorInitUnion() : a(1) {
+        float y = b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+        (void)y;
+    }
+};
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

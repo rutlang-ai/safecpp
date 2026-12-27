@@ -637,6 +637,29 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     continue;
                 }
             }
+            if (const auto* ec = dyn_cast<ExplicitCastExpr>(cur)) {
+                const QualType dst_w = ec->getTypeAsWritten().getCanonicalType();
+                if (dst_w->isReferenceType()) {
+                    const QualType dst_pt =
+                        dst_w->getPointeeType().getCanonicalType().getUnqualifiedType();
+                    const QualType src_pt =
+                        ec->getSubExpr()->getType().getNonReferenceType().getCanonicalType()
+                            .getUnqualifiedType();
+                    if (dst_pt == src_pt) {
+                        cur = ec->getSubExpr();
+                        continue;
+                    }
+                }
+            }
+            if (const auto* call = dyn_cast<CallExpr>(cur)) {
+                const FunctionDecl* callee = call->getDirectCallee();
+                if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                    (callee->getName() == "move" || callee->getName() == "forward") &&
+                    call->getNumArgs() == 1) {
+                    cur = call->getArg(0);
+                    continue;
+                }
+            }
             if (const auto* ase = dyn_cast<ArraySubscriptExpr>(cur)) {
                 rev.push_back({nullptr, false, true});
                 cur = ase->getBase();
@@ -919,7 +942,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     }
                     return;
                 }
-                if (ce->getNumArgs() == 1) {
+                if (ce->getNumArgs() == 1 && ce->getConstructor()->isCopyOrMoveConstructor() &&
+                    !ce->getConstructor()->isUserProvided()) {
                     const Expr* copy_src = strip_trivial(ce->getArg(0));
                     if (const auto* sc = dyn_cast_or_null<CXXStaticCastExpr>(copy_src);
                         sc && sc->getTypeAsWritten()->isRValueReferenceType()) {

@@ -1177,6 +1177,49 @@ int ok_rvalue_ref_active_union_member() {
     return r;
 }
 
+// Codex P2 regression 13: user-provided union copy/move ctor must not copy source active member
+union UserCopyUnion {
+    int a;
+    float b;
+    UserCopyUnion() = default;
+    UserCopyUnion(const UserCopyUnion&) noexcept : b(2.0f) {}
+};
+
+int bad_user_union_copy_ctor() {
+    UserCopyUnion x;
+    x.a = 1;
+    UserCopyUnion y(x);
+    return y.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_default_union_copy_ctor() {
+    RawPair x;
+    x.a = 1;
+    RawPair y(x);
+    return y.a;
+}
+
+// Codex P2 regression 14: identity-preserving reference casts unwrap to union member reads
+float bad_static_cast_ref_inactive_union_read() {
+    RawPair u{.a = 1};
+    return static_cast<const float&>(u.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+float bad_cstyle_ref_inactive_union_read() {
+    RawPair u{.a = 1};
+    return (const float&)u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+float bad_const_cast_ref_inactive_union_read() {
+    RawPair u{.a = 1};
+    return const_cast<const float&>(u.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int ok_static_cast_ref_active_union_read() {
+    RawPair u{.a = 1};
+    return static_cast<const int&>(u.a);
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

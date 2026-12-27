@@ -1642,6 +1642,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         if (const auto* me = dyn_cast_or_null<MemberExpr>(callee)) {
             return me->isArrow() || has_arrow_or_deref(me->getBase());
         }
+        if (const auto* bo = dyn_cast_or_null<BinaryOperator>(callee)) {
+            if (bo->getOpcode() == BO_PtrMemI) return true;
+            if (bo->getOpcode() == BO_PtrMemD) return has_arrow_or_deref(bo->getLHS());
+        }
         return false;
     }
 
@@ -2696,7 +2700,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 const CXXMethodDecl* md = mc->getMethodDecl();
                 const Expr* obj = mc->getImplicitObjectArgument();
                 if (obj) obj = obj->IgnoreParenImpCasts();
-                if (md && obj) {
+                if (obj) {
                     PointerKey recv_key;
                     const bool is_this = isa<CXXThisExpr>(strip_trivial_wrappers(obj));
                     bool has_recv = false;
@@ -2708,7 +2712,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     }
                     if (has_recv) {
                         // Smart pointer mutations: reset() / release() / swap().
-                        if (is_smart_ptr_type(obj->getType()) && md->getIdentifier()) {
+                        if (md && is_smart_ptr_type(obj->getType()) && md->getIdentifier()) {
                             const llvm::StringRef mname = md->getName();
                             if (mname == "reset") {
                                 const NullStatus new_st =
@@ -2766,7 +2770,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             }
                         }
                         // nullable_ptr::reset().
-                        if (is_nullable_ptr_type(obj->getType()) && md->getIdentifier() &&
+                        if (md && is_nullable_ptr_type(obj->getType()) && md->getIdentifier() &&
                             md->getName() == "reset") {
                             set_key_status(state, recv_key, NullStatus::ProvenNull);
                             if (!recv_key.fields.empty()) {
@@ -2777,9 +2781,15 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             }
                             return;
                         }
+                        bool is_const_method = false;
+                        if (md) {
+                            is_const_method = md->isConst();
+                        } else if (const FunctionProtoType* proto = extract_callee_proto(mc)) {
+                            is_const_method = proto->isConst();
+                        }
                         invalidate_descendants_and_aliases(state, recv_key,
                                                            is_member_call_arrow(mc),
-                                                           /*mutable_only=*/md->isConst());
+                                                           /*mutable_only=*/is_const_method);
                     }
                 }
             }
@@ -4503,6 +4513,51 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             if (!is_known_pure_ctor(cd)) {
                 invalidate_all_escaped(state);
             }
+            return true;
+        }
+
+        bool VisitCXXNewExpr(CXXNewExpr* ne) {
+            if (!ne) return true;
+            const FunctionDecl* op_new = ne->getOperatorNew();
+            const unsigned n_place = ne->getNumPlacementArgs();
+            if (n_place > 0) {
+                const unsigned place_offset = ne->passAlignment() ? 2u : 1u;
+                if (diagnose && op_new) {
+                    for (unsigned i = 0; i < n_place; ++i) {
+                        const unsigned param_idx = i + place_offset;
+                        if (!is_function_param_nonnull(op_new, param_idx)) continue;
+                        check_nonnull_arg(ne->getPlacementArg(i), ne->getSourceRange(), op_new,
+                                          param_idx,
+                                          "placement argument " + std::to_string(i + 1) +
+                                              " to non-null parameter of 'operator new'");
+                    }
+                }
+                llvm::SmallVector<const Expr*, 4> new_args;
+                new_args.reserve(n_place + place_offset);
+                for (unsigned p = 0; p < place_offset; ++p) {
+                    new_args.push_back(nullptr);
+                }
+                for (unsigned i = 0; i < n_place; ++i) {
+                    new_args.push_back(ne->getPlacementArg(i));
+                }
+                invalidate_arg_escapes(op_new, nullptr, new_args.data(),
+                                       static_cast<unsigned>(new_args.size()), /*arg_offset=*/0);
+            }
+            invalidate_all_escaped(state);
+            return true;
+        }
+
+        bool VisitCXXDeleteExpr(CXXDeleteExpr* de) {
+            if (!de) return true;
+            if (const Expr* arg = de->getArgument()) {
+                PointerKey arg_key;
+                if (extract_pointer_key_raw(arg, state, arg_key)) {
+                    invalidate_descendants_and_aliases(state, arg_key,
+                                                       /*allow_escaped_fallback=*/true,
+                                                       /*mutable_only=*/false);
+                }
+            }
+            invalidate_all_escaped(state);
             return true;
         }
 

@@ -3091,3 +3091,153 @@ struct BadCtorInlineCondMutatesCond {
         (void)*q;  // expected-warning {{[null] definite null pointer dereference of 'this.q'}}
     }
 };
+
+// -----------------------------------------------------------------------------
+// 32. Indirect member-function calls (.* / ->*) and operator new / delete
+// -----------------------------------------------------------------------------
+
+struct PtrToMemSlot {
+    int* p;
+    mutable int* mp;
+    void clear() { p = nullptr; }
+    void clear_mut() const { mp = nullptr; }
+};
+
+int bad_ptr_to_member_nonconst_invalidates_receiver(int& x) {
+    PtrToMemSlot s{&x, &x};
+    auto method = &PtrToMemSlot::clear;
+    if (!s.p) return 0;
+    (s.*method)();
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_ptr_to_member_arrow_nonconst_invalidates_receiver(PtrToMemSlot* sp) {
+    auto method = &PtrToMemSlot::clear;
+    if (!sp || !sp->p) return 0;
+    (sp->*method)();
+    return *sp->p;  // expected-warning {{[null] dereference of pointer 'sp.p' that may be null on at least one path}}
+}
+
+int ok_ptr_to_member_const_preserves_nonmutable(int& x) {
+    PtrToMemSlot s{&x, &x};
+    auto const_method = &PtrToMemSlot::clear_mut;
+    if (!s.p) return 0;
+    (s.*const_method)();
+    return *s.p;
+}
+
+int bad_ptr_to_member_const_invalidates_mutable(int& x) {
+    PtrToMemSlot s{&x, &x};
+    auto const_method = &PtrToMemSlot::clear_mut;
+    if (!s.mp) return 0;
+    (s.*const_method)();
+    return *s.mp;  // expected-warning {{[null] dereference of pointer 's.mp' that may be null on at least one path}}
+}
+
+void bad_ptr_to_member_arrow_unchecked_receiver(PtrToMemSlot* sp) {
+    auto const_method = &PtrToMemSlot::clear_mut;
+    (sp->*const_method)();  // expected-warning {{[null] pointer-to-member dereference of unchecked pointer 'sp'}}
+}
+
+int* g_new_del_ptr = nullptr;
+
+struct MutatingNewDelete {
+    static void* operator new(std::size_t n) {
+        g_new_del_ptr = nullptr;
+        clear_saved();
+        return ::operator new(n);
+    }
+    static void operator delete(void* p) noexcept {
+        g_new_del_ptr = nullptr;
+        clear_saved();
+        ::operator delete(p);
+    }
+};
+
+int bad_new_operator_invalidates_global() {
+    if (!g_new_del_ptr) return 0;
+    MutatingNewDelete* s = new MutatingNewDelete;
+    int result = *g_new_del_ptr;  // expected-warning {{[null] dereference of pointer 'g_new_del_ptr' that may be null on at least one path}}
+    delete s;
+    return result;
+}
+
+int bad_new_operator_invalidates_escaped() {
+    int x = 1;
+    int* p = &x;
+    save_ptr(&p);
+    if (!p) return 0;
+    MutatingNewDelete* s = new MutatingNewDelete;
+    int result = *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+    delete s;
+    return result;
+}
+
+int bad_delete_operator_invalidates_global(MutatingNewDelete* s) {
+    if (!g_new_del_ptr) return 0;
+    delete s;
+    return *g_new_del_ptr;  // expected-warning {{[null] dereference of pointer 'g_new_del_ptr' that may be null on at least one path}}
+}
+
+int bad_delete_operator_invalidates_escaped(MutatingNewDelete* s) {
+    int x = 1;
+    int* p = &x;
+    save_ptr(&p);
+    if (!p) return 0;
+    delete s;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int ok_new_preserves_unescaped_local() {
+    int x = 1;
+    int* p = &x;
+    MutatingNewDelete* s = new MutatingNewDelete;
+    delete s;
+    return *p;
+}
+
+void ok_delete_nullptr_allowed() {
+    MutatingNewDelete* s = nullptr;
+    delete s;
+}
+
+#if __cpp_aligned_new
+struct alignas(64) OverAlignedPlacement {
+    int x = 0;
+    static void* operator new(std::size_t n, std::align_val_t al, int* tag SAFECPP_NONNULL) {
+        (void)tag;
+        return ::operator new(n, al);
+    }
+    static void* operator new(std::size_t n, std::align_val_t al, int*& slot, int) {
+        slot = nullptr;
+        return ::operator new(n, al);
+    }
+    static void operator delete(void* p, std::align_val_t al) noexcept { ::operator delete(p, al); }
+    static void operator delete(void* p, std::align_val_t al, int*) noexcept {
+        ::operator delete(p, al);
+    }
+    static void operator delete(void* p, std::align_val_t al, int*&, int) noexcept {
+        ::operator delete(p, al);
+    }
+};
+
+void bad_overaligned_placement_new_nonnull(int* raw) {
+    OverAlignedPlacement* p = new (nullptr) OverAlignedPlacement;  // expected-warning {{[null] definite null pointer placement argument 1 to non-null parameter of 'operator new'}}
+    delete p;
+    OverAlignedPlacement* p2 = new (raw) OverAlignedPlacement;  // expected-warning {{[null] placement argument 1 to non-null parameter of 'operator new' of unchecked pointer 'raw'}}
+    delete p2;
+}
+
+int bad_overaligned_placement_new_mutating_ref(int& x) {
+    int* slot = &x;
+    OverAlignedPlacement* p = new (slot, 0) OverAlignedPlacement;
+    int r = *slot;  // expected-warning {{[null] dereference of pointer 'slot' that may be null on at least one path}}
+    delete p;
+    return r;
+}
+
+void ok_overaligned_placement_new_nonnull(int& x) {
+    OverAlignedPlacement* p = new (&x) OverAlignedPlacement;
+    delete p;
+}
+#endif

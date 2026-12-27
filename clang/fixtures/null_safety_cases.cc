@@ -2197,3 +2197,62 @@ int ok_global_nonnull_before_and_after_call() {
     clear_saved();
     return a + *g_ext_nn;
 }
+
+// --- 24. Regression tests for implicit zero-init of non-null globals and C library matching ---
+
+int* g_zero_nn SAFECPP_NONNULL;  // expected-warning {{[null] definite null pointer implicit zero-initialization of SAFECPP_NONNULL variable 'g_zero_nn'}}
+static int* g_static_zero_nn SAFECPP_NONNULL;  // expected-warning {{[null] definite null pointer implicit zero-initialization of SAFECPP_NONNULL variable 'g_static_zero_nn'}}
+inline int* g_inline_zero_nn SAFECPP_NONNULL;  // expected-warning {{[null] definite null pointer implicit zero-initialization of SAFECPP_NONNULL variable 'g_inline_zero_nn'}}
+thread_local int* g_tl_zero_nn SAFECPP_NONNULL;  // expected-warning {{[null] definite null pointer implicit zero-initialization of SAFECPP_NONNULL variable 'g_tl_zero_nn'}}
+
+struct ZeroNonNullField {
+    int* p SAFECPP_NONNULL;
+};
+ZeroNonNullField g_zero_record_nn;  // expected-warning {{[null] definite null pointer implicit zero-initialization of SAFECPP_NONNULL field 'p' in variable 'g_zero_record_nn'}}
+
+struct StaticZeroMember {
+    static int* sp SAFECPP_NONNULL;
+};
+int* StaticZeroMember::sp SAFECPP_NONNULL;  // expected-warning {{[null] definite null pointer implicit zero-initialization of SAFECPP_NONNULL variable 'sp'}}
+
+struct OkZeroRecordDefault {
+    int* p SAFECPP_NONNULL = &g_null_safety_int;
+};
+OkZeroRecordDefault g_ok_record_default;
+
+int* g_ok_zero_init_nn SAFECPP_NONNULL = &g_null_safety_int;
+
+int bad_local_static_zero_init_nn() {
+    static int* s_nn SAFECPP_NONNULL;  // expected-warning {{[null] definite null pointer implicit zero-initialization of SAFECPP_NONNULL variable 's_nn'}}
+    return *s_nn;                      // expected-warning {{[null] definite null pointer dereference of 's_nn'}}
+}
+
+int bad_local_static_zero_init_record() {
+    static ZeroNonNullField s_rec;  // expected-warning {{[null] definite null pointer implicit zero-initialization of SAFECPP_NONNULL field 'p' in variable 's_rec'}}
+    return *s_rec.p;
+}
+
+namespace app {
+int strlen(const char* p) {
+    return p ? 1 : 0;
+}
+}  // namespace app
+
+int strlen(const char* p, int fallback) {
+    return p ? 1 : fallback;
+}
+
+int fopen(const char* path) {
+    return path ? 1 : 0;
+}
+
+int ok_non_libc_namesakes_do_not_warn() {
+    return app::strlen(nullptr) + strlen(nullptr, 0) + fopen(nullptr);
+}
+
+void bad_real_libc_still_warns() {
+    (void)std::strlen(nullptr);  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'strlen' of pointer expression}}
+    (void)::strlen(nullptr);     // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'strlen' of pointer expression}}
+    (void)std::memcpy(nullptr, nullptr, 0);  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'memcpy' of pointer expression}} expected-warning {{[null] definite null pointer argument 2 to non-null parameter of 'memcpy' of pointer expression}}
+    (void)std::snprintf(nullptr, 8, "%s", "hi");  // expected-warning {{[null] definite null pointer argument 1 to C function 'snprintf' of pointer expression}}
+}

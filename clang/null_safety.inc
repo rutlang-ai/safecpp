@@ -575,36 +575,78 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         if (!fn || !fn->getIdentifier()) return false;
         // Skip user-defined non-C member methods with coinciding names.
         if (isa<CXXMethodDecl>(fn)) return false;
+
+        // Require the canonical declaration to be a real C / std:: library API (not a user
+        // namespace function, non-extern-"C" global overload, or user-defined replacement).
+        const FunctionDecl* canon = fn->getCanonicalDecl();
+        const DeclContext* dc = canon->getDeclContext()->getRedeclContext();
+        const bool in_std = canon->isInStdNamespace();
+        if (!in_std && !dc->isTranslationUnit()) return false;
+        const auto& sm = ctx.getSourceManager();
+        const bool canon_in_sys = sm.isInSystemHeader(sm.getExpansionLoc(canon->getLocation()));
+        const bool is_builtin = fn->getBuiltinID() != 0;
+        const bool is_extern_c = canon->isExternC();
+        if (!is_builtin && !in_std && !is_extern_c && !canon_in_sys) return false;
+        if (const FunctionDecl* def = fn->getDefinition();
+            def && !sm.isInSystemHeader(sm.getExpansionLoc(def->getLocation()))) {
+            return false;
+        }
+
+        if (arg_idx >= fn->getNumParams() || !fn->getParamDecl(arg_idx)->getType()->isPointerType())
+            return false;
+        auto has_exact_params = [&](unsigned n, bool variadic = false) {
+            return fn->getNumParams() == n && fn->isVariadic() == variadic;
+        };
+
         const llvm::StringRef name = fn->getName();
 
         // Explicit allowances for C/C++ APIs where null is well-defined.
         if (name == "free" || name == "realloc") return false;
 
-        if (name == "strlen" || name == "strnlen" || name == "puts" || name == "strdup" ||
-            name == "strndup" || name == "atoi" || name == "atol" || name == "atoll" ||
-            name == "atof" || name == "fclose" || name == "getenv" || name == "printf" ||
-            name == "vprintf" || name == "__builtin_strlen") {
-            return arg_idx == 0;
+        if (name == "strlen" || name == "puts" || name == "strdup" || name == "atoi" ||
+            name == "atol" || name == "atoll" || name == "atof" || name == "fclose" ||
+            name == "getenv" || name == "__builtin_strlen") {
+            return has_exact_params(1) && arg_idx == 0;
         }
-        if (name == "strtol" || name == "strtoul" || name == "strtoll" || name == "strtoull" ||
-            name == "strtod" || name == "strtof" || name == "strtold") {
+        if (name == "strnlen" || name == "strndup" || name == "vprintf") {
+            return has_exact_params(2) && arg_idx == 0;
+        }
+        if (name == "printf") {
+            return has_exact_params(1, /*variadic=*/true) && arg_idx == 0;
+        }
+        if (name == "strtol" || name == "strtoul" || name == "strtoll" || name == "strtoull") {
             // arg 0 (nptr) must be non-null; arg 1 (endptr) may be null.
-            return arg_idx == 0;
+            return has_exact_params(3) && arg_idx == 0;
         }
-        if (name == "strchr" || name == "strrchr" || name == "memchr" || name == "memset" ||
-            name == "__builtin_memset") {
-            return arg_idx == 0;
+        if (name == "strtod" || name == "strtof" || name == "strtold") {
+            return has_exact_params(2) && arg_idx == 0;
         }
-        if (name == "strcmp" || name == "strncmp" || name == "strcasecmp" ||
-            name == "strncasecmp" || name == "strstr" || name == "strpbrk" || name == "strcpy" ||
-            name == "strncpy" || name == "strcat" || name == "strncat" || name == "stpcpy" ||
+        if (name == "strchr" || name == "strrchr") {
+            return has_exact_params(2) && arg_idx == 0;
+        }
+        if (name == "memchr" || name == "memset" || name == "__builtin_memset") {
+            return has_exact_params(3) && arg_idx == 0;
+        }
+        if (name == "strcmp" || name == "strcasecmp" || name == "strstr" || name == "strpbrk" ||
+            name == "strcpy" || name == "strcat" || name == "stpcpy" || name == "fputs") {
+            return has_exact_params(2) && (arg_idx == 0 || arg_idx == 1);
+        }
+        if (name == "strncmp" || name == "strncasecmp" || name == "strncpy" || name == "strncat" ||
             name == "strlcpy" || name == "strlcat" || name == "memcpy" || name == "memmove" ||
-            name == "memcmp" || name == "fputs" || name == "fprintf" || name == "vfprintf" ||
-            name == "sprintf" || name == "vsprintf" || name == "__builtin_memcpy" ||
-            name == "__builtin_memmove" || name == "__builtin_memcmp") {
-            return arg_idx == 0 || arg_idx == 1;
+            name == "memcmp" || name == "__builtin_memcpy" || name == "__builtin_memmove" ||
+            name == "__builtin_memcmp") {
+            return has_exact_params(3) && (arg_idx == 0 || arg_idx == 1);
+        }
+        if (name == "fprintf" || name == "sprintf") {
+            return has_exact_params(2, /*variadic=*/true) && (arg_idx == 0 || arg_idx == 1);
+        }
+        if (name == "vfprintf" || name == "vsprintf") {
+            return has_exact_params(3) && (arg_idx == 0 || arg_idx == 1);
         }
         if (name == "snprintf" || name == "vsnprintf") {
+            const bool sig_ok = (name == "snprintf") ? has_exact_params(3, /*variadic=*/true)
+                                                     : has_exact_params(4);
+            if (!sig_ok) return false;
             if (arg_idx == 2) return true;
             if (arg_idx == 0 && call && call->getNumArgs() >= 2) {
                 // snprintf(nullptr, 0, fmt, ...) is standard-conforming for length queries.
@@ -614,10 +656,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             return false;
         }
         if (name == "fread" || name == "fwrite") {
-            return arg_idx == 0 || arg_idx == 3;
+            return has_exact_params(4) && (arg_idx == 0 || arg_idx == 3);
         }
         if (name == "fgets") {
-            return arg_idx == 0 || arg_idx == 2;
+            return has_exact_params(3) && (arg_idx == 0 || arg_idx == 2);
         }
         return false;
     }
@@ -3099,14 +3141,32 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     }
                 }
 
+                if (vd->hasGlobalStorage() &&
+                    vd->isThisDeclarationADefinition() != VarDecl::DeclarationOnly &&
+                    vd->getType()->isRecordType() && diagnose) {
+                    owner.check_implicit_zero_init_record(vd);
+                }
+
                 if (!is_trackable_ptr_type(vd->getType())) continue;
 
                 PointerKey key;
                 key.root = vd;
                 if (!init) {
-                    // Default-constructed smart pointer / nullable_ptr is null; uninitialized raw
-                    // pointer is unchecked (and caught by definite-init gate too).
-                    if (is_smart_ptr_type(vd->getType()) || is_nullable_ptr_type(vd->getType())) {
+                    // Static/global locals are implicitly zero-initialized to null; default-
+                    // constructed smart pointers / nullable_ptrs are also null; uninitialized raw
+                    // automatic pointers are unchecked (and caught by definite-init gate too).
+                    if (vd->hasGlobalStorage() &&
+                        vd->isThisDeclarationADefinition() != VarDecl::DeclarationOnly) {
+                        if (diagnose && is_decl_annotated_nonnull(vd, vd->getType())) {
+                            owner.report(
+                                SourceRange(vd->getLocation(), vd->getLocation()),
+                                "definite null pointer implicit zero-initialization of "
+                                "SAFECPP_NONNULL variable '" +
+                                    vd->getNameAsString() + "'");
+                        }
+                        set_key_status(state, key, NullStatus::ProvenNull);
+                    } else if (is_smart_ptr_type(vd->getType()) ||
+                               is_nullable_ptr_type(vd->getType())) {
                         set_key_status(state, key, NullStatus::ProvenNull);
                     } else {
                         set_key_status(state, key, NullStatus::Unchecked);
@@ -3700,14 +3760,17 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             if (!a || !b) return false;
             a = a->getCanonicalDecl();
             b = b->getCanonicalDecl();
-            return a == b || a->isDerivedFrom(b) || b->isDerivedFrom(a);
+            if (a == b) return true;
+            if (!a->hasDefinition() || !b->hasDefinition()) return false;
+            return a->isDerivedFrom(b) || b->isDerivedFrom(a);
         };
         auto collect_subobject_paths =
             [&](const auto& self, const CXXRecordDecl* owner_rec, const CXXRecordDecl* target_rec,
                 llvm::SmallVector<const FieldDecl*, 4>& path,
                 std::vector<llvm::SmallVector<const FieldDecl*, 4>>& out,
                 unsigned depth) -> void {
-            if (!owner_rec || !target_rec || depth >= 4) return;
+            if (!owner_rec || !owner_rec->isCompleteDefinition() || !target_rec || depth >= 4)
+                return;
             for (const FieldDecl* fd : owner_rec->fields()) {
                 if (!fd) continue;
                 const auto* frec = fd->getType()->getAsCXXRecordDecl();
@@ -4125,12 +4188,69 @@ public:
         return true;
     }
 
+    void check_implicit_zero_init_record_fields(const VarDecl* v,
+                                                const RecordDecl* rd,
+                                                unsigned depth) {
+        if (!v || !rd || !rd->isCompleteDefinition() || depth >= 4) return;
+        if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
+            if (!cxx_rd->hasDefinition() || cxx_rd->hasUserProvidedDefaultConstructor()) return;
+        }
+        for (const FieldDecl* fd : rd->fields()) {
+            if (!fd || fd->hasInClassInitializer()) continue;
+            const QualType fty = fd->getType();
+            if (is_trackable_ptr_type(fty) && is_decl_annotated_nonnull(fd, fty)) {
+                report(SourceRange(v->getLocation(), v->getLocation()),
+                       "definite null pointer implicit zero-initialization of SAFECPP_NONNULL "
+                       "field '" +
+                           fd->getNameAsString() + "' in variable '" + v->getNameAsString() + "'");
+            } else if (const auto* sub_rd = fty->getAsRecordDecl()) {
+                check_implicit_zero_init_record_fields(v, sub_rd, depth + 1);
+            }
+            if (rd->isUnion()) break;
+        }
+    }
+
+    void check_implicit_zero_init_record(const VarDecl* v) {
+        if (!v || !v->hasGlobalStorage() ||
+            v->isThisDeclarationADefinition() == VarDecl::DeclarationOnly ||
+            !v->getType()->isRecordType())
+            return;
+        if (v->hasInit()) {
+            const Expr* init = v->getInit()->IgnoreParenImpCasts();
+            const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(init);
+            if (!ctor || ctor->getNumArgs() != 0) return;
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            if (!cd || !cd->isDefaulted() || cd->isUserProvided()) return;
+        }
+        check_implicit_zero_init_record_fields(v, v->getType()->getAsRecordDecl(), 0);
+    }
+
     bool VisitVarDecl(VarDecl* v) {
-        if (!v || v->isLocalVarDeclOrParm() || !v->hasInit() ||
-            v->getDeclContext()->isDependentContext() || v->getType()->isDependentType() ||
-            v->getInit()->isValueDependent() || v->getInit()->isTypeDependent())
+        if (!v || v->isLocalVarDeclOrParm() || v->getDeclContext()->isDependentContext() ||
+            v->getType()->isDependentType())
             return true;
         if (!in_scope(v->getLocation())) return true;
+        if (!v->hasInit()) {
+            if (v->hasGlobalStorage() &&
+                v->isThisDeclarationADefinition() != VarDecl::DeclarationOnly) {
+                if (is_trackable_ptr_type(v->getType()) &&
+                    is_decl_annotated_nonnull(v, v->getType())) {
+                    report(SourceRange(v->getLocation(), v->getLocation()),
+                           "definite null pointer implicit zero-initialization of SAFECPP_NONNULL "
+                           "variable '" +
+                               v->getNameAsString() + "'");
+                } else if (v->getType()->isRecordType()) {
+                    check_implicit_zero_init_record(v);
+                }
+            }
+            return true;
+        }
+        if (v->getInit()->isValueDependent() || v->getInit()->isTypeDependent()) return true;
+        if (v->hasGlobalStorage() &&
+            v->isThisDeclarationADefinition() != VarDecl::DeclarationOnly &&
+            v->getType()->isRecordType()) {
+            check_implicit_zero_init_record(v);
+        }
         FlowState empty_state;
         llvm::DenseSet<const Stmt*> empty_cfg;
         if (is_decl_annotated_nonnull(v, v->getType())) {

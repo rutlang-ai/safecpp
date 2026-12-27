@@ -2965,6 +2965,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             refine_condition(ewc->getSubExpr(), branch_val, state, feasible);
             return;
         }
+        if (const auto* rbo = dyn_cast<CXXRewrittenBinaryOperator>(cond)) {
+            refine_condition(rbo->getSemanticForm(), branch_val, state, feasible);
+            return;
+        }
 
         // Logical NOT: !sub.
         if (const auto* uo = dyn_cast<UnaryOperator>(cond); uo && uo->getOpcode() == UO_LNot) {
@@ -3453,6 +3457,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
             auto apply_field = [&](const FieldDecl* fd, const Expr* raw_elem) {
                 const Expr* elem = raw_elem;
+                const Expr* snap_elem = raw_elem;
                 if (const auto* die = dyn_cast_or_null<CXXDefaultInitExpr>(elem)) {
                     elem = die->getExpr();
                 }
@@ -3460,12 +3465,22 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 fk.fields.push_back(fd);
                 const QualType fty = fd->getType();
                 if (is_trackable_ptr_type(fty)) {
+                    const bool has_die_snap =
+                        snap_elem && isa<CXXDefaultInitExpr>(snap_elem) &&
+                        (state.pre_expr_status.count(snap_elem) != 0 ||
+                         pre_move_ctor_status.count(snap_elem) != 0);
+                    const Expr* classify_src = has_die_snap ? snap_elem : elem;
                     const NullStatus st =
-                        elem ? owner.classify_expr(elem, state, nullptr, &pre_move_ctor_status)
-                             : NullStatus::ProvenNull;
+                        classify_src ? owner.classify_expr(classify_src, state, nullptr,
+                                                           &pre_move_ctor_status)
+                                     : NullStatus::ProvenNull;
                     set_key_status(state, fk, st);
                     if (elem && !fty->isReferenceType()) {
-                        record_obj_ptr_init_or_assign(fk, fty, elem, /*is_reassign=*/false);
+                        const bool has_die_alias =
+                            snap_elem && isa<CXXDefaultInitExpr>(snap_elem) &&
+                            state.pre_arg_targets.count(snap_elem) != 0;
+                        record_obj_ptr_init_or_assign(fk, fty, has_die_alias ? snap_elem : elem,
+                                                      /*is_reassign=*/false);
                     }
                 } else if (!fty->isReferenceType() && fty->isRecordType() && elem) {
                     transfer_record_init_statuses(fk, elem, depth + 1);
@@ -5160,6 +5175,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         // initialization site without polluting unescaped enclosing `this` proofs.
         bool TraverseCXXDefaultInitExpr(CXXDefaultInitExpr* die) {
             if (!die || default_init_depth >= 4) return true;
+            if (die != root_stmt && cfg_stmts.count(die) != 0) return true;
             Expr* init = die->getExpr();
             if (!init) return true;
             const auto& sm = owner.context.getSourceManager();
@@ -6525,6 +6541,21 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 if (!elem) continue;
                 if (const auto* die = dyn_cast<CXXDefaultInitExpr>(elem)) {
                     TraverseCXXDefaultInitExpr(const_cast<CXXDefaultInitExpr*>(die));
+                    if (diagnose && is_trackable_ptr_type(fd->getType()) &&
+                        is_decl_annotated_nonnull(fd, fd->getType()) &&
+                        (state.pre_expr_status.count(die) != 0 ||
+                         pre_move_ctor_status.count(die) != 0)) {
+                        const SourceLocation used = die->getUsedLocation();
+                        const SourceRange range =
+                            used.isValid()
+                                ? SourceRange(used, used)
+                                : (ile->getSourceRange().isValid() ? ile->getSourceRange()
+                                                                   : sem->getSourceRange());
+                        owner.check_nonnull_expr(die, range, state,
+                                                 "initialization of SAFECPP_NONNULL field '" +
+                                                     fd->getNameAsString() + "'",
+                                                 &pre_move_ctor_status);
+                    }
                     continue;
                 }
                 const QualType fty = fd->getType();
@@ -6938,6 +6969,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
 
         void record_arg_alias(const Expr* arg) {
             if (!arg || isa<CXXDefaultArgExpr>(arg)) return;
+            if (isa<CXXDefaultInitExpr>(arg)) {
+                if (is_snapshot_alias_ptr_type(arg->getType())) arg_alias_exprs.insert(arg);
+                return;
+            }
             if (is_null_pointer_literal(ctx, arg)) return;
             if (!is_snapshot_alias_ptr_type(arg->getType())) return;
             const Expr* cur = arg;
@@ -6986,7 +7021,11 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         }
 
         void record_elem(const Expr* elem) {
-            if (!elem || isa<CXXDefaultInitExpr>(elem)) return;
+            if (!elem) return;
+            if (isa<CXXDefaultInitExpr>(elem)) {
+                if (is_trackable_ptr_type(elem->getType())) out.insert(elem);
+                return;
+            }
             if (!is_trackable_ptr_type(elem->getType())) return;
             const Expr* cur = elem;
             while (cur) {
@@ -7079,6 +7118,13 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     recv_triggers[trigger].push_back({ce, obj, is_member_call_arrow(mc)});
                 }
             } else if (const auto* opcall = dyn_cast<CXXOperatorCallExpr>(ce)) {
+                if (opcall->getOperator() == OO_Equal && opcall->getNumArgs() == 2) {
+                    const Expr* rhs = opcall->getArg(1);
+                    if (rhs && !isa<CXXDefaultInitExpr>(rhs)) {
+                        record_elem(rhs);
+                        record_arg_alias(rhs);
+                    }
+                }
                 if (opcall->getOperator() == OO_Subscript && opcall->getNumArgs() >= 1) {
                     const Expr* recv = opcall->getArg(0);
                     if (recv && is_smart_ptr_type(recv->IgnoreParenImpCasts()->getType())) {
@@ -7187,6 +7233,12 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 if (lhs && is_trackable_ptr_type(lhs->getType())) {
                     record_elem(lhs);
                     record_arg_alias(lhs);
+                }
+            } else if (bo->getOpcode() == BO_Assign) {
+                const Expr* rhs = bo->getRHS();
+                if (rhs && !isa<CXXDefaultInitExpr>(rhs)) {
+                    record_elem(rhs);
+                    record_arg_alias(rhs);
                 }
             }
             return true;
@@ -7504,6 +7556,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         // Emit aggregate init lists and pointer value sub-expressions so earlier elements in
         // `{p, (p = &x, 0)}` / `(p, (p = &x, 0))` are snapshotted at their exact evaluation point.
         opts.setAlwaysAdd(Stmt::InitListExprClass);
+        opts.setAlwaysAdd(Stmt::CXXDefaultInitExprClass);
 #if LLVM_VERSION_MAJOR >= 16
         opts.setAlwaysAdd(Stmt::CXXParenListInitExprClass);
 #endif
@@ -7621,7 +7674,11 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
             if (arg_alias_exprs.count(e) != 0 && !is_null_pointer_literal(context, e)) {
                 FlowState::ArgAliasSnapshot snap;
-                const Expr* target_e = strip_trivial_wrappers(e);
+                const Expr* alias_src = e;
+                if (const auto* die = dyn_cast<CXXDefaultInitExpr>(alias_src)) {
+                    alias_src = die->getExpr();
+                }
+                const Expr* target_e = strip_trivial_wrappers(alias_src);
                 while (const auto* wctor = dyn_cast_or_null<CXXConstructExpr>(target_e)) {
                     if (!is_smart_ptr_type(wctor->getType()) &&
                         !is_non_null_wrapper_type(wctor->getType()) &&
@@ -7718,7 +7775,11 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 !isa<CXXNewExpr>(e) && !(isa<CXXMemberCallExpr>(e) && pm.count(e) != 0)) {
                 st.pre_expr_status.erase(e);
                 pm.erase(e);
-                const NullStatus es = classify_expr(e, st, nullptr, &pm);
+                const Expr* classify_src = e;
+                if (const auto* die = dyn_cast<CXXDefaultInitExpr>(e)) {
+                    classify_src = die->getExpr();
+                }
+                const NullStatus es = classify_expr(classify_src, st, nullptr, &pm);
                 st.pre_expr_status[e] = es;
                 pm[e] = es;
             }

@@ -5290,3 +5290,134 @@ int bad_repeated_base_smart_ptr_distinct_paths(std::unique_ptr<RepDiamond> up, i
     up->RepRight::p = &x;
     return *up->RepLeft::p;  // expected-warning {{[null] definite null pointer dereference of 'up.p'}}
 }
+
+// -----------------------------------------------------------------------------
+// 50. C++20 rewritten comparisons, BO_Assign RHS snapshots, default init snaps
+// -----------------------------------------------------------------------------
+
+int ok_unique_ne_nullptr_guard(std::unique_ptr<int>& p) {
+    if (p != nullptr) return *p;
+    return 0;
+}
+
+int ok_unique_nullptr_ne_guard(std::unique_ptr<int>& p) {
+    if (nullptr != p) return *p;
+    return 0;
+}
+
+int ok_unique_eq_nullptr_early_return(std::unique_ptr<int>& p) {
+    if (p == nullptr) return 0;
+    return *p;
+}
+
+int ok_unique_ne_nullptr_and_deref(std::unique_ptr<int>& p) {
+    if (p != nullptr && *p > 0) return *p;
+    return 0;
+}
+
+int ok_unique_ne_nullptr_ternary(std::unique_ptr<int>& p) {
+    return p != nullptr ? *p : 0;
+}
+
+int ok_unique_not_ne_nullptr_early_return(std::unique_ptr<int>& p) {
+    if (!(p != nullptr)) return 0;
+    return *p;
+}
+
+int ok_shared_ne_nullptr_guard(std::shared_ptr<int>& p) {
+    if (p != nullptr) return *p;
+    return 0;
+}
+
+int ok_unique_member_ne_nullptr_guard(std::unique_ptr<CastSlot>& sp) {
+    if (sp != nullptr && sp->p != nullptr) return *sp->p;
+    return 0;
+}
+
+int ok_nullable_try_get_ne_nullptr_guard(safecpp::nullable_ptr<int*> p) {
+    if (p.try_get() != nullptr) return *p.try_get();
+    return 0;
+}
+
+int bad_assign_rhs_null_mutated_by_lhs(int& x) {
+    int* p = nullptr;
+    CastSlot s{};
+    (p = &x, s).p = p;
+    return *s.p;  // expected-warning {{[null] definite null pointer dereference of 's.p'}}
+}
+
+int bad_assign_rhs_nonnull_then_mutated_by_lhs(int& x) {
+    int* p = &x;
+    CastSlot s{};
+    (p = nullptr, s).p = p;
+    return *s.p + *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+void bad_assign_rhs_null_nonnull_field_mutated_by_lhs(int& x) {
+    int* p = nullptr;
+    CastSlotNN s{&x};
+    (p = &x, s).p = p;  // expected-warning {{[null] definite null pointer assignment to SAFECPP_NONNULL field 'p'}}
+    (void)s;
+}
+
+int bad_assign_rhs_obj_alias_mutated_by_lhs(int& x) {
+    CastSlot s{&x}, t{&x};
+    CastSlot* a = &s;
+    CastSlot* b = nullptr;
+    (a = &t, b) = a;
+    s.p = nullptr;
+    return *b->p;  // expected-warning {{[null] dereference of pointer 'b.p' that may be null on at least one path}}
+}
+
+int ok_assign_rhs_obj_alias_mutated_by_lhs_other(int& x) {
+    CastSlot s{&x}, t{&x};
+    CastSlot* a = &s;
+    CastSlot* b = nullptr;
+    (a = &t, b) = a;
+    s.p = nullptr;
+    return *t.p;
+}
+
+int* g_def_init_snap_p = nullptr;
+int g_def_init_snap_x = 1;
+
+struct DefInitBothOrder {
+    int* p = g_def_init_snap_p;
+    int n = (g_def_init_snap_p = &g_def_init_snap_x, 0);
+};
+
+int bad_default_init_both_order() {
+    g_def_init_snap_p = nullptr;
+    DefInitBothOrder s{};
+    return *s.p;  // expected-warning {{[null] definite null pointer dereference of 's.p'}}
+}
+
+#if __cplusplus >= 202002L
+struct DefInitDesig {
+    int* p = g_def_init_snap_p;
+    int n;
+};
+
+struct DefInitDesigNN {
+    int* p SAFECPP_NONNULL = g_def_init_snap_p;  // expected-warning {{[null] initialization of SAFECPP_NONNULL field 'p' of unchecked pointer 'g_def_init_snap_p'}}
+    int n;
+};
+
+int bad_default_init_designated_later_side_effect(int& x) {
+    g_def_init_snap_p = nullptr;
+    DefInitDesig s{.n = (g_def_init_snap_p = &x, 0)};
+    return *s.p;  // expected-warning {{[null] definite null pointer dereference of 's.p'}}
+}
+
+int ok_default_init_designated_reverse(int& x) {
+    g_def_init_snap_p = &x;
+    DefInitDesig s{.n = (g_def_init_snap_p = nullptr, 0)};
+    return *s.p;
+}
+
+void bad_default_init_designated_nonnull(int& x) {
+    g_def_init_snap_p = nullptr;
+    DefInitDesigNN s{.n = (g_def_init_snap_p = &x, 0)};  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p'}}
+    (void)s;
+}
+#endif

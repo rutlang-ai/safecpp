@@ -4191,3 +4191,76 @@ int bad_const_global_ptr_to_const_pointee_invalidates_mutable() {
     clear_const_global_pointee();
     return *g_const_ptr_const_pointee->mp;  // expected-warning {{[null] dereference of pointer 'g_const_ptr_const_pointee.mp' that may be null on at least one path}}
 }
+
+// -----------------------------------------------------------------------------
+// 42. Standard non-allocating placement new buffer proof propagation
+// -----------------------------------------------------------------------------
+
+extern void* g_placement_buf;
+
+struct CustomNoexceptPlacementTag {};
+void* operator new(decltype(sizeof(0)), CustomNoexceptPlacementTag) noexcept;
+
+int ok_standard_placement_new_array_storage() {
+    alignas(int) unsigned char storage[sizeof(int)];
+    int* p = new (storage) int(7);
+    return *p;
+}
+
+int ok_standard_placement_new_guarded_buf(void* buf) {
+    if (!buf) return 0;
+    int* p = new (buf) int(7);
+    return *p;
+}
+
+int ok_standard_placement_new_guarded_global_buf() {
+    if (!g_placement_buf) return 0;
+    int* p = new (g_placement_buf) int(7);
+    return *p;
+}
+
+int ok_standard_placement_array_new_storage() {
+    alignas(int) unsigned char storage[sizeof(int) * 2];
+    int* p = new (storage) int[2]{1, 2};
+    return *p;
+}
+
+int bad_standard_placement_new_unchecked_buf(void* buf) {
+    int* p = new (buf) int(7);
+    return *p;  // expected-warning {{[null] dereference of unchecked pointer 'p'}}
+}
+
+int bad_standard_placement_new_nullptr() {
+    int* p = new (nullptr) int(7);
+    return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+int bad_nothrow_new_still_nullable() {
+    int* p = new (std::nothrow) int(7);
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_custom_noexcept_placement_new_still_nullable() {
+    int* p = new (CustomNoexceptPlacementTag{}) int(7);
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_std_placement_new_overwrites_ptr_slot(int& x) {
+    int* p_slot = &x;
+    new (&p_slot) int*(nullptr);
+    return *p_slot;  // expected-warning {{[null] dereference of pointer 'p_slot' that may be null on at least one path}}
+}
+
+int bad_std_placement_new_overwrites_record(int& x) {
+    AliasSlot s{&x};
+    new (&s) AliasSlot{nullptr};
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_std_placement_new_overwrites_aliased_void_buf(int& x) {
+    int* p_slot = &x;
+    void* buf = &p_slot;
+    if (!p_slot) return 0;
+    new (buf) int*(nullptr);
+    return *p_slot;  // expected-warning {{[null] dereference of pointer 'p_slot' that may be null on at least one path}}
+}

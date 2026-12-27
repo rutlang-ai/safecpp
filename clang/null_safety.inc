@@ -723,6 +723,12 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         return false;
     }
 
+    static bool is_std_placement_new(const CXXNewExpr* ne) {
+        if (!ne || ne->getNumPlacementArgs() != 1) return false;
+        const FunctionDecl* op = ne->getOperatorNew();
+        return op && op->isReservedGlobalPlacementOperator();
+    }
+
     static bool is_nothrow_new(const CXXNewExpr* ne) {
         if (!ne) return false;
         if (const FunctionDecl* op = ne->getOperatorNew()) {
@@ -2070,8 +2076,11 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             }
         }
 
-        // new T (non-nothrow) vs new (std::nothrow) T.
+        // Standard placement new returns the supplied buffer; non-nothrow new is non-null.
         if (const auto* ne = dyn_cast<CXXNewExpr>(expr)) {
+            if (is_std_placement_new(ne)) {
+                return classify_expr(ne->getPlacementArg(0), state, origin_out, pre_move_status);
+            }
             if (is_nothrow_new(ne)) {
                 if (origin_out) *origin_out = "nothrow new";
                 return NullStatus::MayBeNull;
@@ -4590,6 +4599,42 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     continue;
                 }
 
+                // Track non-const void* aliases (`void* buf = &p_slot;` / `void* buf = &s;`) so
+                // subsequent writes such as placement `new (buf)` invalidate the aliased target.
+                if (vd->getType()->isPointerType() &&
+                    vd->getType()->getPointeeType()->isVoidType() &&
+                    !vd->getType()->getPointeeType().isConstQualified() && init) {
+                    const Expr* stripped = strip_trivial_wrappers(init);
+                    if (const auto* imp = dyn_cast_or_null<ImplicitCastExpr>(stripped);
+                        imp && imp->getCastKind() == CK_BitCast) {
+                        stripped = strip_trivial_wrappers(imp->getSubExpr());
+                    }
+                    if (const auto* uo = dyn_cast_or_null<UnaryOperator>(stripped);
+                        uo && uo->getOpcode() == UO_AddrOf) {
+                        PointerKey target;
+                        if (extract_pointer_key_raw(uo->getSubExpr(), state, target)) {
+                            const QualType t_ty = uo->getSubExpr()->getType();
+                            if (is_trackable_ptr_type(t_ty)) {
+                                state.ptr_slot_aliases[vd].insert(target);
+                                state.escaped_keys.insert(target);
+                                if (t_ty->isPointerType() &&
+                                    t_ty->getPointeeType()->isRecordType()) {
+                                    if (!t_ty->getPointeeType().isConstQualified()) {
+                                        record_escape_obj_and_aliases(
+                                            target, has_arrow_or_deref(uo->getSubExpr()));
+                                    } else {
+                                        record_const_escape_obj_and_aliases(
+                                            target, has_arrow_or_deref(uo->getSubExpr()));
+                                    }
+                                }
+                            } else if (t_ty->isRecordType()) {
+                                record_escape_obj_and_aliases(target,
+                                                              has_arrow_or_deref(uo->getSubExpr()));
+                            }
+                        }
+                    }
+                }
+
                 // Track pointer-to-pointer aliases `T** pp = &p;` / `pp = q;` / unknown slots.
                 if (vd->getType()->isPointerType() &&
                     vd->getType()->getPointeeType()->isPointerType() && init) {
@@ -4943,6 +4988,44 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         set_key_status(state, slot_key, rhs_st);
                     }
                     return true;
+                }
+
+                // Track non-const void* reassignment (`buf = &p_slot;` / `buf = &s;`).
+                if (lhs->getType()->isPointerType() &&
+                    lhs->getType()->getPointeeType()->isVoidType() &&
+                    !lhs->getType()->getPointeeType().isConstQualified()) {
+                    PointerKey vk;
+                    if (extract_pointer_key_raw(lhs, state, vk) && vk.root && vk.fields.empty()) {
+                        const Expr* rstrip = strip_trivial_wrappers(rhs);
+                        if (const auto* imp = dyn_cast_or_null<ImplicitCastExpr>(rstrip);
+                            imp && imp->getCastKind() == CK_BitCast) {
+                            rstrip = strip_trivial_wrappers(imp->getSubExpr());
+                        }
+                        if (const auto* uo = dyn_cast_or_null<UnaryOperator>(rstrip);
+                            uo && uo->getOpcode() == UO_AddrOf) {
+                            PointerKey tgt;
+                            if (extract_pointer_key_raw(uo->getSubExpr(), state, tgt)) {
+                                const QualType t_ty = uo->getSubExpr()->getType();
+                                if (is_trackable_ptr_type(t_ty)) {
+                                    state.ptr_slot_aliases[vk.root].insert(tgt);
+                                    state.escaped_keys.insert(tgt);
+                                    if (t_ty->isPointerType() &&
+                                        t_ty->getPointeeType()->isRecordType()) {
+                                        if (!t_ty->getPointeeType().isConstQualified()) {
+                                            record_escape_obj_and_aliases(
+                                                tgt, has_arrow_or_deref(uo->getSubExpr()));
+                                        } else {
+                                            record_const_escape_obj_and_aliases(
+                                                tgt, has_arrow_or_deref(uo->getSubExpr()));
+                                        }
+                                    }
+                                } else if (t_ty->isRecordType()) {
+                                    record_escape_obj_and_aliases(
+                                        tgt, has_arrow_or_deref(uo->getSubExpr()));
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Pointer-to-pointer reassignment `pp = &q` / `pp = other` / unknown slot.
@@ -5472,6 +5555,14 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
 
         bool VisitCXXNewExpr(CXXNewExpr* ne) {
             if (!ne) return true;
+            if (is_std_placement_new(ne)) {
+                const NullStatus buf_st = owner.classify_expr(ne->getPlacementArg(0), state,
+                                                              nullptr, &pre_move_ctor_status);
+                state.pre_expr_status.erase(ne);
+                pre_move_ctor_status.erase(ne);
+                state.pre_expr_status[ne] = buf_st;
+                pre_move_ctor_status[ne] = buf_st;
+            }
             const FunctionDecl* op_new = ne->getOperatorNew();
             const unsigned n_place = ne->getNumPlacementArgs();
             if (n_place > 0) {

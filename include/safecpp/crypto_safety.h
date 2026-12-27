@@ -48,25 +48,36 @@ struct is_const_type<const T> {
     static constexpr bool value = true;
 };
 
+template <typename T>
+struct is_pointer_type {
+    static constexpr bool value = false;
+};
+template <typename T>
+struct is_pointer_type<T*> {
+    static constexpr bool value = true;
+};
+template <typename T>
+struct is_pointer_type<T* const> {
+    static constexpr bool value = true;
+};
+template <typename T>
+struct is_pointer_type<T* volatile> {
+    static constexpr bool value = true;
+};
+template <typename T>
+struct is_pointer_type<T* const volatile> {
+    static constexpr bool value = true;
+};
+
 struct crypto_access {
     template <typename Tag>
     static constexpr const u8* data(const sensitive_value<Tag>& v) noexcept {
         return v.data_;
     }
 
-    template <typename Tag>
-    static constexpr size_t size(const sensitive_value<Tag>& v) noexcept {
-        return v.len_;
-    }
-
     template <size_t Capacity>
     static constexpr const u8* bytes(const secret_buffer<Capacity>& buf) noexcept {
         return buf.bytes_;
-    }
-
-    template <size_t Capacity>
-    static constexpr size_t size(const secret_buffer<Capacity>& buf) noexcept {
-        return buf.len_;
     }
 };
 
@@ -96,12 +107,15 @@ SAFECPP_CONSTANT_TIME SAFECPP_NODISCARD inline bool constant_time_equal(
     return constant_time_equal(static_cast<const u8*>(a), static_cast<const u8*>(b), N);
 }
 
+// Compares two sensitive_value views with the same Tag. Length mismatches return
+// early because sensitive_value::size() is public metadata; use secret_buffer<N>
+// when secret length itself must not leak via early return.
 template <typename Tag>
 SAFECPP_CONSTANT_TIME SAFECPP_NODISCARD inline bool constant_time_equal(
     const sensitive_value<Tag>& a,
     const sensitive_value<Tag>& b) noexcept {
-    const size_t len_a = detail::crypto_access::size(a);
-    const size_t len_b = detail::crypto_access::size(b);
+    const size_t len_a = a.size();
+    const size_t len_b = b.size();
     if (len_a != len_b) return false;
     return constant_time_equal(detail::crypto_access::data(a), detail::crypto_access::data(b),
                                len_a);
@@ -111,7 +125,7 @@ template <size_t N>
 SAFECPP_CONSTANT_TIME SAFECPP_NODISCARD inline bool constant_time_equal(
     const secret_buffer<N>& a,
     const secret_buffer<N>& b) noexcept {
-    const size_t len_diff = detail::crypto_access::size(a) ^ detail::crypto_access::size(b);
+    const size_t len_diff = a.size() ^ b.size();
     const bool bytes_eq =
         constant_time_equal(detail::crypto_access::bytes(a), detail::crypto_access::bytes(b), N);
     size_t combined = len_diff | static_cast<size_t>(!bytes_eq);
@@ -141,7 +155,7 @@ SAFECPP_CONSTANT_TIME SAFECPP_NODISCARD inline bool constant_time_is_zero(
 template <size_t N>
 SAFECPP_CONSTANT_TIME SAFECPP_NODISCARD inline bool constant_time_is_zero(
     const secret_buffer<N>& buf) noexcept {
-    const size_t len = detail::crypto_access::size(buf);
+    const size_t len = buf.size();
     const bool bytes_zero = constant_time_is_zero(detail::crypto_access::bytes(buf), N);
     size_t combined = len | static_cast<size_t>(!bytes_zero);
     __asm__ volatile("" : "+r"(combined) : : "memory");
@@ -166,7 +180,9 @@ SAFECPP_SECURE_ZERO inline void secure_zero(void* ptr, size_t len) noexcept {
     explicit_zero(static_cast<u8*>(ptr), len);
 }
 
-template <typename T, typename = typename detail::enable_if<!detail::is_const_type<T>::value>::type>
+template <typename T,
+          typename = typename detail::enable_if<!detail::is_const_type<T>::value &&
+                                                !detail::is_pointer_type<T>::value>::type>
 SAFECPP_SECURE_ZERO inline void secure_zero_object(T& obj) noexcept {
     explicit_zero(
         static_cast<u8*>(const_cast<void*>(static_cast<const volatile void*>(__builtin_addressof(obj)))),

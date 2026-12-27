@@ -18,7 +18,15 @@ void explicit_bzero(void*, unsigned long);
 void OPENSSL_cleanse(void*, unsigned long);
 void sodium_memzero(void*, unsigned long);
 void memset_explicit(void*, int, unsigned long);
+int memset_s(void*, unsigned long, int, unsigned long);
 }
+
+// Fake global/extern-"C" helpers matching safecpp names must NOT be trusted for Rules B/D.
+void secure_zero(void* p, unsigned long n) {
+    unsigned char* b = static_cast<unsigned char*>(p);
+    for (unsigned long i = 0; i < n; ++i) b[i] = 0;
+}
+extern "C" void explicit_zero(void* p, unsigned long n) { (void)p; (void)n; }
 
 namespace crypto_cases {
 
@@ -480,6 +488,202 @@ SAFECPP_CONSTANT_TIME void bad_sensitive_var_in_ct_fn_still_rejects_branch(u8 s 
         // expected-warning@+1 {{[crypto] secret-dependent array subscript (cache-timing side-channel)}}
         *out = sbox[s];
     }
+}
+
+// --- Regression tests for Sol review findings 1..7 + cleanups ---
+
+// Finding 1: comparisons inside SAFECPP_CONSTANT_TIME used in branch conditions must fail Rule C.
+SAFECPP_CONSTANT_TIME int bad_ct_fn_branch_on_comparison(u8 s SAFECPP_SENSITIVE,
+                                                         const u8* a SAFECPP_SENSITIVE,
+                                                         const u8* b,
+                                                         size_t i) {
+    int out = 0;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (s == 0) out += 1;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (a[i] != b[i]) out += 2;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    while (s > 0) {
+        out += 3;
+        break;
+    }
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    out += (s == 0) ? 4 : 5;
+    return out;
+}
+
+// Finding 2: generic lambdas (both captured secret and annotated auto param) must be checked.
+void bad_generic_lambda_capture(const u8* secret SAFECPP_SENSITIVE, const u8* expected) {
+    auto cmp = [secret](auto other) {
+        // expected-warning@+1 {{[crypto] non-constant-time comparison 'memcmp' on sensitive data}}
+        return memcmp(secret, other, 16) == 0;
+    };
+    (void)cmp(expected);
+}
+
+void bad_generic_lambda_annotated_param(u8 secret SAFECPP_SENSITIVE) {
+    auto check = [](auto s SAFECPP_SENSITIVE) {
+        // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+        if (s) return 1;
+        return 0;
+    };
+    (void)check(secret);
+}
+
+// Finding 3: try/catch that catches an exception and exits normally must still warn on Rule D.
+void may_throw();
+void bad_try_catch_exits_without_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    try {
+        fill_bytes(key, sizeof(key));
+        may_throw();
+        safecpp::secure_zero(key, sizeof(key));
+    } catch (...) {
+        return;
+    }
+}
+
+void good_try_catch_wipes_in_catch() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    try {
+        fill_bytes(key, sizeof(key));
+        may_throw();
+    } catch (...) {
+        safecpp::secure_zero(key, sizeof(key));
+        return;
+    }
+    safecpp::secure_zero(key, sizeof(key));
+}
+
+// Finding 4: path-insensitive / partial / incomplete destructors must NOT be exempt from Rule D.
+struct SAFECPP_SENSITIVE CondWipeDtorKey {
+    bool do_wipe = false;
+    u8 bytes[32]{};
+    ~CondWipeDtorKey() noexcept {
+        if (do_wipe) safecpp::secure_zero(bytes, sizeof(bytes));
+    }
+};
+
+struct SAFECPP_SENSITIVE ShortWipeDtorKey {
+    u8 bytes[32]{};
+    ~ShortWipeDtorKey() noexcept { safecpp::secure_zero(bytes, 16); }
+};
+
+struct SAFECPP_SENSITIVE HalfWipeDtorKey {
+    u8 k1[32]{};
+    u8 k2[32]{};
+    ~HalfWipeDtorKey() noexcept { safecpp::secure_zero(k1, sizeof(k1)); }
+};
+
+struct SAFECPP_SENSITIVE NonZeroDtorKey {
+    u8 bytes[32]{};
+    ~NonZeroDtorKey() noexcept { memset_explicit(bytes, 0xAA, sizeof(bytes)); }
+};
+
+extern bool dtor_branch_mode;
+struct SAFECPP_SENSITIVE BothBranchWipeDtorKey {
+    u8 bytes[32]{};
+    ~BothBranchWipeDtorKey() noexcept {
+        if (dtor_branch_mode)
+            safecpp::secure_zero(bytes, sizeof(bytes));
+        else
+            safecpp::secure_zero(bytes, sizeof(bytes));
+    }
+};
+
+struct SAFECPP_SENSITIVE WholeObjWipeDtorKey {
+    bool tag = false;
+    u8 bytes[32]{};
+    ~WholeObjWipeDtorKey() noexcept { safecpp::secure_zero_object(*this); }
+};
+
+void bad_rule_d_unsafe_dtors() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('c')}}
+    CondWipeDtorKey c{};
+    fill_bytes(c.bytes, sizeof(c.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('s')}}
+    ShortWipeDtorKey s{};
+    fill_bytes(s.bytes, sizeof(s.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('h')}}
+    HalfWipeDtorKey h{};
+    fill_bytes(h.k1, sizeof(h.k1));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('nz')}}
+    NonZeroDtorKey nz{};
+    fill_bytes(nz.bytes, sizeof(nz.bytes));
+}
+
+void good_rule_d_all_branch_dtor() {
+    BothBranchWipeDtorKey ok{};
+    fill_bytes(ok.bytes, sizeof(ok.bytes));
+
+    WholeObjWipeDtorKey ok2{};
+    fill_bytes(ok2.bytes, sizeof(ok2.bytes));
+}
+
+// Finding 5: fake global/extern-"C" secure_zero/explicit_zero must NOT satisfy Rule D.
+void bad_fake_global_secure_zero_not_trusted() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[32]{};
+    fill_bytes(k1, sizeof(k1));
+    ::secure_zero(k1, sizeof(k1));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[32]{};
+    fill_bytes(k2, sizeof(k2));
+    ::explicit_zero(k2, sizeof(k2));
+}
+
+// Finding 6: unproven runtime counts and non-zero fill bytes must NOT satisfy Rule D.
+void bad_rule_d_runtime_count_and_nonzero_fill(size_t n) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[32]{};
+    fill_bytes(k1, sizeof(k1));
+    safecpp::secure_zero(k1, n);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[32]{};
+    fill_bytes(k2, sizeof(k2));
+    memset_explicit(k2, 0xAA, sizeof(k2));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    SAFECPP_SENSITIVE u8 k3[32]{};
+    fill_bytes(k3, sizeof(k3));
+    memset_s(k3, 16, 0, sizeof(k3));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    SAFECPP_SENSITIVE u8 k4[32]{};
+    fill_bytes(k4, sizeof(k4));
+    memset_s(k4, sizeof(k4), 1, sizeof(k4));
+}
+
+void good_rule_d_memset_s_zero_full() {
+    SAFECPP_SENSITIVE u8 k[32]{};
+    fill_bytes(k, sizeof(k));
+    memset_s(k, sizeof(k), 0, sizeof(k));
+}
+
+// Multi-statement tainted pointer offset lookup (`p = sbox + secret; return *p;`).
+u8 bad_multi_stmt_tainted_offset(const u8* sbox, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = sbox + secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
+u8 bad_compound_assign_tainted_offset(const u8* sbox, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = sbox;
+    p += secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return p[0];
+}
+
+u8 good_tainted_offset_cleared_by_overwrite(const u8* sbox, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = sbox + secret;
+    p = sbox;
+    return *p;
 }
 
 }  // namespace crypto_cases

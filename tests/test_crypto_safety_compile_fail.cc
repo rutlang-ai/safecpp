@@ -29,3 +29,10 @@ void reject_secure_zero_const(const safecpp::u8 (&ro_buf)[16], const int& ro_obj
     // expected-error@+1 {{no matching function for call to 'secure_zero_object'}}
     safecpp::secure_zero_object(ro_obj);
 }
+
+void reject_secure_zero_pointer(safecpp::u8* ptr, safecpp::u8* const cptr) {
+    // expected-error@+1 {{no matching function for call to 'secure_zero_object'}}
+    safecpp::secure_zero_object(ptr);
+    // expected-error@+1 {{no matching function for call to 'secure_zero_object'}}
+    safecpp::secure_zero_object(cptr);
+}

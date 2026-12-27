@@ -40,6 +40,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         const Expr* call_expr = nullptr;
         bool in_ctor_init = false;
         bool is_implicit_ctor = false;
+        bool is_default_arg = false;
         bool is_implicit_dtor = false;
         bool implicit_dtor_always_live = false;
         bool implicit_dtor_dead = false;
@@ -124,9 +125,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         std::map<const VarDecl*, LocalIntFact> local_ints;
         std::map<const VarDecl*, BudgetFact> budgets;
         std::map<const VarDecl*, BoolFact> bool_facts;
-        // Tracks const pointer/reference aliases to tracked vars so explicit
-        // const_cast / C-style casts can conservatively invalidate the target.
-        std::map<const VarDecl*, const VarDecl*> const_aliases;
+        // MAY-set (unioned at CFG joins): const pointer/reference aliases to
+        // possible tracked targets so explicit const_cast / C-style casts can
+        // conservatively invalidate every target reachable along any incoming path.
+        std::map<const VarDecl*, std::set<const VarDecl*>> const_aliases;
         // MAY-set (unioned at CFG joins): variables that have had a mutable
         // reference/pointer/lambda-ref alias formed and cannot be re-proven.
         std::set<const VarDecl*> escaped_vars;
@@ -561,11 +563,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 merged.bool_facts[v] = bf;
             }
         }
-        for (const auto& [v, target] : dst.const_aliases) {
-            auto it = src.const_aliases.find(v);
-            if (it != src.const_aliases.end() && it->second == target) {
-                merged.const_aliases[v] = target;
-            }
+        merged.const_aliases = dst.const_aliases;
+        for (const auto& [v, targets] : src.const_aliases) {
+            merged.const_aliases[v].insert(targets.begin(), targets.end());
         }
         merged.escaped_vars = dst.escaped_vars;
         merged.escaped_vars.insert(src.escaped_vars.begin(), src.escaped_vars.end());
@@ -1218,7 +1218,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (const VarDecl* v = extract_local_var(stripped)) {
                 auto it = state.const_aliases.find(v);
                 if (it != state.const_aliases.end()) {
-                    escape_var(state, it->second);
+                    const std::set<const VarDecl*> targets = it->second;
+                    for (const VarDecl* target : targets) {
+                        escape_var(state, target);
+                    }
                 }
                 escape_var(state, v);
             } else if (const VarDecl* target = extract_addrof_var(stripped)) {
@@ -1295,14 +1298,14 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
                 if (var->getType()->isReferenceType()) {
                     if (const VarDecl* target = extract_budget_var(init)) {
-                        state.const_aliases[var] = target;
+                        state.const_aliases[var] = {target};
                     }
                     continue;
                 }
                 if (var->getType()->isPointerType() &&
                     var->getType()->getPointeeType().isConstQualified()) {
                     if (const VarDecl* target = extract_addrof_var(init)) {
-                        state.const_aliases[var] = target;
+                        state.const_aliases[var] = {target};
                     } else if (const VarDecl* alias = extract_local_var(init)) {
                         auto ait = state.const_aliases.find(alias);
                         if (ait != state.const_aliases.end()) {
@@ -1399,7 +1402,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (lhs_var->getType()->isPointerType() &&
                     lhs_var->getType()->getPointeeType().isConstQualified()) {
                     if (const VarDecl* target = extract_addrof_var(bo->getRHS())) {
-                        state.const_aliases[lhs_var] = target;
+                        state.const_aliases[lhs_var] = {target};
                     } else if (const VarDecl* alias = extract_local_var(bo->getRHS())) {
                         auto ait = state.const_aliases.find(alias);
                         if (ait != state.const_aliases.end()) {
@@ -1622,6 +1625,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         std::vector<CallEdge>& edges;
         bool in_ctor_init;
         SourceRange fallback_range;
+        const Expr* default_arg_anchor = nullptr;
+        llvm::SmallPtrSet<const ParmVarDecl*, 8> active_default_args;
 
     public:
         CallCollector(ASTContext& ctx,
@@ -1667,10 +1672,29 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 !ifs->getCond()->isTypeDependent()) {
                 bool cond_val = false;
                 if (ifs->getCond()->EvaluateAsBooleanCondition(cond_val, ctx)) {
+                    if (ifs->getInit() && !TraverseStmt(ifs->getInit())) return false;
+                    if (ifs->getConditionVariableDeclStmt() &&
+                        !TraverseStmt(ifs->getConditionVariableDeclStmt())) {
+                        return false;
+                    }
                     return TraverseStmt(cond_val ? ifs->getThen() : ifs->getElse());
                 }
             }
             return RecursiveASTVisitor<CallCollector>::TraverseIfStmt(ifs);
+        }
+
+        bool TraverseCXXDefaultArgExpr(CXXDefaultArgExpr* dae) {
+            if (!dae || !dae->getExpr()) return true;
+            const ParmVarDecl* param = dae->getParam();
+            if (param && !active_default_args.insert(param).second) return true;
+            const SourceRange used_range =
+                dae->getUsedLocation().isValid() ? SourceRange(dae->getUsedLocation())
+                                                 : fallback_range;
+            llvm::SaveAndRestore<SourceRange> saved_range(fallback_range, used_range);
+            llvm::SaveAndRestore<const Expr*> saved_anchor(default_arg_anchor, dae);
+            const bool ok = TraverseStmt(dae->getExpr());
+            if (param) active_default_args.erase(param);
+            return ok;
         }
 
         bool VisitCallExpr(CallExpr* call) {
@@ -1681,10 +1705,16 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             CallEdge e;
             e.u = caller_idx;
             e.v = it->second;
-            e.call_expr = call;
             e.in_ctor_init = in_ctor_init;
-            if (in_ctor_init && call->getBeginLoc().isInvalid()) {
+            if (default_arg_anchor) {
+                e.call_expr = default_arg_anchor;
+                e.is_default_arg = true;
                 e.implicit_range = fallback_range;
+            } else {
+                e.call_expr = call;
+                if (in_ctor_init && call->getBeginLoc().isInvalid()) {
+                    e.implicit_range = fallback_range;
+                }
             }
             edges.push_back(std::move(e));
             return true;
@@ -1708,10 +1738,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             CallEdge e;
             e.u = caller_idx;
             e.v = callee_idx;
-            e.call_expr = anchor_expr;
+            e.call_expr = default_arg_anchor ? default_arg_anchor : anchor_expr;
             e.in_ctor_init = in_ctor_init;
             e.is_implicit_ctor = true;
-            e.implicit_range = range;
+            e.is_default_arg = (default_arg_anchor != nullptr);
+            e.implicit_range = default_arg_anchor ? fallback_range : range;
             edges.push_back(std::move(e));
         }
 
@@ -1847,10 +1878,16 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 CallEdge e;
                 e.u = caller_idx;
                 e.v = it->second;
-                e.call_expr = ctor_expr;
                 e.in_ctor_init = in_ctor_init;
-                if (in_ctor_init && ctor_expr->getBeginLoc().isInvalid()) {
+                if (default_arg_anchor) {
+                    e.call_expr = default_arg_anchor;
+                    e.is_default_arg = true;
                     e.implicit_range = fallback_range;
+                } else {
+                    e.call_expr = ctor_expr;
+                    if (in_ctor_init && ctor_expr->getBeginLoc().isInvalid()) {
+                        e.implicit_range = fallback_range;
+                    }
                 }
                 edges.push_back(std::move(e));
                 return true;
@@ -2289,16 +2326,19 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         llvm::DenseSet<const Expr*> seen_calls;
         llvm::DenseSet<const VarDecl*> seen_dtor_vars;
         llvm::DenseSet<const Stmt*> seen_dtor_stmts;
+        llvm::DenseSet<const Expr*> seen_default_args;
 
         struct ReachableTempCollector : public RecursiveASTVisitor<ReachableTempCollector> {
             const llvm::DenseSet<const Stmt*>& cfg_stmts;
             const Stmt* root;
             llvm::DenseSet<const Stmt*>& out;
+            llvm::DenseSet<const Expr*>& default_args_out;
 
             ReachableTempCollector(const llvm::DenseSet<const Stmt*>& cfg_stmts,
                                    const Stmt* root,
-                                   llvm::DenseSet<const Stmt*>& out)
-                : cfg_stmts(cfg_stmts), root(root), out(out) {}
+                                   llvm::DenseSet<const Stmt*>& out,
+                                   llvm::DenseSet<const Expr*>& default_args_out)
+                : cfg_stmts(cfg_stmts), root(root), out(out), default_args_out(default_args_out) {}
 
             bool TraverseStmt(Stmt* st) {
                 if (!st) return true;
@@ -2329,6 +2369,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (del) out.insert(del);
                 return true;
             }
+
+            bool VisitCXXDefaultArgExpr(CXXDefaultArgExpr* dae) {
+                if (dae) default_args_out.insert(dae);
+                return true;
+            }
         };
 
         for (const CFGBlock* block : *cfg) {
@@ -2342,7 +2387,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (!cs) continue;
                 const Stmt* s = cs->getStmt();
                 if (!s) continue;
-                ReachableTempCollector temp_collector(cfg_stmts, s, seen_dtor_stmts);
+                ReachableTempCollector temp_collector(cfg_stmts, s, seen_dtor_stmts,
+                                                      seen_default_args);
                 temp_collector.TraverseStmt(const_cast<Stmt*>(s));
 
                 // Evaluate any recursive call whose CFGStmt is `s` (or direct DeclStmt init)
@@ -2400,6 +2446,14 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     if (!reachable) {
                         e->implicit_dtor_dead = true;
                     }
+                }
+            } else if (e->is_default_arg) {
+                if (!e->in_ctor_init && seen_default_args.count(e->call_expr) == 0) {
+                    e->call_expr = nullptr;
+                } else {
+                    e->failure_reason = "via default argument calling '" +
+                                        describe_func(funcs[e->v]) +
+                                        "' has no bounded depth guard";
                 }
             } else if (e->in_ctor_init) {
                 e->failure_reason =
@@ -2814,8 +2868,7 @@ public:
             return e->call_expr ? e->call_expr->getSourceRange() : SourceRange{};
         };
 
-        std::vector<std::vector<CallEdge*>> live_edges_by_scc(sccs.size());
-        std::vector<bool> scc_in_scope(sccs.size(), false);
+        std::vector<CallEdge*> all_live_edges;
         std::vector<std::vector<unsigned>> live_adj(n);
         std::vector<bool> live_has_self_edge(n, false);
 
@@ -2841,7 +2894,6 @@ public:
                 }
             }
             if (!any_in_scope) continue;
-            scc_in_scope[sid] = true;
 
             llvm::DenseMap<unsigned, std::vector<CallEdge*>> out_by_fn;
             for (CallEdge* e : raw_edges) out_by_fn[e->u].push_back(e);
@@ -2855,7 +2907,7 @@ public:
             for (CallEdge* e : raw_edges) {
                 if ((e->is_implicit_dtor && !e->implicit_dtor_dead) ||
                     (!e->is_implicit_dtor && e->call_expr != nullptr)) {
-                    live_edges_by_scc[sid].push_back(e);
+                    all_live_edges.push_back(e);
                     live_adj[e->u].push_back(e->v);
                     if (e->u == e->v) live_has_self_edge[e->u] = true;
                 }
@@ -2927,21 +2979,21 @@ public:
             }
         }
 
-        // 5. Rule C: Verify bounded depth proof on every reachable recursive SCC.
-        for (size_t sid = 0; sid < sccs.size(); ++sid) {
-            if (!scc_in_scope[sid]) continue;
-            auto& scc = sccs[sid];
-            auto& live_edges = live_edges_by_scc[sid];
-            if (live_edges.empty()) continue;
-
-            // Recompute SCC connectivity on live edges so dead calls don't create fake cycles.
-            if (scc.size() > 1) {
-                llvm::DenseMap<unsigned, unsigned> lidx;
-                for (unsigned i = 0; i < scc.size(); ++i) lidx[scc[i]] = i;
-                std::vector<std::vector<unsigned>> ladj(scc.size());
-                for (CallEdge* e : live_edges) ladj[lidx[e->u]].push_back(lidx[e->v]);
-                if (!has_cycle_iterative(static_cast<unsigned>(scc.size()), ladj)) continue;
+        // 5. Rule C: Verify bounded depth proof on each recomputed reachable recursive SCC.
+        std::vector<std::vector<CallEdge*>> live_edges_by_live_scc(live_sccs.size());
+        for (CallEdge* e : all_live_edges) {
+            if (live_scc_id[e->u] == live_scc_id[e->v]) {
+                const size_t lsid = static_cast<size_t>(live_scc_id[e->u]);
+                if (live_sccs[lsid].size() > 1 || e->u == e->v) {
+                    live_edges_by_live_scc[lsid].push_back(e);
+                }
             }
+        }
+
+        for (size_t lsid = 0; lsid < live_sccs.size(); ++lsid) {
+            auto& scc = live_sccs[lsid];
+            auto& live_edges = live_edges_by_live_scc[lsid];
+            if (live_edges.empty()) continue;
 
             if (check_scc_proof_with_kind(scc, live_edges, ProofKind::Budget) ||
                 check_scc_proof_with_kind(scc, live_edges, ProofKind::IntDesc) ||

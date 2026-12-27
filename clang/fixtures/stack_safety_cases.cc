@@ -1014,3 +1014,48 @@ void ok_unreachable_delete_dtor_rec() {
 DeadDeleteRec::~DeadDeleteRec() {
     ok_unreachable_delete_dtor_rec();
 }
+
+// === Regression tests for round-6 Codex P2 review findings ===
+
+#if __cplusplus >= 201703L
+int bad_if_constexpr_init_rec() {
+    if constexpr (int n = bad_if_constexpr_init_rec(); true)  // expected-warning {{recursive call to 'bad_if_constexpr_init_rec' has no bounded depth guard or safecpp::recursion_budget descent}}
+        return n;
+}
+#endif
+
+int bad_default_arg_rec();
+void helper_default_arg(int = bad_default_arg_rec()) {}
+int bad_default_arg_rec() {
+    helper_default_arg();  // expected-warning {{recursive call to 'bad_default_arg_rec' via default argument calling 'bad_default_arg_rec' has no bounded depth guard}}
+    return 0;
+}
+
+int ok_unreachable_default_arg_rec();
+void helper_dead_default_arg(int = ok_unreachable_default_arg_rec()) {}
+int ok_unreachable_default_arg_rec() {
+    if (false) helper_dead_default_arg();
+    return 0;
+}
+
+unsigned bad_const_ptr_join_const_cast(unsigned d, bool c) {
+    if (!d) return 0;
+    unsigned other = 0;
+    const unsigned* p = nullptr;
+    if (c)
+        p = &d;
+    else
+        p = &other;
+    *const_cast<unsigned*>(p) = 2;
+    return 1 + bad_const_ptr_join_const_cast(d - 1, c);  // expected-warning {{has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned ok_split_scc_entry_b();
+unsigned ok_split_scc_a(unsigned d) {
+    if (false) return ok_split_scc_entry_b();
+    if (!d) return 0;
+    return 1 + ok_split_scc_a(d - 1);
+}
+unsigned ok_split_scc_entry_b() {
+    return ok_split_scc_a(10);
+}

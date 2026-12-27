@@ -10042,6 +10042,7 @@ static bool match_byte_write_op(const CallExpr* call, ByteWriteOp& out) {
 #include "sensitive_data.inc"
 #include "cstring_safety.inc"
 #include "null_safety.inc"
+#include "crypto_safety.inc"
 
 // In coverage mode the driver needs positive evidence from each visitor,
 // even when the translation unit produces no diagnostics.
@@ -10199,3 +10200,6 @@ static FrontendPluginRegistry::Add<UafGateAction<CStringSafetyVisitor>> cstring_
 static FrontendPluginRegistry::Add<UafGateAction<NullSafetyVisitor>> null_registration(
     "safecpp-uaf-null-gate",
     "Check null pointer dereferences and require non-null proofs on all CFG paths");
+static FrontendPluginRegistry::Add<UafGateAction<CryptoSafetyVisitor>> crypto_registration(
+    "safecpp-uaf-crypto-gate",
+    "Check crypto timing side-channels and DSE-safe secret erasure on sensitive data");

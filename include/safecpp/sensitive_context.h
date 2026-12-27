@@ -14,6 +14,10 @@
 
 namespace safecpp {
 
+namespace detail {
+struct crypto_access;
+}  // namespace detail
+
 // Freestanding context, reuse-key, and sensitive-data primitives (roadmap #12):
 //   - Typed reuse_key binds destination authority, credential identity digest,
 //     and verification policy digest so connection/session reuse cannot ignore
@@ -180,6 +184,8 @@ inline void explicit_zero(u8* data, size_t len) noexcept {
 //   - Destination-aware try_forward() requiring an explicit decision across origins.
 template <typename Tag>
 class SAFECPP_SENSITIVE sensitive_value {
+    friend struct detail::crypto_access;
+
     const u8* data_ = nullptr;
     size_t len_ = 0;
 
@@ -225,6 +231,8 @@ public:
 // Fixed-capacity inline secret buffer that wipes its bytes on scope exit.
 template <size_t Capacity>
 class SAFECPP_SENSITIVE secret_buffer {
+    friend struct detail::crypto_access;
+
     u8 bytes_[Capacity]{};
     size_t len_ = 0;
 

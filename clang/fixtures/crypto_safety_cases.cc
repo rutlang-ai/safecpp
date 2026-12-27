@@ -1,0 +1,485 @@
+#include "safecpp/crypto_safety.h"
+
+#include <array>
+#include <algorithm>
+#include <string_view>
+
+extern "C" {
+int memcmp(const void*, const void*, unsigned long);
+int bcmp(const void*, const void*, unsigned long);
+int strcmp(const char*, const char*);
+int strncmp(const char*, const char*, unsigned long);
+int strcasecmp(const char*, const char*);
+int strncasecmp(const char*, const char*, unsigned long);
+void* memset(void*, int, unsigned long);
+void bzero(void*, unsigned long);
+void* memcpy(void*, const void*, unsigned long);
+void explicit_bzero(void*, unsigned long);
+void OPENSSL_cleanse(void*, unsigned long);
+void sodium_memzero(void*, unsigned long);
+void memset_explicit(void*, int, unsigned long);
+}
+
+namespace crypto_cases {
+
+using safecpp::u8;
+using safecpp::u32;
+using safecpp::u64;
+using ::size_t;
+
+struct HmacTag {};
+
+struct SAFECPP_SENSITIVE RawKey {
+    u8 bytes[32]{};
+};
+
+struct SAFECPP_SENSITIVE RaiiKey {
+    u8 bytes[32]{};
+    ~RaiiKey() noexcept { safecpp::secure_zero(bytes, sizeof(bytes)); }
+};
+
+struct SAFECPP_SENSITIVE CustomAnnotatedWipeKey {
+    u8 bytes[32]{};
+    SAFECPP_SECURE_ZERO void clear() noexcept {
+        volatile u8* p = bytes;
+        for (size_t i = 0; i < sizeof(bytes); ++i) p[i] = 0;
+    }
+};
+
+void fill_bytes(u8* dst, size_t len);
+void read_bytes(const u8* src, size_t len);
+
+// --- Positive (clean) cases ---
+
+bool good_constant_time_apis(const safecpp::sensitive_value<HmacTag>& a,
+                             const safecpp::sensitive_value<HmacTag>& b,
+                             const safecpp::secret_buffer<32>& sa,
+                             const safecpp::secret_buffer<32>& sb,
+                             const u8* raw_secret SAFECPP_SENSITIVE,
+                             const u8* expected,
+                             size_t len) {
+    // Pointer null checks and metadata checks are allowed.
+    if (raw_secret == nullptr || expected == nullptr) return false;
+    if (!raw_secret) return false;
+    if (a.empty() || sa.size() == 0) return false;
+    if (a.redact().original_size == 0) return false;
+
+    bool eq1 = safecpp::constant_time_equal(raw_secret, expected, len);
+    bool eq2 = safecpp::constant_time_equal(a, b);
+    bool eq3 = safecpp::constant_time_equal(sa, sb);
+    bool z1 = safecpp::constant_time_is_zero(raw_secret, len);
+    bool z2 = safecpp::constant_time_is_zero(sa);
+    if (eq1 && eq2 && eq3 && !z1 && !z2) return true;
+    return false;
+}
+
+u8 good_constant_time_select_and_branch_metadata(bool pub_cond, u8 a, u8 b,
+                                                 const safecpp::sensitive_value<HmacTag>& sv) {
+    safecpp::origin_authority orig{2, 0x1234u, 443};
+    const u8* p = nullptr;
+    size_t n = 0;
+    if (sv.try_forward(orig, orig, safecpp::forward_policy::SameOriginOnly, &p, &n) ==
+        safecpp::forward_outcome::Forwarded) {
+        if (p != nullptr && n > 0) {
+            return safecpp::constant_time_select(pub_cond, a, b);
+        }
+    }
+    return 0;
+}
+
+SAFECPP_CONSTANT_TIME bool good_custom_ct_equal(const u8* a SAFECPP_SENSITIVE,
+                                                const u8* b,
+                                                size_t len) {
+    u32 diff = 0;
+    for (size_t i = 0; i < len; ++i) {
+        diff |= static_cast<u32>(a[i] ^ b[i]);
+    }
+    return ((diff - 1u) >> 31) != 0u;
+}
+
+void good_use_custom_ct_equal(const u8* a SAFECPP_SENSITIVE, const u8* b, size_t len, int* out) {
+    if (good_custom_ct_equal(a, b, len)) {
+        *out = 1;
+    }
+}
+
+void good_ct_select_on_sensitive_cond(bool sflag SAFECPP_SENSITIVE, u8 a, u8 b, u8* out) {
+    // constant_time_select accepts sensitive condition without triggering Rule C.
+    *out = safecpp::constant_time_select(sflag, a, b);
+}
+
+void bad_rule_c_ct_select_result_in_branch(bool sflag SAFECPP_SENSITIVE, u8 a, u8 b, int* out) {
+    u8 picked = safecpp::constant_time_select(sflag, a, b);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (picked) *out = 1;
+}
+
+void good_custom_annotated_wipe_method() {
+    CustomAnnotatedWipeKey k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+    k.clear();
+}
+
+void good_throw_exit_not_rule_d(bool fail) {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    if (fail) throw 1;
+    safecpp::secure_zero(key, sizeof(key));
+}
+
+void good_ct_select_with_bool_verdict(const u8* a SAFECPP_SENSITIVE, const u8* b, size_t n,
+                                      u8 x, u8 y, u8* out) {
+    bool same = safecpp::constant_time_equal(a, b, n);
+    *out = safecpp::constant_time_select(same, x, y);
+}
+
+void good_secret_erasure_methods() {
+    SAFECPP_SENSITIVE u8 k1[32]{};
+    fill_bytes(k1, sizeof(k1));
+    safecpp::explicit_zero(k1, sizeof(k1));
+
+    SAFECPP_SENSITIVE u8 k2[32]{};
+    fill_bytes(k2, sizeof(k2));
+    safecpp::secure_zero(k2, sizeof(k2));
+
+    SAFECPP_SENSITIVE u8 k3[32]{};
+    fill_bytes(k3, sizeof(k3));
+    safecpp::secure_zero_object(k3);
+
+    SAFECPP_SENSITIVE u8 k4[32]{};
+    fill_bytes(k4, sizeof(k4));
+    explicit_bzero(k4, sizeof(k4));
+
+    SAFECPP_SENSITIVE u8 k5[32]{};
+    fill_bytes(k5, sizeof(k5));
+    OPENSSL_cleanse(k5, sizeof(k5));
+
+    SAFECPP_SENSITIVE u8 k6[32]{};
+    fill_bytes(k6, sizeof(k6));
+    sodium_memzero(k6, sizeof(k6));
+
+    SAFECPP_SENSITIVE u8 k7[32]{};
+    fill_bytes(k7, sizeof(k7));
+    memset_explicit(k7, 0, sizeof(k7));
+
+    // Aliased full wipe clears dirty state.
+    SAFECPP_SENSITIVE u8 k8[32]{};
+    fill_bytes(k8, sizeof(k8));
+    u8* alias = k8;
+    safecpp::secure_zero(alias, sizeof(k8));
+
+    // RAII secret_buffer and custom wiping-dtor struct do not warn on exit.
+    safecpp::secret_buffer<32> sb;
+    u8 src[32]{1};
+    (void)sb.try_assign(src, sizeof(src));
+
+    RaiiKey rk{};
+    fill_bytes(rk.bytes, sizeof(rk.bytes));
+
+    // Never-written zero-initialized raw sensitive buffer does not warn.
+    SAFECPP_SENSITIVE u8 untouched[32]{};
+    read_bytes(untouched, sizeof(untouched));
+}
+
+void good_volatile_loop_allowed(u8* key SAFECPP_SENSITIVE, size_t n) {
+    volatile u8* vp = key;
+    for (size_t i = 0; i < n; ++i) {
+        vp[i] = 0;
+    }
+}
+
+SAFECPP_SECURE_ZERO void good_custom_secure_zero_helper(u8* key SAFECPP_SENSITIVE, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        key[i] = 0;
+    }
+}
+
+void good_overwrite_clears_taint(const u8* secret SAFECPP_SENSITIVE, const u8* pub,
+                                 const u8* other, bool cond) {
+    const u8* p = secret;
+    p = pub;
+    (void)memcmp(p, other, 16);
+
+    u8 byte = secret[0];
+    byte = 7;
+    if (byte) {
+        (void)cond;
+    }
+}
+
+void good_public_code_untouched(const u8* pub_a, const u8* pub_b, u8* pub_buf,
+                                const u8* table, u8 idx) {
+    if (memcmp(pub_a, pub_b, 16) == 0) {
+        memset(pub_buf, 0, 16);
+    }
+    for (size_t i = 0; i < 16; ++i) pub_buf[i] = 0;
+    if (idx) {
+        (void)table[idx];
+    }
+}
+
+void good_early_return_before_write(bool abort_early) {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    if (abort_early) return;
+    fill_bytes(key, sizeof(key));
+    safecpp::secure_zero(key, sizeof(key));
+}
+
+void good_struct_wipe_and_nrvo() {
+    RawKey k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+    safecpp::secure_zero_object(k);
+}
+
+RawKey good_return_struct_by_value() {
+    RawKey k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+    return k;
+}
+
+// --- Rule A: Non-constant-time comparisons (CWE-208) ---
+
+int bad_rule_a_lib_calls(const u8* secret SAFECPP_SENSITIVE,
+                         const u8* expected,
+                         const char* sec_str SAFECPP_SENSITIVE,
+                         const char* pub_str) {
+    int r = 0;
+    // expected-warning@+1 {{[crypto] non-constant-time comparison 'memcmp' on sensitive data}}
+    r += memcmp(secret, expected, 32);
+    // expected-warning@+1 {{[crypto] non-constant-time comparison '__builtin_memcmp' on sensitive data}}
+    r += __builtin_memcmp(secret, expected, 32);
+    // expected-warning@+1 {{[crypto] non-constant-time comparison 'bcmp' on sensitive data}}
+    r += bcmp(secret, expected, 32);
+    // expected-warning@+1 {{[crypto] non-constant-time comparison 'strcmp' on sensitive data}}
+    r += strcmp(sec_str, pub_str);
+    // expected-warning@+1 {{[crypto] non-constant-time comparison 'strncmp' on sensitive data}}
+    r += strncmp(sec_str, pub_str, 16);
+    // expected-warning@+1 {{[crypto] non-constant-time comparison 'strcasecmp' on sensitive data}}
+    r += strcasecmp(sec_str, pub_str);
+    // expected-warning@+1 {{[crypto] non-constant-time comparison 'strncasecmp' on sensitive data}}
+    r += strncasecmp(sec_str, pub_str, 16);
+    // expected-warning@+1 {{[crypto] non-constant-time comparison 'equal' on sensitive data}}
+    r += std::equal(secret, secret + 16, expected) ? 1 : 0;
+    // expected-warning@+1 {{[crypto] non-constant-time comparison 'lexicographical_compare' on sensitive data}}
+    r += std::lexicographical_compare(secret, secret + 16, expected, expected + 16) ? 1 : 0;
+    return r;
+}
+
+bool bad_rule_a_direct_ops(u8 s SAFECPP_SENSITIVE, u8 guess,
+                           const u8* sp SAFECPP_SENSITIVE, const u8* gp) {
+    bool ok = false;
+    // expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data}}
+    ok |= (s == guess);
+    // expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data}}
+    ok |= (s != guess);
+    // expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data}}
+    ok |= (s < guess);
+    // expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data}}
+    ok |= (s <= guess);
+    // expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data}}
+    ok |= (s > guess);
+    // expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data}}
+    ok |= (s >= guess);
+    // expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data}}
+    ok |= (sp[0] == gp[0]);
+    // expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data}}
+    ok |= (*sp == 0);
+    // expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data}}
+    ok |= (sp == gp);
+    return ok;
+}
+
+void bad_rule_a_std_sv_compare(std::string_view sec_sv SAFECPP_SENSITIVE,
+                               std::string_view pub_sv) {
+    // expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data}}
+    (void)(sec_sv == pub_sv);
+}
+
+SAFECPP_CONSTANT_TIME void bad_rule_a_in_ct_fn_still_rejects_memcmp(const u8* a SAFECPP_SENSITIVE,
+                                                                     const u8* b) {
+    // expected-warning@+1 {{[crypto] non-constant-time comparison 'memcmp' on sensitive data}}
+    (void)memcmp(a, b, 16);
+}
+
+// --- Rule B: DSE-vulnerable secret erasure (CWE-14 / CWE-226) ---
+
+void bad_rule_b_erasure_calls(u8* key SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] DSE-vulnerable erasure 'memset' on sensitive data}}
+    memset(key, 0, 32);
+    // expected-warning@+1 {{[crypto] DSE-vulnerable erasure '__builtin_memset' on sensitive data}}
+    __builtin_memset(key, 0, 32);
+    // expected-warning@+1 {{[crypto] DSE-vulnerable erasure 'bzero' on sensitive data}}
+    bzero(key, 32);
+    // expected-warning@+1 {{[crypto] DSE-vulnerable erasure '__builtin_bzero' on sensitive data}}
+    __builtin_bzero(key, 32);
+    // expected-warning@+1 {{[crypto] DSE-vulnerable erasure 'fill' on sensitive data}}
+    std::fill(key, key + 32, u8{0});
+    // expected-warning@+1 {{[crypto] DSE-vulnerable erasure 'fill_n' on sensitive data}}
+    std::fill_n(key, 32, u8{0});
+}
+
+void bad_rule_b_non_volatile_loops() {
+    SAFECPP_SENSITIVE u8 key1[32]{};
+    fill_bytes(key1, sizeof(key1));
+    for (size_t i = 0; i < sizeof(key1); ++i) {
+        // expected-warning@+1 {{[crypto] DSE-vulnerable non-volatile zeroing loop on sensitive buffer}}
+        key1[i] = 0;
+    }
+    safecpp::secure_zero(key1, sizeof(key1));
+
+    SAFECPP_SENSITIVE u8 key2[32]{};
+    fill_bytes(key2, sizeof(key2));
+    u8* p = key2;
+    for (size_t i = 0; i < sizeof(key2); ++i) {
+        // expected-warning@+1 {{[crypto] DSE-vulnerable non-volatile zeroing loop on sensitive buffer}}
+        *p++ = 0;
+    }
+    safecpp::secure_zero(key2, sizeof(key2));
+
+    SAFECPP_SENSITIVE u8 key3[32]{};
+    fill_bytes(key3, sizeof(key3));
+    for (u8& b : key3) {
+        // expected-warning@+1 {{[crypto] DSE-vulnerable non-volatile zeroing loop on sensitive buffer}}
+        b = 0;
+    }
+    safecpp::secure_zero(key3, sizeof(key3));
+}
+
+// --- Rule C: Secret-dependent control flow & cache-timing lookup (CWE-208) ---
+
+int bad_rule_c_branches(u8 secret SAFECPP_SENSITIVE, const u8* sbox) {
+    int out = 0;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (secret) {
+        out += 1;
+    }
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    while (secret) {
+        out += 2;
+        break;
+    }
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    switch (secret) {
+    case 0:
+        out += 3;
+        break;
+    default:
+        out += 4;
+        break;
+    }
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    out += secret ? 5 : 6;
+    // expected-warning@+1 {{[crypto] secret-dependent array subscript (cache-timing side-channel)}}
+    out += sbox[secret];
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    out += *(sbox + secret);
+    return out;
+}
+
+u8 bad_rule_c_std_array_sbox(u8 secret SAFECPP_SENSITIVE, const std::array<u8, 256>& sbox) {
+    u8 derived = static_cast<u8>(secret ^ 0x5AU);
+    // expected-warning@+1 {{[crypto] secret-dependent array subscript (cache-timing side-channel)}}
+    return sbox[derived];
+}
+
+// --- Rule D: Unwiped local sensitive buffers exiting scope (CWE-14 / CWE-226) ---
+
+void bad_rule_d_unwiped_array() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+}
+
+void bad_rule_d_early_exit_skips_wipe(bool err) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    if (err) return;
+    safecpp::secure_zero(key, sizeof(key));
+}
+
+void bad_rule_d_partial_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    safecpp::secure_zero(key, 16);
+}
+
+void bad_rule_d_ambiguous_alias_wipe(bool pick_other) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8 other[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* target = key;
+    if (pick_other) target = other;
+    safecpp::secure_zero(target, sizeof(key));
+}
+
+void bad_rule_d_unwiped_struct() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('raw')}}
+    RawKey raw{};
+    fill_bytes(raw.bytes, sizeof(raw.bytes));
+}
+
+void bad_rule_d_memset_does_not_satisfy_erasure() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    // expected-warning@+1 {{[crypto] DSE-vulnerable erasure 'memset' on sensitive data}}
+    memset(key, 0, sizeof(key));
+}
+
+// --- CFG joins, aliases, try_forward out-params, memcpy, lambdas ---
+
+void bad_cfg_join_and_copy(const u8* secret SAFECPP_SENSITIVE, const u8* pub,
+                           const u8* expected, bool branch) {
+    const u8* chosen = pub;
+    if (branch) chosen = secret;
+    // expected-warning@+1 {{[crypto] non-constant-time comparison 'memcmp' on sensitive data}}
+    (void)memcmp(chosen, expected, 16);
+
+    u8 copy[16]{};
+    memcpy(copy, secret, 16);
+    // expected-warning@+1 {{[crypto] non-constant-time comparison 'memcmp' on sensitive data}}
+    (void)memcmp(copy, expected, 16);
+}
+
+void bad_try_forward_out_param(const safecpp::sensitive_value<HmacTag>& sv, const u8* expected) {
+    safecpp::origin_authority orig{2, 0x1234u, 443};
+    const u8* out = nullptr;
+    size_t len = 0;
+    if (sv.try_forward(orig, orig, safecpp::forward_policy::SameOriginOnly, &out, &len) ==
+        safecpp::forward_outcome::Forwarded) {
+        if (out != nullptr && len > 0) {
+            // expected-warning@+1 {{[crypto] non-constant-time comparison 'memcmp' on sensitive data}}
+            (void)memcmp(out, expected, len);
+        }
+    }
+}
+
+void bad_lambda_capture(const u8* secret SAFECPP_SENSITIVE, const u8* expected) {
+    auto fn = [secret, expected]() {
+        // expected-warning@+1 {{[crypto] non-constant-time comparison 'memcmp' on sensitive data}}
+        return memcmp(secret, expected, 16) == 0;
+    };
+    (void)fn();
+}
+
+void bad_short_circuit_allows_null_check(const u8* sp SAFECPP_SENSITIVE, int* out) {
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (sp != nullptr && sp[0]) {
+        *out = 1;
+    }
+}
+
+SAFECPP_CONSTANT_TIME void bad_sensitive_var_in_ct_fn_still_rejects_branch(u8 s SAFECPP_SENSITIVE,
+                                                                          const u8* sbox,
+                                                                          int* out) {
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (s) {
+        // expected-warning@+1 {{[crypto] secret-dependent array subscript (cache-timing side-channel)}}
+        *out = sbox[s];
+    }
+}
+
+}  // namespace crypto_cases

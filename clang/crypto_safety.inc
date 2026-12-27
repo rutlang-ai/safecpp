@@ -1,0 +1,2014 @@
+// Crypto timing side-channel and DSE-safe secret erasure gate (CWE-208 / CWE-14 / CWE-226):
+// - Intraprocedural path-sensitive CFG dataflow over `SAFECPP_SENSITIVE` declarations,
+//   `safecpp::sensitive_value<Tag>`, `safecpp::secret_buffer<N>`, and values/aliases
+//   derived from them (assignments, pointers, references, array subscripts, member access,
+//   arithmetic/bitwise expressions, byte copies, `try_forward` out-params, and lambdas).
+// - Rule A (CWE-208): Reject non-constant-time comparison functions (`memcmp`, `bcmp`,
+//   `strcmp`, `strncmp`, `strcasecmp`, `strncasecmp`, `std::equal`,
+//   `std::lexicographical_compare`, etc.) and direct comparisons (`==`, `!=`, `<`, `<=`,
+//   `>`, `>=`, `<=>`) on sensitive data, except pointer-vs-null checks, results of
+//   `constant_time_equal` / `constant_time_is_zero` / `SAFECPP_CONSTANT_TIME` bool calls,
+//   and scalar comparisons inside `SAFECPP_CONSTANT_TIME` functions.
+// - Rule B (CWE-14 / CWE-226): Reject DSE-vulnerable erasure calls (`memset`, `bzero`,
+//   `std::fill`, `std::fill_n`) and non-volatile zeroing loops (`buf[i] = 0`, `*p = 0`)
+//   on sensitive buffers; allow `volatile` writes and `SAFECPP_SECURE_ZERO` /
+//   `explicit_zero` / `explicit_bzero` / `OPENSSL_cleanse` / `sodium_memzero` /
+//   `memset_explicit` helpers.
+// - Rule C (CWE-208): Reject secret-dependent branch conditions (`if`, `while`, `for`,
+//   `do`, `switch`, `?:`, short-circuit `&&`/`||`) excluding pointer null checks and
+//   `.size()`/`.empty()` metadata, and reject secret-dependent array subscripts /
+//   pointer-offset dereferences (`table[secret_byte]`, `*(table + secret_byte)`).
+// - Rule D (CWE-14 / CWE-226): Warn when a local raw buffer/struct annotated
+//   `SAFECPP_SENSITIVE` (excluding non-owning `sensitive_value` and RAII types with
+//   wiping destructors such as `secret_buffer`) is written and reaches any normal
+//   function exit path without full secure erasure.
+class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
+    ASTContext& context;
+    std::string checkout;
+
+    using FieldPath = std::pair<const VarDecl*, std::vector<const FieldDecl*>>;
+
+    struct WriteTarget {
+        FieldPath field;
+        const VarDecl* var = nullptr;
+        bool is_field = false;
+        bool is_weak = false;
+        bool via_indirection = false;
+
+        bool operator<(const WriteTarget& other) const {
+            if (is_field != other.is_field) return is_field < other.is_field;
+            if (is_weak != other.is_weak) return is_weak < other.is_weak;
+            if (via_indirection != other.via_indirection)
+                return via_indirection < other.via_indirection;
+            if (var != other.var) return var < other.var;
+            return field < other.field;
+        }
+    };
+
+    struct RefCapture {
+        const VarDecl* captured = nullptr;
+        const BindingDecl* binding = nullptr;
+        const Expr* init = nullptr;
+    };
+
+    struct CryptoState {
+        std::set<const VarDecl*> vars;
+        std::set<FieldPath> fields;
+        std::map<FieldPath, std::set<WriteTarget>> ptr_targets;
+        std::set<FieldPath> ptr_unknown;
+        std::map<const VarDecl*, std::set<WriteTarget>> ref_targets;
+        std::set<const VarDecl*> ref_unknown;
+        // Rule D: local raw sensitive buffers/structs that may be written and not securely wiped.
+        std::set<const VarDecl*> dirty_locals;
+
+        bool merge_taint_from(const CryptoState& other) {
+            bool changed = false;
+            const size_t vars_before = vars.size();
+            vars.insert(other.vars.begin(), other.vars.end());
+            if (vars.size() != vars_before) changed = true;
+
+            const size_t fields_before = fields.size();
+            fields.insert(other.fields.begin(), other.fields.end());
+            if (fields.size() != fields_before) changed = true;
+
+            for (const auto& [key, targets] : other.ptr_targets) {
+                if (targets.empty()) continue;
+                auto& dst = ptr_targets[key];
+                const size_t before = dst.size();
+                dst.insert(targets.begin(), targets.end());
+                if (dst.size() != before) changed = true;
+            }
+            const size_t u_before = ptr_unknown.size();
+            ptr_unknown.insert(other.ptr_unknown.begin(), other.ptr_unknown.end());
+            if (ptr_unknown.size() != u_before) changed = true;
+
+            for (const auto& [key, targets] : other.ref_targets) {
+                if (targets.empty()) continue;
+                auto& dst = ref_targets[key];
+                const size_t before = dst.size();
+                dst.insert(targets.begin(), targets.end());
+                if (dst.size() != before) changed = true;
+            }
+            const size_t ru_before = ref_unknown.size();
+            ref_unknown.insert(other.ref_unknown.begin(), other.ref_unknown.end());
+            if (ref_unknown.size() != ru_before) changed = true;
+            return changed;
+        }
+
+        bool merge_dirty_from(const CryptoState& other) {
+            const size_t before = dirty_locals.size();
+            dirty_locals.insert(other.dirty_locals.begin(), other.dirty_locals.end());
+            return dirty_locals.size() != before;
+        }
+
+        bool merge_all_from(const CryptoState& other) {
+            const bool a = merge_taint_from(other);
+            const bool b = merge_dirty_from(other);
+            return a || b;
+        }
+
+        static bool is_prefix(const std::vector<const FieldDecl*>& prefix,
+                              const std::vector<const FieldDecl*>& full) {
+            if (prefix.size() > full.size()) return false;
+            for (size_t i = 0; i < prefix.size(); ++i)
+                if (prefix[i] != full[i]) return false;
+            return true;
+        }
+
+        bool has_any_field_for(const VarDecl* var) const {
+            if (!var) return false;
+            auto it = fields.lower_bound({var, {}});
+            return it != fields.end() && it->first == var;
+        }
+
+        void erase_all_fields_for(const VarDecl* var) {
+            if (!var) return;
+            auto begin = fields.lower_bound({var, {}});
+            auto end = begin;
+            while (end != fields.end() && end->first == var) ++end;
+            fields.erase(begin, end);
+        }
+
+        void erase_all_ptr_targets_for(const VarDecl* var) {
+            if (!var) return;
+            auto it = ptr_targets.lower_bound({var, {}});
+            while (it != ptr_targets.end() && it->first.first == var)
+                it = ptr_targets.erase(it);
+            auto uit = ptr_unknown.lower_bound({var, {}});
+            while (uit != ptr_unknown.end() && uit->first == var)
+                uit = ptr_unknown.erase(uit);
+        }
+
+        void erase_field_subtree(const FieldPath& path) {
+            auto it = fields.lower_bound({path.first, {}});
+            while (it != fields.end() && it->first == path.first) {
+                if (is_prefix(path.second, it->second))
+                    it = fields.erase(it);
+                else
+                    ++it;
+            }
+        }
+
+        void erase_ptr_targets_subtree(const FieldPath& path) {
+            auto it = ptr_targets.lower_bound({path.first, {}});
+            while (it != ptr_targets.end() && it->first.first == path.first) {
+                if (is_prefix(path.second, it->first.second))
+                    it = ptr_targets.erase(it);
+                else
+                    ++it;
+            }
+            auto uit = ptr_unknown.lower_bound({path.first, {}});
+            while (uit != ptr_unknown.end() && uit->first == path.first) {
+                if (is_prefix(path.second, uit->second))
+                    uit = ptr_unknown.erase(uit);
+                else
+                    ++uit;
+            }
+        }
+
+        void set_ptr_targets(const FieldPath& key, const std::set<WriteTarget>& targets,
+                             bool all_resolved) {
+            if (targets.empty())
+                ptr_targets.erase(key);
+            else
+                ptr_targets[key] = targets;
+            if (all_resolved)
+                ptr_unknown.erase(key);
+            else
+                ptr_unknown.insert(key);
+        }
+
+        void erase_ref_targets(const VarDecl* var) {
+            if (!var) return;
+            ref_targets.erase(var);
+            ref_unknown.erase(var);
+        }
+
+        void set_ref_targets(const VarDecl* var, const std::set<WriteTarget>& targets,
+                             bool all_resolved) {
+            if (!var) return;
+            if (targets.empty())
+                ref_targets.erase(var);
+            else
+                ref_targets[var] = targets;
+            if (all_resolved)
+                ref_unknown.erase(var);
+            else
+                ref_unknown.insert(var);
+        }
+
+        bool copy_var_taint_from(const CryptoState& source, const VarDecl* from_var,
+                                 const VarDecl* to_var) {
+            if (!from_var || !to_var) return false;
+            bool changed = false;
+            if (source.vars.count(from_var) && vars.insert(to_var).second) changed = true;
+            for (auto it = source.fields.lower_bound({from_var, {}});
+                 it != source.fields.end() && it->first == from_var; ++it) {
+                if (fields.emplace(to_var, it->second).second) changed = true;
+            }
+            for (auto it = source.ptr_targets.lower_bound({from_var, {}});
+                 it != source.ptr_targets.end() && it->first.first == from_var; ++it) {
+                auto& dst = ptr_targets[{to_var, it->first.second}];
+                const size_t before = dst.size();
+                dst.insert(it->second.begin(), it->second.end());
+                if (dst.size() != before) changed = true;
+            }
+            for (auto it = source.ptr_unknown.lower_bound({from_var, {}});
+                 it != source.ptr_unknown.end() && it->first == from_var; ++it) {
+                if (ptr_unknown.emplace(to_var, it->second).second) changed = true;
+            }
+            if (auto it = source.ref_targets.find(from_var);
+                it != source.ref_targets.end() && !it->second.empty()) {
+                auto& dst = ref_targets[to_var];
+                const size_t before = dst.size();
+                dst.insert(it->second.begin(), it->second.end());
+                if (dst.size() != before) changed = true;
+            }
+            if (source.ref_unknown.count(from_var) && ref_unknown.insert(to_var).second)
+                changed = true;
+            return changed;
+        }
+    };
+
+    std::set<std::pair<unsigned, std::string>> reported;
+    std::map<const FunctionDecl*, CryptoState> analyzed_entry_state;
+    std::map<const CXXRecordDecl*, CryptoState> lambda_captured_state;
+    std::map<const CXXRecordDecl*, llvm::SmallVector<RefCapture, 4>> lambda_ref_captures;
+    std::set<const CXXRecordDecl*> lambda_captures_this;
+
+    // Per-function state during CFG analysis.
+    const FunctionDecl* current_fn = nullptr;
+    bool current_fn_is_ct = false;
+    bool current_fn_is_secure_zero = false;
+    llvm::SmallPtrSet<const Stmt*, 16> loop_zero_assigns;
+    llvm::SmallPtrSet<const Stmt*, 8> range_for_conds;
+
+    static bool decl_has_direct_annot(const Decl* decl, llvm::StringRef tag) {
+        if (!decl) return false;
+        for (const auto* attr : decl->specific_attrs<AnnotateAttr>())
+            if (attr->getAnnotation() == tag) return true;
+        return false;
+    }
+
+    static bool has_annot(const Decl* decl, llvm::StringRef tag) {
+        if (!decl) return false;
+        if (decl_has_direct_annot(decl, tag)) return true;
+        if (const auto* fn = dyn_cast<FunctionDecl>(decl)) {
+            for (const auto* redecl : fn->redecls()) {
+                if (decl_has_direct_annot(redecl, tag)) return true;
+            }
+            if (const auto* tmpl = fn->getPrimaryTemplate()) {
+                if (const auto* td = tmpl->getTemplatedDecl()) {
+                    for (const auto* redecl : td->redecls())
+                        if (decl_has_direct_annot(redecl, tag)) return true;
+                }
+            }
+        } else if (const auto* param = dyn_cast<ParmVarDecl>(decl)) {
+            if (const auto* fn = dyn_cast_or_null<FunctionDecl>(param->getDeclContext())) {
+                const unsigned idx = param->getFunctionScopeIndex();
+                for (const auto* redecl : fn->redecls()) {
+                    if (idx < redecl->getNumParams() &&
+                        decl_has_direct_annot(redecl->getParamDecl(idx), tag))
+                        return true;
+                }
+            }
+        } else if (const auto* var = dyn_cast<VarDecl>(decl)) {
+            for (const auto* redecl : var->redecls()) {
+                if (decl_has_direct_annot(redecl, tag)) return true;
+            }
+        }
+        return false;
+    }
+
+    static bool record_has_annot(const CXXRecordDecl* rec, llvm::StringRef tag) {
+        if (!rec) return false;
+        const auto* def = rec->getDefinition();
+        const auto* target = def ? def : rec;
+        if (decl_has_direct_annot(target, tag)) return true;
+        if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(target)) {
+            if (const auto* tmpl = spec->getSpecializedTemplate())
+                if (decl_has_direct_annot(tmpl->getTemplatedDecl(), tag)) return true;
+        }
+        return false;
+    }
+
+    static bool is_in_namespace(const Decl* decl, llvm::StringRef ns_name,
+                                bool allow_inline_or_ranges = false) {
+        if (!decl) return false;
+        const DeclContext* dc = decl->getDeclContext()->getRedeclContext();
+        while (dc) {
+            if (const auto* ns = dyn_cast<NamespaceDecl>(dc)) {
+                if (ns->getName() == ns_name) return true;
+                if (allow_inline_or_ranges && (ns->isInlineNamespace() || ns->getName() == "ranges")) {
+                    dc = ns->getParent()->getRedeclContext();
+                    continue;
+                }
+                return false;
+            }
+            break;
+        }
+        return false;
+    }
+
+    static bool is_in_std_or_ranges(const FunctionDecl* callee) {
+        if (!callee) return false;
+        if (callee->isInStdNamespace()) return true;
+        return is_in_namespace(callee, "std", /*allow_inline_or_ranges=*/true);
+    }
+
+    static bool is_safecpp_record(const CXXRecordDecl* rec, llvm::StringRef name) {
+        if (!rec || !rec->getIdentifier() || rec->getName() != name) return false;
+        return is_in_namespace(rec, "safecpp");
+    }
+
+    static bool is_non_owning_sensitive_wrapper(QualType type) {
+        type = type.getNonReferenceType().getCanonicalType();
+        if (const auto* rec = type->getAsCXXRecordDecl())
+            return is_safecpp_record(rec, "sensitive_value");
+        return false;
+    }
+
+    static bool is_sensitive_metadata_field(const FieldDecl* field) {
+        if (!field || !field->getIdentifier() || field->getName() != "len_") return false;
+        const auto* rec = dyn_cast_or_null<CXXRecordDecl>(field->getParent());
+        return is_safecpp_record(rec, "sensitive_value") || is_safecpp_record(rec, "secret_buffer");
+    }
+
+    bool is_sensitive_type(QualType type) const {
+        if (type.isNull()) return false;
+        type = type.getNonReferenceType().getCanonicalType();
+        while (type->isPointerType() || type->isArrayType()) {
+            if (type->isPointerType())
+                type = type->getPointeeType().getCanonicalType();
+            else
+                type = context.getBaseElementType(type).getCanonicalType();
+        }
+        return record_has_annot(type->getAsCXXRecordDecl(), "safecpp.sensitive");
+    }
+
+    bool is_intrinsically_sensitive_decl(const ValueDecl* decl) const {
+        if (!decl) return false;
+        if (const auto* field = dyn_cast<FieldDecl>(decl);
+            field && is_sensitive_metadata_field(field))
+            return false;
+        return has_annot(decl, "safecpp.sensitive") || is_sensitive_type(decl->getType());
+    }
+
+    bool in_scope(SourceLocation loc) const {
+        const auto& source = context.getSourceManager();
+        loc = source.getExpansionLoc(loc);
+        if (loc.isInvalid() || source.isInSystemHeader(loc)) return false;
+        const auto file = source.getFileEntryRefForID(source.getFileID(loc));
+        if (!file) return false;
+        if (checkout.empty()) return true;
+        auto runtime = [&](llvm::StringRef path) {
+            return path.consume_front(checkout) && path.consume_front("/") &&
+                   (path.starts_with("src/runtime/") || path.starts_with("include/rut/runtime/"));
+        };
+        return runtime(file->getName()) || runtime(file->getFileEntry().tryGetRealPathName());
+    }
+
+    void report(SourceRange range, const std::string& reason) {
+        const auto& sm = context.getSourceManager();
+        const SourceLocation loc = sm.getExpansionLoc(range.getBegin());
+        if (!in_scope(loc)) return;
+        if (!reported.emplace(loc.getRawEncoding(), reason).second) return;
+        warnings.report(context, loc, ("[crypto] " + reason).c_str(), sm.getExpansionRange(range));
+    }
+
+    static bool is_secure_zero_name(const FunctionDecl* callee) {
+        if (!callee || !callee->getIdentifier()) return false;
+        const llvm::StringRef name = callee->getName();
+        if (const auto* method = dyn_cast<CXXMethodDecl>(callee)) {
+            if (name == "wipe" && is_safecpp_record(method->getParent(), "secret_buffer"))
+                return true;
+            return false;
+        }
+        if (name == "explicit_zero" || name == "secure_zero" || name == "secure_zero_object") {
+            return is_in_namespace(callee, "safecpp") ||
+                   callee->getEnclosingNamespaceContext()->isTranslationUnit() ||
+                   callee->isExternC();
+        }
+        return name == "explicit_bzero" || name == "OPENSSL_cleanse" ||
+               name == "sodium_memzero" || name == "memset_explicit" || name == "memset_s" ||
+               name == "SecureZeroMemory" || name == "RtlSecureZeroMemory" ||
+               name == "mbedtls_platform_zeroize" || name == "__builtin_memset_explicit";
+    }
+
+    static bool is_secure_zero_callee(const FunctionDecl* callee) {
+        if (!callee) return false;
+        return has_annot(callee, "safecpp.secure_zero") || is_secure_zero_name(callee);
+    }
+
+    static bool is_ct_verdict_callee(const FunctionDecl* callee) {
+        if (!callee || !callee->getIdentifier()) return false;
+        const llvm::StringRef name = callee->getName();
+        if (is_in_namespace(callee, "safecpp") &&
+            (name == "constant_time_equal" || name == "constant_time_is_zero"))
+            return true;
+        if (!isa<CXXMethodDecl>(callee) &&
+            (name == "CRYPTO_memcmp" || name == "sodium_memcmp" || name == "timingsafe_bcmp" ||
+             name == "timingsafe_memcmp" || name == "mbedtls_ct_memcmp"))
+            return true;
+        if (has_annot(callee, "safecpp.constant_time") && callee->getReturnType()->isBooleanType())
+            return true;
+        return false;
+    }
+
+    static bool is_non_ct_compare_callee(const FunctionDecl* callee, llvm::StringRef* out_name) {
+        if (!callee || !callee->getIdentifier()) return false;
+        const llvm::StringRef name = callee->getName();
+        if (const auto* method = dyn_cast<CXXMethodDecl>(callee)) {
+            if (name == "compare" && is_in_namespace(method->getParent(), "std", true)) {
+                if (out_name) *out_name = "std::compare";
+                return true;
+            }
+            return false;
+        }
+        const bool std_or_global = callee->getBuiltinID() != 0 || callee->isExternC() ||
+                                   is_in_std_or_ranges(callee) ||
+                                   callee->getEnclosingNamespaceContext()->isTranslationUnit();
+        if (!std_or_global) return false;
+        if (name == "memcmp" || name == "__builtin_memcmp" || name == "__builtin___memcmp_chk" ||
+            name == "wmemcmp" || name == "bcmp" || name == "__builtin_bcmp" || name == "strcmp" ||
+            name == "__builtin_strcmp" || name == "strncmp" || name == "__builtin_strncmp" ||
+            name == "strcasecmp" || name == "__builtin_strcasecmp" || name == "strncasecmp" ||
+            name == "__builtin_strncasecmp" || name == "memicmp") {
+            if (out_name) *out_name = name;
+            return true;
+        }
+        if (is_in_std_or_ranges(callee) &&
+            (name == "equal" || name == "lexicographical_compare" ||
+             name == "lexicographical_compare_three_way")) {
+            if (out_name) *out_name = name;
+            return true;
+        }
+        return false;
+    }
+
+    static bool is_dse_erasure_callee(const FunctionDecl* callee, llvm::StringRef* out_name) {
+        if (!callee || !callee->getIdentifier() || isa<CXXMethodDecl>(callee)) return false;
+        const llvm::StringRef name = callee->getName();
+        const bool std_or_global = callee->getBuiltinID() != 0 || callee->isExternC() ||
+                                   is_in_std_or_ranges(callee) ||
+                                   callee->getEnclosingNamespaceContext()->isTranslationUnit();
+        if (!std_or_global) return false;
+        if (name == "memset" || name == "__builtin_memset" || name == "__builtin___memset_chk" ||
+            name == "bzero" || name == "__builtin_bzero") {
+            if (out_name) *out_name = name;
+            return true;
+        }
+        if (is_in_std_or_ranges(callee) && (name == "fill" || name == "fill_n")) {
+            if (out_name) *out_name = name;
+            return true;
+        }
+        return false;
+    }
+
+    static bool is_metadata_method_call(const CXXMemberCallExpr* mcall) {
+        if (!mcall) return false;
+        const auto* method = mcall->getMethodDecl();
+        if (!method || !method->getIdentifier()) return false;
+        const auto* parent = method->getParent();
+        const llvm::StringRef name = method->getName();
+        if (is_safecpp_record(parent, "sensitive_value"))
+            return name == "size" || name == "empty" || name == "redact" || name == "try_forward";
+        if (is_safecpp_record(parent, "secret_buffer"))
+            return name == "size" || name == "empty" || name == "redact" || name == "try_assign";
+        return false;
+    }
+
+    static bool is_secret_buffer_alias_check(const BinaryOperator* bin, const FunctionDecl* fn) {
+        if (!bin || !fn || !fn->getIdentifier() || fn->getName() != "try_assign") return false;
+        if (bin->getOpcode() != BO_EQ && bin->getOpcode() != BO_NE) return false;
+        if (!bin->getLHS()->getType()->isPointerType() ||
+            !bin->getRHS()->getType()->isPointerType())
+            return false;
+        const auto* method = dyn_cast<CXXMethodDecl>(fn);
+        return method && is_safecpp_record(method->getParent(), "secret_buffer");
+    }
+
+    static bool stmt_calls_secure_zero(const Stmt* stmt,
+                                       llvm::SmallPtrSetImpl<const FunctionDecl*>& seen,
+                                       unsigned depth) {
+        if (!stmt || depth > 4) return false;
+        if (const auto* call = dyn_cast<CallExpr>(stmt)) {
+            if (const auto* callee = call->getDirectCallee()) {
+                if (is_secure_zero_callee(callee)) return true;
+                const FunctionDecl* def = nullptr;
+                if (callee->hasBody(def) && def && seen.insert(def).second) {
+                    if (stmt_calls_secure_zero(def->getBody(), seen, depth + 1)) return true;
+                }
+            }
+        }
+        for (const Stmt* child : stmt->children()) {
+            if (child && stmt_calls_secure_zero(child, seen, depth)) return true;
+        }
+        return false;
+    }
+
+    static bool record_has_wiping_dtor(const CXXRecordDecl* rec) {
+        if (!rec) return false;
+        const auto* def = rec->getDefinition();
+        if (!def) return is_safecpp_record(rec, "secret_buffer");
+        if (is_safecpp_record(def, "secret_buffer")) return true;
+        if (!def->hasUserDeclaredDestructor()) return false;
+        const CXXDestructorDecl* dtor = def->getDestructor();
+        if (!dtor) return false;
+        if (has_annot(dtor, "safecpp.secure_zero")) return true;
+        const FunctionDecl* dtor_def = nullptr;
+        if (!dtor->hasBody(dtor_def) || !dtor_def) return false;
+        llvm::SmallPtrSet<const FunctionDecl*, 8> seen;
+        seen.insert(dtor_def);
+        return stmt_calls_secure_zero(dtor_def->getBody(), seen, 0);
+    }
+
+    bool is_rule_d_tracked_local(const VarDecl* var) const {
+        if (!var || !var->hasLocalStorage() || isa<ParmVarDecl>(var) || var->isStaticLocal())
+            return false;
+        const QualType type = var->getType();
+        if (type.isNull() || type->isReferenceType() || type->isPointerType() ||
+            type->isDependentType() || type->isIncompleteType())
+            return false;
+        if (!type->isArrayType() && !type->isRecordType()) return false;
+        if (!is_intrinsically_sensitive_decl(var)) return false;
+        if (is_non_owning_sensitive_wrapper(type)) return false;
+        if (record_has_wiping_dtor(type->getAsCXXRecordDecl())) return false;
+        return true;
+    }
+
+    static bool is_null_ptr_expr(const Expr* expr) {
+        expr = unwrap_value_wrappers(expr);
+        if (!expr) return false;
+        if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr))
+            return is_null_ptr_expr(cast->getSubExpr());
+        if (isa<CXXNullPtrLiteralExpr, GNUNullExpr>(expr)) return true;
+        if (const auto* il = dyn_cast<IntegerLiteral>(expr)) return il->getValue() == 0;
+        return false;
+    }
+
+    static bool is_ptr_null_comparison(const BinaryOperator* bin) {
+        if (!bin) return false;
+        const auto op = bin->getOpcode();
+        if (op != BO_EQ && op != BO_NE) return false;
+        const Expr* lhs = bin->getLHS();
+        const Expr* rhs = bin->getRHS();
+        return (lhs->getType()->isPointerType() && is_null_ptr_expr(rhs)) ||
+               (rhs->getType()->isPointerType() && is_null_ptr_expr(lhs));
+    }
+
+    bool is_zero_constant_expr(const Expr* expr) const {
+        if (!expr || expr->isTypeDependent() || expr->isValueDependent()) return false;
+        expr = unwrap_value_wrappers(expr);
+        while (const auto* cast = dyn_cast_or_null<ExplicitCastExpr>(expr)) {
+            if (!cast->getType()->isIntegralOrEnumerationType()) return false;
+            expr = unwrap_value_wrappers(cast->getSubExpr());
+        }
+        if (!expr) return false;
+        if (const auto val = expr->getIntegerConstantExpr(context)) return val->isZero();
+        if (const auto* cl = dyn_cast<CharacterLiteral>(expr)) return cl->getValue() == 0;
+        if (const auto* bl = dyn_cast<CXXBoolLiteralExpr>(expr)) return !bl->getValue();
+        return false;
+    }
+
+    bool is_zero_or_empty_init(const Expr* expr, unsigned depth = 0) const {
+        if (!expr || depth > 12) return true;
+        expr = unwrap_value_wrappers(expr);
+        if (!expr) return true;
+        if (isa<ImplicitValueInitExpr, CXXNullPtrLiteralExpr, GNUNullExpr>(expr)) return true;
+        if (is_zero_constant_expr(expr)) return true;
+        if (const auto* list = dyn_cast<InitListExpr>(expr)) {
+            const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+            const InitListExpr* target = sem ? sem : list;
+            for (const Expr* init : target->inits()) {
+                if (!is_zero_or_empty_init(init, depth + 1)) return false;
+            }
+            if (const Expr* filler = target->getArrayFiller()) {
+                if (!is_zero_or_empty_init(filler, depth + 1)) return false;
+            }
+            return true;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            const auto* cd = ctor->getConstructor();
+            if (!cd || !cd->isDefaultConstructor()) return false;
+            if (!cd->isTrivial() && !cd->isDefaulted()) return false;
+            for (const Expr* arg : ctor->arguments()) {
+                if (!is_zero_or_empty_init(arg, depth + 1)) return false;
+            }
+            if (const auto* rec = cd->getParent(); rec && rec->getDefinition()) {
+                for (const auto* field : rec->getDefinition()->fields()) {
+                    if (field->hasInClassInitializer() &&
+                        !is_zero_or_empty_init(field->getInClassInitializer(), depth + 1))
+                        return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    static const Expr* unwrap_value_wrappers(const Expr* expr) {
+        while (expr) {
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr))
+                expr = cleanups->getSubExpr();
+            else if (const auto* bind = dyn_cast<CXXBindTemporaryExpr>(expr))
+                expr = bind->getSubExpr();
+            else if (const auto* mat = dyn_cast<MaterializeTemporaryExpr>(expr))
+                expr = mat->getSubExpr();
+            else if (const auto* constant = dyn_cast<ConstantExpr>(expr))
+                expr = constant->getSubExpr();
+            else if (const auto* subst = dyn_cast<SubstNonTypeTemplateParmExpr>(expr))
+                expr = subst->getReplacement();
+            else
+                break;
+        }
+        return expr;
+    }
+
+    static const VarDecl* canonical_local_var(const VarDecl* var) {
+        if (!var) return nullptr;
+        llvm::SmallPtrSet<const VarDecl*, 8> seen;
+        const VarDecl* cur = var;
+        for (unsigned depth = 0; cur && depth < 16; ++depth) {
+            if (!seen.insert(cur).second) return cur;
+            if (!cur->getType()->isReferenceType() || !cur->hasLocalStorage() || !cur->hasInit())
+                return cur;
+            const Expr* init = cur->getInit()->IgnoreParenImpCasts();
+            const auto* ref = dyn_cast<DeclRefExpr>(init);
+            if (!ref) return cur;
+            const auto* target = dyn_cast<VarDecl>(ref->getDecl());
+            if (!target) return cur;
+            cur = target;
+        }
+        return cur;
+    }
+
+    static const VarDecl* direct_var(const Expr* expr) {
+        if (!expr) return nullptr;
+        expr = expr->IgnoreParenImpCasts();
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr))
+            return canonical_local_var(dyn_cast<VarDecl>(ref->getDecl()));
+        return nullptr;
+    }
+
+    static bool is_non_temp_lvalue_init(const Expr* init) {
+        if (!init) return false;
+        init = init->IgnoreParenImpCasts();
+        if (!init || !init->isLValue()) return false;
+        const Expr* base = init;
+        for (unsigned step = 0; base && step < 16; ++step) {
+            base = base->IgnoreParenImpCasts();
+            if (isa<ExprWithCleanups, MaterializeTemporaryExpr, CXXBindTemporaryExpr>(base))
+                return false;
+            if (const auto* mem = dyn_cast<MemberExpr>(base)) {
+                if (mem->isArrow()) break;
+                base = mem->getBase();
+            } else if (const auto* sub = dyn_cast<ArraySubscriptExpr>(base)) {
+                base = sub->getBase();
+            } else {
+                break;
+            }
+        }
+        return true;
+    }
+
+    static const Expr* local_ref_target_expr(const VarDecl* var, unsigned depth = 0) {
+        if (!var || depth > 16 || !var->getType()->isReferenceType() || !var->hasLocalStorage() ||
+            !var->hasInit())
+            return nullptr;
+        const Expr* init = var->getInit()->IgnoreParenImpCasts();
+        if (!is_non_temp_lvalue_init(init)) return nullptr;
+        // Follow direct variable/dot-member references (not pointer-indirected lvalues).
+        const Expr* cur = init;
+        for (unsigned step = 0; cur && step < 16; ++step) {
+            cur = cur->IgnoreParenImpCasts();
+            if (const auto* mem = dyn_cast<MemberExpr>(cur)) {
+                if (mem->isArrow() && !isa<CXXThisExpr>(mem->getBase()->IgnoreParenImpCasts()))
+                    return nullptr;
+                cur = mem->getBase();
+                continue;
+            }
+            if (const auto* ref = dyn_cast<DeclRefExpr>(cur)) {
+                if (const auto* v = dyn_cast<VarDecl>(ref->getDecl()); v) return init;
+            }
+            if (isa<CXXThisExpr>(cur)) return init;
+            return nullptr;
+        }
+        return nullptr;
+    }
+
+    static bool member_path(const Expr* expr, FieldPath& out, unsigned depth = 0) {
+        if (!expr || depth > 16) return false;
+        std::vector<const FieldDecl*> reversed;
+        const Expr* cur = expr->IgnoreParenImpCasts();
+        for (unsigned step = 0; cur && step < 16; ++step) {
+            if (const auto* mem = dyn_cast<MemberExpr>(cur)) {
+                if (reversed.size() >= 16) return false;
+                const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl());
+                if (!field) return false;
+                const Expr* base = mem->getBase()->IgnoreParenImpCasts();
+                if (mem->isArrow() && !isa<CXXThisExpr>(base)) return false;
+                reversed.push_back(field->getCanonicalDecl());
+                cur = base;
+                continue;
+            }
+            if (const auto* ref = dyn_cast<DeclRefExpr>(cur)) {
+                if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
+                    if (const Expr* target = local_ref_target_expr(var, depth + 1)) {
+                        cur = target->IgnoreParenImpCasts();
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        if (reversed.empty()) return false;
+        if (isa<CXXThisExpr>(cur)) {
+            out.first = nullptr;
+            out.second.assign(reversed.rbegin(), reversed.rend());
+            return true;
+        }
+        const auto* var = direct_var(cur);
+        if (!var) return false;
+        out.first = var;
+        out.second.assign(reversed.rbegin(), reversed.rend());
+        return true;
+    }
+
+    bool collect_write_targets(const Expr* expr, const CryptoState& state,
+                               llvm::SmallVectorImpl<WriteTarget>& out, unsigned depth = 0,
+                               bool* all_resolved = nullptr) const {
+        if (!expr || depth > 16) {
+            if (all_resolved) *all_resolved = false;
+            return false;
+        }
+        expr = expr->IgnoreParenImpCasts();
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            const size_t before = out.size();
+            collect_write_targets(cond->getTrueExpr(), state, out, depth + 1, all_resolved);
+            collect_write_targets(cond->getFalseExpr(), state, out, depth + 1, all_resolved);
+            for (size_t i = before; i < out.size(); ++i) out[i].is_weak = true;
+            return out.size() > before;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+            bin && bin->getOpcode() == BO_Comma) {
+            return collect_write_targets(bin->getRHS(), state, out, depth + 1, all_resolved);
+        }
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
+                const auto* canonical = canonical_local_var(var);
+                if (canonical && canonical != var && !state.ref_targets.count(canonical) &&
+                    !state.ref_unknown.count(canonical)) {
+                    out.push_back({{}, canonical, false, false, false});
+                    return true;
+                }
+                if (const Expr* target = local_ref_target_expr(var, depth + 1))
+                    return collect_write_targets(target, state, out, depth + 1, all_resolved);
+                if (var->getType()->isReferenceType() && var->hasLocalStorage()) {
+                    const size_t before = out.size();
+                    if (auto it = state.ref_targets.find(var); it != state.ref_targets.end()) {
+                        for (WriteTarget t : it->second) {
+                            t.is_weak = true;
+                            out.push_back(std::move(t));
+                        }
+                    }
+                    if (state.ref_unknown.count(var) != 0 || out.size() == before) {
+                        if (all_resolved) *all_resolved = false;
+                        out.push_back({{}, var, false, true, true});
+                    }
+                    return out.size() > before;
+                }
+                out.push_back({{}, canonical ? canonical : var, false, false, false});
+                return true;
+            }
+        }
+        if (const auto* sub = dyn_cast<ArraySubscriptExpr>(expr)) {
+            const size_t before = out.size();
+            std::set<WriteTarget> ptr_targets;
+            const bool ptr_ok =
+                collect_pointer_expr_targets(sub->getBase(), state, ptr_targets, depth + 1);
+            for (WriteTarget t : ptr_targets) {
+                t.is_weak = true;
+                t.via_indirection = true;
+                out.push_back(std::move(t));
+            }
+            if (ptr_ok && out.size() > before) return true;
+            if (all_resolved) *all_resolved = false;
+            const size_t fb = out.size();
+            collect_write_targets(sub->getBase(), state, out, depth + 1);
+            for (size_t i = fb; i < out.size(); ++i) {
+                out[i].is_weak = true;
+                out[i].via_indirection = true;
+            }
+            return out.size() > before;
+        }
+        if (const auto* uop = dyn_cast<UnaryOperator>(expr); uop && uop->getOpcode() == UO_Deref) {
+            const size_t before = out.size();
+            std::set<WriteTarget> ptr_targets;
+            const bool ptr_ok =
+                collect_pointer_expr_targets(uop->getSubExpr(), state, ptr_targets, depth + 1);
+            for (WriteTarget t : ptr_targets) {
+                t.is_weak = true;
+                out.push_back(std::move(t));
+            }
+            if (ptr_ok && out.size() > before) return true;
+            if (all_resolved) *all_resolved = false;
+            return out.size() > before;
+        }
+        if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
+            FieldPath path;
+            if (member_path(mem, path, depth + 1)) {
+                out.push_back({std::move(path), nullptr, true, false, false});
+                return true;
+            }
+            if (mem->isArrow() && !isa<CXXThisExpr>(mem->getBase()->IgnoreParenImpCasts())) {
+                const size_t before = out.size();
+                std::set<WriteTarget> ptr_targets;
+                const bool ptr_ok =
+                    collect_pointer_expr_targets(mem->getBase(), state, ptr_targets, depth + 1);
+                for (WriteTarget t : ptr_targets) {
+                    t.is_weak = true;
+                    t.via_indirection = true;
+                    out.push_back(std::move(t));
+                }
+                if (ptr_ok && out.size() > before) return true;
+                if (all_resolved) *all_resolved = false;
+                return out.size() > before;
+            }
+            const size_t before = out.size();
+            collect_write_targets(mem->getBase(), state, out, depth + 1, all_resolved);
+            for (size_t i = before; i < out.size(); ++i) {
+                out[i].is_weak = true;
+                out[i].via_indirection = true;
+            }
+            return out.size() > before;
+        }
+        if (all_resolved) *all_resolved = false;
+        return false;
+    }
+
+    static bool is_const_zero_offset(const Expr* expr, ASTContext& ctx) {
+        if (!expr || expr->isTypeDependent() || expr->isValueDependent()) return false;
+        if (const auto val = expr->getIntegerConstantExpr(ctx)) return val->isZero();
+        return false;
+    }
+
+    bool collect_pointer_expr_targets(const Expr* expr, const CryptoState& state,
+                                      std::set<WriteTarget>& out, unsigned depth = 0) const {
+        if (!expr || depth > 16) return false;
+        expr = unwrap_value_wrappers(expr);
+        if (!expr) return false;
+        if (is_null_ptr_expr(expr)) return true;
+        if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr))
+            return collect_pointer_expr_targets(cast->getSubExpr(), state, out, depth + 1);
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            std::set<WriteTarget> t_out;
+            std::set<WriteTarget> f_out;
+            const bool t =
+                collect_pointer_expr_targets(cond->getTrueExpr(), state, t_out, depth + 1);
+            const bool f =
+                collect_pointer_expr_targets(cond->getFalseExpr(), state, f_out, depth + 1);
+            for (WriteTarget wt : t_out) {
+                wt.is_weak = true;
+                out.insert(std::move(wt));
+            }
+            for (WriteTarget wt : f_out) {
+                wt.is_weak = true;
+                out.insert(std::move(wt));
+            }
+            return t && f;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
+            if (bin->getOpcode() == BO_Comma)
+                return collect_pointer_expr_targets(bin->getRHS(), state, out, depth + 1);
+            if (bin->getOpcode() == BO_Add || bin->getOpcode() == BO_Sub) {
+                const Expr* ptr = bin->getLHS()->getType()->isPointerType()
+                                      ? bin->getLHS()
+                                      : (bin->getRHS()->getType()->isPointerType() ? bin->getRHS()
+                                                                                   : nullptr);
+                const Expr* off = (ptr == bin->getLHS()) ? bin->getRHS() : bin->getLHS();
+                if (!ptr) return false;
+                const bool zero_off = is_const_zero_offset(off, context);
+                std::set<WriteTarget> base_out;
+                const bool ok = collect_pointer_expr_targets(ptr, state, base_out, depth + 1);
+                for (WriteTarget wt : base_out) {
+                    if (!zero_off) {
+                        wt.is_weak = true;
+                        wt.via_indirection = true;
+                    }
+                    out.insert(std::move(wt));
+                }
+                return ok && !base_out.empty();
+            }
+            return false;
+        }
+        if (const Expr* addr_sub = safecpp_addr_of_operand(expr)) {
+            const Expr* inner = addr_sub->IgnoreParenImpCasts();
+            if (const auto* sub = dyn_cast<ArraySubscriptExpr>(inner)) {
+                const bool zero_idx = is_const_zero_offset(sub->getIdx(), context);
+                std::set<WriteTarget> base_out;
+                const bool ok =
+                    collect_pointer_expr_targets(sub->getBase(), state, base_out, depth + 1);
+                for (WriteTarget wt : base_out) {
+                    if (!zero_idx) {
+                        wt.is_weak = true;
+                        wt.via_indirection = true;
+                    }
+                    out.insert(std::move(wt));
+                }
+                return ok && !base_out.empty();
+            }
+            llvm::SmallVector<WriteTarget, 4> direct;
+            if (!collect_write_targets(addr_sub, state, direct, depth + 1)) return false;
+            for (WriteTarget& wt : direct) out.insert(std::move(wt));
+            return !out.empty();
+        }
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
+                if (const Expr* ref_target = local_ref_target_expr(var, depth + 1))
+                    return collect_pointer_expr_targets(ref_target, state, out, depth + 1);
+                const auto* canonical = canonical_local_var(var);
+                if (canonical) {
+                    if (canonical->getType()->isArrayType()) {
+                        out.insert({{}, canonical, false, false, false});
+                        return true;
+                    }
+                    const FieldPath key{canonical, {}};
+                    if (auto it = state.ptr_targets.find(key);
+                        it != state.ptr_targets.end() && !it->second.empty()) {
+                        out.insert(it->second.begin(), it->second.end());
+                        return state.ptr_unknown.count(key) == 0;
+                    }
+                }
+            }
+            return false;
+        }
+        if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
+            FieldPath path;
+            if (member_path(mem, path, depth + 1)) {
+                if (auto it = state.ptr_targets.find(path);
+                    it != state.ptr_targets.end() && !it->second.empty()) {
+                    out.insert(it->second.begin(), it->second.end());
+                    return state.ptr_unknown.count(path) == 0;
+                }
+                if (mem->getType()->isArrayType()) {
+                    out.insert({std::move(path), nullptr, true, false, false});
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(expr)) {
+            const auto* method = mcall->getMethodDecl();
+            if (method && method->getIdentifier() && method->getName() == "data")
+                return collect_pointer_expr_targets(mcall->getImplicitObjectArgument(), state, out,
+                                                    depth + 1);
+        }
+        return false;
+    }
+
+    static bool is_field_tainted(const FieldPath& path, const CryptoState& state) {
+        for (auto it = state.fields.lower_bound({path.first, {}});
+             it != state.fields.end() && it->first == path.first; ++it) {
+            if (CryptoState::is_prefix(it->second, path.second) ||
+                CryptoState::is_prefix(path.second, it->second))
+                return true;
+        }
+        return false;
+    }
+
+    bool target_is_tainted(const WriteTarget& t, const CryptoState& state) const {
+        if (t.is_field) {
+            if (is_field_tainted(t.field, state)) return true;
+            if (is_intrinsically_sensitive_decl(t.field.first)) return true;
+            for (const auto* f : t.field.second)
+                if (is_intrinsically_sensitive_decl(f)) return true;
+            return false;
+        }
+        if (t.var) {
+            return state.vars.count(t.var) != 0 || state.has_any_field_for(t.var) ||
+                   is_intrinsically_sensitive_decl(t.var);
+        }
+        return false;
+    }
+
+    bool base_has_tainted_ptr_target(const VarDecl* base, const CryptoState& state) const {
+        for (auto it = state.ptr_targets.lower_bound({base, {}});
+             it != state.ptr_targets.end() && it->first.first == base; ++it) {
+            for (const WriteTarget& t : it->second)
+                if (target_is_tainted(t, state)) return true;
+        }
+        return false;
+    }
+
+    bool var_is_sensitive_capture(const VarDecl* var, const CryptoState& state,
+                                  unsigned depth) const {
+        if (!var || depth > 24) return false;
+        if (is_intrinsically_sensitive_decl(var)) return true;
+        if (state.vars.count(var) || state.has_any_field_for(var) ||
+            base_has_tainted_ptr_target(var, state))
+            return true;
+        const auto* canonical = canonical_local_var(var);
+        if (canonical && canonical != var &&
+            (state.vars.count(canonical) || state.has_any_field_for(canonical) ||
+             base_has_tainted_ptr_target(canonical, state)))
+            return true;
+        if (const Expr* ref_target = local_ref_target_expr(var, depth + 1)) {
+            if (expr_is_sensitive(ref_target, state, depth + 1)) return true;
+        } else if (auto it = state.ref_targets.find(var); it != state.ref_targets.end()) {
+            for (const WriteTarget& t : it->second)
+                if (target_is_tainted(t, state)) return true;
+        }
+        return false;
+    }
+
+    bool expr_is_sensitive(const Expr* expr, const CryptoState& state, unsigned depth = 0) const {
+        if (!expr || depth > 24) return false;
+        // Preserve pointer-to-bool implicit conversion so `if (secret_ptr)` is allowed.
+        const Expr* raw = expr->IgnoreParens();
+        if (const auto* ic = dyn_cast<ImplicitCastExpr>(raw)) {
+            if (ic->getCastKind() == CK_PointerToBoolean ||
+                ic->getCastKind() == CK_MemberPointerToBoolean)
+                return false;
+        }
+        expr = unwrap_value_wrappers(expr);
+        if (!expr) return false;
+        if (const auto* def_arg = dyn_cast<CXXDefaultArgExpr>(expr))
+            return expr_is_sensitive(def_arg->getExpr(), state, depth + 1);
+        if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(expr))
+            return expr_is_sensitive(def_init->getExpr(), state, depth + 1);
+        if (const auto* opaque = dyn_cast<OpaqueValueExpr>(expr))
+            return expr_is_sensitive(opaque->getSourceExpr(), state, depth + 1);
+
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call);
+                mcall && is_metadata_method_call(mcall))
+                return false;
+            if (const auto* callee = call->getDirectCallee()) {
+                if (has_annot(callee, "safecpp.redacted")) return false;
+                if (is_ct_verdict_callee(callee)) return false;
+                if (has_annot(callee, "safecpp.sensitive")) return true;
+            }
+            if (is_sensitive_type(call->getType())) return true;
+            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                if (expr_is_sensitive(mcall->getImplicitObjectArgument(), state, depth + 1))
+                    return true;
+            }
+            for (const Expr* arg : call->arguments()) {
+                if (expr_is_sensitive(arg, state, depth + 1)) return true;
+            }
+            return false;
+        }
+
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
+            if (bin->getOpcode() == BO_Comma)
+                return expr_is_sensitive(bin->getRHS(), state, depth + 1);
+            if (is_ptr_null_comparison(bin)) return false;
+            return expr_is_sensitive(bin->getLHS(), state, depth + 1) ||
+                   expr_is_sensitive(bin->getRHS(), state, depth + 1);
+        }
+        if (const auto* uop = dyn_cast<UnaryOperator>(expr)) {
+            if (uop->getOpcode() == UO_LNot &&
+                uop->getSubExpr()->IgnoreParenImpCasts()->getType()->isPointerType())
+                return false;
+            if (uop->getOpcode() == UO_Deref) {
+                std::set<WriteTarget> ptr_targets;
+                collect_pointer_expr_targets(uop->getSubExpr(), state, ptr_targets, depth + 1);
+                for (const WriteTarget& t : ptr_targets)
+                    if (target_is_tainted(t, state)) return true;
+            }
+            return expr_is_sensitive(uop->getSubExpr(), state, depth + 1);
+        }
+
+        if (is_sensitive_type(expr->getType())) return true;
+        if (expr->getType()->isPointerType()) {
+            std::set<WriteTarget> ptr_targets;
+            collect_pointer_expr_targets(expr, state, ptr_targets, depth + 1);
+            for (const WriteTarget& t : ptr_targets)
+                if (target_is_tainted(t, state)) return true;
+        }
+
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (has_annot(ref->getDecl(), "safecpp.sensitive")) return true;
+            if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
+                if (const Expr* ref_target = local_ref_target_expr(var, depth + 1)) {
+                    if (expr_is_sensitive(ref_target, state, depth + 1)) return true;
+                } else if (var->getType()->isReferenceType() && var->hasLocalStorage()) {
+                    if (auto it = state.ref_targets.find(var); it != state.ref_targets.end()) {
+                        for (const WriteTarget& t : it->second)
+                            if (target_is_tainted(t, state)) return true;
+                        if (state.ref_unknown.count(var) == 0 && !it->second.empty())
+                            return state.vars.count(var) != 0;
+                    }
+                }
+                const auto* canonical = canonical_local_var(var);
+                if (state.vars.count(var) || state.has_any_field_for(var) ||
+                    (canonical &&
+                     (state.vars.count(canonical) || state.has_any_field_for(canonical))))
+                    return true;
+            }
+            return false;
+        }
+        if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
+            const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl());
+            if (field && is_sensitive_metadata_field(field)) return false;
+            if (has_annot(mem->getMemberDecl(), "safecpp.sensitive")) return true;
+            if (FieldPath path; member_path(mem, path, depth + 1)) {
+                if (is_field_tainted(path, state)) return true;
+                if (is_intrinsically_sensitive_decl(path.first)) return true;
+                for (const auto* f : path.second)
+                    if (is_intrinsically_sensitive_decl(f)) return true;
+                return false;
+            }
+            return expr_is_sensitive(mem->getBase(), state, depth + 1);
+        }
+        if (const auto* sub = dyn_cast<ArraySubscriptExpr>(expr)) {
+            std::set<WriteTarget> ptr_targets;
+            collect_pointer_expr_targets(sub->getBase(), state, ptr_targets, depth + 1);
+            for (const WriteTarget& t : ptr_targets)
+                if (target_is_tainted(t, state)) return true;
+            return expr_is_sensitive(sub->getBase(), state, depth + 1);
+        }
+        if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr))
+            return expr_is_sensitive(cast->getSubExpr(), state, depth + 1);
+        if (const auto* cond = dyn_cast<AbstractConditionalOperator>(expr))
+            return expr_is_sensitive(cond->getTrueExpr(), state, depth + 1) ||
+                   expr_is_sensitive(cond->getFalseExpr(), state, depth + 1);
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            for (const Expr* arg : ctor->arguments())
+                if (expr_is_sensitive(arg, state, depth + 1)) return true;
+            return false;
+        }
+        if (const auto* list = dyn_cast<InitListExpr>(expr)) {
+            const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+            const InitListExpr* target = sem ? sem : list;
+            for (const Expr* init : target->inits())
+                if (expr_is_sensitive(init, state, depth + 1)) return true;
+            if (const Expr* filler = target->getArrayFiller())
+                if (expr_is_sensitive(filler, state, depth + 1)) return true;
+            return false;
+        }
+        if (const auto* paren = dyn_cast<CXXParenListInitExpr>(expr)) {
+            for (const Expr* init : paren->getInitExprs())
+                if (expr_is_sensitive(init, state, depth + 1)) return true;
+            return false;
+        }
+        return false;
+    }
+
+    static bool is_comparison_op_call(const CXXOperatorCallExpr* op_call) {
+        if (!op_call) return false;
+        const auto op = op_call->getOperator();
+        return op == OO_EqualEqual || op == OO_ExclaimEqual || op == OO_Less ||
+               op == OO_LessEqual || op == OO_Greater || op == OO_GreaterEqual ||
+               op == OO_Spaceship;
+    }
+
+    bool is_rule_a_expr(const Expr* expr, const CryptoState& state) const {
+        expr = unwrap_value_wrappers(expr);
+        if (!expr) return false;
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            llvm::StringRef name;
+            if (is_non_ct_compare_callee(call->getDirectCallee(), &name)) {
+                for (const Expr* arg : call->arguments())
+                    if (expr_is_sensitive(arg, state)) return true;
+            }
+            return false;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr); bin && bin->isComparisonOp()) {
+            if (is_ptr_null_comparison(bin)) return false;
+            if (is_secret_buffer_alias_check(bin, current_fn)) return false;
+            return expr_is_sensitive(bin->getLHS(), state) ||
+                   expr_is_sensitive(bin->getRHS(), state);
+        }
+        if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(expr);
+            op_call && is_comparison_op_call(op_call)) {
+            for (const Expr* arg : op_call->arguments())
+                if (expr_is_sensitive(arg, state)) return true;
+        }
+        return false;
+    }
+
+    void check_branch_cond(const Expr* cond, const CryptoState& state, unsigned depth = 0) {
+        if (!cond || depth > 24) return;
+        const Expr* peeled = cond->IgnoreParens();
+        if (const auto* ic = dyn_cast<ImplicitCastExpr>(peeled)) {
+            if (ic->getCastKind() == CK_PointerToBoolean ||
+                ic->getCastKind() == CK_MemberPointerToBoolean)
+                return;
+            check_branch_cond(ic->getSubExpr(), state, depth + 1);
+            return;
+        }
+        if (const auto* ec = dyn_cast<ExplicitCastExpr>(peeled)) {
+            if (ec->getType()->isBooleanType()) {
+                check_branch_cond(ec->getSubExpr(), state, depth + 1);
+                return;
+            }
+        }
+        if (const auto* uop = dyn_cast<UnaryOperator>(peeled); uop && uop->getOpcode() == UO_LNot) {
+            check_branch_cond(uop->getSubExpr(), state, depth + 1);
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(peeled)) {
+            if (bin->getOpcode() == BO_LAnd || bin->getOpcode() == BO_LOr) {
+                check_branch_cond(bin->getLHS(), state, depth + 1);
+                check_branch_cond(bin->getRHS(), state, depth + 1);
+                return;
+            }
+            if (bin->isComparisonOp()) {
+                // Pointer-vs-null checks are safe; sensitive comparisons are handled by Rule A.
+                return;
+            }
+            if (bin->getOpcode() == BO_Comma) {
+                check_branch_cond(bin->getRHS(), state, depth + 1);
+                return;
+            }
+        }
+        if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(peeled);
+            op_call && is_comparison_op_call(op_call)) {
+            return;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(peeled)) {
+            llvm::StringRef name;
+            if (is_non_ct_compare_callee(call->getDirectCallee(), &name)) return;
+        }
+        if (peeled->getType()->isPointerType() || peeled->getType()->isMemberPointerType()) return;
+        if (expr_is_sensitive(peeled, state)) {
+            report(peeled->getSourceRange(), "secret-dependent branch condition on sensitive data");
+        }
+    }
+
+    static bool is_direct_non_ct_compare_call(const Expr* expr) {
+        expr = unwrap_value_wrappers(expr);
+        const auto* call = dyn_cast_or_null<CallExpr>(expr);
+        if (!call) return false;
+        llvm::StringRef name;
+        return is_non_ct_compare_callee(call->getDirectCallee(), &name);
+    }
+
+    void check_zero_loop_assign(const Stmt* stmt, const Expr* lhs, const Expr* rhs,
+                                const CryptoState& state) {
+        if (current_fn_is_secure_zero) return;
+        if (!loop_zero_assigns.count(stmt)) return;
+        if (!lhs || !rhs || !is_zero_constant_expr(rhs)) return;
+        const Expr* target = lhs->IgnoreParens();
+        // Volatile element writes are explicitly allowed as anti-DSE erasure.
+        if (target->getType().isVolatileQualified()) return;
+        const Expr* base = nullptr;
+        if (const auto* sub = dyn_cast<ArraySubscriptExpr>(target)) {
+            base = sub->getBase();
+        } else if (const auto* uop = dyn_cast<UnaryOperator>(target);
+                   uop && uop->getOpcode() == UO_Deref) {
+            base = uop->getSubExpr();
+        } else if (const auto* ref = dyn_cast<DeclRefExpr>(target)) {
+            // Range-for reference element binding: `for (u8& b : buf) b = 0;`.
+            if (const auto* v = dyn_cast<VarDecl>(ref->getDecl());
+                v && v->getType()->isReferenceType() && !v->getType().getNonReferenceType().isVolatileQualified()) {
+                if (expr_is_sensitive(target, state)) {
+                    report(stmt->getSourceRange(),
+                           "DSE-vulnerable non-volatile zeroing loop on sensitive buffer "
+                           "(use volatile write or safecpp::secure_zero)");
+                }
+            }
+            return;
+        }
+        if (!base) return;
+        if (expr_is_sensitive(base, state)) {
+            report(stmt->getSourceRange(),
+                   "DSE-vulnerable non-volatile zeroing loop on sensitive buffer "
+                   "(use volatile write or safecpp::secure_zero)");
+        }
+    }
+
+    void check_stmt_rules(const Stmt* stmt, const CryptoState& state, unsigned depth = 0) {
+        if (!stmt || depth > 32) return;
+        if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt)) return;
+
+        if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(stmt)) {
+            if (op_call->getOperator() == OO_Subscript && op_call->getNumArgs() >= 2) {
+                if (expr_is_sensitive(op_call->getArg(1), state)) {
+                    report(op_call->getArg(1)->getSourceRange(),
+                           "secret-dependent array subscript (cache-timing side-channel)");
+                }
+            } else if (is_comparison_op_call(op_call) && !current_fn_is_ct &&
+                       !range_for_conds.count(op_call)) {
+                bool any_sens = false;
+                for (const Expr* arg : op_call->arguments())
+                    if (expr_is_sensitive(arg, state)) any_sens = true;
+                if (any_sens) {
+                    report(op_call->getSourceRange(),
+                           "non-constant-time comparison operator on sensitive data "
+                           "(use safecpp::constant_time_equal or SAFECPP_CONSTANT_TIME)");
+                }
+            } else if (op_call->getOperator() == OO_Equal && op_call->getNumArgs() == 2) {
+                check_zero_loop_assign(op_call, op_call->getArg(0), op_call->getArg(1), state);
+            }
+        } else if (const auto* call = dyn_cast<CallExpr>(stmt)) {
+            const FunctionDecl* callee = call->getDirectCallee();
+            llvm::StringRef cmp_name;
+            llvm::StringRef erase_name;
+            if (is_non_ct_compare_callee(callee, &cmp_name)) {
+                bool any_sens = false;
+                if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                    if (expr_is_sensitive(mcall->getImplicitObjectArgument(), state))
+                        any_sens = true;
+                }
+                for (const Expr* arg : call->arguments()) {
+                    if (expr_is_sensitive(arg, state)) {
+                        any_sens = true;
+                        break;
+                    }
+                }
+                if (any_sens) {
+                    report(call->getSourceRange(),
+                           "non-constant-time comparison '" + cmp_name.str() +
+                               "' on sensitive data (use safecpp::constant_time_equal)");
+                }
+            } else if (is_dse_erasure_callee(callee, &erase_name) && call->getNumArgs() >= 1) {
+                if (expr_is_sensitive(call->getArg(0), state)) {
+                    report(call->getSourceRange(),
+                           "DSE-vulnerable erasure '" + erase_name.str() +
+                               "' on sensitive data (use safecpp::secure_zero or "
+                               "safecpp::explicit_zero)");
+                }
+            }
+        } else if (const auto* bin = dyn_cast<BinaryOperator>(stmt)) {
+            if (bin->getOpcode() == BO_Assign) {
+                check_zero_loop_assign(bin, bin->getLHS(), bin->getRHS(), state);
+            } else if (bin->isComparisonOp()) {
+                if (!current_fn_is_ct && !range_for_conds.count(bin) &&
+                    !is_ptr_null_comparison(bin) &&
+                    !is_secret_buffer_alias_check(bin, current_fn)) {
+                    const bool lhs_is_cmp_call = is_direct_non_ct_compare_call(bin->getLHS());
+                    const bool rhs_is_cmp_call = is_direct_non_ct_compare_call(bin->getRHS());
+                    const bool lhs_sens =
+                        !lhs_is_cmp_call && expr_is_sensitive(bin->getLHS(), state);
+                    const bool rhs_sens =
+                        !rhs_is_cmp_call && expr_is_sensitive(bin->getRHS(), state);
+                    if (lhs_sens || rhs_sens) {
+                        report(bin->getSourceRange(),
+                               "non-constant-time comparison operator on sensitive data "
+                               "(use safecpp::constant_time_equal or SAFECPP_CONSTANT_TIME)");
+                    }
+                }
+            }
+        } else if (const auto* sub = dyn_cast<ArraySubscriptExpr>(stmt)) {
+            if (expr_is_sensitive(sub->getIdx(), state)) {
+                report(sub->getIdx()->getSourceRange(),
+                       "secret-dependent array subscript (cache-timing side-channel)");
+            }
+        } else if (const auto* uop = dyn_cast<UnaryOperator>(stmt);
+                   uop && uop->getOpcode() == UO_Deref) {
+            const Expr* inner = uop->getSubExpr()->IgnoreParenImpCasts();
+            if (const auto* bin = dyn_cast<BinaryOperator>(inner);
+                bin && (bin->getOpcode() == BO_Add || bin->getOpcode() == BO_Sub)) {
+                const Expr* off =
+                    bin->getLHS()->getType()->isPointerType() ? bin->getRHS() : bin->getLHS();
+                if (expr_is_sensitive(off, state)) {
+                    report(uop->getSourceRange(),
+                           "secret-dependent pointer offset dereference "
+                           "(cache-timing side-channel)");
+                }
+            }
+        } else if (const auto* cond = dyn_cast<ConditionalOperator>(stmt)) {
+            check_branch_cond(cond->getCond(), state);
+        } else if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(stmt)) {
+            check_branch_cond(bcond->getCond(), state);
+        }
+
+        for (const Stmt* child : stmt->children()) {
+            if (child) check_stmt_rules(child, state, depth + 1);
+        }
+    }
+
+    void taint_write_targets(llvm::ArrayRef<WriteTarget> targets, CryptoState& state) const {
+        for (const WriteTarget& t : targets) {
+            if (t.is_field) {
+                state.fields.insert(t.field);
+            } else if (t.var) {
+                state.vars.insert(t.var);
+            }
+        }
+    }
+
+    void dirty_write_targets(llvm::ArrayRef<WriteTarget> targets, CryptoState& state) const {
+        if (current_fn_is_secure_zero) return;
+        for (const WriteTarget& t : targets) {
+            const VarDecl* v = t.is_field ? t.field.first : t.var;
+            if (v && is_rule_d_tracked_local(v)) state.dirty_locals.insert(v);
+        }
+    }
+
+    void clear_taint_strong(const WriteTarget& t, CryptoState& state) const {
+        if (t.is_weak || t.via_indirection) return;
+        if (t.is_field) {
+            state.erase_field_subtree(t.field);
+        } else if (t.var && !is_intrinsically_sensitive_decl(t.var)) {
+            state.vars.erase(t.var);
+            state.erase_all_fields_for(t.var);
+        }
+    }
+
+    void apply_assignment(const Expr* lhs_expr, const Expr* rhs_expr, bool is_plain_assign,
+                          CryptoState& state) {
+        if (!lhs_expr || !rhs_expr) return;
+        const bool rhs_sensitive = expr_is_sensitive(rhs_expr, state);
+        llvm::SmallVector<WriteTarget, 4> targets;
+        bool all_resolved = true;
+        collect_write_targets(lhs_expr, state, targets, 0, &all_resolved);
+
+        if (rhs_sensitive) {
+            taint_write_targets(targets, state);
+        } else if (is_plain_assign && all_resolved && targets.size() == 1 && !targets[0].is_weak &&
+                   !targets[0].via_indirection) {
+            clear_taint_strong(targets[0], state);
+        }
+
+        // Update pointer alias map on plain pointer assignments.
+        const QualType lhs_type = lhs_expr->getType().getNonReferenceType();
+        if (is_plain_assign && lhs_type->isPointerType() && targets.size() == 1 &&
+            !targets[0].is_weak && !targets[0].via_indirection) {
+            const FieldPath key =
+                targets[0].is_field ? targets[0].field : FieldPath{targets[0].var, {}};
+            std::set<WriteTarget> ptr_targets;
+            const bool ptr_ok = collect_pointer_expr_targets(rhs_expr, state, ptr_targets);
+            state.set_ptr_targets(key, ptr_targets, ptr_ok);
+        }
+
+        dirty_write_targets(targets, state);
+    }
+
+    void handle_secure_zero_call(const CallExpr* call, const FunctionDecl* callee,
+                                 CryptoState& state) const {
+        if (!callee || !is_secure_zero_callee(callee)) return;
+        // Member wipe method (e.g. `k.wipe()`).
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+            llvm::SmallVector<WriteTarget, 4> targets;
+            bool all_ok = true;
+            collect_write_targets(mcall->getImplicitObjectArgument(), state, targets, 0, &all_ok);
+            if (all_ok && targets.size() == 1 && !targets[0].is_weak &&
+                !targets[0].via_indirection && !targets[0].is_field && targets[0].var) {
+                state.dirty_locals.erase(targets[0].var);
+            }
+            return;
+        }
+        if (call->getNumArgs() < 1) return;
+        const Expr* dst = call->getArg(0);
+        const llvm::StringRef name = callee->getIdentifier() ? callee->getName() : "";
+
+        // Determine optional count argument index.
+        int count_idx = -1;
+        if (name == "memset_explicit") {
+            count_idx = 2;
+        } else if (name == "memset_s") {
+            count_idx = 3;
+        } else if (name == "secure_zero_object") {
+            count_idx = -1;
+        } else if (call->getNumArgs() >= 2 &&
+                   call->getArg(1)->getType()->isIntegralOrEnumerationType()) {
+            count_idx = 1;
+        }
+
+        llvm::SmallVector<WriteTarget, 4> targets;
+        bool all_ok = true;
+        if (dst->getType()->isPointerType()) {
+            std::set<WriteTarget> ptr_targets;
+            all_ok = collect_pointer_expr_targets(dst, state, ptr_targets);
+            for (const WriteTarget& wt : ptr_targets) targets.push_back(wt);
+        } else {
+            collect_write_targets(dst, state, targets, 0, &all_ok);
+        }
+        if (!all_ok || targets.size() != 1) return;
+        const WriteTarget& t = targets[0];
+        if (t.is_weak || t.via_indirection) return;
+
+        const VarDecl* var = t.is_field ? t.field.first : t.var;
+        if (!var || !is_rule_d_tracked_local(var)) return;
+        const QualType var_type = var->getType();
+        if (var_type->isIncompleteType() || var_type->isDependentType()) return;
+        const int64_t var_bytes = context.getTypeSizeInChars(var_type).getQuantity();
+
+        // Check partial-wipe size when count argument is a compile-time constant.
+        if (count_idx >= 0 && static_cast<unsigned>(count_idx) < call->getNumArgs()) {
+            const Expr* count_expr = call->getArg(static_cast<unsigned>(count_idx));
+            bool known_covers_all = false;
+            if (count_expr && !count_expr->isTypeDependent() && !count_expr->isValueDependent()) {
+                if (const auto c = count_expr->getIntegerConstantExpr(context)) {
+                    if (var_bytes >= 0 &&
+                        (c->isNegative() || c->getLimitedValue() < static_cast<uint64_t>(var_bytes)))
+                        return;
+                    known_covers_all = true;
+                }
+            }
+            if (t.is_field && !known_covers_all) return;
+        } else if (t.is_field) {
+            // Without a byte count covering the whole struct, wiping one field doesn't clear var.
+            return;
+        }
+
+        state.dirty_locals.erase(var);
+    }
+
+    void propagate_call_effects(const CallExpr* call, const FunctionDecl* callee,
+                                CryptoState& state) {
+        if (!call) return;
+        if (callee && is_secure_zero_callee(callee)) {
+            handle_secure_zero_call(call, callee, state);
+            return;
+        }
+
+        // Propagate pointer out-parameters of sensitive receivers (e.g. try_forward).
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+            const bool recv_sensitive = expr_is_sensitive(mcall->getImplicitObjectArgument(), state);
+            const bool sanitized =
+                callee && (has_annot(callee, "safecpp.redacted") || is_ct_verdict_callee(callee));
+            if (recv_sensitive && !sanitized) {
+                const unsigned num_params = callee ? callee->getNumParams() : 0;
+                for (unsigned i = 0; i < mcall->getNumArgs(); ++i) {
+                    const Expr* arg = mcall->getArg(i);
+                    if (const Expr* sub = safecpp_addr_of_operand(arg->IgnoreParenImpCasts())) {
+                        if (sub->getType()->isPointerType()) {
+                            llvm::SmallVector<WriteTarget, 4> targets;
+                            collect_write_targets(sub, state, targets);
+                            taint_write_targets(targets, state);
+                        }
+                    } else if (callee && i < num_params) {
+                        const QualType pt = callee->getParamDecl(i)->getType();
+                        if (pt->isLValueReferenceType() &&
+                            !pt.getNonReferenceType().isConstQualified() &&
+                            pt.getNonReferenceType()->isPointerType()) {
+                            llvm::SmallVector<WriteTarget, 4> targets;
+                            collect_write_targets(arg, state, targets);
+                            taint_write_targets(targets, state);
+                        }
+                    }
+                }
+            }
+            // Non-const member calls on a tracked local may write to it.
+            if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
+                method && !method->isStatic() && !method->isConst()) {
+                llvm::SmallVector<WriteTarget, 4> targets;
+                collect_write_targets(mcall->getImplicitObjectArgument(), state, targets);
+                dirty_write_targets(targets, state);
+            }
+        }
+
+        // Propagate byte copies (memcpy / memmove / strncpy / bcopy).
+        ByteWriteOp byte_op;
+        if (match_byte_write_op(call, byte_op) && byte_op.dst) {
+            llvm::SmallVector<WriteTarget, 4> dst_targets;
+            std::set<WriteTarget> ptr_targets;
+            const bool ptr_ok = collect_pointer_expr_targets(byte_op.dst, state, ptr_targets);
+            for (const WriteTarget& wt : ptr_targets) dst_targets.push_back(wt);
+            if (!ptr_ok || dst_targets.empty())
+                collect_write_targets(byte_op.dst, state, dst_targets);
+            if (byte_op.src && expr_is_sensitive(byte_op.src, state))
+                taint_write_targets(dst_targets, state);
+            dirty_write_targets(dst_targets, state);
+            return;
+        }
+
+        // Non-const pointer/reference args may mutate a tracked local sensitive buffer.
+        const unsigned num_params = callee ? callee->getNumParams() : 0;
+        const unsigned arg_offset =
+            isa<CXXOperatorCallExpr>(call) && isa_and_nonnull<CXXMethodDecl>(callee) &&
+                    !cast<CXXMethodDecl>(callee)->isStatic()
+                ? 1
+                : 0;
+        for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+            if (i < arg_offset) continue;
+            const unsigned p_idx = i - arg_offset;
+            const Expr* arg = call->getArg(i);
+            bool may_write = false;
+            if (callee && p_idx < num_params) {
+                const QualType pt = callee->getParamDecl(p_idx)->getType();
+                if (pt->isPointerType() && !pt->getPointeeType().isConstQualified() &&
+                    !pt->isFunctionPointerType())
+                    may_write = true;
+                else if (pt->isLValueReferenceType() &&
+                         !pt.getNonReferenceType().isConstQualified())
+                    may_write = true;
+            } else if (!callee && arg->getType()->isPointerType() &&
+                       !arg->getType()->getPointeeType().isConstQualified()) {
+                may_write = true;
+            }
+            if (!may_write) continue;
+            llvm::SmallVector<WriteTarget, 4> targets;
+            if (arg->getType()->isPointerType()) {
+                std::set<WriteTarget> ptr_targets;
+                const bool ok = collect_pointer_expr_targets(arg, state, ptr_targets);
+                for (const WriteTarget& wt : ptr_targets) targets.push_back(wt);
+                if (!ok) collect_write_targets(arg, state, targets);
+            } else {
+                collect_write_targets(arg, state, targets);
+            }
+            dirty_write_targets(targets, state);
+        }
+    }
+
+    static const LambdaExpr* unwrap_lambda(const Expr* expr) {
+        expr = unwrap_value_wrappers(expr);
+        if (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(expr);
+            ctor && ctor->getNumArgs() == 1)
+            return unwrap_lambda(ctor->getArg(0));
+        return dyn_cast_or_null<LambdaExpr>(expr);
+    }
+
+    void process_lambda(const LambdaExpr* lambda, const CryptoState& state) {
+        if (!lambda) return;
+        CXXRecordDecl* closure = lambda->getLambdaClass();
+        CXXMethodDecl* call_op = lambda->getCallOperator();
+        if (!closure || !call_op) return;
+
+        CryptoState captured;
+        auto& ref_caps = lambda_ref_captures[closure];
+        ref_caps.clear();
+        auto init_it = lambda->capture_init_begin();
+        for (const auto& cap : lambda->captures()) {
+            const Expr* init = init_it != lambda->capture_init_end() ? *init_it++ : nullptr;
+            if (cap.capturesThis()) {
+                lambda_captures_this.insert(closure);
+                for (auto it = state.fields.lower_bound({nullptr, {}});
+                     it != state.fields.end() && it->first == nullptr; ++it) {
+                    captured.fields.insert(*it);
+                }
+                continue;
+            }
+            if (!cap.capturesVariable()) continue;
+            if (const auto* bd = dyn_cast<BindingDecl>(cap.getCapturedVar())) {
+                if (cap.getCaptureKind() == LCK_ByRef) ref_caps.push_back({nullptr, bd, init});
+                continue;
+            }
+            const auto* var = dyn_cast<VarDecl>(cap.getCapturedVar());
+            if (!var) continue;
+            if (cap.getCaptureKind() == LCK_ByRef) ref_caps.push_back({var, nullptr, init});
+            if (var_is_sensitive_capture(var, state, 0) ||
+                (init && expr_is_sensitive(init, state))) {
+                captured.vars.insert(var);
+            }
+            captured.copy_var_taint_from(state, var, var);
+        }
+        lambda_captured_state[closure].merge_taint_from(captured);
+
+        // Save/restore outer function analysis context while analyzing the lambda body.
+        const FunctionDecl* saved_fn = current_fn;
+        const bool saved_ct = current_fn_is_ct;
+        const bool saved_sz = current_fn_is_secure_zero;
+        llvm::SmallPtrSet<const Stmt*, 16> saved_loops = loop_zero_assigns;
+        llvm::SmallPtrSet<const Stmt*, 8> saved_range_conds = range_for_conds;
+        analyze_function(call_op);
+        current_fn = saved_fn;
+        current_fn_is_ct = saved_ct;
+        current_fn_is_secure_zero = saved_sz;
+        loop_zero_assigns = std::move(saved_loops);
+        range_for_conds = std::move(saved_range_conds);
+    }
+
+    static const VarDecl* unwrap_returned_record_var(const Expr* ret) {
+        while (ret) {
+            ret = unwrap_value_wrappers(ret);
+            if (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(ret);
+                ctor && ctor->getNumArgs() == 1) {
+                ret = ctor->getArg(0);
+                continue;
+            }
+            if (const auto* ref = dyn_cast_or_null<DeclRefExpr>(ret)) {
+                const auto* var = dyn_cast<VarDecl>(ref->getDecl());
+                if (var && var->getType()->isRecordType()) return var;
+            }
+            return nullptr;
+        }
+        return nullptr;
+    }
+
+    void process_lambdas_in_stmt(const Stmt* stmt, const CryptoState& state, unsigned depth = 0) {
+        if (!stmt || depth > 24) return;
+        if (const auto* lambda = dyn_cast<LambdaExpr>(stmt)) {
+            process_lambda(lambda, state);
+            return;
+        }
+        if (isa<UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt)) return;
+        for (const Stmt* child : stmt->children()) {
+            if (child) process_lambdas_in_stmt(child, state, depth + 1);
+        }
+    }
+
+    void transfer_stmt(const Stmt* stmt, CryptoState& state, bool diagnose) {
+        if (!stmt) return;
+        if (diagnose) check_stmt_rules(stmt, state);
+
+        if (const auto* ret = dyn_cast<ReturnStmt>(stmt)) {
+            if (!diagnose) process_lambdas_in_stmt(ret, state);
+            if (const VarDecl* returned = unwrap_returned_record_var(ret->getRetValue()))
+                state.dirty_locals.erase(returned);
+            return;
+        }
+
+        if (const auto* decl_stmt = dyn_cast<DeclStmt>(stmt)) {
+            for (const Decl* d : decl_stmt->decls()) {
+                const auto* var = dyn_cast<VarDecl>(d);
+                if (!var) continue;
+                const Expr* init = var->getInit();
+                if (init) {
+                    if (!diagnose) process_lambdas_in_stmt(init, state);
+                    if (var->getType()->isReferenceType()) {
+                        const auto* base = canonical_local_var(var);
+                        if (base && base != var && !state.ref_targets.count(base) &&
+                            !state.ref_unknown.count(base)) {
+                            state.erase_ref_targets(var);
+                            if (is_intrinsically_sensitive_decl(var)) state.vars.insert(base);
+                        } else if (local_ref_target_expr(var)) {
+                            state.erase_ref_targets(var);
+                        } else if (is_non_temp_lvalue_init(init)) {
+                            llvm::SmallVector<WriteTarget, 4> snap;
+                            bool all_ok = true;
+                            collect_write_targets(init, state, snap, 0, &all_ok);
+                            std::set<WriteTarget> targets(snap.begin(), snap.end());
+                            state.set_ref_targets(var, targets, all_ok && !targets.empty());
+                            if (is_intrinsically_sensitive_decl(var)) {
+                                taint_write_targets(snap, state);
+                                state.vars.insert(var);
+                            } else if (all_ok && !targets.empty()) {
+                                state.vars.erase(var);
+                                state.erase_all_fields_for(var);
+                            } else if (expr_is_sensitive(init, state)) {
+                                state.vars.insert(var);
+                            } else {
+                                state.vars.erase(var);
+                                state.erase_all_fields_for(var);
+                            }
+                        } else if (is_intrinsically_sensitive_decl(var) ||
+                                   expr_is_sensitive(init, state)) {
+                            state.erase_ref_targets(var);
+                            state.vars.insert(var);
+                        } else {
+                            state.erase_ref_targets(var);
+                            state.vars.erase(var);
+                            state.erase_all_fields_for(var);
+                        }
+                    } else if (is_intrinsically_sensitive_decl(var) ||
+                               expr_is_sensitive(init, state)) {
+                        state.vars.insert(var);
+                        state.erase_all_fields_for(var);
+                    } else {
+                        state.vars.erase(var);
+                        state.erase_all_fields_for(var);
+                    }
+
+                    if (!var->getType()->isReferenceType() && var->getType()->isPointerType()) {
+                        std::set<WriteTarget> init_ptr_targets;
+                        const bool init_ptr_ok =
+                            collect_pointer_expr_targets(init, state, init_ptr_targets);
+                        state.set_ptr_targets({var, {}}, init_ptr_targets, init_ptr_ok);
+                    } else if (!var->getType()->isReferenceType()) {
+                        state.erase_all_ptr_targets_for(var);
+                    }
+
+                    if (is_rule_d_tracked_local(var) && !is_zero_or_empty_init(init))
+                        state.dirty_locals.insert(var);
+                } else {
+                    if (is_intrinsically_sensitive_decl(var)) state.vars.insert(var);
+                }
+            }
+            return;
+        }
+
+        if (const auto* lambda = dyn_cast<LambdaExpr>(stmt)) {
+            process_lambda(lambda, state);
+            return;
+        }
+
+        if (const auto* op = dyn_cast<BinaryOperator>(stmt)) {
+            if (op->isAssignmentOp()) {
+                apply_assignment(op->getLHS(), op->getRHS(), op->getOpcode() == BO_Assign, state);
+                return;
+            }
+        }
+
+        if (const auto* uop = dyn_cast<UnaryOperator>(stmt);
+            uop && uop->isIncrementDecrementOp()) {
+            llvm::SmallVector<WriteTarget, 4> targets;
+            collect_write_targets(uop->getSubExpr(), state, targets);
+            dirty_write_targets(targets, state);
+            return;
+        }
+
+        if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(stmt)) {
+            if (op_call->getOperator() == OO_Equal && op_call->getNumArgs() == 2) {
+                apply_assignment(op_call->getArg(0), op_call->getArg(1), true, state);
+                return;
+            }
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(stmt)) {
+            if (!diagnose) process_lambdas_in_stmt(call, state);
+            propagate_call_effects(call, call->getDirectCallee(), state);
+            return;
+        }
+        if (!diagnose) process_lambdas_in_stmt(stmt, state);
+    }
+
+    void collect_loop_zero_assigns(Stmt* body) {
+        struct LoopZeroFinder : RecursiveASTVisitor<LoopZeroFinder> {
+            unsigned loop_depth = 0;
+            const CryptoSafetyVisitor& owner;
+            llvm::SmallPtrSetImpl<const Stmt*>& out;
+            llvm::SmallPtrSetImpl<const Stmt*>& range_conds;
+
+            LoopZeroFinder(const CryptoSafetyVisitor& owner, llvm::SmallPtrSetImpl<const Stmt*>& out,
+                           llvm::SmallPtrSetImpl<const Stmt*>& range_conds)
+                : owner(owner), out(out), range_conds(range_conds) {}
+
+            bool TraverseLambdaExpr(LambdaExpr*) { return true; }
+
+            bool TraverseForStmt(ForStmt* s) {
+                ++loop_depth;
+                const bool ok = RecursiveASTVisitor::TraverseForStmt(s);
+                --loop_depth;
+                return ok;
+            }
+            bool TraverseWhileStmt(WhileStmt* s) {
+                ++loop_depth;
+                const bool ok = RecursiveASTVisitor::TraverseWhileStmt(s);
+                --loop_depth;
+                return ok;
+            }
+            bool TraverseDoStmt(DoStmt* s) {
+                ++loop_depth;
+                const bool ok = RecursiveASTVisitor::TraverseDoStmt(s);
+                --loop_depth;
+                return ok;
+            }
+            bool TraverseCXXForRangeStmt(CXXForRangeStmt* s) {
+                if (s->getCond()) range_conds.insert(s->getCond()->IgnoreParenImpCasts());
+                ++loop_depth;
+                const bool ok = RecursiveASTVisitor::TraverseCXXForRangeStmt(s);
+                --loop_depth;
+                return ok;
+            }
+
+            bool VisitBinaryOperator(BinaryOperator* bin) {
+                if (loop_depth > 0 && bin->getOpcode() == BO_Assign &&
+                    owner.is_zero_constant_expr(bin->getRHS())) {
+                    out.insert(bin);
+                }
+                return true;
+            }
+
+            bool VisitCXXOperatorCallExpr(CXXOperatorCallExpr* op) {
+                if (loop_depth > 0 && op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
+                    owner.is_zero_constant_expr(op->getArg(1))) {
+                    out.insert(op);
+                }
+                return true;
+            }
+        };
+        loop_zero_assigns.clear();
+        range_for_conds.clear();
+        if (body) LoopZeroFinder(*this, loop_zero_assigns, range_for_conds).TraverseStmt(body);
+    }
+
+    void analyze_function(const FunctionDecl* fn) {
+        if (!fn || !fn->doesThisDeclarationHaveABody() || fn->isDependentContext()) return;
+        if (!in_scope(fn->getLocation())) return;
+
+        CFG::BuildOptions opts;
+        opts.AddImplicitDtors = false;
+        opts.AddTemporaryDtors = false;
+        opts.AddInitializers = true;
+        opts.AddEHEdges = true;
+        auto graph = CFG::buildCFG(fn, fn->getBody(), &context, opts);
+        if (!graph || graph->getNumBlockIDs() > 4096) return;
+
+        CryptoState entry_state;
+        for (const auto* param : fn->parameters()) {
+            if (is_intrinsically_sensitive_decl(param)) entry_state.vars.insert(param);
+        }
+        if (const auto* method = dyn_cast<CXXMethodDecl>(fn)) {
+            if (const auto* parent = method->getParent(); parent && parent->isLambda()) {
+                if (auto it = lambda_captured_state.find(parent);
+                    it != lambda_captured_state.end()) {
+                    entry_state.merge_taint_from(it->second);
+                }
+            }
+        }
+
+        auto [entry_it, fresh_fn] = analyzed_entry_state.try_emplace(fn, entry_state);
+        if (!fresh_fn) {
+            if (!entry_it->second.merge_taint_from(entry_state)) return;
+            entry_state = entry_it->second;
+        }
+
+        current_fn = fn;
+        current_fn_is_ct = has_annot(fn, "safecpp.constant_time");
+        current_fn_is_secure_zero = is_secure_zero_callee(fn);
+        collect_loop_zero_assigns(fn->getBody());
+
+        std::map<const CFGBlock*, CryptoState> incoming;
+        incoming.emplace(&graph->getEntry(), entry_state);
+        std::deque<const CFGBlock*> work{&graph->getEntry()};
+        unsigned steps = 0;
+        const unsigned max_steps = graph->getNumBlockIDs() * 16 + 64;
+
+        while (!work.empty() && steps++ < max_steps) {
+            const auto* block = work.front();
+            work.pop_front();
+            CryptoState out = incoming.at(block);
+            const Stmt* term = block->getTerminatorStmt();
+            const bool last_is_throw = !block->empty() && block->back().getAs<CFGStmt>() &&
+                                       isa<CXXThrowExpr>(block->back().getAs<CFGStmt>()->getStmt());
+            const bool is_throw_term = (term && isa<CXXThrowExpr>(term)) || last_is_throw;
+            const bool has_eh_edges =
+                !block->getTerminator().isValid() && block->succ_size() > 1 && !block->empty();
+            CryptoState eh_state = out;
+            const size_t n = block->size();
+            for (size_t i = 0; i < n; ++i) {
+                const bool is_tail = has_eh_edges && i + 1 == n;
+                if (is_tail) eh_state = out;
+                if (auto item = (*block)[i].getAs<CFGStmt>())
+                    transfer_stmt(item->getStmt(), out, /*diagnose=*/false);
+                if (is_tail) eh_state.merge_taint_from(out);
+            }
+            if (!has_eh_edges) eh_state = out;
+            size_t succ_idx = 0;
+            for (const auto& edge : block->succs()) {
+                const auto* next = edge.getReachableBlock();
+                const size_t idx = succ_idx++;
+                if (!next) continue;
+                const bool is_eh_edge = (has_eh_edges && idx > 0) || is_throw_term;
+                if (is_eh_edge) {
+                    auto [it, fresh] = incoming.try_emplace(next, eh_state);
+                    if (fresh) {
+                        it->second.dirty_locals.clear();
+                        work.push_back(next);
+                    } else if (it->second.merge_taint_from(eh_state)) {
+                        work.push_back(next);
+                    }
+                } else {
+                    auto [it, fresh] = incoming.try_emplace(next, out);
+                    if (fresh) {
+                        work.push_back(next);
+                    } else if (it->second.merge_all_from(out)) {
+                        work.push_back(next);
+                    }
+                }
+            }
+        }
+
+        // Diagnostic pass over all reachable CFG blocks.
+        for (const auto& [block, start] : incoming) {
+            CryptoState state = start;
+            for (const auto& elem : *block) {
+                if (auto item = elem.getAs<CFGStmt>())
+                    transfer_stmt(item->getStmt(), state, /*diagnose=*/true);
+            }
+            if (const Stmt* term = block->getTerminatorStmt()) {
+                if (const auto* if_s = dyn_cast<IfStmt>(term))
+                    check_branch_cond(if_s->getCond(), state);
+                else if (const auto* while_s = dyn_cast<WhileStmt>(term))
+                    check_branch_cond(while_s->getCond(), state);
+                else if (const auto* do_s = dyn_cast<DoStmt>(term))
+                    check_branch_cond(do_s->getCond(), state);
+                else if (const auto* for_s = dyn_cast<ForStmt>(term))
+                    check_branch_cond(for_s->getCond(), state);
+                else if (const auto* sw_s = dyn_cast<SwitchStmt>(term))
+                    check_branch_cond(sw_s->getCond(), state);
+                else if (const auto* cond_op = dyn_cast<ConditionalOperator>(term))
+                    check_branch_cond(cond_op->getCond(), state);
+                else if (const auto* bcond_op = dyn_cast<BinaryConditionalOperator>(term))
+                    check_branch_cond(bcond_op->getCond(), state);
+                else if (const auto* bin = dyn_cast<BinaryOperator>(term);
+                         bin && (bin->getOpcode() == BO_LAnd || bin->getOpcode() == BO_LOr)) {
+                    check_branch_cond(bin->getLHS(), state);
+                    check_branch_cond(bin->getRHS(), state);
+                }
+            }
+        }
+
+        // Rule D: check dirty local raw sensitive buffers at normal function exit.
+        if (auto exit_it = incoming.find(&graph->getExit()); exit_it != incoming.end()) {
+            for (const VarDecl* var : exit_it->second.dirty_locals) {
+                report(var->getSourceRange(),
+                       "sensitive local buffer exits scope without secure erasure ('" +
+                           var->getNameAsString() + "')");
+            }
+        }
+    }
+
+public:
+    static constexpr llvm::StringLiteral gate_name = "crypto";
+    UafWarnings warnings;
+
+    CryptoSafetyVisitor(ASTContext& context, std::string checkout)
+        : context(context), checkout(std::move(checkout)) {}
+
+    bool shouldVisitTemplateInstantiations() const { return true; }
+
+    bool VisitFunctionDecl(const FunctionDecl* fn) {
+        if (const auto* m = dyn_cast<CXXMethodDecl>(fn); m && m->getParent()->isLambda())
+            return true;
+        analyze_function(fn);
+        return true;
+    }
+};

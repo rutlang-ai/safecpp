@@ -70,6 +70,13 @@ __SIZE_TYPE__ bad_cstr(const char* raw SAFECPP_NON_NUL_BYTES SAFECPP_NONNULL) { 
 #ifdef TEST_NULL
 int bad_null_deref(int* raw) { return *raw; }
 #endif
+#ifdef TEST_CRYPTO
+#include "safecpp/crypto_safety.h"
+extern "C" int memcmp(const void*, const void*, unsigned long);
+int bad_crypto_cmp(const safecpp::u8* key SAFECPP_SENSITIVE, const safecpp::u8* tag) {
+    return memcmp(key, tag, 16);
+}
+#endif
 #ifdef TEST_POINTER
 struct Storage { void* context; };
 #endif
@@ -165,10 +172,10 @@ void encode(bool flag) {
         self.run_cli(0, '--checks', 'cfg', self.source)
 
     def test_default_and_individual_checks(self):
-        self.assertIn('[cfg+borrow, pointer, heap, allocator, init, reset, lifetime, shard, sensitive, cstring, null]',
+        self.assertIn('[cfg+borrow, pointer, heap, allocator, init, reset, lifetime, shard, sensitive, cstring, null, crypto]',
                       self.run_cli(0, self.source))
         for name in ('cfg', 'pointer', 'heap', 'allocator', 'borrow', 'init',
-                     'reset', 'lifetime', 'shard', 'sensitive', 'cstring', 'null'):
+                     'reset', 'lifetime', 'shard', 'sensitive', 'cstring', 'null', 'crypto'):
             with self.subTest(name=name):
                 flags = [self.source, '--', '-DTEST_' + name.upper()]
                 diagnostic = 'asynchronous operation retains stack storage' if name == 'borrow' else name + '=1'
@@ -204,6 +211,7 @@ void encode(bool flag) {
             ('sensitive', '-DTEST_SENSITIVE', 'unredacted sensitive value passed to log sink'),
             ('cstring', '-DTEST_CSTRING', 'non-NUL-terminated SAFECPP_NON_NUL_BYTES'),
             ('null', '-DTEST_NULL', "dereference of unchecked pointer 'raw'"),
+            ('crypto', '-DTEST_CRYPTO', "non-constant-time comparison 'memcmp' on sensitive data"),
         ]:
             with self.subTest(gate=gate):
                 report = self.root / f'{gate}.sarif'
@@ -346,10 +354,12 @@ void encode(bool flag) {
         (repo / 'src/compiler').mkdir(parents=True)
         violation = '''#include "safecpp/complete_reset.h"
 #include "safecpp/cstring_view.h"
+#include "safecpp/crypto_safety.h"
 #include "safecpp/non_null.h"
 #include "safecpp/shard_affinity.h"
 #include "safecpp/sensitive_context.h"
 extern "C" void* memcpy(void*, const void*, unsigned long);
+extern "C" int memcmp(const void*, const void*, unsigned long);
 extern "C" unsigned long strlen(const char*);
 struct SAFECPP_REUSABLE Slot {
     SAFECPP_RESET_FIELD int size;
@@ -366,19 +376,23 @@ void leak(const char* secret SAFECPP_SENSITIVE) {
 }
 unsigned long bad_len(const char* raw SAFECPP_NON_NUL_BYTES SAFECPP_NONNULL) { return strlen(raw); }
 int bad_null(int* raw) { return *raw; }
+int bad_crypto(const safecpp::u8* key SAFECPP_SENSITIVE SAFECPP_NONNULL,
+               const safecpp::u8* tag SAFECPP_NONNULL) {
+    return memcmp(key, tag, 16);
+}
 '''
         compiler_src = repo / 'src/compiler/outside.cc'
         runtime_src = repo / 'src/runtime/inside.cc'
         compiler_src.write_text(violation)
         runtime_src.write_text(violation)
 
-        # Outside src/runtime/ is skipped under --rut-root for all six new gates.
-        self.run_cli(0, '--rut-root', repo, '--checks', 'reset,lifetime,shard,sensitive,cstring,null',
+        # Outside src/runtime/ is skipped under --rut-root for all seven new gates.
+        self.run_cli(0, '--rut-root', repo, '--checks', 'reset,lifetime,shard,sensitive,cstring,null,crypto',
                      compiler_src)
-        # Inside src/runtime/ fires all six new gates cleanly.
+        # Inside src/runtime/ fires all seven new gates cleanly.
         inside_out = self.run_cli(1, '--rut-root', repo, '--checks',
-                                  'reset,lifetime,shard,sensitive,cstring,null', runtime_src)
-        for expected in ('reset=1', 'lifetime=1', 'shard=1', 'sensitive=1', 'cstring=1', 'null=1'):
+                                  'reset,lifetime,shard,sensitive,cstring,null,crypto', runtime_src)
+        for expected in ('reset=1', 'lifetime=1', 'shard=1', 'sensitive=1', 'cstring=1', 'null=1', 'crypto=1'):
             self.assertIn(expected, inside_out)
 
     def test_incremental_cache_invalidates_on_roadmap_contract_changes(self):
@@ -406,7 +420,7 @@ void handle(const char* value MAYBE_SENSITIVE) {
     def test_incomplete_or_duplicate_visitors(self):
         compiler = self.root / 'driver'
         all_gates = ['cfg', 'pointer', 'heap', 'allocator', 'init',
-                     'reset', 'lifetime', 'shard', 'sensitive', 'cstring', 'null']
+                     'reset', 'lifetime', 'shard', 'sensitive', 'cstring', 'null', 'crypto']
         for gates, diagnostic in [
             (['cfg', 'heap', 'pointer'], 'expected one ALLOCATOR completion'),
             ([g for g in all_gates if g != 'reset'], 'expected one RESET completion'),
@@ -415,10 +429,12 @@ void handle(const char* value MAYBE_SENSITIVE) {
             ([g for g in all_gates if g != 'sensitive'], 'expected one SENSITIVE completion'),
             ([g for g in all_gates if g != 'cstring'], 'expected one CSTRING completion'),
             ([g for g in all_gates if g != 'null'], 'expected one NULL completion'),
+            ([g for g in all_gates if g != 'crypto'], 'expected one CRYPTO completion'),
             ([*all_gates, 'cfg'], 'unexpected CFG completion'),
             ([*all_gates, 'sensitive'], 'unexpected SENSITIVE completion'),
             ([*all_gates, 'cstring'], 'unexpected CSTRING completion'),
             ([*all_gates, 'null'], 'unexpected NULL completion'),
+            ([*all_gates, 'crypto'], 'unexpected CRYPTO completion'),
         ]:
             with self.subTest(gates=gates):
                 compiler.write_text('#!/bin/sh\n' + ''.join(

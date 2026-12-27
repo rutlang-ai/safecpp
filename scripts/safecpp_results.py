@@ -126,6 +126,8 @@ def findings(result):
             gate = 'cstring'
         elif message.startswith('[null] '):
             gate = 'null'
+        elif message.startswith('[crypto] '):
+            gate = 'crypto'
         if gate:
             seen[gate] += 1
         elif severity == 'warning':

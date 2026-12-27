@@ -1241,3 +1241,151 @@ int bad_const_call_invalidates_const_ref_to_nonconst_ptr(ConstRefToNonConstPtr& 
     s.reset();
     return *s.cptr_ref->p;  // expected-warning {{[null] dereference of pointer 's.cptr_ref.p' that may be null on at least one path}}
 }
+
+// --- 17. Regression tests for rvalue-ref escapes and implicit/temporary destructors ---
+
+void take_rval_slot(AliasSlot&&);
+void take_const_rval_slot(const AliasSlot&&);
+void take_rval_ptr(int*&&);
+
+int bad_rval_obj_std_move(AliasSlot s) {
+    if (!s.p) return 0;
+    take_rval_slot(std::move(s));
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_rval_obj_static_cast(AliasSlot s) {
+    if (!s.p) return 0;
+    take_rval_slot(static_cast<AliasSlot&&>(s));
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_rval_ptr_std_move(int* p) {
+    if (!p) return 0;
+    take_rval_ptr(std::move(p));
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_const_rval_obj_invalidates_mutable(AliasSlot s) {
+    if (!s.mp) return 0;
+    take_const_rval_slot(std::move(s));
+    return *s.mp;  // expected-warning {{[null] dereference of pointer 's.mp' that may be null on at least one path}}
+}
+
+int ok_const_rval_obj_preserves_nonmutable(AliasSlot s) {
+    if (!s.p) return 0;
+    take_const_rval_slot(std::move(s));
+    return *s.p;
+}
+
+int bad_local_rval_ref_obj_write(AliasSlot s) {
+    if (!s.p) return 0;
+    AliasSlot&& r = std::move(s);
+    r.p = nullptr;
+    return *s.p;  // expected-warning {{[null] definite null pointer dereference of 's.p'}}
+}
+
+int bad_local_rval_ref_ptr_write(int* p) {
+    if (!p) return 0;
+    int*&& rp = std::move(p);
+    rp = nullptr;
+    return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+struct ResetRef {
+    int*& slot;
+    ~ResetRef() { slot = nullptr; }
+};
+
+struct ResetCtor {
+    int*& slot;
+    explicit ResetCtor(int*& s) : slot(s) {}
+    ~ResetCtor() { slot = nullptr; }
+};
+
+struct ObjReset {
+    AliasSlot& s;
+    ~ObjReset() { s.p = nullptr; }
+};
+
+struct ResetPtr {
+    int** slot;
+    ~ResetPtr() {
+        if (slot) *slot = nullptr;
+    }
+};
+
+struct ResetHolder {
+    ResetRef r;
+};
+
+int bad_dtor_aggregate_ref_escape(int* p) {
+    {
+        ResetRef r{p};
+        if (!p) return 0;
+    }
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_dtor_ctor_ref_escape(int* p) {
+    {
+        ResetCtor r(p);
+        if (!p) return 0;
+    }
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_dtor_obj_ref_escape(AliasSlot s) {
+    {
+        ObjReset r{s};
+        if (!s.p) return 0;
+    }
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_dtor_ptr_escape(int* p) {
+    {
+        ResetPtr r{&p};
+        if (!p) return 0;
+    }
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_dtor_temporary_escape(int* p) {
+    if (!p) return 0;
+    (void)ResetRef{p};
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_dtor_member_subobject_escape(int* p) {
+    {
+        ResetHolder h{{p}};
+        if (!p) return 0;
+    }
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int ok_unescaped_ptr_survives_string_dtor(int* p) {
+    if (!p) return 0;
+    {
+        std::string s = "ok";
+        (void)s;
+    }
+    return *p;
+}
+
+int ok_unescaped_ptr_survives_other_reset_dtor(int* p, int* other) {
+    {
+        ResetRef r{other};
+        if (!p) return 0;
+    }
+    return *p;
+}
+
+int ok_deref_inside_scope_before_dtor(int* p) {
+    {
+        ResetRef r{p};
+        if (!p) return 0;
+        return *p;
+    }
+}

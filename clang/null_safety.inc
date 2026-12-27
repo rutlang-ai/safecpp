@@ -77,6 +77,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         std::set<PointerKey> escaped_keys;
         std::map<PointerKey, std::set<PointerKey>> obj_ptr_aliases;
         std::set<PointerKey> escaped_obj_keys;
+        std::set<PointerKey> const_escaped_obj_keys;
         std::set<PointerKey> unknown_obj_ptrs;
         std::map<const VarDecl*, std::set<PointerKey>> lambda_ref_captures;
 
@@ -86,6 +87,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                    ptr_slot_aliases == o.ptr_slot_aliases && escaped_keys == o.escaped_keys &&
                    obj_ptr_aliases == o.obj_ptr_aliases &&
                    escaped_obj_keys == o.escaped_obj_keys &&
+                   const_escaped_obj_keys == o.const_escaped_obj_keys &&
                    unknown_obj_ptrs == o.unknown_obj_ptrs &&
                    lambda_ref_captures == o.lambda_ref_captures;
         }
@@ -573,6 +575,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         for (const auto& k : incoming.escaped_obj_keys) {
             if (dst.escaped_obj_keys.insert(k).second) changed = true;
         }
+        for (const auto& k : incoming.const_escaped_obj_keys) {
+            if (dst.const_escaped_obj_keys.insert(k).second) changed = true;
+        }
         for (const auto& k : incoming.unknown_obj_ptrs) {
             if (dst.unknown_obj_ptrs.insert(k).second) changed = true;
         }
@@ -803,6 +808,103 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 }
             }
         }
+    }
+
+    static void invalidate_all_escaped(FlowState& state) {
+        if (state.escaped_keys.empty() && state.escaped_obj_keys.empty() &&
+            state.const_escaped_obj_keys.empty()) {
+            return;
+        }
+        const std::set<PointerKey> esc_keys = state.escaped_keys;
+        for (const PointerKey& k : esc_keys) {
+            invalidate_key_and_aliases(state, k, nullptr, /*allow_escaped_fallback=*/false);
+        }
+        const std::set<PointerKey> esc_objs = state.escaped_obj_keys;
+        for (const PointerKey& k : esc_objs) {
+            invalidate_descendants_and_aliases(state, k, /*allow_escaped_fallback=*/false,
+                                               /*mutable_only=*/false);
+        }
+        const std::set<PointerKey> const_esc_objs = state.const_escaped_obj_keys;
+        for (const PointerKey& k : const_esc_objs) {
+            invalidate_descendants_and_aliases(state, k, /*allow_escaped_fallback=*/false,
+                                               /*mutable_only=*/true);
+        }
+    }
+
+    static bool is_known_pure_ctor(const CXXConstructorDecl* cd) {
+        if (!cd) return false;
+        if (cd->isTrivial()) return true;
+        const CXXRecordDecl* rec = cd->getParent();
+        if (!rec || !rec->getIdentifier()) return false;
+        const llvm::StringRef rname = rec->getName();
+        const auto* ns = dyn_cast_or_null<NamespaceDecl>(rec->getDeclContext());
+        return ns && ns->getName() == "safecpp" &&
+               (rname == "non_null" || rname == "nullable_ptr" || rname == "c_string_view" ||
+                rname == "bounded_cstring_writer");
+    }
+
+    static bool is_known_pure_non_mutating_call(const CallExpr* call, const FunctionDecl* callee) {
+        if (call && call->getBuiltinCallee() != 0) {
+            const unsigned bid = call->getBuiltinCallee();
+            if (bid == Builtin::BI__builtin_expect || bid == Builtin::BI__builtin_addressof ||
+                bid == Builtin::BI__builtin_assume_aligned ||
+                bid == Builtin::BI__builtin_constant_p || bid == Builtin::BI__builtin_trap ||
+                bid == Builtin::BI__builtin_unreachable || bid == Builtin::BI__builtin_strlen ||
+                bid == Builtin::BI__builtin_memcmp) {
+                return true;
+            }
+        }
+        if (!callee) return false;
+        if (callee->isInStdNamespace() && callee->getIdentifier()) {
+            const llvm::StringRef name = callee->getName();
+            if (name == "move" || name == "forward") return true;
+            if ((name == "operator==" || name == "operator!=") && call &&
+                call->getNumArgs() == 2) {
+                const QualType t0 = call->getArg(0)->getType().getNonReferenceType();
+                const QualType t1 = call->getArg(1)->getType().getNonReferenceType();
+                if ((is_smart_ptr_type(t0) && t1->isNullPtrType()) ||
+                    (is_smart_ptr_type(t1) && t0->isNullPtrType())) {
+                    return true;
+                }
+            }
+        }
+        if (const auto* md = dyn_cast<CXXMethodDecl>(callee)) {
+            const CXXRecordDecl* rec = md->getParent();
+            if (!rec || !rec->getIdentifier()) return false;
+            const llvm::StringRef rname = rec->getName();
+            const auto* ns = dyn_cast_or_null<NamespaceDecl>(rec->getDeclContext());
+            if (ns && ns->getName() == "safecpp") {
+                return rname == "non_null" || rname == "nullable_ptr" ||
+                       rname == "c_string_view" || rname == "bounded_cstring_writer";
+            }
+            if (rec->isInStdNamespace()) {
+                const OverloadedOperatorKind oo = md->getOverloadedOperator();
+                if (rname == "unique_ptr" || rname == "shared_ptr" ||
+                    rname == "__shared_ptr_access" || rname == "__shared_ptr") {
+                    if (oo == OO_Star || oo == OO_Arrow || oo == OO_Subscript ||
+                        oo == OO_EqualEqual || oo == OO_ExclaimEqual || oo == OO_Exclaim) {
+                        return true;
+                    }
+                    if (const auto* cd = dyn_cast<CXXConversionDecl>(md);
+                        cd && cd->getConversionType()->isBooleanType()) {
+                        return true;
+                    }
+                    if (md->getIdentifier() && md->getName() == "get") return true;
+                }
+                if (rname == "basic_string" && md->getIdentifier()) {
+                    const llvm::StringRef mname = md->getName();
+                    if (mname == "c_str" || mname == "data" || mname == "size" ||
+                        mname == "length" || mname == "empty") {
+                        return true;
+                    }
+                }
+                if (rname == "array" && md->getIdentifier()) {
+                    const llvm::StringRef mname = md->getName();
+                    if (mname == "data" || mname == "size" || mname == "empty") return true;
+                }
+            }
+        }
+        return false;
     }
 
     static bool has_arrow_or_deref(const Expr* e) {
@@ -1419,7 +1521,6 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 state.unknown_obj_ptrs.erase(ptr_key);
                 return;
             }
-            const bool is_const_pointee = ptr_ty->getPointeeType().isConstQualified();
             const Expr* rstrip = strip_trivial_wrappers(rhs);
             if (!rstrip) {
                 state.unknown_obj_ptrs.insert(ptr_key);
@@ -1455,9 +1556,11 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     has_target = true;
                 }
                 if (has_target) {
+                    // Purely local alias binding only updates `obj_ptr_aliases`; do not mark
+                    // `target` escaped until an address/alias actually leaves local tracking
+                    // (call/ctor arg, aggregate field, non-local/field/indirect store, or `&alias`).
                     state.obj_ptr_aliases[ptr_key].insert(target);
                     state.unknown_obj_ptrs.erase(ptr_key);
-                    if (!is_const_pointee) state.escaped_obj_keys.insert(target);
                 } else {
                     state.unknown_obj_ptrs.insert(ptr_key);
                 }
@@ -1553,13 +1656,13 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         if (is_smart_ptr_type(obj->getType()) && md->getIdentifier()) {
                             const llvm::StringRef mname = md->getName();
                             if (mname == "reset") {
-                                if (call->getNumArgs() == 0 ||
-                                    isa<CXXDefaultArgExpr>(call->getArg(0))) {
-                                    set_key_status(state, recv_key, NullStatus::ProvenNull);
-                                } else {
-                                    set_key_status(state, recv_key,
-                                                   owner.classify_expr(call->getArg(0), state));
-                                }
+                                const NullStatus new_st =
+                                    (call->getNumArgs() == 0 ||
+                                     isa<CXXDefaultArgExpr>(call->getArg(0)))
+                                        ? NullStatus::ProvenNull
+                                        : owner.classify_expr(call->getArg(0), state);
+                                invalidate_all_escaped(state);
+                                set_key_status(state, recv_key, new_st);
                                 if (!recv_key.fields.empty()) {
                                     invalidate_key_and_aliases(state, recv_key, &recv_key,
                                                                is_member_call_arrow(mc));
@@ -1660,6 +1763,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
 
             invalidate_arg_escapes(callee, call->getArgs(), call->getNumArgs(),
                                    member_operator_arg_offset(call, callee));
+            if (!is_known_pure_non_mutating_call(call, callee)) {
+                invalidate_all_escaped(state);
+            }
         }
 
         static unsigned member_operator_arg_offset(const CallExpr* call,
@@ -1716,6 +1822,66 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 for (const PointerKey& k : expand_obj_aliases(
                          state, key, allow_escaped_fallback, /*include_escaped_suffix=*/false)) {
                     state.escaped_obj_keys.insert(k);
+                }
+            }
+        }
+
+        void record_const_escape_obj_and_aliases(const PointerKey& key,
+                                                 bool allow_escaped_fallback) {
+            state.const_escaped_obj_keys.insert(key);
+            if (!state.obj_ptr_aliases.empty()) {
+                for (const PointerKey& k : expand_obj_aliases(
+                         state, key, allow_escaped_fallback, /*include_escaped_suffix=*/false)) {
+                    state.const_escaped_obj_keys.insert(k);
+                }
+            }
+        }
+
+        void record_ptr_rhs_escape(const Expr* rhs, QualType lhs_ptr_ty) {
+            if (!rhs || !lhs_ptr_ty->isPointerType()) return;
+            const bool is_const_pointee = lhs_ptr_ty->getPointeeType().isConstQualified();
+            const Expr* rstrip = strip_trivial_wrappers(rhs);
+            if (const auto* imp = dyn_cast_or_null<ImplicitCastExpr>(rstrip)) {
+                if (imp->getCastKind() == CK_BitCast || imp->getCastKind() == CK_NoOp ||
+                    imp->getCastKind() == CK_DerivedToBase ||
+                    imp->getCastKind() == CK_UncheckedDerivedToBase ||
+                    imp->getCastKind() == CK_BaseToDerived) {
+                    rstrip = strip_trivial_wrappers(imp->getSubExpr());
+                }
+            }
+            if (const auto* uo = dyn_cast_or_null<UnaryOperator>(rstrip);
+                uo && uo->getOpcode() == UO_AddrOf) {
+                const Expr* target = uo->getSubExpr();
+                PointerKey tk;
+                if (extract_pointer_key_raw(target, state, tk)) {
+                    if (!is_const_pointee) {
+                        if (is_trackable_ptr_type(target->getType())) {
+                            record_escape_key_and_aliases(tk, has_arrow_or_deref(target));
+                            if (target->getType()->isPointerType() &&
+                                target->getType()->getPointeeType()->isRecordType()) {
+                                if (!target->getType()->getPointeeType().isConstQualified()) {
+                                    record_escape_obj_and_aliases(tk, has_arrow_or_deref(target));
+                                } else {
+                                    record_const_escape_obj_and_aliases(tk,
+                                                                        has_arrow_or_deref(target));
+                                }
+                            }
+                        } else if (target->getType()->isRecordType()) {
+                            record_escape_obj_and_aliases(tk, has_arrow_or_deref(target));
+                        }
+                    } else if (target->getType()->isRecordType()) {
+                        record_const_escape_obj_and_aliases(tk, has_arrow_or_deref(target));
+                    }
+                }
+            } else if (rstrip && rstrip->getType()->isPointerType() &&
+                       rstrip->getType()->getPointeeType()->isRecordType()) {
+                PointerKey ak;
+                if (extract_pointer_key_raw(rstrip, state, ak)) {
+                    if (!is_const_pointee) {
+                        record_escape_obj_and_aliases(ak, /*allow_escaped_fallback=*/true);
+                    } else {
+                        record_const_escape_obj_and_aliases(ak, /*allow_escaped_fallback=*/true);
+                    }
                 }
             }
         }
@@ -1790,6 +1956,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                                                    /*mutable_only=*/false);
                             }
                         } else if (!is_trackable_ptr_type(ref_arg->getType())) {
+                            if (ref_arg->getType()->isRecordType()) {
+                                record_const_escape_obj_and_aliases(ak,
+                                                                    has_arrow_or_deref(ref_arg));
+                            }
                             invalidate_descendants_and_aliases(state, ak,
                                                                has_arrow_or_deref(ref_arg),
                                                                /*mutable_only=*/true);
@@ -1815,18 +1985,32 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         if (!is_const_pointee) {
                             if (is_trackable_ptr_type(target->getType())) {
                                 record_escape_of_addr(target);
+                                if (target->getType()->isPointerType() &&
+                                    target->getType()->getPointeeType()->isRecordType()) {
+                                    if (!target->getType()->getPointeeType().isConstQualified()) {
+                                        record_escape_obj_and_aliases(tk,
+                                                                      has_arrow_or_deref(target));
+                                    } else {
+                                        record_const_escape_obj_and_aliases(
+                                            tk, has_arrow_or_deref(target));
+                                    }
+                                }
                                 if (!tk.fields.empty()) {
                                     invalidate_key_and_aliases(state, tk, nullptr,
                                                                has_arrow_or_deref(target));
                                 }
                             } else {
                                 if (target->getType()->isRecordType())
-                                    state.escaped_obj_keys.insert(tk);
+                                    record_escape_obj_and_aliases(tk, has_arrow_or_deref(target));
                                 invalidate_descendants_and_aliases(state, tk,
                                                                    has_arrow_or_deref(target),
                                                                    /*mutable_only=*/false);
                             }
                         } else if (!is_trackable_ptr_type(target->getType())) {
+                            if (target->getType()->isRecordType()) {
+                                record_const_escape_obj_and_aliases(tk,
+                                                                    has_arrow_or_deref(target));
+                            }
                             invalidate_descendants_and_aliases(state, tk,
                                                                has_arrow_or_deref(target),
                                                                /*mutable_only=*/true);
@@ -1846,8 +2030,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     PointerKey ak;
                     if (extract_pointer_key_raw(arg, state, ak)) {
                         if (!is_const_pointee) {
-                            if (arg->getType()->getPointeeType()->isRecordType())
-                                state.escaped_obj_keys.insert(ak);
+                            if (arg->getType()->getPointeeType()->isRecordType()) {
+                                record_escape_obj_and_aliases(ak, /*allow_escaped_fallback=*/true);
+                            }
                             invalidate_descendants_and_aliases(state, ak,
                                                                /*allow_escaped_fallback=*/true,
                                                                /*mutable_only=*/false);
@@ -1861,6 +2046,10 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                 }
                             }
                         } else {
+                            if (arg->getType()->getPointeeType()->isRecordType()) {
+                                record_const_escape_obj_and_aliases(
+                                    ak, /*allow_escaped_fallback=*/true);
+                            }
                             invalidate_descendants_and_aliases(state, ak,
                                                                /*allow_escaped_fallback=*/true,
                                                                /*mutable_only=*/true);
@@ -2039,6 +2228,17 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         if (extract_pointer_key_raw(uo->getSubExpr(), state, target)) {
                             state.ptr_slot_aliases[vd].insert(target);
                             state.escaped_keys.insert(target);
+                            const QualType t_ty = uo->getSubExpr()->getType();
+                            if (t_ty->isPointerType() &&
+                                t_ty->getPointeeType()->isRecordType()) {
+                                if (!t_ty->getPointeeType().isConstQualified()) {
+                                    record_escape_obj_and_aliases(
+                                        target, has_arrow_or_deref(uo->getSubExpr()));
+                                } else {
+                                    record_const_escape_obj_and_aliases(
+                                        target, has_arrow_or_deref(uo->getSubExpr()));
+                                }
+                            }
                         }
                     }
                 }
@@ -2184,6 +2384,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             invalidate_key_and_descendants(state, esc, true);
                         }
                     }
+                    record_ptr_rhs_escape(rhs, lhs->getType());
                     return true;
                 }
 
@@ -2200,6 +2401,17 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             if (extract_pointer_key_raw(uo->getSubExpr(), state, tgt)) {
                                 state.ptr_slot_aliases[pp_key.root].insert(tgt);
                                 state.escaped_keys.insert(tgt);
+                                const QualType t_ty = uo->getSubExpr()->getType();
+                                if (t_ty->isPointerType() &&
+                                    t_ty->getPointeeType()->isRecordType()) {
+                                    if (!t_ty->getPointeeType().isConstQualified()) {
+                                        record_escape_obj_and_aliases(
+                                            tgt, has_arrow_or_deref(uo->getSubExpr()));
+                                    } else {
+                                        record_const_escape_obj_and_aliases(
+                                            tgt, has_arrow_or_deref(uo->getSubExpr()));
+                                    }
+                                }
                             }
                         }
                     }
@@ -2228,18 +2440,46 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     }
                     PointerKey lk;
                     if (extract_pointer_key_raw(lhs, state, lk)) {
+                        if (!lk.fields.empty()) {
+                            record_ptr_rhs_escape(rhs, lhs->getType());
+                        }
                         set_key_status(state, lk, rhs_st);
                         record_obj_ptr_init_or_assign(lk, lhs->getType(), rhs,
                                                       /*is_reassign=*/true);
                         if (!lk.fields.empty()) {
                             invalidate_key_and_aliases(state, lk, &lk, has_arrow_or_deref(lhs));
                         }
+                    } else {
+                        record_ptr_rhs_escape(rhs, lhs->getType());
                     }
                 } else if (lhs->getType()->isRecordType()) {
                     invalidate_assigned_object(lhs);
                 }
             }
             return true;
+        }
+
+        void record_init_field_escape(const FieldDecl* fd, const Expr* elem) {
+            if (!fd || !elem || isa<CXXDefaultInitExpr>(elem)) return;
+            const QualType fty = fd->getType();
+            if (fty->isReferenceType()) {
+                const Expr* ref_elem =
+                    fty->isRValueReferenceType() ? unwrap_rvalue_ref_expr(elem) : elem;
+                PointerKey ek;
+                if (ref_elem && extract_pointer_key_raw(ref_elem, state, ek)) {
+                    if (!fty.getNonReferenceType().isConstQualified()) {
+                        if (is_trackable_ptr_type(ref_elem->getType())) {
+                            record_escape_key_and_aliases(ek, has_arrow_or_deref(ref_elem));
+                        } else if (ref_elem->getType()->isRecordType()) {
+                            record_escape_obj_and_aliases(ek, has_arrow_or_deref(ref_elem));
+                        }
+                    } else if (ref_elem->getType()->isRecordType()) {
+                        record_const_escape_obj_and_aliases(ek, has_arrow_or_deref(ref_elem));
+                    }
+                }
+                return;
+            }
+            record_ptr_rhs_escape(elem, fty);
         }
 
         bool VisitInitListExpr(InitListExpr* ile) {
@@ -2250,7 +2490,34 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             // and shouldVisitImplicitCode() is false.
             if (ile->isSemanticForm() && ile->getSyntacticForm()) return true;
             const RecordDecl* rd = sem->getType()->getAsRecordDecl();
-            if (!rd || rd->isUnion()) return true;
+            if (!rd) return true;
+            if (rd->isUnion()) {
+                const FieldDecl* active = sem->getInitializedFieldInUnion();
+                if (!active) return true;
+                const Expr* init_expr = sem->getNumInits() > 0 ? sem->getInit(0) : nullptr;
+                if (init_expr && isa<CXXDefaultInitExpr>(init_expr)) return true;
+                if (init_expr) record_init_field_escape(active, init_expr);
+                if (!diagnose) return true;
+                const QualType fty = active->getType();
+                if (!is_trackable_ptr_type(fty) || !is_decl_annotated_nonnull(active, fty))
+                    return true;
+                const SourceRange fallback =
+                    ile->getSourceRange().isValid() ? ile->getSourceRange() : sem->getSourceRange();
+                if (init_expr) {
+                    const SourceRange range = init_expr->getSourceRange().isValid()
+                                                  ? init_expr->getSourceRange()
+                                                  : fallback;
+                    owner.check_nonnull_expr(init_expr, range, state,
+                                             "initialization of SAFECPP_NONNULL field '" +
+                                                 active->getNameAsString() + "'");
+                } else {
+                    owner.report(fallback, "definite null pointer initialization of "
+                                           "SAFECPP_NONNULL field '" +
+                                               active->getNameAsString() +
+                                               "' of pointer expression");
+                }
+                return true;
+            }
             unsigned idx = 0;
             if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
                 idx = cxx_rd->getNumBases();
@@ -2265,46 +2532,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 // Record escapes into aggregate fields (e.g. `Reset r{p};`, `ObjReset r{s};`,
                 // `ResetPtr r{&p};`). Aggregate init does not run user code yet, so defer
                 // invalidation to subsequent calls / destructors.
-                if (fty->isReferenceType() && !fty.getNonReferenceType().isConstQualified()) {
-                    const Expr* ref_elem =
-                        fty->isRValueReferenceType() ? unwrap_rvalue_ref_expr(elem) : elem;
-                    PointerKey ek;
-                    if (ref_elem && extract_pointer_key_raw(ref_elem, state, ek)) {
-                        if (is_trackable_ptr_type(ref_elem->getType())) {
-                            record_escape_key_and_aliases(ek, has_arrow_or_deref(ref_elem));
-                        } else if (ref_elem->getType()->isRecordType()) {
-                            record_escape_obj_and_aliases(ek, has_arrow_or_deref(ref_elem));
-                        }
-                    }
-                } else if (fty->isPointerType() && !fty->getPointeeType().isConstQualified()) {
-                    const Expr* enop = strip_trivial_wrappers(elem);
-                    if (const auto* imp = dyn_cast_or_null<ImplicitCastExpr>(enop)) {
-                        if (imp->getCastKind() == CK_BitCast || imp->getCastKind() == CK_NoOp ||
-                            imp->getCastKind() == CK_DerivedToBase ||
-                            imp->getCastKind() == CK_UncheckedDerivedToBase ||
-                            imp->getCastKind() == CK_BaseToDerived) {
-                            enop = strip_trivial_wrappers(imp->getSubExpr());
-                        }
-                    }
-                    if (const auto* uo = dyn_cast_or_null<UnaryOperator>(enop);
-                        uo && uo->getOpcode() == UO_AddrOf) {
-                        const Expr* target = uo->getSubExpr();
-                        PointerKey tk;
-                        if (extract_pointer_key_raw(target, state, tk)) {
-                            if (is_trackable_ptr_type(target->getType())) {
-                                record_escape_key_and_aliases(tk, has_arrow_or_deref(target));
-                            } else if (target->getType()->isRecordType()) {
-                                record_escape_obj_and_aliases(tk, has_arrow_or_deref(target));
-                            }
-                        }
-                    } else if (enop && enop->getType()->isPointerType() &&
-                               enop->getType()->getPointeeType()->isRecordType()) {
-                        PointerKey ak;
-                        if (extract_pointer_key_raw(enop, state, ak)) {
-                            record_escape_obj_and_aliases(ak, /*allow_escaped_fallback=*/true);
-                        }
-                    }
-                }
+                record_init_field_escape(fd, elem);
 
                 if (!diagnose) continue;
                 if (!is_trackable_ptr_type(fty)) continue;
@@ -2414,6 +2642,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 }
             }
             invalidate_arg_escapes(cd, ctor->getArgs(), ctor->getNumArgs(), /*arg_offset=*/0);
+            if (!is_known_pure_ctor(cd)) {
+                invalidate_all_escaped(state);
+            }
             return true;
         }
 
@@ -2562,16 +2793,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             if (!id) return;
             const CXXDestructorDecl* dtor = id->getDestructorDecl(context);
             if (!dtor || dtor->isTrivial()) return;
-            if (state.escaped_keys.empty() && state.escaped_obj_keys.empty()) return;
-            const std::set<PointerKey> esc_keys = state.escaped_keys;
-            for (const PointerKey& k : esc_keys) {
-                invalidate_key_and_aliases(state, k, nullptr, /*allow_escaped_fallback=*/false);
-            }
-            const std::set<PointerKey> esc_objs = state.escaped_obj_keys;
-            for (const PointerKey& k : esc_objs) {
-                invalidate_descendants_and_aliases(state, k, /*allow_escaped_fallback=*/false,
-                                                   /*mutable_only=*/false);
-            }
+            invalidate_all_escaped(state);
         };
 
         llvm::DenseSet<const Stmt*> cfg_stmts;

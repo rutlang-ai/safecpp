@@ -1389,3 +1389,149 @@ int ok_deref_inside_scope_before_dtor(int* p) {
         return *p;
     }
 }
+
+// --- 18. Regression tests for escaped-key invalidation across calls and union inits ---
+
+void save_ptr(int**);
+void save_obj(AliasSlot*);
+void save_const_obj(const AliasSlot*);
+void clear_saved();
+
+struct NonTrivialCtorObj {
+    NonTrivialCtorObj() { clear_saved(); }
+};
+
+int bad_escaped_ptr_invalidated_by_subsequent_call(int x) {
+    int* p = &x;
+    save_ptr(&p);
+    if (!p) return 0;
+    clear_saved();
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_escaped_obj_invalidated_by_subsequent_call(AliasSlot s) {
+    save_obj(&s);
+    if (!s.p) return 0;
+    clear_saved();
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_const_escaped_obj_mutable_invalidated_by_call(AliasSlot s) {
+    save_const_obj(&s);
+    if (!s.mp) return 0;
+    clear_saved();
+    return *s.mp;  // expected-warning {{[null] dereference of pointer 's.mp' that may be null on at least one path}}
+}
+
+int ok_const_escaped_obj_nonmutable_preserved_by_call(AliasSlot s) {
+    save_const_obj(&s);
+    if (!s.p) return 0;
+    clear_saved();
+    return *s.p;
+}
+
+int ok_escaped_ptr_survives_pure_smart_ptr_get(int x, const std::unique_ptr<int>& up) {
+    int* p = &x;
+    save_ptr(&p);
+    if (!p || !up.get()) return 0;
+    return *p + *up;
+}
+
+int ok_unescaped_ptr_survives_call_with_other_escape(int x, int* other) {
+    int* p = &x;
+    save_ptr(&other);
+    if (!p) return 0;
+    clear_saved();
+    return *p;
+}
+
+int bad_escaped_ptr_invalidated_by_nontrivial_ctor(int x) {
+    int* p = &x;
+    save_ptr(&p);
+    if (!p) return 0;
+    NonTrivialCtorObj o;
+    (void)o;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+union BadUnion {
+    int* p SAFECPP_NONNULL;
+};
+
+union TaggedUnion {
+    int tag;
+    int* p SAFECPP_NONNULL;
+};
+
+union PtrEscapeUnion {
+    int** slot;
+};
+
+void test_union_nonnull_initializers(int* raw) {
+    int x = 1;
+    BadUnion u1{nullptr};  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p' of pointer expression}}
+    BadUnion u2{raw};      // expected-warning {{[null] initialization of SAFECPP_NONNULL field 'p' of unchecked pointer 'raw'}}
+    BadUnion u3{};         // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p' of pointer expression}}
+    BadUnion u4{.p = nullptr};  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p' of pointer expression}}
+    BadUnion ok1{&x};
+    BadUnion ok2{.p = &x};
+    TaggedUnion tu1{0};
+    TaggedUnion tu2{.tag = 1};
+    TaggedUnion tu3{.p = nullptr};  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p' of pointer expression}}
+    TaggedUnion tu4{.p = &x};
+    (void)u1;
+    (void)u2;
+    (void)u3;
+    (void)u4;
+    (void)ok1;
+    (void)ok2;
+    (void)tu1;
+    (void)tu2;
+    (void)tu3;
+    (void)tu4;
+}
+
+int bad_union_ptr_escape_invalidated_by_call(int* p) {
+    PtrEscapeUnion u{&p};
+    (void)u;
+    if (!p) return 0;
+    clear_saved();
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_escaped_alias_cleared_before_call(AliasSlot s) {
+    AliasSlot* alias = &s;
+    save_obj(alias);
+    alias = nullptr;
+    if (!s.p) return 0;
+    clear_saved();
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_const_escaped_alias_cleared_before_call(AliasSlot s) {
+    AliasSlot* alias = &s;
+    save_const_obj(alias);
+    alias = nullptr;
+    if (!s.mp) return 0;
+    clear_saved();
+    return *s.mp;  // expected-warning {{[null] dereference of pointer 's.mp' that may be null on at least one path}}
+}
+
+int ok_local_alias_survives_unrelated_call(AliasSlot s) {
+    AliasSlot* alias = &s;
+    (void)alias;
+    if (!s.p) return 0;
+    clear_saved();
+    return *s.p;
+}
+
+AliasSlot* g_saved_alias = nullptr;
+
+int bad_global_store_alias_invalidated_by_call(AliasSlot s) {
+    AliasSlot* alias = &s;
+    g_saved_alias = alias;
+    alias = nullptr;
+    if (!s.p) return 0;
+    clear_saved();
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}

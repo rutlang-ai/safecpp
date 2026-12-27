@@ -76,6 +76,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
         std::map<const VarDecl*, std::set<PointerKey>> multi_ref_aliases;
         std::set<const VarDecl*> unknown_ref_vars;
         std::map<const VarDecl*, std::set<PointerKey>> ptr_slot_aliases;
+        std::set<const VarDecl*> unknown_ptr_slots;
         std::set<PointerKey> escaped_keys;
         std::map<PointerKey, std::set<PointerKey>> obj_ptr_aliases;
         std::set<PointerKey> escaped_obj_keys;
@@ -113,7 +114,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                    ref_aliases == o.ref_aliases && may_be_null == o.may_be_null &&
                    multi_ref_aliases == o.multi_ref_aliases &&
                    unknown_ref_vars == o.unknown_ref_vars &&
-                   ptr_slot_aliases == o.ptr_slot_aliases && escaped_keys == o.escaped_keys &&
+                   ptr_slot_aliases == o.ptr_slot_aliases &&
+                   unknown_ptr_slots == o.unknown_ptr_slots &&
+                   escaped_keys == o.escaped_keys &&
                    obj_ptr_aliases == o.obj_ptr_aliases &&
                    escaped_obj_keys == o.escaped_obj_keys &&
                    const_escaped_obj_keys == o.const_escaped_obj_keys &&
@@ -697,6 +700,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 if (target.insert(k).second) changed = true;
             }
         }
+        for (const VarDecl* pv : incoming.unknown_ptr_slots) {
+            if (dst.unknown_ptr_slots.insert(pv).second) changed = true;
+        }
         for (const auto& kv : incoming.lambda_ref_captures) {
             auto& target = dst.lambda_ref_captures[kv.first];
             for (const auto& k : kv.second) {
@@ -891,9 +897,40 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
             return;
         }
         if (const auto* uo = dyn_cast<UnaryOperator>(expr); uo && uo->getOpcode() == UO_Deref) {
+            if (is_trackable_ptr_type(uo->getType())) {
+                PointerKey pp_key;
+                if (extract_pointer_key_raw(uo->getSubExpr(), state, pp_key) && pp_key.root &&
+                    pp_key.fields.empty()) {
+                    if (auto it = state.ptr_slot_aliases.find(pp_key.root);
+                        it != state.ptr_slot_aliases.end() && !it->second.empty()) {
+                        out.insert(it->second.begin(), it->second.end());
+                        if (state.unknown_ptr_slots.count(pp_key.root) != 0) has_unknown = true;
+                        return;
+                    }
+                }
+                has_unknown = true;
+                return;
+            }
             PointerKey target;
             if (extract_pointer_key_raw(uo->getSubExpr(), state, target)) {
                 out.insert(target);
+                if (uo->getType()->isRecordType()) {
+                    for (const PointerKey& unk : state.unknown_obj_ptrs) {
+                        if (target.has_prefix(unk)) {
+                            has_unknown = true;
+                            break;
+                        }
+                    }
+                    for (const auto& kv : state.obj_ptr_aliases) {
+                        if (!target.has_prefix(kv.first)) continue;
+                        llvm::SmallVector<const FieldDecl*, 4> suffix(
+                            target.fields.begin() + kv.first.fields.size(), target.fields.end());
+                        for (const PointerKey& atgt : kv.second) {
+                            PointerKey mapped;
+                            if (append_fields(atgt, suffix, mapped)) out.insert(mapped);
+                        }
+                    }
+                }
                 return;
             }
             has_unknown = true;
@@ -2230,6 +2267,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                 auto sit = state.ptr_slot_aliases.find(pk.root);
                 if (sit != state.ptr_slot_aliases.end() && !sit->second.empty()) {
                     out.ptr_slot_targets.insert(sit->second.begin(), sit->second.end());
+                    if (state.unknown_ptr_slots.count(pk.root) != 0) out.unknown_ptr_slot = true;
                     return;
                 }
             }
@@ -2675,6 +2713,12 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                             invalidate_key_and_descendants(state, aliased, true);
                                         }
                                     }
+                                    if (sit == state.ptr_slot_aliases.end() ||
+                                        state.unknown_ptr_slots.count(ak.root) != 0) {
+                                        for (const auto& esc : state.escaped_keys) {
+                                            invalidate_key_and_descendants(state, esc, true);
+                                        }
+                                    }
                                 }
                             } else {
                                 if (branch->getType()->getPointeeType()->isRecordType()) {
@@ -2936,7 +2980,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     continue;
                 }
 
-                // Track pointer-to-pointer aliases `T** pp = &p;`.
+                // Track pointer-to-pointer aliases `T** pp = &p;` / `pp = q;` / unknown slots.
                 if (vd->getType()->isPointerType() &&
                     vd->getType()->getPointeeType()->isPointerType() && init) {
                     const Expr* stripped = strip_trivial_wrappers(init);
@@ -2945,6 +2989,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                         PointerKey target;
                         if (extract_pointer_key_raw(uo->getSubExpr(), state, target)) {
                             state.ptr_slot_aliases[vd].insert(target);
+                            state.unknown_ptr_slots.erase(vd);
                             state.escaped_keys.insert(target);
                             const QualType t_ty = uo->getSubExpr()->getType();
                             if (t_ty->isPointerType() &&
@@ -2957,6 +3002,24 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                         target, has_arrow_or_deref(uo->getSubExpr()));
                                 }
                             }
+                        } else {
+                            state.unknown_ptr_slots.insert(vd);
+                        }
+                    } else if (!is_null_pointer_literal(owner.context, init)) {
+                        PointerKey rhs_key;
+                        if (extract_pointer_key_raw(init, state, rhs_key) && rhs_key.root &&
+                            rhs_key.fields.empty()) {
+                            auto sit = state.ptr_slot_aliases.find(rhs_key.root);
+                            if (sit != state.ptr_slot_aliases.end()) {
+                                state.ptr_slot_aliases[vd].insert(sit->second.begin(),
+                                                                  sit->second.end());
+                            }
+                            if (sit == state.ptr_slot_aliases.end() ||
+                                state.unknown_ptr_slots.count(rhs_key.root) != 0) {
+                                state.unknown_ptr_slots.insert(vd);
+                            }
+                        } else {
+                            state.unknown_ptr_slots.insert(vd);
                         }
                     }
                 }
@@ -3094,7 +3157,9 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             for (const auto& target : it->second) {
                                 invalidate_key_and_descendants(state, target, true);
                             }
-                        } else {
+                        }
+                        if (it == state.ptr_slot_aliases.end() ||
+                            state.unknown_ptr_slots.count(pp_key.root) != 0) {
                             for (const auto& esc : state.escaped_keys) {
                                 invalidate_key_and_descendants(state, esc, true);
                             }
@@ -3108,7 +3173,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                     return true;
                 }
 
-                // Pointer-to-pointer reassignment `pp = &q`.
+                // Pointer-to-pointer reassignment `pp = &q` / `pp = other` / unknown slot.
                 if (lhs->getType()->isPointerType() &&
                     lhs->getType()->getPointeeType()->isPointerType()) {
                     PointerKey pp_key;
@@ -3120,6 +3185,7 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                             PointerKey tgt;
                             if (extract_pointer_key_raw(uo->getSubExpr(), state, tgt)) {
                                 state.ptr_slot_aliases[pp_key.root].insert(tgt);
+                                state.unknown_ptr_slots.erase(pp_key.root);
                                 state.escaped_keys.insert(tgt);
                                 const QualType t_ty = uo->getSubExpr()->getType();
                                 if (t_ty->isPointerType() &&
@@ -3132,6 +3198,24 @@ class NullSafetyVisitor : public RecursiveASTVisitor<NullSafetyVisitor> {
                                             tgt, has_arrow_or_deref(uo->getSubExpr()));
                                     }
                                 }
+                            } else {
+                                state.unknown_ptr_slots.insert(pp_key.root);
+                            }
+                        } else if (!is_null_pointer_literal(owner.context, rhs)) {
+                            PointerKey rhs_key;
+                            if (extract_pointer_key_raw(rhs, state, rhs_key) && rhs_key.root &&
+                                rhs_key.fields.empty()) {
+                                auto sit = state.ptr_slot_aliases.find(rhs_key.root);
+                                if (sit != state.ptr_slot_aliases.end()) {
+                                    state.ptr_slot_aliases[pp_key.root].insert(sit->second.begin(),
+                                                                               sit->second.end());
+                                }
+                                if (sit == state.ptr_slot_aliases.end() ||
+                                    state.unknown_ptr_slots.count(rhs_key.root) != 0) {
+                                    state.unknown_ptr_slots.insert(pp_key.root);
+                                }
+                            } else {
+                                state.unknown_ptr_slots.insert(pp_key.root);
                             }
                         }
                     }

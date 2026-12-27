@@ -2010,3 +2010,65 @@ int ok_by_value_scalar_ptr_capture_preserves_ptr() {
     fn();
     return *p;
 }
+
+// --- 22. Regression tests for pointer-slot targets when binding references ---
+
+int** pick_pp(int**);
+
+int bad_ptr_slot_ref_invalidates_target_keeps_pp() {
+    int x = 1;
+    int* p = &x;
+    int** pp = &p;
+    int*& r = *pp;
+    r = nullptr;
+    (void)*pp;
+    return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+int bad_ptr_slot_ref_arg_invalidates_target_keeps_pp() {
+    int x = 1;
+    int* p = &x;
+    int** pp = &p;
+    clear_ptr_ref(*pp);
+    (void)*pp;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_cond_ptr_slot_ref_invalidates_targets(bool c) {
+    int x = 1;
+    int* p = &x;
+    int* q = &x;
+    int** pp1 = &p;
+    int** pp2 = &q;
+    int*& r = c ? *pp1 : *pp2;
+    r = nullptr;
+    (void)*pp1;
+    (void)*pp2;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_opaque_ptr_slot_ref_invalidates_escaped(int* p) {
+    int** pp = pick_pp(&p);
+    if (!pp || !p) return 0;
+    int*& r = *pp;
+    r = nullptr;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_joined_opaque_ptr_slot_ref_invalidates_escaped(int* p, int* q, bool c) {
+    int** pp = &p;
+    if (c) pp = pick_pp(&q);
+    if (!pp || !q) return 0;
+    int*& r = *pp;
+    r = nullptr;
+    return *q;  // expected-warning {{[null] dereference of pointer 'q' that may be null on at least one path}}
+}
+
+int bad_obj_deref_ref_after_rebind_invalidates_obj(AliasSlot s) {
+    AliasSlot* sp = &s;
+    AliasSlot& r = *sp;
+    sp = nullptr;
+    if (!s.p) return 0;
+    r.p = nullptr;
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}

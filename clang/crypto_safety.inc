@@ -675,7 +675,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         opts.AddImplicitDtors = false;
         opts.AddTemporaryDtors = false;
         opts.AddInitializers = false;
-        opts.AddEHEdges = false;
+        opts.AddEHEdges = true;
         auto graph = CFG::buildCFG(method_def, method_def->getBody(), &context, opts);
         if (!graph || graph->getNumBlockIDs() > 4096) return false;
 
@@ -859,14 +859,39 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             const auto* block = work.front();
             work.pop_front();
             WipeState out = incoming.at(block);
-            for (const auto& elem : *block) {
-                if (auto item = elem.getAs<CFGStmt>()) apply_wipe_stmt(item->getStmt(), out);
+            const Stmt* term = block->getTerminatorStmt();
+            const bool last_is_throw = !block->empty() && block->back().getAs<CFGStmt>() &&
+                                       isa<CXXThrowExpr>(block->back().getAs<CFGStmt>()->getStmt());
+            const bool is_throw_term = (term && isa<CXXThrowExpr>(term)) || last_is_throw;
+            const bool has_eh_edges =
+                !block->getTerminator().isValid() && block->succ_size() > 1 && !block->empty();
+            WipeState eh_state = out;
+            const size_t n = block->size();
+            for (size_t i = 0; i < n; ++i) {
+                const bool is_tail = has_eh_edges && i + 1 == n;
+                if (is_tail) eh_state = out;
+                if (auto item = (*block)[i].getAs<CFGStmt>())
+                    apply_wipe_stmt(item->getStmt(), out);
+                // Intersect pre- and post-call states on throwing tail calls so neither an
+                // unwiped pre-call state nor a post-call invalidation is lost on catch edges.
+                if (is_tail) eh_state.intersect_from(out);
             }
+            if (!has_eh_edges) eh_state = out;
+            size_t succ_idx = 0;
             for (const auto& edge : block->succs()) {
                 const auto* next = edge.getReachableBlock();
+                const size_t idx = succ_idx++;
                 if (!next) continue;
-                auto [it, fresh] = incoming.try_emplace(next, out);
-                if (fresh || it->second.intersect_from(out)) work.push_back(next);
+                const bool is_eh_edge = (has_eh_edges && idx > 0) || is_throw_term;
+                if (is_eh_edge) {
+                    // Uncaught unwind from a destructor terminates; caught edges continue normally.
+                    if (next == &graph->getExit()) continue;
+                    auto [it, fresh] = incoming.try_emplace(next, eh_state);
+                    if (fresh || it->second.intersect_from(eh_state)) work.push_back(next);
+                } else {
+                    auto [it, fresh] = incoming.try_emplace(next, out);
+                    if (fresh || it->second.intersect_from(out)) work.push_back(next);
+                }
             }
         }
         if (steps >= max_steps) return false;
@@ -1133,6 +1158,12 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             return collect_write_targets(bin->getRHS(), state, out, depth + 1, all_resolved);
         }
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl())) {
+                if (const Expr* binding = bd->getBinding())
+                    return collect_write_targets(binding, state, out, depth + 1, all_resolved);
+                if (all_resolved) *all_resolved = false;
+                return false;
+            }
             if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
                 const auto* canonical = canonical_local_var(var);
                 if (canonical && canonical != var && !state.ref_targets.count(canonical) &&
@@ -1302,6 +1333,11 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             return !out.empty();
         }
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl())) {
+                if (const Expr* binding = bd->getBinding())
+                    return collect_pointer_expr_targets(binding, state, out, depth + 1);
+                return false;
+            }
             if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
                 if (const Expr* ref_target = local_ref_target_expr(var, depth + 1))
                     return collect_pointer_expr_targets(ref_target, state, out, depth + 1);
@@ -1496,6 +1532,23 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
             if (has_annot(ref->getDecl(), "safecpp.sensitive")) return true;
+            if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl())) {
+                if (const Expr* binding = bd->getBinding())
+                    if (expr_is_sensitive(binding, state, depth + 1)) return true;
+                if (const auto* holding = bd->getHoldingVar()) {
+                    const auto* canonical = canonical_local_var(holding);
+                    if (state.vars.count(holding) || state.has_any_field_for(holding) ||
+                        (canonical &&
+                         (state.vars.count(canonical) || state.has_any_field_for(canonical))))
+                        return true;
+                }
+                if (const auto* decomp = dyn_cast_or_null<VarDecl>(bd->getDecomposedDecl())) {
+                    if (is_intrinsically_sensitive_decl(decomp) || state.vars.count(decomp) ||
+                        state.has_any_field_for(decomp))
+                        return true;
+                }
+                return false;
+            }
             if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
                 if (const Expr* ref_target = local_ref_target_expr(var, depth + 1)) {
                     if (expr_is_sensitive(ref_target, state, depth + 1)) return true;
@@ -1605,6 +1658,17 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                    expr_has_tainted_pointer_offset(cond->getFalseExpr(), state, depth + 1);
         }
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl())) {
+                if (const Expr* binding = bd->getBinding())
+                    if (expr_has_tainted_pointer_offset(binding, state, depth + 1)) return true;
+                if (const auto* holding = bd->getHoldingVar()) {
+                    if (state.tainted_offset_vars.count(holding) != 0) return true;
+                }
+                if (const auto* decomp = dyn_cast_or_null<VarDecl>(bd->getDecomposedDecl())) {
+                    if (state.tainted_offset_vars.count(decomp) != 0) return true;
+                }
+                return false;
+            }
             if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
                 const auto* canonical = canonical_local_var(var);
                 return state.tainted_offset_vars.count(var) != 0 ||
@@ -2318,6 +2382,25 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                                                                /*strong=*/true);
                         } else {
                             state.erase_all_tainted_offset_fields_for(var);
+                        }
+                    }
+
+                    if (const auto* decomp = dyn_cast<DecompositionDecl>(var)) {
+                        for (const auto* bd : decomp->bindings()) {
+                            if (!bd) continue;
+                            const auto* holding = bd->getHoldingVar();
+                            if (!holding || !holding->getInit()) continue;
+                            const Expr* h_init = holding->getInit();
+                            if (is_intrinsically_sensitive_decl(holding) ||
+                                expr_is_sensitive(h_init, state))
+                                state.vars.insert(holding);
+                            else
+                                state.vars.erase(holding);
+                            if (holding->getType()->isPointerType() &&
+                                expr_has_tainted_pointer_offset(h_init, state))
+                                state.tainted_offset_vars.insert(holding);
+                            else
+                                state.tainted_offset_vars.erase(holding);
                         }
                     }
 

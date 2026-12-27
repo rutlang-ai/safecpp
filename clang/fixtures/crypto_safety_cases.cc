@@ -960,4 +960,69 @@ RawKey good_return_same_type() {
     return k;
 }
 
+// Codex round 4, Finding 1 (PRRT_kwDOWaTJHM7JZ7Kd): include caught EH paths in dtor wipe checks.
+struct SAFECPP_SENSITIVE TryCatchMissingWipeDtorKey {
+    u8 bytes[32]{};
+    ~TryCatchMissingWipeDtorKey() noexcept {
+        try {
+            may_throw();
+            safecpp::secure_zero(bytes, sizeof(bytes));
+        } catch (...) {
+        }
+    }
+};
+
+struct SAFECPP_SENSITIVE TryCatchWipesInCatchDtorKey {
+    u8 bytes[32]{};
+    ~TryCatchWipesInCatchDtorKey() noexcept {
+        try {
+            may_throw();
+            safecpp::secure_zero(bytes, sizeof(bytes));
+        } catch (...) {
+            safecpp::secure_zero(bytes, sizeof(bytes));
+        }
+    }
+};
+
+void bad_rule_d_dtor_try_catch_missing_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k')}}
+    TryCatchMissingWipeDtorKey k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+}
+
+void good_rule_d_dtor_try_catch_wipes_in_catch() {
+    TryCatchWipesInCatchDtorKey k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+}
+
+// Codex round 4, Finding 2 (PRRT_kwDOWaTJHM7JZ7Kh): propagate sensitivity through structured bindings.
+#if __cplusplus >= 201703L
+struct SecretPair {
+    u8 x;
+    u8 y;
+};
+
+int bad_structured_binding_ref(const SecretPair& secret_pair SAFECPP_SENSITIVE) {
+    const auto& [x, y] = secret_pair;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (x) return 1;
+    (void)y;
+    return 0;
+}
+
+int bad_structured_binding_copy(const SecretPair& secret_pair SAFECPP_SENSITIVE) {
+    auto [a, b] = secret_pair;
+    // expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data}}
+    if (a == b) return 1;
+    return 0;
+}
+
+u8 bad_structured_binding_tainted_offset(const u8* sbox, u8 secret SAFECPP_SENSITIVE) {
+    OffsetHolder h{sbox + secret};
+    auto [p] = h;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+#endif
+
 }  // namespace crypto_cases

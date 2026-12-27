@@ -1105,6 +1105,78 @@ int bad_implicit_copy_nested_union_uninit() {
     return b.u.a;  // expected-warning {{[type] read from uninitialized union member 'a'}}
 }
 
+// Codex P2 regression 10: user-provided operator= must not propagate source union facts
+struct UserAssignOuter {
+    RawPair u;
+    UserAssignOuter& operator=(const UserAssignOuter&) {
+        u.b = 1.0f;
+        return *this;
+    }
+};
+
+int bad_user_assign_does_not_copy_union() {
+    UserAssignOuter a{{.a = 1}};
+    UserAssignOuter b{};
+    b = a;
+    return b.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_default_assign_copies_union() {
+    OuterUnionHolder a{{.a = 7}};
+    OuterUnionHolder b{};
+    b = a;
+    return b.u.a;
+}
+
+// Codex P2 regression 11: unknown calls invalidate global & escaped local unions
+void opaque_mutate();
+void save_global_ptr(RawPair*);
+
+static RawPair g_static_union;
+
+int bad_unknown_call_invalidates_global_union() {
+    g_static_union.a = 1;
+    opaque_mutate();
+    return g_static_union.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_unknown_call_invalidates_escaped_local_union() {
+    RawPair u{};
+    save_global_ptr(&u);
+    u.a = 1;
+    opaque_mutate();
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_unknown_call_preserves_unescaped_local_union() {
+    RawPair u{};
+    u.a = 1;
+    opaque_mutate();
+    return u.a;
+}
+
+// Codex P2 regression 12: rvalue-reference bindings to union members
+float bad_rvalue_ref_inactive_union_member() {
+    RawPair u{};
+    u.a = 1;
+    float&& r = static_cast<float&&>(u.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return r;
+}
+
+float bad_const_rvalue_ref_inactive_union_member() {
+    RawPair u{};
+    u.a = 1;
+    const float&& r = static_cast<const float&&>(u.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return r;
+}
+
+int ok_rvalue_ref_active_union_member() {
+    RawPair u{};
+    u.a = 1;
+    int&& r = static_cast<int&&>(u.a);
+    return r;
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

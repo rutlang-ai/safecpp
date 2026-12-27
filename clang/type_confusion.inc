@@ -145,7 +145,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
         bool is_aliased_key(const PathKey& k) const {
             return k.root == nullptr || k.has_deref() || k.root->getType()->isReferenceType() ||
-                   escaped_roots.count(k.root) != 0;
+                   k.root->hasGlobalStorage() || escaped_roots.count(k.root) != 0;
         }
 
         void invalidate_all_deref_unions() {
@@ -188,7 +188,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         void invalidate_all_deref_guards() {
             auto is_pointee_key = [&](const PathKey& k) {
                 return k.root == nullptr || k.has_deref() || k.root->getType()->isPointerType() ||
-                       k.root->getType()->isReferenceType() || escaped_roots.count(k.root) != 0;
+                       k.root->getType()->isReferenceType() || k.root->hasGlobalStorage() ||
+                       escaped_roots.count(k.root) != 0;
             };
             auto erase_deref = [&](auto& map) {
                 for (auto it = map.begin(); it != map.end();) {
@@ -1935,6 +1936,31 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             return true;
         }
 
+        static const Expr* unwrap_ref_cast_expr(const Expr* e) {
+            for (unsigned depth = 0; e && depth < 8; ++depth) {
+                e = strip_trivial(e);
+                if (const auto* sc = dyn_cast<CXXStaticCastExpr>(e)) {
+                    e = sc->getSubExpr();
+                    continue;
+                }
+                if (const auto* csc = dyn_cast<CStyleCastExpr>(e)) {
+                    e = csc->getSubExpr();
+                    continue;
+                }
+                if (const auto* call = dyn_cast<CallExpr>(e)) {
+                    const FunctionDecl* callee = call->getDirectCallee();
+                    if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                        (callee->getName() == "move" || callee->getName() == "forward") &&
+                        call->getNumArgs() == 1) {
+                        e = call->getArg(0);
+                        continue;
+                    }
+                }
+                break;
+            }
+            return e;
+        }
+
         bool VisitDeclStmt(DeclStmt* ds) {
             if (!ds) return true;
             for (Decl* d : ds->decls()) {
@@ -1971,26 +1997,30 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     }
                 }
 
-                // Non-const reference binding escapes the referenced union/object.
-                if (vtype->isLValueReferenceType() &&
-                    !vtype.getNonReferenceType().isConstQualified() && init) {
-                    const UnionAccessChain chain = extract_union_chain(init);
-                    if (diagnose && chain_has_union_member(chain)) {
-                        const AccessStep& last = chain.steps.back();
-                        if (last.field && last.field->getParent() &&
-                            last.field->getParent()->isUnion()) {
-                            self.check_union_access(init, state, false, "read",
+                // Reference binding (lvalue or rvalue) to a union member observes/reads it,
+                // and non-const reference binding escapes the referenced union/object.
+                if (vtype->isReferenceType() && init) {
+                    const bool is_const = vtype.getNonReferenceType().isConstQualified();
+                    const Expr* target =
+                        vtype->isRValueReferenceType() ? unwrap_ref_cast_expr(init) : init;
+                    if (diagnose && target) {
+                        if (is_const) {
+                            self.check_union_access(target, state, true, "read",
                                                     init->getSourceRange());
+                        } else {
+                            const UnionAccessChain chain = extract_union_chain(target);
+                            if (chain_has_union_member(chain)) {
+                                const AccessStep& last = chain.steps.back();
+                                if (last.field && last.field->getParent() &&
+                                    last.field->getParent()->isUnion()) {
+                                    self.check_union_access(target, state, false, "read",
+                                                            init->getSourceRange());
+                                }
+                            }
                         }
                     }
-                    invalidate_escaped_expr(init);
-                    continue;
-                }
-
-                // Const reference binding to a union member observes/reads it.
-                if (vtype->isLValueReferenceType() && init) {
-                    if (diagnose) {
-                        self.check_union_access(init, state, true, "read", init->getSourceRange());
+                    if (!is_const && target) {
+                        invalidate_escaped_expr(target);
                     }
                     continue;
                 }
@@ -2215,7 +2245,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     any_non_const_escape = true;
                 }
             }
-            if (any_non_const_escape) {
+            if (any_non_const_escape || !is_implicit_copy_or_move) {
                 state.invalidate_all_deref_unions();
                 state.invalidate_all_deref_guards();
             }
@@ -2314,8 +2344,16 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (!call) return true;
             if (const auto* oce = dyn_cast<CXXOperatorCallExpr>(call)) {
                 if (oce->getOperator() == OO_Equal && oce->getNumArgs() == 2) {
-                    handle_assignment(oce->getArg(0), oce->getArg(1), oce->getSourceRange());
-                    return true;
+                    const auto* md = dyn_cast_or_null<CXXMethodDecl>(call->getDirectCallee());
+                    const bool is_implicit_copy_or_move_assign =
+                        !md || (!md->isUserProvided() &&
+                                (md->isCopyAssignmentOperator() || md->isMoveAssignmentOperator()));
+                    if (is_implicit_copy_or_move_assign) {
+                        handle_assignment(oce->getArg(0), oce->getArg(1), oce->getSourceRange());
+                        return true;
+                    }
+                    // User-provided `operator=`: do not propagate source union facts;
+                    // fall through to normal call invalidation below.
                 }
             }
             if (call->getBuiltinCallee() == Builtin::BI__builtin_addressof &&
@@ -2388,7 +2426,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     any_non_const_escape = true;
                 }
             }
-            if (any_non_const_escape) {
+            const bool is_pure_std_cast =
+                callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                (callee->getName() == "bit_cast" || callee->getName() == "move" ||
+                 callee->getName() == "forward");
+            if (any_non_const_escape || !is_pure_std_cast) {
                 state.invalidate_all_deref_unions();
                 state.invalidate_all_deref_guards();
             }

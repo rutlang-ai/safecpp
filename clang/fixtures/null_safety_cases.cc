@@ -614,7 +614,7 @@ int ok_inc_keeps_pointer_nonnull(Slot* s) {
 int bad_whole_object_assign_invalidates_field(Slot s) {
     if (!s.p) return 0;
     s = Slot{nullptr};
-    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+    return *s.p;  // expected-warning {{[null] definite null pointer dereference of 's.p'}}
 }
 
 int bad_deref_whole_object_assign_invalidates_field(Slot* s) {
@@ -638,13 +638,13 @@ int bad_whole_object_assign_rhs_evaluated_first(Slot s) {
 int bad_unique_deref_assign_invalidates_field(std::unique_ptr<Slot> s) {
     if (!s || !s.get()->p) return 0;
     *s = Slot{nullptr};
-    return *s.get()->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+    return *s.get()->p;  // expected-warning {{[null] definite null pointer dereference of 's.p'}}
 }
 
 int bad_shared_deref_assign_invalidates_field(std::shared_ptr<Slot> s) {
     if (!s || !s.get()->p) return 0;
     *s = Slot{nullptr};
-    return *s.get()->p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+    return *s.get()->p;  // expected-warning {{[null] definite null pointer dereference of 's.p'}}
 }
 
 int ok_whole_object_assign_keeps_pointer_nonnull(Slot* s) {
@@ -2413,6 +2413,7 @@ struct IndirectMemFnTarget {
 };
 
 int bad_member_ptr_ref_call(IndirectMemFnTarget& obj, void (IndirectMemFnTarget::*mf)(int*&)) {
+    if (!mf) return 0;
     int x = 1;
     int* p = &x;
     (obj.*mf)(p);
@@ -4389,4 +4390,139 @@ int bad_escaped_unique_swap_updates_obj_alias(int& x) {
     if (!a || !a->p) return 0;
     u.p = nullptr;
     return *a->p;  // expected-warning {{[null] dereference of pointer 'a.p' that may be null on at least one path}}
+}
+
+// -----------------------------------------------------------------------------
+// 44. Aggregate init pre-side-effect snapshots & member-pointer null checks
+// -----------------------------------------------------------------------------
+
+struct AggEvalOrder {
+    int* p;
+    int n;
+};
+struct AggEvalOrderNN {
+    int* p SAFECPP_NONNULL;
+    int n;
+};
+struct AggEvalOrderOuter {
+    AggEvalOrder inner;
+    int k;
+};
+
+int bad_agg_init_later_side_effect(int& x) {
+    int* p = nullptr;
+    AggEvalOrder s{p, (p = &x, 0)};
+    return *s.p;  // expected-warning {{[null] definite null pointer dereference of 's.p'}}
+}
+
+int ok_agg_init_later_side_effect_reverse(int& x) {
+    int* p = &x;
+    AggEvalOrder s{p, (p = nullptr, 0)};
+    return *s.p;
+}
+
+void bad_agg_init_later_side_effect_nonnull(int& x) {
+    int* p = nullptr;
+    AggEvalOrderNN s{p, (p = &x, 0)};  // expected-warning {{[null] definite null pointer initialization of SAFECPP_NONNULL field 'p'}}
+    (void)s;
+}
+
+int bad_agg_assign_later_side_effect(int& x) {
+    int* p = nullptr;
+    AggEvalOrder s{&x, 0};
+    s = {p, (p = &x, 0)};
+    return *s.p;  // expected-warning {{[null] definite null pointer dereference of 's.p'}}
+}
+
+int bad_agg_nested_init_later_side_effect(int& x) {
+    int* p = nullptr;
+    AggEvalOrderOuter o{{p, 0}, (p = &x, 0)};
+    return *o.inner.p;  // expected-warning {{[null] definite null pointer dereference of 'o.inner.p'}}
+}
+
+int bad_agg_init_cond_branch_side_effect(int& x, int* p, bool c) {
+    if (!c) p = nullptr;
+    AggEvalOrder s{p, p ? (p = &x, 0) : 1};
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+#if __cplusplus >= 202002L
+int bad_agg_paren_init_later_side_effect(int& x) {
+    int* p = nullptr;
+    AggEvalOrder s(p, (p = &x, 0));
+    return *s.p;  // expected-warning {{[null] definite null pointer dereference of 's.p'}}
+}
+#endif
+
+struct MemberPtrBase {
+    int n = 1;
+    int get() const { return n; }
+};
+struct MemberPtrDerived : MemberPtrBase {
+    int d = 2;
+};
+extern void reset_member_ptr_ref(int MemberPtrBase::*& pm);
+
+int bad_member_ptr_dot_null() {
+    MemberPtrBase s{1};
+    int MemberPtrBase::*pm = nullptr;
+    return s.*pm;  // expected-warning {{[null] definite null pointer member pointer dereference of 'pm'}}
+}
+
+int bad_member_ptr_dot_value_init_null() {
+    MemberPtrBase s{1};
+    int MemberPtrBase::*pm{};
+    return s.*pm;  // expected-warning {{[null] definite null pointer member pointer dereference of 'pm'}}
+}
+
+int bad_member_ptr_dot_unchecked(int MemberPtrBase::*pm) {
+    MemberPtrBase s{1};
+    return s.*pm;  // expected-warning {{[null] member pointer dereference of unchecked pointer 'pm'}}
+}
+
+int bad_member_ptr_arrow_null_rhs(MemberPtrBase* sp) {
+    if (!sp) return 0;
+    int MemberPtrBase::*pm = nullptr;
+    return sp->*pm;  // expected-warning {{[null] definite null pointer member pointer dereference of 'pm'}}
+}
+
+int bad_member_ptr_call_null() {
+    MemberPtrBase s{1};
+    int (MemberPtrBase::*pmf)() const = nullptr;
+    return (s.*pmf)();  // expected-warning {{[null] definite null pointer member pointer dereference of 'pmf'}}
+}
+
+int bad_member_ptr_arrow_call_null_rhs(MemberPtrBase* sp) {
+    if (!sp) return 0;
+    int (MemberPtrBase::*pmf)() const = nullptr;
+    return (sp->*pmf)();  // expected-warning {{[null] definite null pointer member pointer dereference of 'pmf'}}
+}
+
+int ok_member_ptr_guarded_and_addr_of(MemberPtrBase* sp,
+                                      MemberPtrDerived& d,
+                                      int MemberPtrBase::*pm,
+                                      int (MemberPtrBase::*pmf)() const) {
+    int MemberPtrBase::*pn = &MemberPtrBase::n;
+    int MemberPtrDerived::*pd = &MemberPtrBase::n;
+    int (MemberPtrBase::*pg)() const = &MemberPtrBase::get;
+    int sum = d.*pn + d.*pd + (d.*pg)();
+    if (pm) sum += d.*pm;
+    if (sp && pm) sum += sp->*pm;
+    if (sp && pmf) sum += (sp->*pmf)();
+    return sum;
+}
+
+int bad_member_ptr_invalidated_by_ref_call() {
+    MemberPtrBase s{1};
+    int MemberPtrBase::*pm = &MemberPtrBase::n;
+    reset_member_ptr_ref(pm);
+    return s.*pm;  // expected-warning {{[null] member pointer dereference of pointer 'pm' that may be null on at least one path}}
+}
+
+int bad_member_ptr_invalidated_by_ptr_slot() {
+    MemberPtrBase s{1};
+    int MemberPtrBase::*pm = &MemberPtrBase::n;
+    int MemberPtrBase::**ppm = &pm;
+    *ppm = nullptr;
+    return s.*pm;  // expected-warning {{[null] member pointer dereference of pointer 'pm' that may be null on at least one path}}
 }

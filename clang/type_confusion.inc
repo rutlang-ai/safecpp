@@ -785,10 +785,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (subpath.size() == 1) {
                 return types_layout_compatible(fa[i]->getType(), fb[i]->getType(), depth + 1);
             }
-            if (types_layout_compatible(fa[i]->getType(), fb[i]->getType(), depth + 1)) {
-                return true;
-            }
-            return is_valid_cis_access(fa[i], fb[i], subpath.drop_front(), depth + 1);
+            return types_layout_compatible(fa[i]->getType(), fb[i]->getType(), depth + 1);
         }
         return false;
     }
@@ -1231,10 +1228,38 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
     bool base_offset_is_zero(const CXXRecordDecl* derived, const CXXRecordDecl* base) const {
         if (!derived || !base || !derived->hasDefinition() || !base->hasDefinition()) return false;
-        // Virtual bases never have a fixed compile-time offset.
-        if (derived->isVirtuallyDerivedFrom(base)) return false;
-        const ASTRecordLayout& layout = context.getASTRecordLayout(derived);
-        return layout.getBaseClassOffset(base).isZero();
+        const CXXRecordDecl* target = base->getCanonicalDecl();
+        CXXBasePaths paths(/*FindAmbiguities=*/true, /*RecordPaths=*/true,
+                           /*DetectVirtual=*/false);
+        if (!derived->lookupInBases(
+                [target](const CXXBaseSpecifier* spec, CXXBasePath&) {
+                    const auto* rd = spec->getType()->getAsCXXRecordDecl();
+                    return rd && rd->getCanonicalDecl() == target;
+                },
+                paths)) {
+            return false;
+        }
+#if LLVM_VERSION_MAJOR >= 22
+        const CanQualType target_ty = context.getCanonicalTagType(target);
+#else
+        const CanQualType target_ty =
+            context.getCanonicalType(context.getRecordType(const_cast<CXXRecordDecl*>(target)));
+#endif
+        if (paths.isAmbiguous(target_ty)) return false;
+        auto it = paths.begin();
+        if (it == paths.end()) return false;
+        if (std::next(it) != paths.end()) return false;
+        const CXXBasePath& path = *it;
+        CharUnits offset = CharUnits::Zero();
+        const CXXRecordDecl* cur = derived;
+        for (const CXXBasePathElement& elem : path) {
+            if (!elem.Base || elem.Base->isVirtual()) return false;
+            const CXXRecordDecl* next = elem.Base->getType()->getAsCXXRecordDecl();
+            if (!next || !cur->hasDefinition() || !next->hasDefinition()) return false;
+            offset += context.getASTRecordLayout(cur).getBaseClassOffset(next);
+            cur = next;
+        }
+        return offset.isZero();
     }
 
     static bool is_explicit_void_roundtrip(const ExplicitCastExpr* cast,
@@ -1341,7 +1366,20 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (is_crtp_downcast(cast, current_method, from_cxx, to_cxx)) return;
 
             PathKey obj_key;
-            const bool has_key = extract_path_key(cast->getSubExpr(), obj_key);
+            const Expr* guard_expr = cast->getSubExpr();
+            if (!is_ptr) {
+                const Expr* sub = strip_trivial(guard_expr);
+                if (const auto* uo = dyn_cast_or_null<UnaryOperator>(sub);
+                    uo && uo->getOpcode() == UO_Deref) {
+                    const QualType ptr_ty = uo->getSubExpr()->IgnoreParenImpCasts()->getType();
+                    if (ptr_ty->isPointerType() &&
+                        ptr_ty->getPointeeType().getCanonicalType().getUnqualifiedType() ==
+                            from_pt) {
+                        guard_expr = uo->getSubExpr();
+                    }
+                }
+            }
+            const bool has_key = extract_path_key(guard_expr, obj_key);
             const bool guarded = has_key && state.has_guard_for(obj_key, to_cxx);
             if (guarded) {
                 if (is_reinterpret && !base_offset_is_zero(to_cxx, from_cxx)) {

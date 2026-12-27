@@ -803,6 +803,121 @@ int bad_cis_align_mismatch() {
     return u.b.kind;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
 }
 
+// Codex P2 regression 1: indirect non-virtual base offset computation for guarded reinterpret_cast
+struct IndirectMidZero : Base {
+    int mid = 0;
+};
+struct IndirectDerived : IndirectMidZero {
+    int leaf = 0;
+};
+SAFECPP_TYPE_GUARD(IndirectDerived) bool is_indirect_derived(const Base* b);
+
+IndirectDerived* ok_reinterpret_guarded_indirect_zero_offset(Base* b) {
+    if (is_indirect_derived(b)) {
+        return reinterpret_cast<IndirectDerived*>(b);
+    }
+    return nullptr;
+}
+
+struct IndirectPad {
+    int pad = 0;
+    virtual ~IndirectPad() = default;
+};
+struct IndirectMidOffset : IndirectPad, Base {
+    int mid = 0;
+};
+struct OffsetIndirectDerived : IndirectMidOffset {
+    int leaf = 0;
+};
+SAFECPP_TYPE_GUARD(OffsetIndirectDerived) bool is_offset_indirect_derived(const Base* b);
+
+OffsetIndirectDerived* bad_reinterpret_guarded_indirect_nonzero_offset(Base* b) {
+    if (is_offset_indirect_derived(b)) {
+        return reinterpret_cast<OffsetIndirectDerived*>(b);  // expected-warning {{[type] type confusion: guarded downcast from 'Base' to 'OffsetIndirectDerived' via reinterpret_cast skips base-subobject offset adjustment}}
+    }
+    return nullptr;
+}
+
+// Codex P2 regression 2: nested CIS requires layout-compatible outer member struct types
+struct IncompatH1 {
+    int x;
+    int y;
+};
+struct IncompatH2 {
+    int x;
+    float y;
+};
+struct IncompatA {
+    IncompatH1 h;
+};
+struct IncompatB {
+    IncompatH2 h;
+};
+union IncompatNestedU {
+    IncompatA a;
+    IncompatB b;
+};
+
+int bad_cis_incompatible_nested_struct() {
+    IncompatNestedU u;
+    u.a = IncompatA{{1, 2}};
+    return u.b.h.x;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+struct CompatH1 {
+    int x;
+    int y;
+};
+struct CompatH2 {
+    int a;
+    int b;
+};
+struct CompatA {
+    CompatH1 h;
+    int tail_a;
+};
+struct CompatB {
+    CompatH2 h;
+    float tail_b;
+};
+union CompatNestedU {
+    CompatA a;
+    CompatB b;
+};
+
+int ok_cis_compatible_nested_struct() {
+    CompatNestedU u;
+    u.a = CompatA{{1, 2}, 3};
+    return u.b.h.a;
+}
+
+// Codex P2 regression 3: dereferenced reference downcast matches pointer guard
+Derived& ok_ref_downcast_from_dyncast_guard(Base* b, Derived& fallback) {
+    if (dynamic_cast<Derived*>(b)) {
+        return static_cast<Derived&>(*b);
+    }
+    return fallback;
+}
+
+Derived& ok_ref_downcast_from_tag_guard(Base* b, Derived& fallback) {
+    if (b->kind == NodeKind::Derived) {
+        return static_cast<Derived&>(*b);
+    }
+    return fallback;
+}
+
+Derived& bad_ref_downcast_from_unguarded_ptr(Base* b) {
+    return static_cast<Derived&>(*b);  // expected-warning {{[type] type confusion: unsafe downcast from 'Base&' to 'Derived&' via static_cast without verified type-tag guard}}
+}
+
+Derived& bad_ref_downcast_after_alias_invalidation(Base* b, Base* alias, Derived& fallback) {
+    if (b->kind == NodeKind::Derived) {
+        alias->kind = NodeKind::Other;
+        return static_cast<Derived&>(*b);  // expected-warning {{[type] type confusion: unsafe downcast from 'Base&' to 'Derived&' via static_cast without verified type-tag guard}}
+    }
+    return fallback;
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

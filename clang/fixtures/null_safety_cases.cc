@@ -1757,3 +1757,143 @@ void ok_and_bad_pass_moved_unique_to_nonnull() {
     std::unique_ptr<int> null_p;
     take_nonnull_uptr(std::move(null_p));  // expected-warning {{[null] definite null pointer argument 1 to non-null parameter of 'take_nonnull_uptr' of pointer expression}}
 }
+
+// --- 20. Regression tests for conditional/opaque ref aliases and short-circuit proofs ---
+
+int*& pick_ptr_ref(int**);
+AliasSlot& pick_obj_ref(AliasSlot*);
+void clear_ptr_ref(int*&);
+
+int bad_cond_ptr_ref_writes_target(int* p, int* q, bool c) {
+    if (!p || !q) return 0;
+    int*& r = c ? p : q;
+    r = nullptr;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_cond_ptr_ref_invalidated_by_target_write(int* p, int* q, bool c) {
+    if (!p || !q) return 0;
+    int*& r = c ? p : q;
+    p = nullptr;
+    return *r;  // expected-warning {{[null] dereference of pointer 'r' that may be null on at least one path}}
+}
+
+int ok_cond_ptr_ref_read_when_both_nonnull(int* p, int* q, bool c) {
+    if (!p || !q) return 0;
+    int*& r = c ? p : q;
+    return *r;
+}
+
+int bad_opaque_ptr_ref_writes_escaped(int* p) {
+    int*& r = pick_ptr_ref(&p);
+    if (!p) return 0;
+    r = nullptr;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_opaque_ptr_ref_invalidated_by_target_write(int* p) {
+    int*& r = pick_ptr_ref(&p);
+    if (!r) return 0;
+    p = nullptr;
+    return *r;  // expected-warning {{[null] dereference of pointer 'r' that may be null on at least one path}}
+}
+
+int bad_cond_obj_ref_writes_target(AliasSlot s1, AliasSlot s2, bool c) {
+    if (!s1.p || !s2.p) return 0;
+    AliasSlot& r = c ? s1 : s2;
+    r.p = nullptr;
+    return *s1.p;  // expected-warning {{[null] dereference of pointer 's1.p' that may be null on at least one path}}
+}
+
+int bad_cond_obj_ref_invalidated_by_target_write(AliasSlot s1, AliasSlot s2, bool c) {
+    AliasSlot& r = c ? s1 : s2;
+    if (!r.p) return 0;
+    s1.p = nullptr;
+    return *r.p;  // expected-warning {{[null] dereference of pointer 'r.p' that may be null on at least one path}}
+}
+
+int bad_opaque_obj_ref_writes_target(AliasSlot s) {
+    AliasSlot& r = pick_obj_ref(&s);
+    if (!s.p) return 0;
+    r.p = nullptr;
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_cond_lvalue_ptr_assign(int* p, int* q, bool c) {
+    if (!p || !q) return 0;
+    (c ? p : q) = nullptr;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_cond_lvalue_member_assign(AliasSlot s1, AliasSlot s2, bool c) {
+    if (!s1.p || !s2.p) return 0;
+    (c ? s1 : s2).p = nullptr;
+    return *s1.p;  // expected-warning {{[null] dereference of pointer 's1.p' that may be null on at least one path}}
+}
+
+int bad_cond_lvalue_record_assign(AliasSlot s1, AliasSlot s2, bool c) {
+    if (!s1.p || !s2.p) return 0;
+    (c ? s1 : s2) = AliasSlot{nullptr};
+    return *s1.p;  // expected-warning {{[null] dereference of pointer 's1.p' that may be null on at least one path}}
+}
+
+int bad_short_circuit_and_mutates_null(int* p) {
+    if (p && (p = nullptr, true)) return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+    return 0;
+}
+
+int bad_short_circuit_or_mutates_null(int* p) {
+    if (!p || (p = nullptr, false)) return 0;
+    return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+int bad_short_circuit_and_false_mutates_null(int* p) {
+    if (p && (p = nullptr, false)) return 0;
+    return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+int bad_short_circuit_negated_and_mutates_null(int* p) {
+    if (!(p && (p = nullptr, true))) return 0;
+    return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+int ok_short_circuit_and_both_nonnull(int* p, int* q) {
+    if (p && q) return *p + *q;
+    return 0;
+}
+
+int ok_short_circuit_or_both_nonnull(int* p, int* q) {
+    if (!p || !q) return 0;
+    return *p + *q;
+}
+
+int ok_short_circuit_negated_and_both_nonnull(int* p, int* q) {
+    if (!(p && q)) return 0;
+    return *p + *q;
+}
+
+int ok_short_circuit_and_reassigns_nonnull(int* p) {
+    int x = 1;
+    if (p && (p = &x, true)) return *p;
+    return 0;
+}
+
+int ok_short_circuit_negated_and_reassigns_nonnull(int* p) {
+    int x = 1;
+    if (!p && (p = &x, true)) return *p;
+    return 0;
+}
+
+int bad_short_circuit_and_calls_clear(int* p) {
+    if (p && (clear_ptr_ref(p), true)) return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+    return 0;
+}
+
+int bad_short_circuit_ternary_mutates_null(int* p) {
+    return (p && (p = nullptr, true)) ? *p : 0;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+int bad_short_circuit_while_mutates_null(int* p) {
+    while (p && (p = nullptr, true)) return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+    return 0;
+}

@@ -4808,3 +4808,187 @@ struct BadOuterClearsEmbeddedDerivedInherited {
         clear_inherited_nn_ref(dm.p);
     }
 };
+
+// -----------------------------------------------------------------------------
+// 47. Identity-preserving lvalue casts & argument alias snapshots
+// -----------------------------------------------------------------------------
+
+struct CastSlot {
+    int* p;
+    void clear() { p = nullptr; }
+};
+struct CastSlotNN {
+    int* p SAFECPP_NONNULL;
+};
+struct CastNoDelete {
+    void operator()(CastSlot*) const {}
+};
+extern void clear_cast_ptr_ref(int*& p);
+extern void clear_cast_slot(CastSlot* s, int);
+
+int bad_static_cast_lvalue_assign_null(int& x) {
+    int* p = &x;
+    static_cast<int*&>(p) = nullptr;
+    return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+int bad_const_cast_lvalue_assign_null(int& x) {
+    int* p = &x;
+    const_cast<int*&>(p) = nullptr;
+    return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+int bad_cstyle_cast_lvalue_assign_null(int& x) {
+    int* p = &x;
+    (int*&)p = nullptr;
+    return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+int bad_reinterpret_cast_lvalue_assign_null(int& x) {
+    int* p = &x;
+    reinterpret_cast<int*&>(p) = nullptr;
+    return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+int bad_comma_lvalue_assign_null(int& x) {
+    int* p = &x;
+    (x = 2, p) = nullptr;
+    return *p;  // expected-warning {{[null] definite null pointer dereference of 'p'}}
+}
+
+void bad_static_cast_nonnull_field_assign_null(CastSlotNN& s) {
+    static_cast<int*&>(s.p) = nullptr;  // expected-warning {{[null] definite null pointer assignment to SAFECPP_NONNULL field 'p'}}
+}
+
+int bad_static_cast_ref_arg_clear(int& x) {
+    int* p = &x;
+    clear_cast_ptr_ref(static_cast<int*&>(p));
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_static_cast_member_call_clear(int& x) {
+    CastSlot s{&x};
+    static_cast<CastSlot&>(s).clear();
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_static_cast_unique_ptr_reset() {
+    auto up = std::make_unique<int>(1);
+    static_cast<std::unique_ptr<int>&>(up).reset();
+    return *up;  // expected-warning {{[null] definite null pointer smart pointer dereference of 'up'}}
+}
+
+int bad_static_cast_unique_ptr_assign_null() {
+    auto up = std::make_unique<int>(1);
+    static_cast<std::unique_ptr<int>&>(up) = nullptr;
+    return *up;  // expected-warning {{[null] definite null pointer smart pointer dereference of 'up'}}
+}
+
+struct ClearCtorAlias {
+    ClearCtorAlias(CastSlot* s SAFECPP_NONNULL, int) { s->p = nullptr; }
+};
+struct ClearSlotCtor {
+    ClearSlotCtor(int** pp SAFECPP_NONNULL, int) { *pp = nullptr; }
+};
+struct ClearSPCtor {
+    ClearSPCtor(std::shared_ptr<CastSlot> sp SAFECPP_NONNULL, int) { sp->p = nullptr; }
+};
+struct ObjAggSnap {
+    CastSlot* a;
+    int n;
+};
+
+int bad_ctor_arg_alias_reassigned_in_later_arg(int& x) {
+    CastSlot s{&x}, t{&x};
+    CastSlot* a = &s;
+    ClearCtorAlias c{a, (a = &t, 0)};
+    (void)c;
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int ok_ctor_arg_alias_reassigned_in_later_arg_other(int& x) {
+    CastSlot s{&x}, t{&x};
+    CastSlot* a = &s;
+    ClearCtorAlias c{a, (a = &t, 0)};
+    (void)c;
+    return *t.p;
+}
+
+int bad_ctor_slot_alias_reassigned_in_later_arg(int& x) {
+    int* p = &x;
+    int* q = &x;
+    int** pp = &p;
+    ClearSlotCtor c{pp, (pp = &q, 0)};
+    (void)c;
+    return *p;  // expected-warning {{[null] dereference of pointer 'p' that may be null on at least one path}}
+}
+
+int bad_ctor_slot_alias_escaped_by_reassign_other(int& x) {
+    int* p = &x;
+    int* q = &x;
+    int** pp = &p;
+    ClearSlotCtor c{pp, (pp = &q, 0)};
+    (void)c;
+    // `pp = &q` escapes `q`, so the opaque user-provided constructor still soundly invalidates `q`.
+    return *q;  // expected-warning {{[null] dereference of pointer 'q' that may be null on at least one path}}
+}
+
+int bad_ctor_shared_ptr_reset_in_later_arg(int& x) {
+    CastSlot s{&x}, t{&x};
+    std::shared_ptr<CastSlot> sp(&s, CastNoDelete{});
+    if (!sp || !s.p) return 0;
+    ClearSPCtor c{sp, (sp.reset(&t), 0)};
+    (void)c;
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int bad_ctor_shared_ptr_escaped_by_reset_other(int& x) {
+    CastSlot s{&x}, t{&x};
+    std::shared_ptr<CastSlot> sp(&s, CastNoDelete{});
+    if (!sp || !t.p) return 0;
+    ClearSPCtor c{sp, (sp.reset(&t), 0)};
+    (void)c;
+    // `sp.reset(&t)` escapes `t`, so the opaque user-provided constructor still soundly invalidates `t.p`.
+    return *t.p;  // expected-warning {{[null] dereference of pointer 't.p' that may be null on at least one path}}
+}
+
+int bad_call_arg_alias_reassigned_in_later_arg(int& x) {
+    CastSlot s{&x}, t{&x};
+    CastSlot* a = &s;
+    clear_cast_slot(a, (a = &t, 0));  // expected-warning {{unsequenced modification and access to 'a'}}
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int ok_call_arg_alias_reassigned_in_later_arg_other(int& x) {
+    CastSlot s{&x}, t{&x};
+    CastSlot* a = &s;
+    clear_cast_slot(a, (a = &t, 0));  // expected-warning {{unsequenced modification and access to 'a'}}
+    return *t.p;
+}
+
+int bad_agg_obj_ptr_alias_reassigned_in_later_elem(int& x) {
+    CastSlot s{&x}, t{&x};
+    CastSlot* a = &s;
+    ObjAggSnap o{a, (a = &t, 0)};
+    o.a->p = nullptr;
+    return *s.p;  // expected-warning {{[null] dereference of pointer 's.p' that may be null on at least one path}}
+}
+
+int ok_agg_obj_ptr_alias_reassigned_in_later_elem_other(int& x) {
+    CastSlot s{&x}, t{&x};
+    CastSlot* a = &s;
+    ObjAggSnap o{a, (a = &t, 0)};
+    o.a->p = nullptr;
+    return *t.p;
+}
+
+int bad_slot_alias_peer_invalidated_in_later_arg(int& x) {
+    CastSlot s{&x};
+    CastSlot* alias = &s;
+    int* q = &x;
+    int** pp = &s.p;
+    if (!alias->p) return 0;
+    ClearSlotCtor c{pp, (pp = &q, 0)};
+    (void)c;
+    return *alias->p;  // expected-warning {{[null] dereference of pointer 'alias.p' that may be null on at least one path}}
+}

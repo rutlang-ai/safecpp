@@ -2904,6 +2904,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (choose->isConditionDependent()) return false;
             return collect_pointer_expr_targets(choose->getChosenSubExpr(), state, out, depth + 1);
         }
+        if (const auto* list = dyn_cast<InitListExpr>(expr);
+            list && expr->getType()->isPointerType()) {
+            const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+            const InitListExpr* target = sem ? sem : list;
+            if (target->getNumInits() != 1) return false;
+            return collect_pointer_expr_targets(target->getInit(0), state, out, depth + 1);
+        }
         if (const auto* literal = dyn_cast<CompoundLiteralExpr>(expr)) {
             const Expr* init = literal->getInitializer();
             if (const auto* list = dyn_cast_or_null<InitListExpr>(init)) {
@@ -3986,6 +3993,22 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                                     ? dyn_cast<Expr>(body->body_back())
                                     : nullptr;
             return expr_has_tainted_pointer_offset(value, state, depth + 1);
+        }
+        if (const auto* list = dyn_cast<InitListExpr>(expr);
+            list && expr->getType()->isPointerType()) {
+            const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+            const InitListExpr* target = sem ? sem : list;
+            return target->getNumInits() == 1 &&
+                   expr_has_tainted_pointer_offset(target->getInit(0), state, depth + 1);
+        }
+        if (const auto* literal = dyn_cast<CompoundLiteralExpr>(expr);
+            literal && expr->getType()->isPointerType()) {
+            const Expr* init = literal->getInitializer();
+            if (const auto* list = dyn_cast_or_null<InitListExpr>(init)) {
+                if (list->getNumInits() != 1) return false;
+                init = list->getInit(0);
+            }
+            return expr_has_tainted_pointer_offset(init, state, depth + 1);
         }
         if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr)) {
             const Expr* sub = cast->getSubExpr();

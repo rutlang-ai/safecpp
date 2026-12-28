@@ -418,6 +418,103 @@ void clean_selected_write_target() {
         self.assertEqual(bad_stmt_expr_offset.returncode, 1, bad_stmt_expr_offset.stderr)
         self.assertIn('secret-dependent pointer offset dereference', bad_stmt_expr_offset.stderr)
 
+    def test_scalar_pointer_list_initializers_preserve_aliases_and_offsets(self):
+        src = self.root / 'scalar_pointer_lists.cc'
+        src.write_text('''
+#include "safecpp/sensitive_context.h"
+
+SAFECPP_LOG_SINK void use_public(int);
+
+void clean_braced_alias() {
+    unsigned out = 0, public_value = 1;
+    unsigned* p{&out};
+    if (!p) return;
+    *p = public_value;
+    if (out) use_public(1);
+}
+#ifdef BAD_SCALAR_LIST_ALIAS
+void bad_braced_alias(unsigned secret SAFECPP_SENSITIVE) {
+    unsigned out = 0;
+    unsigned* p{&out};
+    if (!p) return;
+    *p = secret;
+    if (out) use_public(1);
+}
+#endif
+#ifdef BAD_SCALAR_LIST_OFFSET
+unsigned char bad_braced_offset(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned char table[4]{};
+    const unsigned char* p{table + secret};
+    if (!p) return 0;
+    return *p;
+}
+#endif
+unsigned char clean_braced_offset() {
+    unsigned char table[4]{1, 2, 3, 4};
+    const unsigned char* p{table + 1};
+    if (!p) return 0;
+    return *p;
+}
+''')
+        clean = self.run_cli_raw(src, '--', '-std=c++23')
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+
+        for macro, expected in [
+            ('BAD_SCALAR_LIST_ALIAS', 'secret-dependent branch condition'),
+            ('BAD_SCALAR_LIST_OFFSET', 'secret-dependent pointer offset dereference'),
+        ]:
+            with self.subTest(macro=macro):
+                bad = self.run_cli_raw(src, '--', '-std=c++23', f'-D{macro}')
+                self.assertEqual(bad.returncode, 1, bad.stderr)
+                self.assertIn(expected, bad.stderr)
+
+        c_src = self.root / 'compound_pointer_lists.cc'
+        c_src.write_text('''
+#include "safecpp/sensitive_context.h"
+
+SAFECPP_LOG_SINK void use_public(int);
+void clean_compound_alias(void) {
+    unsigned out = 0, public_value = 1;
+    unsigned* p = (unsigned*){&out};
+    if (!p) return;
+    *p = public_value;
+    if (out) use_public(1);
+}
+#ifdef BAD_COMPOUND_LIST_ALIAS
+void bad_compound_alias(unsigned secret SAFECPP_SENSITIVE) {
+    unsigned out = 0;
+    unsigned* p = (unsigned*){&out};
+    if (!p) return;
+    *p = secret;
+    if (out) use_public(1);
+}
+#endif
+#ifdef BAD_COMPOUND_LIST_OFFSET
+unsigned char bad_compound_offset(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned char table[4] = {0};
+    const unsigned char* p = (const unsigned char*){table + secret};
+    if (!p) return 0;
+    return *p;
+}
+#endif
+unsigned char clean_compound_offset(void) {
+    unsigned char table[4] = {1, 2, 3, 4};
+    const unsigned char* p = (const unsigned char*){table + 1};
+    if (!p) return 0;
+    return *p;
+}
+''')
+        clean = self.run_cli_raw(c_src, '--', '-std=c++23')
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+        for macro, expected in [
+            ('BAD_COMPOUND_LIST_ALIAS', 'secret-dependent branch condition'),
+            ('BAD_COMPOUND_LIST_OFFSET', 'secret-dependent pointer offset dereference'),
+        ]:
+            with self.subTest(macro=macro):
+                bad = self.run_cli_raw(c_src, '--', '-std=c++23', f'-D{macro}')
+                self.assertEqual(bad.returncode, 1, bad.stderr)
+                self.assertIn(expected, bad.stderr)
+
     def test_cxx23_choose_expr_selected_write_target(self):
         src = self.root / 'choose_expr_write_target.cc'
         src.write_text('''

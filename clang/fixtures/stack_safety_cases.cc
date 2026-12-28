@@ -5345,6 +5345,25 @@ void ok_ms_abi_outgoing_stack() {
     win64_six_ints(1, 2, 3, 4, 5, 6);
     (void)b;
 }
+using Win64Vector = float __attribute__((vector_size(16)));
+extern Win64Vector win64_vector_global;
+extern void win64_take_vector(Win64Vector) __attribute__((ms_abi));
+extern void win64_take_vector_ref(const Win64Vector&) __attribute__((ms_abi));
+void bad_ms_abi_vector_copy() {  // expected-warning {{stack frame size of 'bad_ms_abi_vector_copy' (16400 bytes) exceeds limit (16384 bytes)}}
+    char b[16340];
+    win64_take_vector(win64_vector_global);
+    (void)b;
+}
+void ok_ms_abi_vector_copy_below_limit() {
+    char b[16320];
+    win64_take_vector(win64_vector_global);
+    (void)b;
+}
+void ok_ms_abi_vector_reference() {
+    char b[16340];
+    win64_take_vector_ref(win64_vector_global);
+    (void)b;
+}
 struct StaticMsAbiSubscript {
     static int operator[](int, int, int, int, int) __attribute__((ms_abi));
 };

@@ -5379,21 +5379,25 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             uint64_t bytes = 0;
             const bool has_size = !arg_ty.isNull() && size_and_align_for_type(arg_ty, bytes);
             bool indirect_record = false;
+            bool indirect_vector = false;
             if (has_size) {
                 const RecordDecl* rd = arg_ty->getAsRecordDecl();
                 indirect_record = rd &&
                     ((bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8) ||
                      !rd->canPassInRegisters());
-                if (indirect_record) {
-                    // Microsoft x64 passes records larger than eight bytes through
-                    // a caller-owned temporary and puts only its pointer in the ABI
+                // Microsoft x64 passes vectors wider than one eightbyte by
+                // pointer, with a caller-owned temporary even in a register slot.
+                indirect_vector = arg_ty->isVectorType() && bytes > 8;
+                if (indirect_record || indirect_vector) {
+                    // Microsoft x64 passes large records and vectors through a
+                    // caller-owned temporary and puts only its pointer in the ABI
                     // slot. The temporary remains necessary even when the pointer
                     // itself fits in one of the four register slots.
                     call_bytes = saturating_add_u64(call_bytes, bytes);
                 }
             }
             if (hidden_slots + slot_index >= 4) {
-                const uint64_t slot_bytes = indirect_record || !has_size
+                const uint64_t slot_bytes = indirect_record || indirect_vector || !has_size
                     ? 8 : std::max<uint64_t>(8, align_up_saturating(bytes, 8));
                 call_bytes = saturating_add_u64(call_bytes, slot_bytes);
             }

@@ -26,6 +26,23 @@ void bad_builtin_alloca(unsigned long n) {
     (void)p;
 }
 
+void ok_alloca_unevaluated(unsigned long n) {
+    (void)sizeof(__builtin_alloca(n));
+    using AllocaResult = decltype(__builtin_alloca(n));
+    (void)sizeof(AllocaResult);
+    (void)noexcept(__builtin_alloca(n));
+    (void)__alignof__(__builtin_alloca(n));
+}
+
+void bad_alloca_vla_sizeof(unsigned long n) {
+    (void)sizeof(int[(__builtin_alloca(n), n)]);  // expected-warning {{dynamic stack allocation via '__builtin_alloca' is prohibited}} expected-warning {{variable-length array (VLA) type in sizeof/alignof is prohibited}}
+}
+
+unsigned bad_alloca_vla_expression_sizeof(unsigned long n) {
+    int a[n];  // expected-warning {{variable-length array (VLA) 'a' is prohibited}}
+    return sizeof(*(__builtin_alloca(n), &a));  // expected-warning {{dynamic stack allocation via '__builtin_alloca' is prohibited}}
+}
+
 void bad_builtin_alloca_align(unsigned long n) {
     void* p = __builtin_alloca_with_align(n, 128);  // expected-warning {{dynamic stack allocation via '__builtin_alloca_with_align' is prohibited}}
     (void)p;
@@ -89,6 +106,16 @@ void bad_huge_cumulative_frame() {  // expected-warning {{stack frame size of 'b
     char b[10000]{};
     (void)a;
     (void)b;
+}
+
+consteval int ok_consteval_large_frame(int value) {
+    char frame[20000]{};
+    return value <= 0 ? frame[value & 1] : ok_consteval_large_frame(value - 1);
+}
+
+constexpr int bad_constexpr_large_runtime_frame(int value) {
+    char frame[20000]{};  // expected-warning {{local variable 'frame' (20000 bytes) exceeds stack frame limit (16384 bytes)}}
+    return frame[value & 1];
 }
 
 void ok_exact_frame_limit() {

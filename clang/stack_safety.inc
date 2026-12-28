@@ -7820,9 +7820,37 @@ public:
     bool VisitCallExpr(const CallExpr* call) {
         llvm::StringRef name;
         if (is_banned_alloca_call(call, name)) {
-            report(call->getSourceRange(),
-                   "dynamic stack allocation via '" + name.str() +
-                       "' is prohibited (CWE-121/CWE-770)");
+            bool unevaluated = false;
+            DynTypedNode current = DynTypedNode::create(*call);
+            while (true) {
+                const auto parents = context.getParents(current);
+                if (parents.size() != 1) break;
+                const DynTypedNode& parent = parents[0];
+                if (const Stmt* stmt = parent.get<Stmt>()) {
+                    if (is_unevaluated_expr(stmt)) {
+                        const auto* trait = dyn_cast<UnaryExprOrTypeTraitExpr>(stmt);
+                        const bool evaluates_vla_bound =
+                            trait && trait->getKind() == UETT_SizeOf &&
+                            trait->getTypeOfArgument()->isVariableArrayType();
+                        if (!evaluates_vla_bound) {
+                            unevaluated = true;
+                            break;
+                        }
+                    }
+                }
+                if (const TypeLoc* type_loc = parent.get<TypeLoc>(); type_loc) {
+                    if (type_loc->getTypeLocClass() == TypeLoc::Decltype) {
+                        unevaluated = true;
+                        break;
+                    }
+                }
+                current = parent;
+            }
+            if (!unevaluated) {
+                report(call->getSourceRange(),
+                       "dynamic stack allocation via '" + name.str() +
+                           "' is prohibited (CWE-121/CWE-770)");
+            }
         }
         // A direct generic-lambda invocation names the selected call-operator
         // specialization on the call expression. The LambdaExpr visitor only
@@ -7925,7 +7953,7 @@ public:
     // Collect defined non-dependent, non-system functions for call-graph and frame analysis.
     bool VisitFunctionDecl(const FunctionDecl* fn) {
         if (!fn || !fn->isThisDeclarationADefinition() || fn->isDependentContext() ||
-            fn->isDeleted()) {
+            fn->isDeleted() || fn->isImmediateFunction()) {
             return true;
         }
         if (fn->isDefaulted()) {

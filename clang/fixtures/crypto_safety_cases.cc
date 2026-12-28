@@ -7777,4 +7777,34 @@ u8 bad_rule_c_gnu_conditional_preserves_tainted_pointer_offset(
     return *p;
 }
 
+u8 default_argument_secret SAFECPP_SENSITIVE;
+
+// expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data}}
+void default_argument_compare(unsigned value = (default_argument_secret == 0u)) {
+    (void)value;
+}
+
+void bad_rule_c_evaluated_default_argument() {
+    default_argument_compare();
+}
+
+void good_rule_c_overridden_default_argument() {
+    default_argument_compare(1u);
+}
+
+void unused_default_argument_compare(unsigned value = (default_argument_secret == 0u)) {
+    (void)value;
+}
+
+struct DefaultMemberComparison {
+    // expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data}}
+    unsigned value = (default_argument_secret == 0u);
+    DefaultMemberComparison() {}
+};
+
+void bad_rule_c_evaluated_default_member_initializer() {
+    DefaultMemberComparison value;
+    (void)value;
+}
+
 }  // namespace crypto_cases

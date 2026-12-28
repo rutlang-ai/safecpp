@@ -4568,6 +4568,17 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
     void check_stmt_rules(const Stmt* stmt, const CryptoState& state, unsigned depth = 0) {
         if (!stmt || depth > 32) return;
+        // CFG keeps evaluated defaults as wrapper nodes whose expressions are not
+        // exposed through ordinary Stmt children. Inspect the initializer only
+        // when the wrapper itself appears in a reachable CFG statement.
+        if (const auto* def_arg = dyn_cast<CXXDefaultArgExpr>(stmt)) {
+            check_stmt_rules(def_arg->getExpr(), state, depth + 1);
+            return;
+        }
+        if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(stmt)) {
+            check_stmt_rules(def_init->getExpr(), state, depth + 1);
+            return;
+        }
         if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt)) return;
         if (const auto* typeid_expr = dyn_cast<CXXTypeidExpr>(stmt);
             typeid_expr && !typeid_expr->isTypeOperand() &&

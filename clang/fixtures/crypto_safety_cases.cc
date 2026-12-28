@@ -6895,4 +6895,48 @@ void bad_rule_d_annotated_wipe_invalidates_dtor() {
     fill_bytes(ok.b, sizeof(ok.b));
 }
 
+// Round 61: qualify `secure_zero_object` / `memset_explicit` / `memset_s` fast paths by
+// recognized primitive origin rather than unqualified name.
+namespace app_wipe_shadow {
+SAFECPP_SECURE_ZERO void secure_zero_object(u8 (&b)[32]) { safecpp::secure_zero(b, 1); }
+
+SAFECPP_SECURE_ZERO void secure_zero_object(u8& src, u8& out) {
+    out = src;
+    safecpp::secure_zero_object(src);
+}
+
+SAFECPP_SECURE_ZERO void secure_zero_object_full(u8 (&b)[32]) {
+    safecpp::secure_zero_object(b);
+}
+
+SAFECPP_SECURE_ZERO void explicit_bzero(u8* b, size_t n) {
+    (void)n;
+    safecpp::secure_zero(b, 1);
+}
+}  // namespace app_wipe_shadow
+
+void bad_and_good_qualified_wipe_names(u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[32]{1, 2};
+    app_wipe_shadow::secure_zero_object(k1);
+
+    u8 s = secret;
+    u8 out = 0;
+    app_wipe_shadow::secure_zero_object(s, out);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[32]{1, 2};
+    app_wipe_shadow::explicit_bzero(k2, sizeof(k2));
+
+    // Verified full body outside `safecpp` still passes.
+    SAFECPP_SENSITIVE u8 k3[32]{1, 2};
+    app_wipe_shadow::secure_zero_object_full(k3);
+
+    // Recognized `safecpp::secure_zero_object` continues to pass.
+    SAFECPP_SENSITIVE u8 k4[32]{1, 2};
+    safecpp::secure_zero_object(k4);
+}
+
 }  // namespace crypto_cases

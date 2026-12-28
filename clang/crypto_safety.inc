@@ -987,32 +987,33 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             if (call->getNumArgs() < 1 || !is_alias_or_param(call->getArg(0), st)) return false;
             const llvm::StringRef name = callee->getIdentifier() ? callee->getName() : "";
-            if (name == "secure_zero_object") {
-                const QualType obj_ty = call->getArg(0)->getType().getNonReferenceType();
-                if (obj_ty.isNull() || obj_ty->isIncompleteType() || obj_ty->isDependentType())
-                    return false;
-                if (context.getTypeSizeInChars(obj_ty).getQuantity() < target_bytes) return false;
-                if (!target_type.isNull()) {
-                    const auto* trec = target_type.getNonReferenceType()->getAsCXXRecordDecl();
-                    const auto* orec = obj_ty->getAsCXXRecordDecl();
-                    if (trec && orec && trec->getCanonicalDecl() != orec->getCanonicalDecl())
-                        return false;
-                }
-                return true;
-            }
             auto arg_covers = [&](const Expr* len_expr) -> bool {
                 return is_proven_const_at_least(len_expr, target_bytes) ||
                        (len_param && st.len_valid && is_var_ref(len_expr, len_param));
             };
-            if (name == "memset_explicit" || name == "__builtin_memset_explicit") {
-                return call->getNumArgs() >= 3 && is_zero_constant_expr(call->getArg(1)) &&
-                       arg_covers(call->getArg(2));
-            }
-            if (name == "memset_s") {
-                return call->getNumArgs() >= 4 && arg_covers(call->getArg(1)) &&
-                       is_zero_constant_expr(call->getArg(2)) && arg_covers(call->getArg(3));
-            }
             if (is_secure_zero_name(callee)) {
+                if (name == "secure_zero_object") {
+                    const QualType obj_ty = call->getArg(0)->getType().getNonReferenceType();
+                    if (obj_ty.isNull() || obj_ty->isIncompleteType() || obj_ty->isDependentType())
+                        return false;
+                    if (context.getTypeSizeInChars(obj_ty).getQuantity() < target_bytes)
+                        return false;
+                    if (!target_type.isNull()) {
+                        const auto* trec = target_type.getNonReferenceType()->getAsCXXRecordDecl();
+                        const auto* orec = obj_ty->getAsCXXRecordDecl();
+                        if (trec && orec && trec->getCanonicalDecl() != orec->getCanonicalDecl())
+                            return false;
+                    }
+                    return true;
+                }
+                if (name == "memset_explicit" || name == "__builtin_memset_explicit") {
+                    return call->getNumArgs() >= 3 && is_zero_constant_expr(call->getArg(1)) &&
+                           arg_covers(call->getArg(2));
+                }
+                if (name == "memset_s") {
+                    return call->getNumArgs() >= 4 && arg_covers(call->getArg(1)) &&
+                           is_zero_constant_expr(call->getArg(2)) && arg_covers(call->getArg(3));
+                }
                 return call->getNumArgs() >= 2 &&
                        call->getArg(1)->getType()->isIntegralOrEnumerationType() &&
                        arg_covers(call->getArg(1));
@@ -1212,30 +1213,32 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                                int64_t target_bytes, QualType target_type = QualType()) const {
         if (!call || !callee || target_bytes < 0) return false;
         const llvm::StringRef name = callee->getIdentifier() ? callee->getName() : "";
-        if (name == "secure_zero_object") {
-            if (call->getNumArgs() < 1) return false;
-            const QualType obj_type = call->getArg(0)->getType().getNonReferenceType();
-            if (obj_type.isNull() || obj_type->isIncompleteType() || obj_type->isDependentType())
-                return false;
-            if (context.getTypeSizeInChars(obj_type).getQuantity() < target_bytes) return false;
-            if (!target_type.isNull()) {
-                const auto* trec = target_type.getNonReferenceType()->getAsCXXRecordDecl();
-                const auto* orec = obj_type->getAsCXXRecordDecl();
-                if (trec && orec && trec->getCanonicalDecl() != orec->getCanonicalDecl())
-                    return false;
-            }
-            return true;
-        }
-        if (name == "memset_explicit" || name == "__builtin_memset_explicit") {
-            return call->getNumArgs() >= 3 && is_zero_constant_expr(call->getArg(1)) &&
-                   is_proven_const_at_least(call->getArg(2), target_bytes);
-        }
-        if (name == "memset_s") {
-            return call->getNumArgs() >= 4 && is_proven_const_at_least(call->getArg(1), target_bytes) &&
-                   is_zero_constant_expr(call->getArg(2)) &&
-                   is_proven_const_at_least(call->getArg(3), target_bytes);
-        }
         if (is_secure_zero_name(callee)) {
+            if (name == "secure_zero_object") {
+                if (call->getNumArgs() < 1) return false;
+                const QualType obj_type = call->getArg(0)->getType().getNonReferenceType();
+                if (obj_type.isNull() || obj_type->isIncompleteType() ||
+                    obj_type->isDependentType())
+                    return false;
+                if (context.getTypeSizeInChars(obj_type).getQuantity() < target_bytes) return false;
+                if (!target_type.isNull()) {
+                    const auto* trec = target_type.getNonReferenceType()->getAsCXXRecordDecl();
+                    const auto* orec = obj_type->getAsCXXRecordDecl();
+                    if (trec && orec && trec->getCanonicalDecl() != orec->getCanonicalDecl())
+                        return false;
+                }
+                return true;
+            }
+            if (name == "memset_explicit" || name == "__builtin_memset_explicit") {
+                return call->getNumArgs() >= 3 && is_zero_constant_expr(call->getArg(1)) &&
+                       is_proven_const_at_least(call->getArg(2), target_bytes);
+            }
+            if (name == "memset_s") {
+                return call->getNumArgs() >= 4 &&
+                       is_proven_const_at_least(call->getArg(1), target_bytes) &&
+                       is_zero_constant_expr(call->getArg(2)) &&
+                       is_proven_const_at_least(call->getArg(3), target_bytes);
+            }
             return call->getNumArgs() >= 2 &&
                    call->getArg(1)->getType()->isIntegralOrEnumerationType() &&
                    is_proven_const_at_least(call->getArg(1), target_bytes);
@@ -4390,9 +4393,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 };
                 if (is_secure_zero_callee(callee)) {
                     bool zero_len = false;
-                    if (name == "memset_explicit" || name == "__builtin_memset_explicit")
+                    if (is_secure_zero_name(callee) &&
+                        (name == "memset_explicit" || name == "__builtin_memset_explicit"))
                         zero_len = count_is_zero(2);
-                    else if (name == "memset_s")
+                    else if (is_secure_zero_name(callee) && name == "memset_s")
                         zero_len = count_is_zero(3);
                     else if (n >= 2 && call->getArg(1)->getType()->isIntegralOrEnumerationType())
                         zero_len = count_is_zero(1);

@@ -2442,7 +2442,7 @@ void ok_default_init_ctor_by_val_half() {
 void* operator new(__SIZE_TYPE__, HugeCtorDtorTemp);
 void operator delete(void*, HugeCtorDtorTemp);
 void bad_placement_new_huge_arg() {
-    int* p = new (HugeCtorDtorTemp{}) int;  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    int* p = new (HugeCtorDtorTemp{}) int;  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
     delete p;
 }
 
@@ -3249,6 +3249,61 @@ unsigned ok_ptr_to_bool_cast_depth(unsigned d) {
     const unsigned* p = &d;
     if (static_cast<bool>(p)) return 1 + ok_ptr_to_bool_cast_depth(d - 1);
     return 0;
+}
+
+struct VariadicCtor {
+    VariadicCtor();
+    VariadicCtor(int, ...);
+    VariadicCtor(const VariadicCtor&, ...);
+};
+void bad_variadic_ctor_huge_arg() {
+    VariadicCtor s(0, HugeTempFrame{});  // expected-warning {{outgoing argument (65536 bytes) exceeds stack frame limit (16384 bytes)}}
+    (void)s;
+}
+void bad_variadic_ctor_half_arg() {
+    VariadicCtor s(0, HalfFrame{});  // expected-warning {{outgoing argument (24000 bytes) exceeds stack frame limit (16384 bytes)}}
+    (void)s;
+}
+void bad_variadic_copy_ctor_half_arg(const VariadicCtor& s) {
+    VariadicCtor copy(s, HalfFrame{});  // expected-warning {{outgoing argument (24000 bytes) exceeds stack frame limit (16384 bytes)}}
+    (void)copy;
+}
+
+void* operator new(__SIZE_TYPE__, HalfFrame);
+void operator delete(void*, HalfFrame);
+void bad_placement_new_trivial_half_arg() {
+    int* p = new (HalfFrame{}) int;  // expected-warning {{outgoing argument (24000 bytes) exceeds stack frame limit (16384 bytes)}}
+    (void)p;
+}
+
+void* operator new(__SIZE_TYPE__, HalfOverlapArg);
+void operator delete(void*, HalfOverlapArg);
+void ok_placement_new_nontrivial_half_arg() {
+    int* p = new (HalfOverlapArg{}) int;
+    (void)p;
+}
+
+struct ConstRefPlacementTag {};
+void* operator new(__SIZE_TYPE__, const HalfFrame&, ConstRefPlacementTag);
+void operator delete(void*, const HalfFrame&, ConstRefPlacementTag);
+void ok_placement_new_const_ref_half_arg() {
+    int* p = new (HalfFrame{}, ConstRefPlacementTag{}) int;
+    (void)p;
+}
+
+struct VariadicPlacementTag {};
+void* operator new(__SIZE_TYPE__, VariadicPlacementTag, ...);
+void operator delete(void*, VariadicPlacementTag, ...);
+void bad_placement_new_variadic_half_arg() {
+    int* p = new (VariadicPlacementTag{}, HalfFrame{}) int;  // expected-warning {{outgoing argument (24000 bytes) exceeds stack frame limit (16384 bytes)}}
+    (void)p;
+}
+
+void* operator new(__SIZE_TYPE__, int*) noexcept;
+void ok_placement_new_ptr_arg() {
+    int buf = 0;
+    int* p = new (&buf) int;
+    (void)p;
 }
 
 #if defined(__cpp_exceptions)

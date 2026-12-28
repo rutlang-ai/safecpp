@@ -3206,7 +3206,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     continue;
                 }
                 if (const auto* ne = parent.get<CXXNewExpr>()) {
-                    return ne->getInitializer() == cur;
+                    if (ne->getInitializer() == cur) return true;
+                    for (unsigned i = 0; i < ne->getNumPlacementArgs(); ++i) {
+                        if (ne->getPlacementArg(i) == cur) return true;
+                    }
+                    return false;
                 }
                 if (const auto* te = parent.get<CXXThrowExpr>()) {
                     return te->getSubExpr() == cur;
@@ -3510,6 +3514,28 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return true;
         }
 
+        bool VisitCXXNewExpr(CXXNewExpr* ne) {
+            if (!ne || ne->getNumPlacementArgs() == 0) return true;
+            const FunctionDecl* op_new = ne->getOperatorNew();
+            const unsigned first_placement_param = 1 + (ne->passAlignment() ? 1 : 0);
+            uint64_t call_bytes = 0;
+            for (unsigned i = 0; i < ne->getNumPlacementArgs(); ++i) {
+                const Expr* arg = ne->getPlacementArg(i);
+                const unsigned pidx = first_placement_param + i;
+                const QualType param_ty =
+                    (op_new && pidx < op_new->getNumParams())
+                        ? op_new->getParamDecl(pidx)->getType()
+                        : QualType();
+                record_outgoing_arg(arg, param_ty, call_bytes, ne);
+            }
+            full_expr_outgoing_bytes =
+                saturating_add_u64(full_expr_outgoing_bytes, call_bytes);
+            if (full_expr_outgoing_bytes > max_outgoing_bytes) {
+                max_outgoing_bytes = full_expr_outgoing_bytes;
+            }
+            return true;
+        }
+
         bool VisitCXXConstructExpr(CXXConstructExpr* ce) {
             if (!ce) return true;
             const CXXConstructorDecl* ctor = ce->getConstructor();
@@ -3520,11 +3546,16 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (ce->isPRValue() && !is_elided_prvalue_result(ce)) {
                 record_prvalue_temp(ce);
             }
-            if (ctor->isCopyOrMoveConstructor() && ctor->getNumParams() <= 1) return true;
+            if (ctor->isCopyOrMoveConstructor() && !ctor->isVariadic() &&
+                ctor->getNumParams() <= 1 && ce->getNumArgs() <= 1) {
+                return true;
+            }
             uint64_t call_bytes = 0;
-            for (unsigned i = 0; i < ce->getNumArgs() && i < ctor->getNumParams(); ++i) {
-                record_outgoing_arg(ce->getArg(i), ctor->getParamDecl(i)->getType(), call_bytes,
-                                    ce);
+            for (unsigned i = 0; i < ce->getNumArgs(); ++i) {
+                const Expr* arg = ce->getArg(i);
+                const QualType param_ty =
+                    i < ctor->getNumParams() ? ctor->getParamDecl(i)->getType() : QualType();
+                record_outgoing_arg(arg, param_ty, call_bytes, ce);
             }
             full_expr_outgoing_bytes =
                 saturating_add_u64(full_expr_outgoing_bytes, call_bytes);

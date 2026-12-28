@@ -2806,4 +2806,102 @@ u8 good_rule_c_identity_call_public_or_sensitive_ptr(const u8* table,
     return static_cast<u8>(*p ^ *q);
 }
 
+// Codex round 25 (PRRT_kwDOWaTJHM7Jb5WZ): include implicit/temporary dtor effects in Rule D.
+struct ScopeRestoreAgg {
+    u8* dst;
+    u8 saved;
+    ~ScopeRestoreAgg() { dst[0] = saved; }
+};
+
+struct ScopeRestoreCtor {
+    u8* dst;
+    u8 saved;
+    ScopeRestoreCtor(u8* d, u8 s) : dst(d), saved(s) {}
+    ~ScopeRestoreCtor() { dst[0] = saved; }
+};
+
+struct ConstObserverGuard {
+    const u8* src;
+    explicit ConstObserverGuard(const u8* s) : src(s) {}
+    ~ConstObserverGuard() { (void)src; }
+};
+
+struct UnrelatedNonTrivialGuard {
+    int token;
+    ~UnrelatedNonTrivialGuard() { (void)token; }
+};
+
+void bad_rule_d_implicit_dtor_restores_key(u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[32]{};
+    ScopeRestoreAgg g1{k1, secret};
+    safecpp::secure_zero(k1, sizeof(k1));
+    (void)g1;
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[32]{};
+    ScopeRestoreCtor g2(k2, secret);
+    safecpp::secure_zero(k2, sizeof(k2));
+    (void)g2;
+}
+
+void bad_rule_d_temp_dtor_restores_key(u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    (safecpp::secure_zero(key, sizeof(key)), (void)ScopeRestoreCtor(key, secret));
+}
+
+void good_rule_d_const_observer_and_unrelated_dtor() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    ConstObserverGuard obs(key);
+    UnrelatedNonTrivialGuard unrelated{1};
+    safecpp::secure_zero(key, sizeof(key));
+    (void)obs;
+    (void)unrelated;
+}
+
+// Codex round 25 (PRRT_kwDOWaTJHM7Jb5Wc): propagate pointer-field offset taint via converting ctors.
+extern const u8 g_ctor_lookup_table[256];
+
+struct ConvertingCtorPtrHolder {
+    const u8* p;
+    explicit ConvertingCtorPtrHolder(u8 offset) : p(g_ctor_lookup_table + offset) {}
+};
+
+struct ConvertingCtorPtrHolderImplicit {
+    const u8* p;
+    ConvertingCtorPtrHolderImplicit(u8 offset) : p(g_ctor_lookup_table + offset) {}
+};
+
+struct SafePtrCtorWrapper {
+    const u8* data;
+    explicit SafePtrCtorWrapper(const u8* p) : data(p) {}
+};
+
+u8 bad_rule_c_converting_ctor_ptr_offset(u8 secret SAFECPP_SENSITIVE) {
+    ConvertingCtorPtrHolder h(secret);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *h.p;
+}
+
+u8 bad_rule_c_converting_ctor_copy_init_ptr_offset(u8 secret SAFECPP_SENSITIVE) {
+    ConvertingCtorPtrHolderImplicit h = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *h.p;
+}
+
+u8 good_rule_c_converting_ctor_public_or_plain_secret_ptr(const u8* secret_ptr SAFECPP_SENSITIVE) {
+    ConvertingCtorPtrHolder h(1);
+    SafePtrCtorWrapper w(secret_ptr);
+    return static_cast<u8>(*h.p ^ *w.data);
+}
+
+// Sol r24 note: __builtin_addressof on a sensitive scalar must not be treated as offset taint.
+u8 good_rule_c_addressof_sensitive_scalar(u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = __builtin_addressof(secret);
+    return *p;
+}
+
 }  // namespace crypto_cases

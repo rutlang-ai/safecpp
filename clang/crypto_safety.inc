@@ -3598,7 +3598,26 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                                           std::set<WriteTarget>& out, unsigned depth = 0) const {
         if (!obj || depth > 12) return;
         obj = unwrap_value_wrappers(obj);
+        while (obj) {
+            if (const auto* cast = dyn_cast<ExplicitCastExpr>(obj);
+                cast && cast->getCastKind() == CK_NoOp) {
+                obj = unwrap_value_wrappers(cast->getSubExpr());
+            } else if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(obj)) {
+                obj = unwrap_value_wrappers(mte->getSubExpr());
+            } else if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(obj)) {
+                obj = unwrap_value_wrappers(bte->getSubExpr());
+            } else if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(obj)) {
+                obj = unwrap_value_wrappers(fce->getSubExpr());
+            } else {
+                break;
+            }
+        }
         if (!obj) return;
+        if (isa<InitListExpr>(obj) || isa<CXXParenListInitExpr>(obj) ||
+            isa<CXXConstructExpr>(obj)) {
+            collect_dtor_captured_targets(obj, state, out, depth + 1);
+            return;
+        }
         auto add_root_targets = [&](const FieldPath& root) {
             if (root.second.empty() && root.first) {
                 if (auto it = state.dtor_captured_targets.find(root.first);
@@ -3674,8 +3693,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         llvm::SmallVector<WriteTarget, 4> vec(pointees.begin(), pointees.end());
         dirty_write_targets(vec, state);
         weaken_ptr_targets_for_write_targets(vec, state);
-        bool any_arg_sens = false;
-        bool any_arg_offset = false;
+        bool any_arg_sens = expr_is_sensitive(obj, state);
+        bool any_arg_offset = expr_has_tainted_offset_subtree(obj, state);
         for (unsigned i = arg_start; i < call->getNumArgs(); ++i) {
             const Expr* arg = call->getArg(i);
             if (!arg) continue;

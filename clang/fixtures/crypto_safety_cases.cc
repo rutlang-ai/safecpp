@@ -3361,4 +3361,66 @@ void good_rule_d_secret_buffer_self_wipe_still_clean(const u8* src, size_t len) 
     (void)buf.try_assign(src, len);
 }
 
+// Sol r29 fixups: temp wrapper receivers and receiver sensitivity/offset taint in flush methods.
+struct RestoreWriter {
+    u8* dst;
+    u8 saved;
+    void flush() { *dst = saved; }
+};
+
+struct PtrRestoreWriter {
+    const u8*& out;
+    const u8* saved;
+    void flush() { out = saved; }
+};
+
+void bad_rule_d_temp_wrapper_receiver_writes() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[32]{};
+    PtrWriter{k1}.fill();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[32]{};
+    RefWriter{k2[0]}.fill();
+}
+
+void bad_rule_c_receiver_flush_taints_scalar_out(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    RestoreWriter w{&out, secret};
+    w.flush();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+
+    u8 out2 = 0;
+    RestoreWriter{&out2, secret}.flush();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out2) use_public(1);
+}
+
+u8 bad_rule_c_receiver_flush_taints_ptr_offset_out(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = table;
+    PtrRestoreWriter pw{p, table + secret};
+    pw.flush();
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 a = *p;
+
+    const u8* p2 = table;
+    PtrRestoreWriter{p2, table + secret}.flush();
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 b = *p2;
+    return static_cast<u8>(a ^ b);
+}
+
+u8 good_rule_c_receiver_flush_public(const u8* table, u8 pub) {
+    u8 out = 0;
+    RestoreWriter w{&out, pub};
+    w.flush();
+    if (out) use_public(1);
+
+    const u8* p = table;
+    PtrRestoreWriter pw{p, table};
+    pw.flush();
+    return *p;
+}
+
 }  // namespace crypto_cases

@@ -5654,3 +5654,153 @@ void ok_const_bcond_fn_ptr_noop() {
     void (*const p)() = &safe_leaf_for_fn_ptr ?: &ok_const_bcond_fn_ptr_noop;
     p();
 }
+
+// ---------------------------------------------------------------------------
+// Round 56 regressions: cleanup attribute calls & System V sret GPR reserve
+// ---------------------------------------------------------------------------
+void bad_cleanup_attr_rec();
+void cleanup_calls_back(int*) { bad_cleanup_attr_rec(); }  // expected-warning {{mutually recursive call to 'bad_cleanup_attr_rec' participates in an unbounded cycle with 'cleanup_calls_back' (has no bounded depth guard or safecpp::recursion_budget descent)}}
+void bad_cleanup_attr_rec() {
+    int x __attribute__((cleanup(cleanup_calls_back))) = 0;  // expected-warning {{mutually recursive call to 'cleanup_calls_back' participates in an unbounded cycle with 'bad_cleanup_attr_rec' (via cleanup function 'cleanup_calls_back' has no bounded depth guard)}}
+    (void)x;
+}
+
+void ok_cleanup_attr_dead_branch();
+void cleanup_dead_branch(int*) { ok_cleanup_attr_dead_branch(); }
+void ok_cleanup_attr_dead_branch() {
+    if (false) {
+        int x __attribute__((cleanup(cleanup_dead_branch))) = 0;
+        (void)x;
+    }
+}
+
+[[noreturn]] void cleanup_stop() noexcept;
+void ok_cleanup_attr_noreturn();
+void cleanup_noreturn_cb(int*) { ok_cleanup_attr_noreturn(); }
+void ok_cleanup_attr_noreturn() {
+    int x __attribute__((cleanup(cleanup_noreturn_cb))) = 0;
+    (void)x;
+    cleanup_stop();
+}
+
+struct CleanWithDtor {
+    int v;
+    ~CleanWithDtor() noexcept {}
+};
+void bad_cleanup_attr_and_dtor_rec();
+void cleanup_obj_rec(CleanWithDtor*) { bad_cleanup_attr_and_dtor_rec(); }  // expected-warning {{mutually recursive call to 'bad_cleanup_attr_and_dtor_rec' participates in an unbounded cycle with 'cleanup_obj_rec' (has no bounded depth guard or safecpp::recursion_budget descent)}}
+void bad_cleanup_attr_and_dtor_rec() {
+    CleanWithDtor obj __attribute__((cleanup(cleanup_obj_rec))){0};  // expected-warning {{mutually recursive call to 'cleanup_obj_rec' participates in an unbounded cycle with 'bad_cleanup_attr_and_dtor_rec' (via cleanup function 'cleanup_obj_rec' has no bounded depth guard)}}
+    (void)obj;
+}
+
+#if defined(__cpp_exceptions)
+[[noreturn]] void cleanup_always_throw();
+void bad_cleanup_attr_throw_unwind_rec();
+void cleanup_unwind_rec(int*) { bad_cleanup_attr_throw_unwind_rec(); }  // expected-warning {{mutually recursive call to 'bad_cleanup_attr_throw_unwind_rec' participates in an unbounded cycle with 'cleanup_unwind_rec' (has no bounded depth guard or safecpp::recursion_budget descent)}}
+void bad_cleanup_attr_throw_unwind_rec() {
+    try {
+        int x __attribute__((cleanup(cleanup_unwind_rec))) = 0;  // expected-warning {{mutually recursive call to 'cleanup_unwind_rec' participates in an unbounded cycle with 'bad_cleanup_attr_throw_unwind_rec' (via cleanup function 'cleanup_unwind_rec' has no bounded depth guard)}}
+        (void)x;
+        cleanup_always_throw();
+    } catch (...) {
+    }
+}
+
+void throwing_cleanup_fn(int*) noexcept(false);
+void bad_cleanup_attr_throwing_cleanup_rec() {
+    try {
+        int x __attribute__((cleanup(throwing_cleanup_fn))) = 0;
+        (void)x;
+    } catch (...) {
+        bad_cleanup_attr_throwing_cleanup_rec();  // expected-warning {{recursive call to 'bad_cleanup_attr_throwing_cleanup_rec' has no bounded depth guard or safecpp::recursion_budget descent}}
+    }
+}
+#endif
+
+struct SretNonTriv {
+    char c;
+    ~SretNonTriv();
+};
+SretNonTriv make_sret_5(int, int, int, int, int);
+SretNonTriv make_sret_6(int, int, int, int, int, int);
+SretNonTriv& make_sret_ref_6(int, int, int, int, int, int);
+
+struct SretMaker {
+    SretNonTriv make(int, int, int, int, int);
+};
+
+struct SretLd {
+    long double x;
+};
+SretLd make_sret_ld_6(int, int, int, int, int, int);
+
+struct SretBig {
+    char b[17];
+};
+SretBig make_sret_big_6(int, int, int, int, int, int);
+
+union SretUnionLd {
+    long double x;
+    long a;
+};
+SretUnionLd make_sret_uld_6(int, int, int, int, int, int);
+
+struct SretBuf16380 {
+    char b[16380];
+};
+struct SretBuf16376 {
+    char b[16376];
+};
+struct SretBuf16364 {
+    char b[16364];
+};
+
+void bad_sret_free_6_args() {  // expected-warning {{stack frame size of 'bad_sret_free_6_args' (16389 bytes) exceeds limit (16384 bytes)}}
+    SretBuf16380 buf{};
+    (void)buf;
+    SretNonTriv s = make_sret_6(1, 2, 3, 4, 5, 6);
+    (void)s;
+}
+
+void ok_sret_free_5_args() {
+    SretBuf16380 buf{};
+    (void)buf;
+    SretNonTriv s = make_sret_5(1, 2, 3, 4, 5);
+    (void)s;
+}
+
+void bad_sret_member_5_args(SretMaker& m) {  // expected-warning {{stack frame size of 'bad_sret_member_5_args' (16397 bytes) exceeds limit (16384 bytes)}}
+    SretBuf16380 buf{};
+    (void)buf;
+    SretNonTriv s = m.make(1, 2, 3, 4, 5);
+    (void)s;
+}
+
+void ok_sret_ref_6_args() {
+    SretBuf16376 buf{};
+    (void)buf;
+    SretNonTriv& r = make_sret_ref_6(1, 2, 3, 4, 5, 6);
+    (void)r;
+}
+
+void ok_ret_struct_ld_6_args() {
+    char buf[16368];
+    (void)buf;
+    SretLd v = make_sret_ld_6(1, 2, 3, 4, 5, 6);
+    (void)v;
+}
+
+void bad_sret_big_trivial_6_args() {  // expected-warning {{stack frame size of 'bad_sret_big_trivial_6_args' (16389 bytes) exceeds limit (16384 bytes)}}
+    SretBuf16364 buf{};
+    (void)buf;
+    SretBig v = make_sret_big_6(1, 2, 3, 4, 5, 6);
+    (void)v;
+}
+
+void bad_sret_union_ld_6_args() {  // expected-warning {{stack frame size of 'bad_sret_union_ld_6_args' (16392 bytes) exceeds limit (16384 bytes)}}
+    char buf[16368];
+    (void)buf;
+    SretUnionLd u = make_sret_uld_6(1, 2, 3, 4, 5, 6);
+    (void)u;
+}

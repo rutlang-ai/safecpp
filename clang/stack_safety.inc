@@ -62,6 +62,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         bool is_default_arg = false;
         bool is_implicit_dtor = false;
         bool is_implicit_alloc = false;
+        bool is_cleanup_fn = false;
         bool is_ctor_unwind_dtor = false;
         bool implicit_dtor_always_live = false;
         bool implicit_dtor_dead = false;
@@ -4521,9 +4522,36 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                         dynamic_dispatch, is_ctor_unwind, visited, depth);
         }
 
+        void record_cleanup_attr(const CleanupAttr* attr, const VarDecl* anchor_var) {
+            if (!attr || !anchor_var) return;
+            const FunctionDecl* fn = attr->getFunctionDecl();
+            if (!fn) return;
+            auto it = func_index.find(fn->getCanonicalDecl());
+            if (it == func_index.end()) return;
+            CallEdge e;
+            e.u = caller_idx;
+            e.v = it->second;
+            e.in_ctor_init = in_ctor_init;
+            if (default_arg_anchor) {
+                e.call_expr = default_arg_anchor;
+                e.is_default_arg = true;
+                e.implicit_range = fallback_range;
+            } else {
+                e.is_implicit_dtor = true;
+                e.is_cleanup_fn = true;
+                e.implicit_dtor_always_live = false;
+                e.implicit_dtor_var = anchor_var;
+                e.implicit_range = anchor_var->getSourceRange();
+            }
+            edges.push_back(std::move(e));
+        }
+
         bool VisitVarDecl(VarDecl* var) {
             if (!var || !var->hasLocalStorage() || isa<ParmVarDecl>(var)) return true;
             record_implicit_dtor(var->getType(), var->getSourceRange(), /*always_live=*/false, var);
+            if (const auto* ca = var->getAttr<CleanupAttr>()) {
+                record_cleanup_attr(ca, var);
+            }
             return true;
         }
 
@@ -4909,6 +4937,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             Sse = 1,
             Integer = 2,
             Memory = 3,
+            X87 = 4,
         };
 
         static AbiClass merge_abi_class(AbiClass a, AbiClass b) {
@@ -4916,6 +4945,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (a == AbiClass::NoClass) return b;
             if (b == AbiClass::NoClass) return a;
             if (a == AbiClass::Memory || b == AbiClass::Memory) return AbiClass::Memory;
+            // On System V x86-64 (AMD64 psABI 3.2.3p4(e)), merging X87 with any
+            // non-NO_CLASS/non-X87 class yields MEMORY.
+            if (a == AbiClass::X87 || b == AbiClass::X87) return AbiClass::Memory;
             if (a == AbiClass::Integer || b == AbiClass::Integer) return AbiClass::Integer;
             return AbiClass::Sse;
         }
@@ -5063,6 +5095,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                        bt && (bt->getKind() == BuiltinType::Float ||
                               bt->getKind() == BuiltinType::Double)) {
                 cls = AbiClass::Sse;
+            } else if (const auto* bt = ty->getAs<BuiltinType>();
+                       bt && bt->getKind() == BuiltinType::LongDouble) {
+                cls = AbiClass::X87;
             }
             if (cls == AbiClass::Memory) {
                 classes[0] = classes[1] = AbiClass::Memory;
@@ -5077,6 +5112,31 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             for (uint64_t eb = start_eb; eb <= end_eb; ++eb) {
                 classes[eb] = merge_abi_class(classes[eb], cls);
             }
+        }
+
+        bool returns_indirectly(QualType ret_ty) {
+            if (ret_ty.isNull() || ret_ty->isVoidType() || ret_ty->isReferenceType() ||
+                ret_ty->isDependentType() || ret_ty->isIncompleteType()) {
+                return false;
+            }
+            ret_ty = ret_ty.getCanonicalType().getUnqualifiedType();
+            if (!ret_ty->isRecordType()) return false;
+            uint64_t bytes = 0;
+            if (!size_and_align_for_type(ret_ty, bytes)) return false;
+            const RecordDecl* rd = ret_ty->getAsRecordDecl();
+            if (rd && rd->isCompleteDefinition() && !rd->canPassInRegisters()) {
+                return true;
+            }
+            if (bytes > kBaseStackAlign) {
+                return true;
+            }
+            AbiClass classes[2] = {AbiClass::NoClass, AbiClass::NoClass};
+            if (ret_ty.isTriviallyCopyableType(ctx)) {
+                classify_eightbytes(ret_ty, 0, classes, 0);
+            } else {
+                classes[0] = classes[1] = AbiClass::Memory;
+            }
+            return classes[0] == AbiClass::Memory || classes[1] == AbiClass::Memory;
         }
 
         void record_outgoing_arg(const Expr* arg,
@@ -5130,7 +5190,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     } else {
                         classes[0] = classes[1] = AbiClass::Memory;
                     }
-                    if (classes[0] != AbiClass::Memory && classes[1] != AbiClass::Memory) {
+                    if (classes[0] != AbiClass::Memory && classes[1] != AbiClass::Memory &&
+                        classes[0] != AbiClass::X87 && classes[1] != AbiClass::X87) {
                         unsigned need_gpr = 0;
                         unsigned need_sse = 0;
                         for (AbiClass cls : classes) {
@@ -5415,10 +5476,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             const FunctionProtoType* indirect_proto =
                 callee ? nullptr : resolve_indirect_proto(call->getCallee());
             CallArgRegs regs;
+            if (!call->isTypeDependent() && returns_indirectly(call->getCallReturnType(ctx))) {
+                regs.gpr_used = 1;  // Hidden System V x86-64 `sret` return pointer.
+            }
             if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
                 const CXXMethodDecl* md = mcall->getMethodDecl();
                 if (!md || !md->isStatic()) {
-                    regs.gpr_used = 1;
+                    ++regs.gpr_used;
                 }
             }
             uint64_t call_bytes = 0;
@@ -5595,6 +5659,25 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
         }
         return false;
+    }
+
+    static bool func_decl_may_throw(const FunctionDecl* fn) {
+        if (!fn) return false;
+        if (const auto* fpt = fn->getType()->getAs<FunctionProtoType>()) {
+            return !fpt->isNothrow();
+        }
+        return true;
+    }
+
+    static bool type_has_auto_dtor(ASTContext& ctx, QualType type) {
+        if (type.isNull()) return false;
+        type = ctx.getBaseElementType(type).getCanonicalType().getUnqualifiedType();
+        if (type->isDependentType() || type->isIncompleteType() || type->isPointerType() ||
+            type->isReferenceType()) {
+            return false;
+        }
+        const CXXRecordDecl* rec = type->getAsCXXRecordDecl();
+        return rec && rec->isCompleteDefinition() && !rec->hasTrivialDestructor();
     }
 
     static bool type_dtor_may_throw(ASTContext& ctx, QualType type) {
@@ -6086,6 +6169,23 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     }
                     continue;
                 }
+                if (auto cf = elem.getAs<CFGCleanupFunction>()) {
+                    if (eh_targets && context.getLangOpts().CXXExceptions &&
+                        !var_enclosing_tries.empty()) {
+                        if (const VarDecl* var = cf->getVarDecl();
+                            var && func_decl_may_throw(cf->getFunctionDecl())) {
+                            auto tit = var_enclosing_tries.find(
+                                cast<VarDecl>(var->getCanonicalDecl()));
+                            if (tit != var_enclosing_tries.end()) {
+                                FlowState eh_state;
+                                eh_state.const_aliases = state.const_aliases;
+                                eh_state.escaped_vars = state.escaped_vars;
+                                dispatch_eh_to_tries(tit->second, eh_state, eh_targets);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if (auto tdtor = elem.getAs<CFGTemporaryDtor>()) {
                     if (eh_targets && context.getLangOpts().CXXExceptions &&
                         !stmt_enclosing_tries.empty()) {
@@ -6492,6 +6592,17 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     }
                     continue;
                 }
+                if (auto cf = elem.getAs<CFGCleanupFunction>()) {
+                    if (const VarDecl* var = cf->getVarDecl()) {
+                        seen_dtor_vars.insert(var);
+                        if (context.getLangOpts().CXXExceptions &&
+                            func_decl_may_throw(cf->getFunctionDecl())) {
+                            fn_may_unwind = true;
+                            ctor_body_may_unwind = true;
+                        }
+                    }
+                    continue;
+                }
                 if (auto mdtor = elem.getAs<CFGMemberDtor>()) {
                     if (const FieldDecl* field = mdtor->getFieldDecl()) {
                         seen_dtor_fields.insert(cast<FieldDecl>(field->getCanonicalDecl()));
@@ -6662,6 +6773,18 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         }
                         continue;
                     }
+                    if (auto cf = elem.getAs<CFGCleanupFunction>()) {
+                        if (const VarDecl* var = cf->getVarDecl()) {
+                            if (!type_has_auto_dtor(context, var->getType())) {
+                                cur_live.erase(var);
+                            }
+                            if ((!cur_live.empty() || !cur_live_temps.empty()) &&
+                                func_decl_may_throw(cf->getFunctionDecl())) {
+                                unwind_live_cleanups();
+                            }
+                        }
+                        continue;
+                    }
                     if (auto tdtor = elem.getAs<CFGTemporaryDtor>()) {
                         if (const CXXBindTemporaryExpr* temp = tdtor->getBindTemporaryExpr()) {
                             cur_live_temps.erase(temp);
@@ -6769,8 +6892,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         for (CallEdge* e : out_edges) {
             if (e->is_implicit_dtor) {
                 e->failure_reason =
-                    (e->is_implicit_alloc ? "via allocation/deallocation operator '"
-                                          : "via implicit destructor '") +
+                    (e->is_implicit_alloc
+                         ? "via allocation/deallocation operator '"
+                         : (e->is_cleanup_fn ? "via cleanup function '"
+                                             : "via implicit destructor '")) +
                     describe_func(funcs[e->v]) + "' has no bounded depth guard";
                 if (!e->implicit_dtor_always_live) {
                     const bool reachable =

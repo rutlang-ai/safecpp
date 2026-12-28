@@ -3193,6 +3193,64 @@ int ok_erased_void_ptr_const_functional_cast(const safecpp::recursion_budget<16>
     return 1 + ok_erased_void_ptr_const_functional_cast(next, q);
 }
 
+unsigned bad_ptr_to_int_reinterpret_roundtrip(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    auto bits = reinterpret_cast<__UINTPTR_TYPE__>(p);
+    *reinterpret_cast<unsigned*>(bits) = 2;
+    return 1 + bad_ptr_to_int_reinterpret_roundtrip(d - 1);  // expected-warning {{recursive call to 'bad_ptr_to_int_reinterpret_roundtrip' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_ptr_to_int_cstyle_roundtrip(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    auto bits = (__UINTPTR_TYPE__)p;
+    *(unsigned*)bits = 2;
+    return 1 + bad_ptr_to_int_cstyle_roundtrip(d - 1);  // expected-warning {{recursive call to 'bad_ptr_to_int_cstyle_roundtrip' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_ptr_to_int_functional_roundtrip(unsigned d) {
+    if (!d) return 0;
+    using UIntPtr = __UINTPTR_TYPE__;
+    const unsigned* p = &d;
+    auto bits = UIntPtr(p);
+    *reinterpret_cast<unsigned*>(bits) = 2;
+    return 1 + bad_ptr_to_int_functional_roundtrip(d - 1);  // expected-warning {{recursive call to 'bad_ptr_to_int_functional_roundtrip' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_ptr_to_int_bit_cast_roundtrip(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    auto bits = __builtin_bit_cast(__UINTPTR_TYPE__, p);
+    *reinterpret_cast<unsigned*>(bits) = 2;
+    return 1 + bad_ptr_to_int_bit_cast_roundtrip(d - 1);  // expected-warning {{recursive call to 'bad_ptr_to_int_bit_cast_roundtrip' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_void_ptr_to_int_chained_roundtrip(unsigned d) {
+    if (!d) return 0;
+    const void* vp = &d;
+    auto bits = reinterpret_cast<__UINTPTR_TYPE__>(vp);
+    *reinterpret_cast<unsigned*>(bits) = 2;
+    return 1 + bad_void_ptr_to_int_chained_roundtrip(d - 1);  // expected-warning {{recursive call to 'bad_void_ptr_to_int_chained_roundtrip' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+int bad_budget_ptr_to_int_roundtrip(safecpp::recursion_budget<16> b) {
+    const safecpp::recursion_budget<16>* p = &b;
+    auto bits = reinterpret_cast<__UINTPTR_TYPE__>(p);
+    *reinterpret_cast<safecpp::recursion_budget<16>*>(bits) =
+        safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return 1 + bad_budget_ptr_to_int_roundtrip(next);  // expected-warning {{recursive call to 'bad_budget_ptr_to_int_roundtrip' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+unsigned ok_ptr_to_bool_cast_depth(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    if (static_cast<bool>(p)) return 1 + ok_ptr_to_bool_cast_depth(d - 1);
+    return 0;
+}
+
 #if defined(__cpp_exceptions)
 void ok_throw_huge_ctor() {
     throw HugeCtorDtorTemp{};

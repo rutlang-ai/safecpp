@@ -1706,6 +1706,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return true;
         }
 
+        static bool expr_is_pointer_like(const Expr* e) {
+            e = strip_wrappers(e);
+            return e && !e->getType().isNull() && e->getType()->isPointerType();
+        }
+
         void handle_mutable_cast(const ExplicitCastExpr* ce, bool budget_only) {
             if (!ce) return;
             const QualType dst = ce->getTypeAsWritten().getCanonicalType();
@@ -1715,6 +1720,14 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 (!budget_only || is_recursion_budget_type(dst))) {
                 escape_const_alias_or_var(ce->getSubExpr());
                 invalidate_aliasing_if_nonlocal(ce->getSubExpr(), dst);
+                return;
+            }
+            const bool ptr_to_nonbool_repr =
+                expr_is_pointer_like(ce->getSubExpr()) &&
+                ((dst->isIntegerType() && !dst->isBooleanType()) ||
+                 (isa<BuiltinBitCastExpr>(ce) && !dst->isPointerType() && !dst->isBooleanType()));
+            if (ptr_to_nonbool_repr) {
+                escape_const_alias_or_var(ce->getSubExpr());
             }
         }
 
@@ -2094,6 +2107,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     is_recursion_budget_type(ret_ty)) {
                     escape_const_alias_or_var(call->getArg(0));
                     invalidate_aliasing_if_nonlocal(call->getArg(0), ret_ty);
+                } else if (expr_is_pointer_like(call->getArg(0)) && !ret_ty->isPointerType() &&
+                           !ret_ty->isBooleanType()) {
+                    escape_const_alias_or_var(call->getArg(0));
                 }
             }
             const FunctionProtoType* indirect_proto = nullptr;

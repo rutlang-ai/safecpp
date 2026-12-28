@@ -2596,6 +2596,9 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             return false;
         }
         expr = expr->IgnoreParenImpCasts();
+        if (const auto* default_arg = dyn_cast<CXXDefaultArgExpr>(expr))
+            return collect_write_targets(default_arg->getExpr(), state, out, depth + 1,
+                                         all_resolved);
         if (const auto* generic = dyn_cast<GenericSelectionExpr>(expr)) {
             if (generic->isResultDependent()) {
                 if (all_resolved) *all_resolved = false;
@@ -2942,6 +2945,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!expr || depth > 16) return false;
         expr = unwrap_value_wrappers(expr);
         if (!expr) return false;
+        if (const auto* default_arg = dyn_cast<CXXDefaultArgExpr>(expr))
+            return collect_pointer_expr_targets(default_arg->getExpr(), state, out, depth + 1);
         if (const auto* stmt_expr = dyn_cast<StmtExpr>(expr)) {
             const auto* body = dyn_cast<CompoundStmt>(stmt_expr->getSubStmt());
             const auto* value = body && !body->body_empty()
@@ -6483,6 +6488,22 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             if (isa<AtomicExpr>(s)) {
                 st.clear();
+                return;
+            }
+            // CFG blocks own the conditional arms and short-circuit RHS. A CFGStmt
+            // may still contain the enclosing expression at a join, so only visit
+            // operands that execute unconditionally here.
+            if (const auto* cond = dyn_cast<ConditionalOperator>(s)) {
+                self(cond->getCond(), st, depth + 1, self);
+                return;
+            }
+            if (const auto* cond = dyn_cast<BinaryConditionalOperator>(s)) {
+                self(cond->getCommon(), st, depth + 1, self);
+                return;
+            }
+            if (const auto* bin = dyn_cast<BinaryOperator>(s);
+                bin && (bin->getOpcode() == BO_LAnd || bin->getOpcode() == BO_LOr)) {
+                self(bin->getLHS(), st, depth + 1, self);
                 return;
             }
             if (const auto* call = dyn_cast<CallExpr>(s)) {

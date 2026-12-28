@@ -604,6 +604,25 @@ void bad_rule_d_memset_does_not_satisfy_erasure() {
 
 // --- CFG joins, aliases, try_forward out-params, memcpy, lambdas ---
 
+unsigned default_destination_out;
+
+void copy_to_default_destination(unsigned value, unsigned* dst = &default_destination_out) {
+    *dst = value;
+}
+
+void bad_rule_c_default_destination_out_param(unsigned secret SAFECPP_SENSITIVE) {
+    default_destination_out = 0;
+    copy_to_default_destination(secret);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (default_destination_out) {}
+}
+
+void good_rule_c_default_destination_public(unsigned value) {
+    default_destination_out = 0;
+    copy_to_default_destination(value);
+    if (default_destination_out) {}
+}
+
 void bad_cfg_join_and_copy(const u8* secret SAFECPP_SENSITIVE, const u8* pub,
                            const u8* expected, bool branch) {
     const u8* chosen = pub;
@@ -1572,6 +1591,17 @@ void good_rule_d_lambda_unconditional_wipe() {
     fill_bytes(key, sizeof(key));
     auto wipe = [&] { safecpp::secure_zero(key, sizeof(key)); };
     wipe();
+}
+
+void bad_rule_d_lambda_conditional_expression_wipe(bool cond) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    auto wipe = [&](bool c) {
+        int n = c ? (safecpp::secure_zero(key, sizeof(key)), 0) : 0;
+        (void)n;
+    };
+    wipe(cond);
 }
 
 void good_rule_d_lambda_iife_wipe() {

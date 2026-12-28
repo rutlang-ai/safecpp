@@ -2880,6 +2880,14 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!expr || depth > 16) return false;
         expr = unwrap_value_wrappers(expr);
         if (!expr) return false;
+        if (const auto* generic = dyn_cast<GenericSelectionExpr>(expr)) {
+            if (generic->isResultDependent()) return false;
+            return collect_pointer_expr_targets(generic->getResultExpr(), state, out, depth + 1);
+        }
+        if (const auto* choose = dyn_cast<ChooseExpr>(expr)) {
+            if (choose->isConditionDependent()) return false;
+            return collect_pointer_expr_targets(choose->getChosenSubExpr(), state, out, depth + 1);
+        }
         if (is_null_ptr_expr(expr)) return true;
         if (const auto* ae = dyn_cast<AtomicExpr>(expr);
             ae && expr->getType()->isPointerType()) {

@@ -319,6 +319,13 @@ unsigned char dependent_generic_control(T selector) {
     return _Generic(selector, int: (unsigned char)1, default: (unsigned char)0);
 }
 
+template <class T>
+void dependent_generic_pointer_control(T selector, unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned out = 0;
+    unsigned* p = _Generic(selector, int: &out, default: (unsigned*)nullptr);
+    *p = secret;
+}
+
 #ifdef BAD_GENERIC_SELECTED_SENSITIVE
 void selected_sensitive(unsigned char secret SAFECPP_SENSITIVE) {
     unsigned char out = _Generic(0, int: secret, default: (unsigned char)0);
@@ -331,6 +338,15 @@ void selected_sensitive(unsigned char secret SAFECPP_SENSITIVE) {
 void selected_write_target(unsigned char secret SAFECPP_SENSITIVE) {
     unsigned out = 0, other = 0;
     _Generic(0, int: out, default: other) = secret;
+    if (out) use_public(1);
+}
+#endif
+
+#ifdef BAD_GENERIC_POINTER_ALIAS
+void selected_pointer_alias(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned out = 0;
+    unsigned* p = _Generic(0, int: &out, default: (unsigned*)nullptr);
+    *p = secret;
     if (out) use_public(1);
 }
 #endif
@@ -351,6 +367,10 @@ void clean_selected_write_target() {
         bad_write = self.run_cli_raw(src, '--', '-std=c++23', '-DBAD_GENERIC_SELECTED_WRITE')
         self.assertEqual(bad_write.returncode, 1, bad_write.stderr)
         self.assertIn('secret-dependent branch condition', bad_write.stderr)
+
+        bad_pointer = self.run_cli_raw(src, '--', '-std=c++23', '-DBAD_GENERIC_POINTER_ALIAS')
+        self.assertEqual(bad_pointer.returncode, 1, bad_pointer.stderr)
+        self.assertIn('secret-dependent branch condition', bad_pointer.stderr)
 
     def test_cxx23_choose_expr_selected_write_target(self):
         src = self.root / 'choose_expr_write_target.cc'

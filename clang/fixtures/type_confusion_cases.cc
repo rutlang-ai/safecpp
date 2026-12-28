@@ -1718,6 +1718,118 @@ void ok_nonconst_ref_to_whole_union() {
     (void)r;
 }
 
+// Codex P2 regression 25: propagate union state for whole-subobject assignments
+struct SubUnionWrapper {
+    RawPair u;
+};
+union OuterSubUnion {
+    SubUnionWrapper s;
+    int n;
+};
+RawPair make_raw_pair();
+
+int bad_subobject_union_assign_inactive_read() {
+    OuterSubUnion v{.s = {{.a = 1}}};
+    RawPair rhs{.b = 2.0f};
+    v.s.u = rhs;
+    return v.s.u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+
+float ok_subobject_union_assign_active_read() {
+    OuterSubUnion v{.s = {{.a = 1}}};
+    RawPair rhs{.b = 2.0f};
+    v.s.u = rhs;
+    return v.s.u.b;
+}
+
+int bad_subobject_union_assign_from_factory() {
+    OuterSubUnion v{.s = {{.a = 1}}};
+    v.s.u = make_raw_pair();
+    return v.s.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+// Codex P2 regression 26: invalidate aliased union facts before placement new
+struct PNewInt {
+    int v;
+    static void* operator new(size_t, void* p) noexcept { return p; }
+    static void operator delete(void*, void*) noexcept {}
+};
+struct PNewFloat {
+    float v;
+    static void* operator new(size_t, void* p) noexcept { return p; }
+    static void operator delete(void*, void*) noexcept {}
+};
+union PNewPair {
+    PNewInt a;
+    PNewFloat b;
+};
+struct PNewSubWrapper {
+    PNewPair u;
+    static void* operator new(size_t, void* p) noexcept { return p; }
+    static void operator delete(void*, void*) noexcept {}
+};
+union PNewOuterSubUnion {
+    PNewSubWrapper s;
+    int n;
+};
+
+int bad_placement_new_via_alias_invalidates_local() {
+    PNewPair u;
+    PNewPair* p = &u;
+    new (&u.a) PNewInt{1};
+    new (&p->b) PNewFloat{2.0f};
+    return u.a.v;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+float ok_placement_new_via_alias_read_new_member() {
+    PNewPair u;
+    PNewPair* p = &u;
+    new (&u.a) PNewInt{1};
+    new (&p->b) PNewFloat{2.0f};
+    return p->b.v;
+}
+
+int bad_placement_new_local_invalidates_alias() {
+    PNewPair u;
+    PNewPair* p = &u;
+    new (&p->a) PNewInt{1};
+    new (&u.b) PNewFloat{2.0f};
+    return p->a.v;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_placement_new_raw_ptr_invalidates_escaped() {
+    PNewPair u;
+    void* q = &u.b;
+    new (&u.a) PNewInt{1};
+    new (q) PNewFloat{2.0f};
+    return u.a.v;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_placement_new_unescaped_unrelated_union() {
+    PNewPair u1;
+    new (&u1.a) PNewInt{1};
+    PNewPair u2;
+    new (&u2.b) PNewFloat{2.0f};
+    return u1.a.v;
+}
+
+int bad_placement_new_nested_invalidates_alias() {
+    PNewOuterSubUnion v;
+    PNewOuterSubUnion* p = &v;
+    new (&v.s) PNewSubWrapper();
+    new (&v.s.u.a) PNewInt{1};
+    new (&p->s) PNewSubWrapper();
+    return v.s.u.a.v;  // expected-warning {{[type] unproven active union member 's' on read}}
+}
+
+float ok_placement_new_nested_preserves_enclosing_read_new() {
+    PNewOuterSubUnion v;
+    PNewOuterSubUnion* p = &v;
+    new (&p->s) PNewSubWrapper();
+    new (&p->s.u.b) PNewFloat{2.0f};
+    return p->s.u.b.v;
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

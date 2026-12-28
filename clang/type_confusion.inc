@@ -2413,7 +2413,17 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (self.handle_direct_union_write(lhs, state, diagnose, range,
                                                /*is_placement_new=*/false, &activated,
                                                has_pre_target ? &pre_target_state : nullptr)) {
-                if (!activated) return;
+                if (!activated) {
+                    if (is_subobject_union_write && has_lhs_key) {
+                        if (const RecordDecl* rd =
+                                lhs->getType().getCanonicalType()->getAsRecordDecl()) {
+                            if (record_contains_union(rd)) {
+                                seed_union_from_init(state, lhs_key, lhs->getType(), rhs);
+                            }
+                        }
+                    }
+                    return;
+                }
                 const UnionAccessChain chain = extract_union_chain(lhs);
                 if (chain.has_root && !chain.steps.empty() && chain.steps.back().field &&
                     chain.steps.back().field->getParent()->isUnion()) {
@@ -2491,20 +2501,71 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         bool VisitCXXNewExpr(CXXNewExpr* ne) {
             if (!ne) return true;
             const Expr* target = nullptr;
-            if (!match_placement_new_target(ne, target)) return true;
+            if (!match_placement_new_target(ne, target)) {
+                if (ne->getNumPlacementArgs() > 0) {
+                    state.invalidate_all_deref_unions();
+                    state.invalidate_all_deref_guards();
+                }
+                return true;
+            }
+            PathKey target_key;
+            const bool has_target_key = extract_path_key(target, target_key);
             const UnionAccessChain chain = extract_union_chain(target);
+            if (!has_target_key || state.is_aliased_key(target_key)) {
+                llvm::SmallVector<std::pair<PathKey, UnionState>, 4> preserved_enclosing;
+                for (size_t i = 0; i + 1 < chain.steps.size(); ++i) {
+                    const AccessStep& st = chain.steps[i];
+                    if (!st.field || !st.field->getParent() || !st.field->getParent()->isUnion()) {
+                        continue;
+                    }
+                    PathKey ukey;
+                    ukey.root = chain.is_this_root ? nullptr : chain.root;
+                    bool key_ok = true;
+                    for (size_t j = 0; j < i; ++j) {
+                        if (chain.steps[j].is_array_elem) {
+                            key_ok = false;
+                            break;
+                        }
+                        ukey.fields.push_back(chain.steps[j].is_deref ? nullptr
+                                                                      : chain.steps[j].field);
+                    }
+                    if (!key_ok) break;
+                    const UnionState pre_st = state.lookup_union(ukey, ukey.is_local_object());
+                    if (pre_st.kind == UnionState::Kind::Active &&
+                        pre_st.active_field == st.field->getCanonicalDecl()) {
+                        preserved_enclosing.push_back({ukey, pre_st});
+                    }
+                }
+                state.invalidate_all_deref_unions();
+                state.invalidate_all_deref_guards();
+                for (const auto& entry : preserved_enclosing) {
+                    state.set_union(entry.first, entry.second);
+                }
+            }
             if (chain_has_union_member(chain)) {
+                const bool is_subobject_target =
+                    !chain.steps.empty() &&
+                    (!chain.steps.back().field || !chain.steps.back().field->getParent() ||
+                     !chain.steps.back().field->getParent()->isUnion());
+                bool activated = false;
                 self.handle_direct_union_write(target, state, diagnose, ne->getSourceRange(),
-                                               /*is_placement_new=*/true);
-            } else {
-                PathKey k;
-                if (extract_path_key(target, k)) {
-                    state.invalidate_guards_prefix(k);
+                                               /*is_placement_new=*/true, &activated);
+                if (!activated && is_subobject_target && has_target_key) {
                     if (const RecordDecl* rd =
                             target->getType().getCanonicalType()->getAsRecordDecl()) {
                         if (record_contains_union(rd)) {
-                            seed_union_from_init(state, k, target->getType(), ne->getInitializer());
+                            seed_union_from_init(state, target_key, target->getType(),
+                                                 ne->getInitializer());
                         }
+                    }
+                }
+            } else if (has_target_key) {
+                state.invalidate_guards_prefix(target_key);
+                if (const RecordDecl* rd =
+                        target->getType().getCanonicalType()->getAsRecordDecl()) {
+                    if (record_contains_union(rd)) {
+                        seed_union_from_init(state, target_key, target->getType(),
+                                             ne->getInitializer());
                     }
                 }
             }

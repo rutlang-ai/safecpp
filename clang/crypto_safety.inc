@@ -2654,6 +2654,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 return true;
             }
         }
+        if (const auto* element = dyn_cast<ExtVectorElementExpr>(expr)) {
+            const size_t before = out.size();
+            collect_write_targets(element->getBase(), state, out, depth + 1, all_resolved);
+            // A component or swizzle write may update only part of the vector.
+            for (size_t i = before; i < out.size(); ++i) out[i].is_weak = true;
+            return out.size() > before;
+        }
         if (const auto* sub = dyn_cast<ArraySubscriptExpr>(expr)) {
             if (const Expr* base = sub->getBase()->IgnoreParenImpCasts();
                 base->getType()->isArrayType()) {

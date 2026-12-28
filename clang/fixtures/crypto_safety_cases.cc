@@ -463,6 +463,26 @@ void good_rule_c_extvector_component_public(bool* out, UInt4 value) {
     if (component) *out = true;
 }
 
+void bad_rule_c_extvector_component_write(u32 secret SAFECPP_SENSITIVE) {
+    UInt4 out{};
+    out.x = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out[0]) {}
+}
+
+void bad_rule_c_extvector_swizzle_write(UInt4 secret SAFECPP_SENSITIVE) {
+    UInt4 out{};
+    out.xy = secret.zw;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out[0]) {}
+}
+
+void good_rule_c_extvector_component_write_public(u32 value) {
+    UInt4 out{};
+    out.x = value;
+    if (out[0]) {}
+}
+
 void good_rule_c_convertvector_public(bool* out, UInt4 value) {
     UShort4 converted = __builtin_convertvector(value, UShort4);
     if (converted[0]) *out = true;

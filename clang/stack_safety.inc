@@ -1706,53 +1706,45 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return true;
         }
 
-        bool VisitCXXConstCastExpr(CXXConstCastExpr* ce) {
-            if (!ce) return true;
+        void handle_mutable_cast(const ExplicitCastExpr* ce, bool budget_only) {
+            if (!ce) return;
             const QualType dst = ce->getTypeAsWritten().getCanonicalType();
             const bool to_nonconst_ptr =
                 dst->isPointerType() && !dst->getPointeeType().isConstQualified();
-            if (to_nonconst_ptr || is_nonconst_ref_type(dst)) {
+            if ((to_nonconst_ptr || is_nonconst_ref_type(dst)) &&
+                (!budget_only || is_recursion_budget_type(dst))) {
                 escape_const_alias_or_var(ce->getSubExpr());
                 invalidate_aliasing_if_nonlocal(ce->getSubExpr(), dst);
             }
+        }
+
+        bool VisitCXXConstCastExpr(CXXConstCastExpr* ce) {
+            handle_mutable_cast(ce, /*budget_only=*/false);
             return true;
         }
 
         bool VisitCStyleCastExpr(CStyleCastExpr* ce) {
-            if (!ce) return true;
-            const QualType dst = ce->getTypeAsWritten().getCanonicalType();
-            const bool to_nonconst_ptr =
-                dst->isPointerType() && !dst->getPointeeType().isConstQualified();
-            if (to_nonconst_ptr || is_nonconst_ref_type(dst)) {
-                escape_const_alias_or_var(ce->getSubExpr());
-                invalidate_aliasing_if_nonlocal(ce->getSubExpr(), dst);
-            }
+            handle_mutable_cast(ce, /*budget_only=*/false);
+            return true;
+        }
+
+        bool VisitCXXFunctionalCastExpr(CXXFunctionalCastExpr* ce) {
+            handle_mutable_cast(ce, /*budget_only=*/false);
             return true;
         }
 
         bool VisitCXXStaticCastExpr(CXXStaticCastExpr* ce) {
-            if (!ce) return true;
-            const QualType dst = ce->getTypeAsWritten().getCanonicalType();
-            const bool to_nonconst_ptr =
-                dst->isPointerType() && !dst->getPointeeType().isConstQualified();
-            if ((to_nonconst_ptr || is_nonconst_ref_type(dst)) &&
-                is_recursion_budget_type(dst)) {
-                escape_const_alias_or_var(ce->getSubExpr());
-                invalidate_aliasing_if_nonlocal(ce->getSubExpr(), dst);
-            }
+            handle_mutable_cast(ce, /*budget_only=*/true);
             return true;
         }
 
         bool VisitCXXReinterpretCastExpr(CXXReinterpretCastExpr* ce) {
-            if (!ce) return true;
-            const QualType dst = ce->getTypeAsWritten().getCanonicalType();
-            const bool to_nonconst_ptr =
-                dst->isPointerType() && !dst->getPointeeType().isConstQualified();
-            if ((to_nonconst_ptr || is_nonconst_ref_type(dst)) &&
-                is_recursion_budget_type(dst)) {
-                escape_const_alias_or_var(ce->getSubExpr());
-                invalidate_aliasing_if_nonlocal(ce->getSubExpr(), dst);
-            }
+            handle_mutable_cast(ce, /*budget_only=*/true);
+            return true;
+        }
+
+        bool VisitBuiltinBitCastExpr(BuiltinBitCastExpr* ce) {
+            handle_mutable_cast(ce, /*budget_only=*/true);
             return true;
         }
 
@@ -2057,7 +2049,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         dst && is_recursion_budget_type(dst->getType())) {
                         invalidate_var_facts(state, dst);
                         invalidate_reverse_dependents(state, dst);
-                        invalidate_aliasing_params(state, dst);
+                        invalidate_aliasing_params(state, dst, /*skip_var=*/dst);
                         BudgetFact bf;
                         bf.from_factory = true;
                         state.budgets[dst] = bf;
@@ -2092,6 +2084,18 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
             // Non-const pointer/reference escapes invalidate tracked state conservatively.
             const FunctionDecl* callee = call->getDirectCallee();
+            if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                callee->getIdentifier()->getName() == "bit_cast" && call->getNumArgs() == 1 &&
+                !call->getType().isNull()) {
+                const QualType ret_ty = call->getType().getCanonicalType();
+                const bool to_nonconst_ptr =
+                    ret_ty->isPointerType() && !ret_ty->getPointeeType().isConstQualified();
+                if ((to_nonconst_ptr || is_nonconst_ref_type(ret_ty)) &&
+                    is_recursion_budget_type(ret_ty)) {
+                    escape_const_alias_or_var(call->getArg(0));
+                    invalidate_aliasing_if_nonlocal(call->getArg(0), ret_ty);
+                }
+            }
             const FunctionProtoType* indirect_proto = nullptr;
             if (!callee && call->getCallee()) {
                 const Expr* callee_expr = strip_wrappers(call->getCallee());

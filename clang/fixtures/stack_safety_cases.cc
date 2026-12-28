@@ -3150,6 +3150,49 @@ void ok_ordinary_move_ctor(HalfFrame&& b) {
     (void)d;
 }
 
+int bad_erased_void_ptr_functional_cast(const safecpp::recursion_budget<16>& b, void* p) {
+    using BPtr = safecpp::recursion_budget<16>*;
+    BPtr q = BPtr(p);
+    reset_budget_ptr(q);
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return 1 + bad_erased_void_ptr_functional_cast(next, &next);  // expected-warning {{recursive call to 'bad_erased_void_ptr_functional_cast' uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape}}
+}
+
+int bad_erased_void_ptr_functional_cast_step(safecpp::recursion_budget<16> next);
+int bad_erased_void_ptr_functional_cast_isolated(const safecpp::recursion_budget<16>& b, void* p) {
+    using BPtr = safecpp::recursion_budget<16>*;
+    reset_budget_ptr(BPtr(p));
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return 1 + bad_erased_void_ptr_functional_cast_step(next);  // expected-warning {{mutually recursive call to 'bad_erased_void_ptr_functional_cast_step' participates in an unbounded cycle with 'bad_erased_void_ptr_functional_cast_isolated' (uses recursion_budget 'next' not proven via try_descend() on all CFG paths)}}
+}
+int bad_erased_void_ptr_functional_cast_step(safecpp::recursion_budget<16> next) {
+    return bad_erased_void_ptr_functional_cast_isolated(next, &next);  // expected-warning {{mutually recursive call to 'bad_erased_void_ptr_functional_cast_isolated' participates in an unbounded cycle with 'bad_erased_void_ptr_functional_cast_step' (uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape)}}
+}
+
+int bad_erased_void_ptr_bit_cast_step(safecpp::recursion_budget<16> next);
+int bad_erased_void_ptr_bit_cast(const safecpp::recursion_budget<16>& b, void* p) {
+    using BPtr = safecpp::recursion_budget<16>*;
+    reset_budget_ptr(__builtin_bit_cast(BPtr, p));
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return 1 + bad_erased_void_ptr_bit_cast_step(next);  // expected-warning {{mutually recursive call to 'bad_erased_void_ptr_bit_cast_step' participates in an unbounded cycle with 'bad_erased_void_ptr_bit_cast' (uses recursion_budget 'next' not proven via try_descend() on all CFG paths)}}
+}
+int bad_erased_void_ptr_bit_cast_step(safecpp::recursion_budget<16> next) {
+    return bad_erased_void_ptr_bit_cast(next, &next);  // expected-warning {{mutually recursive call to 'bad_erased_void_ptr_bit_cast' participates in an unbounded cycle with 'bad_erased_void_ptr_bit_cast_step' (uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape)}}
+}
+
+int ok_erased_void_ptr_const_functional_cast(const safecpp::recursion_budget<16>& b,
+                                             const void* p) {
+    using BCPtr = const safecpp::recursion_budget<16>*;
+    (void)BCPtr(p)->remaining();
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    const safecpp::recursion_budget<16>* q = &next;
+    return 1 + ok_erased_void_ptr_const_functional_cast(next, q);
+}
+
 #if defined(__cpp_exceptions)
 void ok_throw_huge_ctor() {
     throw HugeCtorDtorTemp{};

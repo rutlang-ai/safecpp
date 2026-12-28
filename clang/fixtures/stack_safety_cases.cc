@@ -3912,3 +3912,136 @@ struct QualImplVirtDerived : QualImplVirtBase {
 void ok_qualified_base_dtor_with_implicit_derived(QualImplVirtBase* p) {
     p->QualImplVirtBase::~QualImplVirtBase();
 }
+
+// ---------------------------------------------------------------------------
+// Round 37 regressions
+// ---------------------------------------------------------------------------
+// Finding 1: const-pointer aliases stored in aggregate fields / paren init.
+unsigned bad_const_ptr_aggregate_const_cast_escape(unsigned d) {
+    if (!d) return 0;
+    struct Holder {
+        const unsigned* p;
+    };
+    Holder h{&d};
+    *const_cast<unsigned*>(h.p) = 2;
+    return 1 + bad_const_ptr_aggregate_const_cast_escape(d - 1);  // expected-warning {{recursive call to 'bad_const_ptr_aggregate_const_cast_escape' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+#if __cplusplus >= 202002L
+unsigned bad_const_ptr_paren_init_cast_escape(unsigned d) {
+    if (!d) return 0;
+    struct Holder {
+        const unsigned* p;
+    };
+    Holder h(&d);
+    *const_cast<unsigned*>(h.p) = 2;
+    return 1 + bad_const_ptr_paren_init_cast_escape(d - 1);  // expected-warning {{recursive call to 'bad_const_ptr_paren_init_cast_escape' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_const_ptr_paren_init_from_var_escape(unsigned d) {
+    if (!d) return 0;
+    struct Holder {
+        const unsigned* p;
+    };
+    const unsigned* p = &d;
+    Holder h(p);
+    *const_cast<unsigned*>(h.p) = 2;
+    return 1 + bad_const_ptr_paren_init_from_var_escape(d - 1);  // expected-warning {{recursive call to 'bad_const_ptr_paren_init_from_var_escape' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+#endif
+
+unsigned bad_const_ptr_const_ref_param_aggregate_cast(const unsigned& d) {
+    if (!d) return 0;
+    struct Holder {
+        const unsigned* p;
+    };
+    Holder h{&d};
+    *const_cast<unsigned*>(h.p) = 2;
+    return 1 + bad_const_ptr_const_ref_param_aggregate_cast(d - 1);  // expected-warning {{recursive call to 'bad_const_ptr_const_ref_param_aggregate_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+void read_const_u32_ptr(const unsigned* p);
+unsigned ok_const_ptr_direct_call_read(unsigned d) {
+    if (!d) return 0;
+    read_const_u32_ptr(&d);
+    return 1 + ok_const_ptr_direct_call_read(d - 1);
+}
+
+unsigned ok_const_ptr_null_check(unsigned d) {
+    if (!d) return 0;
+    if (&d) return 1 + ok_const_ptr_null_check(d - 1);  // expected-warning {{address of 'd' will always evaluate to 'true'}}
+    return 0;
+}
+
+// Finding 2: construction/destruction-time virtual dispatch on `this`.
+struct CtorVirtBase {
+    virtual ~CtorVirtBase() = default;
+    virtual int run() { return 0; }
+    CtorVirtBase() { (void)run(); }
+};
+struct CtorVirtDerived : CtorVirtBase {
+    int run() override {
+        CtorVirtDerived d;
+        (void)d;
+        return 1;
+    }
+};
+
+struct DtorVirtBase {
+    virtual int run() { return 0; }
+    virtual ~DtorVirtBase() { (void)run(); }
+};
+struct DtorVirtDerived : DtorVirtBase {
+    int run() override {
+        DtorVirtDerived d;
+        (void)d;
+        return 1;
+    }
+};
+
+struct CtorInitVirtBase {
+    int n;
+    virtual ~CtorInitVirtBase() = default;
+    virtual int run() { return 0; }
+    CtorInitVirtBase() : n(run()) {}
+};
+struct CtorInitVirtDerived : CtorInitVirtBase {
+    int run() override {
+        CtorInitVirtDerived d;
+        return d.n;
+    }
+};
+
+struct CtorOtherRefBase {
+    virtual ~CtorOtherRefBase() = default;
+    virtual int run() { return 0; }
+    explicit CtorOtherRefBase(CtorOtherRefBase* other) {
+        if (other) (void)other->run();  // expected-warning {{mutually recursive call to 'run' participates in an unbounded cycle with 'CtorOtherRefBase'}}
+    }
+};
+struct CtorOtherRefDerived : CtorOtherRefBase {
+    CtorOtherRefDerived() : CtorOtherRefBase(nullptr) {}  // expected-warning {{mutually recursive call to 'CtorOtherRefBase' participates in an unbounded cycle with 'CtorOtherRefDerived'}}
+    int run() override {
+        CtorOtherRefDerived d;  // expected-warning {{mutually recursive call to 'CtorOtherRefDerived' participates in an unbounded cycle with 'run'}}
+        (void)d;
+        return 1;
+    }
+};
+
+struct CastCtorBase {
+    virtual ~CastCtorBase() = default;
+    virtual int run() { return 0; }
+};
+struct CastCtorMid : CastCtorBase {
+    CastCtorMid() {
+        (void)static_cast<CastCtorBase*>(this)->run();  // expected-warning {{mutually recursive call to 'run' participates in an unbounded cycle with 'CastCtorMid'}}
+    }
+    int run() override {
+        CastCtorMid m;  // expected-warning {{mutually recursive call to 'CastCtorMid' participates in an unbounded cycle with 'run'}}
+        (void)m;
+        return 1;
+    }
+};
+struct CastCtorLeaf : CastCtorMid {
+    int run() override { return 0; }
+};

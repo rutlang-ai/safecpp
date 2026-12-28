@@ -465,6 +465,17 @@ struct Other : Base {
     float value = 2.0f;
 };
 
+constexpr Derived* ok_null_static_downcast() {
+    return static_cast<Derived*>(static_cast<Base*>(nullptr));
+}
+static_assert(ok_null_static_downcast() == nullptr);
+
+constexpr Base* null_base_pointer = nullptr;
+constexpr Derived* ok_null_static_downcast_from_constexpr_pointer() {
+    return static_cast<Derived*>(null_base_pointer);
+}
+static_assert(ok_null_static_downcast_from_constexpr_pointer() == nullptr);
+
 SAFECPP_TYPE_GUARD(Derived) bool check_is_derived(const Base* b);
 
 struct SecondBase {

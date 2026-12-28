@@ -2815,6 +2815,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                  to_cxx->hasDefinition() && to_cxx->isDerivedFrom(from_cxx);
 
         if (is_downcast) {
+            if (is_ptr) {
+                Expr::EvalResult result;
+                if (src_expr->EvaluateAsRValue(result, context) && result.Val.isLValue() &&
+                    result.Val.isNullPointer())
+                    return;
+            }
             if (fn && decl_has_annot_any_redecl(fn, "safecpp.checked_downcast")) return;
             if (explicit_cast && is_crtp_downcast(explicit_cast, current_method, from_cxx, to_cxx)) {
                 return;

@@ -4703,4 +4703,123 @@ void good_rule_d_return_dst_const_src_no_fp() {
     *p = 1;
 }
 
+// Codex round 41 (PRRT_kwDOWaTJHM7JeiS1): include receiver/arg pointee sensitivity in scalar calls.
+struct LateReader {
+    const u8* p;
+    u8 get() const { return *p; }
+};
+
+struct LateRefReader {
+    const u8& r;
+    u8 get() const { return r; }
+};
+
+struct OuterLateReader {
+    LateReader r;
+    u8 get() const { return r.get(); }
+};
+
+u8 read_from_late_reader(const LateReader& r);
+
+void bad_rule_c_late_pointee_getter(u8 secret SAFECPP_SENSITIVE) {
+    u8 out1 = 0;
+    LateReader r1{&out1};
+    out1 = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (r1.get()) use_public(1);
+
+    u8 out2 = 0;
+    LateRefReader r2{out2};
+    out2 = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (r2.get()) use_public(1);
+
+    LateReader* rp = &r1;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (rp->get()) use_public(1);
+
+    u8 out3 = 0;
+    OuterLateReader o{{&out3}};
+    out3 = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (o.get()) use_public(1);
+
+    u8 out4 = 0;
+    LateReader r4{&out4};
+    out4 = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (read_from_late_reader(r4)) use_public(1);
+
+    u8 out5 = 0;
+    auto get5 = [&] { return out5; };
+    out5 = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (get5()) use_public(1);
+}
+
+void good_rule_c_late_pointee_clean(u8 pub) {
+    LateReader r{&pub};
+    if (r.get()) use_public(1);
+}
+
+// Codex round 41 (PRRT_kwDOWaTJHM7JeiS2): preserve captured aliases returned by lambdas.
+void bad_rule_d_lambda_return_aliases() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[16]{};
+    auto get1 = [&] { return k1; };
+    u8* p1 = get1();
+    safecpp::secure_zero(k1, sizeof(k1));
+    fill_bytes(p1, sizeof(k1));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[16]{};
+    auto get2 = [&] { return k2; };
+    fill_bytes(k2, sizeof(k2));
+    // Uncertain lambda-returned alias must not prove full erasure.
+    safecpp::secure_zero(get2(), sizeof(k2));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    SAFECPP_SENSITIVE u8 k3[16]{};
+    auto get3 = [p = k3] { return p; };
+    u8* p3 = get3();
+    safecpp::secure_zero(k3, sizeof(k3));
+    fill_bytes(p3, sizeof(k3));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    SAFECPP_SENSITIVE u8 k4[16]{};
+    u8* p4 = [&] { return k4; }();
+    safecpp::secure_zero(k4, sizeof(k4));
+    fill_bytes(p4, sizeof(k4));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k5')}}
+    SAFECPP_SENSITIVE u8 k5[16]{};
+    auto get5 = [&]() -> u8& { return k5[0]; };
+    safecpp::secure_zero(k5, sizeof(k5));
+    get5() = 1;
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k6')}}
+    SAFECPP_SENSITIVE u8 k6[16]{};
+    MutPtrGetter h{k6};
+    auto get6 = [&] { return h.p; };
+    safecpp::secure_zero(k6, sizeof(k6));
+    fill_bytes(get6(), sizeof(k6));
+}
+
+void bad_rule_c_lambda_ref_return_write(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    auto get_out = [&]() -> u8& { return out; };
+    get_out() = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void good_rule_d_lambda_const_capture_return_dst() {
+    SAFECPP_SENSITIVE u8 const_key[16]{};
+    u8 out[16]{};
+    const u8* ck = const_key;
+    auto get_dst = [ck, &out]() -> u8* { return out; };
+    safecpp::secure_zero(const_key, sizeof(const_key));
+    *get_dst() = 1;
+}
+
 }  // namespace crypto_cases

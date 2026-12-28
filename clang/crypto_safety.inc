@@ -358,6 +358,14 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     std::map<const CXXRecordDecl*, std::set<FieldPath>> lambda_tainted_offset_caps;
     std::map<const FunctionDecl*, std::set<const VarDecl*>> lambda_wiped_caps;
     std::map<const CXXRecordDecl*, const LambdaExpr*> lambda_expr_by_closure;
+    struct LambdaReturnTargets {
+        std::set<WriteTarget> ptr_targets;
+        std::set<WriteTarget> mut_ptr_targets;
+        std::set<WriteTarget> ref_targets;
+        std::set<WriteTarget> mut_ref_targets;
+        std::set<WriteTarget> read_targets;
+    };
+    std::map<const CXXRecordDecl*, LambdaReturnTargets> lambda_return_targets;
     std::set<const CXXRecordDecl*> lambda_returns_sensitive;
     std::set<const CXXRecordDecl*> lambda_returns_tainted_offset;
 
@@ -1839,6 +1847,16 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (!callee || (!has_annot(callee, "safecpp.redacted") &&
                             !is_secure_zero_callee(callee) && !is_ct_verdict_callee(callee))) {
                 CallArgTargets arg_targets;
+                if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
+                    method && method->getParent() && method->getParent()->isLambda()) {
+                    if (auto lit = lambda_return_targets.find(method->getParent());
+                        lit != lambda_return_targets.end()) {
+                        arg_targets.all_ref.insert(lit->second.ref_targets.begin(),
+                                                   lit->second.ref_targets.end());
+                        arg_targets.mut_ref.insert(lit->second.mut_ref_targets.begin(),
+                                                   lit->second.mut_ref_targets.end());
+                    }
+                }
                 const llvm::ArrayRef<const Expr*> args(call->getArgs(), call->getNumArgs());
                 collect_call_arg_ptr_targets(args, callee, state, arg_targets, depth + 1);
                 if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
@@ -2221,6 +2239,16 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 if (!callee || (!has_annot(callee, "safecpp.redacted") &&
                                 !is_secure_zero_callee(callee) && !is_ct_verdict_callee(callee))) {
                     CallArgTargets arg_targets;
+                    if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
+                        method && method->getParent() && method->getParent()->isLambda()) {
+                        if (auto lit = lambda_return_targets.find(method->getParent());
+                            lit != lambda_return_targets.end()) {
+                            arg_targets.all_ptr.insert(lit->second.ptr_targets.begin(),
+                                                       lit->second.ptr_targets.end());
+                            arg_targets.mut_ptr.insert(lit->second.mut_ptr_targets.begin(),
+                                                       lit->second.mut_ptr_targets.end());
+                        }
+                    }
                     const llvm::ArrayRef<const Expr*> args(call->getArgs(), call->getNumArgs());
                     collect_call_arg_ptr_targets(args, callee, state, arg_targets, depth + 1);
                     if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
@@ -2344,6 +2372,147 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         return false;
     }
 
+    bool root_has_tainted_pointee(const FieldPath& root, const CryptoState& state,
+                                  unsigned depth = 0) const {
+        if (depth > 6) return false;
+        for (auto it = state.ptr_targets.lower_bound({root.first, {}});
+             it != state.ptr_targets.end() && it->first.first == root.first; ++it) {
+            if (!CryptoState::is_prefix(root.second, it->first.second)) continue;
+            for (const WriteTarget& t : it->second) {
+                if (target_is_tainted(t, state)) return true;
+                const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                if ((fp.first || !fp.second.empty()) &&
+                    root_has_tainted_pointee(fp, state, depth + 1))
+                    return true;
+            }
+        }
+        for (auto it = state.ref_field_targets.lower_bound({root.first, {}});
+             it != state.ref_field_targets.end() && it->first.first == root.first; ++it) {
+            if (!CryptoState::is_prefix(root.second, it->first.second)) continue;
+            for (const WriteTarget& t : it->second) {
+                if (target_is_tainted(t, state)) return true;
+                const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                if ((fp.first || !fp.second.empty()) &&
+                    root_has_tainted_pointee(fp, state, depth + 1))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    bool expr_has_tainted_pointee_subtree(const Expr* expr, const CryptoState& state,
+                                          unsigned depth = 0) const {
+        if (!expr || depth > 12) return false;
+        expr = unwrap_value_wrappers(expr);
+        while (expr) {
+            if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr);
+                cast && cast->getCastKind() == CK_NoOp) {
+                expr = unwrap_value_wrappers(cast->getSubExpr());
+            } else if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(expr)) {
+                expr = unwrap_value_wrappers(mte->getSubExpr());
+            } else if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(expr)) {
+                expr = unwrap_value_wrappers(bte->getSubExpr());
+            } else if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(expr)) {
+                expr = unwrap_value_wrappers(fce->getSubExpr());
+            } else {
+                break;
+            }
+        }
+        if (!expr) return false;
+        if (expr->getType()->isPointerType()) {
+            std::set<WriteTarget> ptr_targets;
+            collect_pointer_expr_targets(expr, state, ptr_targets, depth + 1);
+            for (const WriteTarget& t : ptr_targets) {
+                if (target_is_tainted(t, state)) return true;
+                const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                if ((fp.first || !fp.second.empty()) && root_has_tainted_pointee(fp, state, 0))
+                    return true;
+            }
+            return false;
+        }
+        if (const auto* uop = dyn_cast<UnaryOperator>(expr)) {
+            if (uop->getOpcode() == UO_Deref || uop->isIncrementDecrementOp())
+                return expr_has_tainted_pointee_subtree(uop->getSubExpr(), state, depth + 1);
+        }
+        if (const auto* sub = dyn_cast<ArraySubscriptExpr>(expr))
+            return expr_has_tainted_pointee_subtree(sub->getBase(), state, depth + 1);
+        if (const auto* list = dyn_cast<InitListExpr>(expr)) {
+            const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+            const InitListExpr* target = sem ? sem : list;
+            for (const Expr* elem : target->inits())
+                if (elem && expr_has_tainted_pointee_subtree(elem, state, depth + 1)) return true;
+            return false;
+        }
+        if (const auto* paren = dyn_cast<CXXParenListInitExpr>(expr)) {
+            for (const Expr* elem : paren->getInitExprs())
+                if (elem && expr_has_tainted_pointee_subtree(elem, state, depth + 1)) return true;
+            return false;
+        }
+        if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
+            FieldPath path;
+            bool crossed_array = false;
+            if (member_path(mem, path, depth + 1, &crossed_array)) {
+                std::set<WriteTarget> resolved;
+                bool ref_unc = crossed_array;
+                if (resolve_ref_field_targets(path, state, resolved, ref_unc)) {
+                    for (const WriteTarget& t : resolved) {
+                        if (target_is_tainted(t, state)) return true;
+                        const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                        if ((fp.first || !fp.second.empty()) &&
+                            root_has_tainted_pointee(fp, state, 0))
+                            return true;
+                    }
+                }
+                return root_has_tainted_pointee(path, state, 0);
+            }
+            if (depth <= 8) {
+                std::vector<FieldPath> base_paths;
+                bool ref_unc = false;
+                if (resolve_indirect_member_paths(mem, state, base_paths, ref_unc, depth + 1)) {
+                    for (const FieldPath& fp : base_paths) {
+                        std::set<WriteTarget> resolved;
+                        bool local_unc = ref_unc;
+                        if (resolve_ref_field_targets(fp, state, resolved, local_unc)) {
+                            for (const WriteTarget& t : resolved) {
+                                if (target_is_tainted(t, state)) return true;
+                                const FieldPath rfp = t.is_field ? t.field : FieldPath{t.var, {}};
+                                if ((rfp.first || !rfp.second.empty()) &&
+                                    root_has_tainted_pointee(rfp, state, 0))
+                                    return true;
+                            }
+                        }
+                        if (root_has_tainted_pointee(fp, state, 0)) return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if (isa<CXXThisExpr>(expr)) return root_has_tainted_pointee({nullptr, {}}, state, 0);
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
+                if (var->getType()->isReferenceType()) {
+                    if (const Expr* ref_target = local_ref_target_expr(var, depth + 1)) {
+                        if (expr_has_tainted_pointee_subtree(ref_target, state, depth + 1))
+                            return true;
+                    } else if (auto it = state.ref_targets.find(var);
+                               it != state.ref_targets.end()) {
+                        for (const WriteTarget& t : it->second) {
+                            if (target_is_tainted(t, state)) return true;
+                            const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                            if ((fp.first || !fp.second.empty()) &&
+                                root_has_tainted_pointee(fp, state, 0))
+                                return true;
+                        }
+                    }
+                }
+                if (root_has_tainted_pointee({var, {}}, state, 0)) return true;
+                if (const auto* canonical = canonical_local_var(var); canonical && canonical != var)
+                    if (root_has_tainted_pointee({canonical, {}}, state, 0)) return true;
+            }
+        }
+        return false;
+    }
+
     bool expr_is_sensitive(const Expr* expr, const CryptoState& state, unsigned depth = 0) const {
         if (!expr || depth > 24) return false;
         // Preserve pointer-to-bool implicit conversion so `if (secret_ptr)` is allowed.
@@ -2373,15 +2542,24 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 if (const auto* method = dyn_cast<CXXMethodDecl>(callee);
                     method && method->getParent() && method->getParent()->isLambda()) {
                     if (lambda_returns_sensitive.count(method->getParent())) return true;
+                    if (auto lit = lambda_return_targets.find(method->getParent());
+                        lit != lambda_return_targets.end()) {
+                        for (const WriteTarget& t : lit->second.read_targets)
+                            if (target_is_tainted(t, state)) return true;
+                    }
                 }
             }
             if (is_sensitive_type(call->getType())) return true;
             if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
-                if (expr_is_sensitive(mcall->getImplicitObjectArgument(), state, depth + 1))
+                const Expr* obj = mcall->getImplicitObjectArgument();
+                if (expr_is_sensitive(obj, state, depth + 1) ||
+                    expr_has_tainted_pointee_subtree(obj, state, depth + 1))
                     return true;
             }
             for (const Expr* arg : call->arguments()) {
-                if (expr_is_sensitive(arg, state, depth + 1)) return true;
+                if (expr_is_sensitive(arg, state, depth + 1) ||
+                    expr_has_tainted_pointee_subtree(arg, state, depth + 1))
+                    return true;
             }
             return false;
         }
@@ -5477,6 +5655,41 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     if (expr_is_sensitive(rv, state)) lambda_returns_sensitive.insert(closure);
                     if (expr_has_tainted_pointer_offset(rv, state))
                         lambda_returns_tainted_offset.insert(closure);
+                    auto is_lambda_local = [&](const WriteTarget& wt) {
+                        const VarDecl* tv = wt.is_field ? wt.field.first : wt.var;
+                        return tv && tv->hasLocalStorage() && tv->getDeclContext() == current_fn;
+                    };
+                    const QualType raw_ret = method->getReturnType();
+                    if (raw_ret->isPointerType() && !raw_ret->isFunctionPointerType()) {
+                        std::set<WriteTarget> pt;
+                        collect_pointer_expr_targets(rv, state, pt);
+                        auto& dst = lambda_return_targets[closure];
+                        const bool is_const_ptee = raw_ret->getPointeeType().isConstQualified();
+                        for (const WriteTarget& wt : pt) {
+                            if (is_lambda_local(wt)) continue;
+                            dst.ptr_targets.insert(wt);
+                            if (!is_const_ptee) dst.mut_ptr_targets.insert(wt);
+                        }
+                    } else if (raw_ret->isReferenceType()) {
+                        llvm::SmallVector<WriteTarget, 4> wt_vec;
+                        collect_write_targets(rv, state, wt_vec);
+                        auto& dst = lambda_return_targets[closure];
+                        const bool is_const_ref = raw_ret.getNonReferenceType().isConstQualified();
+                        for (const WriteTarget& wt : wt_vec) {
+                            if (is_lambda_local(wt)) continue;
+                            dst.ref_targets.insert(wt);
+                            if (!is_const_ref) dst.mut_ref_targets.insert(wt);
+                        }
+                    } else if (const Expr* rvu = unwrap_value_wrappers(rv);
+                               rvu && !isa<CallExpr>(rvu)) {
+                        llvm::SmallVector<WriteTarget, 4> wt_vec;
+                        collect_write_targets(rvu, state, wt_vec);
+                        auto& dst = lambda_return_targets[closure];
+                        for (const WriteTarget& wt : wt_vec) {
+                            if (is_lambda_local(wt)) continue;
+                            dst.read_targets.insert(wt);
+                        }
+                    }
                 }
             }
             if (const VarDecl* returned = unwrap_returned_record_var(ret->getRetValue()))

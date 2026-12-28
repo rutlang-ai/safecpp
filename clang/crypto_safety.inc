@@ -2904,6 +2904,14 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (choose->isConditionDependent()) return false;
             return collect_pointer_expr_targets(choose->getChosenSubExpr(), state, out, depth + 1);
         }
+        if (const auto* literal = dyn_cast<CompoundLiteralExpr>(expr)) {
+            const Expr* init = literal->getInitializer();
+            if (const auto* list = dyn_cast_or_null<InitListExpr>(init)) {
+                if (list->getNumInits() != 1) return false;
+                init = list->getInit(0);
+            }
+            return collect_pointer_expr_targets(init, state, out, depth + 1);
+        }
         if (is_null_ptr_expr(expr)) return true;
         if (const auto* ae = dyn_cast<AtomicExpr>(expr);
             ae && expr->getType()->isPointerType()) {
@@ -8189,6 +8197,43 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 outputs.append(targets.begin(), targets.end());
                 if (output && output->getType()->isPointerType())
                     pointer_outputs.append(targets.begin(), targets.end());
+            }
+            std::set<WriteTarget> transferred;
+            bool transfer_unknown = false;
+            bool has_pointer_source = false;
+            for (unsigned i = 0; i < asm_stmt->getNumInputs(); ++i) {
+                const Expr* input = asm_stmt->getInputExpr(i);
+                if (!input || !input->getType()->isPointerType()) continue;
+                has_pointer_source = true;
+                if (!collect_pointer_expr_targets(input, state, transferred))
+                    transfer_unknown = true;
+            }
+            // Read/write outputs also contribute their pre-asm pointees. Gather
+            // every source before updating any destination so output/input
+            // aliases cannot make the transfer depend on operand order.
+            for (unsigned i = 0; i < asm_stmt->getNumOutputs(); ++i) {
+                const Expr* output = asm_stmt->getOutputExpr(i);
+                if (!output || !output->getType()->isPointerType() ||
+                    asm_stmt->getOutputConstraint(i).find('+') == std::string::npos)
+                    continue;
+                has_pointer_source = true;
+                if (!collect_pointer_expr_targets(output, state, transferred))
+                    transfer_unknown = true;
+            }
+            if (has_pointer_source) {
+                for (const WriteTarget& destination : pointer_outputs) {
+                    const FieldPath key = destination.is_field
+                                              ? destination.field
+                                              : FieldPath{destination.var, {}};
+                    if (!key.first && key.second.empty()) continue;
+                    for (WriteTarget target : transferred) {
+                        target.is_weak = true;
+                        target.via_indirection = true;
+                        state.ptr_targets[key].insert(std::move(target));
+                    }
+                    if (transfer_unknown || destination.is_weak || destination.via_indirection)
+                        state.ptr_unknown.insert(key);
+                }
             }
             if (has_memory_clobber) {
                 for (unsigned i = 0; i < asm_stmt->getNumInputs(); ++i) {

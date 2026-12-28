@@ -7347,6 +7347,68 @@ u8 good_rule_c_inline_asm_pointer_output_public(u32 index) {
     return *p;
 }
 
+void bad_rule_c_inline_asm_pointer_output_transfers_alias(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    u8* p = nullptr;
+    asm("" : "=r"(p) : "0"(&out));
+    *p = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void good_rule_c_inline_asm_pointer_output_transfers_public_alias(u8 input) {
+    u8 out = 0;
+    u8* p = nullptr;
+    asm("" : "=r"(p) : "0"(&out));
+    *p = input;
+    if (out) use_public(1);
+}
+
+void bad_rule_c_inline_asm_pointer_output_transfers_unmatched_alias(
+    u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    u8* p = nullptr;
+    asm("" : "=r"(p) : "r"(&out));
+    *p = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void bad_rule_c_inline_asm_read_write_output_transfers_alias(
+    u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    u8* p = nullptr;
+    u8* q = &out;
+    asm("" : "=r"(p), "+r"(q));
+    *p = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void bad_rule_d_inline_asm_weak_transfer_does_not_prove_erasure() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[8]{};
+    u8* p = nullptr;
+    asm("" : "=r"(p) : "r"(key));
+    fill_bytes(key, sizeof(key));
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+void bad_rule_c_compound_literal_pointer_alias(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    u8* p = (u8*){&out};
+    *p = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void good_rule_c_compound_literal_pointer_public(u8 input) {
+    u8 out = 0;
+    u8* p = (u8*){&out};
+    *p = input;
+    if (out) use_public(1);
+}
+
 u8 bad_rule_c_asm_public_input_preserves_prior_pointer_offset(
     u32 secret SAFECPP_SENSITIVE, bool choose_other) {
     u8 table[4]{};

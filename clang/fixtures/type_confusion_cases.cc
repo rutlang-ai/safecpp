@@ -4719,3 +4719,124 @@ int ok_cstyle_const_void_ptr_from_const_pp() {
     (void)vp;
     return u.a;
 }
+
+// Codex P2 regression 77: check union reads through glvalue comma and conditional expressions
+union SameTypePair {
+    int a;
+    int b;
+};
+
+float bad_glvalue_comma_union_read() {
+    RawPair u{.a = 1};
+    return ((void)0, u.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+float ok_glvalue_comma_union_write_then_read() {
+    RawPair u{.a = 1};
+    return (u.b = 2.0f, u.b);
+}
+
+float bad_glvalue_cond_both_inactive(bool cond) {
+    RawPair u{.a = 1};
+    return cond ? u.b : u.b;  // expected-warning 2 {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_glvalue_cond_one_arm_inactive(bool cond) {
+    SameTypePair u{.a = 1};
+    return cond ? u.a : u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int ok_glvalue_cond_branch_local_activation(bool cond) {
+    SameTypePair u{};
+    return cond ? (u.a = 1, u.a) : (u.b = 2, u.b);
+}
+
+struct GlvalueUnionWrap {
+    RawPair u;
+};
+union GlvalueOuterUnion {
+    GlvalueUnionWrap w;
+    int n;
+};
+
+GlvalueUnionWrap bad_glvalue_comma_union_copy_ctor() {
+    GlvalueOuterUnion o{.n = 1};
+    return ((void)0, o.w);  // expected-warning {{[type] union type confusion: reading inactive member 'w' (active member is 'n')}}
+}
+
+// Codex P2 regression 78: join conditional effects in namespace-scope initializers
+extern bool g_init_choose;
+RawPair g_init_cond_u;
+float g_bad_ns_init_cond =
+    (g_init_choose ? (g_init_cond_u.a = 1, 0) : (g_init_cond_u.b = 2.0f, 0),
+     g_init_cond_u.b + 0.0f);  // expected-warning {{[type] unproven active union member 'b' on read}}
+float g_bad_ns_init_short_circuit =
+    ((void)(g_init_choose && (g_init_cond_u.b = 2.0f, true)),
+     g_init_cond_u.b + 0.0f);  // expected-warning {{[type] unproven active union member 'b' on read}}
+float g_ok_ns_init_const_true =
+    ((void)(true ? (g_init_cond_u.b = 2.0f, 0) : (g_init_cond_u.a = 1, 0)),
+     g_init_cond_u.b + 0.0f);
+
+// Codex P2 regression 79: recognize layout-compatible union types in CIS checks
+union CisUnion1 {
+    int x;
+    float y;
+};
+union CisUnion2 {
+    float y;
+    int x;
+};
+union CisUnionDiffType {
+    int x;
+    double z;
+};
+union CisUnionDiffCount {
+    int x;
+};
+struct CisWrap1 {
+    CisUnion1 v;
+};
+struct CisWrap2 {
+    CisUnion2 v;
+};
+struct CisWrapDiffType {
+    CisUnionDiffType v;
+};
+struct CisWrapDiffCount {
+    CisUnionDiffCount v;
+};
+union CisUnionOuterOk {
+    CisWrap1 a;
+    CisWrap2 b;
+};
+union CisUnionOuterDiffType {
+    CisWrap1 a;
+    CisWrapDiffType b;
+};
+union CisUnionOuterDiffCount {
+    CisWrap1 a;
+    CisWrapDiffCount b;
+};
+
+CisUnion2 ok_cis_layout_compatible_union_copy() {
+    CisUnionOuterOk o{.a = {{.x = 1}}};
+    CisUnion2 copy = o.b.v;
+    return copy;
+}
+
+float bad_cis_layout_compatible_union_inactive_inner_read() {
+    CisUnionOuterOk o{.a = {{.x = 1}}};
+    return o.b.v.y;  // expected-warning {{[type] read from uninitialized union member 'y'}}
+}
+
+CisUnionDiffType bad_cis_incompatible_union_type_copy() {
+    CisUnionOuterDiffType o{.a = {{.x = 1}}};
+    CisUnionDiffType copy = o.b.v;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return copy;
+}
+
+CisUnionDiffCount bad_cis_incompatible_union_count_copy() {
+    CisUnionOuterDiffCount o{.a = {{.x = 1}}};
+    CisUnionDiffCount copy = o.b.v;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return copy;
+}

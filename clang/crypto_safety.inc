@@ -1116,7 +1116,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                         invalidate_mutating_args(call, callee, 0, st);
                         return;
                     }
-                    invalidate_expr(obj, st);
+                    if (type_has_mutable_indirection(obj->getType()))
+                        st.invalidate_all();
+                    else
+                        invalidate_expr(obj, st);
                     invalidate_mutating_args(call, callee, 0, st);
                     return;
                 }

@@ -5556,6 +5556,20 @@ struct SAFECPP_SENSITIVE KeyDtorConstCmpOpReadOnly {
     }
 };
 
+struct DtorExplicitCallOpWriter {
+    u8* p;
+    void operator()() const noexcept { p[0] = 1; }
+};
+
+struct SAFECPP_SENSITIVE KeyDtorExplicitCallOpRestore {
+    u8 bytes[16]{};
+    ~KeyDtorExplicitCallOpRestore() {
+        DtorExplicitCallOpWriter w{bytes};
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        w.operator()();
+    }
+};
+
 void bad_rule_d_dtor_const_cmp_op_and_method() {
     // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
     KeyDtorConstCmpOpRestore k1{};
@@ -5564,6 +5578,10 @@ void bad_rule_d_dtor_const_cmp_op_and_method() {
     // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
     KeyDtorConstMethodRestore k2{};
     fill_bytes(k2.bytes, sizeof(k2.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    KeyDtorExplicitCallOpRestore k3{};
+    fill_bytes(k3.bytes, sizeof(k3.bytes));
 }
 
 void good_rule_d_dtor_const_cmp_op_readonly() {

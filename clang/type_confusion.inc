@@ -2349,10 +2349,31 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             return !suppress_nested && s && s != root_stmt && cfg_stmts.count(s) != 0;
         }
 
+        static const Expr* unwrap_std_move_forward(const Expr* e) {
+            for (unsigned depth = 0; e && depth < 8; ++depth) {
+                e = strip_trivial(e);
+                if (const auto* call = dyn_cast_or_null<CallExpr>(e)) {
+                    const FunctionDecl* callee = call->getDirectCallee();
+                    if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                        (callee->getName() == "move" || callee->getName() == "forward") &&
+                        call->getNumArgs() == 1) {
+                        e = call->getArg(0);
+                        continue;
+                    }
+                }
+                break;
+            }
+            return e;
+        }
+
         void invalidate_escaped_expr(const Expr* e) {
+            e = unwrap_std_move_forward(e);
             PathKey key;
             if (extract_path_key(e, key)) {
-                if (key.root != nullptr) state.escaped_roots.insert(key.root);
+                if (key.root != nullptr) {
+                    state.escaped_roots.insert(key.root);
+                    if (key.fields.empty()) state.invalidate_var_aliases(key.root);
+                }
                 state.invalidate_union_prefix(key);
                 state.invalidate_guards_prefix(key);
             }
@@ -2617,7 +2638,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             const bool has_k = extract_path_key(lhs, k);
             const bool is_ptr_update = lhs && lhs->getType()->isPointerType();
             if (has_k) {
-                if (is_ptr_update && k.fields.empty() && k.root) {
+                if (k.fields.empty() && k.root) {
                     state.invalidate_var_aliases(k.root);
                 }
                 state.invalidate_guards_prefix(k);
@@ -3183,6 +3204,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     param_offset = 1;
                 }
             }
+            const bool is_pure_std_cast =
+                callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                (callee->getName() == "bit_cast" || callee->getName() == "move" ||
+                 callee->getName() == "forward");
             llvm::SmallVector<const Expr*, 4> to_escape;
             bool any_non_const_escape = false;
             // Pass 1: validate all arguments against pre-call state before any invalidation.
@@ -3214,7 +3239,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         self.check_union_access(arg, state, is_const, "read",
                                                 arg->getSourceRange());
                     }
-                    if (!is_const || type_exposes_mutable_union(ptype)) {
+                    if (!is_pure_std_cast && (!is_const || type_exposes_mutable_union(ptype))) {
                         to_escape.push_back(arg);
                         any_non_const_escape = true;
                     }
@@ -3256,10 +3281,6 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     any_non_const_escape = true;
                 }
             }
-            const bool is_pure_std_cast =
-                callee && callee->isInStdNamespace() && callee->getIdentifier() &&
-                (callee->getName() == "bit_cast" || callee->getName() == "move" ||
-                 callee->getName() == "forward");
             if (any_non_const_escape || !is_pure_std_cast) {
                 state.invalidate_all_deref_unions();
                 state.invalidate_all_deref_guards();

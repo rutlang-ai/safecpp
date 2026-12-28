@@ -6,6 +6,26 @@ namespace std {
 enum class byte : unsigned char {};
 template <class To, class From>
 To bit_cast(const From&);
+template <class T>
+struct _tc_rm_ref {
+    using type = T;
+};
+template <class T>
+struct _tc_rm_ref<T&> {
+    using type = T;
+};
+template <class T>
+struct _tc_rm_ref<T&&> {
+    using type = T;
+};
+template <class T>
+typename _tc_rm_ref<T>::type&& move(T&& t) noexcept {
+    return static_cast<typename _tc_rm_ref<T>::type&&>(t);
+}
+template <class T>
+T&& forward(typename _tc_rm_ref<T>::type& t) noexcept {
+    return static_cast<T&&>(t);
+}
 }
 
 using size_t = __SIZE_TYPE__;
@@ -3476,4 +3496,88 @@ int ok_nested_union_defaulted_ctor_nsdmi() {
 int ok_nested_union_defaulted_ctor_value_init_nsdmi() {
     DefaultedNsdmiS s{};
     return s.u.a;
+}
+
+// Codex P2 regression 56: invalidate tag aliases on non-pointer scalar updates
+namespace tag_alias_ns {
+enum Kind { Other = 0, Derived = 1 };
+struct Base {
+    SAFECPP_TYPE_TAG int tag;
+    virtual ~Base() = default;
+};
+}  // namespace tag_alias_ns
+namespace tag_alias_sub {
+struct Derived : tag_alias_ns::Base {
+    int value = 0;
+};
+}  // namespace tag_alias_sub
+
+int bad_tag_alias_inc_invalidates_guard(tag_alias_ns::Base* p) {
+    auto k = p->tag;
+    ++k;
+    if (k == tag_alias_ns::Derived) {
+        return static_cast<tag_alias_sub::Derived*>(p)->value;  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via static_cast without verified type-tag guard}}
+    }
+    return 0;
+}
+
+int bad_tag_alias_compound_assign_invalidates_guard(tag_alias_ns::Base* p) {
+    auto k = p->tag;
+    k += 1;
+    if (k == tag_alias_ns::Derived) {
+        return static_cast<tag_alias_sub::Derived*>(p)->value;  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via static_cast without verified type-tag guard}}
+    }
+    return 0;
+}
+
+int bad_tag_alias_ref_escape_invalidates_guard(tag_alias_ns::Base* p) {
+    auto k = p->tag;
+    int& rk = k;
+    ++rk;
+    if (k == tag_alias_ns::Derived) {
+        return static_cast<tag_alias_sub::Derived*>(p)->value;  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via static_cast without verified type-tag guard}}
+    }
+    return 0;
+}
+
+int ok_tag_alias_unmodified_guard(tag_alias_ns::Base* p) {
+    auto k = p->tag;
+    if (k == tag_alias_ns::Derived) {
+        return static_cast<tag_alias_sub::Derived*>(p)->value;
+    }
+    return 0;
+}
+
+// Codex P2 regression 57: exempt pure std::move/std::forward before argument escapes
+void mutate_rref_union(RawPair&&);
+
+int ok_std_move_does_not_escape() {
+    RawPair u{.a = 1};
+    (void)std::move(u);
+    return u.a;
+}
+
+int ok_std_forward_does_not_escape() {
+    RawPair u{.a = 1};
+    (void)std::forward<RawPair>(u);
+    return u.a;
+}
+
+float bad_std_move_preserves_inactive_check() {
+    RawPair u{.a = 1};
+    (void)std::move(u);
+    return u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_std_move_passed_to_mutator_escapes() {
+    RawPair u{.a = 1};
+    mutate_rref_union(std::move(u));
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_std_move_bound_to_rref_escapes() {
+    RawPair u{.a = 1};
+    RawPair&& r = std::move(u);
+    r.b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }

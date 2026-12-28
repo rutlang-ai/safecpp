@@ -5144,7 +5144,7 @@ int bad_glvalue_cond_union_base_assign(bool cond) {
 int bad_glvalue_comma_union_base_assign() {
     RawPair u{.a = 1};
     ((void)0, u).b = 2.0f;
-    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+    return u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
 }
 
 int bad_glvalue_comma_union_object_assign() {
@@ -7093,8 +7093,8 @@ M* bad_after_nua_empty(WithNuaEmpty* p) {
     return static_cast<M*>(static_cast<void*>(p));  // expected-warning {{[type] type confusion: cast from 'WithNuaEmpty*' to 'M*' through void*}}
 }
 
-Empty* bad_empty_base_with_member(WithEmptyBase* p) {
-    return static_cast<Empty*>(static_cast<void*>(p));  // expected-warning {{[type] type confusion: cast from 'WithEmptyBase*' to 'Empty*' through void*}}
+Empty* ok_empty_base_with_member(WithEmptyBase* p) {
+    return static_cast<Empty*>(static_cast<void*>(p));
 }
 
 // Sol Round 53 fixup: preserve const/volatile qualifiers on outer pointer and first members.
@@ -7347,6 +7347,47 @@ const float& ok_conditional_reference_return_branch_sensitive(bool c) {
              : (g_conditional_ref_return_union.b = 2.0f);
 }
 }  // namespace pic_void_rt
+
+// Review regressions: explicit union temporaries, comma/conditional destruction,
+// and zero-offset bases in a data-bearing standard-layout derived class.
+namespace review22_regressions {
+union TempUnion { int a; float b; };
+constexpr int initialized_temporary_read() { return TempUnion{.a = 42}.a; }
+static_assert(initialized_temporary_read() == 42);
+
+int inactive_initialized_temporary_read() {
+    return TempUnion{.a = 42}.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+struct A { int x; };
+union V { A a; A other; };
+int comma_destroyed_alternative_is_dead() {
+    V v{.a = {1}};
+    ((void)0, v.a).~A();
+    return v.a.x;  // expected-warning {{[type] read from uninitialized union member 'a'}}
+}
+int conditional_destroy_may_end_lifetime(bool cond) {
+    V left{.a = {1}};
+    V right{.a = {2}};
+    (cond ? left.a : right.a).~A();
+    return left.a.x;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+struct NontrivialA { int x; ~NontrivialA() {} };
+union GlobalV { NontrivialA a; NontrivialA other; ~GlobalV() {} };
+static GlobalV global_a{.a = {1}};
+static GlobalV global_b{.a = {2}};
+int conditional_nontrivial_global_destroy(bool cond) {
+    (cond ? global_a.a : global_b.a).~NontrivialA();  // expected-warning 2 {{[type] unproven active union member 'a' on destroy}}
+    return global_a.a.x;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+struct EmptyBase {};
+struct DataDerived : EmptyBase { int n; };
+EmptyBase* interconvertible_empty_base(DataDerived* p) {
+    return static_cast<EmptyBase*>(static_cast<void*>(p));
+}
+}  // namespace review22_regressions
 
 void global_new_effect() {
     pic_void_rt::g_global_new_effect_union.b = 2.0f;

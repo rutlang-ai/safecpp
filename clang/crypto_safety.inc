@@ -2138,10 +2138,17 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 }
             }
         } else if (const auto* sub = dyn_cast<ArraySubscriptExpr>(stmt)) {
+            const auto* base_ref =
+                dyn_cast<DeclRefExpr>(sub->getBase()->IgnoreParenImpCasts());
+            const bool is_ptr_array_elem_read =
+                base_ref && isa<VarDecl>(base_ref->getDecl()) &&
+                cast<VarDecl>(base_ref->getDecl())->getType()->isArrayType() &&
+                sub->getType()->isPointerType();
             if (expr_is_sensitive(sub->getIdx(), state)) {
                 report(sub->getIdx()->getSourceRange(),
                        "secret-dependent array subscript (cache-timing side-channel)");
-            } else if (expr_has_tainted_pointer_offset(sub->getBase(), state)) {
+            } else if (!is_ptr_array_elem_read &&
+                       expr_has_tainted_pointer_offset(sub->getBase(), state)) {
                 report(sub->getSourceRange(),
                        "secret-dependent pointer offset dereference "
                        "(cache-timing side-channel)");
@@ -3144,6 +3151,28 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
         }
 
+        // Non-const overloaded member operators (e.g. `key += secret`, `h += other`).
+        if (const auto* oce = dyn_cast<CXXOperatorCallExpr>(call); oce && oce->getNumArgs() >= 1) {
+            if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
+                method && !method->isStatic() && !method->isConst() && method->getParent() &&
+                !method->getParent()->isLambda()) {
+                llvm::SmallVector<WriteTarget, 4> targets;
+                collect_write_targets(oce->getArg(0), state, targets);
+                dirty_write_targets(targets, state);
+                weaken_ptr_targets_for_write_targets(targets, state);
+                if (!has_annot(method, "safecpp.redacted") && !is_ct_verdict_callee(method)) {
+                    bool any_rhs_sens = false;
+                    for (unsigned i = 1; i < oce->getNumArgs(); ++i) {
+                        if (expr_is_sensitive(oce->getArg(i), state)) {
+                            any_rhs_sens = true;
+                            break;
+                        }
+                    }
+                    if (any_rhs_sens) taint_write_targets(targets, state);
+                }
+            }
+        }
+
         // Propagate byte copies (memcpy / memmove / strncpy / bcopy).
         ByteWriteOp byte_op;
         if (match_byte_write_op(call, byte_op) && byte_op.dst) {
@@ -3503,6 +3532,55 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                                                                /*strong=*/true);
                             apply_record_ptr_field_targets(init, {var, {}}, src_state, state,
                                                            /*strong=*/true);
+                        } else if (var->getType()->isArrayType() &&
+                                   context.getBaseElementType(var->getType())->isPointerType()) {
+                            state.erase_all_ptr_targets_for(var);
+                            state.erase_all_tainted_offset_fields_for(var);
+                            const Expr* unwrapped = unwrap_value_wrappers(init);
+                            if (const auto* list = dyn_cast_or_null<InitListExpr>(unwrapped)) {
+                                const InitListExpr* sem =
+                                    list->isSemanticForm() ? list : list->getSemanticForm();
+                                const InitListExpr* target = sem ? sem : list;
+                                std::set<WriteTarget> merged;
+                                bool all_ok = target->getNumInits() > 0;
+                                bool any_tainted_offset = false;
+                                bool multi = target->getNumInits() > 1 ||
+                                             target->getArrayFiller() != nullptr;
+                                if (const auto* cat =
+                                        context.getAsConstantArrayType(var->getType());
+                                    cat && cat->getSize().getLimitedValue() > 1) {
+                                    multi = true;
+                                }
+                                auto absorb_elem = [&](const Expr* elem) {
+                                    if (!elem) {
+                                        all_ok = false;
+                                        return;
+                                    }
+                                    std::set<WriteTarget> elem_targets;
+                                    if (!collect_pointer_expr_targets(elem, state, elem_targets) ||
+                                        elem_targets.empty()) {
+                                        all_ok = false;
+                                    }
+                                    merged.insert(elem_targets.begin(), elem_targets.end());
+                                    if (expr_has_tainted_pointer_offset(elem, state))
+                                        any_tainted_offset = true;
+                                };
+                                for (const Expr* elem : target->inits()) absorb_elem(elem);
+                                if (const Expr* filler = target->getArrayFiller()) {
+                                    absorb_elem(filler);
+                                }
+                                if (multi || !all_ok) {
+                                    std::set<WriteTarget> weakened;
+                                    for (WriteTarget wt : merged) {
+                                        wt.is_weak = true;
+                                        wt.via_indirection = true;
+                                        weakened.insert(std::move(wt));
+                                    }
+                                    merged = std::move(weakened);
+                                }
+                                state.set_ptr_targets({var, {}}, merged, all_ok && !multi);
+                                if (any_tainted_offset) state.tainted_offset_vars.insert(var);
+                            }
                         } else {
                             state.erase_all_ptr_targets_for(var);
                             state.erase_all_tainted_offset_fields_for(var);

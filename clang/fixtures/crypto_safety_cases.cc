@@ -2074,4 +2074,86 @@ struct ThisPtrOffsetBox {
 #endif
 };
 
+// Codex round 17 (PRRT_kwDOWaTJHM7JbIOL): apply receiver mutation effects to member operators.
+struct SAFECPP_SENSITIVE RawKeyWithOp {
+    u8 bytes[32]{};
+    RawKeyWithOp& operator+=(u8 v) {
+        bytes[0] ^= v;
+        return *this;
+    }
+    u8 operator+(u8 v) const { return static_cast<u8>(bytes[0] + v); }
+};
+
+struct MutPtrHolderWithOp {
+    u8* p;
+    MutPtrHolderWithOp& operator+=(u8* other) {
+        p = other;
+        return *this;
+    }
+};
+
+struct UnannotatedOpBox {
+    u8 v = 0;
+    UnannotatedOpBox& operator+=(u8 x) {
+        v = x;
+        return *this;
+    }
+};
+
+void bad_rule_d_member_op_plus_eq_dirties_key() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    RawKeyWithOp key{};
+    key += 1;
+}
+
+void bad_rule_d_member_op_redirects_holder_ptr(u8* other) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    MutPtrHolderWithOp h{key};
+    h += other;
+    safecpp::secure_zero(h.p, sizeof(key));
+}
+
+void bad_rule_c_member_op_taints_receiver(u8 secret SAFECPP_SENSITIVE) {
+    UnannotatedOpBox b{};
+    b += secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (b.v) use_public(1);
+}
+
+void good_rule_d_const_member_op_does_not_dirty() {
+    RawKeyWithOp key{};
+    (void)(key + 1);
+}
+
+// Codex round 17 (PRRT_kwDOWaTJHM7JbIOO): preserve pointee aliases in pointer-array initializers.
+void bad_rule_d_ptr_array_init_fill() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8* ptrs[] = {key};
+    fill_bytes(ptrs[0], sizeof(key));
+}
+
+void bad_rule_d_ptr_array_multi_elem_no_false_wipe(u8* other) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* ptrs[] = {key, other};
+    safecpp::secure_zero(ptrs[0], sizeof(key));
+}
+
+u8 bad_rule_c_ptr_array_tainted_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* ptrs[] = {table + secret};
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *ptrs[0];
+}
+
+void good_rule_d_ptr_array_fill_and_wipe_direct() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8* ptrs[] = {key};
+    fill_bytes(ptrs[0], sizeof(key));
+    safecpp::secure_zero(key, sizeof(key));
+}
+
 }  // namespace crypto_cases

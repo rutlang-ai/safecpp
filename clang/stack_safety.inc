@@ -3271,6 +3271,32 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return RecursiveASTVisitor<CallCollector>::TraverseIfStmt(ifs);
         }
 
+        bool traverse_range_for_decl_stmt(Stmt* st) {
+            if (!st) return true;
+            if (auto* ds = dyn_cast<DeclStmt>(st)) {
+                for (Decl* d : ds->decls()) {
+                    if (auto* var = dyn_cast<VarDecl>(d)) {
+                        if (var->getInit() && !TraverseStmt(var->getInit())) return false;
+                    }
+                }
+                return true;
+            }
+            return TraverseStmt(st);
+        }
+
+        bool TraverseCXXForRangeStmt(CXXForRangeStmt* s) {
+            if (!s) return true;
+            if (s->getInit() && !TraverseStmt(s->getInit())) return false;
+            if (!traverse_range_for_decl_stmt(s->getRangeStmt())) return false;
+            if (!traverse_range_for_decl_stmt(s->getBeginStmt())) return false;
+            if (!traverse_range_for_decl_stmt(s->getEndStmt())) return false;
+            if (s->getCond() && !TraverseStmt(s->getCond())) return false;
+            if (s->getInc() && !TraverseStmt(s->getInc())) return false;
+            if (s->getLoopVarStmt() && !TraverseStmt(s->getLoopVarStmt())) return false;
+            if (s->getBody() && !TraverseStmt(s->getBody())) return false;
+            return true;
+        }
+
         bool TraverseCXXDefaultArgExpr(CXXDefaultArgExpr* dae) {
             if (!dae || !dae->getExpr()) return true;
             const ParmVarDecl* param = dae->getParam();

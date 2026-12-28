@@ -529,6 +529,46 @@ int bad_tri_c(int x) {
     return bad_tri_a(x);  // expected-warning {{mutually recursive call to 'bad_tri_a' participates in an unbounded cycle with 'bad_tri_c'}}
 }
 
+// Range-for calls are implicit in the AST and still participate in call cycles.
+int bad_range_for_rec();
+struct RangeForRec {
+    int* begin() {
+        bad_range_for_rec();  // expected-warning {{mutually recursive call to 'bad_range_for_rec' participates in an unbounded cycle with 'begin'}}
+        return nullptr;
+    }
+    int* end() { return nullptr; }
+};
+int bad_range_for_rec() {
+    RangeForRec range;
+    for (int value : range) return value;  // expected-warning {{mutually recursive call to 'begin' participates in an unbounded cycle with 'bad_range_for_rec'}}
+    return 0;
+}
+
+// Calls in the C++20 range-for init-statement are part of the same graph.
+int bad_range_for_init_rec();
+int range_for_init_helper() {
+    return bad_range_for_init_rec();  // expected-warning {{mutually recursive call to 'bad_range_for_init_rec' participates in an unbounded cycle with 'range_for_init_helper'}}
+}
+struct RangeForInitRec {
+    int* begin() { return nullptr; }
+    int* end() { return nullptr; }
+};
+int bad_range_for_init_rec() {
+    RangeForInitRec range;
+    for (range_for_init_helper(); int value : range) return value;  // expected-warning {{mutually recursive call to 'range_for_init_helper' participates in an unbounded cycle with 'bad_range_for_init_rec'}}
+    return 0;
+}
+
+int bad_range_for_range_init_rec();
+RangeForInitRec range_for_initializer() {
+    bad_range_for_range_init_rec();  // expected-warning {{mutually recursive call to 'bad_range_for_range_init_rec' participates in an unbounded cycle with 'range_for_initializer'}}
+    return {};
+}
+int bad_range_for_range_init_rec() {
+    for (int value : range_for_initializer()) return value;  // expected-warning {{mutually recursive call to 'range_for_initializer' participates in an unbounded cycle with 'bad_range_for_range_init_rec'}}
+    return 0;
+}
+
 // === Rule C4: Members, overloads, lambdas, templates, annotations, unevaluated ===
 
 struct TreeNode {

@@ -1624,6 +1624,16 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 typeid_expr && !typeid_expr->isTypeOperand() &&
                 !typeid_expr->isPotentiallyEvaluated())
                 return;
+            if (const auto* choose = dyn_cast<ChooseExpr>(s)) {
+                if (!choose->isConditionDependent())
+                    self(choose->getChosenSubExpr(), st, depth + 1, self);
+                return;
+            }
+            if (const auto* generic = dyn_cast<GenericSelectionExpr>(s)) {
+                if (!generic->isResultDependent())
+                    self(generic->getResultExpr(), st, depth + 1, self);
+                return;
+            }
             if (const auto* ds = dyn_cast<DeclStmt>(s)) {
                 for (const Decl* d : ds->decls()) {
                     if (const auto* vd = dyn_cast<VarDecl>(d); vd && vd->hasInit())
@@ -6143,6 +6153,43 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     std::set<const VarDecl*> compute_lambda_unconditional_wipes(
         const FunctionDecl* fn, const std::set<const VarDecl*>& candidates) const {
         if (!fn || !fn->getBody() || candidates.empty()) return {};
+        llvm::DenseSet<const Stmt*> unevaluated_stmts;
+        struct UnevaluatedProofStmtCollector
+            : RecursiveASTVisitor<UnevaluatedProofStmtCollector> {
+            llvm::DenseSet<const Stmt*>& out;
+            bool skipped = false;
+            explicit UnevaluatedProofStmtCollector(llvm::DenseSet<const Stmt*>& out) : out(out) {}
+
+            bool TraverseStmt(Stmt* stmt) {
+                if (!stmt) return true;
+                if (skipped || isa<UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt) ||
+                    (isa<CXXTypeidExpr>(stmt) &&
+                     !cast<CXXTypeidExpr>(stmt)->isPotentiallyEvaluated())) {
+                    out.insert(stmt);
+                    llvm::SaveAndRestore<bool> guard(skipped, true);
+                    return RecursiveASTVisitor<UnevaluatedProofStmtCollector>::TraverseStmt(stmt);
+                }
+                const Expr* selected = nullptr;
+                if (const auto* choose = dyn_cast<ChooseExpr>(stmt)) {
+                    if (choose->isConditionDependent()) return true;
+                    selected = choose->getChosenSubExpr();
+                } else if (const auto* generic = dyn_cast<GenericSelectionExpr>(stmt)) {
+                    if (generic->isResultDependent()) return true;
+                    selected = generic->getResultExpr();
+                }
+                if (selected) {
+                    for (Stmt* child : stmt->children()) {
+                        if (!child) continue;
+                        llvm::SaveAndRestore<bool> guard(skipped, child != selected);
+                        if (!TraverseStmt(child)) return false;
+                    }
+                    return true;
+                }
+                return RecursiveASTVisitor<UnevaluatedProofStmtCollector>::TraverseStmt(stmt);
+            }
+        };
+        UnevaluatedProofStmtCollector(unevaluated_stmts).TraverseStmt(
+            const_cast<Stmt*>(fn->getBody()));
         CFG::BuildOptions opts;
         opts.AddImplicitDtors = true;
         opts.AddTemporaryDtors = true;
@@ -6320,12 +6367,26 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
         auto transfer = [&](const Stmt* s, std::set<const VarDecl*>& st, unsigned depth,
                             auto&& self) -> void {
-            if (!s) return;
+            if (!s || unevaluated_stmts.count(s) != 0) return;
             if (depth > 24) {
                 st.clear();
                 return;
             }
             if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(s)) return;
+            if (const auto* typeid_expr = dyn_cast<CXXTypeidExpr>(s);
+                typeid_expr && !typeid_expr->isTypeOperand() &&
+                !typeid_expr->isPotentiallyEvaluated())
+                return;
+            if (const auto* choose = dyn_cast<ChooseExpr>(s)) {
+                if (!choose->isConditionDependent())
+                    self(choose->getChosenSubExpr(), st, depth + 1, self);
+                return;
+            }
+            if (const auto* generic = dyn_cast<GenericSelectionExpr>(s)) {
+                if (!generic->isResultDependent())
+                    self(generic->getResultExpr(), st, depth + 1, self);
+                return;
+            }
             if (isa<AtomicExpr>(s)) {
                 st.clear();
                 return;

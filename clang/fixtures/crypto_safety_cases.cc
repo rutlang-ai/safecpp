@@ -7570,8 +7570,42 @@ void bad_rule_d_member_asm_memory_input_invalidates_wipe_summary() {
 
 void good_rule_d_lambda_wipe_summary_without_asm_write() {
     SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
     auto wipe = [&] { safecpp::secure_zero(key, sizeof(key)); };
     wipe();
+}
+
+void bad_rule_d_lambda_typeid_operand_does_not_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    auto inspect = [&key] {
+        const auto& info = typeid((safecpp::secure_zero(key, sizeof(key)), 0));
+        (void)info;
+    };
+    inspect();
+}
+
+void bad_rule_d_lambda_unselected_choose_operand_does_not_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    auto inspect = [&key] {
+        (void)__builtin_choose_expr(1, 0u,
+                                    (safecpp::secure_zero(key, sizeof(key)), 0u));
+    };
+    inspect();
+}
+
+void bad_rule_d_lambda_unselected_generic_operand_does_not_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    auto inspect = [&key] {
+        (void)_Generic(0, int: 0u,
+                       default: (safecpp::secure_zero(key, sizeof(key)), 0u));
+    };
+    inspect();
 }
 
 void good_rule_d_lambda_scalar_memory_barrier_preserves_wipe_summary() {

@@ -2513,27 +2513,30 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             const UnionAccessChain chain = extract_union_chain(target);
             if (!has_target_key || state.is_aliased_key(target_key)) {
                 llvm::SmallVector<std::pair<PathKey, UnionState>, 4> preserved_enclosing;
-                for (size_t i = 0; i + 1 < chain.steps.size(); ++i) {
-                    const AccessStep& st = chain.steps[i];
-                    if (!st.field || !st.field->getParent() || !st.field->getParent()->isUnion()) {
-                        continue;
-                    }
-                    PathKey ukey;
-                    ukey.root = chain.is_this_root ? nullptr : chain.root;
-                    bool key_ok = true;
-                    for (size_t j = 0; j < i; ++j) {
-                        if (chain.steps[j].is_array_elem) {
-                            key_ok = false;
-                            break;
+                if (chain.has_root) {
+                    for (size_t i = 0; i + 1 < chain.steps.size(); ++i) {
+                        const AccessStep& st = chain.steps[i];
+                        if (!st.field || !st.field->getParent() ||
+                            !st.field->getParent()->isUnion()) {
+                            continue;
                         }
-                        ukey.fields.push_back(chain.steps[j].is_deref ? nullptr
-                                                                      : chain.steps[j].field);
-                    }
-                    if (!key_ok) break;
-                    const UnionState pre_st = state.lookup_union(ukey, ukey.is_local_object());
-                    if (pre_st.kind == UnionState::Kind::Active &&
-                        pre_st.active_field == st.field->getCanonicalDecl()) {
-                        preserved_enclosing.push_back({ukey, pre_st});
+                        PathKey ukey;
+                        ukey.root = chain.is_this_root ? nullptr : chain.root;
+                        bool key_ok = true;
+                        for (size_t j = 0; j < i; ++j) {
+                            if (chain.steps[j].is_array_elem) {
+                                key_ok = false;
+                                break;
+                            }
+                            ukey.fields.push_back(chain.steps[j].is_deref ? nullptr
+                                                                          : chain.steps[j].field);
+                        }
+                        if (!key_ok) break;
+                        const UnionState pre_st = state.lookup_union(ukey, ukey.is_local_object());
+                        if (pre_st.kind == UnionState::Kind::Active &&
+                            pre_st.active_field == st.field->getCanonicalDecl()) {
+                            preserved_enclosing.push_back({ukey, pre_st});
+                        }
                     }
                 }
                 state.invalidate_all_deref_unions();
@@ -2650,6 +2653,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         !md || (!md->isUserProvided() &&
                                 (md->isCopyAssignmentOperator() || md->isMoveAssignmentOperator()));
                     if (is_implicit_copy_or_move_assign) {
+                        if (diagnose && !suppress_nested) {
+                            const bool is_const_read =
+                                !md || md->getNumParams() == 0 ||
+                                is_const_ref_param(md->getParamDecl(0)->getType());
+                            self.check_union_access(oce->getArg(1), state, is_const_read, "read",
+                                                    oce->getArg(1)->getSourceRange());
+                        }
                         handle_assignment(oce->getArg(0), oce->getArg(1), oce->getSourceRange());
                         return true;
                     }
@@ -2690,6 +2700,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 const Expr* arg = call->getArg(i);
                 if (i == 0 && param_offset == 1) {
                     const auto* md = cast<CXXMethodDecl>(callee);
+                    if (diagnose && !suppress_nested) {
+                        self.check_union_access(arg, state, /*allow_cis=*/false, "read",
+                                                arg->getSourceRange());
+                    }
                     if (!md->isConst()) {
                         invalidate_escaped_expr(arg);
                         any_non_const_escape = true;

@@ -1830,6 +1830,89 @@ float ok_placement_new_nested_preserves_enclosing_read_new() {
     return p->s.u.b.v;
 }
 
+// Codex P2 regression 27: check source member before implicit copy/move assignment
+struct CopyBox {
+    int x;
+};
+union CopyBoxUnion {
+    CopyBox s;
+    int n;
+};
+
+void bad_copy_assign_from_inactive_union_member() {
+    CopyBoxUnion src{.n = 42};
+    CopyBoxUnion dst{.s = {0}};
+    dst.s = src.s;  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'n')}}
+}
+
+void bad_move_assign_from_inactive_union_member() {
+    CopyBoxUnion src{.n = 42};
+    CopyBoxUnion dst{.s = {0}};
+    dst.s = static_cast<CopyBox&&>(src.s);  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'n')}}
+}
+
+int bad_copy_ctor_from_inactive_union_member() {
+    CopyBoxUnion src{.n = 42};
+    CopyBox copy = src.s;  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'n')}}
+    return copy.x;
+}
+
+int ok_copy_assign_from_active_union_member() {
+    CopyBoxUnion src{.s = {7}};
+    CopyBoxUnion dst{.s = {0}};
+    dst.s = src.s;
+    return dst.s.x;
+}
+
+// Codex P2 regression 28: validate union-member receivers of overloaded operators
+struct OpBox {
+    int x;
+    int operator()() const { return x; }
+    int operator[](int) const { return x; }
+    int operator+(int rhs) const { return x + rhs; }
+};
+union OpBoxUnion {
+    OpBox s;
+    int n;
+};
+
+int bad_overloaded_call_op_on_inactive_union_member() {
+    OpBoxUnion u{.n = 42};
+    return u.s();  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'n')}}
+}
+
+int bad_overloaded_subscript_op_on_inactive_union_member() {
+    OpBoxUnion u{.n = 42};
+    return u.s[0];  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'n')}}
+}
+
+int bad_overloaded_plus_op_on_inactive_union_member() {
+    OpBoxUnion u{.n = 42};
+    return u.s + 1;  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'n')}}
+}
+
+int ok_overloaded_call_op_on_active_union_member() {
+    OpBoxUnion u{.s = {42}};
+    return u.s();
+}
+
+struct UserAssignOpBox {
+    int x;
+    UserAssignOpBox& operator=(const UserAssignOpBox& o) {
+        x = o.x;
+        return *this;
+    }
+};
+union UserAssignOpBoxUnion {
+    UserAssignOpBox s;
+    int n;
+};
+
+void bad_user_assign_op_on_inactive_union_member(const UserAssignOpBox& src) {
+    UserAssignOpBoxUnion u{.n = 42};
+    u.s = src;  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'n')}}
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

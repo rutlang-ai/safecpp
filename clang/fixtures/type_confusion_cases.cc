@@ -376,12 +376,10 @@ struct NonStdB {
 union NonStdUnion {
     NonStdA a;
     NonStdB b;
-    NonStdUnion() noexcept {}
 };
 
 int bad_non_std_layout_cis() {
-    NonStdUnion u;
-    u.a = NonStdA{};
+    NonStdUnion u{.a = NonStdA{}};
     return u.b.kind;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
 }
 
@@ -1315,6 +1313,139 @@ union DelegatingCtorUnion {
         (void)y;
     }
 };
+
+// Codex P2 regression 18: assigning to an inactive class alternative requires
+// trivial default-constructibility and trivial destructibility to start lifetime.
+struct NonTrivDefaultS {
+    NonTrivDefaultS() noexcept : x(0) {}
+    int x;
+    static void* operator new(size_t, void* p) noexcept { return p; }
+    static void operator delete(void*, void*) noexcept {}
+};
+union NonTrivDefaultU {
+    NonTrivDefaultS s;
+    int a;
+    NonTrivDefaultU() noexcept : a(1) {}
+};
+
+int bad_assign_inactive_nontrivial_default_ctor() {
+    NonTrivDefaultU u;
+    u.a = 1;
+    u.s = NonTrivDefaultS{};  // expected-warning {{[type] union type confusion: assigning to inactive non-trivial member 's' does not begin its lifetime; use placement new or safecpp::tagged_union}}
+    return u.s.x;             // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'a')}}
+}
+
+int ok_assign_active_nontrivial_default_ctor() {
+    NonTrivDefaultU u;
+    new (&u.s) NonTrivDefaultS();
+    u.s = NonTrivDefaultS{};
+    return u.s.x;
+}
+
+struct DeletedDefaultS {
+    DeletedDefaultS() = delete;
+    explicit DeletedDefaultS(int v) noexcept : x(v) {}
+    int x;
+};
+union DeletedDefaultU {
+    DeletedDefaultS s;
+    int a;
+    DeletedDefaultU() noexcept : a(1) {}
+};
+
+int bad_assign_inactive_deleted_default_ctor() {
+    DeletedDefaultU u;
+    u.a = 1;
+    u.s = DeletedDefaultS(5);  // expected-warning {{[type] union type confusion: assigning to inactive non-trivial member 's' does not begin its lifetime; use placement new or safecpp::tagged_union}}
+    return u.s.x;              // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'a')}}
+}
+
+struct TrivDefaultS {
+    int x;
+};
+union TrivDefaultU {
+    TrivDefaultS s;
+    int a;
+    TrivDefaultU() noexcept : a(1) {}
+};
+
+int ok_assign_inactive_trivial_default_ctor() {
+    TrivDefaultU u;
+    u.s = TrivDefaultS{7};
+    return u.s.x;
+}
+
+// Codex P2 regression 19: [[no_unique_address]] attribute parity in CIS checks
+#if __cplusplus >= 202002L
+struct NuaA {
+    [[no_unique_address]] int x;
+};
+struct NuaPlainB {
+    int x;
+};
+union NuaMismatchU {
+    NuaA a;
+    NuaPlainB b;
+};
+
+int bad_cis_no_unique_address_mismatch() {
+    NuaMismatchU u{.a = {42}};
+    return u.b.x;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+struct NuaOuterA {
+    NuaA h;
+    int a_tail;
+};
+struct NuaOuterB {
+    NuaPlainB h;
+    float b_tail;
+};
+union NuaNestedMismatchU {
+    NuaOuterA a;
+    NuaOuterB b;
+};
+
+int bad_cis_nested_no_unique_address_mismatch() {
+    NuaNestedMismatchU u{.a = {{42}, 1}};
+    return u.b.h.x;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+struct NuaMatchB {
+    [[no_unique_address]] int x;
+};
+union NuaMatchU {
+    NuaA a;
+    NuaMatchB b;
+};
+
+int ok_cis_no_unique_address_match() {
+    NuaMatchU u{.a = {42}};
+    return u.b.x;
+}
+#endif
+
+// Codex P2 regression 20: non-const member-call receiver must be recorded in escaped_roots
+void mutate_saved_escape();
+union EscapingMemberUnion {
+    int a;
+    float b;
+    void escape();
+};
+
+int bad_nonconst_member_call_escapes_receiver() {
+    EscapingMemberUnion v{.a = 1};
+    v.escape();
+    v.a = 2;
+    mutate_saved_escape();
+    return v.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_unescaped_union_direct_write_after_call() {
+    EscapingMemberUnion v{.a = 1};
+    mutate_saved_escape();
+    return v.a;
+}
 
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);

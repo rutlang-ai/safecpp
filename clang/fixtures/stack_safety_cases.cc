@@ -4674,3 +4674,114 @@ void ok_mutable_fn_ptr_reassigned() {
     fp = &safe_leaf_for_fn_ptr;
     fp();
 }
+
+// ---------------------------------------------------------------------------
+// Round 44 regressions: discarded lambda closure storage & global/static const-ptr escapes
+// ---------------------------------------------------------------------------
+struct HugeLamCap {
+    char bytes[32768];
+    ~HugeLamCap();
+};
+struct HalfLamCap {
+    char bytes[12000];
+    ~HalfLamCap();
+};
+
+void bad_discarded_lambda_huge_capture() {
+    (void)[x = HugeLamCap{}] {};  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+void bad_expr_stmt_lambda_huge_capture() {
+    [x = HugeLamCap{}] {};  // expected-warning {{expression result unused}} expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+void bad_iife_lambda_huge_capture() {
+    (void)[x = HugeLamCap{}] {}();  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+void bad_discarded_nested_lambda_huge_capture() {
+    (void)[inner = [x = HugeLamCap{}] {}] {};  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+void ok_local_lambda_half_capture_no_double_count() {
+    auto fn = [x = HalfLamCap{}] {};
+    (void)fn;
+}
+
+void ok_nested_lambda_half_capture_no_double_count() {
+    auto outer = [inner = [x = HalfLamCap{}] {}] {};
+    (void)outer;
+}
+
+auto ok_return_lambda_huge_capture() {
+    return [x = HugeLamCap{}] {};
+}
+
+auto* ok_new_lambda_huge_capture() {
+    return new auto([x = HugeLamCap{}] {});
+}
+
+const unsigned* g_saved_const_ptr = nullptr;
+void reset_from_global_saved_const_ptr() {
+    *const_cast<unsigned*>(g_saved_const_ptr) = 2;
+}
+
+unsigned bad_global_const_ptr_assign_addr(unsigned d) {
+    if (!d) return 0;
+    g_saved_const_ptr = &d;
+    reset_from_global_saved_const_ptr();
+    return 1 + bad_global_const_ptr_assign_addr(d - 1);  // expected-warning {{recursive call to 'bad_global_const_ptr_assign_addr' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_global_const_ptr_assign_alias(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    g_saved_const_ptr = p;
+    reset_from_global_saved_const_ptr();
+    return 1 + bad_global_const_ptr_assign_alias(d - 1);  // expected-warning {{recursive call to 'bad_global_const_ptr_assign_alias' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_static_local_const_ptr_init_addr(unsigned d) {
+    if (!d) return 0;
+    static const unsigned* s = &d;
+    auto rst = [] { *const_cast<unsigned*>(s) = 2; };
+    rst();
+    return 1 + bad_static_local_const_ptr_init_addr(d - 1);  // expected-warning {{recursive call to 'bad_static_local_const_ptr_init_addr' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_static_local_const_ptr_init_alias(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    static const unsigned* s = p;
+    auto rst = [] { *const_cast<unsigned*>(s) = 2; };
+    rst();
+    return 1 + bad_static_local_const_ptr_init_alias(d - 1);  // expected-warning {{recursive call to 'bad_static_local_const_ptr_init_alias' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_static_local_const_ptr_assign_alias(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    static const unsigned* s = nullptr;
+    s = p;
+    auto rst = [] { *const_cast<unsigned*>(s) = 2; };
+    rst();
+    return 1 + bad_static_local_const_ptr_assign_alias(d - 1);  // expected-warning {{recursive call to 'bad_static_local_const_ptr_assign_alias' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_ref_to_global_const_ptr_assign_alias(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    const unsigned*& r = g_saved_const_ptr;
+    r = p;
+    reset_from_global_saved_const_ptr();
+    return 1 + bad_ref_to_global_const_ptr_assign_alias(d - 1);  // expected-warning {{recursive call to 'bad_ref_to_global_const_ptr_assign_alias' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned ok_local_const_ptr_alias_bounded(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    const unsigned* q = nullptr;
+    q = p;
+    (void)q;
+    return 1 + ok_local_const_ptr_alias_bounded(d - 1);
+}

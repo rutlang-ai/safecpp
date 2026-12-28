@@ -961,13 +961,14 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             if (!saw_const_ptr) return false;
             if (const auto* vd = parent.get<VarDecl>()) {
+                if (!vd->hasLocalStorage()) return false;
                 const QualType vt = vd->getType().getCanonicalType();
                 return vt->isPointerType() && vt->getPointeeType().isConstQualified();
             }
             if (const auto* bo = parent.get<BinaryOperator>()) {
                 if (bo->getOpcode() == BO_Assign && bo->getRHS() == cur) {
                     const VarDecl* lhs = extract_local_var(bo->getLHS());
-                    return lhs && lhs->getType()->isPointerType() &&
+                    return lhs && lhs->hasLocalStorage() && lhs->getType()->isPointerType() &&
                            lhs->getType()->getPointeeType().isConstQualified();
                 }
                 return bo->isEqualityOp() || bo->isRelationalOp();
@@ -1690,12 +1691,21 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     continue;
                 }
                 if (var->getType()->isReferenceType()) {
-                    record_const_aliases(var, init);
+                    if (var->hasLocalStorage()) {
+                        record_const_aliases(var, init);
+                    } else {
+                        escape_lvalue_targets(init);
+                    }
                     continue;
                 }
                 if (var->getType()->isPointerType() &&
                     var->getType()->getPointeeType().isConstQualified()) {
-                    record_const_aliases(var, init);
+                    if (var->hasLocalStorage()) {
+                        record_const_aliases(var, init);
+                    } else {
+                        escape_lvalue_targets(init);
+                        continue;
+                    }
                 } else if (var->getType()->isPointerType()) {
                     // Forming a mutable pointer alias (e.g. `B* p = b;`, `B* const p = b;`,
                     // `void* vp = b;`) allows unmonitored mutation of the pointee.
@@ -1892,7 +1902,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             const BinaryOperatorKind op = bo->getOpcode();
             if (op == BO_Assign) {
                 const auto* lhs_var = extract_local_var(bo->getLHS());
-                if (!lhs_var) {
+                if (!lhs_var || !lhs_var->hasLocalStorage() ||
+                    lhs_var->getType()->isReferenceType()) {
                     escape_lvalue_targets(bo->getLHS());
                     if (bo->getLHS() && !bo->getLHS()->getType().isNull() &&
                         (bo->getLHS()->getType()->isPointerType() ||
@@ -4168,6 +4179,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             // call operator body is analyzed as its own function.
             for (Expr* init : lam->capture_inits()) {
                 if (init) traverse_ctor_init(init);
+            }
+            if (lam->isPRValue() && !lam->getType().isNull() && !is_elided_prvalue_result(lam)) {
+                record_prvalue_temp(lam);
             }
             return true;
         }

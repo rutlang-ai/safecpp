@@ -4235,4 +4235,80 @@ void good_rule_d_ctor_const_src_mut_dst_no_fp(u8* out) {
     safecpp::secure_zero(key, sizeof(key));
 }
 
+// Codex round 37 (PRRT_kwDOWaTJHM7Jdywa): propagate constructor-initializer taint into bases.
+struct BaseScalarInit {
+    u8 value;
+    BaseScalarInit(u8 x) : value(x) {}
+};
+
+struct DerivedScalarInit : BaseScalarInit {
+    DerivedScalarInit(u8 secret SAFECPP_SENSITIVE) : BaseScalarInit(secret) {
+        // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+        if (value) use_public(1);
+    }
+    DerivedScalarInit(u8 secret SAFECPP_SENSITIVE, int) : DerivedScalarInit(secret, 0, 0) {
+        // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+        if (value) use_public(1);
+    }
+    DerivedScalarInit(u8 x, int, int) : BaseScalarInit(x) {}
+};
+
+struct MidScalarInit : BaseScalarInit {
+    MidScalarInit(u8 x) : BaseScalarInit(x) {}
+};
+
+struct GrandChildScalarInit : MidScalarInit {
+    GrandChildScalarInit(u8 secret SAFECPP_SENSITIVE) : MidScalarInit(secret) {
+        // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+        if (value) use_public(1);
+    }
+};
+
+struct DerivedScalarPublic : BaseScalarInit {
+    DerivedScalarPublic(u8 pub) : BaseScalarInit(pub) {
+        if (value) use_public(1);
+    }
+};
+
+struct BasePtrInit {
+    const u8* p;
+    BasePtrInit(const u8* t, u8 x) : p(t + x) {}
+};
+
+struct DerivedPtrInit : BasePtrInit {
+    DerivedPtrInit(const u8* table, u8 secret SAFECPP_SENSITIVE) : BasePtrInit(table, secret) {
+        // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+        (void)*p;
+    }
+};
+
+struct BaseAggPtrInit {
+    const u8* p;
+};
+
+struct DerivedAggPtrInit : BaseAggPtrInit {
+    DerivedAggPtrInit(const u8* table, u8 secret SAFECPP_SENSITIVE)
+        : BaseAggPtrInit{table + secret} {
+        // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+        (void)*p;
+    }
+};
+
+struct BasePtrAliasInit {
+    u8* p;
+    BasePtrAliasInit(u8* q) : p(q) {}
+};
+
+struct DerivedPtrAliasInit : BasePtrAliasInit {
+    DerivedPtrAliasInit(u8* q) : BasePtrAliasInit(q) {}
+};
+
+void bad_rule_d_derived_ptr_alias() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    DerivedPtrAliasInit d(key);
+    safecpp::secure_zero(key, sizeof(key));
+    fill_bytes(d.p, sizeof(key));
+}
+
 }  // namespace crypto_cases

@@ -5475,6 +5475,29 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (body) LoopZeroFinder(*this, loop_zero_assigns, range_for_conds).TraverseStmt(body);
     }
 
+    void add_record_sensitive_fields(const FieldPath& root, QualType rec_type,
+                                     CryptoState& state, unsigned depth = 0) const {
+        if (depth > 8 || rec_type.isNull()) return;
+        const auto* rec = rec_type->getAsCXXRecordDecl();
+        const auto* def = rec ? rec->getDefinition() : nullptr;
+        if (!def) return;
+        for (const auto& base : def->bases()) {
+            add_record_sensitive_fields(root, base.getType(), state, depth + 1);
+        }
+        for (const auto* field : def->fields()) {
+            if (field->isUnnamedBitField() || is_sensitive_metadata_field(field)) continue;
+            FieldPath child = root;
+            child.second.push_back(field->getCanonicalDecl());
+            state.fields.insert(child);
+            const QualType fty = field->getType().getNonReferenceType();
+            const QualType elem_ty =
+                fty->isArrayType() ? context.getBaseElementType(fty) : fty;
+            if (elem_ty->isRecordType()) {
+                add_record_sensitive_fields(child, elem_ty, state, depth + 1);
+            }
+        }
+    }
+
     void transfer_ctor_initializer(const CXXCtorInitializer* init, CryptoState& state,
                                    bool diagnose) {
         if (!init) return;
@@ -5483,6 +5506,24 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!diagnose && !isa<CallExpr, LambdaExpr>(init_expr))
             process_lambdas_in_stmt(init_expr, state);
         transfer_stmt(init_expr, state, diagnose);
+
+        if (init->isBaseInitializer() || init->isDelegatingInitializer()) {
+            const QualType target_ty =
+                init->isBaseInitializer() && init->getBaseClass()
+                    ? QualType(init->getBaseClass(), 0)
+                    : (init->getTypeSourceInfo() ? init->getTypeSourceInfo()->getType()
+                                                 : QualType());
+            if (!target_ty.isNull()) {
+                const CryptoState src_state = state;
+                if (expr_is_sensitive(init_expr, src_state))
+                    add_record_sensitive_fields({nullptr, {}}, target_ty, state);
+                apply_record_tainted_offset_fields(init_expr, {nullptr, {}}, src_state, state,
+                                                   /*strong=*/false);
+                apply_record_ptr_field_targets(init_expr, {nullptr, {}}, src_state, state,
+                                               /*strong=*/false);
+            }
+            return;
+        }
 
         FieldPath dst_path{nullptr, {}};
         if (init->isIndirectMemberInitializer()) {

@@ -166,6 +166,46 @@ int bad_recursive_opt_out_ignored(int d) {
     return bad_recursive_opt_out_ignored(d - 1) + buf[0];
 }
 
+// === Immutable member-function pointers still form call-graph edges ===
+
+struct BadRecursivePtrMemArrow {
+    void recurse() {
+        char frame[4096]{};  // expected-warning {{local variable 'frame' (4096 bytes) in recursive function 'recurse' exceeds recursive stack frame limit (2048 bytes)}}
+        void (BadRecursivePtrMemArrow::*const target)() = &BadRecursivePtrMemArrow::recurse;
+        (this->*target)();  // expected-warning {{recursive call to 'recurse' has no bounded depth guard or safecpp::recursion_budget descent}}
+        (void)frame;
+    }
+};
+
+struct BadRecursivePtrMemDot {
+    void recurse() {
+        char frame[4096]{};  // expected-warning {{local variable 'frame' (4096 bytes) in recursive function 'recurse' exceeds recursive stack frame limit (2048 bytes)}}
+        void (BadRecursivePtrMemDot::*const target)() = &BadRecursivePtrMemDot::recurse;
+        ((*this).*target)();  // expected-warning {{recursive call to 'recurse' has no bounded depth guard or safecpp::recursion_budget descent}}
+        (void)frame;
+    }
+};
+
+struct OkMutablePtrMem {
+    void recurse() {
+        void (OkMutablePtrMem::*target)() = &OkMutablePtrMem::recurse;
+        (this->*target)();
+    }
+};
+
+struct BaseVirtualPtrMem {
+    virtual void recurse() {
+        void (BaseVirtualPtrMem::*const target)() = &BaseVirtualPtrMem::recurse;
+        (this->*target)();  // expected-warning {{mutually recursive call to 'recurse' participates in an unbounded cycle with 'recurse' (has no bounded depth guard or safecpp::recursion_budget descent)}}
+    }
+};
+
+struct DerivedVirtualPtrMem : BaseVirtualPtrMem {
+    void recurse() override {
+        BaseVirtualPtrMem::recurse();  // expected-warning {{mutually recursive call to 'recurse' participates in an unbounded cycle with 'recurse' (has no bounded depth guard or safecpp::recursion_budget descent)}}
+    }
+};
+
 // === Rule C1: Direct recursion with safecpp::recursion_budget ===
 
 int ok_budget_early_return(safecpp::recursion_budget<32> b, int x) {

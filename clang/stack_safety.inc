@@ -3152,6 +3152,18 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 return;
             }
             if (call->getCallee()) {
+                // A call through a pointer-to-member has a bound-member
+                // expression as its callee. Its right operand is the
+                // member-function pointer, so resolve immutable initializers
+                // there just as for ordinary function pointers.
+                if (const auto* pmf = dyn_cast<BinaryOperator>(call->getCallee()->IgnoreParens());
+                    pmf && (pmf->getOpcode() == BO_PtrMemD ||
+                            pmf->getOpcode() == BO_PtrMemI)) {
+                    llvm::SmallPtrSet<const VarDecl*, 8> seen_vars;
+                    llvm::SmallPtrSet<const FunctionDecl*, 4> seen_fns;
+                    collect_static_fn_targets(pmf->getRHS(), ast_ctx, out, seen_vars, seen_fns, 0);
+                    return;
+                }
                 llvm::SmallPtrSet<const VarDecl*, 8> seen_vars;
                 llvm::SmallPtrSet<const FunctionDecl*, 4> seen_fns;
                 collect_static_fn_targets(call->getCallee(), ast_ctx, out, seen_vars, seen_fns, 0);

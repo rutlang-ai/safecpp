@@ -7896,4 +7896,47 @@ SAFECPP_CONSTANT_TIME void bad_rule_c_reachable_nested_short_circuit_terminator(
     if (runtime && (false || secret)) {}
 }
 
+u8 default_pointer_offset_table[256];
+u8 default_pointer_offset_secret SAFECPP_SENSITIVE;
+const u8* default_pointer_offset_identity(
+    const u8* p = default_pointer_offset_table + default_pointer_offset_secret) {
+    return p;
+}
+
+u8 bad_rule_c_evaluated_default_argument_pointer_offset() {
+    const u8* p = default_pointer_offset_identity();
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
+u8 good_rule_c_overridden_default_argument_pointer_offset() {
+    const u8* p = default_pointer_offset_identity(default_pointer_offset_table + 1);
+    return *p;
+}
+
+struct DefaultPointerOffsetMember {
+    const u8* p = default_pointer_offset_table + default_pointer_offset_secret;
+};
+
+u8 bad_rule_c_evaluated_default_member_pointer_offset() {
+    DefaultPointerOffsetMember value;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *value.p;
+}
+
+u8 good_rule_c_overridden_default_member_pointer_offset() {
+    DefaultPointerOffsetMember value{default_pointer_offset_table + 1};
+    return *value.p;
+}
+
+struct RedactedDefaultPointerOffsetMember {
+    const u8* p = default_pointer_offset_table + default_pointer_offset_secret;
+    SAFECPP_REDACTED RedactedDefaultPointerOffsetMember() = default;
+};
+
+u8 good_rule_c_redacted_default_member_pointer_offset() {
+    RedactedDefaultPointerOffsetMember value;
+    return *value.p;
+}
+
 }  // namespace crypto_cases

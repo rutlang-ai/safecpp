@@ -4041,6 +4041,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!expr || depth > 16) return false;
         expr = unwrap_value_wrappers(expr);
         if (!expr) return false;
+        if (const auto* def_arg = dyn_cast<CXXDefaultArgExpr>(expr))
+            return expr_has_tainted_pointer_offset(def_arg->getExpr(), state, depth + 1);
+        if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(expr))
+            return expr_has_tainted_pointer_offset(def_init->getExpr(), state, depth + 1);
         if (const auto* stmt_expr = dyn_cast<StmtExpr>(expr)) {
             const auto* body = dyn_cast<CompoundStmt>(stmt_expr->getSubStmt());
             const auto* value = body && !body->body_empty()
@@ -5289,6 +5293,18 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (cd && (has_annot(cd, "safecpp.redacted") || is_ct_verdict_callee(cd) ||
                        is_secure_zero_name(cd)))
                 return;
+            // A record construction expression does not expose default member
+            // initializers as ordinary arguments. Read the constructor's
+            // initializer list so in-class pointer initializers retain their
+            // offset taint in the constructed record.
+            if (cd) {
+                for (const CXXCtorInitializer* ctor_init : cd->inits()) {
+                    if (ctor_init && ctor_init->isMemberInitializer() &&
+                        isa<CXXDefaultInitExpr>(ctor_init->getInit())) {
+                        apply_field_init(ctor_init->getAnyMember(), ctor_init->getInit());
+                    }
+                }
+            }
             bool any_offset_or_sens_int = false;
             for (const Expr* arg : ctor->arguments()) {
                 if (!arg) continue;

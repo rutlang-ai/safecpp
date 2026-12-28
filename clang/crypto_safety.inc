@@ -1626,6 +1626,12 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             for (const Stmt* child : s->children())
                 if (child) self(child, st, depth + 1, self);
+            if (const auto* asm_stmt = dyn_cast<AsmStmt>(s)) {
+                for (unsigned i = 0; i < asm_stmt->getNumOutputs(); ++i)
+                    invalidate_expr(asm_stmt->getOutputExpr(i), st,
+                                    /*is_direct_write_lhs=*/true);
+                return;
+            }
             if (isa<AtomicExpr, CXXRewrittenBinaryOperator>(s)) {
                 st.invalidate_all();
                 return;
@@ -2573,6 +2579,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (const auto* bin = dyn_cast<BinaryOperator>(expr);
             bin && bin->getOpcode() == BO_Comma) {
             return collect_write_targets(bin->getRHS(), state, out, depth + 1, all_resolved);
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+            bin && bin->isAssignmentOp() && bin->isGLValue()) {
+            // Built-in assignment expressions are lvalues in C++. If used as the
+            // destination of a further assignment, their storage is the storage
+            // named by the inner assignment's left operand.
+            return collect_write_targets(bin->getLHS(), state, out, depth + 1, all_resolved);
         }
         if (const auto* bin = dyn_cast<BinaryOperator>(expr);
             bin && (bin->getOpcode() == BO_PtrMemD || bin->getOpcode() == BO_PtrMemI) &&

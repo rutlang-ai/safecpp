@@ -5901,6 +5901,29 @@ void good_rule_d_full_member_wipe_calls() {
     k2.clear_extern_full();
 }
 
+struct SAFECPP_SENSITIVE AsmRestoreAfterWipeKey {
+    u8 bytes[8]{};
+    SAFECPP_SECURE_ZERO void wipe_then_restore() noexcept {
+        const u8 saved = bytes[0];
+        safecpp::secure_zero_object(*this);
+        asm volatile("movb %1, %0" : "=m"(bytes[0]) : "r"(saved));
+    }
+    SAFECPP_SECURE_ZERO void wipe() noexcept { safecpp::secure_zero_object(*this); }
+};
+
+void bad_rule_d_asm_output_invalidates_member_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k')}}
+    AsmRestoreAfterWipeKey k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+    k.wipe_then_restore();
+}
+
+void good_rule_d_asm_free_member_wipe() {
+    AsmRestoreAfterWipeKey k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+    k.wipe();
+}
+
 // Sol r48 follow-up: ref-retargeted volatile loop ptr, static decl-only clear(), virtual clear().
 struct SAFECPP_SENSITIVE RefRetargetedLoopWipeKey {
     u8 bytes[32]{};
@@ -6674,6 +6697,28 @@ u8 bad_rule_c_int_to_ptr_casts(const u8* table, u8 secret SAFECPP_SENSITIVE) {
 
 u8 good_rule_c_public_int_to_ptr_cast(const u8* table, uintptr_t pub_idx) {
     return *reinterpret_cast<const u8*>(reinterpret_cast<uintptr_t>(table) + pub_idx);
+}
+
+u8 bad_rule_c_assignment_expression_lvalue(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    (out = 0) = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+    return out;
+}
+
+u8 bad_rule_c_compound_assignment_expression_lvalue(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    (out += 0) = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+    return out;
+}
+
+void good_rule_c_public_assignment_expression_lvalue(u8 input) {
+    u8 out = 0;
+    (out = 0) = input;
+    if (out) use_public(1);
 }
 
 // Round 56: resolve storage-preserving lvalue/pointer bitcasts for writes without treating

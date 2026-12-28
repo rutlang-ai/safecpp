@@ -4311,4 +4311,118 @@ void bad_rule_d_derived_ptr_alias() {
     fill_bytes(d.p, sizeof(key));
 }
 
+// Codex round 38 (PRRT_kwDOWaTJHM7Jd7bk): preserve output-argument taint for CT predicates.
+SAFECPP_CONSTANT_TIME bool ct_copy_out(u8 x, u8& out) {
+    out = x;
+    return true;
+}
+
+SAFECPP_CONSTANT_TIME bool ct_copy_ptr(u8 x, u8* out) {
+    *out = x;
+    return true;
+}
+
+SAFECPP_CONSTANT_TIME bool ct_copy_offset(const u8* t, u8 x, const u8*& out) {
+    out = t + x;
+    return true;
+}
+
+u8 bad_rule_c_ct_predicate_out_param(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    u8 out1 = 0;
+    if (ct_copy_out(secret, out1)) use_public(1);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out1) use_public(1);
+
+    u8 out2 = 0;
+    (void)ct_copy_ptr(secret, &out2);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out2) use_public(1);
+
+    const u8* p = table;
+    (void)ct_copy_offset(table, secret, p);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
+// Codex round 38 (PRRT_kwDOWaTJHM7Jd7bp): resolve reference-member writes to bound storage.
+struct ScalarRefField {
+    u8& value;
+};
+
+struct ScalarRefCtor {
+    u8& value;
+    ScalarRefCtor(u8& v) : value(v) {}
+};
+
+struct ArrRefField {
+    u8 (&buf)[16];
+};
+
+struct PtrRefField {
+    const u8*& p;
+};
+
+u8 bad_rule_c_ref_member_writes(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    u8 out1 = 0;
+    ScalarRefField h1{out1};
+    h1.value = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out1) use_public(1);
+
+    u8 out2 = 0;
+    ScalarRefCtor h2(out2);
+    h2.value = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out2) use_public(1);
+
+    u8 out3 = 0;
+    ScalarRefField h3[1]{{out3}};
+    h3[0].value = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out3) use_public(1);
+
+    const u8* p = table;
+    PtrRefField hp{p};
+    hp.p = table + secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 v = *p;
+
+    u8 late = 0;
+    ScalarRefField hl{late};
+    late = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (hl.value) use_public(1);
+
+    return v;
+}
+
+void bad_rule_d_ref_member_writes() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[16]{};
+    ScalarRefField h1{k1[0]};
+    h1.value = 1;
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[16]{};
+    ArrRefField h2{k2};
+    h2.buf[0] = 1;
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    SAFECPP_SENSITIVE u8 k3[16]{};
+    ArrRefField h3{k3};
+    fill_bytes(h3.buf, sizeof(k3));
+}
+
+void good_rule_c_and_d_ref_member_clean(u8 pub) {
+    u8 out = 0;
+    ScalarRefField h{out};
+    h.value = pub;
+    if (out) use_public(1);
+
+    SAFECPP_SENSITIVE u8 key[16]{};
+    ScalarRefField hw{key[0]};
+    hw.value = 1;
+    safecpp::secure_zero(key, sizeof(key));
+}
+
 }  // namespace crypto_cases

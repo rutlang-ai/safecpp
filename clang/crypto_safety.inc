@@ -50,6 +50,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         std::set<FieldPath> fields;
         std::map<FieldPath, std::set<WriteTarget>> ptr_targets;
         std::set<FieldPath> ptr_unknown;
+        std::map<FieldPath, std::set<WriteTarget>> ref_field_targets;
+        std::set<FieldPath> ref_field_unknown;
         std::map<const VarDecl*, std::set<WriteTarget>> ref_targets;
         std::set<const VarDecl*> ref_unknown;
         // Pointer variables and member fields that may carry a secret-dependent offset
@@ -90,6 +92,27 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             ptr_unknown.insert(other.ptr_unknown.begin(), other.ptr_unknown.end());
             if (ptr_unknown.size() != u_before) changed = true;
+
+            const size_t rfu_before = ref_field_unknown.size();
+            for (const auto& [key, targets] : ref_field_targets) {
+                if (targets.empty()) continue;
+                auto oit = other.ref_field_targets.find(key);
+                if (oit == other.ref_field_targets.end() || oit->second.empty())
+                    ref_field_unknown.insert(key);
+            }
+            for (const auto& [key, targets] : other.ref_field_targets) {
+                if (targets.empty()) continue;
+                auto dit = ref_field_targets.find(key);
+                if (dit == ref_field_targets.end() || dit->second.empty())
+                    ref_field_unknown.insert(key);
+                auto& dst = ref_field_targets[key];
+                const size_t before = dst.size();
+                dst.insert(targets.begin(), targets.end());
+                if (dst.size() != before) changed = true;
+            }
+            ref_field_unknown.insert(other.ref_field_unknown.begin(),
+                                     other.ref_field_unknown.end());
+            if (ref_field_unknown.size() != rfu_before) changed = true;
 
             for (const auto& [key, targets] : other.ref_targets) {
                 if (targets.empty()) continue;
@@ -181,6 +204,12 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             auto uit = ptr_unknown.lower_bound({var, {}});
             while (uit != ptr_unknown.end() && uit->first == var)
                 uit = ptr_unknown.erase(uit);
+            auto rit = ref_field_targets.lower_bound({var, {}});
+            while (rit != ref_field_targets.end() && rit->first.first == var)
+                rit = ref_field_targets.erase(rit);
+            auto ruit = ref_field_unknown.lower_bound({var, {}});
+            while (ruit != ref_field_unknown.end() && ruit->first == var)
+                ruit = ref_field_unknown.erase(ruit);
         }
 
         void erase_field_subtree(const FieldPath& path) {
@@ -208,6 +237,20 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 else
                     ++uit;
             }
+            auto rit = ref_field_targets.lower_bound({path.first, {}});
+            while (rit != ref_field_targets.end() && rit->first.first == path.first) {
+                if (is_prefix(path.second, rit->first.second))
+                    rit = ref_field_targets.erase(rit);
+                else
+                    ++rit;
+            }
+            auto ruit = ref_field_unknown.lower_bound({path.first, {}});
+            while (ruit != ref_field_unknown.end() && ruit->first == path.first) {
+                if (is_prefix(path.second, ruit->second))
+                    ruit = ref_field_unknown.erase(ruit);
+                else
+                    ++ruit;
+            }
         }
 
         void set_ptr_targets(const FieldPath& key, const std::set<WriteTarget>& targets,
@@ -220,6 +263,18 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 ptr_unknown.erase(key);
             else
                 ptr_unknown.insert(key);
+        }
+
+        void set_ref_field_targets(const FieldPath& key, const std::set<WriteTarget>& targets,
+                                   bool all_resolved) {
+            if (targets.empty())
+                ref_field_targets.erase(key);
+            else
+                ref_field_targets[key] = targets;
+            if (all_resolved)
+                ref_field_unknown.erase(key);
+            else
+                ref_field_unknown.insert(key);
         }
 
         void erase_ref_targets(const VarDecl* var) {
@@ -1600,6 +1655,24 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             FieldPath path;
             bool crossed_array = false;
             if (member_path(mem, path, depth + 1, &crossed_array)) {
+                if (const auto* fd = dyn_cast<FieldDecl>(mem->getMemberDecl());
+                    fd && fd->getType()->isReferenceType()) {
+                    if (auto rit = state.ref_field_targets.find(path);
+                        rit != state.ref_field_targets.end() && !rit->second.empty()) {
+                        const bool uncertain = crossed_array ||
+                                               state.ref_field_unknown.count(path) != 0 ||
+                                               rit->second.size() > 1;
+                        if (uncertain && all_resolved) *all_resolved = false;
+                        for (WriteTarget t : rit->second) {
+                            if (uncertain) {
+                                t.is_weak = true;
+                                t.via_indirection = true;
+                            }
+                            out.push_back(std::move(t));
+                        }
+                        return true;
+                    }
+                }
                 out.push_back({std::move(path), nullptr, true, crossed_array, crossed_array});
                 return true;
             }
@@ -1827,6 +1900,50 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             FieldPath path;
             bool crossed_array = false;
             if (member_path(mem, path, depth + 1, &crossed_array)) {
+                if (const auto* fd = dyn_cast<FieldDecl>(mem->getMemberDecl());
+                    fd && fd->getType()->isReferenceType()) {
+                    if (auto rit = state.ref_field_targets.find(path);
+                        rit != state.ref_field_targets.end() && !rit->second.empty()) {
+                        const bool ref_uncertain = crossed_array ||
+                                                   state.ref_field_unknown.count(path) != 0 ||
+                                                   rit->second.size() > 1;
+                        const QualType ref_non_ref = fd->getType().getNonReferenceType();
+                        if (ref_non_ref->isArrayType()) {
+                            for (WriteTarget wt : rit->second) {
+                                if (ref_uncertain) {
+                                    wt.is_weak = true;
+                                    wt.via_indirection = true;
+                                }
+                                out.insert(std::move(wt));
+                            }
+                            return !ref_uncertain;
+                        }
+                        if (ref_non_ref->isPointerType()) {
+                            bool all_ok = !ref_uncertain;
+                            for (const WriteTarget& k : rit->second) {
+                                const FieldPath fp = k.is_field ? k.field : FieldPath{k.var, {}};
+                                if (!fp.first && fp.second.empty()) {
+                                    all_ok = false;
+                                    continue;
+                                }
+                                if (auto pit = state.ptr_targets.find(fp);
+                                    pit != state.ptr_targets.end() && !pit->second.empty()) {
+                                    for (WriteTarget wt : pit->second) {
+                                        if (ref_uncertain || k.is_weak || k.via_indirection) {
+                                            wt.is_weak = true;
+                                            wt.via_indirection = true;
+                                        }
+                                        out.insert(std::move(wt));
+                                    }
+                                    if (state.ptr_unknown.count(fp) != 0) all_ok = false;
+                                } else {
+                                    all_ok = false;
+                                }
+                            }
+                            return all_ok && !out.empty();
+                        }
+                    }
+                }
                 if (mem->getType()->isArrayType() &&
                     context.getBaseElementType(mem->getType())->isPointerType()) {
                     out.insert({std::move(path), nullptr, true, crossed_array, crossed_array});
@@ -2093,6 +2210,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             FieldPath path;
             bool crossed_array = false;
             if (member_path(mem, path, depth + 1, &crossed_array)) {
+                if (field && field->getType()->isReferenceType()) {
+                    if (auto rit = state.ref_field_targets.find(path);
+                        rit != state.ref_field_targets.end()) {
+                        for (const WriteTarget& t : rit->second)
+                            if (target_is_tainted(t, state)) return true;
+                    }
+                }
                 if (is_field_tainted(path, state)) return true;
                 if (path.first && state.vars.count(path.first) != 0) return true;
                 if (is_intrinsically_sensitive_decl(path.first)) return true;
@@ -2261,8 +2385,17 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
             FieldPath path;
             bool crossed_array = false;
-            if (member_path(mem, path, depth + 1, &crossed_array))
+            if (member_path(mem, path, depth + 1, &crossed_array)) {
+                if (const auto* fd = dyn_cast<FieldDecl>(mem->getMemberDecl());
+                    fd && fd->getType()->isReferenceType()) {
+                    if (auto rit = state.ref_field_targets.find(path);
+                        rit != state.ref_field_targets.end()) {
+                        for (const WriteTarget& t : rit->second)
+                            if (target_has_tainted_offset(t, state)) return true;
+                    }
+                }
                 return field_path_has_tainted_offset(path, state);
+            }
             if (depth <= 8) {
                 std::vector<const FieldDecl*> reversed_fields;
                 const Expr* cur = mem;
@@ -3082,6 +3215,32 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             mapped.insert(mapped.end(), it->second.begin() + src.second.size(), it->second.end());
             dst_state.ptr_unknown.emplace(dst.first, std::move(mapped));
         }
+        for (auto it = src_state.ref_field_targets.lower_bound({src.first, {}});
+             it != src_state.ref_field_targets.end() && it->first.first == src.first; ++it) {
+            if (!CryptoState::is_prefix(src.second, it->first.second)) continue;
+            std::vector<const FieldDecl*> mapped = dst.second;
+            mapped.insert(mapped.end(), it->first.second.begin() + src.second.size(),
+                          it->first.second.end());
+            FieldPath dst_key{dst.first, std::move(mapped)};
+            auto& target_set = dst_state.ref_field_targets[dst_key];
+            if (weaken) {
+                for (WriteTarget wt : it->second) {
+                    wt.is_weak = true;
+                    wt.via_indirection = true;
+                    target_set.insert(std::move(wt));
+                }
+                dst_state.ref_field_unknown.insert(dst_key);
+            } else {
+                target_set.insert(it->second.begin(), it->second.end());
+            }
+        }
+        for (auto it = src_state.ref_field_unknown.lower_bound({src.first, {}});
+             it != src_state.ref_field_unknown.end() && it->first == src.first; ++it) {
+            if (!CryptoState::is_prefix(src.second, it->second)) continue;
+            std::vector<const FieldDecl*> mapped = dst.second;
+            mapped.insert(mapped.end(), it->second.begin() + src.second.size(), it->second.end());
+            dst_state.ref_field_unknown.emplace(dst.first, std::move(mapped));
+        }
     }
 
     void collect_call_arg_ptr_targets(llvm::ArrayRef<const Expr*> args,
@@ -3160,7 +3319,27 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (field->isUnnamedBitField()) continue;
             FieldPath child = root;
             child.second.push_back(field->getCanonicalDecl());
-            const QualType fty = field->getType().getNonReferenceType();
+            const QualType raw_fty = field->getType();
+            if (raw_fty->isReferenceType()) {
+                const QualType ref_non_ref = raw_fty.getNonReferenceType();
+                const std::set<WriteTarget>& chosen =
+                    ref_non_ref.isConstQualified() ? all_targets : mut_targets;
+                if (!chosen.empty()) {
+                    auto& out_set = dst_state.ref_field_targets[child];
+                    for (WriteTarget wt : chosen) {
+                        wt.is_weak = true;
+                        wt.via_indirection = true;
+                        out_set.insert(std::move(wt));
+                    }
+                    dst_state.ref_field_unknown.insert(child);
+                }
+                if (ref_non_ref->isRecordType()) {
+                    add_record_ptr_field_targets(child, ref_non_ref, mut_targets, all_targets,
+                                                 dst_state, depth + 1);
+                }
+                continue;
+            }
+            const QualType fty = raw_fty.getNonReferenceType();
             const QualType elem_ty =
                 fty->isArrayType() ? context.getBaseElementType(fty) : fty;
             if (elem_ty->isPointerType() && !elem_ty->isFunctionPointerType()) {
@@ -3238,7 +3417,24 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 const Expr* field_init = target->getInit(idx++);
                 FieldPath child = dst;
                 child.second.push_back(field->getCanonicalDecl());
-                if (field->getType()->isPointerType()) {
+                if (field->getType()->isReferenceType()) {
+                    llvm::SmallVector<WriteTarget, 4> wt;
+                    bool ok = true;
+                    collect_write_targets(field_init, src_state, wt, depth + 1, &ok);
+                    std::set<WriteTarget> rt(wt.begin(), wt.end());
+                    if (merge_array) {
+                        auto& out_set = dst_state.ref_field_targets[child];
+                        for (WriteTarget t : rt) {
+                            t.is_weak = true;
+                            t.via_indirection = true;
+                            out_set.insert(std::move(t));
+                        }
+                        (void)ok;
+                        dst_state.ref_field_unknown.insert(child);
+                    } else {
+                        dst_state.set_ref_field_targets(child, rt, ok && !rt.empty());
+                    }
+                } else if (field->getType()->isPointerType()) {
                     std::set<WriteTarget> pt;
                     const bool ok = collect_pointer_expr_targets(field_init, src_state, pt);
                     if (merge_array) {
@@ -3307,7 +3503,24 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 const Expr* field_init = inits[idx++];
                 FieldPath child = dst;
                 child.second.push_back(field->getCanonicalDecl());
-                if (field->getType()->isPointerType()) {
+                if (field->getType()->isReferenceType()) {
+                    llvm::SmallVector<WriteTarget, 4> wt;
+                    bool ok = true;
+                    collect_write_targets(field_init, src_state, wt, depth + 1, &ok);
+                    std::set<WriteTarget> rt(wt.begin(), wt.end());
+                    if (merge_array) {
+                        auto& out_set = dst_state.ref_field_targets[child];
+                        for (WriteTarget t : rt) {
+                            t.is_weak = true;
+                            t.via_indirection = true;
+                            out_set.insert(std::move(t));
+                        }
+                        (void)ok;
+                        dst_state.ref_field_unknown.insert(child);
+                    } else {
+                        dst_state.set_ref_field_targets(child, rt, ok && !rt.empty());
+                    }
+                } else if (field->getType()->isPointerType()) {
                     std::set<WriteTarget> pt;
                     const bool ok = collect_pointer_expr_targets(field_init, src_state, pt);
                     if (merge_array) {
@@ -4062,8 +4275,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     void taint_mutable_out_params(const FunctionDecl* callee, const FunctionProtoType* proto,
                                   llvm::ArrayRef<const Expr*> args, unsigned arg_offset,
                                   CryptoState& state, bool receiver_sensitive = false) {
-        if (callee && (has_annot(callee, "safecpp.redacted") || is_ct_verdict_callee(callee) ||
-                       is_secure_zero_callee(callee)))
+        if (callee && (has_annot(callee, "safecpp.redacted") || is_secure_zero_callee(callee)))
             return;
         if (!callee && !proto) return;
         const unsigned num_params = callee ? callee->getNumParams() : proto->getNumParams();
@@ -4318,8 +4530,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                                             const FunctionDecl* callee, unsigned arg_start,
                                             CryptoState& state) {
         if (!obj || !call) return;
-        if (callee && (has_annot(callee, "safecpp.redacted") || is_ct_verdict_callee(callee) ||
-                       is_secure_zero_callee(callee)))
+        if (callee && (has_annot(callee, "safecpp.redacted") || is_secure_zero_callee(callee)))
             return;
         std::set<WriteTarget> pointees;
         collect_receiver_mutable_targets(obj, state, pointees);
@@ -4339,8 +4550,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                                               llvm::ArrayRef<const Expr*> args,
                                               unsigned arg_offset, bool receiver_sensitive,
                                               bool receiver_offset, CryptoState& state) {
-        if (callee && (has_annot(callee, "safecpp.redacted") || is_ct_verdict_callee(callee) ||
-                       is_secure_zero_callee(callee)))
+        if (callee && (has_annot(callee, "safecpp.redacted") || is_secure_zero_callee(callee)))
             return;
         bool any_sens = receiver_sensitive;
         bool any_offset = receiver_offset;
@@ -4499,8 +4709,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 std::set<WriteTarget> mcall_mut_targets;
                 std::set<WriteTarget> mcall_all_targets;
                 if (mcall_recv_ty->isRecordType() && !is_metadata_method_call(mcall) &&
-                    !has_annot(method, "safecpp.redacted") && !is_ct_verdict_callee(method) &&
-                    !is_secure_zero_callee(method)) {
+                    !has_annot(method, "safecpp.redacted") && !is_secure_zero_callee(method)) {
                     const llvm::ArrayRef<const Expr*> margs(mcall->getArgs(), mcall->getNumArgs());
                     collect_call_arg_ptr_targets(margs, method, state, mcall_mut_targets,
                                                  mcall_all_targets);
@@ -4516,7 +4725,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     }
                 }
                 if (!is_metadata_method_call(mcall) && !has_annot(method, "safecpp.redacted") &&
-                    !is_ct_verdict_callee(method) && !is_secure_zero_callee(method)) {
+                    !is_secure_zero_callee(method)) {
                     bool any_arg_sens = false;
                     for (unsigned i = 0; i < mcall->getNumArgs(); ++i) {
                         if (mcall->getArg(i) && expr_is_sensitive(mcall->getArg(i), state)) {
@@ -4557,8 +4766,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     collect_write_targets(oce->getArg(0), state, targets);
                     dirty_write_targets(targets, state);
                     weaken_ptr_targets_for_write_targets(targets, state);
-                    if (!has_annot(method, "safecpp.redacted") && !is_ct_verdict_callee(method) &&
-                        !is_secure_zero_callee(method)) {
+                    if (!has_annot(method, "safecpp.redacted") && !is_secure_zero_callee(method)) {
                         bool any_rhs_sens = false;
                         for (unsigned i = 1; i < oce->getNumArgs(); ++i) {
                             if (oce->getArg(i) && expr_is_sensitive(oce->getArg(i), state)) {
@@ -4624,7 +4832,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 dirty_write_targets(targets, state);
                 weaken_ptr_targets_for_write_targets(targets, state);
                 if (!callee || (!has_annot(callee, "safecpp.redacted") &&
-                                !is_ct_verdict_callee(callee) && !is_secure_zero_callee(callee))) {
+                                !is_secure_zero_callee(callee))) {
                     bool any_arg_sens = false;
                     for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                         if (call->getArg(i) && expr_is_sensitive(call->getArg(i), state)) {
@@ -5543,7 +5751,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         else
             state.erase_field_subtree(dst_path);
 
-        if (field_ty->isPointerType()) {
+        if (field->getType()->isReferenceType()) {
+            llvm::SmallVector<WriteTarget, 4> wt;
+            bool ok = true;
+            collect_write_targets(init_expr, state, wt, 0, &ok);
+            std::set<WriteTarget> rt(wt.begin(), wt.end());
+            state.set_ref_field_targets(dst_path, rt, ok && !rt.empty());
+        } else if (field_ty->isPointerType()) {
             std::set<WriteTarget> ptr_targets;
             const bool ptr_ok = collect_pointer_expr_targets(init_expr, state, ptr_targets);
             state.set_ptr_targets(dst_path, ptr_targets, ptr_ok);

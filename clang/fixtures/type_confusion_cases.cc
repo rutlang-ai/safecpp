@@ -2170,6 +2170,158 @@ int ok_explicit_dtor_whole_union_then_reinit() {
     return u.a;
 }
 
+// Codex P2 regression 34: seed nested union facts after placement-constructing an alternative
+union PNewInnerU {
+    int a;
+    float b;
+    static void* operator new(size_t, void* p) noexcept { return p; }
+    static void operator delete(void*, void*) noexcept {}
+};
+struct PNewWrapInner {
+    PNewInnerU u;
+    static void* operator new(size_t, void* p) noexcept { return p; }
+    static void operator delete(void*, void*) noexcept {}
+};
+union PNewOuterAltU {
+    PNewInnerU u;
+    PNewWrapInner w;
+    int n;
+};
+
+int ok_placement_new_nested_union_alt_init() {
+    PNewOuterAltU o{.n = 0};
+    new (&o.u) PNewInnerU{.a = 1};
+    return o.u.a;
+}
+
+float bad_placement_new_nested_union_alt_wrong_member() {
+    PNewOuterAltU o{.n = 0};
+    new (&o.u) PNewInnerU{.a = 1};
+    return o.u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+float ok_placement_new_wrapper_struct_alt_init() {
+    PNewOuterAltU o{.n = 0};
+    new (&o.w) PNewWrapInner{{.b = 2.0f}};
+    return o.w.u.b;
+}
+
+int bad_placement_new_wrapper_struct_alt_wrong_member() {
+    PNewOuterAltU o{.n = 0};
+    new (&o.w) PNewWrapInner{{.b = 2.0f}};
+    return o.w.u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+
+int ok_placement_new_nested_union_value_init() {
+    PNewOuterAltU o{.n = 0};
+    new (&o.u) PNewInnerU{};
+    return o.u.a;
+}
+
+float bad_placement_new_nested_union_value_init_wrong() {
+    PNewOuterAltU o{.n = 0};
+    new (&o.u) PNewInnerU{};
+    return o.u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_placement_new_nested_union_default_uninit() {
+    PNewOuterAltU o{.n = 0};
+    new (&o.u) PNewInnerU;
+    return o.u.a;  // expected-warning {{[type] read from uninitialized union member 'a'}}
+}
+
+int bad_placement_new_mismatched_alloc_type() {
+    PNewOuterAltU o{.u = {.a = 1}};
+    new (&o.u) PNewInt{2};
+    return o.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_placement_new_subobject_of_inactive_alt() {
+    PNewOuterAltU o{.n = 0};
+    new (&o.w.u) PNewInnerU{.a = 1};  // expected-warning {{[type] union type confusion: accessing inactive member 'w' (active member is 'n')}}
+    return o.w.u.a;                   // expected-warning {{[type] union type confusion: reading inactive member 'w' (active member is 'n')}}
+}
+
+// Codex P2 regression 35: honor field in-class initializers and unwrap CXXDefaultInitExpr
+struct FieldInitUnionHolder {
+    RawPair u{.b = 1.0f};
+};
+struct OuterFieldInitHolder {
+    FieldInitUnionHolder s;
+};
+struct DerivedFieldInitHolder : FieldInitUnionHolder {};
+union UnionNsdmiNested {
+    RawPair u{.b = 1.0f};
+    int n;
+};
+struct UserCtorOverridesFieldInit {
+    RawPair u{.b = 1.0f};
+    UserCtorOverridesFieldInit() { u.a = 2; }
+};
+struct OuterUserCtorOverrides {
+    UserCtorOverridesFieldInit s;
+};
+
+float ok_struct_field_union_default_init() {
+    FieldInitUnionHolder s;
+    return s.u.b;
+}
+
+int bad_struct_field_union_default_init_wrong() {
+    FieldInitUnionHolder s;
+    return s.u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+
+float ok_struct_field_union_brace_init() {
+    FieldInitUnionHolder s{};
+    return s.u.b;
+}
+
+int bad_struct_field_union_brace_init_wrong() {
+    FieldInitUnionHolder s{};
+    return s.u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+
+float ok_outer_nested_field_default_init() {
+    OuterFieldInitHolder o;
+    return o.s.u.b;
+}
+
+float ok_outer_nested_field_brace_init() {
+    OuterFieldInitHolder o{};
+    return o.s.u.b;
+}
+
+float ok_derived_base_field_brace_init() {
+    DerivedFieldInitHolder d{};
+    return d.u.b;
+}
+
+float ok_union_nsdmi_nested_union_init() {
+    UnionNsdmiNested o;
+    return o.u.b;
+}
+
+int ok_explicit_override_field_default_init() {
+    FieldInitUnionHolder s{{.a = 2}};
+    return s.u.a;
+}
+
+float bad_explicit_override_field_default_init_wrong() {
+    FieldInitUnionHolder s{{.a = 2}};
+    return s.u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+float bad_user_default_ctor_overrides_field_default_init() {
+    UserCtorOverridesFieldInit s;
+    return s.u.b;  // expected-warning {{[type] unproven active union member 'b' on read}}
+}
+
+float bad_outer_wrapping_user_default_ctor_field_default_init() {
+    OuterUserCtorOverrides o;
+    return o.s.u.b;  // expected-warning {{[type] unproven active union member 'b' on read}}
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

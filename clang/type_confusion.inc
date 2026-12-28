@@ -887,17 +887,28 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                      QualType obj_type,
                                      const Expr* init,
                                      bool is_assign = false,
-                                     bool is_move_op = false) {
-        if (!init) return;
+                                     bool is_move_op = false,
+                                     unsigned depth = 0) {
+        if (!init || depth > 8) return;
         obj_type = obj_type.getCanonicalType().getUnqualifiedType();
         const RecordDecl* rd = obj_type->getAsRecordDecl();
         if (!rd || !rd->isCompleteDefinition()) return;
 
-        // Unwrap ExprWithCleanups / parens.
+        // Unwrap ExprWithCleanups / parens / CXXDefaultInitExpr.
         init = init->IgnoreParens();
-        if (const auto* ec = dyn_cast<ExprWithCleanups>(init)) {
-            init = ec->getSubExpr()->IgnoreParens();
+        for (unsigned d = 0; init && d < 8; ++d) {
+            if (const auto* ec = dyn_cast<ExprWithCleanups>(init)) {
+                init = ec->getSubExpr()->IgnoreParens();
+                continue;
+            }
+            if (const auto* die = dyn_cast<CXXDefaultInitExpr>(init)) {
+                init = die->getExpr();
+                if (init) init = init->IgnoreParens();
+                continue;
+            }
+            break;
         }
+        if (!init) return;
         if (const auto* ile = dyn_cast<InitListExpr>(init)) {
             if (ile->isSyntacticForm() && ile->getSemanticForm()) {
                 ile = ile->getSemanticForm();
@@ -906,6 +917,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (ile->getNumInits() == 0) {
                     if (const FieldDecl* df = default_union_active_field(rd, true)) {
                         state.set_union(prefix, UnionState::active(df));
+                        if (const Expr* field_init = df->getInClassInitializer()) {
+                            PathKey child = prefix;
+                            child.fields.push_back(df->getCanonicalDecl());
+                            seed_union_from_init(state, child, df->getType(), field_init, false,
+                                                 false, depth + 1);
+                        }
                     } else {
                         state.set_union(prefix, UnionState::unknown());
                     }
@@ -916,7 +933,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     PathKey child = prefix;
                     child.fields.push_back(active->getCanonicalDecl());
                     if (ile->getNumInits() >= 1) {
-                        seed_union_from_init(state, child, active->getType(), ile->getInit(0));
+                        seed_union_from_init(state, child, active->getType(), ile->getInit(0),
+                                             false, false, depth + 1);
                     }
                     return;
                 }
@@ -924,7 +942,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 return;
             }
             if (ile->getNumInits() == 0) {
-                seed_default_nested_unions(state, prefix, rd, true);
+                seed_default_nested_unions(state, prefix, rd, true, depth + 1);
                 return;
             }
             unsigned idx = 0;
@@ -934,7 +952,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     const Expr* base_init = ile->getInit(idx++);
                     const RecordDecl* brd = base.getType().getCanonicalType()->getAsRecordDecl();
                     if (!brd || !record_contains_union(brd)) continue;
-                    seed_union_from_init(state, prefix, base.getType(), base_init);
+                    seed_union_from_init(state, prefix, base.getType(), base_init, false, false,
+                                         depth + 1);
                 }
             }
             for (const FieldDecl* fd : rd->fields()) {
@@ -944,7 +963,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (!frd) continue;
                 PathKey child = prefix;
                 child.fields.push_back(fd->getCanonicalDecl());
-                seed_union_from_init(state, child, fd->getType(), field_init);
+                seed_union_from_init(state, child, fd->getType(), field_init, false, false,
+                                     depth + 1);
             }
             return;
         }
@@ -952,6 +972,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (is_value_init_expr(init)) {
                 if (const FieldDecl* df = default_union_active_field(rd, true)) {
                     state.set_union(prefix, UnionState::active(df));
+                    if (const Expr* field_init = df->getInClassInitializer()) {
+                        PathKey child = prefix;
+                        child.fields.push_back(df->getCanonicalDecl());
+                        seed_union_from_init(state, child, df->getType(), field_init, false, false,
+                                             depth + 1);
+                    }
                 } else {
                     state.set_union(prefix, UnionState::uninitialized());
                 }
@@ -963,6 +989,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         if (const FieldDecl* df =
                                 default_union_active_field(rd, ce->requiresZeroInitialization())) {
                             state.set_union(prefix, UnionState::active(df));
+                            if (const Expr* field_init = df->getInClassInitializer()) {
+                                PathKey child = prefix;
+                                child.fields.push_back(df->getCanonicalDecl());
+                                seed_union_from_init(state, child, df->getType(), field_init, false,
+                                                     false, depth + 1);
+                            }
                         } else {
                             state.set_union(prefix, UnionState::uninitialized());
                         }
@@ -1002,7 +1034,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
         // Struct containing unions: recursively initialize from default/value-init.
         if (is_value_init_expr(init)) {
-            seed_default_nested_unions(state, prefix, rd, true);
+            seed_default_nested_unions(state, prefix, rd, true, depth + 1);
             return;
         }
         // Unwrap implicit copy/move construction (`Outer b = a;`, `Outer b = Outer(a);`,
@@ -1038,17 +1070,18 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
         if (const auto* ce = dyn_cast<CXXConstructExpr>(init)) {
             if (ce->getNumArgs() == 0 && !ce->getConstructor()->isUserProvided()) {
-                seed_default_nested_unions(state, prefix, rd, ce->requiresZeroInitialization());
+                seed_default_nested_unions(state, prefix, rd, ce->requiresZeroInitialization(),
+                                           depth + 1);
                 return;
             }
             if (ce->getConstructor()->isUserProvided()) {
-                set_nested_unions_unknown(state, prefix, rd);
+                set_nested_unions_unknown(state, prefix, rd, depth);
                 return;
             }
         }
         // Unmodeled source expression (e.g. factory call, ternary, subscript, cast):
         // clear any prior nested union facts rather than retaining stale state.
-        set_nested_unions_unknown(state, prefix, rd);
+        set_nested_unions_unknown(state, prefix, rd, depth);
     }
 
     static bool record_contains_union(const RecordDecl* rd, unsigned depth = 0) {
@@ -1079,12 +1112,22 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             const FieldDecl* df = default_union_active_field(rd, value_init);
             if (df) {
                 state.set_union(prefix, UnionState::active(df));
+                if (const Expr* field_init = df->getInClassInitializer()) {
+                    PathKey child = prefix;
+                    child.fields.push_back(df->getCanonicalDecl());
+                    seed_union_from_init(state, child, df->getType(), field_init, false, false,
+                                         depth + 1);
+                }
             } else {
                 state.set_union(prefix, UnionState::uninitialized());
             }
             return;
         }
         if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+            if (cxx->hasUserProvidedDefaultConstructor()) {
+                set_nested_unions_unknown(state, prefix, rd, depth);
+                return;
+            }
             for (const CXXBaseSpecifier& base : cxx->bases()) {
                 const auto* brd = base.getType().getCanonicalType()->getAsRecordDecl();
                 if (!brd || !record_contains_union(brd)) continue;
@@ -1096,7 +1139,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (!frd || !record_contains_union(frd)) continue;
             PathKey child = prefix;
             child.fields.push_back(fd->getCanonicalDecl());
-            seed_default_nested_unions(state, child, frd, value_init, depth + 1);
+            if (const Expr* field_init = fd->getInClassInitializer()) {
+                seed_union_from_init(state, child, fd->getType(), field_init, false, false,
+                                     depth + 1);
+            } else {
+                seed_default_nested_unions(state, child, frd, value_init, depth + 1);
+            }
         }
     }
 
@@ -2630,32 +2678,37 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     state.set_union(entry.first, entry.second);
                 }
             }
+            auto seed_placement_target = [&]() {
+                if (!has_target_key) return;
+                const QualType alloc_ty =
+                    ne->getAllocatedType().getCanonicalType().getUnqualifiedType();
+                const QualType target_ty =
+                    target->getType().getCanonicalType().getUnqualifiedType();
+                if (alloc_ty != target_ty) return;
+                const RecordDecl* rd = target_ty->getAsRecordDecl();
+                if (!rd || !record_contains_union(rd)) return;
+                if (const Expr* pinit = ne->getInitializer()) {
+                    seed_union_from_init(state, target_key, target->getType(), pinit);
+                } else {
+                    seed_default_nested_unions(state, target_key, rd, /*value_init=*/false);
+                }
+            };
             if (chain_has_union_member(chain)) {
                 const bool is_subobject_target =
                     !chain.steps.empty() &&
                     (!chain.steps.back().field || !chain.steps.back().field->getParent() ||
                      !chain.steps.back().field->getParent()->isUnion());
                 bool activated = false;
+                bool write_ok = false;
                 self.handle_direct_union_write(target, state, diagnose, ne->getSourceRange(),
-                                               /*is_placement_new=*/true, &activated);
-                if (!activated && is_subobject_target && has_target_key) {
-                    if (const RecordDecl* rd =
-                            target->getType().getCanonicalType()->getAsRecordDecl()) {
-                        if (record_contains_union(rd)) {
-                            seed_union_from_init(state, target_key, target->getType(),
-                                                 ne->getInitializer());
-                        }
-                    }
+                                               /*is_placement_new=*/true, &activated,
+                                               /*pre_write_states=*/nullptr, &write_ok);
+                if (activated || (write_ok && is_subobject_target)) {
+                    seed_placement_target();
                 }
             } else if (has_target_key) {
                 state.invalidate_guards_prefix(target_key);
-                if (const RecordDecl* rd =
-                        target->getType().getCanonicalType()->getAsRecordDecl()) {
-                    if (record_contains_union(rd)) {
-                        seed_union_from_init(state, target_key, target->getType(),
-                                             ne->getInitializer());
-                    }
-                }
+                seed_placement_target();
             }
             return true;
         }

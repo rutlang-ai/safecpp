@@ -1424,19 +1424,34 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (isa<CXXNoexceptExpr>(s)) return true;
             if (const auto* lam = dyn_cast<LambdaExpr>(s)) {
                 for (const LambdaCapture& cap : lam->captures()) {
-                    if (cap.getCaptureKind() == LCK_ByRef && cap.capturesVariable()) {
-                        if (const auto* var = dyn_cast_or_null<VarDecl>(cap.getCapturedVar())) {
-                            if (!var->getType().getNonReferenceType().isConstQualified()) {
-                                escape_var(state, var);
-                                if (var->isInitCapture() && var->getInit()) {
-                                    escape_lvalue_targets(var->getInit());
-                                }
+                    if (!cap.capturesVariable()) continue;
+                    const auto* var = dyn_cast_or_null<VarDecl>(cap.getCapturedVar());
+                    if (!var) continue;
+                    const QualType vt = var->getType().getNonReferenceType();
+                    if (cap.getCaptureKind() == LCK_ByRef) {
+                        if (!vt.isConstQualified() || vt->isPointerType() ||
+                            var->getType()->isReferenceType()) {
+                            escape_var(state, var);
+                            if (var->isInitCapture() && var->getInit()) {
+                                escape_lvalue_targets(var->getInit());
+                            }
+                        }
+                    } else if (cap.getCaptureKind() == LCK_ByCopy) {
+                        // Capturing a pointer (even const T*) by copy stores an alias
+                        // in an untracked closure field; escape its possible pointees.
+                        if (vt->isPointerType()) {
+                            escape_var(state, var);
+                            if (var->isInitCapture() && var->getInit()) {
+                                escape_lvalue_targets(var->getInit());
                             }
                         }
                     }
                 }
                 for (Expr* init : lam->capture_inits()) {
                     if (!init) continue;
+                    if (!init->getType().isNull() && init->getType()->isPointerType()) {
+                        escape_lvalue_targets(init);
+                    }
                     StmtFlow init_flow(ctx, state, cfg_stmts, init, try_descend_calls, post_ops,
                                        exempted_addrof_exprs);
                     init_flow.TraverseStmt(init);
@@ -2311,6 +2326,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     auto it = owner.func_index.find(callee->getCanonicalDecl());
                     if (it != owner.func_index.end()) {
                         owner.emit_implicit_ctor_edge(it->second, anchor_expr, range);
+                        return true;
+                    }
+                    if (const auto* md = dyn_cast<CXXMethodDecl>(callee);
+                        md && md->isDefaulted() && !md->isDeleted() && !md->isTrivial() &&
+                        (md->isCopyAssignmentOperator() || md->isMoveAssignmentOperator())) {
+                        llvm::SmallPtrSet<const CXXMethodDecl*, 16> assign_visited;
+                        owner.expand_defaulted_assign(md, anchor_expr, range, assign_visited, 0);
                     }
                     return true;
                 }
@@ -2610,7 +2632,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
         ASTContext& ctx;
         llvm::DenseSet<const VarDecl*> seen;
-        llvm::DenseSet<const MaterializeTemporaryExpr*> seen_temps;
+        llvm::DenseSet<std::pair<const MaterializeTemporaryExpr*, uint64_t>> seen_temps;
+        uint64_t next_eval_instance_id = 1;
+        uint64_t current_eval_instance_id = 0;
         SourceRange default_arg_range;
         const Expr* current_ctor_init_root = nullptr;
         llvm::SmallPtrSet<const ParmVarDecl*, 8> active_default_args;
@@ -2852,6 +2876,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     ? SourceRange(dae->getUsedLocation())
                     : default_arg_range;
             llvm::SaveAndRestore<SourceRange> saved_range(default_arg_range, used_range);
+            llvm::SaveAndRestore<uint64_t> saved_instance(current_eval_instance_id,
+                                                          next_eval_instance_id++);
             const bool ok = TraverseStmt(dae->getExpr());
             if (param) active_default_args.erase(param);
             return ok;
@@ -2865,6 +2891,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     ? SourceRange(die->getUsedLocation())
                     : default_arg_range;
             llvm::SaveAndRestore<SourceRange> saved_range(default_arg_range, used_range);
+            llvm::SaveAndRestore<uint64_t> saved_instance(current_eval_instance_id,
+                                                          next_eval_instance_id++);
             const bool ok = TraverseStmt(die->getExpr());
             if (field) active_default_inits.erase(field);
             return ok;
@@ -2888,13 +2916,20 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
 
         bool VisitMaterializeTemporaryExpr(MaterializeTemporaryExpr* mte) {
-            if (!mte || !seen_temps.insert(mte).second) return true;
+            if (!mte || !seen_temps.insert({mte, current_eval_instance_id}).second) return true;
             const StorageDuration sd = mte->getStorageDuration();
             if (sd != SD_FullExpression && sd != SD_Automatic) return true;
             uint64_t bytes = 0;
             if (!size_and_align_for_type(mte->getType(), bytes)) return true;
             temporaries.emplace_back(effective_range(mte), bytes);
-            total_bytes = saturating_add_u64(total_bytes, bytes);
+            if (sd == SD_FullExpression) {
+                full_expr_outgoing_bytes = saturating_add_u64(full_expr_outgoing_bytes, bytes);
+                if (full_expr_outgoing_bytes > max_outgoing_bytes) {
+                    max_outgoing_bytes = full_expr_outgoing_bytes;
+                }
+            } else {
+                total_bytes = saturating_add_u64(total_bytes, bytes);
+            }
             return true;
         }
 

@@ -2297,3 +2297,70 @@ void ok_sequential_half_arg_calls() {
     (void)inner_half_arg(HalfFrame{});
     (void)inner_half_arg(HalfFrame{});
 }
+
+unsigned bad_lambda_byval_const_ptr_capture_cast(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    auto reset = [p] { *const_cast<unsigned*>(p) = 2; };
+    reset();
+    return 1 + bad_lambda_byval_const_ptr_capture_cast(d - 1);  // expected-warning {{recursive call to 'bad_lambda_byval_const_ptr_capture_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_lambda_init_capture_addrof_cast(unsigned d) {
+    if (!d) return 0;
+    auto reset = [q = &d] { *const_cast<unsigned*>(q) = 2; };
+    reset();
+    return 1 + bad_lambda_init_capture_addrof_cast(d - 1);  // expected-warning {{recursive call to 'bad_lambda_init_capture_addrof_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_lambda_init_capture_const_ptr_cast(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    auto reset = [q = p] { *const_cast<unsigned*>(q) = 2; };
+    reset();
+    return 1 + bad_lambda_init_capture_const_ptr_cast(d - 1);  // expected-warning {{recursive call to 'bad_lambda_init_capture_const_ptr_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned ok_lambda_byval_int_capture(unsigned d) {
+    if (!d) return 0;
+    auto copy = [d] { return d; };
+    (void)copy();
+    return 1 + ok_lambda_byval_int_capture(d - 1);
+}
+
+int bad_default_ctor_defaulted_assign_rec();
+struct CtorInitAssignMember {
+    CtorInitAssignMember& operator=(const CtorInitAssignMember&) {
+        bad_default_ctor_defaulted_assign_rec();  // expected-warning {{mutually recursive call to 'bad_default_ctor_defaulted_assign_rec' participates in an unbounded cycle with 'operator='}}
+        return *this;
+    }
+};
+struct CtorInitAssignAgg {
+    CtorInitAssignMember m;
+};
+struct CtorInitAssignHolder {
+    int n = (CtorInitAssignAgg{} = CtorInitAssignAgg{}, 0);
+};
+int bad_default_ctor_defaulted_assign_rec() {
+    CtorInitAssignHolder s;  // expected-warning {{mutually recursive call to 'operator=' participates in an unbounded cycle with 'bad_default_ctor_defaulted_assign_rec' (via defaulted assignment operator 'operator=' has no bounded depth guard)}}
+    return s.n;
+}
+
+void consume_default_half_ref(const HalfFrame& = HalfFrame{});
+void bad_two_default_arg_temps_same_full_expr() {  // expected-warning {{stack frame size of 'bad_two_default_arg_temps_same_full_expr' (24000 bytes) exceeds limit (16384 bytes)}}
+    (consume_default_half_ref(), consume_default_half_ref());
+}
+
+void ok_two_default_arg_temps_sequential() {
+    consume_default_half_ref();
+    consume_default_half_ref();
+}
+
+struct TwoDefaultHalfRefInit {
+    const HalfFrame& a = HalfFrame{};
+    const HalfFrame& b = HalfFrame{};
+};
+void bad_two_default_init_half_refs() {  // expected-warning {{stack frame size of 'bad_two_default_init_half_refs' (24016 bytes) exceeds limit (16384 bytes)}}
+    TwoDefaultHalfRefInit s{};
+    (void)s;
+}

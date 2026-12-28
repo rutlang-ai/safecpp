@@ -2736,4 +2736,74 @@ u8 good_rule_c_user_assign_op_public_rhs() {
     return *h.p;
 }
 
+// Codex round 24 (PRRT_kwDOWaTJHM7Jbxk-): propagate sensitivity from lambda return values.
+void bad_rule_c_lambda_return_sensitive(u8 secret SAFECPP_SENSITIVE) {
+    auto get_ref = [&] { return secret; };
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (get_ref()) use_public(1);
+
+    auto get_val = [=] { return secret; };
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (get_val()) use_public(1);
+
+    auto get_init = [s = secret] { return s; };
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (get_init()) use_public(1);
+
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if ([&] { return secret; }()) use_public(1);
+}
+
+void bad_rule_c_lambda_return_tainted_after_creation(u8 secret SAFECPP_SENSITIVE) {
+    u8 x = 0;
+    auto get_later = [&] { return x; };
+    x = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (get_later()) use_public(1);
+
+    u8 y = 0;
+    auto get_y = [&] { return y; };
+    y = secret;
+    u8 copy = get_y();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (copy) use_public(1);
+}
+
+u8 bad_rule_c_lambda_return_tainted_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    auto get_ptr = [&] { return table + secret; };
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *get_ptr();
+}
+
+void good_rule_c_lambda_return_public_and_ct(const u8* a SAFECPP_SENSITIVE, const u8* b,
+                                             u8 pub) {
+    auto get_pub = [&] { return pub; };
+    if (get_pub()) use_public(1);
+
+    auto cmp = [&] { return safecpp::constant_time_equal(a, b, 16); };
+    if (cmp()) use_public(1);
+}
+
+// Codex round 24 (PRRT_kwDOWaTJHM7JbxlC): preserve pointer-offset taint through calls.
+static const u8* ptr_identity(const u8* p) { return p; }
+static const u8* ptr_advance(const u8* base, u8 off) { return base + off; }
+
+u8 bad_rule_c_identity_call_tainted_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = ptr_identity(table + secret);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
+u8 bad_rule_c_advance_call_sensitive_integer(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *ptr_advance(table, secret);
+}
+
+u8 good_rule_c_identity_call_public_or_sensitive_ptr(const u8* table,
+                                                     const u8* secret_buf SAFECPP_SENSITIVE) {
+    const u8* p = ptr_identity(table);
+    const u8* q = ptr_identity(secret_buf);
+    return static_cast<u8>(*p ^ *q);
+}
+
 }  // namespace crypto_cases

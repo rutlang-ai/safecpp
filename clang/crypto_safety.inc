@@ -280,6 +280,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     std::map<const CXXRecordDecl*, std::set<FieldPath>> lambda_tainted_offset_caps;
     std::map<const FunctionDecl*, std::set<const VarDecl*>> lambda_wiped_caps;
     std::map<const CXXRecordDecl*, const LambdaExpr*> lambda_expr_by_closure;
+    std::set<const CXXRecordDecl*> lambda_returns_sensitive;
+    std::set<const CXXRecordDecl*> lambda_returns_tainted_offset;
 
     // Per-function state during CFG analysis.
     const FunctionDecl* current_fn = nullptr;
@@ -1834,6 +1836,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 if (has_annot(callee, "safecpp.redacted")) return false;
                 if (is_ct_verdict_callee(callee)) return false;
                 if (has_annot(callee, "safecpp.sensitive")) return true;
+                if (const auto* method = dyn_cast<CXXMethodDecl>(callee);
+                    method && method->getParent() && method->getParent()->isLambda()) {
+                    if (lambda_returns_sensitive.count(method->getParent())) return true;
+                }
             }
             if (is_sensitive_type(call->getType())) return true;
             if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
@@ -2074,6 +2080,35 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 }
             }
             return expr_has_tainted_pointer_offset(mem->getBase(), state, depth + 1);
+        }
+        if (const auto* call = dyn_cast<CallExpr>(expr);
+            call && call->getType()->isPointerType()) {
+            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call);
+                mcall && is_metadata_method_call(mcall))
+                return false;
+            if (const auto* callee = call->getDirectCallee()) {
+                if (has_annot(callee, "safecpp.redacted") || is_ct_verdict_callee(callee) ||
+                    is_secure_zero_callee(callee))
+                    return false;
+                if (const auto* method = dyn_cast<CXXMethodDecl>(callee);
+                    method && method->getParent() && method->getParent()->isLambda()) {
+                    if (lambda_returns_tainted_offset.count(method->getParent())) return true;
+                }
+            }
+            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                if (expr_has_tainted_pointer_offset(mcall->getImplicitObjectArgument(), state,
+                                                    depth + 1))
+                    return true;
+            }
+            for (const Expr* arg : call->arguments()) {
+                if (!arg) continue;
+                if (expr_has_tainted_pointer_offset(arg, state, depth + 1)) return true;
+                const QualType arg_ty = arg->getType().getNonReferenceType();
+                if (arg_ty->isIntegralOrEnumerationType() &&
+                    expr_is_sensitive(arg, state, depth + 1))
+                    return true;
+            }
+            return false;
         }
         return false;
     }
@@ -3787,6 +3822,15 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
         if (const auto* ret = dyn_cast<ReturnStmt>(stmt)) {
             if (!diagnose) process_lambdas_in_stmt(ret, state);
+            if (const Expr* rv = ret->getRetValue()) {
+                if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(current_fn);
+                    method && method->getParent() && method->getParent()->isLambda()) {
+                    const CXXRecordDecl* closure = method->getParent();
+                    if (expr_is_sensitive(rv, state)) lambda_returns_sensitive.insert(closure);
+                    if (expr_has_tainted_pointer_offset(rv, state))
+                        lambda_returns_tainted_offset.insert(closure);
+                }
+            }
             if (const VarDecl* returned = unwrap_returned_record_var(ret->getRetValue()))
                 state.dirty_locals.erase(returned);
             if (ret->getRetValue()) weaken_nested_ptr_inc_dec(ret->getRetValue(), state);

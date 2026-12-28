@@ -427,6 +427,20 @@ void bad_rule_b_non_volatile_loops() {
 
 // --- Rule C: Secret-dependent control flow & cache-timing lookup (CWE-208) ---
 
+using UInt4 = unsigned int __attribute__((ext_vector_type(4)));
+using UShort4 = unsigned short __attribute__((ext_vector_type(4)));
+
+void bad_rule_c_convertvector(bool* out, UInt4 secret SAFECPP_SENSITIVE) {
+    UShort4 converted = __builtin_convertvector(secret, UShort4);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (converted[0]) *out = true;
+}
+
+void good_rule_c_convertvector_public(bool* out, UInt4 value) {
+    UShort4 converted = __builtin_convertvector(value, UShort4);
+    if (converted[0]) *out = true;
+}
+
 int bad_rule_c_branches(u8 secret SAFECPP_SENSITIVE, const u8* sbox) {
     int out = 0;
     // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}

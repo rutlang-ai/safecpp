@@ -3596,6 +3596,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             return expr_is_sensitive(shuffle->getExpr(0), state, depth + 1) ||
                    expr_is_sensitive(shuffle->getExpr(1), state, depth + 1);
         }
+        if (const auto* convert = dyn_cast<ConvertVectorExpr>(expr))
+            return expr_is_sensitive(convert->getSrcExpr(), state, depth + 1);
 
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
             if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call);

@@ -4755,6 +4755,27 @@ int ok_glvalue_cond_branch_local_activation(bool cond) {
     return cond ? (u.a = 1, u.a) : (u.b = 2, u.b);
 }
 
+void bad_glvalue_cond_compound_update(bool cond) {
+    RawPair u{.a = 1};
+    (cond ? u.b : u.b) += 1.0f;  // expected-warning 2 {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_glvalue_cond_increment(bool cond) {
+    SameTypePair u{.a = 1};
+    ++(cond ? u.a : u.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+void ok_glvalue_cond_increment_active(bool cond) {
+    SameTypePair u{.a = 1};
+    ++(cond ? u.a : u.a);
+}
+
+void bad_glvalue_comma_wrapped_cond_compound_update(bool cond) {
+    SameTypePair u{.a = 1};
+    ((void)0, (cond ? u.b : u.a)) += 1;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
 struct GlvalueUnionWrap {
     RawPair u;
 };
@@ -4967,7 +4988,7 @@ int bad_glvalue_comma_compound_assign() {
 
 int bad_glvalue_cond_compound_assign(bool cond) {
     SameTypePair u{.a = 1};
-    (cond ? u.b : u.a) += 1;
+    (cond ? u.b : u.a) += 1;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
     return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
 

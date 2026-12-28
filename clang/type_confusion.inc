@@ -3176,6 +3176,42 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
         explicit PreScan(ASTContext& ctx) : ctx(ctx) {}
 
+        static const Expr* strip_glvalue_comma(const Expr* e) {
+            for (unsigned depth = 0; e && depth < 16; ++depth) {
+                e = strip_trivial(e);
+                if (const auto* bo = dyn_cast_or_null<BinaryOperator>(e);
+                    bo && bo->getOpcode() == BO_Comma) {
+                    e = bo->getRHS();
+                    continue;
+                }
+                break;
+            }
+            return e;
+        }
+
+        bool VisitUnaryOperator(UnaryOperator* uo) {
+            if (!uo) return true;
+            const auto op = uo->getOpcode();
+            const Expr* target = strip_glvalue_comma(uo->getSubExpr());
+            if ((op == UO_PreInc || op == UO_PostInc || op == UO_PreDec ||
+                 op == UO_PostDec) &&
+                (isa_and_nonnull<ConditionalOperator>(target) ||
+                 isa_and_nonnull<BinaryConditionalOperator>(target))) {
+                record_glvalue_read_leaves(uo->getSubExpr(), /*allow_cis=*/false);
+            }
+            return true;
+        }
+
+        bool VisitCompoundAssignOperator(CompoundAssignOperator* cao) {
+            if (!cao) return true;
+            const Expr* target = strip_glvalue_comma(cao->getLHS());
+            if (isa_and_nonnull<ConditionalOperator>(target) ||
+                isa_and_nonnull<BinaryConditionalOperator>(target)) {
+                record_glvalue_read_leaves(cao->getLHS(), /*allow_cis=*/false);
+            }
+            return true;
+        }
+
         bool TraverseInitListExpr(InitListExpr* ile) {
             if (!ile) return true;
             if (InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm()) {

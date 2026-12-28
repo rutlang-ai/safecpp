@@ -5419,6 +5419,36 @@ void ok_ms_abi_constructor_outgoing_stack() {
     (void)b;
     (void)value;
 }
+void* operator new(__SIZE_TYPE__, int, int, int, int, int, int) __attribute__((ms_abi));
+void bad_ms_abi_placement_new_outgoing_stack() {  // expected-warning {{stack frame size of 'bad_ms_abi_placement_new_outgoing_stack' (16416 bytes) exceeds limit (16384 bytes)}}
+    char b[16340];
+    int* p = new (1, 2, 3, 4, 5, 6) int;
+    (void)b;
+    (void)p;
+}
+void ok_ms_abi_placement_new_outgoing_stack() {
+    char b[16000];
+    int* p = new (1, 2, 3, 4, 5, 6) int;
+    (void)b;
+    (void)p;
+}
+using Win64PlacementVector = float __attribute__((vector_size(16)));
+extern Win64PlacementVector win64_placement_vector;
+void* operator new(__SIZE_TYPE__, int, ...) __attribute__((ms_abi));
+void bad_ms_abi_variadic_placement_vector() {  // expected-warning {{stack frame size of 'bad_ms_abi_variadic_placement_vector' (16408 bytes) exceeds limit (16384 bytes)}}
+    char b[16340];
+    int* p = new (1, win64_placement_vector) int;
+    (void)b;
+    (void)p;
+}
+struct SysvPlacementTag {};
+void* operator new(__SIZE_TYPE__, SysvPlacementTag, int, int, int, int, int);
+void ok_sysv_placement_new_outgoing_stack() {
+    char b[16340];
+    int* p = new (SysvPlacementTag{}, 2, 3, 4, 5, 6) int;
+    (void)b;
+    (void)p;
+}
 struct Win64LargeRecordCtor {
     Win64LargeRecordCtor(Win64LargeRecord) __attribute__((ms_abi));
 };

@@ -5760,6 +5760,29 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (!ne || ne->getNumPlacementArgs() == 0) return true;
             const FunctionDecl* op_new = ne->getOperatorNew();
             const unsigned first_placement_param = 1 + (ne->passAlignment() ? 1 : 0);
+            const CallingConv call_conv = op_new
+                ? op_new->getType()->castAs<FunctionType>()->getCallConv() : CC_C;
+            const auto& target = ctx.getTargetInfo().getTriple();
+            const bool is_win64_abi = call_conv == CC_Win64 ||
+                (target.getArch() == llvm::Triple::x86_64 && target.isOSWindows() &&
+                 call_conv != CC_X86_64SysV);
+            if (op_new && is_win64_abi) {
+                uint64_t call_bytes = 32;  // Microsoft x64 shadow space.
+                for (unsigned i = 0; i < ne->getNumPlacementArgs(); ++i) {
+                    const unsigned pidx = first_placement_param + i;
+                    const QualType param_ty = pidx < op_new->getNumParams()
+                        ? op_new->getParamDecl(pidx)->getType()
+                        : ne->getPlacementArg(i)->getType();
+                    record_win64_arg(param_ty, pidx, 0, call_bytes);
+                }
+                outgoing_args.emplace_back(effective_range(ne), call_bytes);
+                full_expr_outgoing_bytes =
+                    saturating_add_u64(full_expr_outgoing_bytes, call_bytes);
+                if (full_expr_outgoing_bytes > max_outgoing_bytes) {
+                    max_outgoing_bytes = full_expr_outgoing_bytes;
+                }
+                return true;
+            }
             CallArgRegs regs;
             regs.gpr_used = first_placement_param;
             uint64_t call_bytes = 0;

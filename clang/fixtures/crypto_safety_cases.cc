@@ -4425,4 +4425,96 @@ void good_rule_c_and_d_ref_member_clean(u8 pub) {
     safecpp::secure_zero(key, sizeof(key));
 }
 
+// Sol r38 follow-up: separate ref-lvalue vs pointee targets in ctor/method args & intermediate ref fields.
+struct PtrRefCtor {
+    const u8*& p;
+    PtrRefCtor(const u8*& q) : p(q) {}
+};
+
+struct MutPtrRefCtor {
+    u8*& p;
+    MutPtrRefCtor(u8*& q) : p(q) {}
+};
+
+u8 bad_rule_c_ptr_ref_ctor(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = table;
+    PtrRefCtor hp(p);
+    hp.p = table + secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
+void bad_rule_d_mut_ptr_ref_ctor() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[16]{};
+    u8 other[16]{};
+    u8* p1 = k1;
+    MutPtrRefCtor hp1(p1);
+    hp1.p = other;
+    safecpp::secure_zero(p1, sizeof(k1));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[16]{};
+    u8* p2 = nullptr;
+    MutPtrRefCtor hp2(p2);
+    hp2.p = k2;
+    fill_bytes(p2, sizeof(k2));
+}
+
+struct InnerRefTarget {
+    u8 x;
+    const u8* p;
+};
+
+struct RecRef {
+    InnerRefTarget& r;
+};
+
+struct RecRefCtor {
+    InnerRefTarget& r;
+    RecRefCtor(InnerRefTarget& q) : r(q) {}
+};
+
+u8 bad_rule_c_rec_ref_member(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    InnerRefTarget in1{0, table};
+    RecRef h1{in1};
+    h1.r.x = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (in1.x) use_public(1);
+
+    InnerRefTarget in2{0, table};
+    RecRefCtor h2(in2);
+    h2.r.x = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (in2.x) use_public(1);
+
+    InnerRefTarget in3{0, table};
+    RecRef h3{in3};
+    h3.r.p = table + secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 v = *in3.p;
+
+    InnerRefTarget in4{0, table};
+    RecRef h4{in4};
+    in4.x = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (h4.r.x) use_public(1);
+
+    return v;
+}
+
+void bad_rule_d_rec_ref_member() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k_in')}}
+    SAFECPP_SENSITIVE InnerRefTarget k_in{};
+    RecRef h{k_in};
+    h.r.x = 1;
+}
+
+void good_rule_c_rec_ref_member_clean(const u8* table, u8 pub) {
+    InnerRefTarget in{0, table};
+    RecRef h{in};
+    h.r.x = pub;
+    if (in.x) use_public(1);
+}
+
 }  // namespace crypto_cases

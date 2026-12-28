@@ -1473,11 +1473,11 @@ int bad_assign_inactive_wrapped_deleted_default_ctor() {
     return u.w.m.x;                                 // expected-warning {{[type] union type confusion: reading inactive member 'w' (active member is 'a')}}
 }
 
-int bad_assign_inactive_deleted_dtor(const DeletedDtorS& src) {
+int ok_assign_inactive_deleted_dtor(const DeletedDtorS& src) {
     DeletedDefaultU u;
     u.a = 1;
-    u.d = src;     // expected-warning {{[type] union type confusion: assigning to inactive non-trivial member 'd' does not begin its lifetime; use placement new or safecpp::tagged_union}}
-    return u.d.x;  // expected-warning {{[type] union type confusion: reading inactive member 'd' (active member is 'a')}}
+    u.d = src;
+    return u.d.x;
 }
 
 struct TrivDefaultS {
@@ -3539,6 +3539,31 @@ int bad_activate_nontriv_ctor_and_dtor_subobject() {
     u.n = 0;
     u.bad.x = 4;     // expected-warning {{[type] union type confusion: assigning to inactive non-trivial member 'bad' does not begin its lifetime; use placement new or safecpp::tagged_union}}
     return u.bad.x;  // expected-warning {{[type] union type confusion: reading inactive member 'bad' (active member is 'n')}}
+}
+
+struct DeletedDtorScalarMember {
+    int x;
+    constexpr ~DeletedDtorScalarMember() = delete;
+};
+union DeletedDtorActivationUnion {
+    DeletedDtorScalarMember s;
+    int i;
+    constexpr DeletedDtorActivationUnion() : i(1) {}
+    constexpr ~DeletedDtorActivationUnion() {}
+};
+
+constexpr int ok_activate_deleted_dtor_subobject() {
+    DeletedDtorActivationUnion u;
+    u.s.x = 42;
+    return u.s.x;
+}
+static_assert(ok_activate_deleted_dtor_subobject() == 42);
+
+int bad_activate_deleted_default_ctor_control() {
+    DeletedDefaultU u;
+    u.a = 1;
+    u.s.x = 42;  // expected-warning {{[type] union type confusion: assigning to inactive non-trivial member 's' does not begin its lifetime; use placement new or safecpp::tagged_union}}
+    return u.s.x;  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'a')}}
 }
 
 // Codex P2 regression 54: mutable unions exposed through const-ref/ptr lambda captures

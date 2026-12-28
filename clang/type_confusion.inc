@@ -2238,10 +2238,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
     // C++ [class.union.general]: simple assignment to an inactive union member only
     // implicitly begins its lifetime when the member type (unwrapping arrays) has a
-    // trivial, non-deleted default constructor (and non-deleted destructor).
-    // Checks fields/bases recursively so lazily-declared deleted implicit special
-    // members (e.g. `const` or reference members, or wrappers around deleted ctors/dtors)
-    // are caught without asserting in Clang's lazy Sema queries.
+    // trivial, non-deleted default constructor.
+    // Check fields and bases recursively so a deleted default constructor of the
+    // containing member type (e.g. from `const` or reference members) is caught without
+    // asserting in Clang's lazy Sema queries. A deleted destructor on the member type
+    // does not prevent implicit activation.
     static bool can_implicitly_activate_type(QualType ty, unsigned depth = 0) {
         if (depth > 16) return false;
         ty = ty.getCanonicalType().getUnqualifiedType();
@@ -2258,12 +2259,6 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
         for (const CXXConstructorDecl* ctor : cxx->ctors()) {
             if (ctor->isDefaultConstructor() && ctor->isDeleted()) return false;
-        }
-        if (const CXXDestructorDecl* dtor = cxx->getDestructor(); dtor && dtor->isDeleted()) {
-            return false;
-        }
-        if (!cxx->needsOverloadResolutionForDestructor() && cxx->defaultedDestructorIsDeleted()) {
-            return false;
         }
         if (!cxx->isUnion()) {
             for (const CXXBaseSpecifier& base : cxx->bases()) {

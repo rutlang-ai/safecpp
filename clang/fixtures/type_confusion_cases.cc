@@ -1176,6 +1176,18 @@ void save_global_ptr(RawPair*);
 
 static RawPair g_static_union;
 
+static RawPair g_lambda_capture_union;
+static int g_lambda_capture_inactive_read =
+    (g_lambda_capture_union.a = 1,
+     (void)[x = (g_lambda_capture_union.b = 2.0f)] {},
+     g_lambda_capture_union.a);  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+
+static RawPair g_lambda_body_union;
+static int g_global_init_ignores_uncalled_lambda_body =
+    (g_lambda_body_union.a = 1,
+     (void)[x = 0] { g_lambda_body_union.b = 2.0f; },
+     g_lambda_body_union.a);
+
 int bad_unknown_call_invalidates_global_union() {
     g_static_union.a = 1;
     opaque_mutate();

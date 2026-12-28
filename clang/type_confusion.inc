@@ -4523,6 +4523,14 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
         bool TraverseLambdaExpr(LambdaExpr* le) {
             if (!le) return true;
+            // Linear initializer analysis has no CFG statement for an init-capture,
+            // so evaluate those expressions here. Lambda bodies are not evaluated
+            // when the closure is constructed and remain excluded from this walk.
+            if (cfg_stmts.empty()) {
+                for (Expr* init : le->capture_inits()) {
+                    if (init && !TraverseStmt(init)) return false;
+                }
+            }
             // Capturing a union or guarded pointer by non-const reference (or by const
             // reference/pointer when it exposes a mutable union) escapes it.
             for (const LambdaCapture& cap : le->captures()) {

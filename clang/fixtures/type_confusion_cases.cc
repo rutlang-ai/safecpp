@@ -273,9 +273,10 @@ union StructAndBuf {
     char buf[8];
 };
 
-void bad_subobject_write_uninit() {
+int ok_subobject_write_activates_trivial_struct() {
     StructAndBuf u;
-    u.s.x = 1;  // expected-warning {{[type] write from uninitialized union member 's'}}
+    u.s.x = 1;
+    return u.s.x;
 }
 
 char bad_array_member_read_inactive() {
@@ -284,10 +285,10 @@ char bad_array_member_read_inactive() {
     return u.buf[0];  // expected-warning {{[type] union type confusion: reading inactive member 'buf' (active member is 's')}}
 }
 
-char bad_array_member_uninit() {
+char ok_array_member_write_activates_scalar_array() {
     StructAndBuf u;
-    u.buf[0] = 'x';  // expected-warning {{[type] write from uninitialized union member 'buf'}}
-    return u.buf[0]; // expected-warning {{[type] read from uninitialized union member 'buf'}}
+    u.buf[0] = 'x';
+    return u.buf[0];
 }
 
 char ok_array_member_read_active() {
@@ -986,15 +987,16 @@ int ok_ptr_union_subobject_write(SubObjUnion* p) {
     return p->s.x;
 }
 
-void bad_ptr_union_subobject_write_inactive(SubObjUnion* p) {
+float bad_ptr_union_subobject_write_reactivates_and_invalidates_old(SubObjUnion* p) {
     p->f = 1.0f;
-    p->s.x = 3;  // expected-warning {{[type] union type confusion: accessing inactive member 's' (active member is 'f')}}
+    p->s.x = 3;
+    return p->f;  // expected-warning {{[type] union type confusion: reading inactive member 'f' (active member is 's')}}
 }
 
 int bad_ptr_union_subobject_write_via_alias(SubObjUnion* p, SubObjUnion* alias) {
     p->s = PayloadS{1, 2};
-    alias->s.x = 3;  // expected-warning {{[type] unproven active union member 's' on write}}
-    return p->s.x;   // expected-warning {{[type] unproven active union member 's' on read}}
+    alias->s.x = 3;
+    return p->s.x;  // expected-warning {{[type] unproven active union member 's' on read}}
 }
 
 // Codex P2 regression 7: escaped local unions/guards invalidated on subsequent alias writes
@@ -1995,6 +1997,68 @@ int bad_ptr_union_compound_update_invalidates_other_alias(RawPair* p, RawPair* a
     alias->a = 2;
     alias->a += 3;
     return p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+// Codex P2 regression 31: activate eligible union members on simple subobject assignments
+int ok_nested_subobject_assign_activates_chain() {
+    OuterSubUnion v;
+    v.s.u.a = 1;
+    return v.s.u.a;
+}
+
+float bad_nested_subobject_assign_then_read_other_inner() {
+    OuterSubUnion v;
+    v.s.u.a = 1;
+    return v.s.u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_nested_subobject_assign_then_read_other_outer() {
+    OuterSubUnion v;
+    v.s.u.a = 1;
+    return v.n;  // expected-warning {{[type] union type confusion: reading inactive member 'n' (active member is 's')}}
+}
+
+int ok_ptr_subobject_assign_activates_trivial(SubObjUnion* p) {
+    p->s.x = 1;
+    return p->s.x;
+}
+
+int bad_subobject_assign_inactive_nontrivial_struct() {
+    NonTrivDefaultU u;
+    u.a = 1;
+    u.s.x = 2;     // expected-warning {{[type] union type confusion: assigning to inactive non-trivial member 's' does not begin its lifetime; use placement new or safecpp::tagged_union}}
+    return u.s.x;  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'a')}}
+}
+
+void bad_subobject_compound_assign_inactive_trivial() {
+    StructAndBuf u;
+    u.s.x += 1;  // expected-warning {{[type] read from uninitialized union member 's'}}
+}
+
+union PtrAndIntU {
+    PayloadS* p;
+    int n;
+};
+
+void bad_subobject_deref_through_inactive_ptr() {
+    PtrAndIntU u{.n = 1};
+    u.p->x = 1;  // expected-warning {{[type] union type confusion: reading inactive member 'p' (active member is 'n')}} expected-warning {{[type] union type confusion: accessing inactive member 'p' (active member is 'n')}}
+}
+
+struct SiblingNestedS {
+    RawPair u;
+    int x;
+};
+union SiblingNestedU {
+    SiblingNestedS s;
+    int n;
+};
+
+int bad_subobject_assign_clears_sibling_nested_union() {
+    SiblingNestedU v{.s = {{.a = 1}, 0}};
+    v.n = 2;
+    v.s.x = 3;
+    return v.s.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
 
 Foo* ok_opaque_void_callback(void* ctx) {

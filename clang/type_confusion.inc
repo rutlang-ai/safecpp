@@ -1331,31 +1331,52 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         return fd && can_implicitly_activate_type(fd->getType(), 0);
     }
 
-    // If `lhs` is a direct write to a union member (e.g. `u.a` or `s.u.a`), check
-    // any outer unions along the path are active and activate `last.field` when eligible.
-    bool handle_direct_union_write(const Expr* lhs,
-                                   FlowState& state,
-                                   bool diagnose,
-                                   SourceRange diag_range,
-                                   bool is_placement_new = false,
-                                   bool* activated_out = nullptr,
-                                   const UnionState* pre_write_state = nullptr) {
+    // If `lhs` writes to a union member (e.g. `u.a`, `s.u.a`) or through a member/array
+    // subobject of a union member (e.g. `u.s.x = 1`, `u.buf[0] = 'x'`), check and (for
+    // eligible trivial alternatives on simple assignment) activate every union step along
+    // the access chain per C++ [class.union].
+    bool handle_direct_union_write(
+        const Expr* lhs,
+        FlowState& state,
+        bool diagnose,
+        SourceRange diag_range,
+        bool is_placement_new = false,
+        bool* activated_out = nullptr,
+        const llvm::SmallVectorImpl<std::pair<size_t, UnionState>>* pre_write_states = nullptr,
+        bool* ok_out = nullptr) {
         if (activated_out) *activated_out = false;
+        if (ok_out) *ok_out = false;
         const UnionAccessChain chain = extract_union_chain(lhs);
         if (!chain_has_union_member(chain)) return false;
 
-        // If the last step is NOT a union member (e.g. `u.s.x = 1` or `u.buf[0] = 'a'`),
-        // this writes through a subobject of a union member; it does not activate it.
-        const AccessStep& last = chain.steps.back();
-        if (!last.field || !last.field->getParent() || !last.field->getParent()->isUnion()) {
-            if (diagnose) check_union_access(lhs, state, false, "write", diag_range);
-            return true;
-        }
+        auto lookup_pre_state = [&](size_t step_idx, const PathKey& ukey) -> UnionState {
+            if (pre_write_states) {
+                for (const auto& entry : *pre_write_states) {
+                    if (entry.first == step_idx) return entry.second;
+                }
+            }
+            return state.lookup_union(ukey, ukey.is_local_object());
+        };
 
-        // Verify any outer union enclosing the target union is active at the step selecting it.
-        for (size_t i = 0; i + 1 < chain.steps.size(); ++i) {
+        auto report_inactive = [&](const FieldDecl* fd, const UnionState& ustate) {
+            if (!diagnose) return;
+            if (ustate.kind == UnionState::Kind::Uninitialized) {
+                report(diag_range,
+                       "write from uninitialized union member '" + fd->getNameAsString() + "'");
+            } else if (ustate.kind == UnionState::Kind::Active) {
+                report(diag_range, "union type confusion: accessing inactive member '" +
+                                       fd->getNameAsString() + "' (active member is '" +
+                                       ustate.active_field->getNameAsString() + "')");
+            } else {
+                report(diag_range,
+                       "unproven active union member '" + fd->getNameAsString() + "' on write");
+            }
+        };
+
+        for (size_t i = 0; i < chain.steps.size(); ++i) {
             const AccessStep& st = chain.steps[i];
             if (!st.field || !st.field->getParent() || !st.field->getParent()->isUnion()) continue;
+            const bool is_last_step = (i + 1 == chain.steps.size());
             bool key_valid = chain.has_root;
             PathKey ukey;
             if (key_valid) {
@@ -1368,71 +1389,58 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     ukey.fields.push_back(chain.steps[j].is_deref ? nullptr : chain.steps[j].field);
                 }
             }
-            const UnionState ustate =
-                key_valid ? state.lookup_union(ukey, ukey.is_local_object()) : UnionState::unknown();
-            if (ustate.kind != UnionState::Kind::Active ||
-                ustate.active_field != st.field->getCanonicalDecl()) {
-                if (diagnose) {
-                    if (ustate.kind == UnionState::Kind::Uninitialized) {
-                        report(diag_range, "write from uninitialized union member '" +
-                                               st.field->getNameAsString() + "'");
-                    } else if (ustate.kind == UnionState::Kind::Active) {
-                        report(diag_range,
-                               "union type confusion: accessing inactive member '" +
-                                   st.field->getNameAsString() + "' (active member is '" +
-                                   ustate.active_field->getNameAsString() + "')");
-                    } else {
-                        report(diag_range, "unproven active union member '" +
-                                               st.field->getNameAsString() + "' on write");
-                    }
+            if (!key_valid) {
+                if (!is_last_step) {
+                    report_inactive(st.field, UnionState::unknown());
+                    return true;
                 }
-                return true;
+                continue;
             }
-        }
 
-        // Direct write activates `last.field` on its owning union.
-        if (chain.has_root) {
-            PathKey ukey;
-            ukey.root = chain.is_this_root ? nullptr : chain.root;
-            bool key_valid = true;
-            for (size_t j = 0; j + 1 < chain.steps.size(); ++j) {
-                if (chain.steps[j].is_array_elem) {
-                    key_valid = false;
+            const UnionState cur_state = lookup_pre_state(i, ukey);
+            const bool already_active = cur_state.kind == UnionState::Kind::Active &&
+                                        cur_state.active_field == st.field->getCanonicalDecl();
+            bool has_later_deref = false;
+            for (size_t j = i + 1; j < chain.steps.size(); ++j) {
+                if (chain.steps[j].is_deref) {
+                    has_later_deref = true;
                     break;
                 }
-                ukey.fields.push_back(chain.steps[j].is_deref ? nullptr : chain.steps[j].field);
             }
-            if (key_valid) {
-                const UnionState cur_state =
-                    pre_write_state ? *pre_write_state
-                                    : state.lookup_union(ukey, ukey.is_local_object());
-                const bool already_active =
-                    cur_state.kind == UnionState::Kind::Active &&
-                    cur_state.active_field == last.field->getCanonicalDecl();
-                if (!is_placement_new && !already_active &&
-                    !can_implicitly_activate_union_member(last.field)) {
+
+            if (!already_active) {
+                if (!is_last_step && (is_placement_new || has_later_deref)) {
+                    report_inactive(st.field, cur_state);
+                    return true;
+                }
+                if (!is_placement_new && !can_implicitly_activate_union_member(st.field)) {
                     if (diagnose) {
                         report(diag_range,
                                "union type confusion: assigning to inactive non-trivial member '" +
-                                   last.field->getNameAsString() +
+                                   st.field->getNameAsString() +
                                    "' does not begin its lifetime; use placement new or "
                                    "safecpp::tagged_union");
                     }
                     return true;
                 }
-                // Any nested union inside the newly activated member is overwritten/unknown
-                // unless handled by initializer seeding.
+            }
+
+            // Clear stale nested unions when activating a different member or overwriting
+            // the final union member directly; preserve nested unions when merely passing
+            // through an already-active enclosing member.
+            if (!already_active || is_last_step) {
                 PathKey member_key = ukey;
-                member_key.fields.push_back(last.field->getCanonicalDecl());
-                if (const auto* frd = last.field->getType().getCanonicalType()->getAsRecordDecl()) {
+                member_key.fields.push_back(st.field->getCanonicalDecl());
+                if (const auto* frd = st.field->getType().getCanonicalType()->getAsRecordDecl()) {
                     if (record_contains_union(frd)) {
                         set_nested_unions_unknown(state, member_key, frd);
                     }
                 }
-                state.set_union(ukey, UnionState::active(last.field));
-                if (activated_out) *activated_out = true;
             }
+            state.set_union(ukey, UnionState::active(st.field));
+            if (is_last_step && activated_out) *activated_out = true;
         }
+        if (ok_out) *ok_out = true;
         return true;
     }
 
@@ -2348,11 +2356,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
             }
 
-            // Check whether `lhs` is a subobject write inside an active member of a
-            // pointer-rooted or `this`-rooted union (e.g. `p->s.x = 3`). If so, verify
-            // pre-write union states first, invalidate all other potentially aliased
-            // deref unions/guards, and preserve the target union's own enclosing active
-            // member fact (writing `p->s.x` cannot change `p`'s active member `s`).
+            // Snapshot pre-write active-member states for every union step along `lhs`
+            // before invalidating aliased deref unions/guards so `p->s = ...;`,
+            // `this->s = ...;`, and `p->s.x = ...;` see their true pre-write state
+            // while still invalidating other potentially aliased pointers.
             const UnionAccessChain lhs_chain = extract_union_chain(lhs);
             const bool is_subobject_union_write =
                 chain_has_union_member(lhs_chain) && lhs_chain.has_root &&
@@ -2360,9 +2367,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 (!lhs_chain.steps.back().field || !lhs_chain.steps.back().field->getParent() ||
                  !lhs_chain.steps.back().field->getParent()->isUnion());
 
-            if (is_subobject_union_write && (!has_lhs_key || state.is_aliased_key(lhs_key))) {
-                llvm::SmallVector<std::pair<PathKey, UnionState>, 4> preserved_enclosing;
-                for (size_t i = 0; i + 1 < lhs_chain.steps.size(); ++i) {
+            llvm::SmallVector<std::pair<size_t, UnionState>, 4> pre_union_states;
+            if (chain_has_union_member(lhs_chain) && lhs_chain.has_root) {
+                for (size_t i = 0; i < lhs_chain.steps.size(); ++i) {
                     const AccessStep& st = lhs_chain.steps[i];
                     if (!st.field || !st.field->getParent() || !st.field->getParent()->isUnion()) {
                         continue;
@@ -2380,61 +2387,27 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                                   : lhs_chain.steps[j].field);
                     }
                     if (!key_ok) break;
-                    const UnionState pre_st = state.lookup_union(ukey, ukey.is_local_object());
-                    if (pre_st.kind == UnionState::Kind::Active &&
-                        pre_st.active_field == st.field->getCanonicalDecl()) {
-                        preserved_enclosing.push_back({ukey, pre_st});
-                    }
-                }
-                (void)self.handle_direct_union_write(lhs, state, diagnose, range);
-                state.invalidate_all_deref_unions();
-                state.invalidate_all_deref_guards();
-                for (const auto& entry : preserved_enclosing) {
-                    state.set_union(entry.first, entry.second);
-                }
-                return;
-            }
-
-            // Snapshot the target union's pre-write state before invalidating aliased
-            // deref unions so `p->s = NonTrivDefaultS{};` / `this->s = ...;` right after
-            // placement new recognizes `s` as already active while still invalidating
-            // other potentially aliased pointers.
-            bool has_pre_target = false;
-            UnionState pre_target_state;
-            if (!is_subobject_union_write && chain_has_union_member(lhs_chain) &&
-                lhs_chain.has_root && !lhs_chain.steps.empty()) {
-                PathKey ukey;
-                ukey.root = lhs_chain.is_this_root ? nullptr : lhs_chain.root;
-                bool ok = true;
-                for (size_t j = 0; j + 1 < lhs_chain.steps.size(); ++j) {
-                    if (lhs_chain.steps[j].is_array_elem) {
-                        ok = false;
-                        break;
-                    }
-                    ukey.fields.push_back(lhs_chain.steps[j].is_deref
-                                              ? nullptr
-                                              : lhs_chain.steps[j].field);
-                }
-                if (ok) {
-                    has_pre_target = true;
-                    pre_target_state = state.lookup_union(ukey, ukey.is_local_object());
+                    pre_union_states.push_back(
+                        {i, state.lookup_union(ukey, ukey.is_local_object())});
                 }
             }
 
             // Writing through a pointer/this/unresolved lvalue may alias any other
             // pointee-rooted union or guarded object, so invalidate before recording
             // the newly written active member for `lhs` itself.
-            if (!has_lhs_key || state.is_aliased_key(lhs_key)) {
+            const bool is_aliased_write = !has_lhs_key || state.is_aliased_key(lhs_key);
+            if (is_aliased_write) {
                 state.invalidate_all_deref_unions();
                 state.invalidate_all_deref_guards();
             }
 
             bool activated = false;
+            bool write_ok = false;
             if (self.handle_direct_union_write(lhs, state, diagnose, range,
                                                /*is_placement_new=*/false, &activated,
-                                               has_pre_target ? &pre_target_state : nullptr)) {
+                                               &pre_union_states, &write_ok)) {
                 if (!activated) {
-                    if (is_subobject_union_write && has_lhs_key) {
+                    if (write_ok && is_subobject_union_write && has_lhs_key && !is_aliased_write) {
                         if (const RecordDecl* rd =
                                 lhs->getType().getCanonicalType()->getAsRecordDecl()) {
                             if (record_contains_union(rd)) {

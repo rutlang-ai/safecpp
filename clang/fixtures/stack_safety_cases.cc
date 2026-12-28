@@ -2114,6 +2114,31 @@ unsigned bad_explicit_object_operator_mutation(unsigned d) {
     return 1 + bad_explicit_object_operator_mutation(d - 1);  // expected-warning {{recursive call to 'bad_explicit_object_operator_mutation' has no bounded depth guard or safecpp::recursion_budget descent}}
 }
 
+struct StaticSubscriptMutator {
+    static void operator[](unsigned& value) { value = 2; }
+};
+unsigned bad_static_subscript_operator_mutation(unsigned d) {
+    if (!d) return 0;
+    StaticSubscriptMutator{}[d];
+    return 1 + bad_static_subscript_operator_mutation(d - 1);  // expected-warning {{recursive call to 'bad_static_subscript_operator_mutation' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+struct StaticSubscriptReader {
+    static unsigned operator[](const unsigned& value) { return value; }
+};
+unsigned ok_static_subscript_operator_readonly(unsigned d) {
+    if (!d) return 0;
+    return StaticSubscriptReader{}[d] + ok_static_subscript_operator_readonly(d - 1);
+}
+
+struct StaticSubscriptBudgetStepper {
+    static int operator[](safecpp::recursion_budget<16> b) {
+        safecpp::recursion_budget<16> next;
+        if (!b.try_descend(&next)) return 0;
+        return 1 + StaticSubscriptBudgetStepper{}[next];
+    }
+};
+
 struct ExplicitObjectReader {
     unsigned operator()(this const ExplicitObjectReader&, const unsigned& value) {
         return value;

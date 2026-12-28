@@ -469,6 +469,23 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         return ty->getPointeeType().getCanonicalType().getUnqualifiedType();
     }
 
+    static bool operator_call_param_index(const CXXOperatorCallExpr* call,
+                                          const FunctionDecl* callee,
+                                          unsigned arg_idx,
+                                          unsigned& param_idx) {
+        param_idx = arg_idx;
+        const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
+        if (!call || !method) return true;
+        if (method->isStatic() && call->getOperator() == OO_Subscript) {
+            if (arg_idx == 0) return false;
+            param_idx = arg_idx - 1;
+        } else if (!method->isStatic() && !method->isExplicitObjectMemberFunction()) {
+            if (arg_idx == 0) return false;
+            param_idx = arg_idx - 1;
+        }
+        return true;
+    }
+
     static void collect_lvalue_targets(const Expr* expr,
                                        llvm::SmallVectorImpl<const VarDecl*>& out,
                                        unsigned depth = 0) {
@@ -543,20 +560,20 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
                 const FunctionProtoType* indirect_proto =
                     callee ? nullptr : resolve_call_indirect_proto(call->getCallee());
+                const auto* op_call = dyn_cast<CXXOperatorCallExpr>(call);
                 for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                     const Expr* arg = call->getArg(i);
                     if (!arg) continue;
                     QualType param_ty;
                     if (callee) {
                         unsigned pidx = i;
-                        if (isa<CXXOperatorCallExpr>(call) && isa<CXXMethodDecl>(callee) &&
-                            !cast<CXXMethodDecl>(callee)->isStatic() &&
-                            !cast<CXXMethodDecl>(callee)->isExplicitObjectMemberFunction()) {
-                            if (i == 0) {
+                        if (op_call &&
+                            !operator_call_param_index(op_call, callee, i, pidx)) {
+                            const auto* method = dyn_cast<CXXMethodDecl>(callee);
+                            if (method && !method->isStatic() && i == 0) {
                                 collect_lvalue_targets(arg, out, depth + 1);
-                                continue;
                             }
-                            pidx = i - 1;
+                            continue;
                         }
                         if (pidx < callee->getNumParams()) {
                             param_ty = callee->getParamDecl(pidx)->getType();
@@ -617,13 +634,17 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
         const auto* call = dyn_cast<CallExpr>(call_expr);
         if (!call) return nullptr;
-        unsigned arg_idx = param_idx;
-        if (isa<CXXOperatorCallExpr>(call)) {
-            if (const auto* method = dyn_cast<CXXMethodDecl>(callee);
-                method && !method->isStatic() && !method->isExplicitObjectMemberFunction()) {
-                arg_idx = param_idx + 1;
+        if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(call)) {
+            for (unsigned arg_idx = 0; arg_idx < call->getNumArgs(); ++arg_idx) {
+                unsigned mapped_param_idx = 0;
+                if (operator_call_param_index(op_call, callee, arg_idx, mapped_param_idx) &&
+                    mapped_param_idx == param_idx) {
+                    return call->getArg(arg_idx);
+                }
             }
+            return nullptr;
         }
+        unsigned arg_idx = param_idx;
         return arg_idx < call->getNumArgs() ? call->getArg(arg_idx) : nullptr;
     }
 
@@ -2590,13 +2611,15 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 unsigned pidx = i;
                 const auto* op_call = dyn_cast<CXXOperatorCallExpr>(call);
                 const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
-                const bool is_member_op_this =
-                    op_call && method && !method->isStatic() &&
-                    !method->isExplicitObjectMemberFunction() && i == 0;
-                if (op_call && method && !method->isStatic() &&
-                    !method->isExplicitObjectMemberFunction() && i > 0) {
-                    pidx = i - 1;
+                if (op_call && method && method->isStatic() &&
+                    op_call->getOperator() == OO_Subscript &&
+                    !operator_call_param_index(op_call, callee, i, pidx)) {
+                    continue;
                 }
+                const bool is_operator_receiver = op_call &&
+                    !operator_call_param_index(op_call, callee, i, pidx);
+                const bool is_member_op_this = is_operator_receiver && method &&
+                    !method->isStatic();
                 const bool ptr_is_readonly =
                     !is_member_op_this && is_const_ptr_or_ref_param_readonly(ctx, call, pidx);
                 if (const auto* target = extract_addrof_var(a)) {
@@ -5445,19 +5468,19 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     !method->isExplicitObjectMemberFunction();
                 const bool is_static_subscript = op_call && method && method->isStatic() &&
                     op_call->getOperator() == OO_Subscript;
-                if (is_static_subscript && i == 0) {
+                const bool has_param = !op_call ||
+                    operator_call_param_index(op_call, callee, i, pidx);
+                if (!has_param && is_static_subscript) {
                     // C++23 keeps the syntactic object in the AST, but a static
                     // operator[] has no implicit object parameter in the ABI.
                     continue;
                 }
-                if (is_static_subscript) pidx = i - 1;
                 if (is_member_operator) {
-                    if (i == 0) {
+                    if (!has_param) {
                         // The explicit object argument occupies the first Win64 slot.
                         if (hidden_slots + i >= 4) call_bytes = saturating_add_u64(call_bytes, 8);
                         continue;
                     }
-                    pidx = i - 1;
                 }
                 if (callee && pidx < callee->getNumParams()) {
                     arg_ty = callee->getParamDecl(pidx)->getType();
@@ -5734,16 +5757,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     const auto* method = dyn_cast<CXXMethodDecl>(callee);
                     const bool is_static_subscript = op_call && method && method->isStatic() &&
                         op_call->getOperator() == OO_Subscript;
-                    if (is_static_subscript) {
-                        if (i == 0) continue;
-                        pidx = i - 1;
-                    } else if (op_call && method && !method->isStatic() &&
-                               !method->isExplicitObjectMemberFunction()) {
-                        if (i == 0) {
+                    if (op_call &&
+                        !operator_call_param_index(op_call, callee, i, pidx)) {
+                        if (is_static_subscript) continue;
+                        if (method && !method->isStatic()) {
                             if (regs.gpr_used < CallArgRegs::kMaxGprArgs) ++regs.gpr_used;
-                            continue;
                         }
-                        pidx = i - 1;
+                        continue;
                     }
                     if (pidx < callee->getNumParams()) {
                         param_ty = callee->getParamDecl(pidx)->getType();

@@ -2594,6 +2594,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         ASTContext& ctx;
         llvm::DenseSet<const VarDecl*> seen;
         llvm::DenseSet<const MaterializeTemporaryExpr*> seen_temps;
+        SourceRange default_arg_range;
+        llvm::SmallPtrSet<const ParmVarDecl*, 8> active_default_args;
+        llvm::SmallPtrSet<const FieldDecl*, 8> active_default_inits;
 
         static uint64_t saturating_add_u64(uint64_t a, uint64_t b) {
             const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
@@ -2605,6 +2608,121 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             const uint64_t rem = size % align;
             if (rem == 0) return size;
             return saturating_add_u64(size, align - rem);
+        }
+
+        bool size_and_align_for_type(QualType t, uint64_t& bytes_out) {
+            if (t.isNull() || t->isDependentType() || t->isIncompleteType() ||
+                t->isReferenceType() || t->isVariablyModifiedType() || type_contains_vla(t)) {
+                return false;
+            }
+            uint64_t bytes = 0;
+            if (const auto sz = ctx.getTypeSizeInCharsIfKnown(t)) {
+                bytes = static_cast<uint64_t>(sz->getQuantity());
+            } else {
+                return false;
+            }
+            const int64_t raw_align = ctx.getTypeAlignInChars(t).getQuantity();
+            if (raw_align > 0) {
+                const uint64_t align = static_cast<uint64_t>(raw_align);
+                if (align > kBaseStackAlign) {
+                    bytes = align_up_saturating(bytes, align);
+                    if (align > max_align) max_align = align;
+                }
+            }
+            bytes_out = bytes;
+            return true;
+        }
+
+        static const FunctionProtoType* resolve_indirect_proto(const Expr* callee_expr) {
+            callee_expr = strip_wrappers(callee_expr);
+            if (!callee_expr) return nullptr;
+            if (const auto* pmf = dyn_cast<BinaryOperator>(callee_expr);
+                pmf && (pmf->getOpcode() == BO_PtrMemD || pmf->getOpcode() == BO_PtrMemI)) {
+                if (const auto* mpt = pmf->getRHS()
+                                          ->getType()
+                                          .getCanonicalType()
+                                          ->getAs<MemberPointerType>()) {
+                    return mpt->getPointeeType().getCanonicalType()->getAs<FunctionProtoType>();
+                }
+                return nullptr;
+            }
+            QualType ct = callee_expr->getType().getCanonicalType();
+            if (ct->isPointerType() || ct->isReferenceType()) {
+                ct = ct->getPointeeType().getCanonicalType();
+            }
+            return ct->getAs<FunctionProtoType>();
+        }
+
+        bool is_elided_prvalue_result(const Expr* e) const {
+            const Expr* cur = e;
+            for (unsigned depth = 0; depth < 8; ++depth) {
+                const auto parents = ctx.getParents(*cur);
+                if (parents.size() != 1) return false;
+                const auto& parent = parents[0];
+                if (const auto* paren = parent.get<ParenExpr>()) {
+                    cur = paren;
+                    continue;
+                }
+                if (const auto* ewc = parent.get<ExprWithCleanups>()) {
+                    cur = ewc;
+                    continue;
+                }
+                if (const auto* bind = parent.get<CXXBindTemporaryExpr>()) {
+                    cur = bind;
+                    continue;
+                }
+                if (parent.get<VarDecl>() || parent.get<ReturnStmt>() ||
+                    parent.get<MaterializeTemporaryExpr>() || parent.get<CXXDefaultArgExpr>() ||
+                    parent.get<CXXDefaultInitExpr>() || parent.get<CXXCtorInitializer>() ||
+                    parent.get<InitListExpr>()) {
+                    return true;
+                }
+                if (const auto* outer_call = parent.get<CallExpr>()) {
+                    for (const Expr* arg : outer_call->arguments()) {
+                        if (arg == cur) return true;
+                    }
+                    return false;
+                }
+                if (const auto* outer_ctor = parent.get<CXXConstructExpr>()) {
+                    for (const Expr* arg : outer_ctor->arguments()) {
+                        if (arg == cur) return true;
+                    }
+                    return false;
+                }
+                return false;
+            }
+            return false;
+        }
+
+        SourceRange effective_range(const Expr* e, const Expr* fallback = nullptr) const {
+            if (default_arg_range.isValid()) return default_arg_range;
+            if (const auto* dae = dyn_cast_or_null<CXXDefaultArgExpr>(e);
+                dae && dae->getUsedLocation().isValid()) {
+                return SourceRange(dae->getUsedLocation());
+            }
+            if (const auto* die = dyn_cast_or_null<CXXDefaultInitExpr>(e);
+                die && die->getUsedLocation().isValid()) {
+                return SourceRange(die->getUsedLocation());
+            }
+            if (e && e->getSourceRange().isValid()) return e->getSourceRange();
+            return fallback ? fallback->getSourceRange() : SourceRange();
+        }
+
+        void record_outgoing_arg(const Expr* arg,
+                                 QualType param_ty,
+                                 uint64_t& call_bytes,
+                                 const Expr* fallback = nullptr) {
+            if (!arg) return;
+            if (!param_ty.isNull() && param_ty->isReferenceType()) return;
+            const QualType obj_ty = !param_ty.isNull() ? param_ty : arg->getType();
+            uint64_t bytes = 0;
+            if (!size_and_align_for_type(obj_ty, bytes)) return;
+            // Small scalar/pointer arguments travel in registers on standard 64-bit ABIs.
+            if (!obj_ty->isRecordType() && !obj_ty->isArrayType() && bytes <= kBaseStackAlign) {
+                return;
+            }
+            outgoing_args.emplace_back(effective_range(arg, fallback), bytes);
+            call_bytes = saturating_add_u64(call_bytes, bytes);
         }
 
         void record_var(const VarDecl* var, bool is_param) {
@@ -2641,15 +2759,18 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
     public:
         std::vector<std::pair<const VarDecl*, uint64_t>> locals;
-        std::vector<std::pair<const MaterializeTemporaryExpr*, uint64_t>> temporaries;
+        std::vector<std::pair<SourceRange, uint64_t>> temporaries;
+        std::vector<std::pair<SourceRange, uint64_t>> outgoing_args;
         llvm::DenseSet<const VarDecl*> params;
         uint64_t total_bytes = 0;
+        uint64_t max_outgoing_bytes = 0;
         uint64_t max_align = 0;
 
         uint64_t effective_total_bytes() const {
             const uint64_t realign_pad =
                 max_align > kBaseStackAlign ? (max_align - kBaseStackAlign) : 0;
-            return saturating_add_u64(total_bytes, realign_pad);
+            return saturating_add_u64(saturating_add_u64(total_bytes, max_outgoing_bytes),
+                                      realign_pad);
         }
 
         explicit FrameSizeCollector(ASTContext& ctx) : ctx(ctx) {}
@@ -2668,6 +2789,44 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             return RecursiveASTVisitor<FrameSizeCollector>::TraverseUnaryExprOrTypeTraitExpr(e);
         }
+        bool TraverseInitListExpr(InitListExpr* ile) {
+            if (!ile) return true;
+            InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            if (!sem) sem = ile;
+            for (Stmt* child : sem->inits()) {
+                if (child && !TraverseStmt(child)) return false;
+            }
+            if (Expr* filler = sem->getArrayFiller()) {
+                if (!TraverseStmt(filler)) return false;
+            }
+            return true;
+        }
+        bool TraverseCXXDefaultArgExpr(CXXDefaultArgExpr* dae) {
+            if (!dae || !dae->getExpr()) return true;
+            const ParmVarDecl* param = dae->getParam();
+            if (param && !active_default_args.insert(param).second) return true;
+            const SourceRange used_range =
+                !default_arg_range.isValid() && dae->getUsedLocation().isValid()
+                    ? SourceRange(dae->getUsedLocation())
+                    : default_arg_range;
+            llvm::SaveAndRestore<SourceRange> saved_range(default_arg_range, used_range);
+            const bool ok = TraverseStmt(dae->getExpr());
+            if (param) active_default_args.erase(param);
+            return ok;
+        }
+        bool TraverseCXXDefaultInitExpr(CXXDefaultInitExpr* die) {
+            if (!die || !die->getExpr()) return true;
+            const FieldDecl* field = die->getField();
+            if (field && !active_default_inits.insert(field).second) return true;
+            const SourceRange used_range =
+                !default_arg_range.isValid() && die->getUsedLocation().isValid()
+                    ? SourceRange(die->getUsedLocation())
+                    : default_arg_range;
+            llvm::SaveAndRestore<SourceRange> saved_range(default_arg_range, used_range);
+            const bool ok = TraverseStmt(die->getExpr());
+            if (field) active_default_inits.erase(field);
+            return ok;
+        }
 
         void add_param(const ParmVarDecl* param) { record_var(param, /*is_param=*/true); }
 
@@ -2683,27 +2842,61 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (!mte || !seen_temps.insert(mte).second) return true;
             const StorageDuration sd = mte->getStorageDuration();
             if (sd != SD_FullExpression && sd != SD_Automatic) return true;
-            const QualType t = mte->getType();
-            if (t.isNull() || t->isDependentType() || t->isIncompleteType() ||
-                t->isReferenceType() || t->isVariablyModifiedType() || type_contains_vla(t)) {
-                return true;
-            }
             uint64_t bytes = 0;
-            if (const auto sz = ctx.getTypeSizeInCharsIfKnown(t)) {
-                bytes = static_cast<uint64_t>(sz->getQuantity());
-            } else {
-                return true;
+            if (!size_and_align_for_type(mte->getType(), bytes)) return true;
+            temporaries.emplace_back(effective_range(mte), bytes);
+            total_bytes = saturating_add_u64(total_bytes, bytes);
+            return true;
+        }
+
+        bool VisitCallExpr(CallExpr* call) {
+            if (!call) return true;
+            const FunctionDecl* callee = call->getDirectCallee();
+            const FunctionProtoType* indirect_proto =
+                callee ? nullptr : resolve_indirect_proto(call->getCallee());
+            uint64_t call_bytes = 0;
+            for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                const Expr* arg = call->getArg(i);
+                QualType param_ty;
+                if (callee) {
+                    unsigned pidx = i;
+                    if (isa<CXXOperatorCallExpr>(call) && isa<CXXMethodDecl>(callee) &&
+                        !cast<CXXMethodDecl>(callee)->isStatic()) {
+                        if (i == 0) continue;
+                        pidx = i - 1;
+                    }
+                    if (pidx < callee->getNumParams()) {
+                        param_ty = callee->getParamDecl(pidx)->getType();
+                    }
+                } else if (indirect_proto && i < indirect_proto->getNumParams()) {
+                    param_ty = indirect_proto->getParamType(i);
+                }
+                record_outgoing_arg(arg, param_ty, call_bytes, call);
             }
-            const int64_t raw_align = ctx.getTypeAlignInChars(t).getQuantity();
-            if (raw_align > 0) {
-                const uint64_t align = static_cast<uint64_t>(raw_align);
-                if (align > kBaseStackAlign) {
-                    bytes = align_up_saturating(bytes, align);
-                    if (align > max_align) max_align = align;
+            if (call_bytes > max_outgoing_bytes) max_outgoing_bytes = call_bytes;
+            if (call->isPRValue() && !call->getType().isNull() && !call->getType()->isVoidType() &&
+                !is_elided_prvalue_result(call)) {
+                uint64_t ret_bytes = 0;
+                if (size_and_align_for_type(call->getType(), ret_bytes) &&
+                    (call->getType()->isRecordType() || call->getType()->isArrayType() ||
+                     ret_bytes > kBaseStackAlign)) {
+                    temporaries.emplace_back(effective_range(call), ret_bytes);
+                    if (ret_bytes > max_outgoing_bytes) max_outgoing_bytes = ret_bytes;
                 }
             }
-            temporaries.emplace_back(mte, bytes);
-            total_bytes = saturating_add_u64(total_bytes, bytes);
+            return true;
+        }
+
+        bool VisitCXXConstructExpr(CXXConstructExpr* ce) {
+            if (!ce) return true;
+            const CXXConstructorDecl* ctor = ce->getConstructor();
+            if (!ctor || ctor->isCopyOrMoveConstructor()) return true;
+            uint64_t call_bytes = 0;
+            for (unsigned i = 0; i < ce->getNumArgs() && i < ctor->getNumParams(); ++i) {
+                record_outgoing_arg(ce->getArg(i), ctor->getParamDecl(i)->getType(), call_bytes,
+                                    ce);
+            }
+            if (call_bytes > max_outgoing_bytes) max_outgoing_bytes = call_bytes;
             return true;
         }
     };
@@ -3648,18 +3841,35 @@ public:
                     }
                 }
             }
-            for (const auto& [mte, bytes] : collector.temporaries) {
+            for (const auto& [range, bytes] : collector.temporaries) {
                 if (bytes > limit) {
                     flagged_individual = true;
                     if (rec) {
-                        report(mte->getSourceRange(),
+                        report(range,
                                "temporary object (" + std::to_string(bytes) +
                                    " bytes) in recursive function '" + fn_name +
                                    "' exceeds recursive stack frame limit (" +
                                    std::to_string(limit) + " bytes)");
                     } else {
-                        report(mte->getSourceRange(),
+                        report(range,
                                "temporary object (" + std::to_string(bytes) +
+                                   " bytes) exceeds stack frame limit (" +
+                                   std::to_string(limit) + " bytes)");
+                    }
+                }
+            }
+            for (const auto& [range, bytes] : collector.outgoing_args) {
+                if (bytes > limit) {
+                    flagged_individual = true;
+                    if (rec) {
+                        report(range,
+                               "outgoing argument (" + std::to_string(bytes) +
+                                   " bytes) in recursive function '" + fn_name +
+                                   "' exceeds recursive stack frame limit (" +
+                                   std::to_string(limit) + " bytes)");
+                    } else {
+                        report(range,
+                               "outgoing argument (" + std::to_string(bytes) +
                                    " bytes) exceeds stack frame limit (" +
                                    std::to_string(limit) + " bytes)");
                     }

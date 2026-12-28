@@ -125,7 +125,7 @@ void ok_huge_const_ref_param(const HugeByVal& big) {
 
 int bad_recursive_huge_byval_param(int d, RecursiveMedByVal med) {  // expected-warning {{parameter 'med' (4096 bytes) in recursive function 'bad_recursive_huge_byval_param' exceeds recursive stack frame limit (2048 bytes)}}
     if (d <= 0) return med.data[0];
-    return bad_recursive_huge_byval_param(d - 1, med) + med.data[0];
+    return bad_recursive_huge_byval_param(d - 1, med) + med.data[0];  // expected-warning {{outgoing argument (4096 bytes) in recursive function 'bad_recursive_huge_byval_param' exceeds recursive stack frame limit (2048 bytes)}}
 }
 
 int bad_recursive_large_local(int d) {
@@ -2078,4 +2078,80 @@ void consume_small_temp(const SmallTempFrame&);
 void ok_small_materialized_temp_ref() {
     const SmallTempFrame& s = SmallTempFrame{};
     consume_small_temp(s);
+}
+
+void consume_huge_value(HugeTempFrame);
+extern HugeTempFrame g_huge_temp;
+HugeTempFrame make_huge_temp();
+const HugeTempFrame& get_huge_ref();
+
+void bad_outgoing_huge_prvalue_arg() {
+    consume_huge_value(HugeTempFrame{});  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+void bad_outgoing_huge_global_arg() {
+    consume_huge_value(g_huge_temp);  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+void bad_outgoing_huge_fn_ptr_arg(void (*fp)(HugeTempFrame)) {
+    fp(HugeTempFrame{});  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+struct HugeCtorArgConsumer {
+    explicit HugeCtorArgConsumer(HugeTempFrame);
+};
+void bad_outgoing_huge_ctor_arg() {
+    HugeCtorArgConsumer c(HugeTempFrame{});  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    (void)c;
+}
+
+struct HalfFrame {
+    char bytes[12000];
+};
+void consume_two_half(HalfFrame, HalfFrame);
+void bad_outgoing_two_half_args() {  // expected-warning {{stack frame size of 'bad_outgoing_two_half_args' (24000 bytes) exceeds limit (16384 bytes)}}
+    consume_two_half(HalfFrame{}, HalfFrame{});
+}
+
+void bad_discarded_sret_call() {
+    (void)make_huge_temp();  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+void consume_default_huge_ref(const HugeTempFrame& = HugeTempFrame{});
+void bad_default_arg_const_ref_temp() {
+    consume_default_huge_ref();  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+void consume_default_huge_val(HugeTempFrame = HugeTempFrame{});
+void bad_default_arg_by_val_temp() {
+    consume_default_huge_val();  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+struct DefaultHugeRefInit {
+    const HugeTempFrame& h = HugeTempFrame{};
+};
+void bad_default_init_const_ref_temp() {
+    DefaultHugeRefInit s{};  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    (void)s;
+}
+
+void ok_consume_global_huge_by_ref() {
+    consume_huge_temp(g_huge_temp);
+}
+
+HugeTempFrame ok_return_make_huge_temp() {
+    return make_huge_temp();
+}
+
+void ok_get_huge_ref_discarded() {
+    (void)get_huge_ref();
+}
+
+void consume_small_value(SmallTempFrame);
+void ok_many_small_by_value_calls() {
+    consume_small_value(SmallTempFrame{});
+    consume_small_value(SmallTempFrame{});
+    consume_small_value(SmallTempFrame{});
+    consume_small_value(SmallTempFrame{});
+    consume_small_value(SmallTempFrame{});
 }

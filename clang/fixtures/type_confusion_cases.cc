@@ -2805,7 +2805,7 @@ union OuterCustomAssignSub {
 int bad_self_assign_custom_assign_alt_unknown() {
     OuterCustomAssignSub v{.s = {{.a = 1}}};
     v.s = v.s;
-    return v.s.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+    return v.s.u.a;  // expected-warning {{[type] unproven active union member 's' on read}}
 }
 
 // Codex P2 regression 46: analyze catch handlers via exceptional CFG edges
@@ -4125,3 +4125,115 @@ int ok_leading_unnamed_bf_paren_init() {
     LeadingUnnamedBfZeroU u(1);
     return u.a;
 }
+
+// Codex P2 regression 69: require trivial assignment before activating inactive alternative
+struct NonTrivAssignLeaf {
+    int x;
+    NonTrivAssignLeaf& operator=(const NonTrivAssignLeaf& r) {
+        x = r.x;
+        return *this;
+    }
+};
+struct NonTrivAssignWrap {
+    NonTrivAssignLeaf t;
+};
+union NonTrivAssignU {
+    NonTrivAssignWrap s;
+    int n;
+};
+struct TrivAssignWrap {
+    int x;
+};
+union TrivAssignU {
+    TrivAssignWrap s;
+    int n;
+};
+
+int bad_nontriv_implicit_assign_activates_inactive() {
+    NonTrivAssignU u{.n = 1};
+    NonTrivAssignWrap v{};
+    u.s = v;         // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'n')}}
+    return u.s.t.x;  // expected-warning {{[type] unproven active union member 's' on read}}
+}
+
+int ok_nontriv_implicit_assign_already_active() {
+    NonTrivAssignU u{.s = {}};
+    NonTrivAssignWrap v{};
+    u.s = v;
+    return u.s.t.x;
+}
+
+int bad_nontriv_implicit_assign_then_unknown_call() {
+    NonTrivAssignU u{.s = {}};
+    NonTrivAssignWrap v{};
+    u.s = v;
+    mutate_saved_escape();
+    return u.s.t.x;  // expected-warning {{[type] unproven active union member 's' on read}}
+}
+
+int ok_triv_assign_activates_inactive() {
+    TrivAssignU u{.n = 1};
+    u.s = TrivAssignWrap{42};
+    return u.s.x;
+}
+
+// Codex P2 regression 70: snapshot enclosing union facts before pointer-assignment invalidation
+struct PtrFieldNonTrivS {
+    int* p;
+    PtrFieldNonTrivS() : p(nullptr) {}
+    static void* operator new(size_t, void* ptr) noexcept { return ptr; }
+    static void operator delete(void*, void*) noexcept {}
+};
+union PtrFieldNonTrivU {
+    PtrFieldNonTrivS s;
+    int n;
+    explicit PtrFieldNonTrivU(int* q) : s() { s.p = q; }
+    PtrFieldNonTrivU(int* q, int) : n(1) {
+        s.p = q;  // expected-warning {{[type] union type confusion: assigning to inactive non-trivial member 's' does not begin its lifetime; use placement new or safecpp::tagged_union}}
+    }
+};
+
+void ok_ptr_rooted_nontriv_ptr_field_assign(PtrFieldNonTrivU* u, int* q) {
+    new (&u->s) PtrFieldNonTrivS();
+    u->s.p = q;
+}
+
+int bad_ptr_field_assign_invalidates_pointee(RawPairPtrUnion* u, RawPair* q1, RawPair* q2) {
+    u->p = q1;
+    u->p->a = 1;
+    u->p = q2;
+    return u->p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+// Codex P2 regression 71: seed union facts from base-class constructor initializers
+struct CtorBaseWithUnion {
+    RawPair u;
+};
+struct CtorBaseWithUserCtor {
+    RawPair u;
+    CtorBaseWithUserCtor();
+};
+struct CtorDerivedInitBaseOk : CtorBaseWithUnion {
+    CtorDerivedInitBaseOk() : CtorBaseWithUnion{{.a = 1}} {
+        int x = u.a;
+        (void)x;
+    }
+};
+struct CtorDerivedInitBaseBad : CtorBaseWithUnion {
+    CtorDerivedInitBaseBad() : CtorBaseWithUnion{{.a = 1}} {
+        float y = u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+        (void)y;
+    }
+};
+struct CtorDerivedParenInitBaseOk : CtorBaseWithUnion {
+    explicit CtorDerivedParenInitBaseOk(int) : CtorBaseWithUnion({.a = 1}) {
+        int x = u.a;
+        (void)x;
+    }
+};
+struct CtorDerivedUserCtorBase : CtorBaseWithUserCtor {
+    CtorDerivedUserCtorBase() : CtorBaseWithUserCtor() {
+        int x = u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+        (void)x;
+    }
+};

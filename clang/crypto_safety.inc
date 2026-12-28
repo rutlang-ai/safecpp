@@ -3596,6 +3596,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             return expr_is_sensitive(shuffle->getExpr(0), state, depth + 1) ||
                    expr_is_sensitive(shuffle->getExpr(1), state, depth + 1);
         }
+        if (const auto* element = dyn_cast<ExtVectorElementExpr>(expr))
+            return expr_is_sensitive(element->getBase(), state, depth + 1);
         if (const auto* convert = dyn_cast<ConvertVectorExpr>(expr))
             return expr_is_sensitive(convert->getSrcExpr(), state, depth + 1);
 
@@ -4427,8 +4429,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                                             object_name == "lexicographical_compare" ||
                                             object_name == "lexicographical_compare_three_way";
                     const bool is_fill = object_name == "fill" || object_name == "fill_n";
-                    if (is_compare && !current_fn_is_ct &&
-                        !is_ct_verdict_callee(op_call->getDirectCallee())) {
+                    if (is_compare && !is_ct_verdict_callee(op_call->getDirectCallee())) {
                         bool any_sens = false;
                         for (unsigned i = 1; i < op_call->getNumArgs(); ++i) {
                             if (expr_is_sensitive(op_call->getArg(i), state)) {

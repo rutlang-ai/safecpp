@@ -358,6 +358,16 @@ SAFECPP_CONSTANT_TIME void bad_rule_a_in_ct_fn_still_rejects_memcmp(const u8* a 
     (void)memcmp(a, b, 16);
 }
 
+SAFECPP_CONSTANT_TIME bool bad_rule_a_ranges_in_ct_fn(const u8* a SAFECPP_SENSITIVE,
+                                                       const u8* b) {
+    // expected-warning@+1 {{[crypto] non-constant-time comparison 'equal' on sensitive data}}
+    return std::ranges::equal(a, a + 16, b, b + 16);
+}
+
+SAFECPP_CONSTANT_TIME bool good_rule_a_ranges_in_ct_fn_public(const u8* a, const u8* b) {
+    return std::ranges::equal(a, a + 16, b, b + 16);
+}
+
 // --- Rule B: DSE-vulnerable secret erasure (CWE-14 / CWE-226) ---
 
 void bad_rule_b_erasure_calls(u8* key SAFECPP_SENSITIVE) {
@@ -434,6 +444,23 @@ void bad_rule_c_convertvector(bool* out, UInt4 secret SAFECPP_SENSITIVE) {
     UShort4 converted = __builtin_convertvector(secret, UShort4);
     // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
     if (converted[0]) *out = true;
+}
+
+void bad_rule_c_extvector_component(bool* out, UInt4 secret SAFECPP_SENSITIVE) {
+    const unsigned component = secret.x;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (component) *out = true;
+}
+
+void bad_rule_c_extvector_swizzle(bool* out, UInt4 secret SAFECPP_SENSITIVE) {
+    const UInt4 components = secret.wzyx;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (components[0]) *out = true;
+}
+
+void good_rule_c_extvector_component_public(bool* out, UInt4 value) {
+    const unsigned component = value.x;
+    if (component) *out = true;
 }
 
 void good_rule_c_convertvector_public(bool* out, UInt4 value) {

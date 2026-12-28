@@ -7735,6 +7735,39 @@ void bad_rule_c_gnu_complex_partial_write_keeps_existing_taint(
     if (__real__ out) use_public(11);
 }
 
+void good_rule_c_unevaluated_typeid_comparison(u8 secret SAFECPP_SENSITIVE) {
+    const auto& info = typeid(secret == 0u);
+    (void)info;
+}
+
+void good_rule_c_unselected_choose_comparison(u8 secret SAFECPP_SENSITIVE) {
+    const auto value = __builtin_choose_expr(true, 0u, secret == 0u);
+    (void)value;
+}
+
+void bad_rule_c_selected_choose_comparison(u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data}}
+    const auto value = __builtin_choose_expr(false, 0u, secret == 0u);
+    (void)value;
+}
+
+void good_rule_c_unselected_generic_comparison(u8 secret SAFECPP_SENSITIVE) {
+    const auto value = _Generic(0, int: 0u, default: secret == 0u);
+    (void)value;
+}
+
+void bad_rule_c_selected_generic_comparison(u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data}}
+    const auto value = _Generic(0, int: secret == 0u, default: 0u);
+    (void)value;
+}
+
+void bad_rule_c_evaluated_sensitive_comparison_control(u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data}}
+    const bool value = secret == 0u;
+    (void)value;
+}
+
 u8 bad_rule_c_gnu_conditional_preserves_tainted_pointer_offset(
     u8 secret SAFECPP_SENSITIVE) {
     u8 values[4]{};

@@ -4569,6 +4569,20 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     void check_stmt_rules(const Stmt* stmt, const CryptoState& state, unsigned depth = 0) {
         if (!stmt || depth > 32) return;
         if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt)) return;
+        if (const auto* typeid_expr = dyn_cast<CXXTypeidExpr>(stmt);
+            typeid_expr && !typeid_expr->isTypeOperand() &&
+            !typeid_expr->isPotentiallyEvaluated())
+            return;
+        if (const auto* choose = dyn_cast<ChooseExpr>(stmt)) {
+            if (!choose->isConditionDependent())
+                check_stmt_rules(choose->getChosenSubExpr(), state, depth + 1);
+            return;
+        }
+        if (const auto* generic = dyn_cast<GenericSelectionExpr>(stmt)) {
+            if (!generic->isResultDependent())
+                check_stmt_rules(generic->getResultExpr(), state, depth + 1);
+            return;
+        }
 
         auto check_deref_ptr_offset = [&](const Expr* ptr) {
             if (!ptr || !ptr->getType()->isPointerType()) return;

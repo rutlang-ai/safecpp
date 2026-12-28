@@ -2315,19 +2315,17 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (it == func_index.end()) {
                 if (const auto* dtor = dyn_cast<CXXDestructorDecl>(callee);
                     dtor && dtor->isDefaulted() && !dtor->isDeleted() && !dtor->isTrivial()) {
-                    if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
-                        const CXXRecordDecl* rec = dtor->getParent();
-                        if (rec && rec->isCompleteDefinition() && !rec->isUnion()) {
-                            const SourceRange range =
-                                default_arg_anchor
-                                    ? fallback_range
-                                    : ((in_ctor_init && call->getBeginLoc().isInvalid())
-                                           ? fallback_range
-                                           : call->getSourceRange());
-                            record_implicit_dtor(mcall->getObjectType(), range,
-                                                 /*always_live=*/in_ctor_init,
-                                                 /*anchor_var=*/nullptr, call);
-                        }
+                    const CXXRecordDecl* rec = dtor->getParent();
+                    if (rec && rec->isCompleteDefinition() && !rec->isUnion()) {
+                        const SourceRange range =
+                            default_arg_anchor
+                                ? fallback_range
+                                : ((in_ctor_init && call->getBeginLoc().isInvalid())
+                                       ? fallback_range
+                                       : call->getSourceRange());
+                        llvm::SmallPtrSet<const CXXRecordDecl*, 16> visited;
+                        record_defaulted_dtor_members(rec, range, /*always_live=*/in_ctor_init,
+                                                      /*anchor_var=*/nullptr, call, visited, 0);
                     }
                     return true;
                 }
@@ -2515,12 +2513,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     }
                     if (const auto* dtor = dyn_cast<CXXDestructorDecl>(callee);
                         dtor && dtor->isDefaulted() && !dtor->isDeleted() && !dtor->isTrivial()) {
-                        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
-                            const CXXRecordDecl* rec = dtor->getParent();
-                            if (rec && rec->isCompleteDefinition() && !rec->isUnion()) {
-                                llvm::SmallPtrSet<const CXXRecordDecl*, 16> seen_recs;
-                                emit_temp_dtor_edges(mcall->getObjectType(), seen_recs, 0);
-                            }
+                        const CXXRecordDecl* rec = dtor->getParent();
+                        if (rec && rec->isCompleteDefinition() && !rec->isUnion()) {
+                            llvm::SmallPtrSet<const CXXRecordDecl*, 16> seen_recs;
+                            emit_defaulted_dtor_members(rec, seen_recs, 0);
                         }
                         return true;
                     }
@@ -2547,6 +2543,20 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     return true;
                 }
 
+                void emit_defaulted_dtor_members(
+                    const CXXRecordDecl* rec,
+                    llvm::SmallPtrSetImpl<const CXXRecordDecl*>& seen_recs,
+                    unsigned dtor_depth) {
+                    if (!rec || rec->isUnion() || !seen_recs.insert(rec).second) return;
+                    for (const auto& base : rec->bases()) {
+                        emit_temp_dtor_edges(base.getType(), seen_recs, dtor_depth + 1);
+                    }
+                    for (const FieldDecl* field : rec->fields()) {
+                        if (field->isUnnamedBitField()) continue;
+                        emit_temp_dtor_edges(field->getType(), seen_recs, dtor_depth + 1);
+                    }
+                }
+
                 void emit_temp_dtor_edges(QualType type,
                                           llvm::SmallPtrSetImpl<const CXXRecordDecl*>& seen_recs,
                                           unsigned dtor_depth) {
@@ -2569,14 +2579,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                             return;
                         }
                     }
-                    if (rec->isUnion() || !seen_recs.insert(rec).second) return;
-                    for (const auto& base : rec->bases()) {
-                        emit_temp_dtor_edges(base.getType(), seen_recs, dtor_depth + 1);
-                    }
-                    for (const FieldDecl* field : rec->fields()) {
-                        if (field->isUnnamedBitField()) continue;
-                        emit_temp_dtor_edges(field->getType(), seen_recs, dtor_depth + 1);
-                    }
+                    emit_defaulted_dtor_members(rec, seen_recs, dtor_depth);
                 }
 
                 bool VisitCXXBindTemporaryExpr(CXXBindTemporaryExpr* temp) {
@@ -2718,6 +2721,28 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                       0);
         }
 
+        void record_defaulted_dtor_members(const CXXRecordDecl* rec,
+                                           SourceRange range,
+                                           bool always_live,
+                                           const VarDecl* anchor_var,
+                                           const Stmt* anchor_stmt,
+                                           llvm::SmallPtrSetImpl<const CXXRecordDecl*>& visited,
+                                           unsigned depth) {
+            // Implicitly defaulted/synthesized destructors are not in func_index;
+            // walk their direct bases and fields to expose nested user destructors.
+            // Unions never implicitly destroy members.
+            if (!rec || rec->isUnion() || !visited.insert(rec).second) return;
+            for (const auto& base : rec->bases()) {
+                record_implicit_dtor_impl(base.getType(), range, always_live, anchor_var,
+                                          anchor_stmt, visited, depth + 1);
+            }
+            for (const FieldDecl* field : rec->fields()) {
+                if (field->isUnnamedBitField()) continue;
+                record_implicit_dtor_impl(field->getType(), range, always_live, anchor_var,
+                                          anchor_stmt, visited, depth + 1);
+            }
+        }
+
         void record_implicit_dtor_impl(QualType type,
                                        SourceRange range,
                                        bool always_live,
@@ -2756,19 +2781,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     return;
                 }
             }
-            // Implicitly defaulted/synthesized destructors are not in func_index;
-            // walk their direct bases and fields to expose nested user destructors.
-            // Unions never implicitly destroy members.
-            if (rec->isUnion() || !visited.insert(rec).second) return;
-            for (const auto& base : rec->bases()) {
-                record_implicit_dtor_impl(base.getType(), range, always_live, anchor_var,
-                                          anchor_stmt, visited, depth + 1);
-            }
-            for (const FieldDecl* field : rec->fields()) {
-                if (field->isUnnamedBitField()) continue;
-                record_implicit_dtor_impl(field->getType(), range, always_live, anchor_var,
-                                          anchor_stmt, visited, depth + 1);
-            }
+            record_defaulted_dtor_members(rec, range, always_live, anchor_var, anchor_stmt, visited,
+                                          depth);
         }
 
         bool VisitVarDecl(VarDecl* var) {

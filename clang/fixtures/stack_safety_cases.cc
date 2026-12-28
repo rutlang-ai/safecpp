@@ -2835,6 +2835,28 @@ NestedExplicitDtorMember::~NestedExplicitDtorMember() {
     bad_explicit_nested_defaulted_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_explicit_nested_defaulted_dtor_rec' participates in an unbounded cycle with '~NestedExplicitDtorMember'}}
 }
 
+int ok_qualified_base_defaulted_dtor(struct QualBaseDerived* p);
+struct QualBaseNonRecMember {
+    ~QualBaseNonRecMember() {}
+};
+struct QualBase {
+    QualBaseNonRecMember ok_m;
+    ~QualBase() = default;
+};
+struct QualBaseRecMember {
+    ~QualBaseRecMember();
+};
+struct QualBaseDerived : QualBase {
+    QualBaseRecMember rec_m;
+};
+int ok_qualified_base_defaulted_dtor(QualBaseDerived* p) {
+    p->QualBase::~QualBase();
+    return 0;
+}
+QualBaseRecMember::~QualBaseRecMember() {
+    ok_qualified_base_defaulted_dtor(nullptr);
+}
+
 #if defined(__cpp_exceptions)
 void ok_throw_huge_ctor() {
     throw HugeCtorDtorTemp{};

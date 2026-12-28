@@ -1342,15 +1342,49 @@ int ok_assign_active_nontrivial_default_ctor() {
     return u.s.x;
 }
 
+int ok_ptr_assign_active_nontrivial(NonTrivDefaultU* p, const NonTrivDefaultS& val) {
+    new (&p->s) NonTrivDefaultS();
+    p->s = val;
+    return p->s.x;
+}
+
+int bad_ptr_assign_nontrivial_after_user_ctor_rhs(NonTrivDefaultU* p) {
+    new (&p->s) NonTrivDefaultS();
+    // Constructing the RHS via a user-provided ctor may conservatively mutate *p.
+    p->s = NonTrivDefaultS{};  // expected-warning {{[type] union type confusion: assigning to inactive non-trivial member 's' does not begin its lifetime; use placement new or safecpp::tagged_union}}
+    return p->s.x;             // expected-warning {{[type] unproven active union member 's' on read}}
+}
+
+union ThisNonTrivDefaultU {
+    NonTrivDefaultS s;
+    int a;
+    ThisNonTrivDefaultU() noexcept : a(1) {}
+    int ok_this_assign_active_nontrivial(const NonTrivDefaultS& val) {
+        new (&this->s) NonTrivDefaultS();
+        this->s = val;
+        return this->s.x;
+    }
+};
+
 struct DeletedDefaultS {
     DeletedDefaultS() = delete;
     explicit DeletedDefaultS(int v) noexcept : x(v) {}
     int x;
 };
+struct WrapDeletedDefaultS {
+    DeletedDefaultS m;
+};
+struct DeletedDtorS {
+    int x;
+    ~DeletedDtorS() = delete;
+};
 union DeletedDefaultU {
     DeletedDefaultS s;
+    WrapDeletedDefaultS w;
+    DeletedDtorS d;
     int a;
     DeletedDefaultU() noexcept : a(1) {}
+    ~DeletedDefaultU() noexcept {}
 };
 
 int bad_assign_inactive_deleted_default_ctor() {
@@ -1358,6 +1392,20 @@ int bad_assign_inactive_deleted_default_ctor() {
     u.a = 1;
     u.s = DeletedDefaultS(5);  // expected-warning {{[type] union type confusion: assigning to inactive non-trivial member 's' does not begin its lifetime; use placement new or safecpp::tagged_union}}
     return u.s.x;              // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'a')}}
+}
+
+int bad_assign_inactive_wrapped_deleted_default_ctor() {
+    DeletedDefaultU u;
+    u.a = 1;
+    u.w = WrapDeletedDefaultS{DeletedDefaultS(5)};  // expected-warning {{[type] union type confusion: assigning to inactive non-trivial member 'w' does not begin its lifetime; use placement new or safecpp::tagged_union}}
+    return u.w.m.x;                                 // expected-warning {{[type] union type confusion: reading inactive member 'w' (active member is 'a')}}
+}
+
+int bad_assign_inactive_deleted_dtor(const DeletedDtorS& src) {
+    DeletedDefaultU u;
+    u.a = 1;
+    u.d = src;     // expected-warning {{[type] union type confusion: assigning to inactive non-trivial member 'd' does not begin its lifetime; use placement new or safecpp::tagged_union}}
+    return u.d.x;  // expected-warning {{[type] union type confusion: reading inactive member 'd' (active member is 'a')}}
 }
 
 struct TrivDefaultS {

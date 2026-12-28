@@ -1208,10 +1208,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
     // C++ [class.union.general]: simple assignment to an inactive union member only
     // implicitly begins its lifetime when the member type (unwrapping arrays) has a
-    // trivial, non-deleted default constructor and trivial destructor.
-    static bool can_implicitly_activate_union_member(const FieldDecl* fd) {
-        if (!fd) return false;
-        QualType ty = fd->getType().getCanonicalType().getUnqualifiedType();
+    // trivial, non-deleted default constructor and trivial, non-deleted destructor.
+    // Checks fields/bases recursively so lazily-declared deleted implicit special
+    // members (e.g. `const` or reference members, or wrappers around deleted ctors/dtors)
+    // are caught without asserting in Clang's lazy Sema queries.
+    static bool can_implicitly_activate_type(QualType ty, unsigned depth = 0) {
+        if (depth > 16) return false;
+        ty = ty.getCanonicalType().getUnqualifiedType();
         while (const auto* at = dyn_cast<ArrayType>(ty.getTypePtr())) {
             ty = at->getElementType().getCanonicalType().getUnqualifiedType();
         }
@@ -1227,7 +1230,33 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         for (const CXXConstructorDecl* ctor : cxx->ctors()) {
             if (ctor->isDefaultConstructor() && ctor->isDeleted()) return false;
         }
+        if (const CXXDestructorDecl* dtor = cxx->getDestructor(); dtor && dtor->isDeleted()) {
+            return false;
+        }
+        if (!cxx->needsOverloadResolutionForDestructor() && cxx->defaultedDestructorIsDeleted()) {
+            return false;
+        }
+        if (!cxx->isUnion()) {
+            for (const CXXBaseSpecifier& base : cxx->bases()) {
+                if (!can_implicitly_activate_type(base.getType(), depth + 1)) return false;
+            }
+            for (const FieldDecl* mfd : cxx->fields()) {
+                if (mfd->hasInClassInitializer()) return false;
+                QualType ft = mfd->getType().getCanonicalType();
+                if (ft->isReferenceType()) return false;
+                QualType elem = ft;
+                while (const auto* at = dyn_cast<ArrayType>(elem.getTypePtr())) {
+                    elem = at->getElementType().getCanonicalType();
+                }
+                if (elem.isConstQualified()) return false;
+                if (!can_implicitly_activate_type(elem, depth + 1)) return false;
+            }
+        }
         return true;
+    }
+
+    static bool can_implicitly_activate_union_member(const FieldDecl* fd) {
+        return fd && can_implicitly_activate_type(fd->getType(), 0);
     }
 
     // If `lhs` is a direct write to a union member (e.g. `u.a` or `s.u.a`), check
@@ -1237,7 +1266,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                    bool diagnose,
                                    SourceRange diag_range,
                                    bool is_placement_new = false,
-                                   bool* activated_out = nullptr) {
+                                   bool* activated_out = nullptr,
+                                   const UnionState* pre_write_state = nullptr) {
         if (activated_out) *activated_out = false;
         const UnionAccessChain chain = extract_union_chain(lhs);
         if (!chain_has_union_member(chain)) return false;
@@ -1301,7 +1331,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 ukey.fields.push_back(chain.steps[j].is_deref ? nullptr : chain.steps[j].field);
             }
             if (key_valid) {
-                const UnionState cur_state = state.lookup_union(ukey, ukey.is_local_object());
+                const UnionState cur_state =
+                    pre_write_state ? *pre_write_state
+                                    : state.lookup_union(ukey, ukey.is_local_object());
                 const bool already_active =
                     cur_state.kind == UnionState::Kind::Active &&
                     cur_state.active_field == last.field->getCanonicalDecl();
@@ -2283,6 +2315,32 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 return;
             }
 
+            // Snapshot the target union's pre-write state before invalidating aliased
+            // deref unions so `p->s = NonTrivDefaultS{};` / `this->s = ...;` right after
+            // placement new recognizes `s` as already active while still invalidating
+            // other potentially aliased pointers.
+            bool has_pre_target = false;
+            UnionState pre_target_state;
+            if (!is_subobject_union_write && chain_has_union_member(lhs_chain) &&
+                lhs_chain.has_root && !lhs_chain.steps.empty()) {
+                PathKey ukey;
+                ukey.root = lhs_chain.is_this_root ? nullptr : lhs_chain.root;
+                bool ok = true;
+                for (size_t j = 0; j + 1 < lhs_chain.steps.size(); ++j) {
+                    if (lhs_chain.steps[j].is_array_elem) {
+                        ok = false;
+                        break;
+                    }
+                    ukey.fields.push_back(lhs_chain.steps[j].is_deref
+                                              ? nullptr
+                                              : lhs_chain.steps[j].field);
+                }
+                if (ok) {
+                    has_pre_target = true;
+                    pre_target_state = state.lookup_union(ukey, ukey.is_local_object());
+                }
+            }
+
             // Writing through a pointer/this/unresolved lvalue may alias any other
             // pointee-rooted union or guarded object, so invalidate before recording
             // the newly written active member for `lhs` itself.
@@ -2293,7 +2351,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
             bool activated = false;
             if (self.handle_direct_union_write(lhs, state, diagnose, range,
-                                               /*is_placement_new=*/false, &activated)) {
+                                               /*is_placement_new=*/false, &activated,
+                                               has_pre_target ? &pre_target_state : nullptr)) {
                 if (!activated) return;
                 const UnionAccessChain chain = extract_union_chain(lhs);
                 if (chain.has_root && !chain.steps.empty() && chain.steps.back().field &&
@@ -2449,7 +2508,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (md && !md->isConst() && obj) {
                 PathKey obj_key;
                 if (extract_path_key(obj, obj_key)) {
-                    if (obj_key.root != nullptr) state.escaped_roots.insert(obj_key.root);
+                    if (obj_key.root != nullptr && !obj_key.has_deref()) {
+                        state.escaped_roots.insert(obj_key.root);
+                    }
                     state.invalidate_union_prefix(obj_key);
                     state.invalidate_guards_prefix(obj_key);
                 }

@@ -443,6 +443,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 return;
             }
         }
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+            collect_lvalue_targets(ase->getBase(), out, depth + 1);
+            return;
+        }
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             const FunctionDecl* callee = call->getDirectCallee();
             if (callee && callee->getIdentifier() && call->getNumArgs() == 1 &&
@@ -675,6 +679,40 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
     }
 
+    static void invalidate_reverse_dependents(FlowState& state,
+                                              const llvm::SmallPtrSetImpl<const VarDecl*>& roots,
+                                              bool skip_roots) {
+        // Walk reverse alias edges without chasing forward edges from reverse
+        // dependents, so unrelated MAY-alias targets stay valid. Keep
+        // const_aliases on dependents so a later const_cast on the dependent
+        // still invalidates all of its possible targets.
+        llvm::SmallPtrSet<const VarDecl*, 16> dependents;
+        llvm::SmallVector<const VarDecl*, 8> rev_worklist;
+        for (const VarDecl* cur : roots) {
+            rev_worklist.push_back(cur);
+        }
+        while (!rev_worklist.empty()) {
+            const VarDecl* cur = rev_worklist.pop_back_val();
+            for (const auto& [alias_var, targets] : state.const_aliases) {
+                if (targets.count(cur) != 0 && (!skip_roots || roots.count(alias_var) == 0) &&
+                    dependents.insert(alias_var).second) {
+                    rev_worklist.push_back(alias_var);
+                }
+            }
+        }
+        for (const VarDecl* dep : dependents) {
+            clear_var_value_facts(state, dep, /*mark_escaped=*/false,
+                                  /*erase_const_aliases=*/false);
+        }
+    }
+
+    static void invalidate_reverse_dependents(FlowState& state, const VarDecl* target) {
+        if (!target) return;
+        llvm::SmallPtrSet<const VarDecl*, 16> roots;
+        roots.insert(target);
+        invalidate_reverse_dependents(state, roots, /*skip_roots=*/true);
+    }
+
     static void escape_var(FlowState& state, const VarDecl* target) {
         if (!target) return;
         // Phase 1: transitively follow forward alias edges to find every
@@ -692,31 +730,12 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
             }
         }
-        // Phase 2: walk reverse alias edges (without chasing forward edges
-        // from reverse dependents, so unrelated MAY-alias targets stay valid).
-        // Keep const_aliases on dependents so a later const_cast on the
-        // dependent still invalidates all of its possible targets.
-        llvm::SmallPtrSet<const VarDecl*, 16> dependents;
-        llvm::SmallVector<const VarDecl*, 8> rev_worklist;
-        for (const VarDecl* cur : mutated) {
-            rev_worklist.push_back(cur);
-        }
-        while (!rev_worklist.empty()) {
-            const VarDecl* cur = rev_worklist.pop_back_val();
-            for (const auto& [alias_var, targets] : state.const_aliases) {
-                if (targets.count(cur) != 0 && mutated.count(alias_var) == 0 &&
-                    dependents.insert(alias_var).second) {
-                    rev_worklist.push_back(alias_var);
-                }
-            }
-        }
+        // Phase 2: invalidate reverse alias dependents before clearing mutated
+        // variables' const_aliases entries.
+        invalidate_reverse_dependents(state, mutated, /*skip_roots=*/true);
         for (const VarDecl* cur : mutated) {
             clear_var_value_facts(state, cur, /*mark_escaped=*/true,
                                   /*erase_const_aliases=*/true);
-        }
-        for (const VarDecl* dep : dependents) {
-            clear_var_value_facts(state, dep, /*mark_escaped=*/false,
-                                  /*erase_const_aliases=*/false);
         }
     }
 
@@ -1548,6 +1567,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     return true;
                 }
                 invalidate_var_facts(state, lhs_var);
+                invalidate_reverse_dependents(state, lhs_var);
                 if (lhs_var->getType()->isPointerType() &&
                     lhs_var->getType()->getPointeeType().isConstQualified()) {
                     record_const_aliases(lhs_var, bo->getRHS());
@@ -1625,6 +1645,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
                 const bool is_ptr = lhs_var->getType()->isPointerType();
                 invalidate_var_facts(state, lhs_var, /*erase_const_aliases=*/!is_ptr);
+                invalidate_reverse_dependents(state, lhs_var);
                 if (is_ptr && is_recursion_budget_type(lhs_var->getType())) {
                     state.budgets.erase(lhs_var);
                 }
@@ -1673,6 +1694,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
                 const bool is_ptr = var->getType()->isPointerType();
                 invalidate_var_facts(state, var, /*erase_const_aliases=*/!is_ptr);
+                invalidate_reverse_dependents(state, var);
                 if (is_ptr && is_recursion_budget_type(var->getType())) {
                     state.budgets.erase(var);
                 }
@@ -1722,6 +1744,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     if (state.escaped_vars.count(dst) != 0) origin = nullptr;
                     try_descend_calls[call] = {dst, origin};
                     invalidate_var_facts(state, dst);
+                    invalidate_reverse_dependents(state, dst);
                     state.budgets.erase(dst);
                 }
                 return true;
@@ -1744,6 +1767,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (budget_lhs) {
                 if (const auto* lhs_var = extract_budget_var(budget_lhs)) {
                     invalidate_var_facts(state, lhs_var);
+                    invalidate_reverse_dependents(state, lhs_var);
                     state.budgets.erase(lhs_var);
                     if (state.escaped_vars.count(lhs_var) != 0) return true;
                     if (is_budget_factory_call(budget_rhs)) {
@@ -1764,6 +1788,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     if (const VarDecl* dst = extract_addrof_var(call->getArg(i));
                         dst && is_recursion_budget_type(dst->getType())) {
                         invalidate_var_facts(state, dst);
+                        invalidate_reverse_dependents(state, dst);
                         BudgetFact bf;
                         bf.from_factory = true;
                         state.budgets[dst] = bf;

@@ -2058,6 +2058,20 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 return false;
             }
             if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
+                if (var->getType()->isReferenceType()) {
+                    if (const Expr* ref_target = local_ref_target_expr(var, depth + 1)) {
+                        if (expr_has_tainted_pointer_offset(ref_target, state, depth + 1))
+                            return true;
+                    } else if (auto it = state.ref_targets.find(var);
+                               it != state.ref_targets.end()) {
+                        for (const WriteTarget& t : it->second)
+                            if (target_has_tainted_offset(t, state)) return true;
+                    } else if (var->hasLocalStorage() && var->hasInit() &&
+                               !is_non_temp_lvalue_init(var->getInit())) {
+                        if (expr_has_tainted_pointer_offset(var->getInit(), state, depth + 1))
+                            return true;
+                    }
+                }
                 const auto* canonical = canonical_local_var(var);
                 return state.tainted_offset_vars.count(var) != 0 ||
                        (canonical && state.tainted_offset_vars.count(canonical) != 0);
@@ -2138,19 +2152,69 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 }
             }
             if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
-                if (expr_has_tainted_pointer_offset(mcall->getImplicitObjectArgument(), state,
+                if (expr_has_tainted_offset_subtree(mcall->getImplicitObjectArgument(), state,
                                                     depth + 1))
                     return true;
             }
             for (const Expr* arg : call->arguments()) {
                 if (!arg) continue;
-                if (expr_has_tainted_pointer_offset(arg, state, depth + 1)) return true;
+                if (expr_has_tainted_offset_subtree(arg, state, depth + 1)) return true;
                 const QualType arg_ty = arg->getType().getNonReferenceType();
                 if (arg_ty->isIntegralOrEnumerationType() &&
                     expr_is_sensitive(arg, state, depth + 1))
                     return true;
             }
             return false;
+        }
+        return false;
+    }
+
+    bool expr_has_tainted_offset_subtree(const Expr* expr, const CryptoState& state,
+                                         unsigned depth = 0) const {
+        if (!expr || depth > 16) return false;
+        if (expr_has_tainted_pointer_offset(expr, state, depth + 1)) return true;
+        expr = unwrap_value_wrappers(expr);
+        if (!expr) return false;
+        auto has_subtree = [&](const FieldPath& root) {
+            for (auto it = state.tainted_offset_fields.lower_bound({root.first, {}});
+                 it != state.tainted_offset_fields.end() && it->first == root.first; ++it) {
+                if (CryptoState::is_prefix(root.second, it->second) ||
+                    CryptoState::is_prefix(it->second, root.second))
+                    return true;
+            }
+            return false;
+        };
+        if (FieldPath path; member_path(expr, path, depth + 1)) {
+            if (has_subtree(path)) return true;
+        }
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
+                if (var->getType()->isReferenceType()) {
+                    if (const Expr* ref_target = local_ref_target_expr(var, depth + 1)) {
+                        if (expr_has_tainted_offset_subtree(ref_target, state, depth + 1))
+                            return true;
+                    } else if (auto it = state.ref_targets.find(var);
+                               it != state.ref_targets.end()) {
+                        for (const WriteTarget& t : it->second) {
+                            const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                            if ((fp.first || !fp.second.empty()) && has_subtree(fp)) return true;
+                        }
+                    }
+                }
+                if (has_subtree({var, {}})) return true;
+                if (const auto* canonical = canonical_local_var(var);
+                    canonical && has_subtree({canonical, {}}))
+                    return true;
+            }
+        }
+        if (isa<CXXThisExpr>(expr) && has_subtree({nullptr, {}})) return true;
+        if (expr->getType().getNonReferenceType()->isPointerType() && depth <= 8) {
+            std::set<WriteTarget> ptr_targets;
+            collect_pointer_expr_targets(expr, state, ptr_targets, depth + 1);
+            for (const WriteTarget& t : ptr_targets) {
+                const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                if ((fp.first || !fp.second.empty()) && has_subtree(fp)) return true;
+            }
         }
         return false;
     }

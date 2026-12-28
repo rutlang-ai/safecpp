@@ -2952,4 +2952,84 @@ u8 bad_rule_c_addressof_arrow_nested_member_tainted_offset(const NestedAddrEntry
     return *p;
 }
 
+// Codex round 26 (PRRT_kwDOWaTJHM7JcFaW): resolve pointer-reference aliases for offset taint.
+struct PtrGetterHolder {
+    const u8* p;
+    const u8* get() const { return p; }
+    const u8* operator()() const { return p; }
+};
+
+struct OuterPtrGetterHolder {
+    PtrGetterHolder inner;
+};
+
+struct SessionWithPubPtr {
+    const u8* pub;
+    SAFECPP_SENSITIVE u8 key[32];
+    const u8* get_pub() const { return pub; }
+};
+
+static const u8* extract_holder_ptr(const PtrGetterHolder& h) { return h.p; }
+
+u8 bad_rule_c_ptr_member_ref_alias_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    PtrGetterHolder h{table + secret};
+    const u8*& r = h.p;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *r;
+}
+
+u8 bad_rule_c_ptr_member_const_ref_chain_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    PtrGetterHolder h{table + secret};
+    const u8*& r = h.p;
+    const u8* const& r2 = r;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *r2;
+}
+
+u8 bad_rule_c_ptr_temp_const_ref_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* const& r = table + secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *r;
+}
+
+u8 good_rule_c_ptr_member_ref_cleared(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    PtrGetterHolder h{table + secret};
+    const u8*& r = h.p;
+    r = table;
+    return *r;
+}
+
+// Codex round 26 (PRRT_kwDOWaTJHM7JcFaY): include receiver pointer fields in getter taint.
+u8 bad_rule_c_getter_tainted_offset_field(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    PtrGetterHolder h{table + secret};
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *h.get();
+}
+
+u8 bad_rule_c_getter_via_ref_and_ptr(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    PtrGetterHolder h{table + secret};
+    PtrGetterHolder& hr = h;
+    PtrGetterHolder* hp = &h;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 a = *hr.get();
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 b = *hp->get();
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 c = *h();
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 d = *extract_holder_ptr(h);
+    return static_cast<u8>(a ^ b ^ c ^ d);
+}
+
+u8 bad_rule_c_nested_getter_tainted_offset_field(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    OuterPtrGetterHolder o{{table + secret}};
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *o.inner.get();
+}
+
+u8 good_rule_c_getter_clean_and_session_pub(const u8* table, const SessionWithPubPtr& s) {
+    PtrGetterHolder h{table};
+    return static_cast<u8>(*h.get() ^ *s.get_pub());
+}
+
 }  // namespace crypto_cases

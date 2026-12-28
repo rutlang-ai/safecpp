@@ -302,6 +302,37 @@ void placement_secret_alias(unsigned char secret SAFECPP_SENSITIVE) {
                 self.assertEqual(bad.returncode, 1, bad.stderr)
                 self.assertIn(expected, bad.stderr)
 
+    def test_cxx23_generic_selection_preserves_selected_sensitivity(self):
+        src = self.root / 'generic_selection_sensitivity.cc'
+        src.write_text('''
+#include "safecpp/sensitive_context.h"
+
+SAFECPP_LOG_SINK void use_public(int);
+
+void unselected_sensitive_control(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned char out = _Generic(0, int: (unsigned char)0, default: secret);
+    if (out) use_public(1);
+}
+
+template <class T>
+unsigned char dependent_generic_control(T selector) {
+    return _Generic(selector, int: (unsigned char)1, default: (unsigned char)0);
+}
+
+#ifdef BAD_GENERIC_SELECTED_SENSITIVE
+void selected_sensitive(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned char out = _Generic(0, int: secret, default: (unsigned char)0);
+    if (out) use_public(1);
+}
+#endif
+''')
+        clean = self.run_cli_raw(src, '--', '-std=c++23')
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+
+        bad = self.run_cli_raw(src, '--', '-std=c++23', '-DBAD_GENERIC_SELECTED_SENSITIVE')
+        self.assertEqual(bad.returncode, 1, bad.stderr)
+        self.assertIn('secret-dependent branch condition', bad.stderr)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

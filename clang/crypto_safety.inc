@@ -3619,6 +3619,11 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             return expr_is_sensitive(def_init->getExpr(), state, depth + 1);
         if (const auto* opaque = dyn_cast<OpaqueValueExpr>(expr))
             return expr_is_sensitive(opaque->getSourceExpr(), state, depth + 1);
+        if (const auto* generic = dyn_cast<GenericSelectionExpr>(expr)) {
+            if (!generic->isResultDependent())
+                return expr_is_sensitive(generic->getResultExpr(), state, depth + 1);
+            return false;
+        }
         if (const auto* loop = dyn_cast<ArrayInitLoopExpr>(expr))
             return expr_is_sensitive(loop->getCommonExpr(), state, depth + 1) ||
                    expr_is_sensitive(loop->getSubExpr(), state, depth + 1);

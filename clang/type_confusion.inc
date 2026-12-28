@@ -1893,14 +1893,31 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
             llvm::SmallVector<const FieldDecl*, 4> subpath;
             bool subpath_ok = true;
+            bool stopped_at_deref = false;
             for (size_t j = i + 1; j < chain.steps.size(); ++j) {
-                if (chain.steps[j].is_deref || chain.steps[j].is_array_elem ||
-                    chain.steps[j].base_cls != nullptr) {
+                if (chain.steps[j].is_deref) {
+                    stopped_at_deref = true;
+                    break;
+                }
+                if (chain.steps[j].is_array_elem) {
+                    const QualType prev_ty =
+                        chain.steps[j - 1].field
+                            ? chain.steps[j - 1].field->getType().getCanonicalType()
+                            : QualType{};
+                    if (!prev_ty.isNull() && prev_ty->isPointerType()) {
+                        stopped_at_deref = true;
+                    } else {
+                        subpath_ok = false;
+                    }
+                    break;
+                }
+                if (chain.steps[j].base_cls != nullptr) {
                     subpath_ok = false;
                     break;
                 }
                 subpath.push_back(chain.steps[j].field);
             }
+            const bool allow_cis_here = allow_cis || stopped_at_deref;
 
             const bool is_local = key_valid && union_key.is_local_object();
             const UnionState ustate =
@@ -1916,7 +1933,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (ustate.active_field == st.field->getCanonicalDecl()) {
                     continue;
                 }
-                if (allow_cis && subpath_ok && record_is_standard_layout_union(union_rd) &&
+                if (allow_cis_here && subpath_ok && record_is_standard_layout_union(union_rd) &&
                     is_valid_cis_access(ustate.active_field, st.field, subpath)) {
                     continue;
                 }
@@ -1927,8 +1944,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                            ustate.active_field->getNameAsString() + "')");
                 return;
             }
-            // Unknown: allow only universal standard-layout CIS on reads.
-            if (allow_cis && subpath_ok && is_universal_cis_access(union_rd, st.field, subpath)) {
+            // Unknown: allow only universal standard-layout CIS on reads (or pointer deref
+            // prefixes, which only read the pointer field itself).
+            if (allow_cis_here && subpath_ok &&
+                is_universal_cis_access(union_rd, st.field, subpath)) {
                 continue;
             }
             report(diag_range,
@@ -2076,14 +2095,43 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             const bool already_active = cur_state.kind == UnionState::Kind::Active &&
                                         cur_state.active_field == st.field->getCanonicalDecl();
             bool has_later_deref = false;
+            llvm::SmallVector<const FieldDecl*, 4> cis_subpath;
+            bool cis_subpath_ok = true;
             for (size_t j = i + 1; j < chain.steps.size(); ++j) {
                 if (chain.steps[j].is_deref) {
                     has_later_deref = true;
                     break;
                 }
+                if (chain.steps[j].is_array_elem) {
+                    const QualType prev_ty =
+                        chain.steps[j - 1].field
+                            ? chain.steps[j - 1].field->getType().getCanonicalType()
+                            : QualType{};
+                    if (!prev_ty.isNull() && prev_ty->isPointerType()) {
+                        has_later_deref = true;
+                    } else {
+                        cis_subpath_ok = false;
+                    }
+                    break;
+                }
+                if (chain.steps[j].base_cls != nullptr) {
+                    cis_subpath_ok = false;
+                    break;
+                }
+                cis_subpath.push_back(chain.steps[j].field);
             }
 
             if (!already_active) {
+                if (!is_placement_new && has_later_deref && cis_subpath_ok) {
+                    const RecordDecl* union_rd = st.field->getParent();
+                    if ((cur_state.kind == UnionState::Kind::Active &&
+                         record_is_standard_layout_union(union_rd) &&
+                         is_valid_cis_access(cur_state.active_field, st.field, cis_subpath)) ||
+                        (cur_state.kind == UnionState::Kind::Unknown &&
+                         is_universal_cis_access(union_rd, st.field, cis_subpath))) {
+                        continue;
+                    }
+                }
                 if (!is_last_step && (is_placement_new || has_later_deref)) {
                     report_inactive(st.field, cur_state);
                     return true;
@@ -3554,6 +3602,15 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
               root_stmt(root_stmt) {}
 
         bool shouldTraversePostOrder() const { return cfg_stmts.empty(); }
+
+        void apply_ref_binding_effects(const Expr* target, bool is_const, bool exposes_mut) {
+            if (!target) return;
+            if (!is_const || exposes_mut) {
+                invalidate_escaped_expr(target);
+            } else {
+                record_const_alias(target);
+            }
+        }
 
         void check_glvalue_read_leaf(Stmt* s) {
             if (!diagnose || suppress_nested) return;
@@ -5027,21 +5084,29 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         pre.TraverseStmt(fn->getBody());
         if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
             for (const CXXCtorInitializer* ci : ctor->inits()) {
-                if (ci && ci->getInit()) {
-                    pre.TraverseStmt(const_cast<Expr*>(ci->getInit()));
-                    if (ci->isMemberInitializer() && ci->getMember()) {
-                        const QualType ftype = ci->getMember()->getType().getCanonicalType();
-                        if (ftype->isReferenceType() &&
-                            expr_contains_glvalue_combinator(ci->getInit())) {
-                            pre.record_glvalue_read_leaves(ci->getInit(),
-                                                           is_const_ref_param(ftype));
-                        }
+                if (!ci || !ci->getInit()) continue;
+                const Expr* target = ci->getInit();
+                for (unsigned d = 0; target && d < 8; ++d) {
+                    if (const auto* die = dyn_cast<CXXDefaultInitExpr>(target)) {
+                        target = die->getExpr();
+                        continue;
+                    }
+                    break;
+                }
+                if (!target) continue;
+                pre.TraverseStmt(const_cast<Expr*>(target));
+                if (ci->isMemberInitializer() && ci->getMember()) {
+                    const QualType ftype = ci->getMember()->getType().getCanonicalType();
+                    if (ftype->isReferenceType() && expr_contains_glvalue_combinator(target)) {
+                        pre.record_glvalue_read_leaves(target, is_const_ref_param(ftype));
                     }
                 }
             }
         }
 
-        auto apply_ctor_initializer = [](const CXXCtorInitializer* ci, FlowState& st) {
+        auto apply_ctor_initializer = [&](const CXXCtorInitializer* ci, FlowState& st,
+                                          bool diagnose,
+                                          const llvm::DenseSet<const Stmt*>& cfg_stmts) {
             if (!ci) return;
             const Expr* init = ci->getInit();
             if (ci->isBaseInitializer()) {
@@ -5091,15 +5156,36 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (fd->getParent() && fd->getParent()->isUnion()) {
                     st.set_union(PathKey{nullptr, {}}, UnionState::active(fd));
                 }
-                if (record_contains_union(fd->getType().getCanonicalType()->getAsRecordDecl())) {
+                const QualType ftype = fd->getType().getCanonicalType();
+                if (ftype->isReferenceType() && init) {
+                    const Expr* target = init;
+                    for (unsigned d = 0; target && d < 8; ++d) {
+                        if (const auto* die = dyn_cast<CXXDefaultInitExpr>(target)) {
+                            target = die->getExpr();
+                            continue;
+                        }
+                        break;
+                    }
+                    if (target) {
+                        const QualType ref_ty = ftype.getNonReferenceType();
+                        const bool is_const = ref_ty.isConstQualified();
+                        const bool exposes_mut = is_const && type_exposes_mutable_union(ref_ty);
+                        if (diagnose && !expr_contains_glvalue_combinator(target) &&
+                            pre.glvalue_read_leaves.count(strip_trivial(target)) == 0) {
+                            check_union_access(target, st, is_const_ref_param(ftype), "read",
+                                               target->getSourceRange());
+                        }
+                        StmtFlow flow(*this, fn, st, /*diagnose=*/false, cfg_stmts, pre, target);
+                        flow.apply_ref_binding_effects(target, is_const, exposes_mut);
+                    }
+                } else if (record_contains_union(ftype->getAsRecordDecl())) {
                     PathKey fkey;
                     fkey.root = nullptr;
                     fkey.fields.push_back(fd->getCanonicalDecl());
                     if (init) {
                         seed_union_from_init(st, fkey, fd->getType(), init);
                     } else {
-                        seed_default_nested_unions(
-                            st, fkey, fd->getType().getCanonicalType()->getAsRecordDecl(), false);
+                        seed_default_nested_unions(st, fkey, ftype->getAsRecordDecl(), false);
                     }
                 }
             }
@@ -5316,7 +5402,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     flow.TraverseStmt(const_cast<Stmt*>(s));
                     if (has_eh_succ) merge_state_into(eh_state, state, /*first=*/false);
                 } else if (auto ci_elem = elem.getAs<CFGInitializer>()) {
-                    apply_ctor_initializer(ci_elem->getInitializer(), state);
+                    apply_ctor_initializer(ci_elem->getInitializer(), state, /*diagnose=*/false,
+                                           cfg_stmts);
                     if (has_eh_succ) merge_state_into(eh_state, state, /*first=*/false);
                 } else if (auto dtor_elem = elem.getAs<CFGImplicitDtor>()) {
                     const CXXDestructorDecl* dtor = dtor_elem->getDestructorDecl(context);
@@ -5351,7 +5438,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     StmtFlow flow(*this, fn, state, /*diagnose=*/true, cfg_stmts, pre, s);
                     flow.TraverseStmt(const_cast<Stmt*>(s));
                 } else if (auto ci_elem = elem.getAs<CFGInitializer>()) {
-                    apply_ctor_initializer(ci_elem->getInitializer(), state);
+                    apply_ctor_initializer(ci_elem->getInitializer(), state, /*diagnose=*/true,
+                                           cfg_stmts);
                 } else if (auto dtor_elem = elem.getAs<CFGImplicitDtor>()) {
                     const CXXDestructorDecl* dtor = dtor_elem->getDestructorDecl(context);
                     if (dtor && !dtor->isTrivial()) {

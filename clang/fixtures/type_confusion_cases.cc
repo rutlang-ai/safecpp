@@ -5796,3 +5796,194 @@ struct MemberRefCtorCond {
     const float& r;
     explicit MemberRefCtorCond(bool c) : u{.a = 1}, r(c ? u.b : u.b) {}  // expected-warning 2 {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
 };
+
+// 91. Round 48: direct/defaulted ref-member ctor initializers and CIS pointer dereferences
+struct BadDirectRefMemberCtor {
+    RawPair u;
+    const float& r;
+    BadDirectRefMemberCtor()
+        : u{.a = 1},
+          r(u.b) {}  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+};
+
+struct OkDirectRefMemberCtor {
+    RawPair u;
+    const int& r;
+    OkDirectRefMemberCtor() : u{.a = 1}, r(u.a) {}
+};
+
+struct BadMutRefMemberCisCtor {
+    BaseCombUnion u;
+    int& r;
+    BadMutRefMemberCisCtor()
+        : u{.s1 = {1, 2}},
+          r(u.s2.x) {}  // expected-warning {{[type] union type confusion: reading inactive member 's2' (active member is 's1')}}
+};
+
+struct OkConstRefMemberCisCtor {
+    BaseCombUnion u;
+    const int& r;
+    OkConstRefMemberCisCtor() : u{.s1 = {1, 2}}, r(u.s2.x) {}
+};
+
+struct BadDefaultedRefMemberCtor {
+    RawPair u;
+    const float& r = u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    BadDefaultedRefMemberCtor() : u{.a = 1} {}
+};
+
+struct BadMutRefMemberEscapesInCtorBody {
+    RawPair u;
+    int& r;
+    BadMutRefMemberEscapesInCtorBody() : u{.a = 1}, r(u.a) {
+        int x = u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+        (void)x;
+    }
+};
+
+struct CisPtrA {
+    const int* p;
+};
+struct CisPtrB {
+    const int* p;
+};
+union CisPtrU {
+    CisPtrA a;
+    CisPtrB b;
+};
+
+struct CisMutPtrA {
+    int* p;
+};
+struct CisMutPtrB {
+    int* p;
+};
+union CisMutPtrU {
+    CisMutPtrA a;
+    CisMutPtrB b;
+};
+
+struct CisDoublePtrA {
+    const int* const* pp;
+};
+struct CisDoublePtrB {
+    const int* const* pp;
+};
+union CisDoublePtrU {
+    CisDoublePtrA a;
+    CisDoublePtrB b;
+};
+
+struct CisStructTarget {
+    int field;
+};
+struct CisStructPtrA {
+    CisStructTarget* p;
+};
+struct CisStructPtrB {
+    CisStructTarget* p;
+};
+union CisStructPtrU {
+    CisStructPtrA a;
+    CisStructPtrB b;
+};
+
+struct NonCisPtrA {
+    int x;
+};
+struct NonCisPtrB {
+    const int* p;
+};
+union NonCisPtrU {
+    NonCisPtrA a;
+    NonCisPtrB b;
+};
+
+struct NonCisMutPtrA {
+    int x;
+};
+struct NonCisMutPtrB {
+    int* p;
+};
+union NonCisMutPtrU {
+    NonCisMutPtrA a;
+    NonCisMutPtrB b;
+};
+
+struct CisUnionPtrA {
+    RawPair* p;
+};
+struct CisUnionPtrB {
+    RawPair* p;
+};
+union CisUnionPtrU {
+    CisUnionPtrA a;
+    CisUnionPtrB b;
+};
+
+int ok_cis_ptr_deref() {
+    int x = 3;
+    CisPtrU v{.a = {&x}};
+    return *v.b.p;
+}
+
+int ok_cis_ptr_double_deref() {
+    int x = 3;
+    const int* p = &x;
+    CisDoublePtrU v{.a = {&p}};
+    return **v.b.pp;
+}
+
+int ok_cis_ptr_subscript() {
+    int arr[2] = {3, 4};
+    CisPtrU v{.a = {arr}};
+    return v.b.p[0];
+}
+
+int ok_cis_ptr_write_through() {
+    int x = 3;
+    CisMutPtrU v{.a = {&x}};
+    *v.b.p = 4;
+    return x;
+}
+
+int ok_cis_ptr_subscript_write() {
+    int arr[2] = {3, 4};
+    CisMutPtrU v{.a = {arr}};
+    v.b.p[0] = 5;
+    return arr[0];
+}
+
+int ok_cis_ptr_arrow_field() {
+    CisStructTarget s{7};
+    CisStructPtrU v{.a = {&s}};
+    return v.b.p->field;
+}
+
+void bad_cis_ptr_bind_mut_ref_to_ptr() {
+    int x = 3;
+    CisMutPtrU v{.a = {&x}};
+    int*& r = v.b.p;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    (void)r;
+}
+
+int bad_non_cis_ptr_deref() {
+    NonCisPtrU v{.a = {1}};
+    return *v.b.p;  // expected-warning 2 {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+void bad_non_cis_ptr_write_through() {
+    NonCisMutPtrU v{.a = {1}};
+    *v.b.p = 4;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}} expected-warning {{[type] union type confusion: accessing inactive member 'b' (active member is 'a')}}
+}
+
+float bad_cis_ptr_to_inner_union() {
+    RawPair inner{.a = 1};
+    CisUnionPtrU v{.a = {&inner}};
+    return v.b.p->b;  // expected-warning {{[type] unproven active union member 'b' on read}}
+}
+
+int bad_uninit_cis_ptr_deref() {
+    CisPtrU v;
+    return *v.b.p;  // expected-warning 2 {{[type] read from uninitialized union member 'b'}}
+}

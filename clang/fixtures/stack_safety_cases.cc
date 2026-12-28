@@ -5107,3 +5107,63 @@ unsigned bad_ptr_bearing_member_const_cast(unsigned d) {
     sneaky_ptr_bearing_member(&o);
     return 1 + bad_ptr_bearing_member_const_cast(d - 1);  // expected-warning {{recursive call to 'bad_ptr_bearing_member_const_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
 }
+
+// ---------------------------------------------------------------------------
+// Round 49 regression: implicit range-for iterator variables in frame estimates
+// ---------------------------------------------------------------------------
+void consume_range_elem(int);
+
+struct HugeRangeIter {
+    char data[32768];
+    int operator*() const;
+    HugeRangeIter& operator++();
+    bool operator!=(const HugeRangeIter&) const;
+};
+struct HugeIterRange {
+    HugeRangeIter begin();
+    HugeRangeIter end();
+};
+void bad_range_for_huge_iter(HugeIterRange& r) {
+    for (int x : r) {  // expected-warning {{local variable '__begin1' (32768 bytes) exceeds stack frame limit (16384 bytes)}} expected-warning {{local variable '__end1' (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+        consume_range_elem(x);
+    }
+}
+
+struct HalfRangeIter {
+    char data[12000];
+    int operator*() const;
+    HalfRangeIter& operator++();
+    bool operator!=(const HalfRangeIter&) const;
+};
+struct HalfIterRange {
+    HalfRangeIter begin();
+    HalfRangeIter end();
+};
+void bad_range_for_half_iters_cumulative(HalfIterRange& r) {  // expected-warning {{stack frame size of 'bad_range_for_half_iters_cumulative' (24020 bytes) exceeds limit (16384 bytes)}}
+    for (int x : r) {
+        consume_range_elem(x);
+    }
+}
+
+struct HugeTempRange {
+    char data[32768];
+    int* begin();
+    int* end();
+};
+HugeTempRange make_huge_temp_range();
+void bad_range_for_huge_temp_range() {
+    for (int x : make_huge_temp_range()) {  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+        consume_range_elem(x);
+    }
+}
+
+struct SmallIterRange {
+    int data[4];
+    int* begin();
+    int* end();
+};
+void ok_range_for_small_range(SmallIterRange& r) {
+    for (int x : r) {
+        consume_range_elem(x);
+    }
+}

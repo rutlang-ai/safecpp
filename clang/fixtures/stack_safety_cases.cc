@@ -5454,3 +5454,113 @@ void ok_virtual_delete_nonrec_derived_operator_delete() {
     VirtDelSafeBase* p = new VirtDelSafeDerived;
     delete p;
 }
+
+// ---------------------------------------------------------------------------
+// Round 54 regression: partial aggregate initialization subobject cleanup
+// ---------------------------------------------------------------------------
+#if defined(__cpp_exceptions)
+[[noreturn]] int partial_agg_fail();
+[[noreturn]] int partial_agg_fail_noexcept() noexcept;
+
+struct PartialAggM {
+    PartialAggM() noexcept;
+    ~PartialAggM();
+};
+struct PartialAggS {
+    PartialAggM m;
+    int x;
+};
+void bad_partial_agg_init_designated_rec();
+inline PartialAggM::~PartialAggM() {
+    bad_partial_agg_init_designated_rec();  // expected-warning {{mutually recursive call to 'bad_partial_agg_init_designated_rec' participates in an unbounded cycle with '~PartialAggM'}}
+}
+void bad_partial_agg_init_designated_rec() {
+    try {
+        PartialAggS s{.x = partial_agg_fail()};  // expected-warning {{mutually recursive call to '~PartialAggM' participates in an unbounded cycle with 'bad_partial_agg_init_designated_rec' (via implicit destructor '~PartialAggM' has no bounded depth guard)}}
+        (void)s;
+    } catch (...) {
+    }
+}
+
+#if __cplusplus >= 202002L
+struct PartialParenM {
+    PartialParenM() noexcept;
+    ~PartialParenM();
+};
+struct PartialParenS {
+    PartialParenM m;
+    int x;
+};
+void bad_partial_agg_paren_init_rec();
+inline PartialParenM::~PartialParenM() {
+    bad_partial_agg_paren_init_rec();  // expected-warning {{mutually recursive call to 'bad_partial_agg_paren_init_rec' participates in an unbounded cycle with '~PartialParenM'}}
+}
+void bad_partial_agg_paren_init_rec() {
+    try {
+        PartialParenS s(PartialParenM{}, partial_agg_fail());  // expected-warning {{mutually recursive call to '~PartialParenM' participates in an unbounded cycle with 'bad_partial_agg_paren_init_rec' (via implicit destructor '~PartialParenM' has no bounded depth guard)}}
+        (void)s;
+    } catch (...) {
+    }
+}
+#endif
+
+struct PartialArrM {
+    PartialArrM() noexcept;
+    ~PartialArrM();
+};
+void bad_partial_agg_array_init_rec();
+inline PartialArrM::~PartialArrM() {
+    bad_partial_agg_array_init_rec();  // expected-warning {{mutually recursive call to 'bad_partial_agg_array_init_rec' participates in an unbounded cycle with '~PartialArrM'}}
+}
+void bad_partial_agg_array_init_rec() {
+    try {
+        PartialArrM arr[2] = {PartialArrM{}, (partial_agg_fail(), PartialArrM{})};  // expected-warning {{mutually recursive call to '~PartialArrM' participates in an unbounded cycle with 'bad_partial_agg_array_init_rec' (via implicit destructor '~PartialArrM' has no bounded depth guard)}}
+        (void)arr;
+    } catch (...) {
+    }
+}
+
+struct PartialNestedM {
+    PartialNestedM() noexcept;
+    ~PartialNestedM();
+};
+struct PartialNestedInner {
+    PartialNestedM m;
+    int x;
+};
+struct PartialNestedOuter {
+    PartialNestedInner inner;
+    int y;
+};
+void bad_partial_agg_nested_init_rec();
+inline PartialNestedM::~PartialNestedM() {
+    bad_partial_agg_nested_init_rec();  // expected-warning {{mutually recursive call to 'bad_partial_agg_nested_init_rec' participates in an unbounded cycle with '~PartialNestedM'}}
+}
+void bad_partial_agg_nested_init_rec() {
+    try {
+        PartialNestedOuter o{.y = partial_agg_fail()};  // expected-warning {{mutually recursive call to '~PartialNestedM' participates in an unbounded cycle with 'bad_partial_agg_nested_init_rec' (via implicit destructor '~PartialNestedM' has no bounded depth guard)}}
+        (void)o;
+    } catch (...) {
+    }
+}
+
+struct PartialNoThrowM {
+    PartialNoThrowM() noexcept;
+    ~PartialNoThrowM();
+};
+struct PartialNoThrowS {
+    PartialNoThrowM m;
+    int x;
+};
+void ok_partial_agg_init_noexcept_noreturn();
+inline PartialNoThrowM::~PartialNoThrowM() {
+    ok_partial_agg_init_noexcept_noreturn();
+}
+void ok_partial_agg_init_noexcept_noreturn() {
+    try {
+        PartialNoThrowS s{.x = partial_agg_fail_noexcept()};
+        (void)s;
+    } catch (...) {
+    }
+}
+#endif

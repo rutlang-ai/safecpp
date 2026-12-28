@@ -3266,6 +3266,141 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return ok;
         }
 
+        static const Stmt* find_throwing_anchor(ASTContext& ctx,
+                                                const Stmt* s,
+                                                unsigned depth = 0) {
+            if (!s || depth > 16 || is_unevaluated_expr(s)) return nullptr;
+            if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s)) return die;
+            if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(s)) return dae;
+            if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(s);
+                bte && type_dtor_may_throw(ctx, bte->getType())) {
+                return bte;
+            }
+            if (stmt_node_may_throw(ctx, s)) return s;
+            if (const auto* ile = dyn_cast<InitListExpr>(s)) {
+                const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+                if (!sem) sem = ile;
+                for (const Stmt* child : sem->inits()) {
+                    if (const Stmt* found = find_throwing_anchor(ctx, child, depth + 1)) {
+                        return found;
+                    }
+                }
+                return find_throwing_anchor(ctx, sem->getArrayFiller(), depth + 1);
+            }
+            if (const auto* rbo = dyn_cast<CXXRewrittenBinaryOperator>(s)) {
+                return find_throwing_anchor(ctx, rbo->getSemanticForm(), depth + 1);
+            }
+            for (const Stmt* child : s->children()) {
+                if (const Stmt* found = find_throwing_anchor(ctx, child, depth + 1)) {
+                    return found;
+                }
+            }
+            return nullptr;
+        }
+
+        void emit_partial_agg_cleanups(QualType agg_ty,
+                                       llvm::ArrayRef<Expr*> inits,
+                                       Expr* array_filler,
+                                       SourceRange fallback_sr) {
+            if (!ctx.getLangOpts().CXXExceptions || agg_ty.isNull()) return;
+            if (const CXXRecordDecl* rec = agg_ty->getAsCXXRecordDecl(); rec && rec->isUnion()) {
+                return;
+            }
+            llvm::SmallVector<QualType, 8> built_types;
+            llvm::SmallPtrSet<const CXXRecordDecl*, 8> seen_built;
+            auto record_built_dtors = [&](const Expr* throw_init) {
+                if (built_types.empty() || !throw_init) return;
+                if (!default_expr_may_throw(ctx, throw_init, 0)) return;
+                const Stmt* anchor = find_throwing_anchor(ctx, throw_init, 0);
+                if (!anchor) return;
+                const bool anchor_is_default =
+                    isa<CXXDefaultInitExpr>(anchor) || isa<CXXDefaultArgExpr>(anchor);
+                const SourceRange sr =
+                    default_arg_anchor
+                        ? fallback_range
+                        : (throw_init->getSourceRange().isValid() ? throw_init->getSourceRange()
+                                                                  : fallback_sr);
+                if (anchor_is_default && !default_arg_anchor) {
+                    const auto* def_expr = cast<Expr>(anchor);
+                    const SourceLocation used =
+                        isa<CXXDefaultInitExpr>(def_expr)
+                            ? cast<CXXDefaultInitExpr>(def_expr)->getUsedLocation()
+                            : cast<CXXDefaultArgExpr>(def_expr)->getUsedLocation();
+                    llvm::SaveAndRestore<SourceRange> saved_range(
+                        fallback_range, used.isValid() ? SourceRange(used) : sr);
+                    llvm::SaveAndRestore<const Expr*> saved_anchor(default_arg_anchor, def_expr);
+                    for (QualType bt : built_types) {
+                        record_implicit_dtor(bt, fallback_range, /*always_live=*/in_ctor_init,
+                                             /*anchor_var=*/nullptr, /*anchor_stmt=*/nullptr,
+                                             /*anchor_field=*/nullptr, /*anchor_base_rec=*/nullptr,
+                                             /*dynamic_dispatch=*/false);
+                    }
+                } else {
+                    for (QualType bt : built_types) {
+                        record_implicit_dtor(bt, sr, /*always_live=*/in_ctor_init,
+                                             /*anchor_var=*/nullptr, anchor,
+                                             /*anchor_field=*/nullptr, /*anchor_base_rec=*/nullptr,
+                                             /*dynamic_dispatch=*/false);
+                    }
+                }
+            };
+            for (const Expr* init : inits) {
+                if (!init) continue;
+                record_built_dtors(init);
+                const Expr* unwrapped = init->IgnoreParens();
+                if (isa<CXXBindTemporaryExpr>(unwrapped)) {
+                    // VisitCXXBindTemporaryExpr already records and unwinds this temporary.
+                    continue;
+                }
+                const QualType sub_ty = init->getType();
+                if (!sub_ty.isNull()) {
+                    const QualType base_ty = ctx.getBaseElementType(sub_ty);
+                    if (const CXXRecordDecl* srd = base_ty->getAsCXXRecordDecl();
+                        srd && srd->isCompleteDefinition() && !srd->hasTrivialDestructor()) {
+                        const auto* scanon = cast<CXXRecordDecl>(srd->getCanonicalDecl());
+                        if (seen_built.insert(scanon).second) {
+                            built_types.push_back(sub_ty);
+                        }
+                    }
+                }
+            }
+            if (array_filler) {
+                if (!built_types.empty()) {
+                    record_built_dtors(array_filler);
+                } else if (const auto* cat = ctx.getAsConstantArrayType(agg_ty);
+                           cat && cat->getLimitedSize() > inits.size() + 1) {
+                    const QualType elem_ty = cat->getElementType();
+                    const QualType base_ty = ctx.getBaseElementType(elem_ty);
+                    if (const CXXRecordDecl* srd = base_ty->getAsCXXRecordDecl();
+                        srd && srd->isCompleteDefinition() && !srd->hasTrivialDestructor()) {
+                        built_types.push_back(elem_ty);
+                        record_built_dtors(array_filler);
+                    }
+                }
+            }
+        }
+
+        bool is_array_new_init_list(const InitListExpr* ile) const {
+            const Expr* cur = ile;
+            for (unsigned depth = 0; depth < 8; ++depth) {
+                const auto parents = ctx.getParents(*cur);
+                if (parents.size() != 1) return false;
+                if (const auto* ne = parents[0].get<CXXNewExpr>()) {
+                    return ne->isArray();
+                }
+                if (const auto* outer_ile = parents[0].get<InitListExpr>()) {
+                    cur = outer_ile;
+                    continue;
+                }
+                if (const auto* paren = parents[0].get<ParenExpr>()) {
+                    cur = paren;
+                    continue;
+                }
+                return false;
+            }
+            return false;
+        }
+
         bool TraverseInitListExpr(InitListExpr* ile) {
             if (!ile) return true;
             // RecursiveASTVisitor traverses the syntactic form, which omits
@@ -3278,6 +3413,23 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (Expr* filler = sem->getArrayFiller()) {
                 if (!TraverseStmt(filler)) return false;
             }
+            if (!is_array_new_init_list(ile)) {
+                emit_partial_agg_cleanups(sem->getType(), sem->inits(), sem->getArrayFiller(),
+                                          ile->getSourceRange());
+            }
+            return true;
+        }
+
+        bool TraverseCXXParenListInitExpr(CXXParenListInitExpr* ple) {
+            if (!ple) return true;
+            for (Expr* child : ple->getInitExprs()) {
+                if (child && !TraverseStmt(child)) return false;
+            }
+            if (Expr* filler = ple->getArrayFiller()) {
+                if (!TraverseStmt(filler)) return false;
+            }
+            emit_partial_agg_cleanups(ple->getType(), ple->getInitExprs(), ple->getArrayFiller(),
+                                      ple->getSourceRange());
             return true;
         }
 
@@ -6172,6 +6324,42 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
             bool VisitCXXNewExpr(CXXNewExpr* ne) {
                 if (ne) out.insert(ne);
+                return true;
+            }
+
+            bool VisitCallExpr(CallExpr* ce) {
+                if (ce) out.insert(ce);
+                return true;
+            }
+
+            bool VisitCXXConstructExpr(CXXConstructExpr* ce) {
+                if (ce) out.insert(ce);
+                return true;
+            }
+
+            bool VisitCXXThrowExpr(CXXThrowExpr* te) {
+                if (te) out.insert(te);
+                return true;
+            }
+
+            bool VisitCXXDynamicCastExpr(CXXDynamicCastExpr* dc) {
+                if (dc) out.insert(dc);
+                return true;
+            }
+
+            bool VisitCXXTypeidExpr(CXXTypeidExpr* ti) {
+                if (ti && ti->isPotentiallyEvaluated()) out.insert(ti);
+                return true;
+            }
+
+            bool TraverseCXXParenListInitExpr(CXXParenListInitExpr* ple) {
+                if (!ple) return true;
+                for (Expr* child : ple->getInitExprs()) {
+                    if (child && !TraverseStmt(child)) return false;
+                }
+                if (Expr* filler = ple->getArrayFiller()) {
+                    if (!TraverseStmt(filler)) return false;
+                }
                 return true;
             }
 

@@ -2557,6 +2557,14 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             return collect_write_targets(generic->getResultExpr(), state, out, depth + 1,
                                          all_resolved);
         }
+        if (const auto* choose = dyn_cast<ChooseExpr>(expr)) {
+            if (choose->isConditionDependent()) {
+                if (all_resolved) *all_resolved = false;
+                return false;
+            }
+            return collect_write_targets(choose->getChosenSubExpr(), state, out, depth + 1,
+                                         all_resolved);
+        }
         if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr)) {
             const CastKind ck = cast->getCastKind();
             if (ck == CK_NoOp) {

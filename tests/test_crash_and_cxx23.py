@@ -352,6 +352,41 @@ void clean_selected_write_target() {
         self.assertEqual(bad_write.returncode, 1, bad_write.stderr)
         self.assertIn('secret-dependent branch condition', bad_write.stderr)
 
+    def test_cxx23_choose_expr_selected_write_target(self):
+        src = self.root / 'choose_expr_write_target.cc'
+        src.write_text('''
+#include "safecpp/sensitive_context.h"
+
+SAFECPP_LOG_SINK void use_public(int);
+
+void clean_selected_write_target(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned out = 0, other = 0;
+    __builtin_choose_expr(0, secret, out) = 0;
+    if (out) use_public(1);
+}
+
+template <class T>
+void dependent_choose_guard(T selector, unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned out = 0, other = 0;
+    __builtin_choose_expr(sizeof(T) == 1, out, other) = secret;
+}
+
+#ifdef BAD_CHOOSE_SELECTED_WRITE
+void selected_write_target(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned out = 0, other = 0;
+    __builtin_choose_expr(1, out, other) = secret;
+    if (out) use_public(1);
+}
+#endif
+
+''')
+        clean = self.run_cli_raw(src, '--', '-std=c++23')
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+
+        bad = self.run_cli_raw(src, '--', '-std=c++23', '-DBAD_CHOOSE_SELECTED_WRITE')
+        self.assertEqual(bad.returncode, 1, bad.stderr)
+        self.assertIn('secret-dependent branch condition', bad.stderr)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

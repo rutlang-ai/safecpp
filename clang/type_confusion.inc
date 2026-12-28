@@ -2470,6 +2470,47 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             return true;
         }
 
+        bool VisitInitListExpr(InitListExpr* ile) {
+            if (!ile) return true;
+            if (ile->isSyntacticForm() && ile->getSemanticForm()) {
+                ile = ile->getSemanticForm();
+            }
+            const QualType ty = ile->getType().getCanonicalType().getUnqualifiedType();
+            const RecordDecl* rd = ty->getAsRecordDecl();
+            if (!rd || !rd->isCompleteDefinition() || rd->isUnion()) return true;
+
+            unsigned idx = 0;
+            if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+                idx = cxx->getNumBases();
+            }
+            for (const FieldDecl* fd : rd->fields()) {
+                if (fd->isBitField() && !fd->getDeclName()) continue;
+                if (idx >= ile->getNumInits()) break;
+                const Expr* field_init = ile->getInit(idx++);
+                const QualType ftype = fd->getType().getCanonicalType();
+                if (!ftype->isReferenceType() || !field_init) continue;
+                const Expr* target = field_init;
+                for (unsigned d = 0; target && d < 8; ++d) {
+                    if (const auto* die = dyn_cast<CXXDefaultInitExpr>(target)) {
+                        target = die->getExpr();
+                        continue;
+                    }
+                    break;
+                }
+                if (!target) continue;
+                if (ftype->isRValueReferenceType()) target = unwrap_ref_cast_expr(target);
+                const bool is_const = ftype.getNonReferenceType().isConstQualified();
+                if (diagnose && !suppress_nested) {
+                    self.check_union_access(target, state, is_const, "read",
+                                            field_init->getSourceRange());
+                }
+                if (!is_const) {
+                    invalidate_escaped_expr(target);
+                }
+            }
+            return true;
+        }
+
         bool VisitImplicitCastExpr(ImplicitCastExpr* ice) {
             if (!ice || ice->getCastKind() != CK_LValueToRValue) return true;
             if (!diagnose || suppress_nested) return true;

@@ -2645,6 +2645,97 @@ int bad_cis_field_align_mismatch_second() {
     return u.b.x;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
 }
 
+// Codex P2 regression 44: track aggregate reference-member bindings as escapes
+struct AggUnionRef {
+    RawPair& u;
+};
+struct AggConstUnionRef {
+    const RawPair& u;
+};
+struct AggFieldRef {
+    int& a;
+};
+struct AggOuterRef {
+    AggUnionRef r;
+};
+struct AggDerivedRef : AggUnionRef {};
+struct AggRValUnionRef {
+    RawPair&& u;
+};
+
+int bad_agg_ref_member_escapes_union() {
+    RawPair x{.a = 1};
+    AggUnionRef r{x};
+    r.u.b = 2.0f;
+    return x.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_agg_ref_member_reassigned_then_alias_write() {
+    RawPair x{.a = 1};
+    AggUnionRef r{x};
+    x.a = 1;
+    r.u.b = 2.0f;
+    return x.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_agg_field_ref_escapes_union() {
+    RawPair x{.a = 1};
+    AggFieldRef r{x.a};
+    x.a = 1;
+    r.a = 2;
+    return x.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+void bad_agg_field_ref_inactive_float_member() {
+    struct AggFloatRef {
+        float& b;
+    };
+    RawPair x{.a = 1};
+    AggFloatRef r{x.b};  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    (void)r;
+}
+
+int bad_agg_nested_ref_escapes_union() {
+    RawPair x{.a = 1};
+    AggOuterRef o{{x}};
+    o.r.u.b = 2.0f;
+    return x.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_agg_derived_ref_escapes_union() {
+    RawPair x{.a = 1};
+    AggDerivedRef d{{x}};
+    d.u.b = 2.0f;
+    return x.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_agg_temp_ref_escapes_union() {
+    RawPair x{.a = 1};
+    AggUnionRef{x}.u.b = 2.0f;
+    return x.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_agg_designated_ref_escapes_union() {
+    RawPair x{.a = 1};
+    AggUnionRef r{.u = x};
+    r.u.b = 2.0f;
+    return x.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_agg_rval_ref_escapes_union() {
+    RawPair x{.a = 1};
+    AggRValUnionRef r{static_cast<RawPair&&>(x)};
+    r.u.b = 2.0f;
+    return x.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_agg_const_ref_does_not_escape_union() {
+    RawPair x{.a = 1};
+    AggConstUnionRef cr{x};
+    (void)cr;
+    return x.a;
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

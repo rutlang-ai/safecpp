@@ -4267,10 +4267,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 const int64_t raw_align = ctx.getDeclAlign(var).getQuantity();
                 if (raw_align > 0) {
                     const uint64_t align = static_cast<uint64_t>(raw_align);
-                    if (align > kBaseStackAlign) {
-                        bytes = align_up_saturating(bytes, align);
-                        if (align > max_align) max_align = align;
-                    }
+                    bytes = align_up_saturating(bytes, align);
+                    if (align > max_align) max_align = align;
                 }
             }
             locals.emplace_back(var, bytes);

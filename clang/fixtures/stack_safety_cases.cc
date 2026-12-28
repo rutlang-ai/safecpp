@@ -143,7 +143,7 @@ int bad_recursive_large_local(int d) {
     return bad_recursive_large_local(d - 1) + buf[0];
 }
 
-int bad_recursive_cumulative_frame(int d) {  // expected-warning {{stack frame size of recursive function 'bad_recursive_cumulative_frame' (2504 bytes) exceeds recursive stack frame limit (2048 bytes)}}
+int bad_recursive_cumulative_frame(int d) {  // expected-warning {{stack frame size of recursive function 'bad_recursive_cumulative_frame' (2516 bytes) exceeds recursive stack frame limit (2048 bytes)}}
     char a[1500]{};
     char b[1000]{};
     if (d <= 0) return a[0] + b[0];
@@ -151,9 +151,12 @@ int bad_recursive_cumulative_frame(int d) {  // expected-warning {{stack frame s
 }
 
 int ok_recursive_exact_limit(int d) {
-    char buf[2044]{};
-    if (d <= 0) return buf[0];
-    return ok_recursive_exact_limit(d - 1) + buf[0];
+    char buf[2032]{};
+    int p0 = d;
+    int p1 = d;
+    int p2 = d;
+    if (d <= 0) return buf[0] + p0 + p1 + p2;
+    return ok_recursive_exact_limit(d - 1) + buf[0] + p0 + p1 + p2;
 }
 
 SAFECPP_ALLOW_LARGE_STACK_FRAME
@@ -4903,3 +4906,53 @@ unsigned ok_std_placement_new_unrelated_buf(unsigned d) {
     return 1 + ok_std_placement_new_unrelated_buf(d - 1);
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// Round 47 regressions: inter-object padding for aligned locals (align <= 16)
+// ---------------------------------------------------------------------------
+void retain_stack_char(char*);
+
+#define DECL_ALIGN_CHAR_1(qual, p) qual char p = 0; retain_stack_char(&p);
+#define DECL_ALIGN_CHAR_10(qual, p) \
+    DECL_ALIGN_CHAR_1(qual, p##_0) DECL_ALIGN_CHAR_1(qual, p##_1) \
+    DECL_ALIGN_CHAR_1(qual, p##_2) DECL_ALIGN_CHAR_1(qual, p##_3) \
+    DECL_ALIGN_CHAR_1(qual, p##_4) DECL_ALIGN_CHAR_1(qual, p##_5) \
+    DECL_ALIGN_CHAR_1(qual, p##_6) DECL_ALIGN_CHAR_1(qual, p##_7) \
+    DECL_ALIGN_CHAR_1(qual, p##_8) DECL_ALIGN_CHAR_1(qual, p##_9)
+#define DECL_ALIGN_CHAR_100(qual, p) \
+    DECL_ALIGN_CHAR_10(qual, p##_0) DECL_ALIGN_CHAR_10(qual, p##_1) \
+    DECL_ALIGN_CHAR_10(qual, p##_2) DECL_ALIGN_CHAR_10(qual, p##_3) \
+    DECL_ALIGN_CHAR_10(qual, p##_4) DECL_ALIGN_CHAR_10(qual, p##_5) \
+    DECL_ALIGN_CHAR_10(qual, p##_6) DECL_ALIGN_CHAR_10(qual, p##_7) \
+    DECL_ALIGN_CHAR_10(qual, p##_8) DECL_ALIGN_CHAR_10(qual, p##_9)
+#define DECL_ALIGN_CHAR_1000(qual, p) \
+    DECL_ALIGN_CHAR_100(qual, p##_0) DECL_ALIGN_CHAR_100(qual, p##_1) \
+    DECL_ALIGN_CHAR_100(qual, p##_2) DECL_ALIGN_CHAR_100(qual, p##_3) \
+    DECL_ALIGN_CHAR_100(qual, p##_4) DECL_ALIGN_CHAR_100(qual, p##_5) \
+    DECL_ALIGN_CHAR_100(qual, p##_6) DECL_ALIGN_CHAR_100(qual, p##_7) \
+    DECL_ALIGN_CHAR_100(qual, p##_8) DECL_ALIGN_CHAR_100(qual, p##_9)
+
+void bad_many_alignas16_char_locals() {  // expected-warning {{stack frame size of 'bad_many_alignas16_char_locals' (17600 bytes) exceeds limit (16384 bytes)}}
+    DECL_ALIGN_CHAR_1000(alignas(16), a)
+    DECL_ALIGN_CHAR_100(alignas(16), b)
+}
+
+void bad_many_alignas8_char_locals() {  // expected-warning {{stack frame size of 'bad_many_alignas8_char_locals' (16800 bytes) exceeds limit (16384 bytes)}}
+    DECL_ALIGN_CHAR_1000(alignas(8), a)
+    DECL_ALIGN_CHAR_1000(alignas(8), b)
+    DECL_ALIGN_CHAR_100(alignas(8), c)
+}
+
+void ok_alignas16_within_limit() {
+    DECL_ALIGN_CHAR_10(alignas(16), a)
+}
+
+void ok_normal_char_locals_unpadded() {
+    DECL_ALIGN_CHAR_1000(, a)
+    DECL_ALIGN_CHAR_100(, b)
+}
+
+#undef DECL_ALIGN_CHAR_1000
+#undef DECL_ALIGN_CHAR_100
+#undef DECL_ALIGN_CHAR_10
+#undef DECL_ALIGN_CHAR_1

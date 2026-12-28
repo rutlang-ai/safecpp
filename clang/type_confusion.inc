@@ -2788,6 +2788,16 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (!e || depth > 16) return;
             e = strip_trivial(e);
             if (!e) return;
+            if (const auto* call = dyn_cast<CallExpr>(e)) {
+                const FunctionDecl* callee = call->getDirectCallee();
+                if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                    (callee->getName() == "move" || callee->getName() == "forward") &&
+                    call->getNumArgs() == 1) {
+                    record_glvalue_read_leaves(call->getArg(0), allow_cis, rev_suffix, wrapped,
+                                               depth + 1, verb);
+                    return;
+                }
+            }
             if (wrapped && !expr_contains_glvalue_combinator(e)) {
                 if (const auto* uo = dyn_cast<UnaryOperator>(e);
                     uo && uo->getOpcode() == UO_AddrOf && !rev_suffix.empty() &&
@@ -2937,15 +2947,6 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
                 return;
             }
-            if (const auto* call = dyn_cast<CallExpr>(e)) {
-                const FunctionDecl* callee = call->getDirectCallee();
-                if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
-                    (callee->getName() == "move" || callee->getName() == "forward") &&
-                    call->getNumArgs() == 1) {
-                    record_glvalue_read_leaves(call->getArg(0), allow_cis, rev_suffix, wrapped,
-                                               depth + 1, verb);
-                }
-            }
         }
 
         void record_glvalue_read_leaves(const Expr* e, bool allow_cis) {
@@ -3084,13 +3085,62 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             return true;
         }
 
+        bool VisitCallExpr(CallExpr* call) {
+            if (!call) return true;
+            if (call->getBuiltinCallee() == Builtin::BI__builtin_addressof) return true;
+            if (const auto* oce = dyn_cast<CXXOperatorCallExpr>(call);
+                oce && oce->getOperator() == OO_Equal && oce->getNumArgs() == 2) {
+                const auto* md = dyn_cast_or_null<CXXMethodDecl>(oce->getDirectCallee());
+                if (!md || (md->isTrivial() &&
+                            (md->isCopyAssignmentOperator() || md->isMoveAssignmentOperator()))) {
+                    return true;
+                }
+            }
+            const FunctionDecl* callee = call->getDirectCallee();
+            const FunctionProtoType* proto = callee ? nullptr : extract_callee_proto(call);
+            unsigned param_offset = 0;
+            if (isa<CXXOperatorCallExpr>(call)) {
+                if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(callee);
+                    md && !md->isStatic()) {
+                    param_offset = 1;
+                }
+            }
+            for (unsigned i = param_offset; i < call->getNumArgs(); ++i) {
+                QualType ptype;
+                if (callee && (i - param_offset) < callee->getNumParams()) {
+                    ptype = callee->getParamDecl(i - param_offset)->getType();
+                } else if (proto && i < proto->getNumParams()) {
+                    ptype = proto->getParamType(i);
+                }
+                if (!ptype.isNull() && ptype->isReferenceType()) {
+                    const Expr* arg = call->getArg(i);
+                    if (arg && expr_contains_glvalue_combinator(arg)) {
+                        record_glvalue_read_leaves(arg, is_const_ref_param(ptype));
+                    }
+                }
+            }
+            return true;
+        }
+
         bool VisitCXXConstructExpr(CXXConstructExpr* ce) {
-            if (!ce || ce->getNumArgs() != 1) return true;
+            if (!ce) return true;
             const CXXConstructorDecl* cd = ce->getConstructor();
-            if (!cd || !cd->isCopyOrMoveConstructor()) return true;
-            const bool is_const =
-                cd->getNumParams() == 0 || is_const_ref_param(cd->getParamDecl(0)->getType());
-            record_glvalue_read_leaves(ce->getArg(0), is_const);
+            if (!cd) return true;
+            if (ce->getNumArgs() == 1 && cd->isCopyOrMoveConstructor()) {
+                const bool is_const =
+                    cd->getNumParams() == 0 || is_const_ref_param(cd->getParamDecl(0)->getType());
+                record_glvalue_read_leaves(ce->getArg(0), is_const);
+                return true;
+            }
+            for (unsigned i = 0; i < ce->getNumArgs() && i < cd->getNumParams(); ++i) {
+                const QualType ptype = cd->getParamDecl(i)->getType();
+                if (ptype->isReferenceType()) {
+                    const Expr* arg = ce->getArg(i);
+                    if (arg && expr_contains_glvalue_combinator(arg)) {
+                        record_glvalue_read_leaves(arg, is_const_ref_param(ptype));
+                    }
+                }
+            }
             return true;
         }
 
@@ -4362,7 +4412,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 const QualType ptype = cd->getParamDecl(i)->getType();
                 if (ptype->isReferenceType()) {
                     const bool is_const = is_const_ref_param(ptype);
-                    if (diagnose && !suppress_nested) {
+                    if (diagnose && !suppress_nested && !expr_contains_glvalue_combinator(arg) &&
+                        pre.glvalue_read_leaves.count(strip_trivial(arg)) == 0) {
                         const UnionAccessChain chain = extract_union_chain(arg);
                         if (chain_has_union_member(chain)) {
                             self.check_union_access(arg, state, is_const, "read",
@@ -4797,7 +4848,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 const bool is_ptr_param = !ptype.isNull() && ptype->isPointerType();
                 if (is_ref_param) {
                     const bool is_const = is_const_ref_param(ptype);
-                    if (diagnose && !suppress_nested) {
+                    if (diagnose && !suppress_nested && !expr_contains_glvalue_combinator(arg) &&
+                        pre.glvalue_read_leaves.count(strip_trivial(arg)) == 0) {
                         self.check_union_access(arg, state, is_const, "read",
                                                 arg->getSourceRange());
                     }

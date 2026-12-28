@@ -5570,3 +5570,108 @@ CrossD* bad_dyncast_identity_lost_after_reassign_base(CrossBase* b, CrossBase* o
     }
     return nullptr;
 }
+
+// 89. Round 46: validate glvalue combinator leaves of reference call and ctor arguments
+float read_const_float_ref(const float& v) { return v; }
+void mutate_float_ref(float& v) { v = 3.0f; }
+int read_const_int_ref(const int& v) { return v; }
+void mutate_int_ref(int& v) { v = 42; }
+float take_float_rval_ref(float&& v) { return v; }
+
+struct RefArgMethod {
+    float take_ref(const float& v) const { return v; }
+};
+
+struct RefArgCtor {
+    float v;
+    explicit RefArgCtor(const float& r) : v(r) {}
+};
+
+struct MutRefArgCtor {
+    explicit MutRefArgCtor(float& r) { r = 4.0f; }
+};
+
+float bad_comma_const_ref_call_arg() {
+    RawPair u{.a = 1};
+    return read_const_float_ref(((void)0, u.b));  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+float bad_cond_const_ref_call_arg(bool cond) {
+    RawPair u{.a = 1};
+    float other = 2.0f;
+    return read_const_float_ref(cond ? u.b : other);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+void bad_comma_mut_ref_call_arg() {
+    RawPair u{.a = 1};
+    mutate_float_ref(((void)0, u.b));  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+float bad_comma_indirect_fn_ref_arg() {
+    RawPair u{.a = 1};
+    float (*fp)(const float&) = &read_const_float_ref;
+    return fp(((void)0, u.b));  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+float bad_comma_member_call_ref_arg() {
+    RawPair u{.a = 1};
+    RefArgMethod s{};
+    return s.take_ref(((void)0, u.b));  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+float bad_comma_ctor_const_ref_arg() {
+    RawPair u{.a = 1};
+    RefArgCtor c(((void)0, u.b));  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return c.v;
+}
+
+float bad_cond_ctor_const_ref_arg(bool cond) {
+    RawPair u{.a = 1};
+    float other = 2.0f;
+    RefArgCtor c(cond ? u.b : other);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return c.v;
+}
+
+void bad_comma_ctor_mut_ref_arg() {
+    RawPair u{.a = 1};
+    MutRefArgCtor c(((void)0, u.b));  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    (void)c;
+}
+
+float bad_comma_rvalue_ref_arg() {
+    RawPair u{.a = 1};
+    return take_float_rval_ref(((void)0, std::move(u.b)));  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+void bad_comma_nontriv_assign_rhs_ref_arg() {
+    NonTrivAssignUnion u{.b = 2.0f};
+    NonTrivAssignS rhs{5};
+    rhs = ((void)0, u.s);  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'b')}}
+}
+
+void bad_comma_mut_ref_arg_cis_forbidden() {
+    BaseCombUnion u{.s1 = {1, 2}};
+    mutate_int_ref(((void)0, u.s2.x));  // expected-warning {{[type] union type confusion: reading inactive member 's2' (active member is 's1')}}
+}
+
+float ok_comma_const_ref_active_call_arg() {
+    RawPair u{.b = 2.0f};
+    return read_const_float_ref(((void)0, u.b));
+}
+
+float ok_cond_const_ref_branch_local_call_arg(bool cond) {
+    RawPair u{.a = 1};
+    float other = 2.0f;
+    return read_const_float_ref(cond ? (u.b = 3.0f, u.b) : other);
+}
+
+int ok_comma_const_ref_cis_call_arg() {
+    BaseCombUnion u{.s1 = {1, 2}};
+    return read_const_int_ref(((void)0, u.s2.x));
+}
+
+float ok_comma_ctor_active_ref_arg() {
+    RawPair u{.b = 2.0f};
+    RefArgCtor c(((void)0, u.b));
+    return c.v;
+}

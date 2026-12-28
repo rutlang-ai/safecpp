@@ -249,6 +249,59 @@ int test_cxx23_clean(const char* token SAFECPP_SENSITIVE, const char* pub) {
                 self.assertEqual(bad.returncode, 1, bad.stderr)
                 self.assertIn(expected, bad.stderr)
 
+    def test_cxx23_multidimensional_subscript_and_placement_new_aliases(self):
+        src = self.root / 'cxx23_aliases.cc'
+        src.write_text('''
+#include <new>
+#include "safecpp/sensitive_context.h"
+
+SAFECPP_LOG_SINK void use_public(int);
+
+struct Grid {
+    int values[4]{0, 1, 2, 3};
+    int operator[](int row, int col) const noexcept { return values[row * 2 + col]; }
+};
+
+int read_public_index(const Grid& grid, int row, int col) {
+    return grid[row, col];
+}
+
+void placement_public_control() {
+    unsigned char out = 0;
+    unsigned char public_value = 1;
+    unsigned char* p = ::new (&out) unsigned char(0);
+    *p = public_value;
+    if (out) use_public(1);
+}
+
+#ifdef BAD_SECOND_SUBSCRIPT_INDEX
+int read_secret_index(const Grid& grid, int row, int col SAFECPP_SENSITIVE) {
+    return grid[row, col];
+}
+#endif
+
+#ifdef BAD_PLACEMENT_NEW_RETURN_ALIAS
+void placement_secret_alias(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned char out = 0;
+    unsigned char* p = ::new (&out) unsigned char(0);
+    *p = secret;
+    if (out) use_public(1);
+}
+#endif
+''')
+        clean = self.run_cli_raw(src, '--', '-std=c++23')
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+
+        cases = [
+            ('BAD_SECOND_SUBSCRIPT_INDEX', 'secret-dependent array subscript'),
+            ('BAD_PLACEMENT_NEW_RETURN_ALIAS', 'secret-dependent branch condition'),
+        ]
+        for macro, expected in cases:
+            with self.subTest(macro=macro):
+                bad = self.run_cli_raw(src, '--', '-std=c++23', f'-D{macro}')
+                self.assertEqual(bad.returncode, 1, bad.stderr)
+                self.assertIn(expected, bad.stderr)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

@@ -3120,6 +3120,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             return all_ok && !out.empty();
         }
+        if (const auto* ne = dyn_cast<CXXNewExpr>(expr);
+            ne && is_reserved_global_placement_new(ne) && ne->getNumPlacementArgs() > 0) {
+            // The result of standard placement new points at the placement
+            // destination. Keep that alias for later reads and writes through
+            // the returned pointer, in addition to modeling initialization.
+            return collect_pointer_expr_targets(ne->getPlacementArg(0), state, out, depth + 1);
+        }
         if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
             FieldPath path;
             bool crossed_array = false;
@@ -4374,9 +4381,14 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
         if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(stmt)) {
             if (op_call->getOperator() == OO_Subscript && op_call->getNumArgs() >= 2) {
-                if (expr_is_sensitive(op_call->getArg(1), state)) {
-                    report(op_call->getArg(1)->getSourceRange(),
-                           "secret-dependent array subscript (cache-timing side-channel)");
+                // Argument zero is the object for a member operator[]. C++23
+                // permits additional index arguments, all of which can affect
+                // the accessed element.
+                for (unsigned i = 1; i < op_call->getNumArgs(); ++i) {
+                    if (expr_is_sensitive(op_call->getArg(i), state)) {
+                        report(op_call->getArg(i)->getSourceRange(),
+                               "secret-dependent array subscript (cache-timing side-channel)");
+                    }
                 }
             } else if (is_comparison_op_call(op_call) && !current_fn_is_ct &&
                        !is_ct_verdict_callee(op_call->getDirectCallee()) &&

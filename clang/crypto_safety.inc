@@ -4483,7 +4483,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (const auto* bin = dyn_cast<BinaryOperator>(peeled)) {
             if (bin->getOpcode() == BO_LAnd || bin->getOpcode() == BO_LOr) {
                 check_branch_cond(bin->getLHS(), state, depth + 1);
-                check_branch_cond(bin->getRHS(), state, depth + 1);
+                bool lhs_value = false;
+                const bool lhs_is_constant = !bin->getLHS()->isValueDependent() &&
+                    bin->getLHS()->EvaluateAsBooleanCondition(lhs_value, context);
+                const bool rhs_is_evaluated = !lhs_is_constant ||
+                    (bin->getOpcode() == BO_LAnd ? lhs_value : !lhs_value);
+                if (rhs_is_evaluated)
+                    check_branch_cond(bin->getRHS(), state, depth + 1);
                 return;
             }
             if (bin->isComparisonOp()) {
@@ -8707,6 +8713,14 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
     void apply_nested_assignments(const Stmt* stmt, CryptoState& state, unsigned depth = 0) {
         if (!stmt || depth > 24) return;
+        if (const auto* def_arg = dyn_cast<CXXDefaultArgExpr>(stmt)) {
+            apply_nested_assignments(def_arg->getExpr(), state, depth + 1);
+            return;
+        }
+        if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(stmt)) {
+            apply_nested_assignments(def_init->getExpr(), state, depth + 1);
+            return;
+        }
         if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt))
             return;
         if (const auto* typeid_expr = dyn_cast<CXXTypeidExpr>(stmt);
@@ -9521,8 +9535,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     check_branch_cond(bcond_op->getCond(), state);
                 else if (const auto* bin = dyn_cast<BinaryOperator>(term);
                          bin && (bin->getOpcode() == BO_LAnd || bin->getOpcode() == BO_LOr)) {
-                    check_branch_cond(bin->getLHS(), state);
-                    check_branch_cond(bin->getRHS(), state);
+                    check_branch_cond(bin, state);
                 }
             }
         }

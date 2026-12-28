@@ -7832,4 +7832,38 @@ void bad_rule_c_dynamic_conditional_arms(bool runtime, u8 secret SAFECPP_SENSITI
     (void)short_circuit;
 }
 
+unsigned default_assignment_out;
+unsigned default_assignment_secret SAFECPP_SENSITIVE;
+void assign_from_evaluated_default(unsigned value =
+                                       (default_assignment_out = default_assignment_secret)) {
+    (void)value;
+}
+
+SAFECPP_CONSTANT_TIME void bad_rule_c_evaluated_default_argument_assignment() {
+    default_assignment_out = 0;
+    assign_from_evaluated_default();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (default_assignment_out) {}
+}
+
+SAFECPP_CONSTANT_TIME void good_rule_c_overridden_default_assignment() {
+    default_assignment_out = 0;
+    assign_from_evaluated_default(1u);
+    if (default_assignment_out) {}
+}
+
+SAFECPP_CONSTANT_TIME void good_rule_c_unreachable_short_circuit_terminators(
+    bool secret SAFECPP_SENSITIVE) {
+    if (false && secret) {}
+    if (true || secret) {}
+    if (false && (true || secret)) {}
+    if (true || (false && secret)) {}
+}
+
+SAFECPP_CONSTANT_TIME void bad_rule_c_reachable_nested_short_circuit_terminator(
+    bool runtime, bool secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (runtime && (false || secret)) {}
+}
+
 }  // namespace crypto_cases

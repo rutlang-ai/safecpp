@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <new>
 #include <string_view>
+#include <span>
 
 extern "C" {
 int memcmp(const void*, const void*, unsigned long);
@@ -43,6 +44,17 @@ using safecpp::u8;
 using safecpp::u32;
 using safecpp::u64;
 using ::size_t;
+
+namespace ranges {
+struct equal_fn {
+    bool operator()(const u8*, const u8*, const u8*, const u8*) const;
+};
+inline constexpr equal_fn equal{};
+struct fill_fn {
+    void operator()(u8*, u8*, u8) const;
+};
+inline constexpr fill_fn fill{};
+}  // namespace ranges
 
 struct HmacTag {};
 
@@ -282,6 +294,33 @@ int bad_rule_a_lib_calls(const u8* secret SAFECPP_SENSITIVE,
     return r;
 }
 
+bool bad_rule_a_ranges_function_object(const u8* secret SAFECPP_SENSITIVE,
+                                       const u8* expected) {
+    // expected-warning@+1 {{[crypto] non-constant-time comparison 'equal' on sensitive data}}
+    return std::ranges::equal(secret, secret + 32, expected, expected + 32);
+}
+
+bool bad_rule_a_ranges_containers(std::span<const u8> key SAFECPP_SENSITIVE,
+                                  std::span<const u8> expected) {
+    // expected-warning@+1 {{[crypto] non-constant-time comparison 'equal' on sensitive data}}
+    return std::ranges::equal(key, expected);
+}
+
+bool bad_rule_a_ranges_lexicographical(std::span<const u8> key SAFECPP_SENSITIVE,
+                                       std::span<const u8> expected) {
+    // expected-warning@+1 {{[crypto] non-constant-time comparison 'lexicographical_compare' on sensitive data}}
+    return std::ranges::lexicographical_compare(key, expected);
+}
+
+bool good_rule_a_ranges_function_object(const u8* a, const u8* b) {
+    return std::ranges::equal(a, a + 32, b, b + 32);
+}
+
+bool good_rule_a_unrelated_ranges_object(const u8* secret SAFECPP_SENSITIVE,
+                                         const u8* expected) {
+    return ranges::equal(secret, secret + 32, expected, expected + 32);
+}
+
 bool bad_rule_a_direct_ops(u8 s SAFECPP_SENSITIVE, u8 guess,
                            const u8* sp SAFECPP_SENSITIVE, const u8* gp) {
     bool ok = false;
@@ -333,6 +372,29 @@ void bad_rule_b_erasure_calls(u8* key SAFECPP_SENSITIVE) {
     std::fill(key, key + 32, u8{0});
     // expected-warning@+1 {{[crypto] DSE-vulnerable erasure 'fill_n' on sensitive data}}
     std::fill_n(key, 32, u8{0});
+}
+
+void bad_rule_b_ranges_function_object(u8* key SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] DSE-vulnerable erasure 'fill' on sensitive data}}
+    std::ranges::fill(key, key + 32, u8{0});
+}
+
+void bad_rule_b_ranges_container(std::span<u8> key SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] DSE-vulnerable erasure 'fill' on sensitive data}}
+    std::ranges::fill(key, u8{0});
+}
+
+void bad_rule_b_ranges_fill_n(u8* key SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] DSE-vulnerable erasure 'fill_n' on sensitive data}}
+    std::ranges::fill_n(key, 32, u8{0});
+}
+
+void good_rule_b_ranges_function_object(u8* key) {
+    std::ranges::fill(key, key + 32, u8{0});
+}
+
+void good_rule_b_unrelated_ranges_object(u8* key SAFECPP_SENSITIVE) {
+    ranges::fill(key, key + 32, u8{0});
 }
 
 void bad_rule_b_non_volatile_loops() {

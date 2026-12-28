@@ -4355,6 +4355,45 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 }
             } else if (op_call->getOperator() == OO_Equal && op_call->getNumArgs() == 2) {
                 check_zero_loop_assign(op_call, op_call->getArg(0), op_call->getArg(1), state);
+            } else if (op_call->getOperator() == OO_Call && op_call->getNumArgs() >= 2) {
+                // C++20 ranges algorithms are function objects. Clang represents
+                // `std::ranges::equal(...)` / `fill(...)` as operator() calls,
+                // with the function object in argument zero.
+                const auto* object_ref = dyn_cast<DeclRefExpr>(
+                    op_call->getArg(0)->IgnoreParenImpCasts());
+                const auto* object_decl = object_ref
+                                              ? dyn_cast<ValueDecl>(object_ref->getDecl())
+                                              : nullptr;
+                if (object_decl && is_in_namespace(object_decl, "ranges",
+                                                   /*allow_inline_or_ranges=*/true) &&
+                    is_in_namespace(object_decl, "std", /*allow_inline_or_ranges=*/true)) {
+                    const llvm::StringRef object_name = object_decl->getName();
+                    const bool is_compare = object_name == "equal" ||
+                                            object_name == "lexicographical_compare" ||
+                                            object_name == "lexicographical_compare_three_way";
+                    const bool is_fill = object_name == "fill" || object_name == "fill_n";
+                    if (is_compare && !current_fn_is_ct &&
+                        !is_ct_verdict_callee(op_call->getDirectCallee())) {
+                        bool any_sens = false;
+                        for (unsigned i = 1; i < op_call->getNumArgs(); ++i) {
+                            if (expr_is_sensitive(op_call->getArg(i), state)) {
+                                any_sens = true;
+                                break;
+                            }
+                        }
+                        if (any_sens) {
+                            report(op_call->getSourceRange(),
+                                   "non-constant-time comparison '" + object_name.str() +
+                                       "' on sensitive data "
+                                   "(use safecpp::constant_time_equal)");
+                        }
+                    } else if (is_fill && expr_is_sensitive(op_call->getArg(1), state)) {
+                        report(op_call->getSourceRange(),
+                               "DSE-vulnerable erasure '" + object_name.str() +
+                                   "' on sensitive data "
+                               "(use safecpp::secure_zero or safecpp::explicit_zero)");
+                    }
+                }
             }
         } else if (const auto* call = dyn_cast<CallExpr>(stmt)) {
             const FunctionDecl* callee = call->getDirectCallee();

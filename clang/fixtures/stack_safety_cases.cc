@@ -111,6 +111,43 @@ void ok_opted_out_large_frame() {
     (void)buf;
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+// SysV x86-64 reserves the 176-byte argument register-save area for va_start.
+extern void stack_safety_va_sink(const void*);
+void bad_variadic_va_start_frame(int n, ...) {  // expected-warning {{stack frame size of 'bad_variadic_va_start_frame' (16436 bytes) exceeds limit (16384 bytes)}}
+    char bytes[16224];
+    __builtin_va_list ap;
+    __builtin_va_start(ap, n);
+    stack_safety_va_sink(bytes);
+    stack_safety_va_sink(ap);
+    __builtin_va_end(ap);
+}
+void ok_variadic_va_start_at_limit(int n, ...) {
+    char bytes[16128];
+    __builtin_va_list ap, ap2;
+    __builtin_va_start(ap, n);
+    __builtin_va_start(ap2, n);
+    stack_safety_va_sink(bytes);
+    stack_safety_va_sink(ap);
+    stack_safety_va_sink(ap2);
+    __builtin_va_end(ap);
+    __builtin_va_end(ap2);
+}
+void bad_variadic_va_start_over_limit(int n, ...) {  // expected-warning {{stack frame size of 'bad_variadic_va_start_over_limit' (16404 bytes) exceeds limit (16384 bytes)}}
+    char bytes[16192];
+    __builtin_va_list ap;
+    __builtin_va_start(ap, n);
+    stack_safety_va_sink(bytes);
+    stack_safety_va_sink(ap);
+    __builtin_va_end(ap);
+}
+void ok_variadic_without_va_start(int n, ...) {
+    char bytes[16224];
+    stack_safety_va_sink(bytes);
+    (void)n;
+}
+#endif
+
 int ok_reference_to_huge_struct(const char (&ref)[32768]) {
     const char (&alias)[32768] = ref;
     return alias[0];

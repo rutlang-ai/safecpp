@@ -4895,6 +4895,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         uint64_t current_eval_instance_id = 0;
         SourceRange default_arg_range;
         const Expr* current_ctor_init_root = nullptr;
+        bool has_sysv_va_start = false;
+        bool sysv_x86_64 = false;
+        bool function_is_variadic = false;
         llvm::SmallPtrSet<const ParmVarDecl*, 8> active_default_args;
         llvm::SmallPtrSet<const FieldDecl*, 8> active_default_inits;
 
@@ -5673,11 +5676,18 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         uint64_t effective_total_bytes() const {
             const uint64_t realign_pad =
                 max_align > kBaseStackAlign ? (max_align - kBaseStackAlign) : 0;
-            return saturating_add_u64(saturating_add_u64(total_bytes, max_outgoing_bytes),
-                                      realign_pad);
+            uint64_t total = saturating_add_u64(total_bytes, max_outgoing_bytes);
+            total = saturating_add_u64(total, realign_pad);
+            // The SysV x86-64 ABI reserves 176 bytes for the general-purpose
+            // and vector argument register save areas when va_start is used.
+            if (sysv_x86_64 && has_sysv_va_start) {
+                total = saturating_add_u64(total, 176);
+            }
+            return total;
         }
 
-        explicit FrameSizeCollector(ASTContext& ctx) : ctx(ctx) {}
+        explicit FrameSizeCollector(ASTContext& ctx, bool sysv_x86_64, bool function_is_variadic)
+            : ctx(ctx), sysv_x86_64(sysv_x86_64), function_is_variadic(function_is_variadic) {}
 
         void record_win64_subobject_destructors(const CXXDestructorDecl* dtor) {
             if (!dtor) return;
@@ -5890,6 +5900,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         bool VisitCallExpr(CallExpr* call) {
             if (!call) return true;
             const FunctionDecl* callee = call->getDirectCallee();
+            if (sysv_x86_64 && function_is_variadic && callee &&
+                callee->getBuiltinID() == Builtin::BI__builtin_va_start) {
+                has_sysv_va_start = true;
+            }
             const FunctionProtoType* indirect_proto =
                 callee ? nullptr : resolve_indirect_proto(call->getCallee());
             const CallingConv call_conv =
@@ -7944,7 +7958,12 @@ public:
         if (allow_large) return;
 
         const uint64_t limit = rec ? max_recursive_stack_bytes : max_stack_bytes;
-        FrameSizeCollector collector(context);
+        const auto& target = context.getTargetInfo().getTriple();
+        const CallingConv call_conv = fn->getType()->castAs<FunctionType>()->getCallConv();
+        const bool sysv_x86_64 = target.getArch() == llvm::Triple::x86_64 &&
+            (call_conv == CC_X86_64SysV ||
+             (!target.isOSWindows() && call_conv == CC_C));
+        FrameSizeCollector collector(context, sysv_x86_64, fn->isVariadic());
         for (const ParmVarDecl* param : fn->parameters()) {
             collector.add_param(param);
         }

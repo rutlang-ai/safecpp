@@ -1677,3 +1677,30 @@ int ok_unreachable_delete_operator_delete_rec() {
     }
     return 0;
 }
+
+struct CtorInitOpNewOwner;
+struct CtorInitOpNewTarget {
+    static void* operator new(__SIZE_TYPE__) noexcept;
+};
+struct CtorInitOpNewOwner {
+    CtorInitOpNewTarget* p;
+    CtorInitOpNewOwner() : p(new CtorInitOpNewTarget) {}  // expected-warning {{mutually recursive call to 'operator new' participates in an unbounded cycle with 'CtorInitOpNewOwner' (via allocation/deallocation operator 'operator new' has no bounded depth guard)}}
+};
+void* CtorInitOpNewTarget::operator new(__SIZE_TYPE__) noexcept {
+    CtorInitOpNewOwner o;  // expected-warning {{mutually recursive call to 'CtorInitOpNewOwner' participates in an unbounded cycle with 'operator new'}}
+    (void)o;
+    return nullptr;
+}
+
+struct CtorInitOpDeleteOwner;
+struct CtorInitOpDeleteTarget {
+    static void operator delete(void*) noexcept;
+};
+struct CtorInitOpDeleteOwner {
+    int x;
+    CtorInitOpDeleteOwner() : x((delete new CtorInitOpDeleteTarget, 0)) {}  // expected-warning {{mutually recursive call to 'operator delete' participates in an unbounded cycle with 'CtorInitOpDeleteOwner' (via allocation/deallocation operator 'operator delete' has no bounded depth guard)}}
+};
+void CtorInitOpDeleteTarget::operator delete(void*) noexcept {
+    CtorInitOpDeleteOwner o;  // expected-warning {{mutually recursive call to 'CtorInitOpDeleteOwner' participates in an unbounded cycle with 'operator delete'}}
+    (void)o;
+}

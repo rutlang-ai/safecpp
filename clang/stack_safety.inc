@@ -425,7 +425,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 collect_lvalue_targets(bo->getLHS(), out, depth + 1);
                 return;
             }
-            if (bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) {
+            if ((bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) &&
+                !bo->getType().isNull() && bo->getType()->isPointerType()) {
                 if (bo->getLHS() && !bo->getLHS()->getType().isNull() &&
                     bo->getLHS()->getType()->isPointerType()) {
                     collect_lvalue_targets(bo->getLHS(), out, depth + 1);
@@ -2479,7 +2480,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             } else {
                 e.is_implicit_dtor = true;
                 e.is_implicit_alloc = true;
-                e.implicit_dtor_always_live = false;
+                e.implicit_dtor_always_live = in_ctor_init;
                 e.implicit_dtor_stmt = anchor_stmt;
                 e.implicit_range = range;
             }
@@ -2489,7 +2490,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         bool VisitCXXDeleteExpr(CXXDeleteExpr* del) {
             if (!del) return true;
             record_implicit_dtor(del->getDestroyedType(), del->getSourceRange(),
-                                 /*always_live=*/false, /*anchor_var=*/nullptr, del);
+                                 /*always_live=*/in_ctor_init, /*anchor_var=*/nullptr, del);
             record_implicit_alloc_decl(del->getOperatorDelete(), del->getSourceRange(), del);
             return true;
         }

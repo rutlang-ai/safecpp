@@ -5652,4 +5652,73 @@ void good_rule_d_record_factory_pub_and_overwrite(u8* pub_buf) {
     fill_bytes(h.p, 16);
 }
 
+// Round 48: verify member wipe coverage before clearing Rule D obligations.
+struct SAFECPP_SENSITIVE PartialMemberWipeKey {
+    u8 bytes[32]{};
+    SAFECPP_SECURE_ZERO void clear_len(size_t n) noexcept { safecpp::secure_zero(bytes, n); }
+    SAFECPP_SECURE_ZERO void clear_decl_only_len(size_t n) noexcept;
+    SAFECPP_SECURE_ZERO void clear_partial() noexcept { safecpp::secure_zero(bytes, 1); }
+    SAFECPP_SECURE_ZERO void clear_cond(bool doit) noexcept {
+        if (doit) safecpp::secure_zero(bytes, sizeof(bytes));
+    }
+    SAFECPP_SECURE_ZERO void clear_partial_loop() noexcept {
+        volatile u8* p = bytes;
+        for (size_t i = 0; i < 1; ++i) p[i] = 0;
+    }
+    SAFECPP_SECURE_ZERO void clear_full() noexcept { safecpp::secure_zero(bytes, sizeof(bytes)); }
+    SAFECPP_SECURE_ZERO void clear_extern_full() noexcept;
+};
+
+struct SAFECPP_SENSITIVE DtorCallsPartialMemberWipeKey {
+    PartialMemberWipeKey inner{};
+    ~DtorCallsPartialMemberWipeKey() { inner.clear_len(1); }
+};
+
+void bad_rule_d_partial_member_wipe_calls() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    PartialMemberWipeKey k1{};
+    fill_bytes(k1.bytes, sizeof(k1.bytes));
+    k1.clear_len(1);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    PartialMemberWipeKey k2{};
+    fill_bytes(k2.bytes, sizeof(k2.bytes));
+    k2.clear_decl_only_len(1);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    PartialMemberWipeKey k3{};
+    fill_bytes(k3.bytes, sizeof(k3.bytes));
+    k3.clear_partial();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    PartialMemberWipeKey k4{};
+    fill_bytes(k4.bytes, sizeof(k4.bytes));
+    k4.clear_cond(true);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k5')}}
+    PartialMemberWipeKey k5{};
+    fill_bytes(k5.bytes, sizeof(k5.bytes));
+    k5.clear_partial_loop();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k6')}}
+    PartialMemberWipeKey k6{};
+    fill_bytes(k6.bytes, sizeof(k6.bytes));
+    auto wipe_partial = [&] { k6.clear_len(1); };
+    wipe_partial();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k7')}}
+    DtorCallsPartialMemberWipeKey k7{};
+    fill_bytes(k7.inner.bytes, sizeof(k7.inner.bytes));
+}
+
+void good_rule_d_full_member_wipe_calls() {
+    PartialMemberWipeKey k1{};
+    fill_bytes(k1.bytes, sizeof(k1.bytes));
+    k1.clear_full();
+
+    PartialMemberWipeKey k2{};
+    fill_bytes(k2.bytes, sizeof(k2.bytes));
+    k2.clear_extern_full();
+}
+
 }  // namespace crypto_cases

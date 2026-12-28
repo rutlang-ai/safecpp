@@ -950,7 +950,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 return;
             }
             if (const auto* cond = dyn_cast<AbstractConditionalOperator>(cur)) {
-                self(cond->getTrueExpr(), st, self);
+                if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(cond))
+                    self(bcond->getCommon(), st, self);
+                else
+                    self(cond->getTrueExpr(), st, self);
                 self(cond->getFalseExpr(), st, self);
                 return;
             }
@@ -2593,6 +2596,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 return collect_write_targets(call->getArg(0), state, out, depth + 1, all_resolved);
             }
         }
+        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr)) {
+            const size_t before = out.size();
+            collect_write_targets(bcond->getCommon(), state, out, depth + 1, all_resolved);
+            collect_write_targets(bcond->getFalseExpr(), state, out, depth + 1, all_resolved);
+            for (size_t i = before; i < out.size(); ++i) out[i].is_weak = true;
+            return out.size() > before;
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
             const size_t before = out.size();
             collect_write_targets(cond->getTrueExpr(), state, out, depth + 1, all_resolved);
@@ -2931,6 +2941,23 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         }
         if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr))
             return collect_pointer_expr_targets(cast->getSubExpr(), state, out, depth + 1);
+        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr)) {
+            std::set<WriteTarget> common_out;
+            std::set<WriteTarget> false_out;
+            const bool common = collect_pointer_expr_targets(
+                bcond->getCommon(), state, common_out, depth + 1);
+            const bool other = collect_pointer_expr_targets(
+                bcond->getFalseExpr(), state, false_out, depth + 1);
+            for (WriteTarget wt : common_out) {
+                wt.is_weak = true;
+                out.insert(std::move(wt));
+            }
+            for (WriteTarget wt : false_out) {
+                wt.is_weak = true;
+                out.insert(std::move(wt));
+            }
+            return common && other;
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
             std::set<WriteTarget> t_out;
             std::set<WriteTarget> f_out;
@@ -3886,7 +3913,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 return true;
             return false;
         }
-        if (const auto* cond = dyn_cast<AbstractConditionalOperator>(expr))
+        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr))
+            return expr_is_sensitive(bcond->getCommon(), state, depth + 1) ||
+                   expr_is_sensitive(bcond->getFalseExpr(), state, depth + 1);
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr))
             return expr_is_sensitive(cond->getTrueExpr(), state, depth + 1) ||
                    expr_is_sensitive(cond->getFalseExpr(), state, depth + 1);
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
@@ -4034,10 +4064,12 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 return true;
             return false;
         }
-        if (const auto* cond = dyn_cast<AbstractConditionalOperator>(expr)) {
+        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr))
+            return expr_has_tainted_pointer_offset(bcond->getCommon(), state, depth + 1) ||
+                   expr_has_tainted_pointer_offset(bcond->getFalseExpr(), state, depth + 1);
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr))
             return expr_has_tainted_pointer_offset(cond->getTrueExpr(), state, depth + 1) ||
                    expr_has_tainted_pointer_offset(cond->getFalseExpr(), state, depth + 1);
-        }
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
             if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl())) {
                 if (const Expr* binding = bd->getBinding())

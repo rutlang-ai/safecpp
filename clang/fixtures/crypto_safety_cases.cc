@@ -7492,4 +7492,49 @@ void good_rule_d_lambda_scalar_memory_barrier_preserves_wipe_summary() {
     wipe_then_barrier();
 }
 
+void bad_rule_c_gnu_conditional_pointer_fallback_alias(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    u8* empty = nullptr;
+    u8* p = empty ?: &out;
+    *p = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(4);
+}
+
+void bad_rule_c_gnu_conditional_pointer_opaque_true_alias(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    u8* empty = nullptr;
+    u8* source = &out;
+    u8* p = source ?: empty;
+    *p = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(5);
+}
+
+void good_rule_c_gnu_conditional_pointer_public_input(u8 input) {
+    u8 out = 0;
+    u8* empty = nullptr;
+    u8* p = empty ?: &out;
+    *p = input;
+    if (out) use_public(6);
+}
+
+void good_rule_c_gnu_conditional_pointer_opaque_true_public_input(u8 input) {
+    u8 out = 0;
+    u8* empty = nullptr;
+    u8* source = &out;
+    u8* p = source ?: empty;
+    *p = input;
+    if (out) use_public(7);
+}
+
+u8 bad_rule_c_gnu_conditional_preserves_tainted_pointer_offset(
+    u8 secret SAFECPP_SENSITIVE) {
+    u8 values[4]{};
+    u8* shifted = values + secret;
+    u8* p = shifted ?: values;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
 }  // namespace crypto_cases

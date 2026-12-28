@@ -6459,4 +6459,41 @@ u8 bad_rule_c_short_loop_carried_taint(u8 secret SAFECPP_SENSITIVE, volatile boo
     return v4;
 }
 
+// Round 55: retain address/offset taint across integer-to-pointer, bit_cast, round-trip, and
+// raw-copy conversions while keeping public integer-to-pointer casts clean.
+u8 bad_rule_c_int_to_ptr_casts(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    u8 r = *reinterpret_cast<const u8*>(reinterpret_cast<uintptr_t>(table) + secret);
+
+    uintptr_t addr = reinterpret_cast<uintptr_t>(table) + secret;
+    const u8* p = reinterpret_cast<const u8*>(addr);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    r += *p;
+
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    r += *(const u8*)((uintptr_t)table + secret);
+
+    const u8* sp = table + secret;
+    uintptr_t a = reinterpret_cast<uintptr_t>(sp);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    r += *reinterpret_cast<const u8*>(a);
+
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    r += *__builtin_bit_cast(const u8*, reinterpret_cast<uintptr_t>(table) + secret);
+
+    uintptr_t rt = __builtin_bit_cast(uintptr_t, sp);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    r += *__builtin_bit_cast(const u8*, rt);
+
+    const u8* copied = nullptr;
+    __builtin_memcpy(&copied, &addr, sizeof(copied));
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    r += *copied;
+    return r;
+}
+
+u8 good_rule_c_public_int_to_ptr_cast(const u8* table, uintptr_t pub_idx) {
+    return *reinterpret_cast<const u8*>(reinterpret_cast<uintptr_t>(table) + pub_idx);
+}
+
 }  // namespace crypto_cases

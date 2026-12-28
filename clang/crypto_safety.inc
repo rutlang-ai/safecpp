@@ -3681,8 +3681,16 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 if (target_is_tainted(t, state)) return true;
             return expr_is_sensitive(sub->getBase(), state, depth + 1);
         }
-        if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr))
-            return expr_is_sensitive(cast->getSubExpr(), state, depth + 1);
+        if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr)) {
+            const Expr* sub = cast->getSubExpr();
+            if (expr_is_sensitive(sub, state, depth + 1)) return true;
+            if ((cast->getCastKind() == CK_PointerToIntegral ||
+                 (isa<BuiltinBitCastExpr>(cast) &&
+                  cast->getType()->isIntegralOrEnumerationType())) &&
+                expr_has_tainted_pointer_offset(sub, state, depth + 1))
+                return true;
+            return false;
+        }
         if (const auto* cond = dyn_cast<AbstractConditionalOperator>(expr))
             return expr_is_sensitive(cond->getTrueExpr(), state, depth + 1) ||
                    expr_is_sensitive(cond->getFalseExpr(), state, depth + 1);
@@ -3737,8 +3745,16 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!expr || depth > 16) return false;
         expr = unwrap_value_wrappers(expr);
         if (!expr) return false;
-        if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr))
-            return expr_has_tainted_pointer_offset(cast->getSubExpr(), state, depth + 1);
+        if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr)) {
+            const Expr* sub = cast->getSubExpr();
+            const bool to_ptr =
+                cast->getType()->isPointerType() || cast->getType()->isMemberPointerType();
+            if (cast->getCastKind() == CK_IntegralToPointer ||
+                (isa<BuiltinBitCastExpr>(cast) && to_ptr)) {
+                if (expr_is_sensitive(sub, state, depth + 1)) return true;
+            }
+            return expr_has_tainted_pointer_offset(sub, state, depth + 1);
+        }
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
             if (bin->getOpcode() == BO_Comma || bin->getOpcode() == BO_Assign)
                 return expr_has_tainted_pointer_offset(bin->getRHS(), state, depth + 1);
@@ -6667,10 +6683,11 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             std::set<WriteTarget> ptr_targets;
             const bool ptr_ok = collect_pointer_expr_targets(byte_op.dst, state, ptr_targets);
             for (const WriteTarget& wt : ptr_targets) dst_targets.push_back(wt);
+            const bool dst_is_ptr_targets = !ptr_targets.empty();
             if (!ptr_ok || dst_targets.empty())
                 collect_write_targets(byte_op.dst, state, dst_targets);
-            if (byte_op.src && expr_is_sensitive(byte_op.src, state))
-                taint_write_targets(dst_targets, state);
+            const bool src_sensitive = byte_op.src && expr_is_sensitive(byte_op.src, state);
+            if (src_sensitive) taint_write_targets(dst_targets, state);
             llvm::SmallVector<WriteTarget, 4> src_targets;
             bool copy_src_meta = false;
             if (byte_op.is_raw_copy && byte_op.src && !dst_targets.empty()) {
@@ -6714,6 +6731,24 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             const CryptoState src_state = copy_src_meta ? state : CryptoState{};
             dirty_write_targets(dst_targets, state);
             weaken_ptr_targets_for_write_targets(dst_targets, state);
+            if (byte_op.is_raw_copy && src_sensitive && dst_is_ptr_targets) {
+                for (const WriteTarget& dt : dst_targets) {
+                    const QualType target_ty =
+                        dt.is_field ? (dt.field.second.empty()
+                                           ? (dt.field.first ? dt.field.first->getType()
+                                                             : QualType())
+                                           : dt.field.second.back()->getType())
+                                    : (dt.var ? dt.var->getType() : QualType());
+                    if (target_ty.isNull()) continue;
+                    const QualType non_ref = target_ty.getNonReferenceType();
+                    const FieldPath dst_fp = dt.is_field ? dt.field : FieldPath{dt.var, {}};
+                    if (non_ref->isPointerType() || non_ref->isMemberPointerType()) {
+                        add_tainted_offset_path(dst_fp, state);
+                    } else if (non_ref->isRecordType()) {
+                        add_record_ptr_field_offsets(dst_fp, non_ref, state);
+                    }
+                }
+            }
             if (copy_src_meta) {
                 for (const WriteTarget& dt : dst_targets) {
                     const FieldPath dst_fp = dt.is_field ? dt.field : FieldPath{dt.var, {}};

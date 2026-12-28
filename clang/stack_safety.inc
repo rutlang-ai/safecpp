@@ -3071,6 +3071,26 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                             const CXXRecordDecl* record = conversion->getParent();
                             if (record && record->isLambda()) {
                                 const CXXMethodDecl* method = record->getLambdaCallOperator();
+                                // A generic lambda's conversion function is a
+                                // specialization of the conversion template. Its
+                                // arguments identify the call-operator
+                                // specialization invoked by the conversion.
+                                if (method) {
+                                    FunctionTemplateDecl* call_template =
+                                        method->getPrimaryTemplate();
+                                    if (!call_template)
+                                        call_template = method->getDescribedFunctionTemplate();
+                                    const TemplateArgumentList* args =
+                                        conversion->getTemplateSpecializationArgs();
+                                    if (call_template && args) {
+                                        void* insert_pos = nullptr;
+                                        if (const FunctionDecl* specialization =
+                                                call_template->findSpecialization(args->asArray(),
+                                                                                  insert_pos)) {
+                                            method = cast<CXXMethodDecl>(specialization);
+                                        }
+                                    }
+                                }
                                 if (method && seen_fns.insert(method->getCanonicalDecl()).second) {
                                     out.push_back(method);
                                 }
@@ -7464,7 +7484,14 @@ public:
 
     bool VisitLambdaExpr(LambdaExpr* lam) {
         if (lam && lam->getCallOperator()) {
-            VisitFunctionDecl(lam->getCallOperator());
+            const CXXMethodDecl* call_operator = lam->getCallOperator();
+            VisitFunctionDecl(call_operator);
+            if (FunctionTemplateDecl* call_template =
+                    call_operator->getDescribedFunctionTemplate()) {
+                for (FunctionDecl* specialization : call_template->specializations()) {
+                    VisitFunctionDecl(specialization);
+                }
+            }
         }
         return true;
     }

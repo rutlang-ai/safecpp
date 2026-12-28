@@ -6751,4 +6751,82 @@ void bad_rule_c_rewritten_cmp_taint_prop(RewrittenEqOnly secret SAFECPP_SENSITIV
 }
 #endif
 
+// Round 60: preserve non-erasure side effects of user-annotated SAFECPP_SECURE_ZERO helpers
+// while keeping verified wipe erasure and pure built-in wipe APIs clean.
+SAFECPP_SECURE_ZERO void consume_and_wipe(u8& src, u8& out) {
+    out = src;
+    safecpp::secure_zero_object(src);
+}
+
+SAFECPP_SECURE_ZERO u8 consume_and_return(u8& src) {
+    u8 v = src;
+    safecpp::secure_zero_object(src);
+    return v;
+}
+
+struct SAFECPP_SENSITIVE WipeAndCopyKey {
+    u8 bytes[4]{};
+    SAFECPP_SECURE_ZERO void wipe_and_copy(u8& out) {
+        out = bytes[0];
+        safecpp::secure_zero(bytes, sizeof(bytes));
+    }
+};
+
+struct SAFECPP_SENSITIVE WipeAndLeakPtrKey {
+    u8 bytes[4]{};
+    u8* leaked = nullptr;
+    SAFECPP_SECURE_ZERO void wipe() {
+        if (leaked) *leaked = bytes[0];
+        safecpp::secure_zero(bytes, sizeof(bytes));
+    }
+};
+
+void bad_rule_c_annotated_wipe_side_effects(u8 secret SAFECPP_SENSITIVE) {
+    u8 s = secret;
+    u8 out = 0;
+    consume_and_wipe(s, out);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+
+    u8 s2 = secret;
+    u8 ret = consume_and_return(s2);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (ret) use_public(2);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k')}}
+    WipeAndCopyKey k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+    u8 out_k = 0;
+    k.wipe_and_copy(out_k);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out_k) use_public(3);
+
+    u8 leaked = 0;
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('kp')}}
+    WipeAndLeakPtrKey kp{{}, &leaked};
+    fill_bytes(kp.bytes, sizeof(kp.bytes));
+    kp.wipe();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (leaked) use_public(4);
+}
+
+void bad_rule_d_annotated_wipe_dirty_and_alias() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[4]{};
+    fill_bytes(key, sizeof(key));
+    consume_and_wipe(key[0], key[0]);
+}
+
+SAFECPP_SECURE_ZERO void pure_user_wipe(u8 (&b)[4]) { safecpp::secure_zero(b, sizeof(b)); }
+
+void good_pure_annotated_wipe_still_clears() {
+    SAFECPP_SENSITIVE u8 key[4]{};
+    fill_bytes(key, sizeof(key));
+    safecpp::secure_zero(key, sizeof(key));
+
+    SAFECPP_SENSITIVE u8 key2[4]{};
+    fill_bytes(key2, sizeof(key2));
+    pure_user_wipe(key2);
+}
+
 }  // namespace crypto_cases

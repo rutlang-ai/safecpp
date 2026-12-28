@@ -6205,7 +6205,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                                 CryptoState& state) {
         const bool can_merge_aliases =
             !callee ||
-            (!has_annot(callee, "safecpp.redacted") && !is_secure_zero_callee(callee));
+            (!has_annot(callee, "safecpp.redacted") && !is_secure_zero_name(callee));
         const unsigned num_params =
             callee ? callee->getNumParams() : (proto ? proto->getNumParams() : 0);
         bool needs_alias_merge = false;
@@ -6379,7 +6379,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     void taint_mutable_out_params(const FunctionDecl* callee, const FunctionProtoType* proto,
                                   llvm::ArrayRef<const Expr*> args, unsigned arg_offset,
                                   CryptoState& state, bool receiver_sensitive = false) {
-        if (callee && (has_annot(callee, "safecpp.redacted") || is_secure_zero_callee(callee)))
+        if (callee && (has_annot(callee, "safecpp.redacted") || is_secure_zero_name(callee)))
             return;
         if (!callee && !proto) return;
         const unsigned num_params = callee ? callee->getNumParams() : proto->getNumParams();
@@ -6657,7 +6657,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                                             const FunctionDecl* callee, unsigned arg_start,
                                             CryptoState& state) {
         if (!obj || !call) return;
-        if (callee && (has_annot(callee, "safecpp.redacted") || is_secure_zero_callee(callee)))
+        if (callee && (has_annot(callee, "safecpp.redacted") || is_secure_zero_name(callee)))
             return;
         std::set<WriteTarget> pointees;
         collect_receiver_mutable_targets(obj, state, pointees);
@@ -6677,7 +6677,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                                               llvm::ArrayRef<const Expr*> args,
                                               unsigned arg_offset, bool receiver_sensitive,
                                               bool receiver_offset, CryptoState& state) {
-        if (callee && (has_annot(callee, "safecpp.redacted") || is_secure_zero_callee(callee)))
+        if (callee && (has_annot(callee, "safecpp.redacted") || is_secure_zero_name(callee)))
             return;
         bool any_sens = receiver_sensitive;
         bool any_offset = receiver_offset;
@@ -6707,10 +6707,14 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     void propagate_call_effects(const CallExpr* call, const FunctionDecl* callee,
                                 CryptoState& state, bool allow_lambda_refresh) {
         if (!call) return;
-        if (callee && is_secure_zero_callee(callee)) {
+        if (callee && is_secure_zero_name(callee)) {
             handle_secure_zero_call(call, callee, state);
             return;
         }
+        // User-annotated SAFECPP_SECURE_ZERO helpers establish DSE-safe erasure, not
+        // freedom from other side effects; apply normal call effects first, then any
+        // verified wipe obligation erasure.
+        const bool is_annotated_wipe = callee && is_secure_zero_callee(callee);
 
         // Refresh by-ref capture taint and propagate mutations/wipes when invoking a lambda.
         if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
@@ -6837,7 +6841,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 }
                 CallArgTargets mcall_arg_targets;
                 if (mcall_recv_ty->isRecordType() && !is_metadata_method_call(mcall) &&
-                    !has_annot(method, "safecpp.redacted") && !is_secure_zero_callee(method)) {
+                    !has_annot(method, "safecpp.redacted") && !is_secure_zero_name(method)) {
                     const llvm::ArrayRef<const Expr*> margs(mcall->getArgs(), mcall->getNumArgs());
                     collect_call_arg_ptr_targets(margs, method, state, mcall_arg_targets);
                 }
@@ -6851,7 +6855,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     }
                 }
                 if (!is_metadata_method_call(mcall) && !has_annot(method, "safecpp.redacted") &&
-                    !is_secure_zero_callee(method)) {
+                    !is_secure_zero_name(method)) {
                     bool any_arg_sens = false;
                     for (unsigned i = 0; i < mcall->getNumArgs(); ++i) {
                         if (mcall->getArg(i) && expr_is_sensitive(mcall->getArg(i), state)) {
@@ -6889,7 +6893,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     collect_write_targets(oce->getArg(0), state, targets);
                     dirty_write_targets(targets, state);
                     weaken_ptr_targets_for_write_targets(targets, state);
-                    if (!has_annot(method, "safecpp.redacted") && !is_secure_zero_callee(method)) {
+                    if (!has_annot(method, "safecpp.redacted") && !is_secure_zero_name(method)) {
                         bool any_rhs_sens = false;
                         for (unsigned i = 1; i < oce->getNumArgs(); ++i) {
                             if (oce->getArg(i) && expr_is_sensitive(oce->getArg(i), state)) {
@@ -7074,7 +7078,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 dirty_write_targets(targets, state);
                 weaken_ptr_targets_for_write_targets(targets, state);
                 if (!callee || (!has_annot(callee, "safecpp.redacted") &&
-                                !is_secure_zero_callee(callee))) {
+                                !is_secure_zero_name(callee))) {
                     bool any_arg_sens = false;
                     for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                         if (call->getArg(i) && expr_is_sensitive(call->getArg(i), state)) {
@@ -7114,6 +7118,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             propagate_record_arg_pointee_effects(callee, call_args, arg_offset,
                                                  receiver_sensitive, receiver_offset, state);
         }
+        if (is_annotated_wipe) handle_secure_zero_call(call, callee, state);
     }
 
     void process_lambda(const LambdaExpr* lambda, const CryptoState& state,

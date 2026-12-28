@@ -2669,3 +2669,70 @@ int bad_defaulted_spaceship_rec() {
 }
 #endif
 #endif
+
+int ok_default_init_sizeof_no_rec();
+struct SizeofDefaultInitOk {
+    int n = sizeof(ok_default_init_sizeof_no_rec());
+};
+int ok_default_init_sizeof_no_rec() {
+    SizeofDefaultInitOk s;
+    return s.n;
+}
+
+int ok_default_init_noexcept_no_rec();
+struct NoexceptDefaultInitOk {
+    bool b = noexcept(ok_default_init_noexcept_no_rec());
+};
+int ok_default_init_noexcept_no_rec() {
+    NoexceptDefaultInitOk s;
+    return s.b ? 1 : 0;
+}
+
+[[noreturn]] void stop_noexcept_test() noexcept;
+[[noreturn]] void stop_throwing_test();
+
+struct NoreturnNoexceptDtor {
+    ~NoreturnNoexceptDtor();
+};
+void ok_noreturn_noexcept_skips_dtor_rec() {
+    NoreturnNoexceptDtor m;
+    stop_noexcept_test();
+}
+NoreturnNoexceptDtor::~NoreturnNoexceptDtor() {
+    ok_noreturn_noexcept_skips_dtor_rec();
+}
+
+struct CondNoreturnDtor {
+    ~CondNoreturnDtor();
+};
+void bad_cond_noreturn_dtor_rec(bool c) {
+    CondNoreturnDtor m;  // expected-warning {{mutually recursive call to '~CondNoreturnDtor' participates in an unbounded cycle with 'bad_cond_noreturn_dtor_rec' (via implicit destructor '~CondNoreturnDtor' has no bounded depth guard)}}
+    if (c) stop_noexcept_test();
+}
+CondNoreturnDtor::~CondNoreturnDtor() {
+    bad_cond_noreturn_dtor_rec(false);  // expected-warning {{mutually recursive call to 'bad_cond_noreturn_dtor_rec' participates in an unbounded cycle with '~CondNoreturnDtor'}}
+}
+
+#if defined(__cpp_exceptions)
+struct NoreturnThrowingDtor {
+    ~NoreturnThrowingDtor();
+};
+void bad_noreturn_throwing_unwinds_dtor_rec() {
+    NoreturnThrowingDtor m;  // expected-warning {{mutually recursive call to '~NoreturnThrowingDtor' participates in an unbounded cycle with 'bad_noreturn_throwing_unwinds_dtor_rec' (via implicit destructor '~NoreturnThrowingDtor' has no bounded depth guard)}}
+    stop_throwing_test();
+}
+NoreturnThrowingDtor::~NoreturnThrowingDtor() {
+    bad_noreturn_throwing_unwinds_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_noreturn_throwing_unwinds_dtor_rec' participates in an unbounded cycle with '~NoreturnThrowingDtor'}}
+}
+
+struct ThrowUnwindDtor {
+    ~ThrowUnwindDtor();
+};
+void bad_throw_unwinds_dtor_rec() {
+    ThrowUnwindDtor m;  // expected-warning {{mutually recursive call to '~ThrowUnwindDtor' participates in an unbounded cycle with 'bad_throw_unwinds_dtor_rec' (via implicit destructor '~ThrowUnwindDtor' has no bounded depth guard)}}
+    throw 1;
+}
+ThrowUnwindDtor::~ThrowUnwindDtor() {
+    bad_throw_unwinds_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_throw_unwinds_dtor_rec' participates in an unbounded cycle with '~ThrowUnwindDtor'}}
+}
+#endif

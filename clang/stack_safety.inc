@@ -2026,6 +2026,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return RecursiveASTVisitor<CallCollector>::TraverseUnaryExprOrTypeTraitExpr(e);
         }
 
+        bool TraverseCXXTypeidExpr(CXXTypeidExpr* e) {
+            if (!e || !e->isPotentiallyEvaluated()) return true;
+            return RecursiveASTVisitor<CallCollector>::TraverseCXXTypeidExpr(e);
+        }
+
+        bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+
         bool TraverseIfStmt(IfStmt* ifs) {
             if (!ifs) return true;
             if (ifs->isConstexpr() && ifs->getCond() && !ifs->getCond()->isValueDependent() &&
@@ -2219,6 +2226,21 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     bool TraverseBlockDecl(BlockDecl*) { return true; }
                     bool TraverseTypeLoc(TypeLoc, bool = true) { return true; }
                     bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+                    bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr* e) {
+                        if (!e) return true;
+                        if (e->getKind() == UETT_SizeOf || e->getKind() == UETT_AlignOf ||
+                            e->getKind() == UETT_PreferredAlignOf) {
+                            return true;
+                        }
+                        return RecursiveASTVisitor<DefaultedAssignBodyScanner>::
+                            TraverseUnaryExprOrTypeTraitExpr(e);
+                    }
+                    bool TraverseCXXTypeidExpr(CXXTypeidExpr* e) {
+                        if (!e || !e->isPotentiallyEvaluated()) return true;
+                        return RecursiveASTVisitor<DefaultedAssignBodyScanner>::
+                            TraverseCXXTypeidExpr(e);
+                    }
+                    bool TraverseRequiresExpr(RequiresExpr*) { return true; }
 
                     bool VisitCallExpr(CallExpr* call) {
                         const FunctionDecl* callee = call ? call->getDirectCallee() : nullptr;
@@ -2385,6 +2407,19 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 bool TraverseBlockDecl(BlockDecl*) { return true; }
                 bool TraverseTypeLoc(TypeLoc, bool = true) { return true; }
                 bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+                bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr* e) {
+                    if (!e) return true;
+                    if (e->getKind() == UETT_SizeOf || e->getKind() == UETT_AlignOf ||
+                        e->getKind() == UETT_PreferredAlignOf) {
+                        return true;
+                    }
+                    return RecursiveASTVisitor<InitScanner>::TraverseUnaryExprOrTypeTraitExpr(e);
+                }
+                bool TraverseCXXTypeidExpr(CXXTypeidExpr* e) {
+                    if (!e || !e->isPotentiallyEvaluated()) return true;
+                    return RecursiveASTVisitor<InitScanner>::TraverseCXXTypeidExpr(e);
+                }
+                bool TraverseRequiresExpr(RequiresExpr*) { return true; }
                 bool TraverseCXXRewrittenBinaryOperator(CXXRewrittenBinaryOperator* rbo) {
                     return !rbo || TraverseStmt(rbo->getSemanticForm());
                 }
@@ -3017,6 +3052,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             return RecursiveASTVisitor<FrameSizeCollector>::TraverseUnaryExprOrTypeTraitExpr(e);
         }
+        bool TraverseCXXTypeidExpr(CXXTypeidExpr* e) {
+            if (!e || !e->isPotentiallyEvaluated()) return true;
+            return RecursiveASTVisitor<FrameSizeCollector>::TraverseCXXTypeidExpr(e);
+        }
+        bool TraverseRequiresExpr(RequiresExpr*) { return true; }
         bool TraverseInitListExpr(InitListExpr* ile) {
             if (!ile) return true;
             InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
@@ -3248,6 +3288,46 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         return false;
     }
 
+    static bool stmt_may_throw(const Stmt* s) {
+        if (!s) return false;
+        if (isa<CXXThrowExpr>(s)) return true;
+        if (const auto* call = dyn_cast<CallExpr>(s)) {
+            if (const FunctionDecl* callee = call->getDirectCallee()) {
+                if (const auto* fpt = callee->getType()->getAs<FunctionProtoType>()) {
+                    return !fpt->isNothrow();
+                }
+                return true;
+            }
+            if (const Expr* ce = call->getCallee()) {
+                QualType ct = ce->getType().getCanonicalType();
+                if (ct->isPointerType() || ct->isReferenceType()) {
+                    ct = ct->getPointeeType().getCanonicalType();
+                }
+                if (const auto* fpt = ct->getAs<FunctionProtoType>()) {
+                    return !fpt->isNothrow();
+                }
+            }
+            return true;
+        }
+        if (const auto* ctor_expr = dyn_cast<CXXConstructExpr>(s)) {
+            if (const CXXConstructorDecl* ctor = ctor_expr->getConstructor()) {
+                if (const auto* fpt = ctor->getType()->getAs<FunctionProtoType>()) {
+                    return !fpt->isNothrow();
+                }
+            }
+            return true;
+        }
+        if (const auto* ne = dyn_cast<CXXNewExpr>(s)) {
+            if (const FunctionDecl* op_new = ne->getOperatorNew()) {
+                if (const auto* fpt = op_new->getType()->getAs<FunctionProtoType>()) {
+                    return !fpt->isNothrow();
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
     void analyze_function_calls(unsigned u,
                                 const std::vector<CallEdge*>& out_edges) {
         const FunctionDecl* fn = funcs[u];
@@ -3268,7 +3348,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
 
         CFG::BuildOptions opts;
-        opts.AddImplicitDtors = false;
+        opts.AddImplicitDtors = true;
         opts.AddTemporaryDtors = false;
         opts.AddInitializers = true;
         opts.setAlwaysAdd(Stmt::UnaryOperatorClass);
@@ -3325,6 +3405,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
 
         const unsigned num_blocks = cfg->getNumBlockIDs();
+        std::vector<const CFGBlock*> blocks_by_id(num_blocks, nullptr);
+        for (const CFGBlock* block : *cfg) {
+            if (block) blocks_by_id[block->getBlockID()] = block;
+        }
+        std::vector<std::vector<unsigned>> feasible_succs(num_blocks);
         std::vector<FlowState> in_states(num_blocks);
         std::vector<bool> visited(num_blocks, false);
         std::deque<const CFGBlock*> worklist;
@@ -3374,6 +3459,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     : nullptr;
 
             unsigned idx = 0;
+            const unsigned bid = block->getBlockID();
+            feasible_succs[bid].clear();
             for (const CFGBlock::AdjacentBlock& adj : block->succs()) {
                 const unsigned edge_idx = idx++;
                 const CFGBlock* succ = adj.getReachableBlock();
@@ -3413,6 +3500,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
                 if (!feasible) continue;
                 const unsigned sid = succ->getBlockID();
+                feasible_succs[bid].push_back(sid);
                 const bool first = !visited[sid];
                 if (merge_state_into(in_states[sid], edge_state, first)) {
                     visited[sid] = true;
@@ -3471,6 +3559,21 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
 
             bool TraverseTypeLoc(TypeLoc, bool = true) { return true; }
+            bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+            bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr* e) {
+                if (!e) return true;
+                if (e->getKind() == UETT_SizeOf || e->getKind() == UETT_AlignOf ||
+                    e->getKind() == UETT_PreferredAlignOf) {
+                    return true;
+                }
+                return RecursiveASTVisitor<ReachableTempCollector>::
+                    TraverseUnaryExprOrTypeTraitExpr(e);
+            }
+            bool TraverseCXXTypeidExpr(CXXTypeidExpr* e) {
+                if (!e || !e->isPotentiallyEvaluated()) return true;
+                return RecursiveASTVisitor<ReachableTempCollector>::TraverseCXXTypeidExpr(e);
+            }
+            bool TraverseRequiresExpr(RequiresExpr*) { return true; }
             bool TraverseCXXRewrittenBinaryOperator(CXXRewrittenBinaryOperator* rbo) {
                 return !rbo || TraverseStmt(rbo->getSemanticForm());
             }
@@ -3521,6 +3624,12 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             llvm::DenseMap<const UnaryOperator*, LocalIntFact> post_ops;
 
             for (const CFGElement& elem : *block) {
+                if (auto dtor = elem.getAs<CFGAutomaticObjDtor>()) {
+                    if (const VarDecl* var = dtor->getVarDecl()) {
+                        seen_dtor_vars.insert(var);
+                    }
+                    continue;
+                }
                 auto cs = elem.getAs<CFGStmt>();
                 if (!cs) continue;
                 const Stmt* s = cs->getStmt();
@@ -3545,9 +3654,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 } else if (const auto* ds = dyn_cast<DeclStmt>(s)) {
                     for (Decl* d : ds->decls()) {
                         const auto* var = dyn_cast<VarDecl>(d);
-                        if (!var) continue;
-                        seen_dtor_vars.insert(var);
-                        if (!var->getInit()) continue;
+                        if (!var || !var->getInit()) continue;
                         const Expr* init = strip_wrappers(var->getInit());
                         auto eit = edges_by_expr.find(init);
                         if (eit != edges_by_expr.end() && seen_calls.count(init) == 0) {
@@ -3564,6 +3671,87 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 StmtFlow flow(context, state, cfg_stmts, s, try_calls, post_ops,
                               exempted_addrof_exprs);
                 flow.TraverseStmt(const_cast<Stmt*>(s));
+            }
+        }
+
+        // Under -fexceptions, a reachable throw or non-noexcept call unwinds and
+        // destroys any automatic variables already constructed along that path.
+        if (context.getLangOpts().CXXExceptions) {
+            std::vector<llvm::SmallPtrSet<const VarDecl*, 8>> live_in(num_blocks);
+            std::vector<bool> live_visited(num_blocks, false);
+            std::vector<bool> live_queued(num_blocks, false);
+            std::deque<unsigned> live_wl;
+            const unsigned entry_id = entry.getBlockID();
+            live_visited[entry_id] = true;
+            live_queued[entry_id] = true;
+            live_wl.push_back(entry_id);
+            size_t live_steps = 0;
+            bool live_overflow = false;
+            while (!live_wl.empty()) {
+                if (++live_steps > step_limit) {
+                    live_overflow = true;
+                    break;
+                }
+                const unsigned bid = live_wl.front();
+                live_wl.pop_front();
+                live_queued[bid] = false;
+                const CFGBlock* block = blocks_by_id[bid];
+                if (!block) continue;
+                llvm::SmallPtrSet<const VarDecl*, 8> cur_live = live_in[bid];
+                for (const CFGElement& elem : *block) {
+                    if (auto dtor = elem.getAs<CFGAutomaticObjDtor>()) {
+                        if (const VarDecl* var = dtor->getVarDecl()) {
+                            cur_live.erase(var);
+                        }
+                        continue;
+                    }
+                    auto cs = elem.getAs<CFGStmt>();
+                    if (!cs) continue;
+                    const Stmt* s = cs->getStmt();
+                    if (!s) continue;
+                    if (!cur_live.empty() && stmt_may_throw(s)) {
+                        for (const VarDecl* var : cur_live) {
+                            seen_dtor_vars.insert(var);
+                        }
+                    }
+                    if (const auto* ds = dyn_cast<DeclStmt>(s)) {
+                        for (Decl* d : ds->decls()) {
+                            if (const auto* var = dyn_cast<VarDecl>(d);
+                                var && var->hasLocalStorage()) {
+                                cur_live.insert(var);
+                            }
+                        }
+                    }
+                }
+                for (unsigned sid : feasible_succs[bid]) {
+                    if (sid >= num_blocks || !visited[sid]) continue;
+                    bool changed = !live_visited[sid];
+                    if (changed) live_visited[sid] = true;
+                    for (const VarDecl* var : cur_live) {
+                        if (live_in[sid].insert(var).second) changed = true;
+                    }
+                    if (changed && !live_queued[sid]) {
+                        live_queued[sid] = true;
+                        live_wl.push_back(sid);
+                    }
+                }
+            }
+            if (live_overflow) {
+                for (const CFGBlock* block : *cfg) {
+                    if (!block || !visited[block->getBlockID()]) continue;
+                    for (const CFGElement& elem : *block) {
+                        if (auto cs = elem.getAs<CFGStmt>()) {
+                            if (const auto* ds = dyn_cast_or_null<DeclStmt>(cs->getStmt())) {
+                                for (Decl* d : ds->decls()) {
+                                    if (const auto* var = dyn_cast<VarDecl>(d);
+                                        var && var->hasLocalStorage()) {
+                                        seen_dtor_vars.insert(var);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 

@@ -255,6 +255,27 @@ unsigned ok_generic_lambda_explicit_member() {
     return l.template operator()<void>();
 }
 
+unsigned bad_generic_lambda_member_pointer_rec() {
+    char frame[4096]{};  // expected-warning {{local variable 'frame' (4096 bytes) in recursive function 'bad_generic_lambda_member_pointer_rec' exceeds recursive stack frame limit (2048 bytes)}}
+    auto l = []<class T>() {
+        return 1u + bad_generic_lambda_member_pointer_rec();  // expected-warning {{mutually recursive call to 'bad_generic_lambda_member_pointer_rec' participates in an unbounded cycle with 'operator()'}}
+    };
+    auto const target = &decltype(l)::template operator()<void>;
+    return (l.*target)() + frame[0];  // expected-warning {{mutually recursive call to 'operator()' participates in an unbounded cycle with 'bad_generic_lambda_member_pointer_rec'}}
+}
+unsigned ok_generic_lambda_member_pointer() {
+    auto l = []<class T>() { return 7u; };
+    auto const target = &decltype(l)::template operator()<void>;
+    return (l.*target)();
+}
+
+int ok_bounded_deducing_this_lambda(int n) {
+    auto countdown = [](this auto&& self, int remaining) -> int {
+        return remaining <= 0 ? 0 : 1 + self(remaining - 1);
+    };
+    return countdown(n);
+}
+
 struct StackExplicitObjectCall {
     void operator()(this const StackExplicitObjectCall&, HugeByVal);
 };

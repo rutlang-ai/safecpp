@@ -7568,6 +7568,15 @@ public:
 
     bool shouldVisitTemplateInstantiations() const { return true; }
 
+    void register_lambda_specialization(const NamedDecl* decl) {
+        const auto* method = dyn_cast_or_null<CXXMethodDecl>(decl);
+        if (!method || !method->getParent()->isLambda() || !method->getPrimaryTemplate() ||
+            !method->getTemplateSpecializationArgs()) {
+            return;
+        }
+        VisitFunctionDecl(method);
+    }
+
     // Rule A1: Reject banned alloca-family calls.
     bool VisitCallExpr(const CallExpr* call) {
         llvm::StringRef name;
@@ -7580,12 +7589,17 @@ public:
         // specialization on the call expression. The LambdaExpr visitor only
         // sees the dependent primary operator, so index this concrete
         // specialization here for call-graph and frame analysis.
-        if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(call->getDirectCallee())) {
-            if (method && method->getParent()->isLambda() && method->getPrimaryTemplate() &&
-                method->getTemplateSpecializationArgs()) {
-                VisitFunctionDecl(method);
-            }
-        }
+        register_lambda_specialization(call->getDirectCallee());
+        return true;
+    }
+
+    bool VisitMemberExpr(const MemberExpr* member) {
+        if (member) register_lambda_specialization(member->getMemberDecl());
+        return true;
+    }
+
+    bool VisitDeclRefExpr(const DeclRefExpr* ref) {
+        if (ref) register_lambda_specialization(ref->getDecl());
         return true;
     }
 

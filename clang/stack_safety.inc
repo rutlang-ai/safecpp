@@ -3177,7 +3177,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
         bool is_elided_prvalue_result(const Expr* e) const {
             const Expr* cur = e;
-            for (unsigned depth = 0; depth < 8; ++depth) {
+            for (unsigned depth = 0; depth < 16; ++depth) {
                 if (current_ctor_init_root && cur == current_ctor_init_root) return true;
                 const auto parents = ctx.getParents(*cur);
                 if (parents.size() != 1) return false;
@@ -3204,6 +3204,25 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                            ec->getCastKind() == CK_ConstructorConversion)) {
                     cur = ec;
                     continue;
+                }
+                if (ctx.getLangOpts().CPlusPlus17) {
+                    if (const auto* co = parent.get<ConditionalOperator>();
+                        co && co->isPRValue() &&
+                        (co->getTrueExpr() == cur || co->getFalseExpr() == cur)) {
+                        cur = co;
+                        continue;
+                    }
+                    if (const auto* bco = parent.get<BinaryConditionalOperator>();
+                        bco && bco->isPRValue() && bco->getFalseExpr() == cur) {
+                        cur = bco;
+                        continue;
+                    }
+                    if (const auto* bo = parent.get<BinaryOperator>();
+                        bo && bo->getOpcode() == BO_Comma && bo->isPRValue() &&
+                        bo->getRHS() == cur) {
+                        cur = bo;
+                        continue;
+                    }
                 }
                 if (const auto* ne = parent.get<CXXNewExpr>()) {
                     if (ne->getInitializer() == cur) return true;
@@ -3868,8 +3887,71 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
         const unsigned num_blocks = cfg->getNumBlockIDs();
         std::vector<const CFGBlock*> blocks_by_id(num_blocks, nullptr);
+        llvm::DenseMap<const CXXTryStmt*, const CFGBlock*> try_dispatch_blocks;
         for (const CFGBlock* block : *cfg) {
-            if (block) blocks_by_id[block->getBlockID()] = block;
+            if (!block) continue;
+            blocks_by_id[block->getBlockID()] = block;
+            if (const auto* ts = dyn_cast_or_null<CXXTryStmt>(block->getTerminator().getStmt())) {
+                try_dispatch_blocks[ts] = block;
+            }
+        }
+        llvm::DenseMap<const Stmt*, llvm::SmallVector<const CXXTryStmt*, 2>> stmt_enclosing_tries;
+        if (context.getLangOpts().CXXExceptions && !try_dispatch_blocks.empty()) {
+            struct TryScopeCollector : public RecursiveASTVisitor<TryScopeCollector> {
+                llvm::DenseMap<const Stmt*, llvm::SmallVector<const CXXTryStmt*, 2>>& out;
+                llvm::SmallVector<const CXXTryStmt*, 4> active_tries;
+
+                explicit TryScopeCollector(
+                    llvm::DenseMap<const Stmt*, llvm::SmallVector<const CXXTryStmt*, 2>>& out)
+                    : out(out) {}
+
+                bool TraverseFunctionDecl(FunctionDecl*) { return true; }
+                bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
+                bool TraverseBlockDecl(BlockDecl*) { return true; }
+                bool TraverseTypeLoc(TypeLoc, bool = true) { return true; }
+                bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+                bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+                bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr* e) {
+                    if (!e) return true;
+                    if (e->getKind() == UETT_SizeOf || e->getKind() == UETT_AlignOf ||
+                        e->getKind() == UETT_PreferredAlignOf) {
+                        return true;
+                    }
+                    return RecursiveASTVisitor<TryScopeCollector>::TraverseUnaryExprOrTypeTraitExpr(
+                        e);
+                }
+                bool TraverseCXXTypeidExpr(CXXTypeidExpr* e) {
+                    if (!e || !e->isPotentiallyEvaluated()) return true;
+                    return RecursiveASTVisitor<TryScopeCollector>::TraverseCXXTypeidExpr(e);
+                }
+                bool TraverseLambdaExpr(LambdaExpr* lam) {
+                    if (!lam) return true;
+                    for (Expr* init : lam->capture_inits()) {
+                        if (init && !TraverseStmt(init)) return false;
+                    }
+                    return true;
+                }
+                bool TraverseCXXTryStmt(CXXTryStmt* ts) {
+                    if (!ts) return true;
+                    active_tries.push_back(ts);
+                    if (ts->getTryBlock() && !TraverseStmt(ts->getTryBlock())) return false;
+                    active_tries.pop_back();
+                    for (unsigned i = 0; i < ts->getNumHandlers(); ++i) {
+                        if (ts->getHandler(i) && !TraverseStmt(ts->getHandler(i))) return false;
+                    }
+                    return true;
+                }
+                bool TraverseStmt(Stmt* s) {
+                    if (!s) return true;
+                    if (!active_tries.empty() && !is_unevaluated_expr(s)) {
+                        auto& vec = out[s];
+                        vec.assign(active_tries.begin(), active_tries.end());
+                    }
+                    return RecursiveASTVisitor<TryScopeCollector>::TraverseStmt(s);
+                }
+            };
+            TryScopeCollector try_collector(stmt_enclosing_tries);
+            try_collector.TraverseStmt(body);
         }
         std::vector<std::vector<unsigned>> feasible_succs(num_blocks);
         std::vector<FlowState> in_states(num_blocks);
@@ -3888,11 +3970,33 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         auto run_block = [&](const CFGBlock* block,
                              FlowState& state,
                              llvm::DenseMap<const CallExpr*, PendingTryDescend>& try_calls,
-                             llvm::DenseMap<const UnaryOperator*, LocalIntFact>& post_ops) {
+                             llvm::DenseMap<const UnaryOperator*, LocalIntFact>& post_ops,
+                             std::vector<unsigned>* eh_targets) {
             for (const CFGElement& elem : *block) {
                 if (auto cs = elem.getAs<CFGStmt>()) {
                     const Stmt* s = cs->getStmt();
                     if (!s) continue;
+                    if (eh_targets && context.getLangOpts().CXXExceptions &&
+                        !stmt_enclosing_tries.empty() && stmt_may_throw(s)) {
+                        auto tit = stmt_enclosing_tries.find(s);
+                        if (tit != stmt_enclosing_tries.end()) {
+                            FlowState eh_state;
+                            eh_state.const_aliases = state.const_aliases;
+                            eh_state.escaped_vars = state.escaped_vars;
+                            for (const CXXTryStmt* ts : tit->second) {
+                                auto dit = try_dispatch_blocks.find(ts);
+                                if (dit == try_dispatch_blocks.end() || !dit->second) continue;
+                                const CFGBlock* dispatch = dit->second;
+                                const unsigned did = dispatch->getBlockID();
+                                eh_targets->push_back(did);
+                                const bool first = !visited[did];
+                                if (merge_state_into(in_states[did], eh_state, first)) {
+                                    visited[did] = true;
+                                    worklist.push_back(dispatch);
+                                }
+                            }
+                        }
+                    }
                     StmtFlow flow(context, state, cfg_stmts, s, try_calls, post_ops,
                                   exempted_addrof_exprs);
                     flow.TraverseStmt(const_cast<Stmt*>(s));
@@ -3907,10 +4011,12 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             const CFGBlock* block = worklist.front();
             worklist.pop_front();
-            FlowState state = in_states[block->getBlockID()];
+            const unsigned bid = block->getBlockID();
+            feasible_succs[bid].clear();
+            FlowState state = in_states[bid];
             llvm::DenseMap<const CallExpr*, PendingTryDescend> try_calls;
             llvm::DenseMap<const UnaryOperator*, LocalIntFact> post_ops;
-            run_block(block, state, try_calls, post_ops);
+            run_block(block, state, try_calls, post_ops, &feasible_succs[bid]);
 
             const CFGTerminator term = block->getTerminator();
             const auto* sw = dyn_cast_or_null<SwitchStmt>(term.getStmt());
@@ -3921,8 +4027,6 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     : nullptr;
 
             unsigned idx = 0;
-            const unsigned bid = block->getBlockID();
-            feasible_succs[bid].clear();
             for (const CFGBlock::AdjacentBlock& adj : block->succs()) {
                 const unsigned edge_idx = idx++;
                 const CFGBlock* succ = adj.getReachableBlock();

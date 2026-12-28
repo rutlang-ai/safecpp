@@ -3307,6 +3307,82 @@ void ok_placement_new_ptr_arg() {
 }
 
 #if defined(__cpp_exceptions)
+void may_throw_catch_test();
+void no_throw_catch_test() noexcept;
+
+int bad_try_catch_rec() {
+    try {
+        may_throw_catch_test();
+    } catch (...) {
+        return 1 + bad_try_catch_rec();  // expected-warning {{recursive call to 'bad_try_catch_rec' has no bounded depth guard or safecpp::recursion_budget descent}}
+    }
+    return 0;
+}
+
+int bad_nested_try_catch_rec() {
+    try {
+        try {
+            may_throw_catch_test();
+        } catch (int) {
+            return 0;
+        }
+    } catch (...) {
+        return 1 + bad_nested_try_catch_rec();  // expected-warning {{recursive call to 'bad_nested_try_catch_rec' has no bounded depth guard or safecpp::recursion_budget descent}}
+    }
+    return 0;
+}
+
+int bad_try_catch_cond_no_descent(int d) {
+    try {
+        if (d <= 0) return 0;
+        may_throw_catch_test();
+        return 1 + bad_try_catch_cond_no_descent(d - 1);
+    } catch (...) {
+        return 1 + bad_try_catch_cond_no_descent(d);  // expected-warning {{recursive call to 'bad_try_catch_cond_no_descent' has no bounded depth guard or safecpp::recursion_budget descent}}
+    }
+}
+
+int ok_try_catch_noexcept_unreachable() {
+    try {
+        no_throw_catch_test();
+    } catch (...) {
+        return 1 + ok_try_catch_noexcept_unreachable();
+    }
+    return 0;
+}
+#endif
+
+struct HugeCondCtorDtor {
+    char bytes[32768];
+    explicit HugeCondCtorDtor(int);
+    explicit HugeCondCtorDtor(HugeTempFrame);
+    bool ok() const;
+    ~HugeCondCtorDtor();
+};
+HugeCondCtorDtor* ok_new_conditional_prvalue(bool c) {
+    return new HugeCondCtorDtor(c ? HugeCondCtorDtor(1) : HugeCondCtorDtor(2));
+}
+HugeCondCtorDtor* ok_new_nested_conditional_prvalue(bool c1, bool c2) {
+    return new HugeCondCtorDtor(
+        c1 ? HugeCondCtorDtor(1) : (c2 ? HugeCondCtorDtor(2) : HugeCondCtorDtor(3)));
+}
+HugeCondCtorDtor ok_return_conditional_prvalue(bool c) {
+    return c ? HugeCondCtorDtor(1) : HugeCondCtorDtor(2);
+}
+HugeCondCtorDtor* bad_new_conditional_cond_temp() {
+    return new HugeCondCtorDtor(HugeCondCtorDtor(0).ok() ? HugeCondCtorDtor(1) : HugeCondCtorDtor(2));  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+HugeCondCtorDtor* bad_new_conditional_arg_temp(bool c) {
+    return new HugeCondCtorDtor(c ? HugeCondCtorDtor(HugeTempFrame{}) : HugeCondCtorDtor(2));  // expected-warning {{outgoing argument (65536 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+void bad_discarded_conditional_prvalue(bool c) {
+    (void)(c ? HugeCondCtorDtor(1) : HugeCondCtorDtor(2));  // expected-warning 2 {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+void bad_pass_conditional_half_prvalue(bool c) {
+    (void)inner_half_arg(c ? HalfFrame{} : HalfFrame{});  // expected-warning {{outgoing argument (24000 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+#if defined(__cpp_exceptions)
 void ok_throw_huge_ctor() {
     throw HugeCtorDtorTemp{};
 }

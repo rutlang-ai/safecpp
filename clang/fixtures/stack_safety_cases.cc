@@ -2784,3 +2784,74 @@ TypeidUnwindDtor::~TypeidUnwindDtor() {
 }
 #endif
 #endif
+
+int bad_explicit_defaulted_dtor_rec();
+struct ExplicitDtorRecMember {
+    ~ExplicitDtorRecMember();
+};
+struct ExplicitDtorRecWrap {
+    ExplicitDtorRecMember m;
+};
+int bad_explicit_defaulted_dtor_rec() {
+    (new ExplicitDtorRecWrap)->~ExplicitDtorRecWrap();  // expected-warning {{mutually recursive call to '~ExplicitDtorRecMember' participates in an unbounded cycle with 'bad_explicit_defaulted_dtor_rec' (via implicit destructor '~ExplicitDtorRecMember' has no bounded depth guard)}}
+    return 0;
+}
+ExplicitDtorRecMember::~ExplicitDtorRecMember() {
+    bad_explicit_defaulted_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_explicit_defaulted_dtor_rec' participates in an unbounded cycle with '~ExplicitDtorRecMember'}}
+}
+
+int ok_unreachable_explicit_defaulted_dtor();
+struct DeadExplicitDtorMember {
+    ~DeadExplicitDtorMember();
+};
+struct DeadExplicitDtorWrap {
+    DeadExplicitDtorMember m;
+};
+int ok_unreachable_explicit_defaulted_dtor() {
+    if (false) {
+        (new DeadExplicitDtorWrap)->~DeadExplicitDtorWrap();
+    }
+    return 0;
+}
+DeadExplicitDtorMember::~DeadExplicitDtorMember() {
+    ok_unreachable_explicit_defaulted_dtor();
+}
+
+int bad_explicit_nested_defaulted_dtor_rec();
+struct NestedExplicitDtorMember {
+    ~NestedExplicitDtorMember();
+};
+struct NestedExplicitDtorInner {
+    NestedExplicitDtorMember m;
+};
+struct NestedExplicitDtorOuter {
+    NestedExplicitDtorInner inner;
+};
+int bad_explicit_nested_defaulted_dtor_rec() {
+    (new NestedExplicitDtorOuter)->~NestedExplicitDtorOuter();  // expected-warning {{mutually recursive call to '~NestedExplicitDtorMember' participates in an unbounded cycle with 'bad_explicit_nested_defaulted_dtor_rec' (via implicit destructor '~NestedExplicitDtorMember' has no bounded depth guard)}}
+    return 0;
+}
+NestedExplicitDtorMember::~NestedExplicitDtorMember() {
+    bad_explicit_nested_defaulted_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_explicit_nested_defaulted_dtor_rec' participates in an unbounded cycle with '~NestedExplicitDtorMember'}}
+}
+
+#if defined(__cpp_exceptions)
+void ok_throw_huge_ctor() {
+    throw HugeCtorDtorTemp{};
+}
+void ok_throw_huge_pod() {
+    throw HugeTempFrame{};
+}
+void ok_throw_make_huge() {
+    throw make_huge_temp();
+}
+struct SmallWithHugeCtorArg {
+    explicit SmallWithHugeCtorArg(HugeCtorDtorTemp);
+};
+void bad_throw_wrapper_huge_arg() {
+    throw SmallWithHugeCtorArg(HugeCtorDtorTemp{});  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+void bad_throw_comma_discarded_huge() {
+    throw ((void)HugeCtorDtorTemp{}, 1);  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+#endif

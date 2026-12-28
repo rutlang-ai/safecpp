@@ -2313,6 +2313,24 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (!callee) return true;
             auto it = func_index.find(callee->getCanonicalDecl());
             if (it == func_index.end()) {
+                if (const auto* dtor = dyn_cast<CXXDestructorDecl>(callee);
+                    dtor && dtor->isDefaulted() && !dtor->isDeleted() && !dtor->isTrivial()) {
+                    if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                        const CXXRecordDecl* rec = dtor->getParent();
+                        if (rec && rec->isCompleteDefinition() && !rec->isUnion()) {
+                            const SourceRange range =
+                                default_arg_anchor
+                                    ? fallback_range
+                                    : ((in_ctor_init && call->getBeginLoc().isInvalid())
+                                           ? fallback_range
+                                           : call->getSourceRange());
+                            record_implicit_dtor(mcall->getObjectType(), range,
+                                                 /*always_live=*/in_ctor_init,
+                                                 /*anchor_var=*/nullptr, call);
+                        }
+                    }
+                    return true;
+                }
                 if (const auto* md = dyn_cast<CXXMethodDecl>(callee);
                     md && md->isDefaulted() && !md->isDeleted() && !md->isTrivial() &&
                     (md->isCopyAssignmentOperator() || md->isMoveAssignmentOperator())) {
@@ -2493,6 +2511,17 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     auto it = owner.func_index.find(callee->getCanonicalDecl());
                     if (it != owner.func_index.end()) {
                         owner.emit_implicit_ctor_edge(it->second, anchor_expr, range);
+                        return true;
+                    }
+                    if (const auto* dtor = dyn_cast<CXXDestructorDecl>(callee);
+                        dtor && dtor->isDefaulted() && !dtor->isDeleted() && !dtor->isTrivial()) {
+                        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                            const CXXRecordDecl* rec = dtor->getParent();
+                            if (rec && rec->isCompleteDefinition() && !rec->isUnion()) {
+                                llvm::SmallPtrSet<const CXXRecordDecl*, 16> seen_recs;
+                                emit_temp_dtor_edges(mcall->getObjectType(), seen_recs, 0);
+                            }
+                        }
                         return true;
                     }
                     if (const auto* md = dyn_cast<CXXMethodDecl>(callee);
@@ -2894,6 +2923,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
                 if (const auto* ne = parent.get<CXXNewExpr>()) {
                     return ne->getInitializer() == cur;
+                }
+                if (const auto* te = parent.get<CXXThrowExpr>()) {
+                    return te->getSubExpr() == cur;
                 }
                 if (parent.get<VarDecl>() || parent.get<ReturnStmt>() ||
                     parent.get<MaterializeTemporaryExpr>() || parent.get<CXXDefaultArgExpr>() ||
@@ -3683,6 +3715,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
             bool VisitCXXDeleteExpr(CXXDeleteExpr* del) {
                 if (del) out.insert(del);
+                return true;
+            }
+
+            bool VisitCXXMemberCallExpr(CXXMemberCallExpr* mcall) {
+                if (mcall && isa_and_nonnull<CXXDestructorDecl>(mcall->getMethodDecl())) {
+                    out.insert(mcall);
+                }
                 return true;
             }
 

@@ -3027,9 +3027,28 @@ u8 bad_rule_c_nested_getter_tainted_offset_field(const u8* table, u8 secret SAFE
     return *o.inner.get();
 }
 
+u8 bad_rule_c_getter_deref_arrow_and_agg_temp(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    PtrGetterHolder h{table + secret};
+    PtrGetterHolder* hp = &h;
+    OuterPtrGetterHolder o{{table + secret}};
+    OuterPtrGetterHolder* op = &o;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 a = *(*hp).get();
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 b = *extract_holder_ptr(*hp);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 c = *op->inner.get();
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 d = *extract_holder_ptr(op->inner);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 e = *PtrGetterHolder{table + secret}.get();
+    return static_cast<u8>(a ^ b ^ c ^ d ^ e);
+}
+
 u8 good_rule_c_getter_clean_and_session_pub(const u8* table, const SessionWithPubPtr& s) {
     PtrGetterHolder h{table};
-    return static_cast<u8>(*h.get() ^ *s.get_pub());
+    const u8 a = *SessionWithPubPtr{table, {}}.get_pub();
+    return static_cast<u8>(*h.get() ^ *s.get_pub() ^ a);
 }
 
 }  // namespace crypto_cases

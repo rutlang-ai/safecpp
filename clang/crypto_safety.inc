@@ -2174,6 +2174,20 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!expr || depth > 16) return false;
         if (expr_has_tainted_pointer_offset(expr, state, depth + 1)) return true;
         expr = unwrap_value_wrappers(expr);
+        while (expr) {
+            if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr);
+                cast && cast->getCastKind() == CK_NoOp) {
+                expr = unwrap_value_wrappers(cast->getSubExpr());
+            } else if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(expr)) {
+                expr = unwrap_value_wrappers(mte->getSubExpr());
+            } else if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(expr)) {
+                expr = unwrap_value_wrappers(bte->getSubExpr());
+            } else if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(expr)) {
+                expr = unwrap_value_wrappers(fce->getSubExpr());
+            } else {
+                break;
+            }
+        }
         if (!expr) return false;
         auto has_subtree = [&](const FieldPath& root) {
             for (auto it = state.tainted_offset_fields.lower_bound({root.first, {}});
@@ -2184,8 +2198,58 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             return false;
         };
-        if (FieldPath path; member_path(expr, path, depth + 1)) {
-            if (has_subtree(path)) return true;
+        if (const auto* uop = dyn_cast<UnaryOperator>(expr)) {
+            if (uop->getOpcode() == UO_Deref)
+                return expr_has_tainted_offset_subtree(uop->getSubExpr(), state, depth + 1);
+        }
+        if (const auto* list = dyn_cast<InitListExpr>(expr)) {
+            const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+            const InitListExpr* target = sem ? sem : list;
+            for (const Expr* elem : target->inits()) {
+                if (elem && expr_has_tainted_offset_subtree(elem, state, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (const auto* paren = dyn_cast<CXXParenListInitExpr>(expr)) {
+            for (const Expr* elem : paren->getInitExprs()) {
+                if (elem && expr_has_tainted_offset_subtree(elem, state, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (const auto* mem_expr = dyn_cast<MemberExpr>(expr)) {
+            if (FieldPath path; member_path(mem_expr, path, depth + 1)) {
+                if (has_subtree(path)) return true;
+                return false;
+            }
+            std::vector<const FieldDecl*> reversed_fields;
+            const Expr* cur = mem_expr;
+            while (const auto* m = dyn_cast_or_null<MemberExpr>(cur)) {
+                if (m->isArrow()) break;
+                const auto* f = dyn_cast<FieldDecl>(m->getMemberDecl());
+                if (!f || reversed_fields.size() >= 16) break;
+                reversed_fields.push_back(f->getCanonicalDecl());
+                cur = unwrap_value_wrappers(m->getBase());
+            }
+            if (const auto* arrow = dyn_cast_or_null<MemberExpr>(cur);
+                arrow && arrow->isArrow() && depth <= 8 &&
+                !isa<CXXThisExpr>(arrow->getBase()->IgnoreParenImpCasts())) {
+                if (const auto* f = dyn_cast<FieldDecl>(arrow->getMemberDecl())) {
+                    reversed_fields.push_back(f->getCanonicalDecl());
+                    std::vector<const FieldDecl*> tail(reversed_fields.rbegin(),
+                                                       reversed_fields.rend());
+                    std::set<WriteTarget> ptr_targets;
+                    collect_pointer_expr_targets(arrow->getBase(), state, ptr_targets, depth + 1);
+                    for (const WriteTarget& t : ptr_targets) {
+                        FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                        if (!fp.first && fp.second.empty()) continue;
+                        fp.second.insert(fp.second.end(), tail.begin(), tail.end());
+                        if (has_subtree(fp)) return true;
+                    }
+                    return false;
+                }
+            }
+            return cur && cur != expr &&
+                   expr_has_tainted_offset_subtree(cur, state, depth + 1);
         }
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
             if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {

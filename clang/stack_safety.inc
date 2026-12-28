@@ -6068,7 +6068,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 // Constructors pass `this` in the first Win64 argument slot.
                 for (unsigned i = 0; i < ce->getNumArgs(); ++i) {
                     const QualType param_ty = i < ctor->getNumParams()
-                        ? ctor->getParamDecl(i)->getType() : QualType();
+                        ? ctor->getParamDecl(i)->getType() : ce->getArg(i)->getType();
                     record_win64_arg(param_ty, i, 1, call_bytes);
                 }
                 // Microsoft x64 adds a hidden most-derived flag after the

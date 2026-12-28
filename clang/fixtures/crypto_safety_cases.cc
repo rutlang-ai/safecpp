@@ -3171,4 +3171,109 @@ void good_rule_d_lambda_binds_ptr_and_key_wiped() {
     safecpp::secure_zero(key, sizeof(key));
 }
 
+// Codex round 28 (PRRT_kwDOWaTJHM7JcWt6): propagate dtor-derived taint to captured outputs.
+struct DtorScalarOutGuard {
+    u8& out;
+    u8 saved;
+    ~DtorScalarOutGuard() { out = saved; }
+};
+
+struct DtorPtrOutGuard {
+    u8* out;
+    u8 saved;
+    ~DtorPtrOutGuard() { *out = saved; }
+};
+
+struct DtorPtrRefOutGuard {
+    const u8*& out;
+    const u8* saved;
+    ~DtorPtrRefOutGuard() { out = saved; }
+};
+
+struct DtorPtrPtrOutGuard {
+    const u8** out;
+    const u8* saved;
+    ~DtorPtrPtrOutGuard() { *out = saved; }
+};
+
+void bad_rule_c_dtor_taints_scalar_ref_out(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    {
+        DtorScalarOutGuard g{out, secret};
+        (void)g;
+    }
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void bad_rule_c_dtor_taints_scalar_after_field_write(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    {
+        DtorScalarOutGuard g{out, 0};
+        g.saved = secret;
+    }
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void bad_rule_c_temp_dtor_taints_scalar_ref_out(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    (void)DtorScalarOutGuard{out, secret};
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void bad_rule_c_dtor_taints_ptr_out(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    {
+        DtorPtrOutGuard g{&out, secret};
+        (void)g;
+    }
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+u8 bad_rule_c_dtor_taints_ptr_offset_out(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = table;
+    {
+        DtorPtrRefOutGuard g{p, table + secret};
+        (void)g;
+    }
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
+u8 bad_rule_c_temp_dtor_taints_ptr_offset_out(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = table;
+    (void)DtorPtrRefOutGuard{p, table + secret};
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
+u8 bad_rule_c_dtor_taints_ptr_ptr_offset_out(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = table;
+    {
+        DtorPtrPtrOutGuard g{&p, table + secret};
+        (void)g;
+    }
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
+u8 good_rule_c_dtor_public_guard_clean(const u8* table, u8 pub) {
+    u8 out = 0;
+    {
+        DtorScalarOutGuard g{out, pub};
+        (void)g;
+    }
+    if (out) use_public(1);
+
+    const u8* p = table;
+    {
+        DtorPtrRefOutGuard pg{p, table};
+        (void)pg;
+    }
+    return *p;
+}
+
 }  // namespace crypto_cases

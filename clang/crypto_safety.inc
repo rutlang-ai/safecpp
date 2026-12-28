@@ -4797,9 +4797,24 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!dtor || dtor->isTrivial()) return;
         if (record_has_wiping_dtor(dtor->getParent())) return;
         std::set<WriteTarget> targets;
+        bool obj_sensitive = false;
+        bool obj_offset_tainted = false;
         if (auto auto_dtor = dtor_item.getAs<CFGAutomaticObjDtor>()) {
             const VarDecl* var = auto_dtor->getVarDecl();
             if (!var) return;
+            if (is_intrinsically_sensitive_decl(var) || state.vars.count(var) ||
+                state.has_any_field_for(var)) {
+                obj_sensitive = true;
+            }
+            if (state.tainted_offset_vars.count(var)) {
+                obj_offset_tainted = true;
+            } else {
+                for (auto it = state.tainted_offset_fields.lower_bound({var, {}});
+                     it != state.tainted_offset_fields.end() && it->first == var; ++it) {
+                    obj_offset_tainted = true;
+                    break;
+                }
+            }
             if (auto it = state.dtor_captured_targets.find(var);
                 it != state.dtor_captured_targets.end()) {
                 targets.insert(it->second.begin(), it->second.end());
@@ -4816,12 +4831,37 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         } else if (auto temp_dtor = dtor_item.getAs<CFGTemporaryDtor>()) {
             const CXXBindTemporaryExpr* bte = temp_dtor->getBindTemporaryExpr();
             if (!bte) return;
+            const Expr* sub = unwrap_value_wrappers(bte->getSubExpr());
+            while (const auto* fce = dyn_cast_or_null<CXXFunctionalCastExpr>(sub))
+                sub = unwrap_value_wrappers(fce->getSubExpr());
             collect_dtor_captured_targets(bte->getSubExpr(), state, targets);
+            if (sub) {
+                obj_sensitive = expr_is_sensitive(sub, state);
+                obj_offset_tainted = expr_has_tainted_offset_subtree(sub, state);
+            }
         }
         if (targets.empty()) return;
         llvm::SmallVector<WriteTarget, 4> vec(targets.begin(), targets.end());
         dirty_write_targets(vec, state);
         weaken_ptr_targets_for_write_targets(vec, state);
+        if (obj_sensitive || obj_offset_tainted) taint_write_targets(vec, state);
+        if (obj_offset_tainted) {
+            for (const WriteTarget& t : vec) {
+                const QualType target_ty =
+                    t.is_field ? (t.field.second.empty()
+                                      ? (t.field.first ? t.field.first->getType() : QualType())
+                                      : t.field.second.back()->getType())
+                               : (t.var ? t.var->getType() : QualType());
+                const QualType non_ref =
+                    target_ty.isNull() ? QualType() : target_ty.getNonReferenceType();
+                const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                if (!non_ref.isNull() && non_ref->isPointerType()) {
+                    add_tainted_offset_path(fp, state);
+                } else if (!non_ref.isNull() && non_ref->isRecordType()) {
+                    add_record_ptr_field_offsets(fp, non_ref, state);
+                }
+            }
+        }
     }
 
     void analyze_function(const FunctionDecl* fn) {

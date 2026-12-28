@@ -6187,6 +6187,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 transfer_call_like(call, st, self, depth);
                 return;
             }
+            if (const auto* asm_stmt = dyn_cast<AsmStmt>(s)) {
+                for (unsigned i = 0; i < asm_stmt->getNumInputs(); ++i)
+                    if (const Expr* input = asm_stmt->getInputExpr(i))
+                        self(input, st, depth + 1, self);
+                if (asm_stmt->getNumOutputs() != 0) st.clear();
+                return;
+            }
             if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
                 for (const Expr* arg : ctor->arguments())
                     if (arg) self(arg, st, depth + 1, self);
@@ -8069,6 +8076,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             dirty_write_targets(outputs, state);
             if (inputs_sensitive) taint_write_targets(outputs, state);
+            weaken_ptr_targets_for_write_targets(outputs, state);
             weaken_nested_ptr_inc_dec(asm_stmt, state);
             return;
         }

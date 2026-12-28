@@ -7340,4 +7340,46 @@ void bad_rule_c_inline_asm_does_not_clear_prior_taint(u8 secret SAFECPP_SENSITIV
     if (out) use_public(1);
 }
 
+void bad_rule_d_asm_output_retargets_pointer_alias() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{1, 2};
+    u8 other[32]{};
+    u8* p = key;
+    asm volatile("" : "=r"(p) : "0"(other));
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+void good_rule_d_asm_pointer_alias_without_output_write() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8* p = key;
+    asm volatile("" : : "r"(p));
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+void bad_rule_d_asm_readwrite_pointer_alias_re_dirties_pointee() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{1, 2};
+    u8* p = key;
+    safecpp::secure_zero(key, sizeof(key));
+    asm volatile("" : "+r"(p));
+    fill_bytes(p, sizeof(key));
+}
+
+void bad_rule_d_lambda_asm_output_invalidates_wipe_summary() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    auto wipe_then_restore = [&] {
+        const u8 saved = key[0];
+        safecpp::secure_zero(key, sizeof(key));
+        asm volatile("movb %1, %0" : "=m"(key[0]) : "r"(saved));
+    };
+    wipe_then_restore();
+}
+
+void good_rule_d_lambda_wipe_summary_without_asm_write() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    auto wipe = [&] { safecpp::secure_zero(key, sizeof(key)); };
+    wipe();
+}
+
 }  // namespace crypto_cases

@@ -6037,4 +6037,127 @@ void good_rule_d_annotated_full_and_decl_only_dtor() {
     fill_bytes(k2.bytes, sizeof(k2.bytes));
 }
 
+// Round 52: verify coverage of annotated SAFECPP_SECURE_ZERO free functions.
+SAFECPP_SECURE_ZERO void free_wipe_partial_1arg(u8 (&b)[32]) noexcept {
+    safecpp::secure_zero(b, 1);
+}
+SAFECPP_SECURE_ZERO void free_wipe_empty_1arg(u8 (&b)[32]) noexcept { (void)b; }
+SAFECPP_SECURE_ZERO void free_wipe_cond_1arg(u8 (&b)[32]) noexcept {
+    if (b[0]) safecpp::secure_zero(b, sizeof(b));
+}
+SAFECPP_SECURE_ZERO void free_wipe_wrong_target_1arg(u8 (&b)[32]) noexcept {
+    (void)b;
+    u8 tmp[32]{};
+    safecpp::secure_zero(tmp, sizeof(tmp));
+}
+SAFECPP_SECURE_ZERO void free_wipe_partial_2arg(u8* p, size_t n) noexcept {
+    (void)n;
+    safecpp::secure_zero(p, 1);
+}
+SAFECPP_SECURE_ZERO void free_wipe_empty_2arg(u8* p, size_t n) noexcept {
+    (void)p;
+    (void)n;
+}
+SAFECPP_SECURE_ZERO void free_wipe_cond_2arg(u8* p, size_t n) noexcept {
+    if (n > 64) safecpp::secure_zero(p, n);
+}
+SAFECPP_SECURE_ZERO void free_wipe_reassigned_len_2arg(u8* p, size_t n) noexcept {
+    n = 1;
+    safecpp::secure_zero(p, n);
+}
+SAFECPP_SECURE_ZERO void free_wipe_base_ref(WipeBase& b) noexcept {
+    safecpp::secure_zero_object(b);
+}
+SAFECPP_SECURE_ZERO void free_wipe_decl_only_ptr_1arg(u8* p) noexcept;
+SAFECPP_SECURE_ZERO void free_wipe_full_1arg_sz(u8 (&b)[32]) noexcept {
+    safecpp::secure_zero(b, sizeof(b));
+}
+SAFECPP_SECURE_ZERO void free_wipe_full_1arg_obj(RaiiKey& k) noexcept {
+    safecpp::secure_zero_object(k);
+}
+SAFECPP_SECURE_ZERO void free_wipe_full_1arg_vloop(u8 (&b)[32]) noexcept {
+    volatile u8* vp = b;
+    for (size_t i = 0; i < sizeof(b); ++i) vp[i] = 0;
+}
+SAFECPP_SECURE_ZERO void free_wipe_full_2arg_fwd(u8* p, size_t n) noexcept {
+    safecpp::secure_zero(p, n);
+}
+SAFECPP_SECURE_ZERO void free_wipe_full_2arg_vloop(u8* p, size_t n) noexcept {
+    volatile u8* vp = p;
+    for (size_t i = 0; i < n; ++i) vp[i] = 0;
+}
+SAFECPP_SECURE_ZERO void free_wipe_decl_only_arr_1arg(u8 (&b)[32]) noexcept;
+SAFECPP_SECURE_ZERO void free_wipe_decl_only_2arg(void* p, size_t n) noexcept;
+
+void bad_rule_d_annotated_free_fn_incomplete() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[32]{1, 2};
+    free_wipe_partial_1arg(k1);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[32]{1, 2};
+    free_wipe_empty_1arg(k2);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    SAFECPP_SENSITIVE u8 k3[32]{1, 2};
+    free_wipe_cond_1arg(k3);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    SAFECPP_SENSITIVE u8 k4[32]{1, 2};
+    free_wipe_wrong_target_1arg(k4);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k5')}}
+    SAFECPP_SENSITIVE u8 k5[32]{1, 2};
+    free_wipe_partial_2arg(k5, sizeof(k5));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k6')}}
+    SAFECPP_SENSITIVE u8 k6[32]{1, 2};
+    free_wipe_empty_2arg(k6, sizeof(k6));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k7')}}
+    SAFECPP_SENSITIVE u8 k7[32]{1, 2};
+    free_wipe_cond_2arg(k7, sizeof(k7));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k8')}}
+    SAFECPP_SENSITIVE u8 k8[32]{1, 2};
+    free_wipe_reassigned_len_2arg(k8, sizeof(k8));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k9')}}
+    InheritedBaseWipeKey k9{};
+    k9.secret[0] = 42;
+    free_wipe_base_ref(k9);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k10')}}
+    SAFECPP_SENSITIVE u8 k10[32]{1, 2};
+    free_wipe_decl_only_ptr_1arg(k10);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k11')}}
+    SAFECPP_SENSITIVE u8 k11[32]{1, 2};
+    free_wipe_full_2arg_fwd(k11, 1);
+}
+
+void good_rule_d_annotated_free_fn_full() {
+    SAFECPP_SENSITIVE u8 k1[32]{1, 2};
+    free_wipe_full_1arg_sz(k1);
+
+    RaiiKey k2{};
+    fill_bytes(k2.bytes, sizeof(k2.bytes));
+    free_wipe_full_1arg_obj(k2);
+
+    SAFECPP_SENSITIVE u8 k3[32]{1, 2};
+    free_wipe_full_1arg_vloop(k3);
+
+    SAFECPP_SENSITIVE u8 k4[32]{1, 2};
+    free_wipe_full_2arg_fwd(k4, sizeof(k4));
+
+    SAFECPP_SENSITIVE u8 k5[32]{1, 2};
+    free_wipe_full_2arg_vloop(k5, sizeof(k5));
+
+    SAFECPP_SENSITIVE u8 k6[32]{1, 2};
+    free_wipe_decl_only_arr_1arg(k6);
+
+    SAFECPP_SENSITIVE u8 k7[32]{1, 2};
+    free_wipe_decl_only_2arg(k7, sizeof(k7));
+}
+
 }  // namespace crypto_cases

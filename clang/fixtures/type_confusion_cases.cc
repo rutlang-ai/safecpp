@@ -7574,6 +7574,62 @@ int conditional_nontrivial_global_destroy(bool cond) {
     return global_a.a.x;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
 
+// Codex P2 regression 22: end the replaced member lifetime before its initializer.
+float bad_placement_new_initializer_reads_replaced_member() {
+    PNewPair u{.a = {1}};
+    new (&u.b) PNewFloat{static_cast<float>(u.a.v)};  // expected-warning {{[type] read from uninitialized union member 'a'}}
+    return u.b.v;
+}
+
+float ok_placement_new_initializer_activates_new_member() {
+    PNewPair u{.a = {1}};
+    new (&u.b) PNewFloat{2.0f};
+    return u.b.v;
+}
+
+float ok_placement_new_argument_reads_before_reuse() {
+    PNewPair u{.a = {1}};
+    new (&(static_cast<void>(u.a.v), u.b)) PNewFloat{2.0f};
+    return u.b.v;
+}
+
+float bad_placement_new_initializer_cis_after_reuse() {
+    CisUnion u{.a = {1, 2}};
+    new (&u.b) CisMsgB{u.a.kind, 2.0f};  // expected-warning {{[type] read from uninitialized union member 'a'}}
+    return u.b.b_val;
+}
+
+float ok_placement_new_initializer_keeps_unrelated_write() {
+    PNewPair u{.a = {1}};
+    PNewPair other{.b = {2.0f}};
+    PNewPair* p = &u;
+    new (&p->b) PNewFloat{(other.b.v = 3.0f)};
+    return other.b.v;
+}
+
+struct PNewPlacementInnerFields {
+    int x;
+    int y;
+};
+union PNewPlacementFieldsU {
+    PNewPlacementInnerFields a;
+    float b;
+};
+
+int ok_placement_new_subfield_keeps_sibling_lifetime() {
+    PNewPlacementFieldsU u{.a = {1, 2}};
+    new (&u.a.x) int(u.a.y);
+    return u.a.y;
+}
+
+PNewPlacementFieldsU placement_global_fields;
+int ok_placement_new_global_subfield_keeps_sibling_lifetime() {
+    placement_global_fields.a.y = 1;
+    int before = placement_global_fields.a.y;
+    new (&placement_global_fields.a.x) int(placement_global_fields.a.y);
+    return before + placement_global_fields.a.y;
+}
+
 struct EmptyBase {};
 struct DataDerived : EmptyBase { int n; };
 EmptyBase* interconvertible_empty_base(DataDerived* p) {

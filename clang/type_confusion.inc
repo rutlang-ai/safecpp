@@ -3877,6 +3877,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         unsigned default_expr_depth = 0;
         bool has_aggregate_prefix = false;
         PathKey aggregate_prefix;
+        llvm::DenseMap<const CXXNewExpr*,
+                       llvm::SmallVector<std::pair<size_t, UnionState>, 4>>
+            placement_pre_write_states;
 
         bool skip_cfg_child(Stmt* s) const {
             return !suppress_nested && s && s != root_stmt && cfg_stmts.count(s) != 0;
@@ -5492,6 +5495,102 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (arg && !TraverseStmt(arg)) return false;
             }
             const Expr* target = nullptr;
+            if (match_placement_new_target(ne, target)) {
+                target = strip_glvalue_comma(target);
+                PathKey target_key;
+                const bool has_target_key = extract_path_key(target, target_key);
+                const UnionAccessChain chain = extract_union_chain(target);
+                auto& pre_write_states = placement_pre_write_states[ne];
+                pre_write_states.clear();
+                for (size_t i = 0; i < chain.steps.size(); ++i) {
+                    const AccessStep& st = chain.steps[i];
+                    if (!st.field || !st.field->getParent() ||
+                        !st.field->getParent()->isUnion()) {
+                        continue;
+                    }
+                    PathKey ukey;
+                    ukey.root = chain.is_this_root ? nullptr : chain.root;
+                    bool key_ok = chain.has_root;
+                    for (size_t j = 0; key_ok && j < i; ++j) {
+                        if (chain.steps[j].is_array_elem) {
+                            key_ok = false;
+                            break;
+                        }
+                        ukey.fields.push_back(chain.steps[j].as_key_decl());
+                    }
+                    if (key_ok) {
+                        pre_write_states.push_back(
+                            {i, state.lookup_union(ukey, ukey.is_local_object())});
+                    }
+                }
+                if (!has_target_key || state.is_aliased_key(target_key)) {
+                    llvm::SmallVector<std::pair<PathKey, UnionState>, 4> preserved_ancestors;
+                    if (has_target_key) {
+                        for (const auto& kv : state.unions) {
+                            if (target_key.has_prefix(kv.first) &&
+                                kv.first.fields.size() < target_key.fields.size() &&
+                                state.is_aliased_key(kv.first)) {
+                                preserved_ancestors.push_back(kv);
+                            }
+                        }
+                    }
+                    state.invalidate_all_deref_unions();
+                    state.invalidate_all_deref_guards();
+                    for (auto& kv : state.unions) {
+                        if (state.is_aliased_key(kv.first)) {
+                            kv.second = UnionState::possibly_uninitialized();
+                        }
+                    }
+                    for (const auto& entry : preserved_ancestors) {
+                        state.set_union(entry.first, entry.second);
+                    }
+                }
+                // Storage reuse ends the containing union member's lifetime after
+                // placement arguments are evaluated, but before the initializer, when
+                // the placement target itself is a union member. Replacing a field
+                // inside that member does not end the enclosing member's lifetime.
+                const AccessStep* terminal_step =
+                    chain.steps.empty() ? nullptr : &chain.steps.back();
+                if (terminal_step && terminal_step->field &&
+                    terminal_step->field->getParent() &&
+                    terminal_step->field->getParent()->isUnion()) {
+                    for (size_t i = chain.steps.size(); i > 0; --i) {
+                        const AccessStep& st = chain.steps[i - 1];
+                        if (!st.field || !st.field->getParent() ||
+                            !st.field->getParent()->isUnion()) {
+                            continue;
+                        }
+                        PathKey ukey;
+                        ukey.root = chain.is_this_root ? nullptr : chain.root;
+                        bool key_ok = true;
+                        for (size_t j = 0; j + 1 < i; ++j) {
+                            if (chain.steps[j].is_array_elem) {
+                                key_ok = false;
+                                break;
+                            }
+                            ukey.fields.push_back(chain.steps[j].as_key_decl());
+                        }
+                        if (key_ok) {
+                            reset_strict_nested_unions(state, ukey,
+                                                       UnionState::uninitialized());
+                            state.set_union(ukey, UnionState::uninitialized());
+                        }
+                        break;
+                    }
+                }
+                if (has_target_key) {
+                    state.invalidate_guards_prefix(target_key);
+                    if (const RecordDecl* rd =
+                            target->getType().getCanonicalType()->getAsRecordDecl();
+                        rd && record_contains_union(rd)) {
+                        reset_strict_nested_unions(state, target_key,
+                                                   UnionState::uninitialized());
+                        if (rd->isUnion()) {
+                            state.set_union(target_key, UnionState::uninitialized());
+                        }
+                    }
+                }
+            }
             if (!match_placement_new_target(ne, target)) {
                 if (const FunctionDecl* op_new = ne->getOperatorNew(); op_new &&
                     !op_new->isImplicit()) {
@@ -5543,6 +5642,17 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             PathKey target_key;
             const bool has_target_key = extract_path_key(target, target_key);
             const UnionAccessChain chain = extract_union_chain(target);
+            auto pre_write_it = placement_pre_write_states.find(ne);
+            const llvm::SmallVector<std::pair<size_t, UnionState>, 4>* pre_write_states =
+                pre_write_it == placement_pre_write_states.end() ? nullptr : &pre_write_it->second;
+            auto lookup_pre_write_state = [&](size_t step_idx, const PathKey& ukey) {
+                if (pre_write_states) {
+                    for (const auto& entry : *pre_write_states) {
+                        if (entry.first == step_idx) return entry.second;
+                    }
+                }
+                return state.lookup_union(ukey, ukey.is_local_object());
+            };
             auto placement_type_matches = [&]() -> bool {
                 const QualType alloc_ty =
                     ne->getAllocatedType().getCanonicalType().getUnqualifiedType();
@@ -5589,7 +5699,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                             ukey.fields.push_back(chain.steps[j].as_key_decl());
                         }
                         if (!key_ok) break;
-                        const UnionState pre_st = state.lookup_union(ukey, ukey.is_local_object());
+                        const UnionState pre_st = lookup_pre_write_state(i, ukey);
                         if (pre_st.kind == UnionState::Kind::Active &&
                             pre_st.active_field == st.field->getCanonicalDecl()) {
                             preserved_enclosing.push_back({ukey, pre_st});
@@ -5654,7 +5764,22 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 bool write_ok = false;
                 self.handle_direct_union_write(target, state, diagnose, ne->getSourceRange(),
                                                /*is_placement_new=*/true, &activated,
-                                               /*pre_write_states=*/nullptr, &write_ok);
+                                               pre_write_states, &write_ok);
+                if (!write_ok && pre_write_states) {
+                    for (const auto& entry : *pre_write_states) {
+                        PathKey ukey;
+                        ukey.root = chain.is_this_root ? nullptr : chain.root;
+                        bool key_ok = chain.has_root;
+                        for (size_t j = 0; key_ok && j < entry.first; ++j) {
+                            if (chain.steps[j].is_array_elem) {
+                                key_ok = false;
+                                break;
+                            }
+                            ukey.fields.push_back(chain.steps[j].as_key_decl());
+                        }
+                        if (key_ok) state.set_union(ukey, entry.second);
+                    }
+                }
                 if (activated || (write_ok && is_subobject_target)) {
                     seed_placement_target();
                 }
@@ -5669,6 +5794,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     }
                 }
             }
+            placement_pre_write_states.erase(ne);
             return true;
         }
 

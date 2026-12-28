@@ -1553,6 +1553,17 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
         }
         if (const auto* sub = dyn_cast<ArraySubscriptExpr>(expr)) {
+            if (const Expr* base = sub->getBase()->IgnoreParenImpCasts();
+                base->getType()->isArrayType()) {
+                if (all_resolved) *all_resolved = false;
+                const size_t fb = out.size();
+                collect_write_targets(base, state, out, depth + 1);
+                for (size_t i = fb; i < out.size(); ++i) {
+                    out[i].is_weak = true;
+                    out[i].via_indirection = true;
+                }
+                return out.size() > fb;
+            }
             const size_t before = out.size();
             std::set<WriteTarget> ptr_targets;
             const bool ptr_ok =
@@ -1778,6 +1789,11 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             return all_ok && !out.empty();
         }
         if (const auto* sub = dyn_cast<ArraySubscriptExpr>(expr);
+            sub && sub->getType()->isArrayType() &&
+            context.getBaseElementType(sub->getType())->isPointerType() && depth <= 8) {
+            return collect_pointer_expr_targets(sub->getBase(), state, out, depth + 1);
+        }
+        if (const auto* sub = dyn_cast<ArraySubscriptExpr>(expr);
             sub && sub->getType()->isPointerType() && depth <= 8) {
             const bool zero_idx = is_const_zero_offset(sub->getIdx(), context);
             std::set<WriteTarget> ptr_keys;
@@ -1811,6 +1827,11 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             FieldPath path;
             bool crossed_array = false;
             if (member_path(mem, path, depth + 1, &crossed_array)) {
+                if (mem->getType()->isArrayType() &&
+                    context.getBaseElementType(mem->getType())->isPointerType()) {
+                    out.insert({std::move(path), nullptr, true, crossed_array, crossed_array});
+                    return !crossed_array;
+                }
                 if (auto it = state.ptr_targets.find(path);
                     it != state.ptr_targets.end() && !it->second.empty()) {
                     for (WriteTarget wt : it->second) {
@@ -2660,12 +2681,25 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 }
             }
         } else if (const auto* sub = dyn_cast<ArraySubscriptExpr>(stmt)) {
-            const auto* base_ref =
-                dyn_cast<DeclRefExpr>(sub->getBase()->IgnoreParenImpCasts());
-            const bool is_ptr_array_elem_read =
-                base_ref && isa<VarDecl>(base_ref->getDecl()) &&
-                cast<VarDecl>(base_ref->getDecl())->getType()->isArrayType() &&
-                sub->getType()->isPointerType();
+            const Expr* sub_base = sub->getBase()->IgnoreParenImpCasts();
+            bool is_ptr_array_elem_read = false;
+            if ((sub->getType()->isPointerType() || sub->getType()->isArrayType()) &&
+                sub_base->getType()->isArrayType()) {
+                const Expr* root = sub_base;
+                for (unsigned step = 0; step < 8; ++step) {
+                    const auto* inner = dyn_cast<ArraySubscriptExpr>(root);
+                    if (!inner) break;
+                    const Expr* inner_base = inner->getBase()->IgnoreParenImpCasts();
+                    if (!inner_base->getType()->isArrayType()) break;
+                    root = inner_base;
+                }
+                FieldPath base_path;
+                bool base_crossed_array = false;
+                is_ptr_array_elem_read =
+                    (isa<DeclRefExpr>(root) && isa<VarDecl>(cast<DeclRefExpr>(root)->getDecl())) ||
+                    (isa<MemberExpr>(root) &&
+                     member_path(root, base_path, 0, &base_crossed_array));
+            }
             if (expr_is_sensitive(sub->getIdx(), state)) {
                 report(sub->getIdx()->getSourceRange(),
                        "secret-dependent array subscript (cache-timing side-channel)");
@@ -2799,6 +2833,61 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         }
     }
 
+    void collect_ptr_array_init(const Expr* init, const CryptoState& src_state,
+                                std::set<WriteTarget>& merged, bool& all_ok,
+                                bool& any_tainted_offset, unsigned& leaf_count,
+                                unsigned depth = 0) const {
+        if (!init || depth > 16) {
+            all_ok = false;
+            return;
+        }
+        const Expr* expr = unwrap_value_wrappers(init);
+        while (const auto* cast = dyn_cast_or_null<ExplicitCastExpr>(expr)) {
+            if (cast->getCastKind() != CK_NoOp) break;
+            expr = unwrap_value_wrappers(cast->getSubExpr());
+        }
+        if (!expr) {
+            all_ok = false;
+            return;
+        }
+        if (const auto* list = dyn_cast<InitListExpr>(expr)) {
+            const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
+            const InitListExpr* target = sem ? sem : list;
+            for (const Expr* elem : target->inits()) {
+                if (elem)
+                    collect_ptr_array_init(elem, src_state, merged, all_ok, any_tainted_offset,
+                                           leaf_count, depth + 1);
+                else
+                    all_ok = false;
+            }
+            if (const Expr* filler = target->getArrayFiller()) {
+                collect_ptr_array_init(filler, src_state, merged, all_ok, any_tainted_offset,
+                                       leaf_count, depth + 1);
+            }
+            return;
+        }
+        if (const auto* paren = dyn_cast<CXXParenListInitExpr>(expr)) {
+            for (const Expr* elem : paren->getInitExprs()) {
+                if (elem)
+                    collect_ptr_array_init(elem, src_state, merged, all_ok, any_tainted_offset,
+                                           leaf_count, depth + 1);
+                else
+                    all_ok = false;
+            }
+            if (const Expr* filler = paren->getArrayFiller()) {
+                collect_ptr_array_init(filler, src_state, merged, all_ok, any_tainted_offset,
+                                       leaf_count, depth + 1);
+            }
+            return;
+        }
+        ++leaf_count;
+        std::set<WriteTarget> elem_targets;
+        if (!collect_pointer_expr_targets(expr, src_state, elem_targets) || elem_targets.empty())
+            all_ok = false;
+        merged.insert(elem_targets.begin(), elem_targets.end());
+        if (expr_has_tainted_pointer_offset(expr, src_state)) any_tainted_offset = true;
+    }
+
     void apply_record_tainted_offset_fields(const Expr* init, const FieldPath& dst,
                                             const CryptoState& src_state, CryptoState& dst_state,
                                             bool strong, unsigned depth = 0) {
@@ -2846,6 +2935,15 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 if (field->getType()->isPointerType()) {
                     if (expr_has_tainted_pointer_offset(field_init, src_state))
                         dst_state.tainted_offset_fields.insert(std::move(child));
+                } else if (field->getType()->isArrayType() &&
+                           context.getBaseElementType(field->getType())->isPointerType()) {
+                    std::set<WriteTarget> unused_targets;
+                    bool all_ok = true;
+                    bool any_offset = false;
+                    unsigned leaf_count = 0;
+                    collect_ptr_array_init(field_init, src_state, unused_targets, all_ok,
+                                           any_offset, leaf_count);
+                    if (any_offset) dst_state.tainted_offset_fields.insert(std::move(child));
                 } else if (field->getType()->isRecordType() ||
                            (field->getType()->isArrayType() &&
                             context.getBaseElementType(field->getType())->isRecordType())) {
@@ -2885,6 +2983,15 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 if (field->getType()->isPointerType()) {
                     if (expr_has_tainted_pointer_offset(field_init, src_state))
                         dst_state.tainted_offset_fields.insert(std::move(child));
+                } else if (field->getType()->isArrayType() &&
+                           context.getBaseElementType(field->getType())->isPointerType()) {
+                    std::set<WriteTarget> unused_targets;
+                    bool all_ok = true;
+                    bool any_offset = false;
+                    unsigned leaf_count = 0;
+                    collect_ptr_array_init(field_init, src_state, unused_targets, all_ok,
+                                           any_offset, leaf_count);
+                    if (any_offset) dst_state.tainted_offset_fields.insert(std::move(child));
                 } else if (field->getType()->isRecordType() ||
                            (field->getType()->isArrayType() &&
                             context.getBaseElementType(field->getType())->isRecordType())) {
@@ -3029,6 +3136,22 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     } else {
                         dst_state.set_ptr_targets(child, pt, ok);
                     }
+                } else if (field->getType()->isArrayType() &&
+                           context.getBaseElementType(field->getType())->isPointerType()) {
+                    std::set<WriteTarget> pt;
+                    bool all_ok = true;
+                    bool any_offset = false;
+                    unsigned leaf_count = 0;
+                    collect_ptr_array_init(field_init, src_state, pt, all_ok, any_offset,
+                                           leaf_count);
+                    auto& out_set = dst_state.ptr_targets[child];
+                    for (WriteTarget wt : pt) {
+                        wt.is_weak = true;
+                        wt.via_indirection = true;
+                        out_set.insert(std::move(wt));
+                    }
+                    (void)all_ok;
+                    dst_state.ptr_unknown.insert(child);
                 } else if (field->getType()->isRecordType() ||
                            (field->getType()->isArrayType() &&
                             context.getBaseElementType(field->getType())->isRecordType())) {
@@ -3082,6 +3205,22 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     } else {
                         dst_state.set_ptr_targets(child, pt, ok);
                     }
+                } else if (field->getType()->isArrayType() &&
+                           context.getBaseElementType(field->getType())->isPointerType()) {
+                    std::set<WriteTarget> pt;
+                    bool all_ok = true;
+                    bool any_offset = false;
+                    unsigned leaf_count = 0;
+                    collect_ptr_array_init(field_init, src_state, pt, all_ok, any_offset,
+                                           leaf_count);
+                    auto& out_set = dst_state.ptr_targets[child];
+                    for (WriteTarget wt : pt) {
+                        wt.is_weak = true;
+                        wt.via_indirection = true;
+                        out_set.insert(std::move(wt));
+                    }
+                    (void)all_ok;
+                    dst_state.ptr_unknown.insert(child);
                 } else if (field->getType()->isRecordType() ||
                            (field->getType()->isArrayType() &&
                             context.getBaseElementType(field->getType())->isRecordType())) {
@@ -3927,8 +4066,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                  it != state.ptr_targets.end() && it->first.first == root.first; ++it) {
                 if (!CryptoState::is_prefix(root.second, it->first.second)) continue;
                 if (!it->first.second.empty()) {
-                    const QualType fty =
-                        it->first.second.back()->getType().getNonReferenceType();
+                    const QualType fty = context.getBaseElementType(
+                        it->first.second.back()->getType().getNonReferenceType());
                     if (fty->isPointerType() && fty->getPointeeType().isConstQualified()) continue;
                 }
                 out.insert(it->second.begin(), it->second.end());
@@ -3952,8 +4091,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             collect_receiver_mutable_targets(uop->getSubExpr(), state, out, depth + 1);
             return;
         }
-        if (FieldPath path; member_path(obj, path, depth + 1)) {
+        FieldPath path;
+        if (bool crossed_array = false; member_path(obj, path, depth + 1, &crossed_array)) {
             add_root_targets(path);
+            return;
+        }
+        if (const auto* sub = dyn_cast<ArraySubscriptExpr>(obj)) {
+            collect_receiver_mutable_targets(sub->getBase(), state, out, depth + 1);
             return;
         }
         if (const auto* mem_expr = dyn_cast<MemberExpr>(obj)) {
@@ -4732,37 +4876,20 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                             state.erase_all_ptr_targets_for(var);
                             state.erase_all_tainted_offset_fields_for(var);
                             const Expr* unwrapped = unwrap_value_wrappers(init);
-                            if (const auto* list = dyn_cast_or_null<InitListExpr>(unwrapped)) {
-                                const InitListExpr* sem =
-                                    list->isSemanticForm() ? list : list->getSemanticForm();
-                                const InitListExpr* target = sem ? sem : list;
+                            if (unwrapped && (isa<InitListExpr>(unwrapped) ||
+                                              isa<CXXParenListInitExpr>(unwrapped))) {
                                 std::set<WriteTarget> merged;
-                                bool all_ok = target->getNumInits() > 0;
+                                bool all_ok = true;
                                 bool any_tainted_offset = false;
-                                bool multi = target->getNumInits() > 1 ||
-                                             target->getArrayFiller() != nullptr;
+                                unsigned leaf_count = 0;
+                                collect_ptr_array_init(unwrapped, state, merged, all_ok,
+                                                       any_tainted_offset, leaf_count);
+                                if (leaf_count == 0) all_ok = false;
+                                bool multi = leaf_count > 1;
                                 if (const auto* cat =
                                         context.getAsConstantArrayType(var->getType());
                                     cat && cat->getSize().getLimitedValue() > 1) {
                                     multi = true;
-                                }
-                                auto absorb_elem = [&](const Expr* elem) {
-                                    if (!elem) {
-                                        all_ok = false;
-                                        return;
-                                    }
-                                    std::set<WriteTarget> elem_targets;
-                                    if (!collect_pointer_expr_targets(elem, state, elem_targets) ||
-                                        elem_targets.empty()) {
-                                        all_ok = false;
-                                    }
-                                    merged.insert(elem_targets.begin(), elem_targets.end());
-                                    if (expr_has_tainted_pointer_offset(elem, state))
-                                        any_tainted_offset = true;
-                                };
-                                for (const Expr* elem : target->inits()) absorb_elem(elem);
-                                if (const Expr* filler = target->getArrayFiller()) {
-                                    absorb_elem(filler);
                                 }
                                 if (multi || !all_ok) {
                                     std::set<WriteTarget> weakened;
@@ -5233,6 +5360,26 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 add_tainted_offset_path(dst_path, state);
             else
                 state.erase_tainted_offset_fields_subtree(dst_path);
+        } else if (field_ty->isArrayType() &&
+                   context.getBaseElementType(field_ty)->isPointerType()) {
+            std::set<WriteTarget> pt;
+            bool all_ok = true;
+            bool any_offset = false;
+            unsigned leaf_count = 0;
+            collect_ptr_array_init(init_expr, state, pt, all_ok, any_offset, leaf_count);
+            state.erase_ptr_targets_subtree(dst_path);
+            auto& out_set = state.ptr_targets[dst_path];
+            for (WriteTarget wt : pt) {
+                wt.is_weak = true;
+                wt.via_indirection = true;
+                out_set.insert(std::move(wt));
+            }
+            (void)all_ok;
+            state.ptr_unknown.insert(dst_path);
+            if (any_offset)
+                add_tainted_offset_path(dst_path, state);
+            else
+                state.erase_tainted_offset_fields_subtree(dst_path);
         } else if (field_ty->isRecordType() ||
                    (field_ty->isArrayType() &&
                     context.getBaseElementType(field_ty)->isRecordType())) {
@@ -5402,8 +5549,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             for (auto it = state.ptr_targets.lower_bound({var, {}});
                  it != state.ptr_targets.end() && it->first.first == var; ++it) {
                 if (!it->first.second.empty()) {
-                    const QualType fty =
-                        it->first.second.back()->getType().getNonReferenceType();
+                    const QualType fty = context.getBaseElementType(
+                        it->first.second.back()->getType().getNonReferenceType());
                     if (fty->isPointerType() && fty->getPointeeType().isConstQualified()) continue;
                 }
                 targets.insert(it->second.begin(), it->second.end());

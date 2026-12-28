@@ -3989,4 +3989,146 @@ u8 bad_rule_c_paren_list_record_array(const u8* table, u8 secret SAFECPP_SENSITI
     return *paren_arr[0].p;
 }
 
+// Codex round 35 (PRRT_kwDOWaTJHM7JdeSN): resolve array-element receivers for pointee writes.
+struct OuterPtrWriterArray {
+    PtrWriter writers[2];
+};
+
+struct MutPtrArrWriter {
+    u8* p[1];
+    void fill() { p[0][0] = 1; }
+};
+
+struct ConstPtrArrReader {
+    const u8* p[1];
+    void read() const { (void)*p[0]; }
+};
+
+void bad_rule_d_array_elem_receiver_fill() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    PtrWriter w[1]{{key}};
+    w[0].fill();
+}
+
+void bad_rule_d_array_elem_receiver_multi() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[16]{};
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[16]{};
+    PtrWriter w[2]{{k1}, {k2}};
+    w[0].fill();
+}
+
+void bad_rule_d_array_elem_receiver_nested() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[16]{};
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[16]{};
+    OuterPtrWriterArray o{{{k1}, {k2}}};
+    o.writers[0].fill();
+}
+
+void bad_rule_d_array_elem_receiver_forms() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[16]{};
+    PtrWriter w1[1]{{k1}};
+    (*w1).fill();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[16]{};
+    PtrWriter w2[1]{{k2}};
+    w2->fill();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    SAFECPP_SENSITIVE u8 k3[16]{};
+    PtrWriter w3[1]{{k3}};
+    PtrWriter* p = w3;
+    p[0].fill();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    SAFECPP_SENSITIVE u8 k4[16]{};
+    OuterPtrWriterArray o{{{k4}, {nullptr}}};
+    OuterPtrWriterArray* op = &o;
+    op->writers[0].fill();
+}
+
+void bad_rule_d_ptr_array_member_receiver_fill() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    MutPtrArrWriter w{{key}};
+    w.fill();
+}
+
+void good_rule_d_const_ptr_array_member_reader() {
+    SAFECPP_SENSITIVE u8 key[16]{};
+    ConstPtrArrReader r{{key}};
+    r.read();
+}
+
+// Codex round 35 (PRRT_kwDOWaTJHM7JdeSS): preserve offset taint and aliases in pointer-array members.
+struct PtrArrayHolder {
+    const u8* p[1];
+};
+
+struct PtrArray2DHolder {
+    const u8* p[1][2];
+};
+
+struct MutPtrArrayHolder {
+    u8* p[1];
+};
+
+struct CtorPtrArrayHolder {
+    const u8* p[1];
+    u8 read_val;
+    CtorPtrArrayHolder(const u8* table, u8 secret SAFECPP_SENSITIVE)
+        : p{table + secret},
+          // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+          read_val(*p[0]) {}
+};
+
+u8 bad_rule_c_ptr_array_member_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    PtrArrayHolder h{{table + secret}};
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 a = *h.p[0];
+    const u8* q = h.p[0];
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 b = *q;
+
+    PtrArrayHolder hp({table + secret});
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 c = *hp.p[0];
+
+    PtrArray2DHolder h2{{table, table + secret}};
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 d = *h2.p[0][0];
+
+    PtrArrayHolder h3{{table}};
+    h3.p[0] = table + secret;
+    // Weak overwrite of array element must not clear h3.p's offset taint.
+    h3.p[0] = table;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 e = *h3.p[0];
+
+    const u8* arr2d[1][1]{{table + secret}};
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 f = *arr2d[0][0];
+
+    return static_cast<u8>(a ^ b ^ c ^ d ^ e ^ f);
+}
+
+void bad_rule_d_mut_ptr_array_member_write() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    MutPtrArrayHolder h{{key}};
+    fill_bytes(h.p[0], sizeof(key));
+}
+
+u8 good_rule_c_ptr_array_member_clean(const u8* table) {
+    PtrArrayHolder h{{table}};
+    const u8* q = h.p[0];
+    return *q;
+}
+
 }  // namespace crypto_cases

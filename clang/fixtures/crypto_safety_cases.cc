@@ -5847,4 +5847,104 @@ void good_rule_d_exact_base_and_derived_wipe() {
     d.wipe();
 }
 
+// Round 50: preserve taint and alias state when capturing structured bindings.
+#if __cplusplus >= 202002L
+struct BindingSingle {
+    u8 value;
+};
+
+struct BindingPair {
+    u8 secret_val;
+    u8 pub_val;
+};
+
+struct BindingPtrHolder {
+    u8* p;
+};
+
+struct BindingConstPtrHolder {
+    const u8* p;
+};
+
+void bad_rule_c_structured_binding_capture_copy(u8 secret SAFECPP_SENSITIVE) {
+    auto [value] = BindingSingle{secret};
+    auto check = [value] {
+        // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+        if (value) use_public(1);
+    };
+    check();
+}
+
+void bad_rule_c_structured_binding_capture_ref_refresh(u8 secret SAFECPP_SENSITIVE) {
+    auto [value] = BindingSingle{0};
+    auto check = [&value] {
+        // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+        if (value) use_public(1);
+    };
+    value = secret;
+    check();
+}
+
+void bad_rule_c_structured_binding_capture_ref_writeback(u8 secret SAFECPP_SENSITIVE) {
+    auto [s, p] = BindingPair{0, 0};
+    auto mutate = [p, &s, secret]() mutable {
+        p = secret;
+        s = secret;
+    };
+    mutate();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (s) use_public(1);
+}
+
+void good_rule_c_structured_binding_capture_copy_no_writeback(u8 secret SAFECPP_SENSITIVE) {
+    auto [s, p] = BindingPair{0, 0};
+    (void)s;
+    auto mutate = [p, secret]() mutable { p = secret; };
+    mutate();
+    if (p) use_public(2);
+}
+
+void bad_rule_c_structured_binding_ref_decomp(u8 secret SAFECPP_SENSITIVE) {
+    BindingPair pair{0, 0};
+    pair.secret_val = secret;
+    auto& [s, p] = pair;
+    auto check_s = [s] {
+        // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+        if (s) use_public(1);
+    };
+    auto check_p = [p] {
+        if (p) use_public(2);
+    };
+    check_s();
+    check_p();
+}
+
+void bad_rule_d_structured_binding_ptr_capture() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    auto [ptr_b] = BindingPtrHolder{key};
+    safecpp::secure_zero(key, sizeof(key));
+    auto use = [ptr_b] { fill_bytes(ptr_b, sizeof(key)); };
+    use();
+}
+
+u8 bad_rule_c_structured_binding_offset_capture(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    auto [ptr_b] = BindingConstPtrHolder{table + secret};
+    auto read = [ptr_b] {
+        // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+        return *ptr_b;
+    };
+    return read();
+}
+
+void good_rule_c_structured_binding_sibling_isolated(u8 secret SAFECPP_SENSITIVE) {
+    auto [s, p] = BindingPair{0, 0};
+    s = secret;
+    auto check_p = [p] {
+        if (p) use_public(1);
+    };
+    check_p();
+}
+#endif
+
 }  // namespace crypto_cases

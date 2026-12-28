@@ -6185,6 +6185,157 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
         };
 
+        auto copy_var_field_prefix = [&](CryptoState& dst, const CryptoState& src,
+                                         const FieldPath& fp, bool check_ptr_mismatch) {
+            if (!fp.first) return;
+            if (src.vars.count(fp.first) != 0) dst.vars.insert(fp.first);
+            for (auto it = src.fields.lower_bound({fp.first, {}});
+                 it != src.fields.end() && it->first == fp.first; ++it) {
+                if (CryptoState::is_prefix(fp.second, it->second) ||
+                    CryptoState::is_prefix(it->second, fp.second))
+                    dst.fields.insert(*it);
+            }
+            if (check_ptr_mismatch) {
+                for (auto it = dst.ptr_targets.lower_bound({fp.first, {}});
+                     it != dst.ptr_targets.end() && it->first.first == fp.first; ++it) {
+                    if (!CryptoState::is_prefix(fp.second, it->first.second) || it->second.empty())
+                        continue;
+                    auto oit = src.ptr_targets.find(it->first);
+                    if (oit == src.ptr_targets.end() || oit->second.empty())
+                        dst.ptr_unknown.insert(it->first);
+                }
+                for (auto it = src.ptr_targets.lower_bound({fp.first, {}});
+                     it != src.ptr_targets.end() && it->first.first == fp.first; ++it) {
+                    if (!CryptoState::is_prefix(fp.second, it->first.second) || it->second.empty())
+                        continue;
+                    auto dit = dst.ptr_targets.find(it->first);
+                    if (dit == dst.ptr_targets.end() || dit->second.empty())
+                        dst.ptr_unknown.insert(it->first);
+                }
+                for (auto it = dst.ref_field_targets.lower_bound({fp.first, {}});
+                     it != dst.ref_field_targets.end() && it->first.first == fp.first; ++it) {
+                    if (!CryptoState::is_prefix(fp.second, it->first.second) || it->second.empty())
+                        continue;
+                    auto oit = src.ref_field_targets.find(it->first);
+                    if (oit == src.ref_field_targets.end() || oit->second.empty())
+                        dst.ref_field_unknown.insert(it->first);
+                }
+                for (auto it = src.ref_field_targets.lower_bound({fp.first, {}});
+                     it != src.ref_field_targets.end() && it->first.first == fp.first; ++it) {
+                    if (!CryptoState::is_prefix(fp.second, it->first.second) || it->second.empty())
+                        continue;
+                    auto dit = dst.ref_field_targets.find(it->first);
+                    if (dit == dst.ref_field_targets.end() || dit->second.empty())
+                        dst.ref_field_unknown.insert(it->first);
+                }
+            }
+            for (auto it = src.ptr_targets.lower_bound({fp.first, {}});
+                 it != src.ptr_targets.end() && it->first.first == fp.first; ++it) {
+                if (!CryptoState::is_prefix(fp.second, it->first.second)) continue;
+                dst.ptr_targets[it->first].insert(it->second.begin(), it->second.end());
+            }
+            for (auto it = src.ptr_unknown.lower_bound({fp.first, {}});
+                 it != src.ptr_unknown.end() && it->first == fp.first; ++it) {
+                if (CryptoState::is_prefix(fp.second, it->second)) dst.ptr_unknown.insert(*it);
+            }
+            for (auto it = src.ref_field_targets.lower_bound({fp.first, {}});
+                 it != src.ref_field_targets.end() && it->first.first == fp.first; ++it) {
+                if (!CryptoState::is_prefix(fp.second, it->first.second)) continue;
+                dst.ref_field_targets[it->first].insert(it->second.begin(), it->second.end());
+            }
+            for (auto it = src.ref_field_unknown.lower_bound({fp.first, {}});
+                 it != src.ref_field_unknown.end() && it->first == fp.first; ++it) {
+                if (CryptoState::is_prefix(fp.second, it->second))
+                    dst.ref_field_unknown.insert(*it);
+            }
+            if (fp.second.empty() && src.tainted_offset_vars.count(fp.first) != 0)
+                dst.tainted_offset_vars.insert(fp.first);
+            for (auto it = src.tainted_offset_fields.lower_bound({fp.first, {}});
+                 it != src.tainted_offset_fields.end() && it->first == fp.first; ++it) {
+                if (CryptoState::is_prefix(fp.second, it->second) ||
+                    CryptoState::is_prefix(it->second, fp.second))
+                    dst.tainted_offset_fields.insert(*it);
+            }
+        };
+
+        auto copy_var_mismatch_and_taint = [&](CryptoState& dst, const CryptoState& src,
+                                               const VarDecl* var, bool check_ptr_mismatch) {
+            if (!var) return;
+            if (var_is_sensitive_capture(var, src, 0)) dst.vars.insert(var);
+            if (check_ptr_mismatch)
+                copy_var_field_prefix(dst, src, {var, {}}, /*check_ptr_mismatch=*/true);
+            dst.copy_var_taint_from(src, var, var);
+        };
+
+        auto copy_binding_capture_from = [&](CryptoState& dst, const CryptoState& src,
+                                             const BindingDecl* bd, bool check_ptr_mismatch) {
+            if (!bd) return;
+            if (const auto* holding = bd->getHoldingVar()) {
+                copy_var_mismatch_and_taint(dst, src, holding, check_ptr_mismatch);
+                if (const auto* canonical = canonical_local_var(holding);
+                    canonical && canonical != holding) {
+                    copy_var_mismatch_and_taint(dst, src, canonical, check_ptr_mismatch);
+                }
+            }
+            const auto* decomp = dyn_cast_or_null<VarDecl>(bd->getDecomposedDecl());
+            bool copied_specific = false;
+            if (const Expr* binding = bd->getBinding()) {
+                FieldPath bp;
+                bool crossed_array = false;
+                if (member_path(binding, bp, 0, &crossed_array) && bp.first) {
+                    copied_specific = true;
+                    copy_var_field_prefix(dst, src, bp, check_ptr_mismatch);
+                    if (is_intrinsically_sensitive_decl(bp.first)) dst.vars.insert(bp.first);
+                    if (decomp && decomp != bp.first) {
+                        if (decomp->getType()->isReferenceType()) {
+                            if (auto rit = src.ref_targets.find(decomp);
+                                rit != src.ref_targets.end()) {
+                                dst.ref_targets[decomp].insert(rit->second.begin(),
+                                                               rit->second.end());
+                            }
+                            if (src.ref_unknown.count(decomp) != 0) dst.ref_unknown.insert(decomp);
+                        }
+                        if (src.vars.count(decomp) != 0 || is_intrinsically_sensitive_decl(decomp))
+                            dst.vars.insert(decomp);
+                    }
+                    if (bp.first->getType()->isReferenceType()) {
+                        if (auto rit = src.ref_targets.find(bp.first);
+                            rit != src.ref_targets.end()) {
+                            dst.ref_targets[bp.first].insert(rit->second.begin(),
+                                                             rit->second.end());
+                            for (const WriteTarget& t : rit->second) {
+                                FieldPath tfp = t.is_field ? t.field : FieldPath{t.var, {}};
+                                if (!tfp.first) continue;
+                                tfp.second.insert(tfp.second.end(), bp.second.begin(),
+                                                  bp.second.end());
+                                copy_var_field_prefix(dst, src, tfp, check_ptr_mismatch);
+                            }
+                        }
+                        if (src.ref_unknown.count(bp.first) != 0)
+                            dst.ref_unknown.insert(bp.first);
+                    }
+                }
+            }
+            if (!copied_specific && decomp)
+                copy_var_mismatch_and_taint(dst, src, decomp, check_ptr_mismatch);
+        };
+
+        auto record_binding_capture_paths = [&](const BindingDecl* bd,
+                                                std::set<FieldPath>& out_paths) {
+            if (!bd) return;
+            if (const auto* holding = bd->getHoldingVar()) out_paths.emplace(holding, std::vector<const FieldDecl*>{});
+            if (const Expr* binding = bd->getBinding()) {
+                FieldPath bp;
+                bool crossed_array = false;
+                if (member_path(binding, bp, 0, &crossed_array) && bp.first) {
+                    out_paths.insert(std::move(bp));
+                    return;
+                }
+            }
+            if (const auto* decomp = dyn_cast_or_null<VarDecl>(bd->getDecomposedDecl()))
+                out_paths.emplace(decomp, std::vector<const FieldDecl*>{});
+        };
+
         if (ref_captures_only) {
             auto existing_it = lambda_captured_state.find(closure);
             CryptoState captured =
@@ -6195,7 +6346,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     continue;
                 }
                 if (!cap.capturesVariable() || cap.getCaptureKind() != LCK_ByRef) continue;
-                if (isa<BindingDecl>(cap.getCapturedVar())) continue;
+                if (const auto* bd = dyn_cast<BindingDecl>(cap.getCapturedVar())) {
+                    copy_binding_capture_from(captured, state, bd, /*check_ptr_mismatch=*/true);
+                    continue;
+                }
                 const auto* var = dyn_cast<VarDecl>(cap.getCapturedVar());
                 if (!var) continue;
                 if (var_is_sensitive_capture(var, state, 0)) captured.vars.insert(var);
@@ -6243,7 +6397,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     continue;
                 }
                 if (!cap.capturesVariable()) continue;
-                if (isa<BindingDecl>(cap.getCapturedVar())) continue;
+                if (const auto* bd = dyn_cast<BindingDecl>(cap.getCapturedVar())) {
+                    copy_binding_capture_from(captured, state, bd, /*check_ptr_mismatch=*/false);
+                    continue;
+                }
                 const auto* var = dyn_cast<VarDecl>(cap.getCapturedVar());
                 if (!var) continue;
                 const Expr* init_expr = var->isInitCapture() && var->hasInit() ? var->getInit() : init;
@@ -6302,12 +6459,19 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         enclosing_tainted_offset_writes.clear();
         std::set<const VarDecl*> ref_caps;
         std::set<const VarDecl*> copy_caps;
+        std::set<FieldPath> ref_binding_paths;
+        std::set<FieldPath> copy_binding_paths;
         bool captures_this_by_ptr = false;
         for (const auto& cap : lambda->captures()) {
             if (cap.capturesThis() && cap.getCaptureKind() == LCK_This)
                 captures_this_by_ptr = true;
             if (!cap.capturesVariable()) continue;
-            if (const auto* var = dyn_cast<VarDecl>(cap.getCapturedVar())) {
+            if (const auto* bd = dyn_cast<BindingDecl>(cap.getCapturedVar())) {
+                if (cap.getCaptureKind() == LCK_ByRef)
+                    record_binding_capture_paths(bd, ref_binding_paths);
+                else if (cap.getCaptureKind() == LCK_ByCopy)
+                    record_binding_capture_paths(bd, copy_binding_paths);
+            } else if (const auto* var = dyn_cast<VarDecl>(cap.getCapturedVar())) {
                 if (cap.getCaptureKind() == LCK_ByRef)
                     ref_caps.insert(var);
                 else if (cap.getCaptureKind() == LCK_ByCopy)
@@ -6340,26 +6504,34 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         enclosing_assigned_ptr_targets = std::move(saved_ext_ptr_targets);
         enclosing_tainted_writes = std::move(saved_ext_tainted);
         enclosing_tainted_offset_writes = std::move(saved_ext_tainted_off);
-        auto should_propagate = [&](const VarDecl* v) {
-            return v == nullptr ? captures_this_by_ptr : (copy_caps.count(v) == 0);
+        auto should_propagate_path = [&](const FieldPath& fp) {
+            for (const FieldPath& rp : ref_binding_paths) {
+                if (rp.first == fp.first && CryptoState::is_prefix(rp.second, fp.second))
+                    return true;
+            }
+            for (const FieldPath& cp : copy_binding_paths) {
+                if (cp.first == fp.first && CryptoState::is_prefix(cp.second, fp.second))
+                    return false;
+            }
+            return fp.first == nullptr ? captures_this_by_ptr : (copy_caps.count(fp.first) == 0);
         };
         for (const VarDecl* var : lambda_mutated) {
-            if (should_propagate(var)) lambda_dirty_caps[closure].insert(var);
+            if (should_propagate_path({var, {}})) lambda_dirty_caps[closure].insert(var);
         }
         for (const FieldPath& fp : lambda_ptr_mutated) {
-            if (should_propagate(fp.first)) lambda_mutated_ptr_caps[closure].insert(fp);
+            if (should_propagate_path(fp)) lambda_mutated_ptr_caps[closure].insert(fp);
         }
         for (const auto& [fp, targets] : lambda_ptr_targets) {
-            if (should_propagate(fp.first) && !targets.empty()) {
+            if (should_propagate_path(fp) && !targets.empty()) {
                 auto& dst = lambda_assigned_ptr_targets[closure][fp];
                 dst.insert(targets.begin(), targets.end());
             }
         }
         for (const FieldPath& fp : lambda_tainted) {
-            if (should_propagate(fp.first)) lambda_tainted_caps[closure].insert(fp);
+            if (should_propagate_path(fp)) lambda_tainted_caps[closure].insert(fp);
         }
         for (const FieldPath& fp : lambda_tainted_off) {
-            if (should_propagate(fp.first)) lambda_tainted_offset_caps[closure].insert(fp);
+            if (should_propagate_path(fp)) lambda_tainted_offset_caps[closure].insert(fp);
         }
         current_fn = saved_fn;
         current_fn_is_ct = saved_ct;

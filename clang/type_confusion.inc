@@ -2834,7 +2834,141 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             return e;
         }
 
-        bool VisitDeclStmt(DeclStmt* ds) {
+        struct SelfInitScanner : RecursiveASTVisitor<SelfInitScanner> {
+            ASTContext& ctx;
+            const VarDecl* canon;
+            const PreScan& pre;
+            bool refs_self = false;
+            bool mutates_self = false;
+            bool in_mutating = false;
+
+            SelfInitScanner(ASTContext& ctx, const VarDecl* canon, const PreScan& pre)
+                : ctx(ctx), canon(canon), pre(pre) {}
+
+            bool TraverseStmt(Stmt* s) {
+                if (!s || pre.unevaluated.count(s) != 0) return true;
+                return RecursiveASTVisitor<SelfInitScanner>::TraverseStmt(s);
+            }
+
+            bool TraverseConceptDecl(ConceptDecl*) { return true; }
+            bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
+            bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+            bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+            bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
+            bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
+            bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc, bool = true) { return true; }
+            bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
+            bool TraverseCXXDefaultInitExpr(CXXDefaultInitExpr*) { return true; }
+
+            bool TraverseCXXTypeidExpr(CXXTypeidExpr* expr) {
+                if (!expr || expr->isTypeOperand() || !expr->isPotentiallyEvaluated()) return true;
+                return TraverseStmt(expr->getExprOperand());
+            }
+
+            bool VisitDeclRefExpr(DeclRefExpr* dre) {
+                if (dre && dre->getDecl() && dre->getDecl()->getCanonicalDecl() == canon) {
+                    refs_self = true;
+                    if (in_mutating) mutates_self = true;
+                }
+                return true;
+            }
+
+            bool TraverseLambdaExpr(LambdaExpr* le) {
+                if (!le) return true;
+                for (const LambdaCapture& cap : le->captures()) {
+                    if (cap.capturesVariable()) {
+                        if (const auto* vd = dyn_cast_or_null<VarDecl>(cap.getCapturedVar())) {
+                            if (vd->getCanonicalDecl() == canon) {
+                                refs_self = true;
+                                if (in_mutating) mutates_self = true;
+                            }
+                            if (vd->isInitCapture() && vd->getInit()) {
+                                TraverseStmt(const_cast<Expr*>(vd->getInit()));
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+
+            bool TraverseCallExpr(CallExpr* call) {
+                if (!call || call->isUnevaluatedBuiltinCall(ctx)) return true;
+                const FunctionDecl* callee = call->getDirectCallee();
+                const bool is_pure =
+                    call->getBuiltinCallee() == Builtin::BI__builtin_addressof ||
+                    (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                     (callee->getName() == "move" || callee->getName() == "forward" ||
+                      callee->getName() == "addressof") &&
+                     call->getNumArgs() == 1);
+                if (is_pure) {
+                    return RecursiveASTVisitor<SelfInitScanner>::TraverseCallExpr(call);
+                }
+                const bool prev = in_mutating;
+                in_mutating = true;
+                const bool ok = RecursiveASTVisitor<SelfInitScanner>::TraverseCallExpr(call);
+                in_mutating = prev;
+                return ok;
+            }
+
+            bool TraverseCXXConstructExpr(CXXConstructExpr* ce) {
+                if (!ce) return true;
+                const CXXConstructorDecl* cd = ce->getConstructor();
+                if (cd && cd->isCopyOrMoveConstructor() && cd->isTrivial()) {
+                    return RecursiveASTVisitor<SelfInitScanner>::TraverseCXXConstructExpr(ce);
+                }
+                const bool prev = in_mutating;
+                in_mutating = true;
+                const bool ok =
+                    RecursiveASTVisitor<SelfInitScanner>::TraverseCXXConstructExpr(ce);
+                in_mutating = prev;
+                return ok;
+            }
+
+            bool TraverseCXXNewExpr(CXXNewExpr* ne) {
+                if (!ne) return true;
+                const bool prev = in_mutating;
+                in_mutating = true;
+                const bool ok = RecursiveASTVisitor<SelfInitScanner>::TraverseCXXNewExpr(ne);
+                in_mutating = prev;
+                return ok;
+            }
+
+            bool TraverseStmtExpr(StmtExpr* se) {
+                if (!se) return true;
+                const bool prev = in_mutating;
+                in_mutating = true;
+                const bool ok = RecursiveASTVisitor<SelfInitScanner>::TraverseStmtExpr(se);
+                in_mutating = prev;
+                return ok;
+            }
+
+            bool TraverseBinaryOperator(BinaryOperator* bo) {
+                if (!bo) return true;
+                if (bo->isAssignmentOp()) {
+                    const bool prev = in_mutating;
+                    in_mutating = true;
+                    const bool lhs_ok = TraverseStmt(bo->getLHS());
+                    in_mutating = prev;
+                    if (!lhs_ok) return false;
+                    return TraverseStmt(bo->getRHS());
+                }
+                return RecursiveASTVisitor<SelfInitScanner>::TraverseBinaryOperator(bo);
+            }
+
+            bool TraverseUnaryOperator(UnaryOperator* uo) {
+                if (!uo) return true;
+                if (uo->isIncrementDecrementOp()) {
+                    const bool prev = in_mutating;
+                    in_mutating = true;
+                    const bool ok = TraverseStmt(uo->getSubExpr());
+                    in_mutating = prev;
+                    return ok;
+                }
+                return RecursiveASTVisitor<SelfInitScanner>::TraverseUnaryOperator(uo);
+            }
+        };
+
+        bool TraverseDeclStmt(DeclStmt* ds) {
             if (!ds) return true;
             for (Decl* d : ds->decls()) {
                 auto* vd = dyn_cast<VarDecl>(d);
@@ -2850,15 +2984,36 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     continue;
                 }
                 const VarDecl* canon = vd->getCanonicalDecl();
-                state.escaped_roots.erase(canon);
-                state.const_aliased_roots.erase(canon);
+                const QualType vtype = vd->getType().getCanonicalType();
+                Expr* init = vd->getInit();
+                // Preserve escapes and const-aliases recorded while evaluating `vd`'s own
+                // initializer (which Clang 20/22's CFG emits before this `DeclStmt`), while
+                // still resetting prior loop-iteration escapes when `init` does not reference
+                // `canon`.
+                bool init_refs_self = false;
+                bool init_mutates_self = false;
+                if (init) {
+                    SelfInitScanner scanner(self.context, canon, pre);
+                    scanner.TraverseStmt(init);
+                    init_refs_self = scanner.refs_self;
+                    init_mutates_self = scanner.mutates_self;
+                }
+                if (!init_refs_self) {
+                    state.escaped_roots.erase(canon);
+                    state.const_aliased_roots.erase(canon);
+                }
                 state.invalidate_var_aliases(canon);
                 PathKey vkey;
                 vkey.root = canon;
                 state.invalidate_guards_prefix(vkey);
 
-                const QualType vtype = vd->getType().getCanonicalType();
-                const Expr* init = vd->getInit();
+                // Evaluate `init` before applying declaration seeding/bindings so Clang 23's
+                // unsplit `DeclStmt` matches Clang 20/22's CFG order (where initializer
+                // subexpressions execute prior to `DeclStmt`). `skip_cfg_child` prevents
+                // double-visiting subexpressions that are already standalone `CFGStmt`s.
+                if (init) {
+                    TraverseStmt(init);
+                }
 
                 // Track local aliases for dynamic_cast and tag fields.
                 if (init) {
@@ -2898,6 +3053,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                             seed_default_nested_unions(state, vkey, rd, false);
                         } else {
                             seed_union_from_init(state, vkey, vtype, init);
+                            if (init_mutates_self) {
+                                state.invalidate_union_prefix(vkey);
+                            }
                         }
                     }
                 }

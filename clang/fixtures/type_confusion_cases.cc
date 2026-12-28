@@ -4326,3 +4326,108 @@ struct CtorDerivedUserCtorBase : CtorBaseWithUserCtor {
         (void)x;
     }
 };
+
+// Codex P2 regression 73: preserve escapes and const-aliases established in a variable's own initializer
+struct SelfPtrHolder {
+    RawPair u;
+    RawPair* p;
+};
+struct SelfConstPtrHolder {
+    RawPair u;
+    const RawPair* cp;
+};
+struct SelfRefHolder {
+    RawPair u;
+    RawPair& r;
+};
+struct SelfConstRefHolder {
+    RawPair u;
+    const RawPair& r;
+};
+struct SelfCtorHolder {
+    RawPair u;
+    RawPair* p;
+    explicit SelfCtorHolder(RawPair* q) : u{.a = 1}, p(q) {}
+};
+RawPair* mutate_and_return_null(RawPair* p);
+void escape_raw_pair_loop(RawPair* p);
+
+int bad_self_ref_struct_agg_init_alias_write() {
+    SelfPtrHolder h{{.a = 1}, &h.u};
+    h.p->b = 2.0f;
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_self_ref_struct_agg_init_no_write() {
+    SelfPtrHolder h{{.a = 1}, &h.u};
+    return h.u.a;
+}
+
+int bad_self_ref_struct_const_ptr_const_cast() {
+    SelfConstPtrHolder h{{.a = 1}, &h.u};
+    const_cast<RawPair*>(h.cp)->b = 2.0f;
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_self_ref_member_ref_alias_write() {
+    SelfRefHolder r{{.a = 1}, r.u};
+    r.r.b = 2.0f;
+    return r.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_self_ref_const_ref_const_cast() {
+    SelfConstRefHolder r{{.a = 1}, r.u};
+    const_cast<RawPair&>(r.r).b = 2.0f;
+    return r.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_self_ref_init_helper_mutates_member() {
+    SelfPtrHolder h{{.a = 1}, mutate_and_return_null(&h.u)};
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_self_ref_init_comma_assign() {
+    SelfPtrHolder h{{.a = 1}, (h.u.b = 2.0f, &h.u)};
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_self_ref_ctor_escapes_member() {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wuninitialized"
+    SelfCtorHolder h(&h.u);
+#pragma clang diagnostic pop
+    h.p->b = 2.0f;
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_self_ref_func_cast_agg_init() {
+    SelfPtrHolder h = SelfPtrHolder{{.a = 1}, &h.u};
+    h.p->b = 2.0f;
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_self_ref_paren_agg_init() {
+    SelfPtrHolder h({.a = 1}, &h.u);
+    h.p->b = 2.0f;
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_self_ref_addressof_alias_write() {
+    SelfPtrHolder h{{.a = 1}, __builtin_addressof(h.u)};
+    h.p->b = 2.0f;
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_loop_redecl_clears_prior_escape(RawPair* raw) {
+    int sum = 0;
+    for (int i = 0; i < 2; ++i) {
+        RawPair u{.a = 1};
+        if (i == 0) {
+            escape_raw_pair_loop(&u);
+        } else {
+            raw->b = 2.0f;
+            sum += u.a;
+        }
+    }
+    return sum;
+}

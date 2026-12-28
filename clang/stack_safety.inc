@@ -2719,16 +2719,19 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     cur = imp;
                     continue;
                 }
-                if (const auto* fce = parent.get<CXXFunctionalCastExpr>();
-                    fce && (fce->getCastKind() == CK_NoOp ||
-                            fce->getCastKind() == CK_ConstructorConversion)) {
-                    cur = fce;
+                if (const auto* ec = parent.get<ExplicitCastExpr>();
+                    ec && (ec->getCastKind() == CK_NoOp ||
+                           ec->getCastKind() == CK_ConstructorConversion)) {
+                    cur = ec;
                     continue;
+                }
+                if (const auto* ne = parent.get<CXXNewExpr>()) {
+                    return ne->getInitializer() == cur;
                 }
                 if (parent.get<VarDecl>() || parent.get<ReturnStmt>() ||
                     parent.get<MaterializeTemporaryExpr>() || parent.get<CXXDefaultArgExpr>() ||
                     parent.get<CXXDefaultInitExpr>() || parent.get<CXXCtorInitializer>() ||
-                    parent.get<InitListExpr>() || parent.get<CXXNewExpr>()) {
+                    parent.get<InitListExpr>()) {
                     return true;
                 }
                 if (const auto* outer_call = parent.get<CallExpr>()) {

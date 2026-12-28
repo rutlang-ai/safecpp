@@ -2426,3 +2426,24 @@ void ok_default_init_ctor_by_val_half() {
     DefaultHalfCtorValInit s{};
     (void)s;
 }
+
+void* operator new(__SIZE_TYPE__, HugeCtorDtorTemp);
+void operator delete(void*, HugeCtorDtorTemp);
+void bad_placement_new_huge_arg() {
+    int* p = new (HugeCtorDtorTemp{}) int;  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    delete p;
+}
+
+struct HalfConvTemp {
+    char bytes[12000];
+    explicit HalfConvTemp(int);
+    ~HalfConvTemp();
+};
+void ok_static_cast_ctor_conv_init(int x) {
+    HalfConvTemp h = static_cast<HalfConvTemp>(x);
+    (void)h;
+}
+void ok_cstyle_cast_ctor_conv_init(int x) {
+    HalfConvTemp h = (HalfConvTemp)x;
+    (void)h;
+}

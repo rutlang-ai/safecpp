@@ -4194,7 +4194,39 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         return false;
     }
 
-    static bool stmt_node_may_throw(const Stmt* s) {
+    static bool type_dtor_may_throw(ASTContext& ctx, QualType type) {
+        if (type.isNull()) return false;
+        type = ctx.getBaseElementType(type).getCanonicalType().getUnqualifiedType();
+        if (type->isDependentType() || type->isIncompleteType() || type->isPointerType() ||
+            type->isReferenceType()) {
+            return false;
+        }
+        const CXXRecordDecl* rec = type->getAsCXXRecordDecl();
+        if (!rec || !rec->isCompleteDefinition() || rec->hasTrivialDestructor()) {
+            return false;
+        }
+        const CXXDestructorDecl* dtor = rec->getDestructor();
+        if (!dtor) return false;
+        if (const auto* fpt = dtor->getType()->getAs<FunctionProtoType>()) {
+            return !fpt->isNothrow();
+        }
+        return true;
+    }
+
+    static bool delete_expr_may_throw(ASTContext& ctx, const CXXDeleteExpr* del) {
+        if (!del) return false;
+        if (const FunctionDecl* op_del = del->getOperatorDelete()) {
+            if (const auto* fpt = op_del->getType()->getAs<FunctionProtoType>()) {
+                if (!fpt->isNothrow()) return true;
+            } else {
+                return true;
+            }
+        }
+        return !CallCollector::is_provably_null_pointer(del->getArgument(), ctx) &&
+               type_dtor_may_throw(ctx, del->getDestroyedType());
+    }
+
+    static bool stmt_node_may_throw(ASTContext& ctx, const Stmt* s) {
         if (!s) return false;
         if (isa<CXXThrowExpr>(s)) return true;
         if (const auto* dc = dyn_cast<CXXDynamicCastExpr>(s);
@@ -4203,7 +4235,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return true;
         }
         if (const auto* ti = dyn_cast<CXXTypeidExpr>(s);
-            ti && ti->isPotentiallyEvaluated()) {
+            ti && !ti->isTypeOperand() && ti->isPotentiallyEvaluated()) {
             return true;
         }
         if (const auto* call = dyn_cast<CallExpr>(s)) {
@@ -4235,10 +4267,26 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         if (const auto* ne = dyn_cast<CXXNewExpr>(s)) {
             if (const FunctionDecl* op_new = ne->getOperatorNew()) {
                 if (const auto* fpt = op_new->getType()->getAs<FunctionProtoType>()) {
-                    return !fpt->isNothrow();
+                    if (!fpt->isNothrow()) return true;
+                } else {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+            if (const CXXConstructExpr* ce = ne->getConstructExpr()) {
+                if (const CXXConstructorDecl* ctor = ce->getConstructor()) {
+                    if (const auto* fpt = ctor->getType()->getAs<FunctionProtoType>()) {
+                        if (!fpt->isNothrow()) return true;
+                    } else {
+                        return true;
+                    }
                 }
             }
-            return true;
+            return false;
+        }
+        if (const auto* del = dyn_cast<CXXDeleteExpr>(s)) {
+            return delete_expr_may_throw(ctx, del);
         }
         return false;
     }
@@ -4256,55 +4304,55 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         return false;
     }
 
-    static bool default_expr_may_throw(const Stmt* s, unsigned depth) {
+    static bool default_expr_may_throw(ASTContext& ctx, const Stmt* s, unsigned depth) {
         if (!s || depth > 16 || is_unevaluated_expr(s)) return false;
         if (const auto* lam = dyn_cast<LambdaExpr>(s)) {
             for (const Expr* init : lam->capture_inits()) {
-                if (default_expr_may_throw(init, depth + 1)) return true;
+                if (default_expr_may_throw(ctx, init, depth + 1)) return true;
             }
             return false;
         }
         if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(s)) {
-            return default_expr_may_throw(dae->getExpr(), depth + 1);
+            return default_expr_may_throw(ctx, dae->getExpr(), depth + 1);
         }
         if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s)) {
-            return default_expr_may_throw(die->getExpr(), depth + 1);
+            return default_expr_may_throw(ctx, die->getExpr(), depth + 1);
         }
-        if (stmt_node_may_throw(s)) return true;
+        if (stmt_node_may_throw(ctx, s)) return true;
         if (const auto* ile = dyn_cast<InitListExpr>(s)) {
             const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
             if (!sem) sem = ile;
             for (const Stmt* child : sem->inits()) {
-                if (default_expr_may_throw(child, depth + 1)) return true;
+                if (default_expr_may_throw(ctx, child, depth + 1)) return true;
             }
-            return default_expr_may_throw(sem->getArrayFiller(), depth + 1);
+            return default_expr_may_throw(ctx, sem->getArrayFiller(), depth + 1);
         }
         if (const auto* rbo = dyn_cast<CXXRewrittenBinaryOperator>(s)) {
-            return default_expr_may_throw(rbo->getSemanticForm(), depth + 1);
+            return default_expr_may_throw(ctx, rbo->getSemanticForm(), depth + 1);
         }
         for (const Stmt* child : s->children()) {
-            if (default_expr_may_throw(child, depth + 1)) return true;
+            if (default_expr_may_throw(ctx, child, depth + 1)) return true;
         }
         return false;
     }
 
-    static bool stmt_has_throwing_default(const Stmt* s, unsigned depth = 0) {
+    static bool stmt_has_throwing_default(ASTContext& ctx, const Stmt* s, unsigned depth = 0) {
         if (!s || depth > 16 || is_unevaluated_expr(s)) return false;
         if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(s)) {
-            return default_expr_may_throw(dae->getExpr(), depth + 1);
+            return default_expr_may_throw(ctx, dae->getExpr(), depth + 1);
         }
         if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s)) {
-            return default_expr_may_throw(die->getExpr(), depth + 1);
+            return default_expr_may_throw(ctx, die->getExpr(), depth + 1);
         }
         if (const auto* call = dyn_cast<CallExpr>(s)) {
             for (const Expr* arg : call->arguments()) {
-                if (stmt_has_throwing_default(arg, depth + 1)) return true;
+                if (stmt_has_throwing_default(ctx, arg, depth + 1)) return true;
             }
             return false;
         }
         if (const auto* ctor_expr = dyn_cast<CXXConstructExpr>(s)) {
             for (const Expr* arg : ctor_expr->arguments()) {
-                if (stmt_has_throwing_default(arg, depth + 1)) return true;
+                if (stmt_has_throwing_default(ctx, arg, depth + 1)) return true;
             }
             return false;
         }
@@ -4312,41 +4360,22 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
             if (!sem) sem = ile;
             for (const Stmt* child : sem->inits()) {
-                if (stmt_has_throwing_default(child, depth + 1)) return true;
+                if (stmt_has_throwing_default(ctx, child, depth + 1)) return true;
             }
-            return stmt_has_throwing_default(sem->getArrayFiller(), depth + 1);
+            return stmt_has_throwing_default(ctx, sem->getArrayFiller(), depth + 1);
         }
         if (const auto* e = dyn_cast<Expr>(s)) {
             const Expr* stripped = strip_wrappers(e);
             if (stripped && stripped != e) {
-                return stmt_has_throwing_default(stripped, depth + 1);
+                return stmt_has_throwing_default(ctx, stripped, depth + 1);
             }
         }
         return false;
     }
 
-    static bool type_dtor_may_throw(ASTContext& ctx, QualType type) {
-        if (type.isNull()) return false;
-        type = ctx.getBaseElementType(type).getCanonicalType().getUnqualifiedType();
-        if (type->isDependentType() || type->isIncompleteType() || type->isPointerType() ||
-            type->isReferenceType()) {
-            return false;
-        }
-        const CXXRecordDecl* rec = type->getAsCXXRecordDecl();
-        if (!rec || !rec->isCompleteDefinition() || rec->hasTrivialDestructor()) {
-            return false;
-        }
-        const CXXDestructorDecl* dtor = rec->getDestructor();
-        if (!dtor) return false;
-        if (const auto* fpt = dtor->getType()->getAs<FunctionProtoType>()) {
-            return !fpt->isNothrow();
-        }
-        return true;
-    }
-
-    static bool stmt_may_throw(const Stmt* s) {
+    static bool stmt_may_throw(ASTContext& ctx, const Stmt* s) {
         if (!s || is_unevaluated_expr(s)) return false;
-        return stmt_node_may_throw(s) || stmt_has_throwing_default(s);
+        return stmt_node_may_throw(ctx, s) || stmt_has_throwing_default(ctx, s);
     }
 
     void analyze_function_calls(unsigned u,
@@ -4570,7 +4599,54 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     if (eh_targets && context.getLangOpts().CXXExceptions && body &&
                         isa<CXXTryStmt>(body)) {
                         if (const CXXCtorInitializer* init = ci->getInitializer();
-                            init && init->getInit() && default_expr_may_throw(init->getInit(), 0)) {
+                            init && init->getInit() &&
+                            default_expr_may_throw(context, init->getInit(), 0)) {
+                            FlowState eh_state;
+                            eh_state.const_aliases = state.const_aliases;
+                            eh_state.escaped_vars = state.escaped_vars;
+                            llvm::SmallVector<const CXXTryStmt*, 2> tries;
+                            tries.push_back(cast<CXXTryStmt>(body));
+                            dispatch_eh_to_tries(tries, eh_state, eh_targets);
+                        }
+                    }
+                    continue;
+                }
+                if (auto ddtor = elem.getAs<CFGDeleteDtor>()) {
+                    if (eh_targets && context.getLangOpts().CXXExceptions &&
+                        !stmt_enclosing_tries.empty()) {
+                        if (const CXXDeleteExpr* del = ddtor->getDeleteExpr();
+                            del && delete_expr_may_throw(context, del)) {
+                            auto tit = stmt_enclosing_tries.find(del);
+                            if (tit != stmt_enclosing_tries.end()) {
+                                FlowState eh_state;
+                                eh_state.const_aliases = state.const_aliases;
+                                eh_state.escaped_vars = state.escaped_vars;
+                                dispatch_eh_to_tries(tit->second, eh_state, eh_targets);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (auto mdtor = elem.getAs<CFGMemberDtor>()) {
+                    if (eh_targets && context.getLangOpts().CXXExceptions && body &&
+                        isa<CXXTryStmt>(body)) {
+                        if (const FieldDecl* field = mdtor->getFieldDecl();
+                            field && type_dtor_may_throw(context, field->getType())) {
+                            FlowState eh_state;
+                            eh_state.const_aliases = state.const_aliases;
+                            eh_state.escaped_vars = state.escaped_vars;
+                            llvm::SmallVector<const CXXTryStmt*, 2> tries;
+                            tries.push_back(cast<CXXTryStmt>(body));
+                            dispatch_eh_to_tries(tries, eh_state, eh_targets);
+                        }
+                    }
+                    continue;
+                }
+                if (auto bdtor = elem.getAs<CFGBaseDtor>()) {
+                    if (eh_targets && context.getLangOpts().CXXExceptions && body &&
+                        isa<CXXTryStmt>(body)) {
+                        if (const CXXBaseSpecifier* bs = bdtor->getBaseSpecifier();
+                            bs && type_dtor_may_throw(context, bs->getType())) {
                             FlowState eh_state;
                             eh_state.const_aliases = state.const_aliases;
                             eh_state.escaped_vars = state.escaped_vars;
@@ -4642,7 +4718,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     }
                     const bool may_dispatch_eh =
                         eh_targets && context.getLangOpts().CXXExceptions &&
-                        !stmt_enclosing_tries.empty() && stmt_may_throw(s);
+                        !stmt_enclosing_tries.empty() && stmt_may_throw(context, s);
                     decltype(stmt_enclosing_tries.end()) tit = stmt_enclosing_tries.end();
                     FlowState eh_state;
                     if (may_dispatch_eh) {
@@ -4942,7 +5018,15 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (auto ci = elem.getAs<CFGInitializer>()) {
                     if (const CXXCtorInitializer* init = ci->getInitializer();
                         init && init->getInit() && context.getLangOpts().CXXExceptions &&
-                        default_expr_may_throw(init->getInit(), 0)) {
+                        default_expr_may_throw(context, init->getInit(), 0)) {
+                        fn_may_unwind = true;
+                    }
+                    continue;
+                }
+                if (auto ddtor = elem.getAs<CFGDeleteDtor>()) {
+                    if (const CXXDeleteExpr* del = ddtor->getDeleteExpr();
+                        del && context.getLangOpts().CXXExceptions &&
+                        delete_expr_may_throw(context, del)) {
                         fn_may_unwind = true;
                     }
                     continue;
@@ -4965,6 +5049,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (auto mdtor = elem.getAs<CFGMemberDtor>()) {
                     if (const FieldDecl* field = mdtor->getFieldDecl()) {
                         seen_dtor_fields.insert(cast<FieldDecl>(field->getCanonicalDecl()));
+                        if (context.getLangOpts().CXXExceptions &&
+                            type_dtor_may_throw(context, field->getType())) {
+                            fn_may_unwind = true;
+                        }
                     }
                     continue;
                 }
@@ -4972,6 +5060,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     if (const CXXBaseSpecifier* bs = bdtor->getBaseSpecifier()) {
                         if (const CXXRecordDecl* brec = bs->getType()->getAsCXXRecordDecl()) {
                             seen_dtor_bases.insert(cast<CXXRecordDecl>(brec->getCanonicalDecl()));
+                        }
+                        if (context.getLangOpts().CXXExceptions &&
+                            type_dtor_may_throw(context, bs->getType())) {
+                            fn_may_unwind = true;
                         }
                     }
                     continue;
@@ -4986,7 +5078,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (!cs) continue;
                 const Stmt* s = cs->getStmt();
                 if (!s) continue;
-                if (context.getLangOpts().CXXExceptions && stmt_may_throw(s)) {
+                if (context.getLangOpts().CXXExceptions && stmt_may_throw(context, s)) {
                     fn_may_unwind = true;
                 }
                 ReachableTempCollector temp_collector(cfg_stmts, s, seen_dtor_stmts,
@@ -5131,29 +5223,55 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         }
                         continue;
                     }
-                    auto cs = elem.getAs<CFGStmt>();
-                    if (!cs) continue;
-                    const Stmt* s = cs->getStmt();
-                    if (!s) continue;
-                    if ((!cur_live.empty() || !cur_live_temps.empty()) && stmt_may_throw(s)) {
-                        unwind_live_cleanups();
+                    if (auto ddtor = elem.getAs<CFGDeleteDtor>()) {
+                        if (const CXXDeleteExpr* del = ddtor->getDeleteExpr();
+                            del && (!cur_live.empty() || !cur_live_temps.empty()) &&
+                            delete_expr_may_throw(context, del)) {
+                            unwind_live_cleanups();
+                        }
+                        continue;
                     }
-                    if (const auto* temp = dyn_cast<CXXBindTemporaryExpr>(s)) {
-                        cur_live_temps.insert(temp);
+                    if (auto mdtor = elem.getAs<CFGMemberDtor>()) {
+                        if (const FieldDecl* field = mdtor->getFieldDecl();
+                            field && (!cur_live.empty() || !cur_live_temps.empty()) &&
+                            type_dtor_may_throw(context, field->getType())) {
+                            unwind_live_cleanups();
+                        }
+                        continue;
                     }
-                    if (const auto* ds = dyn_cast<DeclStmt>(s)) {
-                        for (Decl* d : ds->decls()) {
-                            if (const auto* var = dyn_cast<VarDecl>(d);
-                                var && var->hasLocalStorage()) {
-                                cur_live.insert(var);
-                                auto rtit = ref_var_extended_temps.find(var);
-                                if (rtit != ref_var_extended_temps.end()) {
-                                    for (const CXXBindTemporaryExpr* temp : rtit->second) {
-                                        cur_live_temps.erase(temp);
+                    if (auto bdtor = elem.getAs<CFGBaseDtor>()) {
+                        if (const CXXBaseSpecifier* bs = bdtor->getBaseSpecifier();
+                            bs && (!cur_live.empty() || !cur_live_temps.empty()) &&
+                            type_dtor_may_throw(context, bs->getType())) {
+                            unwind_live_cleanups();
+                        }
+                        continue;
+                    }
+                    if (auto cs = elem.getAs<CFGStmt>(); cs) {
+                        const Stmt* s = cs->getStmt();
+                        if (!s) continue;
+                        if ((!cur_live.empty() || !cur_live_temps.empty()) &&
+                            stmt_may_throw(context, s)) {
+                            unwind_live_cleanups();
+                        }
+                        if (const auto* temp = dyn_cast<CXXBindTemporaryExpr>(s)) {
+                            cur_live_temps.insert(temp);
+                        }
+                        if (const auto* ds = dyn_cast<DeclStmt>(s)) {
+                            for (Decl* d : ds->decls()) {
+                                if (const auto* var = dyn_cast<VarDecl>(d);
+                                    var && var->hasLocalStorage()) {
+                                    cur_live.insert(var);
+                                    auto rtit = ref_var_extended_temps.find(var);
+                                    if (rtit != ref_var_extended_temps.end()) {
+                                        for (const CXXBindTemporaryExpr* temp : rtit->second) {
+                                            cur_live_temps.erase(temp);
+                                        }
                                     }
                                 }
                             }
                         }
+                        continue;
                     }
                 }
                 for (unsigned sid : feasible_succs[bid]) {

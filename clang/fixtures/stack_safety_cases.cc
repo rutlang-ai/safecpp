@@ -4201,6 +4201,82 @@ int ok_dead_short_circuit_temp_dtor() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Round 40 regressions: throwing delete / CFGDeleteDtor / dynamic_cast / new
+// ---------------------------------------------------------------------------
+struct ThrowDelM {
+    ~ThrowDelM() noexcept(false);
+};
+ThrowDelM* get_throw_del_m() noexcept;
+ThrowDelM* get_throw_del_m_arr() noexcept;
+
+int bad_try_catch_throwing_delete() {
+    try {
+        delete get_throw_del_m();
+    } catch (...) {
+        return 1 + bad_try_catch_throwing_delete();  // expected-warning {{recursive call to 'bad_try_catch_throwing_delete' has no bounded depth guard or safecpp::recursion_budget descent}}
+    }
+    return 0;
+}
+
+int bad_try_catch_throwing_delete_array() {
+    try {
+        delete[] get_throw_del_m_arr();
+    } catch (...) {
+        return 1 + bad_try_catch_throwing_delete_array();  // expected-warning {{recursive call to 'bad_try_catch_throwing_delete_array' has no bounded depth guard or safecpp::recursion_budget descent}}
+    }
+    return 0;
+}
+
+struct NothrowDelM {
+    ~NothrowDelM() noexcept;
+};
+NothrowDelM* get_nothrow_del_m() noexcept;
+int ok_try_catch_nothrow_delete() {
+    try {
+        delete get_nothrow_del_m();
+    } catch (...) {
+        return 1 + ok_try_catch_nothrow_delete();
+    }
+    return 0;
+}
+
+int ok_try_catch_null_throwing_delete() {
+    try {
+        delete static_cast<ThrowDelM*>(nullptr);
+    } catch (...) {
+        return 1 + ok_try_catch_null_throwing_delete();
+    }
+    return 0;
+}
+
+struct DynCastBaseR40 {
+    virtual ~DynCastBaseR40() = default;
+};
+struct DynCastDerivedR40 : DynCastBaseR40 {};
+int bad_try_catch_dynamic_cast_ref(DynCastBaseR40& base) {
+    try {
+        (void)dynamic_cast<DynCastDerivedR40&>(base);
+    } catch (...) {
+        return 1 + bad_try_catch_dynamic_cast_ref(base);  // expected-warning {{recursive call to 'bad_try_catch_dynamic_cast_ref' has no bounded depth guard or safecpp::recursion_budget descent}}
+    }
+    return 0;
+}
+
+struct NothrowAllocThrowCtor {
+    NothrowAllocThrowCtor() noexcept(false);
+    static void* operator new(decltype(sizeof(0))) noexcept;
+};
+int bad_try_catch_nothrow_new_throwing_ctor() {
+    try {
+        NothrowAllocThrowCtor* p = new NothrowAllocThrowCtor();
+        (void)p;
+    } catch (...) {
+        return 1 + bad_try_catch_nothrow_new_throwing_ctor();  // expected-warning {{recursive call to 'bad_try_catch_nothrow_new_throwing_ctor' has no bounded depth guard or safecpp::recursion_budget descent}}
+    }
+    return 0;
+}
+
 struct NothrowCatchM {
     NothrowCatchM() noexcept;
     ~NothrowCatchM() noexcept;

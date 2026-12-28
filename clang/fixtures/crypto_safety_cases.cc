@@ -5318,4 +5318,69 @@ void good_rule_c_ptr_to_member_public_write(u8 MemberPtrBox::* pm, u8 pub) {
     if (box.value) use_public(2);
 }
 
+// Sol r45 follow-up: unresolved `this->*pm` / `(*this).*pm` sentinel handling.
+struct ThisMemberPtrCases {
+    u8 value = 0;
+    u8* p = nullptr;
+    const u8* cp = nullptr;
+
+    void bad_write_via_this_pm(u8* ThisMemberPtrCases::* mp) {
+        // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+        SAFECPP_SENSITIVE u8 key[16]{};
+        this->*mp = key;
+        safecpp::secure_zero(key, sizeof(key));
+        fill_bytes(p, sizeof(key));
+    }
+
+    void bad_read_via_this_pm(u8* ThisMemberPtrCases::* mp) {
+        // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+        SAFECPP_SENSITIVE u8 key[16]{};
+        p = key;
+        safecpp::secure_zero(key, sizeof(key));
+        fill_bytes(this->*mp, sizeof(key));
+    }
+
+    void bad_read_via_deref_this_pm(u8* ThisMemberPtrCases::* mp) {
+        // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+        SAFECPP_SENSITIVE u8 key[16]{};
+        p = key;
+        safecpp::secure_zero(key, sizeof(key));
+        fill_bytes((*this).*mp, sizeof(key));
+    }
+
+    u8 bad_offset_via_this_pm(const u8* table, const u8* ThisMemberPtrCases::* mp,
+                              u8 secret SAFECPP_SENSITIVE) {
+        this->*mp = table + secret;
+        // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+        return *cp;
+    }
+
+    u8 bad_offset_read_via_this_pm(const u8* table, const u8* ThisMemberPtrCases::* mp,
+                                   u8 secret SAFECPP_SENSITIVE) {
+        cp = table + secret;
+        // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+        return *(this->*mp);
+    }
+
+    void bad_branch_on_this_pm(u8 ThisMemberPtrCases::* pm, u8 secret SAFECPP_SENSITIVE) {
+        value = secret;
+        // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+        if (this->*pm) use_public(1);
+    }
+
+    void good_branch_on_clean_this_pm(u8 ThisMemberPtrCases::* pm, u8 pub) {
+        value = pub;
+        if (this->*pm) use_public(1);
+    }
+};
+
+struct SAFECPP_SENSITIVE SensitiveThisMemberPtrCases {
+    u8 value = 0;
+
+    void bad_branch_on_sensitive_this_pm(u8 SensitiveThisMemberPtrCases::* pm) {
+        // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+        if (this->*pm) use_public(1);
+    }
+};
+
 }  // namespace crypto_cases

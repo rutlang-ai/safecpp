@@ -2084,12 +2084,14 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 bool all_ok = all_resolved && field_known && targets.size() == 1;
                 for (const WriteTarget& t : targets) {
                     const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
-                    if (!fp.first && fp.second.empty()) {
+                    const bool is_this_root = t.is_field && !fp.first && fp.second.empty();
+                    if (!fp.first && fp.second.empty() && !is_this_root) {
                         all_ok = false;
                         continue;
                     }
                     if (field_known) {
-                        if (t.is_weak || t.via_indirection) all_ok = false;
+                        if (is_this_root || t.is_weak || t.via_indirection) all_ok = false;
+                        if (is_this_root) continue;
                         if (auto it = state.ptr_targets.find(fp);
                             it != state.ptr_targets.end() && !it->second.empty()) {
                             for (WriteTarget wt : it->second) {
@@ -2785,8 +2787,16 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 llvm::SmallVector<WriteTarget, 4> targets;
                 const bool has_targets = collect_write_targets(bin, state, targets, depth + 1);
                 if (has_targets) {
-                    for (const WriteTarget& t : targets)
+                    for (const WriteTarget& t : targets) {
                         if (target_is_tainted(t, state)) return true;
+                        if (!field_known && t.is_field && !t.field.first &&
+                            t.field.second.empty()) {
+                            auto it = state.fields.lower_bound({nullptr, {}});
+                            if ((it != state.fields.end() && it->first == nullptr) ||
+                                enclosing_this_is_sensitive_record())
+                                return true;
+                        }
+                    }
                     if (field_known) return false;
                 }
                 return expr_is_sensitive(bin->getLHS(), state, depth + 1) ||
@@ -4419,8 +4429,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                             }
                         }
                         for (const WriteTarget& t : targets) {
+                            if (!t.is_field && !t.var) continue;
                             const FieldPath base_fp = t.is_field ? t.field : FieldPath{t.var, {}};
-                            if (!base_fp.first && base_fp.second.empty()) continue;
                             for (const FieldDecl* f : ptr_fields) {
                                 FieldPath fk = base_fp;
                                 fk.second.push_back(f);

@@ -4865,6 +4865,42 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             check_branch_cond(bcond->getCond(), state);
         }
 
+        // CFG elements can contain the whole conditional expression even though
+        // the CFG only evaluates one of its constant-selected arms. Keep the
+        // condition itself visible to the branch checker, but don't diagnose
+        // operations in an arm (or short-circuit RHS) that cannot execute.
+        if (const auto* cond = dyn_cast<ConditionalOperator>(stmt)) {
+            bool condition_value = false;
+            const bool is_constant = !cond->getCond()->isValueDependent() &&
+                cond->getCond()->EvaluateAsBooleanCondition(condition_value, context);
+            check_stmt_rules(cond->getCond(), state, depth + 1);
+            if (!is_constant || condition_value)
+                check_stmt_rules(cond->getTrueExpr(), state, depth + 1);
+            if (!is_constant || !condition_value)
+                check_stmt_rules(cond->getFalseExpr(), state, depth + 1);
+            return;
+        }
+        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(stmt)) {
+            bool condition_value = false;
+            const bool is_constant = !bcond->getCond()->isValueDependent() &&
+                bcond->getCond()->EvaluateAsBooleanCondition(condition_value, context);
+            check_stmt_rules(bcond->getCommon(), state, depth + 1);
+            if (!is_constant || !condition_value)
+                check_stmt_rules(bcond->getFalseExpr(), state, depth + 1);
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(stmt);
+            bin && (bin->getOpcode() == BO_LAnd || bin->getOpcode() == BO_LOr)) {
+            bool lhs_value = false;
+            const bool lhs_is_constant = !bin->getLHS()->isValueDependent() &&
+                bin->getLHS()->EvaluateAsBooleanCondition(lhs_value, context);
+            check_stmt_rules(bin->getLHS(), state, depth + 1);
+            const bool rhs_is_evaluated = !lhs_is_constant ||
+                (bin->getOpcode() == BO_LAnd ? lhs_value : !lhs_value);
+            if (rhs_is_evaluated) check_stmt_rules(bin->getRHS(), state, depth + 1);
+            return;
+        }
+
         for (const Stmt* child : stmt->children()) {
             if (child) check_stmt_rules(child, state, depth + 1);
         }

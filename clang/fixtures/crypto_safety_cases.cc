@@ -7807,4 +7807,29 @@ void bad_rule_c_evaluated_default_member_initializer() {
     (void)value;
 }
 
+bool good_rule_c_constant_unreachable_comparisons(const u8* secret SAFECPP_SENSITIVE,
+                                                  const u8* other, bool runtime) {
+    constexpr bool disabled = false;
+    (void)(disabled ? memcmp(secret, other, 16) == 0 : false);
+    (void)(false && memcmp(secret, other, 16) == 0);
+    (void)(true || memcmp(secret, other, 16) == 0);
+    return runtime;
+}
+
+bool good_rule_c_gnu_conditional_constant_unreachable_comparison(
+    const u8* secret SAFECPP_SENSITIVE, const u8* other) {
+    static constexpr u8 present = 1;
+    constexpr const u8* nonempty = &present;
+    return (nonempty ?: (memcmp(secret, other, 16) ? nonempty : nullptr)) != nullptr;
+}
+
+void bad_rule_c_dynamic_conditional_arms(bool runtime, u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data}}
+    const bool selected = runtime ? secret == 0 : false;
+    (void)selected;
+    // expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data}}
+    const bool short_circuit = runtime && secret == 0;
+    (void)short_circuit;
+}
+
 }  // namespace crypto_cases

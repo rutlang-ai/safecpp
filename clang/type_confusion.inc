@@ -2721,6 +2721,89 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             return e;
         }
 
+        static const Expr* strip_glvalue_comma(const Expr* e) {
+            for (unsigned d = 0; e && d < 16; ++d) {
+                e = strip_trivial(e);
+                if (const auto* bo = dyn_cast_or_null<BinaryOperator>(e);
+                    bo && bo->getOpcode() == BO_Comma) {
+                    e = bo->getRHS();
+                    continue;
+                }
+                break;
+            }
+            return e;
+        }
+
+        void invalidate_glvalue_targets(const Expr* e, unsigned depth = 0) {
+            if (!e || depth > 16) return;
+            e = unwrap_std_move_forward(e);
+            if (!e) return;
+            if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+                if (bo->getOpcode() == BO_Comma) {
+                    invalidate_glvalue_targets(bo->getRHS(), depth + 1);
+                    return;
+                }
+                if (bo->isAssignmentOp()) {
+                    invalidate_glvalue_targets(bo->getLHS(), depth + 1);
+                    return;
+                }
+            }
+            if (const auto* oce = dyn_cast<CXXOperatorCallExpr>(e);
+                oce && oce->getOperator() == OO_Equal && oce->getNumArgs() == 2) {
+                invalidate_glvalue_targets(oce->getArg(0), depth + 1);
+                return;
+            }
+            if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+                invalidate_glvalue_targets(co->getTrueExpr(), depth + 1);
+                invalidate_glvalue_targets(co->getFalseExpr(), depth + 1);
+                return;
+            }
+            if (const auto* bco = dyn_cast<BinaryConditionalOperator>(e)) {
+                invalidate_glvalue_targets(bco->getCommon(), depth + 1);
+                invalidate_glvalue_targets(bco->getFalseExpr(), depth + 1);
+                return;
+            }
+            PathKey key;
+            const bool has_key = extract_path_key(e, key);
+            if (has_key) {
+                if (key.fields.empty() && key.root) {
+                    state.invalidate_var_aliases(key.root);
+                }
+                state.invalidate_union_prefix(key);
+                state.invalidate_guards_prefix(key);
+            }
+            const UnionAccessChain chain = extract_union_chain(e);
+            if (chain_has_union_member(chain) && chain.has_root) {
+                for (size_t i = 0; i < chain.steps.size(); ++i) {
+                    if (chain.steps[i].field && chain.steps[i].field->getParent() &&
+                        chain.steps[i].field->getParent()->isUnion()) {
+                        PathKey ukey;
+                        ukey.root = chain.is_this_root ? nullptr : chain.root;
+                        bool ok = true;
+                        for (size_t j = 0; j < i; ++j) {
+                            if (chain.steps[j].is_array_elem) {
+                                ok = false;
+                                break;
+                            }
+                            ukey.fields.push_back(chain.steps[j].as_key_decl());
+                        }
+                        if (ok) state.invalidate_union_prefix(ukey);
+                        break;
+                    }
+                }
+            }
+            if (!has_key && !chain.has_root) {
+                if (const auto* me = dyn_cast<MemberExpr>(e)) {
+                    invalidate_glvalue_targets(me->getBase(), depth + 1);
+                } else if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+                    invalidate_glvalue_targets(ase->getBase(), depth + 1);
+                } else if (const auto* uo = dyn_cast<UnaryOperator>(e);
+                           uo && uo->getOpcode() == UO_Deref) {
+                    invalidate_glvalue_targets(uo->getSubExpr(), depth + 1);
+                }
+            }
+        }
+
         void invalidate_escaped_expr(const Expr* e, unsigned depth = 0) {
             if (!e || depth > 16) return;
             e = unwrap_std_move_forward(e);
@@ -2751,7 +2834,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 return;
             }
             PathKey key;
-            if (extract_path_key(e, key)) {
+            const bool has_key = extract_path_key(e, key);
+            if (has_key) {
                 if (key.root != nullptr) {
                     state.escaped_roots.insert(key.root);
                     if (key.fields.empty()) state.invalidate_var_aliases(key.root);
@@ -2780,6 +2864,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         if (ok) state.invalidate_union_prefix(ukey);
                         break;
                     }
+                }
+            }
+            if (!has_key && !chain.has_root) {
+                if (const auto* me = dyn_cast<MemberExpr>(e)) {
+                    invalidate_escaped_expr(me->getBase(), depth + 1);
+                } else if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+                    invalidate_escaped_expr(ase->getBase(), depth + 1);
                 }
             }
         }
@@ -2967,12 +3058,20 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 return;
             }
             PathKey key;
-            if (extract_path_key(e, key) && key.root != nullptr) {
+            const bool has_key = extract_path_key(e, key);
+            if (has_key && key.root != nullptr) {
                 state.const_aliased_roots.insert(key.root);
             }
             const UnionAccessChain chain = extract_union_chain(e);
             if (chain.has_root && !chain.is_this_root && chain.root != nullptr) {
                 state.const_aliased_roots.insert(chain.root);
+            }
+            if (!has_key && !chain.has_root) {
+                if (const auto* me = dyn_cast<MemberExpr>(e)) {
+                    record_const_alias(me->getBase(), depth + 1);
+                } else if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+                    record_const_alias(ase->getBase(), depth + 1);
+                }
             }
         }
 
@@ -3408,6 +3507,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
 
         void invalidate_scalar_update_preserving_target(const Expr* lhs) {
+            lhs = strip_glvalue_comma(lhs);
             PathKey k;
             const bool has_k = extract_path_key(lhs, k);
             const bool is_ptr_update = lhs && lhs->getType()->isPointerType();
@@ -3416,6 +3516,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     state.invalidate_var_aliases(k.root);
                 }
                 state.invalidate_guards_prefix(k);
+            } else {
+                invalidate_glvalue_targets(lhs);
             }
             if (is_ptr_update || !has_k || state.is_aliased_key(k)) {
                 llvm::SmallVector<std::pair<PathKey, UnionState>, 4> preserved;
@@ -3475,22 +3577,24 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 return true;
             }
             if (op == UO_PreInc || op == UO_PostInc || op == UO_PreDec || op == UO_PostDec) {
+                const Expr* target = strip_glvalue_comma(uo->getSubExpr());
                 if (diagnose && !suppress_nested) {
-                    self.check_union_access(uo->getSubExpr(), state, false, "read",
+                    self.check_union_access(target, state, false, "read",
                                             uo->getSourceRange());
                 }
-                invalidate_scalar_update_preserving_target(uo->getSubExpr());
+                invalidate_scalar_update_preserving_target(target);
             }
             return true;
         }
 
         bool VisitCompoundAssignOperator(CompoundAssignOperator* cao) {
             if (!cao) return true;
+            const Expr* target = strip_glvalue_comma(cao->getLHS());
             if (diagnose && !suppress_nested) {
-                self.check_union_access(cao->getLHS(), state, false, "read",
+                self.check_union_access(target, state, false, "read",
                                         cao->getSourceRange());
             }
-            invalidate_scalar_update_preserving_target(cao->getLHS());
+            invalidate_scalar_update_preserving_target(target);
             return true;
         }
 
@@ -3498,6 +3602,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                const Expr* rhs,
                                SourceRange range,
                                bool is_move_assign = false) {
+            lhs = strip_glvalue_comma(lhs);
             PathKey lhs_key;
             const bool has_lhs_key = extract_path_key(lhs, lhs_key);
             const UnionAccessChain lhs_chain = extract_union_chain(lhs);
@@ -3580,6 +3685,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
                 state.invalidate_all_deref_unions();
                 state.invalidate_all_deref_guards();
+                if (!has_lhs_key) {
+                    invalidate_glvalue_targets(lhs);
+                }
             }
 
             bool is_self_assign = false;
@@ -3938,6 +4046,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                             state.invalidate_all_deref_guards();
                         }
                     } else {
+                        invalidate_escaped_expr(obj);
                         state.invalidate_all_deref_unions();
                         state.invalidate_all_deref_guards();
                     }
@@ -4144,14 +4253,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 const bool obj_exposes_mut =
                     obj && type_exposes_mutable_union(obj->getType());
                 if (md && !md->isStatic() && (!md->isConst() || obj_exposes_mut) && obj) {
-                    PathKey obj_key;
-                    if (extract_path_key(obj, obj_key)) {
-                        if (obj_key.root != nullptr && !obj_key.has_deref()) {
-                            state.escaped_roots.insert(obj_key.root);
-                        }
-                        state.invalidate_union_prefix(obj_key);
-                        state.invalidate_guards_prefix(obj_key);
-                    }
+                    invalidate_escaped_expr(obj);
                     any_non_const_escape = true;
                 } else if (md && !md->isStatic() && md->isConst() && obj) {
                     record_const_alias(obj);

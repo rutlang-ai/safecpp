@@ -4900,3 +4900,130 @@ int ok_const_alias_comma_without_const_cast() {
     (void)cr;
     return u.a;
 }
+
+// Codex P2 regression 81: resolve glvalue assignment targets before updating union state
+int bad_glvalue_comma_union_assign() {
+    RawPair u{.a = 1};
+    ((void)0, u.b) = 2.0f;
+    return u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+
+float ok_glvalue_comma_union_assign_then_read() {
+    RawPair u{.a = 1};
+    ((void)0, u.b) = 2.0f;
+    return u.b;
+}
+
+int bad_glvalue_cond_union_assign(bool cond) {
+    SameTypePair u{.a = 1};
+    (cond ? u.b : u.a) = 2;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_glvalue_cond_two_unions_assign(bool cond) {
+    SameTypePair u1{.a = 1};
+    SameTypePair u2{.a = 1};
+    (cond ? u1.b : u2.b) = 2;
+    return u1.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_glvalue_cond_union_base_assign(bool cond) {
+    RawPair u1{.a = 1};
+    RawPair u2{.a = 1};
+    (cond ? u1 : u2).b = 2.0f;
+    return u1.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_glvalue_comma_union_base_assign() {
+    RawPair u{.a = 1};
+    ((void)0, u).b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_glvalue_comma_union_object_assign() {
+    RawPair u{.a = 1};
+    RawPair other{.b = 2.0f};
+    ((void)0, u) = other;
+    return u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+
+int bad_glvalue_cond_union_object_assign(bool cond) {
+    RawPair u1{.a = 1};
+    RawPair u2{.a = 1};
+    RawPair other{.b = 2.0f};
+    (cond ? u1 : u2) = other;
+    return u1.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_glvalue_comma_compound_assign() {
+    RawPair u{.a = 1};
+    ((void)0, u.b) += 1.0f;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return u.a;
+}
+
+int bad_glvalue_cond_compound_assign(bool cond) {
+    SameTypePair u{.a = 1};
+    (cond ? u.b : u.a) += 1;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_glvalue_comma_inc() {
+    RawPair u{.a = 1};
+    ++((void)0, u.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return u.a;
+}
+
+// Codex P2 regression 82: propagate receiver escapes through glvalue expressions
+union MutMethodUnion {
+    int a;
+    float b;
+    void mutate() { b = 2.0f; }
+    int inspect() const;
+};
+struct MutMethodWrap {
+    MutMethodUnion u;
+};
+
+int bad_glvalue_comma_receiver_escape() {
+    MutMethodUnion u{.a = 1};
+    ((void)0, u).mutate();
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_glvalue_cond_receiver_escape(bool cond) {
+    MutMethodUnion u1{.a = 1};
+    MutMethodUnion u2{.a = 1};
+    (cond ? u1 : u2).mutate();
+    return u1.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_glvalue_comma_base_member_receiver_escape() {
+    MutMethodWrap w{{.a = 1}};
+    ((void)0, w).u.mutate();
+    return w.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_glvalue_comma_arrow_receiver_escape() {
+    MutMethodUnion u{.a = 1};
+    ((void)0, &u)->mutate();
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_glvalue_cond_arrow_receiver_escape(bool cond) {
+    MutMethodUnion u1{.a = 1};
+    MutMethodUnion u2{.a = 1};
+    (cond ? &u1 : &u2)->mutate();
+    return u1.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_glvalue_comma_const_receiver() {
+    MutMethodUnion u{.a = 1};
+    (void)((void)0, u).inspect();
+    return u.a;
+}
+
+int bad_glvalue_comma_dtor_receiver() {
+    MutMethodUnion u{.a = 1};
+    ((void)0, u).~MutMethodUnion();
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}

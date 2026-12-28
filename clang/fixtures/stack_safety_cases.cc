@@ -4528,3 +4528,64 @@ void bad_many_large_indirect_record_args() {  // expected-warning {{stack frame 
 #undef SC_L400
 #undef SC_L100
 #undef SC_L10
+
+// ---------------------------------------------------------------------------
+// Round 42 regressions: union designated initializer & variadic ctor ellipsis
+// ---------------------------------------------------------------------------
+union ConstPtrUnion {
+    unsigned x;
+    const unsigned* p;
+};
+unsigned bad_union_designated_const_ptr_alias(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    ConstPtrUnion u{.p = p};
+    *const_cast<unsigned*>(u.p) = 2;
+    return 1 + bad_union_designated_const_ptr_alias(d - 1);  // expected-warning {{recursive call to 'bad_union_designated_const_ptr_alias' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned ok_union_designated_scalar_member(unsigned d) {
+    if (!d) return 0;
+    ConstPtrUnion u{.x = d};
+    return u.x + ok_union_designated_scalar_member(d - 1);
+}
+
+unsigned ok_union_empty_init(unsigned d) {
+    if (!d) return 0;
+    ConstPtrUnion u{};
+    (void)u;
+    return 1 + ok_union_empty_init(d - 1);
+}
+
+struct VariadicPtrHolder {
+    const unsigned* p;
+    VariadicPtrHolder(int, ...);
+};
+unsigned bad_variadic_ctor_const_ptr_alias(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    VariadicPtrHolder h(0, p);
+    *const_cast<unsigned*>(h.p) = 2;
+    return 1 + bad_variadic_ctor_const_ptr_alias(d - 1);  // expected-warning {{recursive call to 'bad_variadic_ctor_const_ptr_alias' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned ok_variadic_ctor_scalar_arg(unsigned d) {
+    if (!d) return 0;
+    VariadicPtrHolder h(0, d);
+    (void)h;
+    return 1 + ok_variadic_ctor_scalar_arg(d - 1);
+}
+
+struct VariadicCopyPtrHolder {
+    const unsigned* p;
+    VariadicCopyPtrHolder() = default;
+    VariadicCopyPtrHolder(const VariadicCopyPtrHolder&, ...);
+};
+unsigned bad_variadic_copy_ctor_const_ptr_alias(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    VariadicCopyPtrHolder src;
+    VariadicCopyPtrHolder dst(src, p);
+    *const_cast<unsigned*>(dst.p) = 2;
+    return 1 + bad_variadic_copy_ctor_const_ptr_alias(d - 1);  // expected-warning {{recursive call to 'bad_variadic_copy_ctor_const_ptr_alias' has no bounded depth guard or safecpp::recursion_budget descent}}
+}

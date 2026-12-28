@@ -1803,6 +1803,20 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             const CXXRecordDecl* rec = sem->getType()->getAsCXXRecordDecl();
             if (!rec || !rec->isCompleteDefinition()) return true;
+            if (rec->isUnion()) {
+                if (sem->getNumInits() == 0) return true;
+                if (const FieldDecl* active = sem->getInitializedFieldInUnion()) {
+                    const QualType ft = ctx.getBaseElementType(active->getType()).getCanonicalType();
+                    if (ft->isPointerType() || ft->isReferenceType()) {
+                        escape_lvalue_targets(sem->getInit(0));
+                    }
+                } else {
+                    for (const Expr* init : sem->inits()) {
+                        escape_lvalue_targets(init);
+                    }
+                }
+                return true;
+            }
             unsigned idx = rec->getNumBases();
             for (const FieldDecl* field : rec->fields()) {
                 if (field->isUnnamedBitField()) continue;
@@ -1839,6 +1853,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (ft->isPointerType() || ft->isReferenceType()) {
                     escape_lvalue_targets(init);
                 }
+                if (rec->isUnion()) break;
             }
             return true;
         }
@@ -1849,11 +1864,25 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (!ctor) return true;
             const bool escape_const_ptr_ref = !ctor->isCopyOrMoveConstructor() &&
                                               !is_recursion_budget_record(ctor->getParent());
-            for (unsigned i = 0; i < ce->getNumArgs() && i < ctor->getNumParams(); ++i) {
-                const QualType pt = ctor->getParamDecl(i)->getType();
-                if (is_nonconst_ref_type(pt) ||
-                    (escape_const_ptr_ref && (pt->isPointerType() || pt->isReferenceType()))) {
-                    escape_lvalue_targets(ce->getArg(i));
+            for (unsigned i = 0; i < ce->getNumArgs(); ++i) {
+                const Expr* arg = ce->getArg(i);
+                if (!arg) continue;
+                if (i < ctor->getNumParams()) {
+                    const QualType pt = ctor->getParamDecl(i)->getType();
+                    if (is_nonconst_ref_type(pt) ||
+                        (escape_const_ptr_ref && (pt->isPointerType() || pt->isReferenceType()))) {
+                        escape_lvalue_targets(arg);
+                    }
+                } else {
+                    const QualType at = arg->getType();
+                    if (!at.isNull() && (at->isPointerType() || at->isReferenceType())) {
+                        escape_lvalue_targets(arg);
+                    } else if (!at.isNull() && (at->isRecordType() || at->isArrayType())) {
+                        llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited_rec;
+                        if (record_contains_ptr_or_ref(ctx, at, visited_rec)) {
+                            escape_lvalue_targets(arg);
+                        }
+                    }
                 }
             }
             return true;

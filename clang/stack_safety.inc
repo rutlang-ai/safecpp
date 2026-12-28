@@ -5561,6 +5561,26 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
         }
 
+        void record_win64_destructor(QualType type, SourceRange range) {
+            if (type.isNull()) return;
+            type = ctx.getBaseElementType(type).getCanonicalType().getUnqualifiedType();
+            const CXXRecordDecl* rec = type->getAsCXXRecordDecl();
+            if (!rec || !rec->isCompleteDefinition() || rec->hasTrivialDestructor()) return;
+            const CXXDestructorDecl* dtor = rec->getDestructor();
+            if (!dtor) return;
+            const auto& target = ctx.getTargetInfo().getTriple();
+            if (dtor->getType()->castAs<FunctionType>()->getCallConv() != CC_Win64 &&
+                !(target.getArch() == llvm::Triple::x86_64 && target.isOSWindows() &&
+                  dtor->getType()->castAs<FunctionType>()->getCallConv() != CC_X86_64SysV)) {
+                return;
+            }
+            constexpr uint64_t call_bytes = 32;  // Microsoft x64 shadow space.
+            outgoing_args.emplace_back(range, call_bytes);
+            // Destructors run sequentially, and their outgoing area can reuse
+            // the same shadow space as any constructor or call in the expression.
+            max_outgoing_bytes = std::max(max_outgoing_bytes, call_bytes);
+        }
+
         void record_var(const VarDecl* var, bool is_param) {
             if (!var || var->isInvalidDecl() || !seen.insert(var).second) return;
             const QualType t = var->getType();
@@ -5756,10 +5776,12 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
 
         bool VisitVarDecl(VarDecl* var) {
-            if (!var || isa<ParmVarDecl>(var) || !var->hasLocalStorage()) {
+            if (!var || isa<ParmVarDecl>(var) || !var->hasLocalStorage() ||
+                var->getStorageDuration() != SD_Automatic) {
                 return true;
             }
             record_var(var, /*is_param=*/false);
+            record_win64_destructor(var->getType(), var->getSourceRange());
             return true;
         }
 
@@ -5767,6 +5789,12 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (!mte || !seen_temps.insert({mte, current_eval_instance_id}).second) return true;
             const StorageDuration sd = mte->getStorageDuration();
             if (sd != SD_FullExpression && sd != SD_Automatic) return true;
+            // Full-expression temporaries with non-trivial destructors are
+            // represented by CXXBindTemporaryExpr, visited below. Materialized
+            // automatic temporaries need accounting here for lifetime extension.
+            if (sd == SD_Automatic) {
+                record_win64_destructor(mte->getType(), mte->getSourceRange());
+            }
             uint64_t bytes = 0;
             if (!size_and_align_for_type(mte->getType(), bytes)) return true;
             temporaries.emplace_back(effective_range(mte), bytes);
@@ -5778,6 +5806,12 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             } else {
                 total_bytes = saturating_add_u64(total_bytes, bytes);
             }
+            return true;
+        }
+
+        bool VisitCXXBindTemporaryExpr(CXXBindTemporaryExpr* bind) {
+            if (!bind) return true;
+            record_win64_destructor(bind->getType(), bind->getSourceRange());
             return true;
         }
 

@@ -531,7 +531,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 return;
             }
             if (!call->getType().isNull() &&
-                (call->getType()->isPointerType() || call->getType()->isReferenceType())) {
+                (call->getType()->isPointerType() || call->isGLValue())) {
                 if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
                     collect_lvalue_targets(mcall->getImplicitObjectArgument(), out, depth + 1);
                 }
@@ -558,8 +558,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         param_ty = indirect_proto->getParamType(i);
                     }
                     const bool arg_is_ptr_or_ref =
-                        !arg->getType().isNull() &&
-                        (arg->getType()->isPointerType() || arg->getType()->isReferenceType());
+                        !arg->getType().isNull() && arg->getType()->isPointerType();
                     const bool param_is_ptr_or_ref =
                         !param_ty.isNull() &&
                         (param_ty->isPointerType() || param_ty->isReferenceType());
@@ -827,19 +826,15 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         invalidate_reverse_dependents(state, roots, /*skip_roots=*/true);
     }
 
-    static void invalidate_aliasing_params(
+    static void invalidate_aliasing_params_for_pointees(
         FlowState& state,
-        const llvm::SmallPtrSetImpl<const VarDecl*>& mutated_ptrs) {
-        llvm::SmallVector<QualType, 4> mutated_pointees;
-        for (const VarDecl* mv : mutated_ptrs) {
-            if (!mv) continue;
-            const QualType pt = canonical_alias_base_type(mv->getType());
-            if (!pt.isNull()) mutated_pointees.push_back(pt);
-        }
+        const llvm::SmallVectorImpl<QualType>& mutated_pointees,
+        const VarDecl* skip_var = nullptr) {
         if (mutated_pointees.empty()) return;
         llvm::SmallVector<const VarDecl*, 8> to_invalidate;
         for (const auto& [v, bf] : state.budgets) {
             (void)bf;
+            if (v == skip_var) continue;
             const auto* p = dyn_cast<ParmVarDecl>(v);
             if (!p) continue;
             const QualType pt = canonical_alias_base_type(p->getType());
@@ -858,11 +853,28 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
     }
 
-    static void invalidate_aliasing_params(FlowState& state, const VarDecl* mutated_var) {
-        if (!mutated_var || canonical_alias_base_type(mutated_var->getType()).isNull()) return;
-        llvm::SmallPtrSet<const VarDecl*, 4> mutated;
-        mutated.insert(mutated_var);
-        invalidate_aliasing_params(state, mutated);
+    static void invalidate_aliasing_params(
+        FlowState& state,
+        const llvm::SmallPtrSetImpl<const VarDecl*>& mutated_ptrs,
+        const VarDecl* skip_var = nullptr) {
+        llvm::SmallVector<QualType, 4> mutated_pointees;
+        for (const VarDecl* mv : mutated_ptrs) {
+            if (!mv) continue;
+            const QualType pt = canonical_alias_base_type(mv->getType());
+            if (!pt.isNull()) mutated_pointees.push_back(pt);
+        }
+        invalidate_aliasing_params_for_pointees(state, mutated_pointees, skip_var);
+    }
+
+    static void invalidate_aliasing_params(FlowState& state,
+                                           const VarDecl* mutated_var,
+                                           const VarDecl* skip_var = nullptr) {
+        if (!mutated_var) return;
+        const QualType pt = canonical_alias_base_type(mutated_var->getType());
+        if (pt.isNull()) return;
+        llvm::SmallVector<QualType, 4> mutated_pointees;
+        mutated_pointees.push_back(pt);
+        invalidate_aliasing_params_for_pointees(state, mutated_pointees, skip_var);
     }
 
     static void escape_var(FlowState& state, const VarDecl* target) {
@@ -1924,8 +1936,15 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     invalidate_var_facts(state, dst);
                     invalidate_reverse_dependents(state, dst);
                     state.budgets.erase(dst);
+                    invalidate_aliasing_params(state, dst, /*skip_var=*/dst);
                 } else if (arg) {
                     escape_lvalue_targets(arg);
+                    const QualType arg_pt = canonical_alias_base_type(arg->getType());
+                    if (!arg_pt.isNull()) {
+                        llvm::SmallVector<QualType, 1> pts;
+                        pts.push_back(arg_pt);
+                        invalidate_aliasing_params_for_pointees(state, pts);
+                    }
                 }
                 return true;
             }

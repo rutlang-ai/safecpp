@@ -3021,6 +3021,66 @@ void ok_sequential_quarter_arg_calls() {
     (void)inner_quarter_arg(QuarterFrame{});
 }
 
+const unsigned& identity_const_ref(const unsigned& x) { return x; }
+unsigned bad_call_returned_ref_alias_cast(unsigned d) {
+    if (!d) return 0;
+    const unsigned& q = identity_const_ref(d);
+    const_cast<unsigned&>(q) = 2;
+    return 1 + bad_call_returned_ref_alias_cast(d - 1);  // expected-warning {{recursive call to 'bad_call_returned_ref_alias_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_call_returned_ref_alias_direct(unsigned d) {
+    if (!d) return 0;
+    const_cast<unsigned&>(identity_const_ref(d)) = 2;
+    return 1 + bad_call_returned_ref_alias_direct(d - 1);  // expected-warning {{recursive call to 'bad_call_returned_ref_alias_direct' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_call_returned_ref_alias_chained(unsigned d) {
+    if (!d) return 0;
+    const unsigned& q = identity_const_ref(identity_const_ref(d));
+    const_cast<unsigned&>(q) = 2;
+    return 1 + bad_call_returned_ref_alias_chained(d - 1);  // expected-warning {{recursive call to 'bad_call_returned_ref_alias_chained' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned ok_call_returned_ref_alias_read_only(unsigned d) {
+    if (!d) return 0;
+    const unsigned& q = identity_const_ref(d);
+    return q ? 1 + ok_call_returned_ref_alias_read_only(d - 1) : 0;
+}
+
+const safecpp::recursion_budget<16>& identity_budget_ref(const safecpp::recursion_budget<16>& x) {
+    return x;
+}
+int bad_call_returned_budget_ref_alias_cast(const safecpp::recursion_budget<16>& b) {
+    const safecpp::recursion_budget<16>& q = identity_budget_ref(b);
+    const_cast<safecpp::recursion_budget<16>&>(q) = safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return 1 + bad_call_returned_budget_ref_alias_cast(next);  // expected-warning {{recursive call to 'bad_call_returned_budget_ref_alias_cast' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+int bad_try_descend_output_aliases_param(const safecpp::recursion_budget<16>& b,
+                                         safecpp::recursion_budget<16>& other) {
+    if (!safecpp::recursion_budget<16>::root().try_descend(&other)) return 0;
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return 1 + bad_try_descend_output_aliases_param(next, next);  // expected-warning {{recursive call to 'bad_try_descend_output_aliases_param' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+int bad_try_descend_output_stale_b(const safecpp::recursion_budget<16>& b,
+                                   safecpp::recursion_budget<16>& other) {
+    if (!b.try_descend(&other)) return 0;
+    return 1 + bad_try_descend_output_stale_b(b, other);  // expected-warning {{recursive call to 'bad_try_descend_output_stale_b' uses recursion_budget 'other' not proven via try_descend() on all CFG paths}}
+}
+
+safecpp::recursion_budget<16>* external_mut_budget_ptr();
+int bad_try_descend_unknown_output_ptr(const safecpp::recursion_budget<16>& b) {
+    if (!safecpp::recursion_budget<16>::root().try_descend(external_mut_budget_ptr())) return 0;
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return 1 + bad_try_descend_unknown_output_ptr(next);  // expected-warning {{recursive call to 'bad_try_descend_unknown_output_ptr' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
 #if defined(__cpp_exceptions)
 void ok_throw_huge_ctor() {
     throw HugeCtorDtorTemp{};

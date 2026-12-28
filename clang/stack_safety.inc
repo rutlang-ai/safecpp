@@ -4154,6 +4154,17 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         if (base_it != owner.func_index.end()) {
                             owner.emit_implicit_ctor_edge(base_it->second, anchor_expr, range);
                         }
+                        // An inherited constructor also initializes members declared by
+                        // the derived class. Those synthesized initializers are not part
+                        // of the underlying base constructor's body.
+                        for (const CXXCtorInitializer* init : c->inits()) {
+                            if (init && init->isMemberInitializer() && init->getInit()) {
+                                owner.expand_in_class_init(init->getInit(), anchor_expr, range,
+                                                           cast<CXXRecordDecl>(c->getParent()
+                                                               ->getCanonicalDecl()),
+                                                           visited, depth + 1);
+                            }
+                        }
                     }
                     auto it = owner.func_index.find(c->getCanonicalDecl());
                     if (it != owner.func_index.end()) {
@@ -4473,6 +4484,18 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     edge.call_expr = ctor_expr;
                     edge.in_ctor_init = in_ctor_init;
                     edges.push_back(std::move(edge));
+                }
+                // The inherited constructor's synthesized member initializers must
+                // contribute their constructor calls just like defaulted constructors.
+                for (const CXXCtorInitializer* init : ctor->inits()) {
+                    if (init && init->isMemberInitializer() && init->getInit()) {
+                        const CXXRecordDecl* rec = ctor->getParent();
+                        const auto* canon = rec
+                            ? cast<CXXRecordDecl>(rec->getCanonicalDecl()) : nullptr;
+                        llvm::SmallPtrSet<const CXXConstructorDecl*, 16> visited;
+                        expand_in_class_init(init->getInit(), ctor_expr,
+                                             ctor_expr->getSourceRange(), canon, visited, 0);
+                    }
                 }
             }
             auto it = func_index.find(ctor->getCanonicalDecl());
@@ -5452,10 +5475,25 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                        return_ty->isRecordType()) {
                 uint64_t return_bytes = 0;
                 const RecordDecl* rd = return_ty->getAsRecordDecl();
+                const auto* cxx_rd = dyn_cast_or_null<CXXRecordDecl>(rd);
+                const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
+                const bool ms_implicit_object_method = method && !method->isStatic() &&
+                    !method->isExplicitObjectMemberFunction();
+                // Microsoft C++ returns small UDTs indirectly if they have
+                // non-trivial special members, non-public data members, or a
+                // base class. Member functions also use an indirect result for
+                // small UDTs even when the returned record itself is trivial.
+                // The generic AST register-passability flag does not encode
+                // these target ABI rules.
+                const bool ms_nontrivial_return =
+                    ctx.getTargetInfo().getTriple().isWindowsMSVCEnvironment() && cxx_rd &&
+                    (!cxx_rd->isTrivial() || cxx_rd->hasPrivateFields() ||
+                     cxx_rd->hasProtectedFields() || cxx_rd->getNumBases() != 0 ||
+                     ms_implicit_object_method);
                 if (!size_and_align_for_type(return_ty, return_bytes) ||
                     ((return_bytes != 1 && return_bytes != 2 && return_bytes != 4 &&
                       return_bytes != 8) ||
-                     (rd && !rd->canPassInRegisters()))) {
+                     (rd && !rd->canPassInRegisters()) || ms_nontrivial_return)) {
                     ++hidden_slots;
                 }
             }

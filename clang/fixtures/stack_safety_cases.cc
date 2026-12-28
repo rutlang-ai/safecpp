@@ -1783,6 +1783,37 @@ int bad_default_ctor_member_init_cond_side_effect() {
     return s.n;
 }
 
+void bad_inherited_ctor_member_init_rec();
+struct InheritedCtorMember {
+    InheritedCtorMember() { bad_inherited_ctor_member_init_rec(); }  // expected-warning {{mutually recursive call to 'bad_inherited_ctor_member_init_rec' participates in an unbounded cycle with 'InheritedCtorMember' (has no bounded depth guard or safecpp::recursion_budget descent)}}
+};
+struct InheritedCtorBase {
+    explicit InheritedCtorBase(int) {}
+};
+struct InheritedCtorDerived : InheritedCtorBase {
+    using InheritedCtorBase::InheritedCtorBase;
+    InheritedCtorMember member;
+};
+void bad_inherited_ctor_member_init_rec() {
+    InheritedCtorDerived value(0);  // expected-warning {{mutually recursive call to 'InheritedCtorMember' participates in an unbounded cycle with 'bad_inherited_ctor_member_init_rec' (via defaulted constructor 'InheritedCtorMember' has no bounded depth guard)}}
+    (void)value;
+}
+
+struct InheritedCtorControlMember {
+    InheritedCtorControlMember() {}
+};
+struct InheritedCtorMemberControlBase {
+    explicit InheritedCtorMemberControlBase(int) {}
+};
+struct InheritedCtorMemberControlDerived : InheritedCtorMemberControlBase {
+    using InheritedCtorMemberControlBase::InheritedCtorMemberControlBase;
+    InheritedCtorControlMember member;
+};
+void ok_inherited_ctor_member_init_control() {
+    InheritedCtorMemberControlDerived value(0);
+    (void)value;
+}
+
 unsigned bad_const_ptr_compound_add_zero_cast(unsigned d) {
     if (!d) return 0;
     const unsigned* p = &d;
@@ -5428,6 +5459,98 @@ void ok_ms_abi_outgoing_stack() {
     win64_six_ints(1, 2, 3, 4, 5, 6);
     (void)b;
 }
+struct Win64SmallNonTrivialReturn {
+    Win64SmallNonTrivialReturn();
+    int value;
+};
+extern Win64SmallNonTrivialReturn win64_make_small_nontrivial(int, int, int, int)
+    __attribute__((ms_abi));
+#if defined(_MSC_VER)
+void bad_ms_abi_small_nontrivial_return() {  // expected-warning {{stack frame size of 'bad_ms_abi_small_nontrivial_return' (16388 bytes) exceeds limit (16384 bytes)}}
+    char b[16344];
+    Win64SmallNonTrivialReturn value = win64_make_small_nontrivial(1, 2, 3, 4);
+    (void)b;
+    (void)value;
+}
+#else
+void ok_linux_ms_abi_small_nontrivial_return_control() {
+    char b[16332];
+    Win64SmallNonTrivialReturn value = win64_make_small_nontrivial(1, 2, 3, 4);
+    (void)b;
+    (void)value;
+}
+#endif
+struct Win64SmallTrivialReturn { int value; };
+extern Win64SmallTrivialReturn win64_make_small_trivial(int, int, int, int)
+    __attribute__((ms_abi));
+void ok_ms_abi_small_trivial_return_control() {
+    char b[16332];
+    Win64SmallTrivialReturn value = win64_make_small_trivial(1, 2, 3, 4);
+    (void)b;
+    (void)value;
+}
+struct Win64SmallPrivateReturn {
+private:
+    int value;
+public:
+    int get() const;
+};
+extern Win64SmallPrivateReturn win64_make_small_private(int, int, int, int)
+    __attribute__((ms_abi));
+#if defined(_MSC_VER)
+void bad_ms_abi_small_private_return() {  // expected-warning {{stack frame size of 'bad_ms_abi_small_private_return' (16388 bytes) exceeds limit (16384 bytes)}}
+    char b[16344];
+    Win64SmallPrivateReturn value = win64_make_small_private(1, 2, 3, 4);
+    (void)b;
+    (void)value;
+}
+#else
+void ok_linux_ms_abi_small_private_return_control() {
+    char b[16332];
+    Win64SmallPrivateReturn value = win64_make_small_private(1, 2, 3, 4);
+    (void)b;
+    (void)value;
+}
+#endif
+
+struct Win64EmptyBase {};
+struct Win64SmallBaseReturn : Win64EmptyBase { int value; };
+extern Win64SmallBaseReturn win64_make_small_base(int, int, int, int) __attribute__((ms_abi));
+#if defined(_MSC_VER)
+void bad_ms_abi_small_base_return() {  // expected-warning {{stack frame size of 'bad_ms_abi_small_base_return' (16388 bytes) exceeds limit (16384 bytes)}}
+    char b[16344];
+    Win64SmallBaseReturn value = win64_make_small_base(1, 2, 3, 4);
+    (void)b;
+    (void)value;
+}
+#else
+void ok_linux_ms_abi_small_base_return_control() {
+    char b[16332];
+    Win64SmallBaseReturn value = win64_make_small_base(1, 2, 3, 4);
+    (void)b;
+    (void)value;
+}
+#endif
+
+struct Win64SmallReturnMaker {
+    Win64SmallTrivialReturn make(int, int, int) __attribute__((ms_abi));
+};
+#if defined(_MSC_VER)
+void bad_ms_abi_small_return_from_method(Win64SmallReturnMaker& maker) {  // expected-warning {{stack frame size of 'bad_ms_abi_small_return_from_method' (16396 bytes) exceeds limit (16384 bytes)}}
+    char b[16344];
+    Win64SmallTrivialReturn value = maker.make(1, 2, 3);
+    (void)b;
+    (void)value;
+}
+#else
+void ok_linux_ms_abi_small_return_from_method_control(Win64SmallReturnMaker& maker) {
+    char b[16332];
+    Win64SmallTrivialReturn value = maker.make(1, 2, 3);
+    (void)b;
+    (void)value;
+}
+#endif
+
 using Win64Vector = float __attribute__((vector_size(16)));
 extern Win64Vector win64_vector_global;
 extern void win64_take_vector(Win64Vector) __attribute__((ms_abi));

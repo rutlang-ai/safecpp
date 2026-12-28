@@ -3276,4 +3276,89 @@ u8 good_rule_c_dtor_public_guard_clean(const u8* table, u8 pub) {
     return *p;
 }
 
+// Codex round 29 (PRRT_kwDOWaTJHM7JcdJ_): propagate member-call writes to receiver pointees.
+struct PtrWriter {
+    u8* dst;
+    void fill() { dst[0] = 1; }
+    void fill_const() const { dst[0] = 1; }
+};
+
+struct RefWriter {
+    u8& dst;
+    void fill() { dst = 1; }
+};
+
+struct ConstPtrReader {
+    const u8* src;
+    void inspect() const { (void)src[0]; }
+};
+
+void bad_rule_d_member_call_writes_receiver_pointees() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[32]{};
+    PtrWriter w1{k1};
+    w1.fill();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[32]{};
+    RefWriter w2{k2[0]};
+    w2.fill();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    SAFECPP_SENSITIVE u8 k3[32]{};
+    PtrWriter w3{k3};
+    w3.fill_const();
+}
+
+void good_rule_d_const_reader_and_wiped_writer() {
+    SAFECPP_SENSITIVE u8 k1[32]{};
+    ConstPtrReader r{k1};
+    r.inspect();
+
+    SAFECPP_SENSITIVE u8 k2[32]{};
+    PtrWriter w{k2};
+    w.fill();
+    safecpp::secure_zero(k2, sizeof(k2));
+}
+
+// Codex round 29 (PRRT_kwDOWaTJHM7JcdKC): preserve external effects of self-wiping dtors.
+struct SelfWipingRestore {
+    u8* dst;
+    u8 saved[32]{};
+    ~SelfWipingRestore() {
+        dst[0] = saved[0];
+        safecpp::secure_zero(saved, sizeof(saved));
+    }
+};
+
+struct SelfWipingScalarRestore {
+    u8& out;
+    u8 saved;
+    ~SelfWipingScalarRestore() {
+        out = saved;
+        safecpp::secure_zero(&saved, sizeof(saved));
+    }
+};
+
+void bad_rule_d_and_c_self_wiping_dtor_external_effects(u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    SelfWipingRestore g{key, {secret}};
+    safecpp::secure_zero(key, sizeof(key));
+    (void)g;
+
+    u8 out = 0;
+    {
+        SelfWipingScalarRestore sg{out, secret};
+        (void)sg;
+    }
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void good_rule_d_secret_buffer_self_wipe_still_clean(const u8* src, size_t len) {
+    safecpp::secret_buffer<32> buf;
+    (void)buf.try_assign(src, len);
+}
+
 }  // namespace crypto_cases

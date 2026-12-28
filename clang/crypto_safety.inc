@@ -3594,6 +3594,113 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         taint_mutable_out_params(cd, proto, args, 0, state);
     }
 
+    void collect_receiver_mutable_targets(const Expr* obj, const CryptoState& state,
+                                          std::set<WriteTarget>& out, unsigned depth = 0) const {
+        if (!obj || depth > 12) return;
+        obj = unwrap_value_wrappers(obj);
+        if (!obj) return;
+        auto add_root_targets = [&](const FieldPath& root) {
+            if (root.second.empty() && root.first) {
+                if (auto it = state.dtor_captured_targets.find(root.first);
+                    it != state.dtor_captured_targets.end()) {
+                    out.insert(it->second.begin(), it->second.end());
+                }
+            }
+            for (auto it = state.ptr_targets.lower_bound({root.first, {}});
+                 it != state.ptr_targets.end() && it->first.first == root.first; ++it) {
+                if (!CryptoState::is_prefix(root.second, it->first.second)) continue;
+                if (!it->first.second.empty()) {
+                    const QualType fty =
+                        it->first.second.back()->getType().getNonReferenceType();
+                    if (fty->isPointerType() && fty->getPointeeType().isConstQualified()) continue;
+                }
+                out.insert(it->second.begin(), it->second.end());
+            }
+        };
+        if (const auto* uop = dyn_cast<UnaryOperator>(obj);
+            uop && uop->getOpcode() == UO_Deref) {
+            collect_receiver_mutable_targets(uop->getSubExpr(), state, out, depth + 1);
+            return;
+        }
+        if (FieldPath path; member_path(obj, path, depth + 1)) {
+            add_root_targets(path);
+            return;
+        }
+        if (const auto* ref = dyn_cast<DeclRefExpr>(obj)) {
+            if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
+                if (var->getType()->isReferenceType()) {
+                    if (const Expr* ref_target = local_ref_target_expr(var, depth + 1)) {
+                        collect_receiver_mutable_targets(ref_target, state, out, depth + 1);
+                        return;
+                    }
+                    if (auto it = state.ref_targets.find(var); it != state.ref_targets.end()) {
+                        for (const WriteTarget& t : it->second) {
+                            const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                            if (fp.first || !fp.second.empty()) add_root_targets(fp);
+                        }
+                        return;
+                    }
+                }
+                add_root_targets({var, {}});
+                if (const auto* canonical = canonical_local_var(var); canonical && canonical != var)
+                    add_root_targets({canonical, {}});
+                return;
+            }
+        }
+        if (isa<CXXThisExpr>(obj)) {
+            add_root_targets({nullptr, {}});
+            return;
+        }
+        if (obj->getType().getNonReferenceType()->isPointerType()) {
+            std::set<WriteTarget> ptr_targets;
+            collect_pointer_expr_targets(obj, state, ptr_targets, depth + 1);
+            for (const WriteTarget& t : ptr_targets) {
+                const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                if (fp.first || !fp.second.empty()) add_root_targets(fp);
+            }
+        }
+    }
+
+    void propagate_receiver_pointee_effects(const Expr* obj, const CallExpr* call,
+                                            const FunctionDecl* callee, unsigned arg_start,
+                                            CryptoState& state) {
+        if (!obj || !call) return;
+        if (callee && (has_annot(callee, "safecpp.redacted") || is_ct_verdict_callee(callee) ||
+                       is_secure_zero_callee(callee)))
+            return;
+        std::set<WriteTarget> pointees;
+        collect_receiver_mutable_targets(obj, state, pointees);
+        if (pointees.empty()) return;
+        llvm::SmallVector<WriteTarget, 4> vec(pointees.begin(), pointees.end());
+        dirty_write_targets(vec, state);
+        weaken_ptr_targets_for_write_targets(vec, state);
+        bool any_arg_sens = false;
+        bool any_arg_offset = false;
+        for (unsigned i = arg_start; i < call->getNumArgs(); ++i) {
+            const Expr* arg = call->getArg(i);
+            if (!arg) continue;
+            if (expr_is_sensitive(arg, state)) any_arg_sens = true;
+            if (expr_has_tainted_offset_subtree(arg, state)) any_arg_offset = true;
+        }
+        if (any_arg_sens || any_arg_offset) taint_write_targets(vec, state);
+        if (any_arg_offset) {
+            for (const WriteTarget& t : vec) {
+                const QualType target_ty =
+                    t.is_field ? (t.field.second.empty()
+                                      ? (t.field.first ? t.field.first->getType() : QualType())
+                                      : t.field.second.back()->getType())
+                               : (t.var ? t.var->getType() : QualType());
+                const QualType non_ref =
+                    target_ty.isNull() ? QualType() : target_ty.getNonReferenceType();
+                const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                if (!non_ref.isNull() && non_ref->isPointerType())
+                    add_tainted_offset_path(fp, state);
+                else if (!non_ref.isNull() && non_ref->isRecordType())
+                    add_record_ptr_field_offsets(fp, non_ref, state);
+            }
+        }
+    }
+
     void propagate_call_effects(const CallExpr* call, const FunctionDecl* callee,
                                 CryptoState& state, bool allow_lambda_refresh) {
         if (!call) return;
@@ -3701,6 +3808,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 }
             }
             // Non-const member calls on a tracked local may write to it or rebind pointer fields.
+            if (method && !method->isStatic() && !is_metadata_method_call(mcall)) {
+                propagate_receiver_pointee_effects(mcall->getImplicitObjectArgument(), call, callee,
+                                                   0, state);
+            }
             if (method && !method->isStatic() && !method->isConst()) {
                 llvm::SmallVector<WriteTarget, 4> targets;
                 collect_write_targets(mcall->getImplicitObjectArgument(), state, targets);
@@ -3736,6 +3847,9 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 method && !method->isStatic() && method->getParent() &&
                 !method->getParent()->isLambda()) {
                 receiver_sensitive = expr_is_sensitive(oce->getArg(0), state);
+                if (!is_comparison_op_call(oce)) {
+                    propagate_receiver_pointee_effects(oce->getArg(0), call, callee, 1, state);
+                }
             }
             if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
                 method && !method->isStatic() && !method->isConst() && method->getParent() &&
@@ -4267,9 +4381,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     const QualType base_var_ty =
                         context.getBaseElementType(var->getType().getNonReferenceType());
                     if (const auto* rec = base_var_ty->getAsCXXRecordDecl()) {
-                        const auto* def = rec->getDefinition();
-                        const auto* dtor = def ? def->getDestructor() : nullptr;
-                        if (dtor && !dtor->isTrivial() && !record_has_wiping_dtor(def)) {
+                        if (rec->getDefinition()) {
                             std::set<WriteTarget> captured;
                             collect_dtor_captured_targets(init, state, captured);
                             if (!captured.empty()) {
@@ -4795,7 +4907,6 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     void apply_implicit_dtor_effects(const CFGImplicitDtor& dtor_item, CryptoState& state) {
         const CXXDestructorDecl* dtor = dtor_item.getDestructorDecl(context);
         if (!dtor || dtor->isTrivial()) return;
-        if (record_has_wiping_dtor(dtor->getParent())) return;
         std::set<WriteTarget> targets;
         bool obj_sensitive = false;
         bool obj_offset_tainted = false;

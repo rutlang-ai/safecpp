@@ -537,6 +537,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         out = PathKey{};
         llvm::SmallVector<const Decl*, 6> rev;
         const Expr* cur = expr;
+        unsigned binding_depth = 0;
         while (cur) {
             cur = cur->IgnoreParens();
             if (const auto* ec = dyn_cast<ExprWithCleanups>(cur)) {
@@ -565,6 +566,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
             }
             if (const auto* dre = dyn_cast<DeclRefExpr>(cur)) {
+                if (const auto* bd = dyn_cast<BindingDecl>(dre->getDecl())) {
+                    if (bd->getBinding() && binding_depth++ < 8) {
+                        cur = bd->getBinding();
+                        continue;
+                    }
+                    return false;
+                }
                 if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
                     out.root = vd->getCanonicalDecl();
                     out.fields.assign(rev.rbegin(), rev.rend());
@@ -732,6 +740,16 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                    const EnumConstantDecl* cmp_enum = nullptr) {
         if (!expr) return false;
         expr = strip_tag_expr(expr, ctx, cmp_enum);
+        for (unsigned bd_depth = 0; expr && bd_depth < 8; ++bd_depth) {
+            if (const auto* dre = dyn_cast<DeclRefExpr>(expr)) {
+                if (const auto* bd = dyn_cast<BindingDecl>(dre->getDecl());
+                    bd && bd->getBinding()) {
+                    expr = strip_tag_expr(bd->getBinding(), ctx, cmp_enum);
+                    continue;
+                }
+            }
+            break;
+        }
         if (const auto* dre = dyn_cast<DeclRefExpr>(expr)) {
             if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
                 auto it = state.tag_aliases.find(vd->getCanonicalDecl());
@@ -780,6 +798,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         UnionAccessChain result;
         llvm::SmallVector<AccessStep, 6> rev;
         const Expr* cur = expr;
+        unsigned binding_depth = 0;
         while (cur) {
             cur = cur->IgnoreParens();
             if (const auto* ec = dyn_cast<ExprWithCleanups>(cur)) {
@@ -876,6 +895,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 continue;
             }
             if (const auto* dre = dyn_cast<DeclRefExpr>(cur)) {
+                if (const auto* bd = dyn_cast<BindingDecl>(dre->getDecl())) {
+                    if (bd->getBinding() && binding_depth++ < 8) {
+                        cur = bd->getBinding();
+                        continue;
+                    }
+                    break;
+                }
                 if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
                     result.has_root = true;
                     result.root = vd->getCanonicalDecl();
@@ -2414,7 +2440,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
 
         bool VisitCXXNewExpr(CXXNewExpr* ne) {
-            if (ne && ne->getNumPlacementArgs() == 1) {
+            if (ne && ne->getNumPlacementArgs() == 1 &&
+                is_identity_placement_new(ne->getOperatorNew())) {
                 const Expr* arg = ne->getPlacementArg(0);
                 if (arg) {
                     const Expr* stripped = strip_placement_arg(arg);
@@ -2461,8 +2488,37 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         return e;
     }
 
+    // Returns true only when `op_new` is guaranteed to return its supplied placement
+    // pointer unchanged with no side effects (reserved global placement operator new,
+    // or a freestanding two-parameter `void*` overload whose body is literally `return p;`).
+    static bool is_identity_placement_new(const FunctionDecl* op_new) {
+        if (!op_new || op_new->isDeleted() || op_new->isVariadic()) return false;
+        if (op_new->isReservedGlobalPlacementOperator()) return true;
+        const FunctionDecl* def = nullptr;
+        if (!op_new->hasBody(def) || !def || def->getNumParams() != 2) return false;
+        if (!def->getReturnType()->isVoidPointerType()) return false;
+        const ParmVarDecl* ptr_param = def->getParamDecl(1);
+        if (!ptr_param || !ptr_param->getType()->isVoidPointerType()) return false;
+        const auto* body = dyn_cast_or_null<CompoundStmt>(def->getBody());
+        if (!body || body->size() != 1) return false;
+        const auto* rs = dyn_cast<ReturnStmt>(body->body_front());
+        if (!rs || !rs->getRetValue()) return false;
+        const Expr* ret = rs->getRetValue()->IgnoreParens();
+        while (const auto* ice = dyn_cast<ImplicitCastExpr>(ret)) {
+            if (ice->getCastKind() != CK_NoOp && ice->getCastKind() != CK_LValueToRValue) {
+                return false;
+            }
+            ret = ice->getSubExpr()->IgnoreParens();
+        }
+        const auto* dre = dyn_cast<DeclRefExpr>(ret);
+        return dre && dre->getDecl()->getCanonicalDecl() == ptr_param->getCanonicalDecl();
+    }
+
     static bool match_placement_new_target(const CXXNewExpr* ne, const Expr*& target_out) {
-        if (!ne || ne->getNumPlacementArgs() != 1) return false;
+        if (!ne || ne->getNumPlacementArgs() != 1 ||
+            !is_identity_placement_new(ne->getOperatorNew())) {
+            return false;
+        }
         const Expr* arg = strip_placement_arg(ne->getPlacementArg(0));
         if (!arg) return false;
         if (const auto* uo = dyn_cast<UnaryOperator>(arg); uo && uo->getOpcode() == UO_AddrOf) {
@@ -3133,6 +3189,32 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             const Expr* target = nullptr;
             if (!match_placement_new_target(ne, target)) {
                 if (ne->getNumPlacementArgs() > 0) {
+                    const FunctionDecl* op_new = ne->getOperatorNew();
+                    for (unsigned i = 0; i < ne->getNumPlacementArgs(); ++i) {
+                        const Expr* parg = ne->getPlacementArg(i);
+                        if (!parg) continue;
+                        const QualType pty = (op_new && i + 1 < op_new->getNumParams())
+                                                 ? op_new->getParamDecl(i + 1)->getType()
+                                                 : parg->getType();
+                        if ((pty->isPointerType() &&
+                             (!is_const_ptr_param(pty) ||
+                              type_exposes_mutable_union(pty->getPointeeType()))) ||
+                            (pty->isReferenceType() &&
+                             (!is_const_ref_param(pty) || type_exposes_mutable_union(pty)))) {
+                            const Expr* stripped = strip_placement_arg(parg);
+                            if (const auto* uo = dyn_cast_or_null<UnaryOperator>(stripped);
+                                uo && uo->getOpcode() == UO_AddrOf) {
+                                invalidate_escaped_expr(uo->getSubExpr());
+                            } else if (const auto* call = dyn_cast_or_null<CallExpr>(stripped);
+                                       call &&
+                                       call->getBuiltinCallee() == Builtin::BI__builtin_addressof &&
+                                       call->getNumArgs() == 1) {
+                                invalidate_escaped_expr(call->getArg(0));
+                            } else {
+                                invalidate_escaped_expr(stripped);
+                            }
+                        }
+                    }
                     state.invalidate_all_deref_unions();
                     state.invalidate_all_deref_guards();
                 }

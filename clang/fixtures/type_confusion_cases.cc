@@ -3778,3 +3778,84 @@ int bad_paren_agg_holder_union_inactive() {
     OuterUnionHolder h(RawPair{.b = 2.0f});
     return h.u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
 }
+
+// Codex P2 regression 62: verify placement operator new returns supplied storage
+struct CustomAllocBufS {
+    int x = 0;
+    static void* operator new(size_t, CustomAllocBufS*);
+    static void operator delete(void*, CustomAllocBufS*) noexcept {}
+};
+struct CustomConstAllocBufS {
+    int x = 0;
+    static void* operator new(size_t, const CustomConstAllocBufS*);
+    static void operator delete(void*, const CustomConstAllocBufS*) noexcept {}
+};
+struct CustomOpaqueVoidNewS {
+    int x = 0;
+    static void* operator new(size_t, void*);
+    static void operator delete(void*, void*) noexcept {}
+};
+union CustomAllocBufU {
+    CustomAllocBufS s;
+    CustomConstAllocBufS cs;
+    CustomOpaqueVoidNewS vs;
+    int n;
+};
+
+int bad_custom_placement_new_nonconst_target() {
+    CustomAllocBufU u{.n = 1};
+    new (&u.s) CustomAllocBufS{};
+    return u.s.x;  // expected-warning {{[type] unproven active union member 's' on read}}
+}
+
+int bad_custom_placement_new_const_target() {
+    CustomAllocBufU u{.n = 1};
+    new (&u.cs) CustomConstAllocBufS{};
+    return u.cs.x;  // expected-warning {{[type] unproven active union member 'cs' on read}}
+}
+
+int bad_custom_placement_new_const_obj_const_target() {
+    const CustomAllocBufU u{.n = 1};
+    new (&u.cs) CustomConstAllocBufS{};  // expected-warning {{[type] union type confusion: reading inactive member 'cs' (active member is 'n')}}
+    return u.cs.x;                       // expected-warning {{[type] union type confusion: reading inactive member 'cs' (active member is 'n')}}
+}
+
+int bad_custom_placement_new_opaque_void() {
+    CustomAllocBufU u{.n = 1};
+    new (&u.vs) CustomOpaqueVoidNewS{};
+    return u.vs.x;  // expected-warning {{[type] unproven active union member 'vs' on read}}
+}
+
+// Codex P2 regression 63: resolve structured bindings in union path extractors
+int ok_structured_binding_value_read_active() {
+    OuterUnionHolder s{{.a = 1}};
+    auto [u] = s;
+    return u.a;
+}
+
+float bad_structured_binding_value_read_inactive() {
+    OuterUnionHolder s{{.a = 1}};
+    auto [u] = s;
+    return u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int ok_structured_binding_ref_write_read() {
+    OuterUnionHolder s{{.a = 1}};
+    auto& [u] = s;
+    u.a = 2;
+    return u.a;
+}
+
+int bad_structured_binding_ref_mutation_invalidates_source() {
+    OuterUnionHolder s{{.a = 1}};
+    auto& [u] = s;
+    u.b = 2.0f;
+    return s.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_structured_binding_const_ref_const_cast_invalidates_source() {
+    OuterUnionHolder s{{.a = 1}};
+    const auto& [u] = s;
+    const_cast<RawPair&>(u).b = 2.0f;
+    return s.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}

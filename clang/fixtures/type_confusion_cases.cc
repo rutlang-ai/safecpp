@@ -26,6 +26,10 @@ template <class T>
 T&& forward(typename _tc_rm_ref<T>::type& t) noexcept {
     return static_cast<T&&>(t);
 }
+template <class T>
+constexpr const T& as_const(T& t) noexcept {
+    return t;
+}
 }
 
 using size_t = __SIZE_TYPE__;
@@ -6550,4 +6554,195 @@ int ok_struct_real_move_with_custom_copy() {
     src.u.a = 1;
     CustomCopyDefaultMoveOuter dst = std::move(src);
     return dst.u.a;
+}
+
+// Round 52 regression 1: std::as_const is a pure identity reference cast in call-effect handling.
+int ok_as_const_copy_union() {
+    RawPair src{.a = 1};
+    RawPair dst = std::as_const(src);
+    return dst.a;
+}
+
+int ok_as_const_copy_union_ptr(RawPair* p) {
+    p->a = 1;
+    RawPair dst = std::as_const(*p);
+    return dst.a;
+}
+
+int ok_as_const_copy_struct() {
+    struct Outer {
+        RawPair u;
+    };
+    Outer src{};
+    src.u.a = 1;
+    Outer dst = std::as_const(src);
+    return dst.u.a;
+}
+
+int bad_as_const_then_const_cast() {
+    RawPair u{.a = 1};
+    RawPair& mr = const_cast<RawPair&>(std::as_const(u));
+    mr.b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_as_const_stored_then_const_cast() {
+    RawPair u{.a = 1};
+    const RawPair& cr = std::as_const(u);
+    RawPair& mr = const_cast<RawPair&>(cr);
+    mr.b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_as_const_mutable_union_field() {
+    struct MutableHolder {
+        mutable RawPair u;
+    };
+    MutableHolder h{{.a = 1}};
+    const MutableHolder& r = std::as_const(h);
+    r.u.b = 2.0f;
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+float bad_as_const_inactive_member_read() {
+    RawPair u{.a = 1};
+    return std::as_const(u.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+float bad_as_const_member_access_inactive() {
+    RawPair u{.a = 1};
+    return std::as_const(u).b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+namespace fake_as_const_ns {
+const RawPair& as_const(RawPair& u) {
+    u.b = 2.0f;
+    return u;
+}
+}  // namespace fake_as_const_ns
+
+int bad_fake_as_const_non_std() {
+    RawPair u{.a = 1};
+    RawPair dst = fake_as_const_ns::as_const(u);
+    return dst.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+namespace std {
+inline const RawPair& as_const(RawPair& u, int) {
+    u.b = 2.0f;
+    return u;
+}
+}  // namespace std
+
+int bad_fake_std_as_const_two_arg() {
+    RawPair u{.a = 1};
+    (void)std::as_const(u, 0);
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+// Round 52 regression 2: validate union-member sources of __builtin_bit_cast.
+unsigned ok_builtin_bit_cast_active_member() {
+    RawPair u{.a = 1};
+    return __builtin_bit_cast(unsigned, u.a);
+}
+
+int bad_builtin_bit_cast_inactive_member() {
+    RawPair u{.a = 1};
+    return __builtin_bit_cast(int, u.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_builtin_bit_cast_comma() {
+    RawPair u{.a = 1};
+    return __builtin_bit_cast(int, ((void)0, u.b));  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_builtin_bit_cast_cond_glvalue(bool c) {
+    RawPair u{.a = 1};
+    return __builtin_bit_cast(int, c ? u.b : u.b);  // expected-warning 2 {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_builtin_bit_cast_cond_prvalue(bool c) {
+    RawPair u{.a = 1};
+    return __builtin_bit_cast(int, c ? u.a : u.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int ok_builtin_bit_cast_cond_branch_sensitive(bool c) {
+    union SameFloatPair {
+        float a;
+        float b;
+    };
+    SameFloatPair u{.a = 1.0f};
+    return __builtin_bit_cast(int, c ? (u.b = 2.0f, u.b) : u.a);
+}
+
+int bad_builtin_bit_cast_refcast() {
+    RawPair u{.a = 1};
+    return __builtin_bit_cast(int, static_cast<float&>(u.b));  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_builtin_bit_cast_refcast_cond_glvalue(bool c) {
+    RawPair u{.a = 1};
+    return __builtin_bit_cast(int, static_cast<float&>(c ? u.b : u.b));  // expected-warning 2 {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+unsigned ok_builtin_bit_cast_cis() {
+    struct A {
+        int x;
+    };
+    struct B {
+        int x;
+    };
+    union V {
+        A a;
+        B b;
+    };
+    V v{.a = {1}};
+    return __builtin_bit_cast(unsigned, v.b.x);
+}
+
+int bad_builtin_bit_cast_cis_whole_struct() {
+    struct A {
+        int x;
+    };
+    struct B {
+        int x;
+    };
+    union V {
+        A a;
+        B b;
+    };
+    V v{.a = {1}};
+    return __builtin_bit_cast(int, v.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_builtin_bit_cast_as_const_single_diag() {
+    RawPair u{.a = 1};
+    return __builtin_bit_cast(int, std::as_const(u.b));  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_builtin_bit_cast_move_single_diag() {
+    RawPair u{.a = 1};
+    return __builtin_bit_cast(int, std::move(u.b));  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_builtin_bit_cast_comma_as_const_single_diag() {
+    RawPair u{.a = 1};
+    return __builtin_bit_cast(int, ((void)0, std::as_const(u.b)));  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_builtin_bit_cast_ptr_inactive(RawPair* p) {
+    p->a = 1;
+    return __builtin_bit_cast(int, p->b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_builtin_bit_cast_nested_inactive() {
+    struct Wrap {
+        RawPair inner;
+    };
+    union Outer {
+        Wrap w;
+        int n;
+    };
+    Outer o{.w = {{.a = 1}}};
+    return __builtin_bit_cast(int, o.w.inner.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
 }

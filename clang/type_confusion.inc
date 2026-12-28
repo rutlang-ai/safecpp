@@ -915,10 +915,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
             }
             if (const auto* call = dyn_cast<CallExpr>(cur)) {
-                const FunctionDecl* callee = call->getDirectCallee();
-                if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
-                    (callee->getName() == "move" || callee->getName() == "forward") &&
-                    call->getNumArgs() == 1) {
+                if (is_std_ref_passthrough_call(call)) {
                     cur = call->getArg(0);
                     continue;
                 }
@@ -1421,6 +1418,41 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         return dst_pt == src_pt;
     }
 
+    static bool is_std_as_const_call(const CallExpr* call) {
+        const FunctionDecl* callee = call ? call->getDirectCallee() : nullptr;
+        return callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+               callee->getName() == "as_const" && call->getNumArgs() == 1 &&
+               callee->getNumParams() == 1 &&
+               callee->getParamDecl(0)->getType()->isLValueReferenceType() &&
+               callee->getReturnType()->isLValueReferenceType() &&
+               callee->getReturnType().getNonReferenceType().isConstQualified();
+    }
+
+    static bool is_std_ref_passthrough_call(const CallExpr* call) {
+        const FunctionDecl* callee = call ? call->getDirectCallee() : nullptr;
+        if (!callee || !callee->isInStdNamespace() || !callee->getIdentifier() ||
+            call->getNumArgs() != 1) {
+            return false;
+        }
+        const llvm::StringRef nm = callee->getName();
+        return nm == "move" || nm == "forward" || is_std_as_const_call(call);
+    }
+
+    static const Expr* direct_bitcast_glvalue_source(const BuiltinBitCastExpr* bbce) {
+        if (!bbce || bbce->getCastKind() != CK_LValueToRValueBitCast) return nullptr;
+        const Expr* sub = bbce->getSubExpr();
+        while (sub) {
+            sub = sub->IgnoreParens();
+            if (const auto* ewc = dyn_cast<ExprWithCleanups>(sub)) {
+                sub = ewc->getSubExpr();
+                continue;
+            }
+            break;
+        }
+        if (!sub || isa<MaterializeTemporaryExpr>(sub)) return nullptr;
+        return sub;
+    }
+
     static const Expr* unwrap_move_forward_cast(const Expr* e) {
         e = strip_trivial(e);
         for (unsigned d = 0; e && d < 8; ++d) {
@@ -1432,15 +1464,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 e = strip_trivial(ec->getSubExpr());
                 continue;
             }
-            if (const auto* call = dyn_cast<CallExpr>(e)) {
-                const FunctionDecl* callee = call->getDirectCallee();
-                if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
-                    (callee->getName() == "move" || callee->getName() == "forward" ||
-                     callee->getName() == "as_const") &&
-                    call->getNumArgs() == 1) {
-                    e = strip_trivial(call->getArg(0));
-                    continue;
-                }
+            if (const auto* call = dyn_cast<CallExpr>(e); is_std_ref_passthrough_call(call)) {
+                e = strip_trivial(call->getArg(0));
+                continue;
             }
             break;
         }
@@ -1748,7 +1774,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
                     call->getNumArgs() == 1) {
                     const llvm::StringRef nm = callee->getName();
-                    if (nm == "as_const") {
+                    if (is_std_as_const_call(call)) {
                         saw_copy_or_lref = true;
                         copy_src = strip_trivial(call->getArg(0));
                         continue;
@@ -3055,13 +3081,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             uo && (uo->getOpcode() == UO_Deref || uo->getOpcode() == UO_AddrOf)) {
             return expr_contains_glvalue_combinator(uo->getSubExpr(), depth + 1);
         }
-        if (const auto* call = dyn_cast<CallExpr>(e)) {
-            const FunctionDecl* callee = call->getDirectCallee();
-            if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
-                (callee->getName() == "move" || callee->getName() == "forward") &&
-                call->getNumArgs() == 1) {
-                return expr_contains_glvalue_combinator(call->getArg(0), depth + 1);
-            }
+        if (const auto* call = dyn_cast<CallExpr>(e); is_std_ref_passthrough_call(call)) {
+            return expr_contains_glvalue_combinator(call->getArg(0), depth + 1);
         }
         return false;
     }
@@ -3161,15 +3182,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                            depth + 1, verb);
                 return;
             }
-            if (const auto* call = dyn_cast<CallExpr>(e)) {
-                const FunctionDecl* callee = call->getDirectCallee();
-                if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
-                    (callee->getName() == "move" || callee->getName() == "forward") &&
-                    call->getNumArgs() == 1) {
-                    record_glvalue_read_leaves(call->getArg(0), allow_cis, rev_suffix, wrapped,
-                                               depth + 1, verb);
-                    return;
-                }
+            if (const auto* call = dyn_cast<CallExpr>(e); is_std_ref_passthrough_call(call)) {
+                record_glvalue_read_leaves(call->getArg(0), allow_cis, rev_suffix, wrapped,
+                                           depth + 1, verb);
+                return;
             }
             if (wrapped && !expr_contains_glvalue_combinator(e)) {
                 if (const auto* uo = dyn_cast<UnaryOperator>(e);
@@ -3458,6 +3474,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             return true;
         }
 
+        bool VisitBuiltinBitCastExpr(BuiltinBitCastExpr* bbce) {
+            if (const Expr* sub = direct_bitcast_glvalue_source(bbce)) {
+                record_glvalue_read_leaves(sub, /*allow_cis=*/true);
+            }
+            return true;
+        }
+
         bool VisitCallExpr(CallExpr* call) {
             if (!call) return true;
             if (call->getBuiltinCallee() == Builtin::BI__builtin_addressof) return true;
@@ -3689,14 +3712,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         static const Expr* unwrap_std_move_forward(const Expr* e) {
             for (unsigned depth = 0; e && depth < 8; ++depth) {
                 e = strip_trivial(e);
-                if (const auto* call = dyn_cast_or_null<CallExpr>(e)) {
-                    const FunctionDecl* callee = call->getDirectCallee();
-                    if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
-                        (callee->getName() == "move" || callee->getName() == "forward") &&
-                        call->getNumArgs() == 1) {
-                        e = call->getArg(0);
-                        continue;
-                    }
+                if (const auto* call = dyn_cast_or_null<CallExpr>(e);
+                    is_std_ref_passthrough_call(call)) {
+                    e = call->getArg(0);
+                    continue;
                 }
                 break;
             }
@@ -4494,6 +4513,17 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         bool VisitExplicitCastExpr(ExplicitCastExpr* cast) {
             if (diagnose && !suppress_nested) {
                 self.check_explicit_cast(cast, state, fn);
+                if (const Expr* sub =
+                        direct_bitcast_glvalue_source(dyn_cast_or_null<BuiltinBitCastExpr>(cast))) {
+                    if (pre.non_read_union_exprs.count(sub->IgnoreParens()) == 0 &&
+                        pre.dtor_targets.count(sub->IgnoreParens()) == 0 &&
+                        !expr_contains_glvalue_combinator(sub) &&
+                        pre.glvalue_read_leaves.count(strip_trivial(sub)) == 0 &&
+                        !is_std_ref_passthrough_call(dyn_cast<CallExpr>(strip_trivial(sub)))) {
+                        self.check_union_access(sub, state, /*allow_cis=*/true, "read",
+                                                cast->getSourceRange());
+                    }
+                }
             }
             if (cast && !isa<CXXDynamicCastExpr>(cast) && !isa<CXXConstCastExpr>(cast) &&
                 cast_removes_const(cast->getTypeAsWritten(), cast->getSubExpr())) {
@@ -4561,10 +4591,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     const FunctionDecl* callee = call->getDirectCallee();
                     const bool is_pure =
                         call->getBuiltinCallee() == Builtin::BI__builtin_addressof ||
+                        is_std_ref_passthrough_call(call) ||
                         (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
-                         (callee->getName() == "move" || callee->getName() == "forward" ||
-                          callee->getName() == "addressof") &&
-                         call->getNumArgs() == 1);
+                         callee->getName() == "addressof" && call->getNumArgs() == 1);
                     if (is_pure) {
                         return RecursiveASTVisitor<SelfInitScanner>::TraverseStmt(s);
                     }
@@ -4827,6 +4856,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (!sub || pre.non_read_union_exprs.count(sub->IgnoreParens()) != 0) return true;
             if (pre.dtor_targets.count(sub->IgnoreParens()) != 0) return true;
             if (expr_contains_glvalue_combinator(sub)) return true;
+            if (is_std_ref_passthrough_call(dyn_cast<CallExpr>(strip_trivial(sub)))) return true;
             self.check_union_access(sub, state, true, "read", ice->getSourceRange());
             return true;
         }
@@ -5508,9 +5538,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
             }
             const bool is_pure_std_cast =
-                callee && callee->isInStdNamespace() && callee->getIdentifier() &&
-                (callee->getName() == "bit_cast" || callee->getName() == "move" ||
-                 callee->getName() == "forward");
+                (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                 callee->getName() == "bit_cast" && call->getNumArgs() == 1) ||
+                is_std_ref_passthrough_call(call);
             llvm::SmallVector<const Expr*, 4> to_escape;
             llvm::SmallVector<const Expr*, 4> non_recv_escapes;
             bool any_non_const_escape = false;
@@ -5546,7 +5576,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         self.check_union_access(arg, state, is_const, "read",
                                                 arg->getSourceRange());
                     }
-                    if (!is_pure_std_cast && (!is_const || type_exposes_mutable_union(ptype))) {
+                    if (is_std_as_const_call(call)) {
+                        record_const_alias(arg);
+                    } else if (!is_pure_std_cast &&
+                               (!is_const || type_exposes_mutable_union(ptype))) {
                         to_escape.push_back(arg);
                         non_recv_escapes.push_back(arg);
                         any_non_const_escape = true;

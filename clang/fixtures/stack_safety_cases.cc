@@ -243,6 +243,15 @@ unsigned ok_generic_lambda_pointer() {
     return target();
 }
 
+void bad_direct_generic_lambda_rec();
+void bad_direct_generic_lambda_rec() {
+    char frame[4096]{};  // expected-warning {{local variable 'frame' (4096 bytes) in recursive function 'bad_direct_generic_lambda_rec' exceeds recursive stack frame limit (2048 bytes)}}
+    []<class T = void>() {  // expected-warning {{mutually recursive call to 'operator()' participates in an unbounded cycle with 'bad_direct_generic_lambda_rec'}}
+        bad_direct_generic_lambda_rec();  // expected-warning {{mutually recursive call to 'bad_direct_generic_lambda_rec' participates in an unbounded cycle with 'operator()'}}
+    }();
+    (void)frame;
+}
+
 // An inherited constructor's generated forwarding path calls its base target.
 void bad_inherited_ctor_rec();
 struct InheritedCtorRecBase {

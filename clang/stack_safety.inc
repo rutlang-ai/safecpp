@@ -617,9 +617,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         const auto* call = dyn_cast<CallExpr>(call_expr);
         if (!call) return nullptr;
         unsigned arg_idx = param_idx;
-        if (isa<CXXOperatorCallExpr>(call) && isa<CXXMethodDecl>(callee) &&
-            !cast<CXXMethodDecl>(callee)->isStatic()) {
-            arg_idx = param_idx + 1;
+        if (isa<CXXOperatorCallExpr>(call)) {
+            if (const auto* method = dyn_cast<CXXMethodDecl>(callee);
+                method && !method->isStatic() && !method->isExplicitObjectMemberFunction()) {
+                arg_idx = param_idx + 1;
+            }
         }
         return arg_idx < call->getNumArgs() ? call->getArg(arg_idx) : nullptr;
     }
@@ -7508,6 +7510,17 @@ public:
             report(call->getSourceRange(),
                    "dynamic stack allocation via '" + name.str() +
                        "' is prohibited (CWE-121/CWE-770)");
+        }
+        // A direct generic-lambda invocation names the selected call-operator
+        // specialization in its CXXOperatorCallExpr. The LambdaExpr visitor
+        // only sees the dependent primary operator, so index this concrete
+        // specialization here for call-graph and frame analysis.
+        if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(call)) {
+            const auto* method = dyn_cast_or_null<CXXMethodDecl>(op_call->getDirectCallee());
+            if (method && method->getParent()->isLambda() && method->getPrimaryTemplate() &&
+                method->getTemplateSpecializationArgs()) {
+                VisitFunctionDecl(method);
+            }
         }
         return true;
     }

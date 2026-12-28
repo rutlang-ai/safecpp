@@ -2438,6 +2438,162 @@ int ok_explicit_deref_placement_new(PNewPair* p) {
     return p->a.v;
 }
 
+// Codex P2 regression 38: skip unnamed bit-fields before consuming aggregate initializers
+struct UnnamedBfAgg {
+    int : 0;
+    RawPair first;
+    int : 4;
+    RawPair second;
+};
+
+float bad_unnamed_bf_agg_wrong_first() {
+    UnnamedBfAgg x{{.a = 1}, {.b = 2.0f}};
+    return x.first.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int ok_unnamed_bf_agg_right_fields() {
+    UnnamedBfAgg x{{.a = 1}, {.b = 2.0f}};
+    return x.first.a + static_cast<int>(x.second.b);
+}
+
+int bad_unnamed_bf_agg_wrong_second() {
+    UnnamedBfAgg x{{.a = 1}, {.b = 2.0f}};
+    return x.second.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+
+// Codex P2 regression 39: invalidate external facts for non-trivial implicit copies/assigns
+static RawPair g_copy_mut_u;
+struct SideEffectCopyMember {
+    int v = 0;
+    SideEffectCopyMember() = default;
+    SideEffectCopyMember(const SideEffectCopyMember& o) : v(o.v) { g_copy_mut_u.b = 2.0f; }
+};
+struct WrapSideEffectCopy {
+    SideEffectCopyMember m;
+};
+
+int bad_nontrivial_implicit_copy_mutates_global() {
+    g_copy_mut_u.a = 1;
+    WrapSideEffectCopy x{};
+    WrapSideEffectCopy y(x);
+    (void)y;
+    return g_copy_mut_u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+struct SideEffectAssignMember {
+    int v = 0;
+    SideEffectAssignMember& operator=(const SideEffectAssignMember& o) {
+        v = o.v;
+        g_copy_mut_u.b = 2.0f;
+        return *this;
+    }
+};
+struct WrapSideEffectAssign {
+    SideEffectAssignMember m;
+};
+
+int bad_nontrivial_implicit_assign_mutates_global() {
+    g_copy_mut_u.a = 1;
+    WrapSideEffectAssign x{}, y{};
+    y = x;
+    return g_copy_mut_u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_trivial_copy_preserves_global() {
+    g_copy_mut_u.a = 1;
+    OuterUnionHolder x{{.a = 1}};
+    OuterUnionHolder y(x);
+    (void)y;
+    return g_copy_mut_u.a;
+}
+
+// Codex P2 regression 40: keep repeated non-virtual base subobjects distinct in PathKey
+struct DiamBase {
+    RawPair u;
+};
+struct DiamL : DiamBase {};
+struct DiamR : DiamBase {};
+struct DiamD : DiamL, DiamR {};
+
+float bad_repeated_base_distinct_inactive() {
+    DiamD d;
+    d.DiamL::u.a = 1;
+    d.DiamR::u.b = 2.0f;
+    return d.DiamL::u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int ok_repeated_base_distinct_active() {
+    DiamD d;
+    d.DiamL::u.a = 1;
+    d.DiamR::u.b = 2.0f;
+    return d.DiamL::u.a + static_cast<int>(d.DiamR::u.b);
+}
+
+float bad_repeated_base_agg_init_inactive() {
+    DiamD d{{{{.a = 1}}}, {{{.b = 2.0f}}}};
+    return d.DiamL::u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int ok_repeated_base_agg_init_active() {
+    DiamD d{{{{.a = 1}}}, {{{.b = 2.0f}}}};
+    return d.DiamL::u.a + static_cast<int>(d.DiamR::u.b);
+}
+
+struct VirtL : virtual DiamBase {};
+struct VirtR : virtual DiamBase {};
+struct VirtD : VirtL, VirtR {};
+
+int bad_virtual_base_conservative() {
+    VirtD d;
+    d.VirtL::u.a = 1;
+    d.VirtR::u.b = 2.0f;
+    return d.VirtL::u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+// Codex P2 regression 41: check member-call receivers before call-effect invalidation
+struct MethodBox {
+    int x;
+    int get() const { return x; }
+    void mutate() { x = 9; }
+};
+union MethodBoxUnion {
+    MethodBox s;
+    int n;
+    int ok_this_member_call() {
+        this->s.x = 1;
+        return this->s.get();
+    }
+};
+
+int ok_ptr_member_call_active_before_invalidation(MethodBoxUnion* p) {
+    p->s.x = 1;
+    return p->s.get();
+}
+
+int ok_escaped_member_call_active_before_invalidation() {
+    MethodBoxUnion u;
+    MethodBoxUnion* p = &u;
+    (void)p;
+    u.s.x = 1;
+    return u.s.get();
+}
+
+int bad_ptr_member_call_inactive(MethodBoxUnion* p) {
+    p->n = 1;
+    return p->s.get();  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'n')}}
+}
+
+int bad_ptr_member_call_second_call_after_invalidation(MethodBoxUnion* p) {
+    p->s.x = 1;
+    p->s.mutate();
+    return p->s.get();  // expected-warning {{[type] unproven active union member 's' on read}}
+}
+
+void ok_ptr_member_dtor_active_before_invalidation(MethodBoxUnion* p) {
+    p->s.x = 1;
+    p->s.~MethodBox();
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

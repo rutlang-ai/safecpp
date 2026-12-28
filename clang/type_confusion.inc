@@ -44,8 +44,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
     struct PathKey {
         // nullptr represents `this` inside a member function.
         const VarDecl* root = nullptr;
-        // nullptr entry represents a pointer dereference step (`->`).
-        llvm::SmallVector<const FieldDecl*, 4> fields;
+        // nullptr entry represents a pointer dereference step (`->` / `*`).
+        // FieldDecl* represents a field step; CXXRecordDecl* represents a non-virtual base step.
+        llvm::SmallVector<const Decl*, 4> fields;
 
         bool operator<(const PathKey& o) const {
             if (root != o.root) return root < o.root;
@@ -69,16 +70,18 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
 
         bool has_deref() const {
-            for (const FieldDecl* f : fields) {
-                if (f == nullptr) return true;
+            for (const Decl* d : fields) {
+                if (d == nullptr) return true;
             }
             return false;
         }
 
         bool has_ptr_or_ref_field() const {
-            for (const FieldDecl* f : fields) {
-                if (f && (f->getType()->isPointerType() || f->getType()->isReferenceType())) {
-                    return true;
+            for (const Decl* d : fields) {
+                if (const auto* f = dyn_cast_or_null<FieldDecl>(d)) {
+                    if (f->getType()->isPointerType() || f->getType()->isReferenceType()) {
+                        return true;
+                    }
                 }
             }
             return false;
@@ -529,7 +532,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
     // Extracts a PathKey for a variable, `this`, or member path (including `->` derefs).
     static bool extract_path_key(const Expr* expr, PathKey& out) {
         out = PathKey{};
-        llvm::SmallVector<const FieldDecl*, 6> rev;
+        llvm::SmallVector<const Decl*, 6> rev;
         const Expr* cur = expr;
         while (cur) {
             cur = cur->IgnoreParens();
@@ -539,8 +542,21 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             }
             if (const auto* ice = dyn_cast<ImplicitCastExpr>(cur)) {
                 const auto ck = ice->getCastKind();
-                if (ck == CK_NoOp || ck == CK_LValueToRValue || ck == CK_DerivedToBase ||
-                    ck == CK_UncheckedDerivedToBase) {
+                if (ck == CK_NoOp || ck == CK_LValueToRValue) {
+                    cur = ice->getSubExpr();
+                    continue;
+                }
+                if (ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase) {
+                    llvm::SmallVector<const CXXRecordDecl*, 4> path_rds;
+                    for (const CXXBaseSpecifier* bs : ice->path()) {
+                        if (!bs || bs->isVirtual()) return false;
+                        const auto* brd = bs->getType().getCanonicalType()->getAsCXXRecordDecl();
+                        if (!brd) return false;
+                        path_rds.push_back(brd->getCanonicalDecl());
+                    }
+                    for (auto it = path_rds.rbegin(); it != path_rds.rend(); ++it) {
+                        rev.push_back(*it);
+                    }
                     cur = ice->getSubExpr();
                     continue;
                 }
@@ -595,6 +611,21 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         return false;
     }
 
+    static const Expr* strip_derived_to_base(const Expr* expr) {
+        while (expr) {
+            expr = strip_trivial(expr);
+            if (const auto* ice = dyn_cast<ImplicitCastExpr>(expr)) {
+                const auto ck = ice->getCastKind();
+                if (ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase) {
+                    expr = ice->getSubExpr();
+                    continue;
+                }
+            }
+            break;
+        }
+        return expr;
+    }
+
     // Extracts the guard object PathKey from a tag expression like `base->kind`,
     // `base.kind`, `base->get_kind()`, or a local tag alias `k` initialized from `base->kind`.
     static bool extract_tag_object(const Expr* expr, const FlowState& state, PathKey& out) {
@@ -614,12 +645,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             const CXXMethodDecl* md = mcall->getMethodDecl();
             if (!md || mcall->getNumArgs() != 0) return false;
             if (!is_tag_field_or_getter(md, mcall->getType())) return false;
-            return extract_path_key(mcall->getImplicitObjectArgument(), out);
+            return extract_path_key(strip_derived_to_base(mcall->getImplicitObjectArgument()), out);
         }
         if (const auto* me = dyn_cast<MemberExpr>(expr)) {
             const ValueDecl* md = me->getMemberDecl();
             if (!is_tag_field_or_getter(md, me->getType())) return false;
-            return extract_path_key(me->getBase(), out);
+            return extract_path_key(strip_derived_to_base(me->getBase()), out);
         }
         return false;
     }
@@ -628,6 +659,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         const FieldDecl* field = nullptr;
         bool is_deref = false;
         bool is_array_elem = false;
+        const CXXRecordDecl* base_cls = nullptr;
+
+        const Decl* as_key_decl() const {
+            if (is_deref) return nullptr;
+            if (base_cls) return base_cls;
+            return field;
+        }
     };
 
     struct UnionAccessChain {
@@ -649,8 +687,29 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             }
             if (const auto* ice = dyn_cast<ImplicitCastExpr>(cur)) {
                 const auto ck = ice->getCastKind();
-                if (ck == CK_NoOp || ck == CK_LValueToRValue || ck == CK_ArrayToPointerDecay ||
-                    ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase) {
+                if (ck == CK_NoOp || ck == CK_LValueToRValue || ck == CK_ArrayToPointerDecay) {
+                    cur = ice->getSubExpr();
+                    continue;
+                }
+                if (ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase) {
+                    llvm::SmallVector<const CXXRecordDecl*, 4> path_rds;
+                    bool has_virtual = false;
+                    for (const CXXBaseSpecifier* bs : ice->path()) {
+                        if (!bs || bs->isVirtual()) {
+                            has_virtual = true;
+                            break;
+                        }
+                        const auto* brd = bs->getType().getCanonicalType()->getAsCXXRecordDecl();
+                        if (!brd) {
+                            has_virtual = true;
+                            break;
+                        }
+                        path_rds.push_back(brd->getCanonicalDecl());
+                    }
+                    if (has_virtual) break;
+                    for (auto it = path_rds.rbegin(); it != path_rds.rend(); ++it) {
+                        rev.push_back({nullptr, false, false, *it});
+                    }
                     cur = ice->getSubExpr();
                     continue;
                 }
@@ -965,13 +1024,17 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 for (const CXXBaseSpecifier& base : cxx->bases()) {
                     if (idx >= ile->getNumInits()) break;
                     const Expr* base_init = ile->getInit(idx++);
+                    if (base.isVirtual()) continue;
                     const RecordDecl* brd = base.getType().getCanonicalType()->getAsRecordDecl();
                     if (!brd || !record_contains_union(brd)) continue;
-                    seed_union_from_init(state, prefix, base.getType(), base_init, false, false,
-                                         depth + 1);
+                    PathKey base_prefix = prefix;
+                    base_prefix.fields.push_back(brd->getCanonicalDecl());
+                    seed_union_from_init(state, base_prefix, base.getType(), base_init, false,
+                                         false, depth + 1);
                 }
             }
             for (const FieldDecl* fd : rd->fields()) {
+                if (fd->isBitField() && !fd->getDeclName()) continue;
                 if (idx >= ile->getNumInits()) break;
                 const Expr* field_init = ile->getInit(idx++);
                 const RecordDecl* frd = fd->getType().getCanonicalType()->getAsRecordDecl();
@@ -1144,9 +1207,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 return;
             }
             for (const CXXBaseSpecifier& base : cxx->bases()) {
+                if (base.isVirtual()) continue;
                 const auto* brd = base.getType().getCanonicalType()->getAsRecordDecl();
                 if (!brd || !record_contains_union(brd)) continue;
-                seed_default_nested_unions(state, prefix, brd, value_init, depth + 1);
+                PathKey base_prefix = prefix;
+                base_prefix.fields.push_back(brd->getCanonicalDecl());
+                seed_default_nested_unions(state, base_prefix, brd, value_init, depth + 1);
             }
         }
         for (const FieldDecl* fd : rd->fields()) {
@@ -1238,9 +1304,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
         if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
             for (const CXXBaseSpecifier& base : cxx->bases()) {
+                if (base.isVirtual()) continue;
                 const auto* brd = base.getType().getCanonicalType()->getAsRecordDecl();
                 if (!brd || !record_contains_union(brd)) continue;
-                set_nested_unions_unknown(state, prefix, brd, depth + 1, fill);
+                PathKey base_prefix = prefix;
+                base_prefix.fields.push_back(brd->getCanonicalDecl());
+                set_nested_unions_unknown(state, base_prefix, brd, depth + 1, fill);
             }
         }
         for (const FieldDecl* fd : rd->fields()) {
@@ -1319,10 +1388,14 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 return;
             }
             for (const CXXBaseSpecifier& base : cxx->bases()) {
+                if (base.isVirtual()) continue;
                 const auto* brd = base.getType().getCanonicalType()->getAsRecordDecl();
                 if (!brd || !record_contains_union(brd)) continue;
-                copy_nested_unions(state, dst_prefix, src_prefix, brd, is_move, is_assign,
-                                   depth + 1);
+                PathKey dbase = dst_prefix;
+                dbase.fields.push_back(brd->getCanonicalDecl());
+                PathKey sbase = src_prefix;
+                sbase.fields.push_back(brd->getCanonicalDecl());
+                copy_nested_unions(state, dbase, sbase, brd, is_move, is_assign, depth + 1);
             }
         }
         for (const FieldDecl* fd : rd->fields()) {
@@ -1359,15 +1432,15 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         key_valid = false;
                         break;
                     }
-                    union_key.fields.push_back(chain.steps[j].is_deref ? nullptr
-                                                                       : chain.steps[j].field);
+                    union_key.fields.push_back(chain.steps[j].as_key_decl());
                 }
             }
 
             llvm::SmallVector<const FieldDecl*, 4> subpath;
             bool subpath_ok = true;
             for (size_t j = i + 1; j < chain.steps.size(); ++j) {
-                if (chain.steps[j].is_deref || chain.steps[j].is_array_elem) {
+                if (chain.steps[j].is_deref || chain.steps[j].is_array_elem ||
+                    chain.steps[j].base_cls != nullptr) {
                     subpath_ok = false;
                     break;
                 }
@@ -1533,7 +1606,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         key_valid = false;
                         break;
                     }
-                    ukey.fields.push_back(chain.steps[j].is_deref ? nullptr : chain.steps[j].field);
+                    ukey.fields.push_back(chain.steps[j].as_key_decl());
                 }
             }
             if (!key_valid) {
@@ -2232,8 +2305,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                 ok = false;
                                 break;
                             }
-                            ukey.fields.push_back(chain.steps[j].is_deref ? nullptr
-                                                                          : chain.steps[j].field);
+                            ukey.fields.push_back(chain.steps[j].as_key_decl());
                         }
                         if (ok) state.invalidate_union_prefix(ukey);
                         break;
@@ -2426,8 +2498,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                 key_ok = false;
                                 break;
                             }
-                            ukey.fields.push_back(chain.steps[j].is_deref ? nullptr
-                                                                          : chain.steps[j].field);
+                            ukey.fields.push_back(chain.steps[j].as_key_decl());
                         }
                         if (!key_ok) break;
                         const UnionState pre_st = state.lookup_union(ukey, ukey.is_local_object());
@@ -2532,9 +2603,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                             key_ok = false;
                             break;
                         }
-                        ukey.fields.push_back(lhs_chain.steps[j].is_deref
-                                                  ? nullptr
-                                                  : lhs_chain.steps[j].field);
+                        ukey.fields.push_back(lhs_chain.steps[j].as_key_decl());
                     }
                     if (!key_ok) break;
                     pre_union_states.push_back(
@@ -2582,7 +2651,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                     ok = false;
                                     break;
                                 }
-                                mkey.fields.push_back(st.is_deref ? nullptr : st.field);
+                                mkey.fields.push_back(st.as_key_decl());
                             }
                             if (ok) {
                                 seed_union_from_init(state, mkey, mf->getType(), rhs,
@@ -2612,8 +2681,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (!ctor) return true;
             const CXXConstructorDecl* cd = ctor->getConstructor();
             if (!cd) return true;
-            const bool is_implicit_copy_or_move =
-                cd->isCopyOrMoveConstructor() && !cd->isUserProvided();
+            const bool is_trivial_copy_or_move = cd->isCopyOrMoveConstructor() && cd->isTrivial();
             bool any_non_const_escape = false;
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                 const Expr* arg = ctor->getArg(i);
@@ -2630,7 +2698,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                                     arg->getSourceRange());
                         }
                     }
-                    if (!is_const && !is_implicit_copy_or_move) {
+                    if (!is_const && !is_trivial_copy_or_move) {
                         invalidate_escaped_expr(arg);
                         any_non_const_escape = true;
                     }
@@ -2639,7 +2707,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     any_non_const_escape = true;
                 }
             }
-            if (any_non_const_escape || !is_implicit_copy_or_move) {
+            if (any_non_const_escape || !is_trivial_copy_or_move) {
                 state.invalidate_all_deref_unions();
                 state.invalidate_all_deref_guards();
             }
@@ -2676,8 +2744,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                 key_ok = false;
                                 break;
                             }
-                            ukey.fields.push_back(chain.steps[j].is_deref ? nullptr
-                                                                          : chain.steps[j].field);
+                            ukey.fields.push_back(chain.steps[j].as_key_decl());
                         }
                         if (!key_ok) break;
                         const UnionState pre_st = state.lookup_union(ukey, ukey.is_local_object());
@@ -2745,7 +2812,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         ok = false;
                         break;
                     }
-                    ukey.fields.push_back(chain.steps[j].is_deref ? nullptr : chain.steps[j].field);
+                    ukey.fields.push_back(chain.steps[j].as_key_decl());
                 }
                 if (ok) state.set_union(ukey, UnionState::uninitialized());
             }
@@ -2757,9 +2824,6 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             const CXXMethodDecl* md = mc->getMethodDecl();
             const Expr* obj = mc->getImplicitObjectArgument();
             if (md && isa<CXXDestructorDecl>(md) && obj) {
-                if (diagnose && !suppress_nested) {
-                    self.check_union_access(obj, state, false, "destroy", mc->getSourceRange());
-                }
                 const UnionAccessChain chain = extract_union_chain(obj);
                 bool handled = false;
                 if (chain_has_union_member(chain) && chain.has_root &&
@@ -2772,8 +2836,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                             ok = false;
                             break;
                         }
-                        ukey.fields.push_back(chain.steps[j].is_deref ? nullptr
-                                                                      : chain.steps[j].field);
+                        ukey.fields.push_back(chain.steps[j].as_key_decl());
                     }
                     if (ok) {
                         reset_strict_nested_unions(state, ukey, UnionState::uninitialized());
@@ -2809,32 +2872,36 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
                 return true;
             }
-            // Calling a member function on a union member requires it to be active.
-            if (diagnose && !suppress_nested && obj) {
-                self.check_union_access(obj, state, false, "read", mc->getSourceRange());
-            }
-            if (md && !md->isConst() && obj) {
-                PathKey obj_key;
-                if (extract_path_key(obj, obj_key)) {
-                    if (obj_key.root != nullptr && !obj_key.has_deref()) {
-                        state.escaped_roots.insert(obj_key.root);
-                    }
-                    state.invalidate_union_prefix(obj_key);
-                    state.invalidate_guards_prefix(obj_key);
-                }
-                state.invalidate_all_deref_unions();
-                state.invalidate_all_deref_guards();
-            }
+            // Receiver check and call-effect invalidation already ran in VisitCallExpr
+            // (which RecursiveASTVisitor executes before VisitCXXMemberCallExpr).
             return true;
         }
 
         bool VisitCallExpr(CallExpr* call) {
             if (!call) return true;
+            const CXXMemberCallExpr* non_dtor_mc = nullptr;
+            if (const auto* mc = dyn_cast<CXXMemberCallExpr>(call)) {
+                const CXXMethodDecl* md = mc->getMethodDecl();
+                const Expr* obj = mc->getImplicitObjectArgument();
+                if (diagnose && !suppress_nested && obj) {
+                    self.check_union_access(
+                        obj, state, /*allow_cis=*/false,
+                        (md && isa<CXXDestructorDecl>(md)) ? "destroy" : "read",
+                        mc->getSourceRange());
+                }
+                if (md && isa<CXXDestructorDecl>(md)) {
+                    return true;
+                }
+                non_dtor_mc = mc;
+            }
             if (const auto* oce = dyn_cast<CXXOperatorCallExpr>(call)) {
                 if (oce->getOperator() == OO_Equal && oce->getNumArgs() == 2) {
                     const auto* md = dyn_cast_or_null<CXXMethodDecl>(call->getDirectCallee());
                     const bool is_implicit_copy_or_move_assign =
                         !md || (!md->isUserProvided() &&
+                                (md->isCopyAssignmentOperator() || md->isMoveAssignmentOperator()));
+                    const bool is_trivial_copy_or_move_assign =
+                        !md || (md->isTrivial() &&
                                 (md->isCopyAssignmentOperator() || md->isMoveAssignmentOperator()));
                     if (is_implicit_copy_or_move_assign) {
                         if (diagnose && !suppress_nested) {
@@ -2843,6 +2910,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                 is_const_ref_param(md->getParamDecl(0)->getType());
                             self.check_union_access(oce->getArg(1), state, is_const_read, "read",
                                                     oce->getArg(1)->getSourceRange());
+                        }
+                        if (!is_trivial_copy_or_move_assign) {
+                            state.invalidate_all_deref_unions();
+                            state.invalidate_all_deref_guards();
                         }
                         handle_assignment(oce->getArg(0), oce->getArg(1), oce->getSourceRange(),
                                           md && md->isMoveAssignmentOperator());
@@ -2923,6 +2994,21 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 } else if (!callee && !proto && arg->isLValue() &&
                            !arg->getType().isConstQualified()) {
                     invalidate_escaped_expr(arg);
+                    any_non_const_escape = true;
+                }
+            }
+            if (non_dtor_mc) {
+                const CXXMethodDecl* md = non_dtor_mc->getMethodDecl();
+                const Expr* obj = non_dtor_mc->getImplicitObjectArgument();
+                if (md && !md->isConst() && obj) {
+                    PathKey obj_key;
+                    if (extract_path_key(obj, obj_key)) {
+                        if (obj_key.root != nullptr && !obj_key.has_deref()) {
+                            state.escaped_roots.insert(obj_key.root);
+                        }
+                        state.invalidate_union_prefix(obj_key);
+                        state.invalidate_guards_prefix(obj_key);
+                    }
                     any_non_const_escape = true;
                 }
             }

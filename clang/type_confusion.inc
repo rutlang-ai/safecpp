@@ -40,6 +40,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
     std::set<std::pair<unsigned, std::string>> reported;
     llvm::DenseSet<const FunctionDecl*> analyzed_fns;
     const CXXMethodDecl* current_method = nullptr;
+    bool skip_this_root = false;
 
     struct PathKey {
         // nullptr represents `this` inside a member function.
@@ -1872,6 +1873,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             check_unresolved_ptrmem_access(expr, state, verb, diag_range);
             return;
         }
+        if (skip_this_root && chain.is_this_root) return;
 
         for (size_t i = 0; i < chain.steps.size(); ++i) {
             const AccessStep& st = chain.steps[i];
@@ -2042,6 +2044,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         if (ok_out) *ok_out = false;
         const UnionAccessChain chain = extract_union_chain(lhs);
         if (!chain_has_union_member(chain)) return false;
+        if (skip_this_root && chain.is_this_root) return true;
 
         auto lookup_pre_state = [&](size_t step_idx, const PathKey& ukey) -> UnionState {
             if (pre_write_states) {
@@ -2357,6 +2360,27 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         return offset.isZero();
     }
 
+    bool is_pointer_interconvertible_base(const CXXRecordDecl* base,
+                                          const CXXRecordDecl* derived) const {
+        if (!base || !derived || !base->hasDefinition() || !derived->hasDefinition()) {
+            return false;
+        }
+        if (!base->isStandardLayout() || !derived->isStandardLayout()) return false;
+        return base_offset_is_zero(derived, base);
+    }
+
+    static bool expr_may_have_call(const Stmt* s) {
+        if (!s) return false;
+        if (isa<CallExpr>(s) || isa<CXXConstructExpr>(s) || isa<CXXNewExpr>(s) ||
+            isa<CXXDeleteExpr>(s) || isa<CXXThrowExpr>(s)) {
+            return true;
+        }
+        for (const Stmt* child : s->children()) {
+            if (expr_may_have_call(child)) return true;
+        }
+        return false;
+    }
+
     static bool is_explicit_void_roundtrip(const Expr* src_expr,
                                            QualType dst_canon,
                                            const ExplicitCastExpr* outer_cast,
@@ -2493,6 +2517,19 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                    "type confusion: unsafe downcast from '" + from_cxx->getNameAsString() +
                        suffix + "' to '" + to_cxx->getNameAsString() + suffix + "' via " +
                        cast_spelling + " without verified type-tag guard");
+            return;
+        }
+
+        const bool is_upcast = from_cxx && to_cxx && from_cxx->hasDefinition() &&
+                               to_cxx->hasDefinition() && from_cxx->isDerivedFrom(to_cxx);
+        if (is_upcast) {
+            if (is_reinterpret && !is_pointer_interconvertible_base(to_cxx, from_cxx)) {
+                report(range,
+                       "type confusion: " + std::string(cast_spelling) + " upcast from '" +
+                           from_cxx->getNameAsString() + "' to '" + to_cxx->getNameAsString() +
+                           "' is not pointer-interconvertible (or skips base-subobject offset "
+                           "adjustment)");
+            }
             return;
         }
 
@@ -2810,9 +2847,44 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         llvm::DenseSet<const Expr*> placement_new_addrs;
         llvm::DenseSet<const Expr*> dtor_targets;
         llvm::DenseSet<const Expr*> non_read_union_exprs;
+        llvm::DenseSet<const Expr*> own_ctor_default_inits;
+        llvm::DenseSet<const Expr*> visited_default_exprs;
         llvm::DenseMap<const Expr*, GlvalueReadInfo> glvalue_read_leaves;
+        unsigned default_expr_depth = 0;
 
         explicit PreScan(ASTContext& ctx) : ctx(ctx) {}
+
+        bool TraverseInitListExpr(InitListExpr* ile) {
+            if (!ile) return true;
+            if (InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm()) {
+                if (!WalkUpFromInitListExpr(sem)) return false;
+                for (Stmt* child : sem->children()) {
+                    if (!TraverseStmt(child)) return false;
+                }
+                return true;
+            }
+            return RecursiveASTVisitor<PreScan>::TraverseInitListExpr(ile);
+        }
+
+        bool TraverseCXXDefaultInitExpr(CXXDefaultInitExpr* e) {
+            if (!e || default_expr_depth >= 8) return true;
+            Expr* inner = e->getExpr();
+            if (!inner || !visited_default_exprs.insert(inner).second) return true;
+            ++default_expr_depth;
+            const bool ok = TraverseStmt(inner);
+            --default_expr_depth;
+            return ok;
+        }
+
+        bool TraverseCXXDefaultArgExpr(CXXDefaultArgExpr* e) {
+            if (!e || default_expr_depth >= 8) return true;
+            Expr* inner = e->getExpr();
+            if (!inner || !visited_default_exprs.insert(inner).second) return true;
+            ++default_expr_depth;
+            const bool ok = TraverseStmt(inner);
+            --default_expr_depth;
+            return ok;
+        }
 
         void record_glvalue_leaf(const Expr* e,
                                  bool allow_cis,
@@ -3371,6 +3443,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         const PreScan& pre;
         const Stmt* root_stmt;
         bool suppress_nested = false;
+        unsigned default_expr_depth = 0;
 
         bool skip_cfg_child(Stmt* s) const {
             return !suppress_nested && s && s != root_stmt && cfg_stmts.count(s) != 0;
@@ -3717,6 +3790,24 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     check_glvalue_read_leaf(s);
                     return true;
                 }
+                if (auto* ce = dyn_cast<CallExpr>(s)) {
+                    bool has_default_arg = false;
+                    for (const Expr* arg : ce->arguments()) {
+                        if (arg && isa<CXXDefaultArgExpr>(arg)) {
+                            has_default_arg = true;
+                            break;
+                        }
+                    }
+                    if (has_default_arg) {
+                        if (ce->getCallee() && !TraverseStmt(ce->getCallee())) return false;
+                        for (Expr* arg : ce->arguments()) {
+                            if (arg && !TraverseStmt(arg)) return false;
+                        }
+                        VisitCallExpr(ce);
+                        check_glvalue_read_leaf(s);
+                        return true;
+                    }
+                }
             }
             const bool ok = RecursiveASTVisitor<StmtFlow>::TraverseStmt(s);
             check_glvalue_read_leaf(s);
@@ -3724,6 +3815,96 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
 
         bool TraverseConceptDecl(ConceptDecl*) { return true; }
+        bool TraverseInitListExpr(InitListExpr* ile) {
+            if (!ile) return true;
+            if (InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm()) {
+                if (cfg_stmts.empty()) {
+                    for (Stmt* child : sem->children()) {
+                        if (!TraverseStmt(child)) return false;
+                    }
+                    return WalkUpFromInitListExpr(sem);
+                }
+                if (!WalkUpFromInitListExpr(sem)) return false;
+                for (Stmt* child : sem->children()) {
+                    if (!TraverseStmt(child)) return false;
+                }
+                return true;
+            }
+            return RecursiveASTVisitor<StmtFlow>::TraverseInitListExpr(ile);
+        }
+
+        bool TraverseCXXDefaultInitExpr(CXXDefaultInitExpr* e) {
+            if (!e || default_expr_depth >= 8) return true;
+            Expr* inner = e->getExpr();
+            if (!inner) return true;
+            const llvm::DenseSet<const Stmt*> empty_cfg;
+            const bool is_own = pre.own_ctor_default_inits.count(e) != 0;
+            if (is_own) {
+                StmtFlow inner_flow(self, fn, state, diagnose, empty_cfg, pre, inner);
+                inner_flow.suppress_nested = suppress_nested;
+                inner_flow.default_expr_depth = default_expr_depth + 1;
+                return inner_flow.TraverseStmt(inner);
+            }
+            // Aggregate default member initializer: `this` refers to the aggregate,
+            // not the enclosing method's `this`, so mask `root == nullptr` facts while
+            // still propagating mutations/reads on globals and other reachable objects.
+            std::map<PathKey, UnionState> saved_unions;
+            std::map<PathKey, std::set<const CXXRecordDecl*>> saved_derived;
+            std::map<PathKey, std::set<const EnumConstantDecl*>> saved_tags;
+            std::map<PathKey, std::set<std::string>> saved_guards;
+            auto extract_this_entries = [](auto& m, auto& out) {
+                for (auto it = m.begin(); it != m.end();) {
+                    if (it->first.root == nullptr) {
+                        out.insert(*it);
+                        it = m.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            };
+            auto erase_this_entries = [](auto& m) {
+                for (auto it = m.begin(); it != m.end();) {
+                    if (it->first.root == nullptr) {
+                        it = m.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            };
+            extract_this_entries(state.unions, saved_unions);
+            extract_this_entries(state.proven_derived, saved_derived);
+            extract_this_entries(state.proven_tags, saved_tags);
+            extract_this_entries(state.proven_guard_names, saved_guards);
+            const bool prev_skip_this = self.skip_this_root;
+            self.skip_this_root = true;
+            StmtFlow inner_flow(self, fn, state, diagnose, empty_cfg, pre, inner);
+            inner_flow.suppress_nested = suppress_nested;
+            inner_flow.default_expr_depth = default_expr_depth + 1;
+            const bool ok = inner_flow.TraverseStmt(inner);
+            self.skip_this_root = prev_skip_this;
+            erase_this_entries(state.unions);
+            erase_this_entries(state.proven_derived);
+            erase_this_entries(state.proven_tags);
+            erase_this_entries(state.proven_guard_names);
+            if (!expr_may_have_call(inner)) {
+                state.unions.insert(saved_unions.begin(), saved_unions.end());
+                state.proven_derived.insert(saved_derived.begin(), saved_derived.end());
+                state.proven_tags.insert(saved_tags.begin(), saved_tags.end());
+                state.proven_guard_names.insert(saved_guards.begin(), saved_guards.end());
+            }
+            return ok;
+        }
+
+        bool TraverseCXXDefaultArgExpr(CXXDefaultArgExpr* e) {
+            if (!e || default_expr_depth >= 8) return true;
+            Expr* inner = e->getExpr();
+            if (!inner) return true;
+            const llvm::DenseSet<const Stmt*> empty_cfg;
+            StmtFlow inner_flow(self, fn, state, diagnose, empty_cfg, pre, inner);
+            inner_flow.suppress_nested = suppress_nested;
+            inner_flow.default_expr_depth = default_expr_depth + 1;
+            return inner_flow.TraverseStmt(inner);
+        }
         bool TraverseLambdaExpr(LambdaExpr* le) {
             if (!le) return true;
             // Capturing a union or guarded pointer by non-const reference (or by const
@@ -5088,6 +5269,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 const Expr* target = ci->getInit();
                 for (unsigned d = 0; target && d < 8; ++d) {
                     if (const auto* die = dyn_cast<CXXDefaultInitExpr>(target)) {
+                        pre.own_ctor_default_inits.insert(die);
                         target = die->getExpr();
                         continue;
                     }

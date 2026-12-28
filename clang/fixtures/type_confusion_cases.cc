@@ -5987,3 +5987,139 @@ int bad_uninit_cis_ptr_deref() {
     CisPtrU v;
     return *v.b.p;  // expected-warning 2 {{[type] read from uninitialized union member 'b'}}
 }
+
+// 92. Round 49: CXXDefaultInitExpr / CXXDefaultArgExpr effects and pointer-interconvertible upcasts
+static RawPair g_def_u;
+
+struct DefMutAgg {
+    int x = (g_def_u.b = 2.0f, 0);
+};
+
+struct DefReadAgg {
+    float x = g_def_u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+};
+
+struct DefParenAgg {
+    int first;
+    int x = (g_def_u.b = 2.0f, 0);
+};
+
+struct DefCombReadAgg {
+    bool c;
+    float x = c ? g_def_u.b : g_def_u.b;  // expected-warning 2 {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+};
+
+int bad_agg_default_init_mutates_global() {
+    g_def_u.a = 1;
+    DefMutAgg s{};
+    (void)s;
+    return g_def_u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+
+float bad_agg_default_init_reads_inactive_global() {
+    g_def_u.a = 1;
+    DefReadAgg s{};
+    return s.x;
+}
+
+#if __cplusplus >= 202002L
+int bad_agg_paren_default_init_mutates_global() {
+    g_def_u.a = 1;
+    DefParenAgg s(1);
+    (void)s;
+    return g_def_u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+#endif
+
+float bad_agg_default_init_comb_reads_inactive_global(bool c) {
+    g_def_u.a = 1;
+    DefCombReadAgg s{c};
+    return s.x;
+}
+
+struct OuterPreservesThisWithInnerAgg {
+    RawPair u;
+    int m() {
+        struct Inner {
+            RawPair iu{.a = 1};
+            int x = iu.a;
+        };
+        u.a = 7;
+        Inner in{};
+        (void)in;
+        return u.a;
+    }
+};
+
+void take_def_mut_arg(int x = (g_def_u.b = 2.0f, 0));
+void take_def_read_arg(float x = g_def_u.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+void take_def_seq_arg(int x = (g_def_u.b = 2.0f, g_def_u.a));  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+
+int bad_default_arg_mutates_global() {
+    g_def_u.a = 1;
+    take_def_mut_arg();
+    return g_def_u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+void bad_default_arg_reads_inactive_global() {
+    g_def_u.a = 1;
+    take_def_read_arg();
+}
+
+void bad_default_arg_mut_then_reads_old_member() {
+    g_def_u.a = 1;
+    take_def_seq_arg();
+}
+
+struct PiBase {
+    int x;
+};
+struct PiDerived : PiBase {};
+struct PiGrand : PiDerived {};
+struct PiNonStd : PiBase {
+    int y;
+};
+struct PiB1 {
+    int a;
+};
+struct PiB2 {
+    int b;
+};
+struct PiMI : PiB1, PiB2 {};
+struct PiVirt : virtual PiBase {};
+struct PiPolyBase {
+    virtual ~PiPolyBase() = default;
+};
+struct PiPolyDerived : PiPolyBase {};
+
+PiBase* ok_reinterpret_pi_upcast_ptr(PiDerived* d) {
+    return reinterpret_cast<PiBase*>(d);
+}
+
+const PiBase* ok_reinterpret_pi_upcast_const_ptr(const PiDerived* d) {
+    return reinterpret_cast<const PiBase*>(d);
+}
+
+PiBase& ok_reinterpret_pi_upcast_ref(PiDerived& d) {
+    return reinterpret_cast<PiBase&>(d);
+}
+
+PiBase* ok_reinterpret_pi_upcast_indirect(PiGrand* g) {
+    return reinterpret_cast<PiBase*>(g);
+}
+
+PiBase* bad_reinterpret_non_std_layout_upcast(PiNonStd* d) {
+    return reinterpret_cast<PiBase*>(d);  // expected-warning {{[type] type confusion: reinterpret_cast upcast from 'PiNonStd' to 'PiBase' is not pointer-interconvertible (or skips base-subobject offset adjustment)}}
+}
+
+PiB2* bad_reinterpret_nonzero_offset_upcast(PiMI* d) {
+    return reinterpret_cast<PiB2*>(d);  // expected-warning {{[type] type confusion: reinterpret_cast upcast from 'PiMI' to 'PiB2' is not pointer-interconvertible (or skips base-subobject offset adjustment)}}
+}
+
+PiBase* bad_reinterpret_virtual_base_upcast(PiVirt* d) {
+    return reinterpret_cast<PiBase*>(d);  // expected-warning {{[type] type confusion: reinterpret_cast upcast from 'PiVirt' to 'PiBase' is not pointer-interconvertible (or skips base-subobject offset adjustment)}}
+}
+
+PiPolyBase* bad_reinterpret_poly_upcast(PiPolyDerived* d) {
+    return reinterpret_cast<PiPolyBase*>(d);  // expected-warning {{[type] type confusion: reinterpret_cast upcast from 'PiPolyDerived' to 'PiPolyBase' is not pointer-interconvertible (or skips base-subobject offset adjustment)}}
+}

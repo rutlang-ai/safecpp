@@ -3581,3 +3581,81 @@ int bad_std_move_bound_to_rref_escapes() {
     r.b = 2.0f;
     return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
+
+// Codex P2 regression 58: resolve const-reference/pointer aliases on const-removing casts
+int bad_const_cast_through_const_ref_alias() {
+    RawPair u{.a = 1};
+    const RawPair& q = u;
+    RawPair& r = const_cast<RawPair&>(q);
+    r.b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_const_cast_through_chained_const_ref_alias() {
+    RawPair u{.a = 1};
+    const RawPair& q1 = u;
+    const RawPair& q2 = q1;
+    RawPair& r = const_cast<RawPair&>(q2);
+    r.b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_const_cast_through_const_ref_member() {
+    OuterUnionHolder h{.u = {.a = 1}};
+    const OuterUnionHolder& q = h;
+    RawPair& r = const_cast<RawPair&>(q.u);
+    r.b = 2.0f;
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_const_cast_through_const_ptr_alias() {
+    RawPair u{.a = 1};
+    const RawPair* p = &u;
+    RawPair* mp = const_cast<RawPair*>(p);
+    mp->b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_const_cast_through_reassigned_const_ptr_alias() {
+    RawPair u{.a = 1};
+    const RawPair* p = nullptr;
+    p = &u;
+    RawPair* mp = const_cast<RawPair*>(p);
+    mp->b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_cstyle_const_removal_through_const_ref_alias() {
+    RawPair u{.a = 1};
+    const RawPair& q = u;
+    RawPair& r = (RawPair&)q;
+    r.b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_const_ref_alias_without_const_cast() {
+    RawPair u{.a = 1};
+    const RawPair& q = u;
+    (void)q;
+    return u.a;
+}
+
+// Codex P2 regression 59: preserve external facts across trivial default construction
+struct EmptyTrivialCtor {};
+struct NonTrivialDefaultCtor {
+    NonTrivialDefaultCtor();
+};
+
+int ok_trivial_default_ctor_preserves_ptr_union(RawPair* p) {
+    p->a = 1;
+    EmptyTrivialCtor e;
+    (void)e;
+    return p->a;
+}
+
+int bad_nontrivial_default_ctor_invalidates_ptr_union(RawPair* p) {
+    p->a = 1;
+    NonTrivialDefaultCtor e;
+    (void)e;
+    return p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}

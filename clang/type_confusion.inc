@@ -128,6 +128,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         // MAY-set (unioned across CFG joins): local/param VarDecls whose address or
         // non-const reference has escaped and may be mutated through another alias.
         std::set<const VarDecl*> escaped_roots;
+        // MAY-set (unioned across CFG joins): local/param VarDecls that have a const
+        // reference or pointer alias (promoted into escaped_roots on const-removing casts).
+        std::set<const VarDecl*> const_aliased_roots;
 
         UnionState lookup_union(const PathKey& key, bool is_known_local) const {
             auto it = unions.find(key);
@@ -2177,6 +2180,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         const size_t old_esc_sz = dst.escaped_roots.size();
         dst.escaped_roots.insert(src.escaped_roots.begin(), src.escaped_roots.end());
         if (dst.escaped_roots.size() != old_esc_sz) changed = true;
+        const size_t old_const_sz = dst.const_aliased_roots.size();
+        dst.const_aliased_roots.insert(src.const_aliased_roots.begin(),
+                                       src.const_aliased_roots.end());
+        if (dst.const_aliased_roots.size() != old_const_sz) changed = true;
         return changed;
     }
 
@@ -2470,16 +2477,70 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             return true;
         }
 
+        void record_const_alias(const Expr* e) {
+            if (!e) return;
+            e = unwrap_std_move_forward(e);
+            PathKey key;
+            if (extract_path_key(e, key) && key.root != nullptr) {
+                state.const_aliased_roots.insert(key.root);
+            }
+            const UnionAccessChain chain = extract_union_chain(e);
+            if (chain.has_root && !chain.is_this_root && chain.root != nullptr) {
+                state.const_aliased_roots.insert(chain.root);
+            }
+        }
+
+        static bool cast_removes_const(QualType dst_ty, const Expr* sub) {
+            if (!sub) return false;
+            const QualType src_ty = sub->getType();
+            if (dst_ty->isReferenceType()) {
+                return src_ty.isConstQualified() && !dst_ty.getNonReferenceType().isConstQualified();
+            }
+            if (dst_ty->isPointerType() && src_ty->isPointerType()) {
+                return src_ty->getPointeeType().isConstQualified() &&
+                       !dst_ty->getPointeeType().isConstQualified();
+            }
+            return false;
+        }
+
+        void invalidate_const_removal(const Expr* sub) {
+            invalidate_escaped_expr(sub);
+            PathKey key;
+            const bool direct_non_alias =
+                extract_path_key(unwrap_std_move_forward(sub), key) && key.root != nullptr &&
+                key.fields.empty() && !key.root->getType()->isReferenceType() &&
+                !key.root->getType()->isPointerType();
+            if (!direct_non_alias) {
+                for (const VarDecl* vd : state.const_aliased_roots) {
+                    state.escaped_roots.insert(vd);
+                    PathKey k;
+                    k.root = vd;
+                    state.invalidate_union_prefix(k);
+                    state.invalidate_guards_prefix(k);
+                }
+                state.invalidate_all_deref_unions();
+                state.invalidate_all_deref_guards();
+            }
+        }
+
         bool VisitExplicitCastExpr(ExplicitCastExpr* cast) {
             if (diagnose && !suppress_nested) {
                 self.check_explicit_cast(cast, state, fn);
+            }
+            if (const auto* csc = dyn_cast_or_null<CStyleCastExpr>(cast);
+                csc && cast_removes_const(csc->getTypeAsWritten(), csc->getSubExpr())) {
+                invalidate_const_removal(csc->getSubExpr());
             }
             return true;
         }
 
         bool VisitCXXConstCastExpr(CXXConstCastExpr* cc) {
             if (!cc) return true;
-            invalidate_escaped_expr(cc->getSubExpr());
+            if (cast_removes_const(cc->getTypeAsWritten(), cc->getSubExpr())) {
+                invalidate_const_removal(cc->getSubExpr());
+            } else {
+                invalidate_escaped_expr(cc->getSubExpr());
+            }
             return true;
         }
 
@@ -2525,6 +2586,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
                 const VarDecl* canon = vd->getCanonicalDecl();
                 state.escaped_roots.erase(canon);
+                state.const_aliased_roots.erase(canon);
                 state.invalidate_var_aliases(canon);
                 PathKey vkey;
                 vkey.root = canon;
@@ -2559,6 +2621,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     }
                     if ((!is_const || exposes_mut) && target) {
                         invalidate_escaped_expr(target);
+                    } else if (is_const && target) {
+                        record_const_alias(target);
                     }
                     continue;
                 }
@@ -2615,6 +2679,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
                 if (!is_const || exposes_mut) {
                     to_escape.push_back(target);
+                } else {
+                    record_const_alias(target);
                 }
             }
             for (const Expr* target : to_escape) {
@@ -2700,6 +2766,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
                 if (escapes) {
                     invalidate_escaped_expr(sub);
+                } else if (is_ptr && pt.isConstQualified()) {
+                    record_const_alias(sub);
                 }
                 return true;
             }
@@ -2862,7 +2930,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (!ctor) return true;
             const CXXConstructorDecl* cd = ctor->getConstructor();
             if (!cd) return true;
+            const bool is_trivial_default =
+                cd->isDefaultConstructor() && cd->isTrivial() && ctor->getNumArgs() == 0;
             const bool is_trivial_copy_or_move = cd->isCopyOrMoveConstructor() && cd->isTrivial();
+            const bool is_trivial_ctor = is_trivial_default || is_trivial_copy_or_move;
             llvm::SmallVector<const Expr*, 4> to_escape;
             bool any_non_const_escape = false;
             // Pass 1: validate all reference arguments against pre-call state.
@@ -2880,7 +2951,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         }
                     }
                     const bool exposes_mut = is_const && type_exposes_mutable_union(ptype);
-                    if ((!is_const || exposes_mut) && !is_trivial_copy_or_move) {
+                    if ((!is_const || exposes_mut) && !is_trivial_ctor) {
                         to_escape.push_back(arg);
                         any_non_const_escape = true;
                     }
@@ -2895,7 +2966,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             for (const Expr* arg : to_escape) {
                 invalidate_escaped_expr(arg);
             }
-            if (any_non_const_escape || !is_trivial_copy_or_move) {
+            if (any_non_const_escape || !is_trivial_ctor) {
                 state.invalidate_all_deref_unions();
                 state.invalidate_all_deref_guards();
             }

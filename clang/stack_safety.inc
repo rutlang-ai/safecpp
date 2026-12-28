@@ -2347,8 +2347,12 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
 
                 bool VisitCXXDeleteExpr(CXXDeleteExpr* del) {
-                    if (del && del->getOperatorDelete()) {
-                        auto it = owner.func_index.find(del->getOperatorDelete()->getCanonicalDecl());
+                    if (!del) return true;
+                    llvm::SmallPtrSet<const CXXRecordDecl*, 16> seen_recs;
+                    emit_temp_dtor_edges(del->getDestroyedType(), seen_recs, 0);
+                    if (del->getOperatorDelete()) {
+                        auto it =
+                            owner.func_index.find(del->getOperatorDelete()->getCanonicalDecl());
                         if (it != owner.func_index.end()) {
                             owner.emit_implicit_ctor_edge(it->second, anchor_expr, range);
                         }
@@ -2579,11 +2583,25 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
     };
 
     class FrameSizeCollector : public RecursiveASTVisitor<FrameSizeCollector> {
+        static constexpr uint64_t kBaseStackAlign = 16;
+
         ASTContext& ctx;
         llvm::DenseSet<const VarDecl*> seen;
 
+        static uint64_t saturating_add_u64(uint64_t a, uint64_t b) {
+            const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+            return b > max_u64 - a ? max_u64 : a + b;
+        }
+
+        static uint64_t align_up_saturating(uint64_t size, uint64_t align) {
+            if (align <= 1) return size;
+            const uint64_t rem = size % align;
+            if (rem == 0) return size;
+            return saturating_add_u64(size, align - rem);
+        }
+
         void record_var(const VarDecl* var, bool is_param) {
-            if (!var || !seen.insert(var).second) return;
+            if (!var || var->isInvalidDecl() || !seen.insert(var).second) return;
             const QualType t = var->getType();
             if (t.isNull() || t->isDependentType() || t->isIncompleteType() ||
                 t->isVariablyModifiedType() || type_contains_vla(t)) {
@@ -2600,17 +2618,31 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 } else {
                     return;
                 }
+                const int64_t raw_align = ctx.getDeclAlign(var).getQuantity();
+                if (raw_align > 0) {
+                    const uint64_t align = static_cast<uint64_t>(raw_align);
+                    if (align > kBaseStackAlign) {
+                        bytes = align_up_saturating(bytes, align);
+                        if (align > max_align) max_align = align;
+                    }
+                }
             }
             locals.emplace_back(var, bytes);
             if (is_param) params.insert(var);
-            const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
-            total_bytes = bytes > max_u64 - total_bytes ? max_u64 : total_bytes + bytes;
+            total_bytes = saturating_add_u64(total_bytes, bytes);
         }
 
     public:
         std::vector<std::pair<const VarDecl*, uint64_t>> locals;
         llvm::DenseSet<const VarDecl*> params;
         uint64_t total_bytes = 0;
+        uint64_t max_align = 0;
+
+        uint64_t effective_total_bytes() const {
+            const uint64_t realign_pad =
+                max_align > kBaseStackAlign ? (max_align - kBaseStackAlign) : 0;
+            return saturating_add_u64(total_bytes, realign_pad);
+        }
 
         explicit FrameSizeCollector(ASTContext& ctx) : ctx(ctx) {}
 
@@ -3570,17 +3602,18 @@ public:
                     }
                 }
             }
-            if (!flagged_individual && collector.total_bytes > limit) {
+            const uint64_t effective_total = collector.effective_total_bytes();
+            if (!flagged_individual && effective_total > limit) {
                 if (rec) {
                     report(fn->getLocation(),
                            "stack frame size of recursive function '" + fn_name + "' (" +
-                               std::to_string(collector.total_bytes) +
+                               std::to_string(effective_total) +
                                " bytes) exceeds recursive stack frame limit (" +
                                std::to_string(limit) + " bytes)");
                 } else {
                     report(fn->getLocation(),
                            "stack frame size of '" + fn_name + "' (" +
-                               std::to_string(collector.total_bytes) + " bytes) exceeds limit (" +
+                               std::to_string(effective_total) + " bytes) exceeds limit (" +
                                std::to_string(limit) + " bytes)");
                 }
             }

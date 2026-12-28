@@ -1924,3 +1924,83 @@ int ok_budget_const_ptr_no_reassign(safecpp::recursion_budget<16> b) {
     if (!p->try_descend(&next)) return 0;
     return 1 + ok_budget_const_ptr_no_reassign(next);
 }
+
+int bad_default_ctor_delete_dtor_rec();
+struct DefaultCtorDeleteDtorMember {
+    ~DefaultCtorDeleteDtorMember();
+};
+struct DefaultCtorDeleteDtorInit {
+    int n = (delete new DefaultCtorDeleteDtorMember, 0);
+};
+int bad_default_ctor_delete_dtor_rec() {
+    DefaultCtorDeleteDtorInit s;  // expected-warning {{mutually recursive call to '~DefaultCtorDeleteDtorMember' participates in an unbounded cycle with 'bad_default_ctor_delete_dtor_rec' (via defaulted constructor '~DefaultCtorDeleteDtorMember' has no bounded depth guard)}}
+    return s.n;
+}
+DefaultCtorDeleteDtorMember::~DefaultCtorDeleteDtorMember() {
+    bad_default_ctor_delete_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_default_ctor_delete_dtor_rec' participates in an unbounded cycle with '~DefaultCtorDeleteDtorMember'}}
+}
+
+int bad_default_ctor_delete_array_wrapped_dtor_rec();
+struct DefaultCtorDeleteArrMember {
+    ~DefaultCtorDeleteArrMember();
+};
+struct DefaultCtorDeleteArrWrap {
+    DefaultCtorDeleteArrMember m;
+};
+struct DefaultCtorDeleteArrInit {
+    int n = (delete[] new DefaultCtorDeleteArrWrap[2], 0);
+};
+int bad_default_ctor_delete_array_wrapped_dtor_rec() {
+    DefaultCtorDeleteArrInit s;  // expected-warning {{mutually recursive call to '~DefaultCtorDeleteArrMember' participates in an unbounded cycle with 'bad_default_ctor_delete_array_wrapped_dtor_rec' (via defaulted constructor '~DefaultCtorDeleteArrMember' has no bounded depth guard)}}
+    return s.n;
+}
+DefaultCtorDeleteArrMember::~DefaultCtorDeleteArrMember() {
+    bad_default_ctor_delete_array_wrapped_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_default_ctor_delete_array_wrapped_dtor_rec' participates in an unbounded cycle with '~DefaultCtorDeleteArrMember'}}
+}
+
+int ok_default_ctor_delete_dtor_unreachable_rec();
+struct DeadDefaultCtorDeleteDtorMember {
+    ~DeadDefaultCtorDeleteDtorMember();
+};
+struct DeadDefaultCtorDeleteDtorInit {
+    int n = false ? (delete new DeadDefaultCtorDeleteDtorMember, 0) : 0;
+};
+int ok_default_ctor_delete_dtor_unreachable_rec() {
+    DeadDefaultCtorDeleteDtorInit s;
+    return s.n;
+}
+DeadDefaultCtorDeleteDtorMember::~DeadDefaultCtorDeleteDtorMember() {
+    ok_default_ctor_delete_dtor_unreachable_rec();
+}
+
+void bad_overaligned_local_frame() {
+    alignas(32768) char x;  // expected-warning {{local variable 'x' (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    (void)&x;
+}
+
+void bad_overaligned_realign_pad_frame() {  // expected-warning {{stack frame size of 'bad_overaligned_realign_pad_frame' (32752 bytes) exceeds limit (16384 bytes)}}
+    alignas(16384) char x;
+    (void)&x;
+}
+
+int bad_recursive_overaligned_local(int d) {  // expected-warning {{stack frame size of recursive function 'bad_recursive_overaligned_local' (4084 bytes) exceeds recursive stack frame limit (2048 bytes)}}
+    alignas(2048) char x;
+    (void)&x;
+    if (d > 0) return bad_recursive_overaligned_local(d - 1);
+    return 0;
+}
+
+void ok_cache_line_aligned_local() {
+    alignas(64) char x;
+    (void)&x;
+}
+
+void ok_overaligned_static_local() {
+    alignas(32768) static char x;
+    (void)&x;
+}
+
+SAFECPP_ALLOW_LARGE_STACK_FRAME void ok_overaligned_allowed_large() {
+    alignas(32768) char x;
+    (void)&x;
+}

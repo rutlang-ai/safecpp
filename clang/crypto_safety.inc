@@ -275,6 +275,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     std::map<const FunctionDecl*, CryptoState> analyzed_entry_state;
     std::map<const CXXRecordDecl*, CryptoState> lambda_captured_state;
     std::map<const CXXRecordDecl*, std::set<const VarDecl*>> lambda_dirty_caps;
+    std::map<const FunctionDecl*, std::set<const VarDecl*>> lambda_wiped_caps;
     std::map<const CXXRecordDecl*, const LambdaExpr*> lambda_expr_by_closure;
 
     // Per-function state during CFG analysis.
@@ -2239,6 +2240,340 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         state.dirty_locals.erase(var);
     }
 
+    static const VarDecl* resolve_direct_wipe_target_var(const Expr* expr,
+                                                         bool* out_is_certain_non_cap) {
+        if (out_is_certain_non_cap) *out_is_certain_non_cap = false;
+        const Expr* cur = unwrap_value_wrappers(expr);
+        while (cur) {
+            cur = unwrap_value_wrappers(cur);
+            if (!cur) return nullptr;
+            if (const auto* cast = dyn_cast<ExplicitCastExpr>(cur)) {
+                cur = cast->getSubExpr();
+                continue;
+            }
+            if (const auto* sub = dyn_cast<ArraySubscriptExpr>(cur)) {
+                const Expr* base = unwrap_value_wrappers(sub->getBase());
+                if (base && base->getType()->isArrayType()) {
+                    cur = base;
+                    continue;
+                }
+                return nullptr;
+            }
+            if (const auto* mem = dyn_cast<MemberExpr>(cur)) {
+                if (mem->isArrow()) return nullptr;
+                cur = mem->getBase();
+                continue;
+            }
+            if (const auto* addr_op = safecpp_addr_of_operand(cur)) {
+                cur = addr_op;
+                continue;
+            }
+            if (const auto* ref = dyn_cast<DeclRefExpr>(cur)) {
+                const auto* var = dyn_cast<VarDecl>(ref->getDecl());
+                if (!var || var->getType()->isReferenceType()) return nullptr;
+                if (out_is_certain_non_cap) *out_is_certain_non_cap = true;
+                return var;
+            }
+            return nullptr;
+        }
+        return nullptr;
+    }
+
+    const VarDecl* resolve_full_wipe_arg_var(const Expr* expr) const {
+        const Expr* cur = unwrap_value_wrappers(expr);
+        while (cur) {
+            cur = unwrap_value_wrappers(cur);
+            if (!cur) return nullptr;
+            if (const auto* cast = dyn_cast<ExplicitCastExpr>(cur)) {
+                cur = cast->getSubExpr();
+                continue;
+            }
+            if (const auto* addr_op = safecpp_addr_of_operand(cur)) {
+                const Expr* inner = unwrap_value_wrappers(addr_op);
+                if (const auto* sub = dyn_cast<ArraySubscriptExpr>(inner)) {
+                    const auto* base = unwrap_value_wrappers(sub->getBase());
+                    const auto* idx = sub->getIdx();
+                    if (base && base->getType()->isArrayType() &&
+                        is_const_zero_offset(idx, context)) {
+                        cur = base;
+                        continue;
+                    }
+                    return nullptr;
+                }
+                cur = inner;
+                continue;
+            }
+            if (const auto* ref = dyn_cast<DeclRefExpr>(cur)) {
+                const auto* var = dyn_cast<VarDecl>(ref->getDecl());
+                if (!var || var->getType()->isReferenceType()) return nullptr;
+                return var;
+            }
+            return nullptr;
+        }
+        return nullptr;
+    }
+
+    // Proves which by-ref captured variables a lambda unconditionally wipes on every
+    // normal return path (including caught exception paths) with no subsequent write.
+    std::set<const VarDecl*> compute_lambda_unconditional_wipes(
+        const FunctionDecl* fn, const std::set<const VarDecl*>& candidates) const {
+        if (!fn || !fn->getBody() || candidates.empty()) return {};
+        CFG::BuildOptions opts;
+        opts.AddImplicitDtors = false;
+        opts.AddTemporaryDtors = false;
+        opts.AddInitializers = false;
+        opts.AddEHEdges = true;
+        auto graph = CFG::buildCFG(fn, fn->getBody(), &context, opts);
+        if (!graph || graph->getNumBlockIDs() > 4096) return {};
+
+        auto invalidate_target = [&](const Expr* e, std::set<const VarDecl*>& st) {
+            bool is_certain_non_cap = false;
+            const VarDecl* v = resolve_direct_wipe_target_var(e, &is_certain_non_cap);
+            if (v && candidates.count(v)) {
+                st.erase(v);
+            } else if (!is_certain_non_cap) {
+                st.clear();
+            }
+        };
+
+        auto invalidate_ptr_target = [&](const Expr* e, std::set<const VarDecl*>& st) {
+            const Expr* cur = unwrap_value_wrappers(e);
+            while (const auto* cast = dyn_cast_or_null<ExplicitCastExpr>(cur))
+                cur = unwrap_value_wrappers(cast->getSubExpr());
+            if (!cur) {
+                st.clear();
+                return;
+            }
+            if (const Expr* addr_op = safecpp_addr_of_operand(cur)) {
+                invalidate_target(addr_op, st);
+                return;
+            }
+            if (cur->getType()->isArrayType()) {
+                invalidate_target(cur, st);
+                return;
+            }
+            st.clear();
+        };
+
+        auto intersect_from = [](std::set<const VarDecl*>& dst,
+                                 const std::set<const VarDecl*>& other) {
+            bool changed = false;
+            for (auto it = dst.begin(); it != dst.end();) {
+                if (!other.count(*it)) {
+                    it = dst.erase(it);
+                    changed = true;
+                } else {
+                    ++it;
+                }
+            }
+            return changed;
+        };
+
+        auto invalidate_non_const_arg = [&](const QualType pt, const Expr* arg,
+                                            std::set<const VarDecl*>& st) {
+            if (pt->isPointerType() && !pt->getPointeeType().isConstQualified() &&
+                !pt->isFunctionPointerType()) {
+                invalidate_ptr_target(arg, st);
+            } else if (pt->isLValueReferenceType() &&
+                       !pt.getNonReferenceType().isConstQualified()) {
+                invalidate_target(arg, st);
+                if (pt.getNonReferenceType()->isPointerType()) invalidate_ptr_target(arg, st);
+            }
+        };
+
+        auto transfer_call_like = [&](const CallExpr* call, std::set<const VarDecl*>& st,
+                                      auto&& self, unsigned depth) {
+            for (const Expr* arg : call->arguments())
+                if (arg) self(arg, st, depth + 1, self);
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (callee && is_secure_zero_callee(callee)) {
+                const VarDecl* target = nullptr;
+                if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                    target = resolve_full_wipe_arg_var(mcall->getImplicitObjectArgument());
+                } else if (call->getNumArgs() >= 1) {
+                    target = resolve_full_wipe_arg_var(call->getArg(0));
+                }
+                if (target && candidates.count(target)) {
+                    const QualType ty = target->getType();
+                    if (!ty.isNull() && !ty->isIncompleteType() && !ty->isDependentType()) {
+                        const int64_t bytes = context.getTypeSizeInChars(ty).getQuantity();
+                        if (isa<CXXMemberCallExpr>(call) ||
+                            verify_wipe_call_args(call, callee, bytes)) {
+                            st.insert(target);
+                            return;
+                        }
+                    }
+                }
+            }
+            if (!callee) {
+                st.clear();
+                return;
+            }
+            if (const auto* method = dyn_cast<CXXMethodDecl>(callee);
+                method && method->getParent() && method->getParent()->isLambda()) {
+                st.clear();
+                return;
+            }
+            ByteWriteOp byte_op;
+            if (match_byte_write_op(call, byte_op) && byte_op.dst) {
+                invalidate_ptr_target(byte_op.dst, st);
+                return;
+            }
+            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                self(mcall->getImplicitObjectArgument(), st, depth + 1, self);
+                if (const auto* method = dyn_cast<CXXMethodDecl>(callee);
+                    method && !method->isStatic() && !method->isConst()) {
+                    invalidate_target(mcall->getImplicitObjectArgument(), st);
+                }
+            } else if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(call);
+                       op_call && is_mutating_overloaded_op(op_call->getOperator()) &&
+                       op_call->getNumArgs() >= 1) {
+                invalidate_target(op_call->getArg(0), st);
+            }
+            const unsigned num_params = callee->getNumParams();
+            const unsigned arg_offset =
+                isa<CXXOperatorCallExpr>(call) && isa<CXXMethodDecl>(callee) &&
+                        !cast<CXXMethodDecl>(callee)->isStatic()
+                    ? 1
+                    : 0;
+            for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
+                const unsigned p_idx = i - arg_offset;
+                if (p_idx >= num_params) {
+                    st.clear();
+                    return;
+                }
+                invalidate_non_const_arg(callee->getParamDecl(p_idx)->getType(), call->getArg(i),
+                                         st);
+            }
+        };
+
+        auto transfer = [&](const Stmt* s, std::set<const VarDecl*>& st, unsigned depth,
+                            auto&& self) -> void {
+            if (!s || depth > 24) return;
+            if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(s)) return;
+            if (const auto* call = dyn_cast<CallExpr>(s)) {
+                transfer_call_like(call, st, self, depth);
+                return;
+            }
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
+                for (const Expr* arg : ctor->arguments())
+                    if (arg) self(arg, st, depth + 1, self);
+                const auto* cd = ctor->getConstructor();
+                if (!cd) return;
+                const unsigned num_params = cd->getNumParams();
+                for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                    if (i >= num_params) {
+                        st.clear();
+                        return;
+                    }
+                    invalidate_non_const_arg(cd->getParamDecl(i)->getType(), ctor->getArg(i), st);
+                }
+                return;
+            }
+            if (const auto* bin = dyn_cast<BinaryOperator>(s); bin && bin->isAssignmentOp()) {
+                self(bin->getRHS(), st, depth + 1, self);
+                self(bin->getLHS(), st, depth + 1, self);
+                invalidate_target(bin->getLHS(), st);
+                return;
+            }
+            if (const auto* uop = dyn_cast<UnaryOperator>(s);
+                uop && uop->isIncrementDecrementOp()) {
+                self(uop->getSubExpr(), st, depth + 1, self);
+                invalidate_target(uop->getSubExpr(), st);
+                return;
+            }
+            if (const auto* new_e = dyn_cast<CXXNewExpr>(s);
+                new_e && new_e->getNumPlacementArgs() > 0) {
+                st.clear();
+                return;
+            }
+            for (const Stmt* child : s->children())
+                if (child) self(child, st, depth + 1, self);
+        };
+
+        std::map<const CFGBlock*, std::set<const VarDecl*>> incoming;
+        incoming.emplace(&graph->getEntry(), std::set<const VarDecl*>{});
+        std::deque<const CFGBlock*> work{&graph->getEntry()};
+        unsigned steps = 0;
+        const unsigned max_steps = graph->getNumBlockIDs() * 16 + 64;
+        while (!work.empty() && steps++ < max_steps) {
+            const auto* block = work.front();
+            work.pop_front();
+            std::set<const VarDecl*> out = incoming.at(block);
+            const Stmt* term = block->getTerminatorStmt();
+            const bool last_is_throw = !block->empty() && block->back().getAs<CFGStmt>() &&
+                                       isa<CXXThrowExpr>(block->back().getAs<CFGStmt>()->getStmt());
+            const bool is_throw_term = (term && isa<CXXThrowExpr>(term)) || last_is_throw;
+            const bool has_eh_edges =
+                !block->getTerminator().isValid() && block->succ_size() > 1 && !block->empty();
+            std::set<const VarDecl*> eh_state = out;
+            const size_t n = block->size();
+            for (size_t i = 0; i < n; ++i) {
+                const bool is_tail = has_eh_edges && i + 1 == n;
+                if (is_tail) eh_state = out;
+                if (auto item = (*block)[i].getAs<CFGStmt>())
+                    transfer(item->getStmt(), out, 0, transfer);
+                if (is_tail) intersect_from(eh_state, out);
+            }
+            if (!has_eh_edges) eh_state = out;
+            size_t succ_idx = 0;
+            for (const auto& edge : block->succs()) {
+                const auto* next = edge.getReachableBlock();
+                const size_t idx = succ_idx++;
+                if (!next) continue;
+                const bool is_eh_edge = (has_eh_edges && idx > 0) || is_throw_term;
+                if (is_eh_edge && next == &graph->getExit()) continue;
+                const std::set<const VarDecl*>& edge_state = is_eh_edge ? eh_state : out;
+                auto [it, fresh] = incoming.try_emplace(next, edge_state);
+                if (fresh || intersect_from(it->second, edge_state)) work.push_back(next);
+            }
+        }
+        if (!work.empty()) return {};
+        auto exit_it = incoming.find(&graph->getExit());
+        if (exit_it == incoming.end()) return {};
+        return exit_it->second;
+    }
+
+    void weaken_ptr_targets_subtree(const FieldPath& root, CryptoState& state) const {
+        if (!root.first) return;
+        for (auto it = state.ptr_targets.lower_bound({root.first, {}});
+             it != state.ptr_targets.end() && it->first.first == root.first; ++it) {
+            if (!CryptoState::is_prefix(root.second, it->first.second)) continue;
+            std::set<WriteTarget> weakened;
+            for (WriteTarget wt : it->second) {
+                wt.is_weak = true;
+                wt.via_indirection = true;
+                weakened.insert(std::move(wt));
+            }
+            it->second = std::move(weakened);
+            state.ptr_unknown.insert(it->first);
+        }
+        state.ptr_unknown.insert(root);
+    }
+
+    void weaken_ptr_targets_for_write_targets(llvm::ArrayRef<WriteTarget> targets,
+                                              CryptoState& state) const {
+        for (const WriteTarget& t : targets) {
+            QualType ty;
+            FieldPath key;
+            if (t.is_field) {
+                if (!t.field.first || t.field.second.empty()) continue;
+                ty = t.field.second.back()->getType();
+                key = t.field;
+            } else if (t.var) {
+                ty = t.var->getType();
+                key = {t.var, {}};
+            } else {
+                continue;
+            }
+            if (ty.isNull()) continue;
+            ty = ty.getNonReferenceType();
+            if (ty->isArrayType()) ty = context.getBaseElementType(ty);
+            if (!ty->isPointerType() && !ty->isRecordType()) continue;
+            weaken_ptr_targets_subtree(key, state);
+        }
+    }
+
     void propagate_call_effects(const CallExpr* call, const FunctionDecl* callee,
                                 CryptoState& state, bool allow_lambda_refresh) {
         if (!call) return;
@@ -2247,7 +2582,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             return;
         }
 
-        // Refresh by-ref capture taint and propagate mutations when invoking a lambda.
+        // Refresh by-ref capture taint and propagate mutations/wipes when invoking a lambda.
         if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
             method && method->getParent() && method->getParent()->isLambda()) {
             const CXXRecordDecl* closure = method->getParent();
@@ -2265,6 +2600,11 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                                v->getDeclContext() != current_fn) {
                         enclosing_dirty_writes.insert(v);
                     }
+                }
+            }
+            if (auto wit = lambda_wiped_caps.find(callee); wit != lambda_wiped_caps.end()) {
+                for (const VarDecl* v : wit->second) {
+                    if (is_rule_d_tracked_local(v)) state.dirty_locals.erase(v);
                 }
             }
         }
@@ -2296,12 +2636,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     }
                 }
             }
-            // Non-const member calls on a tracked local may write to it.
+            // Non-const member calls on a tracked local may write to it or rebind pointer fields.
             if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
                 method && !method->isStatic() && !method->isConst()) {
                 llvm::SmallVector<WriteTarget, 4> targets;
                 collect_write_targets(mcall->getImplicitObjectArgument(), state, targets);
                 dirty_write_targets(targets, state);
+                weaken_ptr_targets_for_write_targets(targets, state);
             }
         }
 
@@ -2317,10 +2658,12 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (byte_op.src && expr_is_sensitive(byte_op.src, state))
                 taint_write_targets(dst_targets, state);
             dirty_write_targets(dst_targets, state);
+            weaken_ptr_targets_for_write_targets(dst_targets, state);
             return;
         }
 
-        // Non-const pointer/reference args may mutate a tracked local sensitive buffer.
+        // Non-const pointer/reference args may mutate a tracked local sensitive buffer
+        // or rebind a pointer / pointer-bearing record alias.
         const unsigned num_params = callee ? callee->getNumParams() : 0;
         const unsigned arg_offset =
             isa<CXXOperatorCallExpr>(call) && isa_and_nonnull<CXXMethodDecl>(callee) &&
@@ -2332,29 +2675,46 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             const unsigned p_idx = i - arg_offset;
             const Expr* arg = call->getArg(i);
             bool may_write = false;
+            bool is_ref_param = false;
             if (callee && p_idx < num_params) {
                 const QualType pt = callee->getParamDecl(p_idx)->getType();
                 if (pt->isPointerType() && !pt->getPointeeType().isConstQualified() &&
-                    !pt->isFunctionPointerType())
+                    !pt->isFunctionPointerType()) {
                     may_write = true;
-                else if (pt->isLValueReferenceType() &&
-                         !pt.getNonReferenceType().isConstQualified())
+                } else if (pt->isLValueReferenceType() &&
+                           !pt.getNonReferenceType().isConstQualified()) {
                     may_write = true;
+                    is_ref_param = true;
+                }
             } else if (!callee && arg->getType()->isPointerType() &&
                        !arg->getType()->getPointeeType().isConstQualified()) {
                 may_write = true;
             }
             if (!may_write) continue;
             llvm::SmallVector<WriteTarget, 4> targets;
-            if (arg->getType()->isPointerType()) {
+            if (is_ref_param) {
+                collect_write_targets(arg, state, targets);
+                dirty_write_targets(targets, state);
+                weaken_ptr_targets_for_write_targets(targets, state);
+                if (arg->getType()->isPointerType()) {
+                    llvm::SmallVector<WriteTarget, 4> pointees;
+                    std::set<WriteTarget> ptr_targets;
+                    collect_pointer_expr_targets(arg, state, ptr_targets);
+                    for (const WriteTarget& wt : ptr_targets) pointees.push_back(wt);
+                    dirty_write_targets(pointees, state);
+                }
+            } else if (arg->getType()->isPointerType()) {
                 std::set<WriteTarget> ptr_targets;
                 const bool ok = collect_pointer_expr_targets(arg, state, ptr_targets);
                 for (const WriteTarget& wt : ptr_targets) targets.push_back(wt);
                 if (!ok) collect_write_targets(arg, state, targets);
+                dirty_write_targets(targets, state);
+                weaken_ptr_targets_for_write_targets(targets, state);
             } else {
                 collect_write_targets(arg, state, targets);
+                dirty_write_targets(targets, state);
+                weaken_ptr_targets_for_write_targets(targets, state);
             }
-            dirty_write_targets(targets, state);
         }
     }
 
@@ -2371,7 +2731,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             CryptoState captured =
                 existing_it != lambda_captured_state.end() ? existing_it->second : CryptoState{};
             for (const auto& cap : lambda->captures()) {
-                if (cap.capturesThis()) {
+                if (cap.capturesThis() && cap.getCaptureKind() == LCK_This) {
                     for (auto it = state.fields.lower_bound({nullptr, {}});
                          it != state.fields.end() && it->first == nullptr; ++it) {
                         captured.fields.insert(*it);
@@ -2440,21 +2800,30 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         llvm::SmallPtrSet<const Stmt*, 8> saved_range_conds = range_for_conds;
         std::set<const VarDecl*> saved_ext_dirty = std::move(enclosing_dirty_writes);
         enclosing_dirty_writes.clear();
+        std::set<const VarDecl*> ref_caps;
+        for (const auto& cap : lambda->captures()) {
+            if (!cap.capturesVariable() || cap.getCaptureKind() != LCK_ByRef) continue;
+            if (const auto* var = dyn_cast<VarDecl>(cap.getCapturedVar())) ref_caps.insert(var);
+        }
         if (const auto* tmpl = call_op->getDescribedFunctionTemplate()) {
             for (const auto* spec : tmpl->specializations()) {
                 analyze_function(spec);
+                if (!ref_caps.empty() && !lambda_wiped_caps.count(spec)) {
+                    lambda_wiped_caps.emplace(
+                        spec, compute_lambda_unconditional_wipes(spec, ref_caps));
+                }
             }
         } else {
             analyze_function(call_op);
+            if (!ref_caps.empty() && !lambda_wiped_caps.count(call_op)) {
+                lambda_wiped_caps.emplace(
+                    call_op, compute_lambda_unconditional_wipes(call_op, ref_caps));
+            }
         }
         std::set<const VarDecl*> lambda_mutated = std::move(enclosing_dirty_writes);
         enclosing_dirty_writes = std::move(saved_ext_dirty);
-        for (const auto& cap : lambda->captures()) {
-            if (!cap.capturesVariable() || cap.getCaptureKind() != LCK_ByRef) continue;
-            if (const auto* var = dyn_cast<VarDecl>(cap.getCapturedVar());
-                var && lambda_mutated.count(var)) {
-                lambda_dirty_caps[closure].insert(var);
-            }
+        for (const VarDecl* var : ref_caps) {
+            if (lambda_mutated.count(var)) lambda_dirty_caps[closure].insert(var);
         }
         current_fn = saved_fn;
         current_fn_is_ct = saved_ct;
@@ -2673,17 +3042,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         for (const WriteTarget& t : targets) {
             if (t.is_weak || t.via_indirection) continue;
             const FieldPath key = t.is_field ? t.field : FieldPath{t.var, {}};
-            if (!key.first) continue;
-            if (auto it = state.ptr_targets.find(key); it != state.ptr_targets.end()) {
-                std::set<WriteTarget> weakened;
-                for (WriteTarget wt : it->second) {
-                    wt.is_weak = true;
-                    wt.via_indirection = true;
-                    weakened.insert(std::move(wt));
-                }
-                it->second = std::move(weakened);
-            }
-            state.ptr_unknown.insert(key);
+            weaken_ptr_targets_subtree(key, state);
         }
     }
 

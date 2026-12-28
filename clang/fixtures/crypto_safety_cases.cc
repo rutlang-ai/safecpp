@@ -1293,4 +1293,171 @@ void good_lambda_copy_capture_tainted_after_creation(u8 secret SAFECPP_SENSITIVE
     check();
 }
 
+// Codex round 9 (PRRT_kwDOWaTJHM7JaW5v): invalidate pointer aliases after mutable out-param calls.
+void redirect_ptr(u8*& p, u8* other);
+void redirect_ptr_pp(u8** pp, u8* other);
+void redirect_holder(MutPtrHolder& h);
+void redirect_holder_ptr(MutPtrHolder* h);
+void observe_ptr_const_ref(u8* const& p);
+
+struct RedirectableHolder {
+    u8* p;
+    void redirect();
+};
+
+void bad_rule_d_ptr_redirect_ref(u8* other) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = key;
+    redirect_ptr(p, other);
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+void bad_rule_a_after_ptr_redirect_preserves_taint(u8* other) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = key;
+    redirect_ptr(p, other);
+    // expected-warning@+1 {{[crypto] non-constant-time comparison 'memcmp' on sensitive data}}
+    (void)memcmp(p, other, 16);
+}
+
+void bad_rule_d_ptr_redirect_pp(u8* other) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = key;
+    redirect_ptr_pp(&p, other);
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+void bad_rule_d_struct_ptr_redirect_ref() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    MutPtrHolder h{key};
+    redirect_holder(h);
+    safecpp::secure_zero(h.p, sizeof(key));
+}
+
+void bad_rule_d_struct_ptr_redirect_ptr() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    MutPtrHolder h{key};
+    redirect_holder_ptr(&h);
+    safecpp::secure_zero(h.p, sizeof(key));
+}
+
+void bad_rule_d_struct_ptr_redirect_method() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    RedirectableHolder h{key};
+    h.redirect();
+    safecpp::secure_zero(h.p, sizeof(key));
+}
+
+void bad_rule_d_struct_ptr_memcpy_overwrite(u8* other) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    MutPtrHolder h{key};
+    MutPtrHolder h2{other};
+    memcpy(&h, &h2, sizeof(h));
+    safecpp::secure_zero(h.p, sizeof(key));
+}
+
+void good_rule_d_ptr_redirect_then_reassign(u8* other) {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = key;
+    redirect_ptr(p, other);
+    p = key;
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+void good_rule_d_ptr_const_ref_unchanged() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = key;
+    observe_ptr_const_ref(p);
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+// Codex round 9 (PRRT_kwDOWaTJHM7JaW5z): propagate unconditional lambda wipes to owning function.
+void good_rule_d_lambda_unconditional_wipe() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    auto wipe = [&] { safecpp::secure_zero(key, sizeof(key)); };
+    wipe();
+}
+
+void good_rule_d_lambda_iife_wipe() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    ([&] { safecpp::secure_zero(key, sizeof(key)); })();
+}
+
+void bad_rule_d_lambda_conditional_wipe(bool cond) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    auto wipe = [&](bool c) {
+        if (c) safecpp::secure_zero(key, sizeof(key));
+    };
+    wipe(cond);
+}
+
+void bad_rule_d_lambda_wipe_then_rewrite() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    auto wipe = [&] {
+        safecpp::secure_zero(key, sizeof(key));
+        key[0] = 1;
+    };
+    wipe();
+}
+
+void bad_rule_d_lambda_uninvoked_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    auto wipe = [&] { safecpp::secure_zero(key, sizeof(key)); };
+    (void)wipe;
+}
+
+void bad_rule_d_lambda_conditionally_invoked_wipe(bool cond) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    auto wipe = [&] { safecpp::secure_zero(key, sizeof(key)); };
+    if (cond) wipe();
+}
+
+void bad_rule_d_lambda_copy_capture_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    auto wipe = [key]() mutable { safecpp::secure_zero(key, sizeof(key)); };
+    wipe();
+}
+
+void bad_rule_d_lambda_try_catch_missing_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    auto wipe = [&] {
+        may_throw();
+        safecpp::secure_zero(key, sizeof(key));
+    };
+    try {
+        wipe();
+    } catch (...) {
+    }
+}
+
 }  // namespace crypto_cases

@@ -3859,3 +3859,51 @@ int bad_structured_binding_const_ref_const_cast_invalidates_source() {
     const_cast<RawPair&>(u).b = 2.0f;
     return s.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
+
+// Codex P2 regression 64: record const aliases passed to constructors and calls
+struct CtorConstRefHolder {
+    const RawPair& ref;
+    explicit CtorConstRefHolder(const RawPair& u) : ref(u) {}
+};
+struct CtorConstPtrHolder {
+    const RawPair* ptr;
+    explicit CtorConstPtrHolder(const RawPair* p) : ptr(p) {}
+};
+const RawPair& identity_const_ref_union(const RawPair& u);
+struct ConstMethodRefHolder {
+    RawPair u;
+    const RawPair& get_ref() const { return u; }
+};
+
+int bad_ctor_const_ref_alias_const_cast() {
+    RawPair u{.a = 1};
+    CtorConstRefHolder h(u);
+    const_cast<RawPair&>(h.ref).b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_ctor_const_ptr_alias_const_cast() {
+    const RawPair u{.a = 1};
+    CtorConstPtrHolder h(&u);
+    const_cast<RawPair*>(h.ptr)->b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_call_const_ref_alias_const_cast() {
+    RawPair u{.a = 1};
+    const_cast<RawPair&>(identity_const_ref_union(u)).b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_const_method_ref_const_cast() {
+    ConstMethodRefHolder h{{.a = 1}};
+    const_cast<RawPair&>(h.get_ref()).b = 2.0f;
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_ctor_const_ref_without_const_cast() {
+    RawPair u{.a = 1};
+    CtorConstRefHolder h(u);
+    (void)h;
+    return u.a;
+}

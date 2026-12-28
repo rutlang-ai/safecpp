@@ -2650,6 +2650,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                             if (vd->isInitCapture() && vd->getInit()) {
                                 invalidate_escaped_expr(vd->getInit());
                             }
+                        } else {
+                            state.const_aliased_roots.insert(vd->getCanonicalDecl());
+                            if (vd->isInitCapture() && vd->getInit()) {
+                                record_const_alias(vd->getInit());
+                            }
                         }
                     }
                 } else if (cap.capturesVariable() && cap.getCaptureKind() == LCK_ByCopy) {
@@ -2681,6 +2686,14 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         void record_const_alias(const Expr* e) {
             if (!e) return;
             e = unwrap_std_move_forward(e);
+            if (const auto* uo = dyn_cast_or_null<UnaryOperator>(e);
+                uo && uo->getOpcode() == UO_AddrOf) {
+                e = unwrap_std_move_forward(uo->getSubExpr());
+            } else if (const auto* call = dyn_cast_or_null<CallExpr>(e);
+                       call && call->getBuiltinCallee() == Builtin::BI__builtin_addressof &&
+                       call->getNumArgs() == 1) {
+                e = unwrap_std_move_forward(call->getArg(0));
+            }
             PathKey key;
             if (extract_path_key(e, key) && key.root != nullptr) {
                 state.const_aliased_roots.insert(key.root);
@@ -3165,12 +3178,17 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     if ((!is_const || exposes_mut) && !is_trivial_ctor) {
                         to_escape.push_back(arg);
                         any_non_const_escape = true;
+                    } else if (is_const && !exposes_mut) {
+                        record_const_alias(arg);
                     }
-                } else if (ptype->isPointerType() &&
-                           (!is_const_ptr_param(ptype) ||
-                            type_exposes_mutable_union(ptype->getPointeeType()))) {
-                    to_escape.push_back(arg);
-                    any_non_const_escape = true;
+                } else if (ptype->isPointerType()) {
+                    if (!is_const_ptr_param(ptype) ||
+                        type_exposes_mutable_union(ptype->getPointeeType())) {
+                        to_escape.push_back(arg);
+                        any_non_const_escape = true;
+                    } else {
+                        record_const_alias(arg);
+                    }
                 }
             }
             // Pass 2: apply escape and call-effect invalidations.
@@ -3532,6 +3550,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     if (!md->isConst() || type_exposes_mutable_union(arg->getType())) {
                         to_escape.push_back(arg);
                         any_non_const_escape = true;
+                    } else {
+                        record_const_alias(arg);
                     }
                     continue;
                 }
@@ -3552,12 +3572,17 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     if (!is_pure_std_cast && (!is_const || type_exposes_mutable_union(ptype))) {
                         to_escape.push_back(arg);
                         any_non_const_escape = true;
+                    } else if (!is_pure_std_cast && is_const) {
+                        record_const_alias(arg);
                     }
-                } else if (is_ptr_param &&
-                           (!is_const_ptr_param(ptype) ||
-                            type_exposes_mutable_union(ptype->getPointeeType()))) {
-                    to_escape.push_back(arg);
-                    any_non_const_escape = true;
+                } else if (is_ptr_param) {
+                    if (!is_const_ptr_param(ptype) ||
+                        type_exposes_mutable_union(ptype->getPointeeType())) {
+                        to_escape.push_back(arg);
+                        any_non_const_escape = true;
+                    } else {
+                        record_const_alias(arg);
+                    }
                 } else if (ptype.isNull() && arg->getType()->isPointerType() &&
                            (!arg->getType()->getPointeeType().isConstQualified() ||
                             type_exposes_mutable_union(arg->getType()->getPointeeType()))) {
@@ -3589,6 +3614,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         state.invalidate_guards_prefix(obj_key);
                     }
                     any_non_const_escape = true;
+                } else if (md && !md->isStatic() && md->isConst() && obj) {
+                    record_const_alias(obj);
                 }
             }
             if (any_non_const_escape || !is_pure_std_cast) {

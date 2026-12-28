@@ -4589,3 +4589,88 @@ unsigned bad_variadic_copy_ctor_const_ptr_alias(unsigned d) {
     *const_cast<unsigned*>(dst.p) = 2;
     return 1 + bad_variadic_copy_ctor_const_ptr_alias(d - 1);  // expected-warning {{recursive call to 'bad_variadic_copy_ctor_const_ptr_alias' has no bounded depth guard or safecpp::recursion_budget descent}}
 }
+
+// ---------------------------------------------------------------------------
+// Round 43 regressions: CXXParenListInitExpr temps & static fn-ptr targets
+// ---------------------------------------------------------------------------
+#if __cplusplus >= 202002L
+struct HugeParenAgg {
+    int n;
+    char bytes[32768];
+    ~HugeParenAgg();
+};
+struct HugeParenOuter {
+    HugeParenAgg inner;
+};
+void bad_discarded_paren_agg_temp() {
+    (void)HugeParenAgg(1);  // expected-warning {{temporary object (32772 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+void bad_expr_stmt_paren_agg_temp() {
+    HugeParenAgg(1);  // expected-warning {{expression result unused}} expected-warning {{temporary object (32772 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+HugeParenAgg ok_return_paren_agg_temp() {
+    return HugeParenAgg(1);
+}
+HugeParenAgg* ok_new_paren_agg_temp() {
+    return new HugeParenAgg(1);
+}
+struct HalfParenAgg {
+    int n;
+    char bytes[12000];
+    ~HalfParenAgg();
+};
+struct HalfParenOuter {
+    HalfParenAgg inner;
+};
+void ok_nested_paren_agg_no_double_count() {
+    HalfParenOuter o(HalfParenAgg(1));
+    (void)o;
+}
+#endif
+
+void bad_const_fn_ptr_self_rec() {
+    void (*const again)() = &bad_const_fn_ptr_self_rec;
+    again();  // expected-warning {{recursive call to 'bad_const_fn_ptr_self_rec' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+void bad_constexpr_fn_ptr_deref_rec() {
+    constexpr void (*again)() = &bad_constexpr_fn_ptr_deref_rec;
+    (*again)();  // expected-warning {{recursive call to 'bad_constexpr_fn_ptr_deref_rec' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+void bad_fn_ref_self_rec() {
+    void (&again)() = bad_fn_ref_self_rec;
+    again();  // expected-warning {{recursive call to 'bad_fn_ref_self_rec' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+void safe_leaf_for_fn_ptr() {}
+void bad_const_fn_ptr_cond_rec(bool c) {
+    void (*const fp)(bool) = c ? &bad_const_fn_ptr_cond_rec : nullptr;
+    if (fp) fp(c);  // expected-warning {{recursive call to 'bad_const_fn_ptr_cond_rec' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+void bad_const_fn_ptr_mutual_b();
+void bad_const_fn_ptr_mutual_a() {
+    void (*const go)() = &bad_const_fn_ptr_mutual_b;
+    go();  // expected-warning {{mutually recursive call to 'bad_const_fn_ptr_mutual_b' participates in an unbounded cycle with 'bad_const_fn_ptr_mutual_a'}}
+}
+void bad_const_fn_ptr_mutual_b() {
+    bad_const_fn_ptr_mutual_a();  // expected-warning {{mutually recursive call to 'bad_const_fn_ptr_mutual_a' participates in an unbounded cycle with 'bad_const_fn_ptr_mutual_b'}}
+}
+
+unsigned ok_const_fn_ptr_bounded_rec(unsigned n) {
+    if (!n) return 0;
+    unsigned (*const again)(unsigned) = &ok_const_fn_ptr_bounded_rec;
+    return 1 + again(n - 1);
+}
+
+void ok_const_fn_ptr_leaf() {
+    void (*const fp)() = &safe_leaf_for_fn_ptr;
+    fp();
+}
+
+void ok_mutable_fn_ptr_reassigned() {
+    void (*fp)() = &ok_mutable_fn_ptr_reassigned;
+    fp = &safe_leaf_for_fn_ptr;
+    fp();
+}

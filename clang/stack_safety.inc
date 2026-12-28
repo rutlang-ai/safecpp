@@ -5266,6 +5266,39 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                             total_arg_bytes);
         }
 
+        void record_win64_arg(QualType arg_ty,
+                              unsigned slot_index,
+                              unsigned hidden_slots,
+                              uint64_t& call_bytes) {
+            if (!arg_ty.isNull() && arg_ty->isReferenceType()) {
+                if (hidden_slots + slot_index >= 4) {
+                    call_bytes = saturating_add_u64(call_bytes, 8);
+                }
+                return;
+            }
+            uint64_t bytes = 0;
+            const bool has_size = !arg_ty.isNull() && size_and_align_for_type(arg_ty, bytes);
+            bool indirect_record = false;
+            if (has_size) {
+                const RecordDecl* rd = arg_ty->getAsRecordDecl();
+                indirect_record = rd &&
+                    ((bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8) ||
+                     !rd->canPassInRegisters());
+                if (indirect_record) {
+                    // Microsoft x64 passes records larger than eight bytes through
+                    // a caller-owned temporary and puts only its pointer in the ABI
+                    // slot. The temporary remains necessary even when the pointer
+                    // itself fits in one of the four register slots.
+                    call_bytes = saturating_add_u64(call_bytes, bytes);
+                }
+            }
+            if (hidden_slots + slot_index >= 4) {
+                const uint64_t slot_bytes = indirect_record || !has_size
+                    ? 8 : std::max<uint64_t>(8, align_up_saturating(bytes, 8));
+                call_bytes = saturating_add_u64(call_bytes, slot_bytes);
+            }
+        }
+
         void record_win64_call(const CallExpr* call,
                                const FunctionDecl* callee,
                                const FunctionProtoType* indirect_proto) {
@@ -5319,20 +5352,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 } else if (indirect_proto && pidx < indirect_proto->getNumParams()) {
                     arg_ty = indirect_proto->getParamType(pidx);
                 }
-                uint64_t bytes = 0;
-                if (!size_and_align_for_type(arg_ty, bytes)) bytes = 8;
-                const RecordDecl* rd = arg_ty->getAsRecordDecl();
-                const bool indirect_record = rd &&
-                    ((bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8) ||
-                     !rd->canPassInRegisters());
-                const uint64_t slot_bytes = indirect_record
-                                            ? 8
-                                            : std::max<uint64_t>(
-                                                  8, align_up_saturating(bytes, 8));
                 const unsigned slot_index = is_static_subscript ? pidx : i;
-                if (hidden_slots + slot_index >= 4) {
-                    call_bytes = saturating_add_u64(call_bytes, slot_bytes);
-                }
+                record_win64_arg(arg_ty, slot_index, hidden_slots, call_bytes);
             }
             outgoing_args.emplace_back(effective_range(call), call_bytes);
             full_expr_outgoing_bytes = saturating_add_u64(full_expr_outgoing_bytes, call_bytes);
@@ -5658,6 +5679,24 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             if (ce->isPRValue() && !is_elided_prvalue_result(ce)) {
                 record_prvalue_temp(ce);
+            }
+            if (ctor->getType()->castAs<FunctionType>()->getCallConv() == CC_Win64 ||
+                (ctx.getTargetInfo().getTriple().getArch() == llvm::Triple::x86_64 &&
+                 ctx.getTargetInfo().getTriple().isOSWindows() &&
+                 ctor->getType()->castAs<FunctionType>()->getCallConv() != CC_X86_64SysV)) {
+                uint64_t call_bytes = 32;  // Microsoft x64 shadow space.
+                // Constructors pass `this` in the first Win64 argument slot.
+                for (unsigned i = 0; i < ce->getNumArgs(); ++i) {
+                    const QualType param_ty = i < ctor->getNumParams()
+                        ? ctor->getParamDecl(i)->getType() : QualType();
+                    record_win64_arg(param_ty, i, 1, call_bytes);
+                }
+                full_expr_outgoing_bytes =
+                    saturating_add_u64(full_expr_outgoing_bytes, call_bytes);
+                if (full_expr_outgoing_bytes > max_outgoing_bytes) {
+                    max_outgoing_bytes = full_expr_outgoing_bytes;
+                }
+                return true;
             }
             if (ctor->isCopyOrMoveConstructor() && !ctor->isVariadic() &&
                 ctor->getNumParams() <= 1 && ce->getNumArgs() <= 1) {

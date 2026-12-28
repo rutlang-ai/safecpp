@@ -5304,6 +5304,41 @@ void ok_ms_abi_static_subscript_slots() {
     (void)obj[1, 2, 3, 4, 5];
     (void)b;
 }
+struct Win64LargeRecord { char bytes[32768]; };
+extern Win64LargeRecord win64_large_record;
+extern void win64_take_large_record(Win64LargeRecord) __attribute__((ms_abi));
+extern void win64_take_large_record_ref(const Win64LargeRecord&) __attribute__((ms_abi));
+void bad_ms_abi_large_record_copy() {
+    win64_take_large_record(win64_large_record);  // expected-warning {{outgoing argument (32800 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+void ok_ms_abi_large_record_reference() {
+    char b[16340];
+    win64_take_large_record_ref(win64_large_record);
+    (void)b;
+}
+struct Win64SixArgCtor {
+    Win64SixArgCtor(int, int, int, int, int, int) __attribute__((ms_abi));
+    Win64SixArgCtor(int, int, int) __attribute__((ms_abi));
+};
+void bad_ms_abi_constructor_outgoing_stack() {  // expected-warning {{stack frame size of 'bad_ms_abi_constructor_outgoing_stack' (16409 bytes) exceeds limit (16384 bytes)}}
+    char b[16340];
+    Win64SixArgCtor value(1, 2, 3, 4, 5, 6);
+    (void)b;
+    (void)value;
+}
+void ok_ms_abi_constructor_outgoing_stack() {
+    char b[16320];
+    Win64SixArgCtor value(1, 2, 3);
+    (void)b;
+    (void)value;
+}
+struct Win64LargeRecordCtor {
+    Win64LargeRecordCtor(Win64LargeRecord) __attribute__((ms_abi));
+};
+void bad_ms_abi_large_record_constructor_copy() {  // expected-warning {{stack frame size of 'bad_ms_abi_large_record_constructor_copy' (32801 bytes) exceeds limit (16384 bytes)}}
+    Win64LargeRecordCtor value(win64_large_record);
+    (void)value;
+}
 
 // ---------------------------------------------------------------------------
 // Round 50 regression: resolve final overrider with using-declaration on concrete receiver

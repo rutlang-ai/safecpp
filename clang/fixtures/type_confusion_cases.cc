@@ -1602,6 +1602,122 @@ int bad_assign_inactive_struct_wrapping_deleted_union(const WrapInnerDeletedU& s
     return outer.w.u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'w' (active member is 'a')}}
 }
 
+// Codex P2 regression 23: invalidate pointee guards/aliases stored in pointer/ref fields
+struct BasePtrHolder {
+    Base* ptr;
+};
+struct BaseRefHolder {
+    Base& ref;
+};
+struct OuterBasePtrHolder {
+    BasePtrHolder inner;
+};
+struct RefUnionHolder {
+    RawPair& uref;
+};
+
+Derived* bad_holder_ptr_field_guard_invalidated_by_call(Base* p) {
+    BasePtrHolder h{p};
+    if (h.ptr->kind == NodeKind::Derived) {
+        mutate_saved_escape();
+        return static_cast<Derived*>(h.ptr);  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via static_cast without verified type-tag guard}}
+    }
+    return nullptr;
+}
+
+Derived* ok_holder_ptr_field_guard_without_call(Base* p) {
+    BasePtrHolder h{p};
+    if (h.ptr->kind == NodeKind::Derived) {
+        return static_cast<Derived*>(h.ptr);
+    }
+    return nullptr;
+}
+
+Derived* bad_holder_ref_field_guard_invalidated_by_call(Base& b) {
+    BaseRefHolder h{b};
+    if (h.ref.kind == NodeKind::Derived) {
+        mutate_saved_escape();
+        return &static_cast<Derived&>(h.ref);  // expected-warning {{[type] type confusion: unsafe downcast from 'Base&' to 'Derived&' via static_cast without verified type-tag guard}}
+    }
+    return nullptr;
+}
+
+Derived* ok_holder_ref_field_guard_without_call(Base& b) {
+    BaseRefHolder h{b};
+    if (h.ref.kind == NodeKind::Derived) {
+        return &static_cast<Derived&>(h.ref);
+    }
+    return nullptr;
+}
+
+Derived* bad_nested_holder_ptr_field_guard_invalidated_by_call(Base* p) {
+    OuterBasePtrHolder h{{p}};
+    if (h.inner.ptr->kind == NodeKind::Derived) {
+        mutate_saved_escape();
+        return static_cast<Derived*>(h.inner.ptr);  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via static_cast without verified type-tag guard}}
+    }
+    return nullptr;
+}
+
+int bad_holder_ref_union_invalidated_by_call(RawPair& u) {
+    RefUnionHolder h{u};
+    h.uref.a = 1;
+    mutate_saved_escape();
+    return h.uref.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+// Codex P2 regression 24: check enclosing union members when binding subobject references
+struct RefSubObjBox {
+    int x;
+};
+union RefSubObjUnion {
+    RefSubObjBox s;
+    float f;
+};
+
+int bad_nonconst_ref_to_inactive_union_subobject() {
+    RefSubObjUnion u{.f = 1.0f};
+    int& r = u.s.x;  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'f')}}
+    return r;
+}
+
+int bad_const_ref_to_inactive_union_subobject() {
+    RefSubObjUnion u{.f = 1.0f};
+    const int& r = u.s.x;  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'f')}}
+    return r;
+}
+
+int bad_rvalue_ref_to_inactive_union_subobject() {
+    RefSubObjUnion u{.f = 1.0f};
+    int&& r = static_cast<int&&>(u.s.x);  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'f')}}
+    return r;
+}
+
+int bad_nonconst_ref_to_uninit_union_subobject() {
+    RefSubObjUnion u;
+    int& r = u.s.x;  // expected-warning {{[type] read from uninitialized union member 's'}}
+    return r;
+}
+
+int ok_nonconst_ref_to_active_union_subobject() {
+    RefSubObjUnion u{.s = {7}};
+    int& r = u.s.x;
+    return r;
+}
+
+int ok_const_ref_to_cis_union_subobject() {
+    CisUnion u;
+    u.a = CisMsgA{1, 99};
+    const int& r = u.b.kind;
+    return r;
+}
+
+void ok_nonconst_ref_to_whole_union() {
+    RawPair u{.a = 1};
+    RawPair& r = u;
+    (void)r;
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

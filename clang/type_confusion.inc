@@ -74,6 +74,15 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             return false;
         }
 
+        bool has_ptr_or_ref_field() const {
+            for (const FieldDecl* f : fields) {
+                if (f && (f->getType()->isPointerType() || f->getType()->isReferenceType())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         bool is_local_object() const {
             return root != nullptr && root->hasLocalStorage() && !isa<ParmVarDecl>(root) &&
                    !root->getType()->isReferenceType() && !has_deref();
@@ -145,7 +154,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
         bool is_aliased_key(const PathKey& k) const {
             return k.root == nullptr || k.has_deref() || k.root->getType()->isReferenceType() ||
-                   k.root->hasGlobalStorage() || escaped_roots.count(k.root) != 0;
+                   k.has_ptr_or_ref_field() || k.root->hasGlobalStorage() ||
+                   escaped_roots.count(k.root) != 0;
         }
 
         void invalidate_all_deref_unions() {
@@ -188,8 +198,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         void invalidate_all_deref_guards() {
             auto is_pointee_key = [&](const PathKey& k) {
                 return k.root == nullptr || k.has_deref() || k.root->getType()->isPointerType() ||
-                       k.root->getType()->isReferenceType() || k.root->hasGlobalStorage() ||
-                       escaped_roots.count(k.root) != 0;
+                       k.root->getType()->isReferenceType() || k.has_ptr_or_ref_field() ||
+                       k.root->hasGlobalStorage() || escaped_roots.count(k.root) != 0;
             };
             auto erase_deref = [&](auto& map) {
                 for (auto it = map.begin(); it != map.end();) {
@@ -2212,20 +2222,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     const Expr* target =
                         vtype->isRValueReferenceType() ? unwrap_ref_cast_expr(init) : init;
                     if (diagnose && target) {
-                        if (is_const) {
-                            self.check_union_access(target, state, true, "read",
-                                                    init->getSourceRange());
-                        } else {
-                            const UnionAccessChain chain = extract_union_chain(target);
-                            if (chain_has_union_member(chain)) {
-                                const AccessStep& last = chain.steps.back();
-                                if (last.field && last.field->getParent() &&
-                                    last.field->getParent()->isUnion()) {
-                                    self.check_union_access(target, state, false, "read",
-                                                            init->getSourceRange());
-                                }
-                            }
-                        }
+                        self.check_union_access(target, state, is_const, "read",
+                                                init->getSourceRange());
                     }
                     if (!is_const && target) {
                         invalidate_escaped_expr(target);

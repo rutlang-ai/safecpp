@@ -3241,11 +3241,38 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         return false;
     }
 
+    // Truncates a field path at the outermost union member so overlapping union
+    // alternatives share one canonical taint key while preserving sibling fields
+    // outside the union (e.g. `s.u.a.value` -> `s.u`, leaving `s.pub_tag` distinct).
+    static FieldPath truncate_at_union_boundary(FieldPath fp) {
+        for (size_t i = 0; i < fp.second.size(); ++i) {
+            const FieldDecl* f = fp.second[i];
+            if (!f) continue;
+            const auto* parent = dyn_cast_or_null<RecordDecl>(f->getParent());
+            if (parent && parent->isUnion()) {
+                fp.second.resize(i);
+                break;
+            }
+        }
+        return fp;
+    }
+
+    static bool field_path_enters_union(const FieldPath& fp) {
+        for (const FieldDecl* f : fp.second) {
+            if (!f) continue;
+            const auto* parent = dyn_cast_or_null<RecordDecl>(f->getParent());
+            if (parent && parent->isUnion()) return true;
+        }
+        return false;
+    }
+
     static bool is_field_tainted(const FieldPath& path, const CryptoState& state) {
-        for (auto it = state.fields.lower_bound({path.first, {}});
-             it != state.fields.end() && it->first == path.first; ++it) {
-            if (CryptoState::is_prefix(it->second, path.second) ||
-                CryptoState::is_prefix(path.second, it->second))
+        const FieldPath norm = truncate_at_union_boundary(path);
+        if (norm.first && norm.second.empty() && state.vars.count(norm.first) != 0) return true;
+        for (auto it = state.fields.lower_bound({norm.first, {}});
+             it != state.fields.end() && it->first == norm.first; ++it) {
+            if (CryptoState::is_prefix(it->second, norm.second) ||
+                CryptoState::is_prefix(norm.second, it->second))
                 return true;
         }
         return false;
@@ -3690,9 +3717,12 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     }
 
     static bool field_path_has_tainted_offset(const FieldPath& path, const CryptoState& state) {
-        for (auto it = state.tainted_offset_fields.lower_bound({path.first, {}});
-             it != state.tainted_offset_fields.end() && it->first == path.first; ++it) {
-            if (CryptoState::is_prefix(it->second, path.second)) return true;
+        const FieldPath norm = truncate_at_union_boundary(path);
+        if (norm.first && norm.second.empty() && state.tainted_offset_vars.count(norm.first) != 0)
+            return true;
+        for (auto it = state.tainted_offset_fields.lower_bound({norm.first, {}});
+             it != state.tainted_offset_fields.end() && it->first == norm.first; ++it) {
+            if (CryptoState::is_prefix(it->second, norm.second)) return true;
         }
         return false;
     }
@@ -4330,8 +4360,14 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     void taint_write_targets(llvm::ArrayRef<WriteTarget> targets, CryptoState& state) {
         for (const WriteTarget& t : targets) {
             if (t.is_field) {
-                state.fields.insert(t.field);
-                record_enclosing_taint_write(t.field);
+                const FieldPath norm = truncate_at_union_boundary(t.field);
+                if (norm.first && norm.second.empty()) {
+                    state.vars.insert(norm.first);
+                    record_enclosing_taint_write(norm);
+                } else {
+                    state.fields.insert(norm);
+                    record_enclosing_taint_write(norm);
+                }
             } else if (t.var) {
                 state.vars.insert(t.var);
                 record_enclosing_taint_write({t.var, {}});
@@ -4367,17 +4403,24 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     }
 
     void add_tainted_offset_path(const FieldPath& fp, CryptoState& state) {
-        if (!fp.first && fp.second.empty()) return;
-        if (fp.second.empty()) {
-            state.tainted_offset_vars.insert(fp.first);
-            if (fp.first->hasLocalStorage() && current_fn &&
-                fp.first->getDeclContext() != current_fn)
-                enclosing_tainted_offset_writes.insert(fp);
+        const FieldPath norm = truncate_at_union_boundary(fp);
+        if (!norm.first && norm.second.empty()) {
+            if (fp.first == nullptr && !fp.second.empty()) {
+                state.tainted_offset_fields.insert(norm);
+                enclosing_tainted_offset_writes.insert(norm);
+            }
+            return;
+        }
+        if (norm.second.empty()) {
+            state.tainted_offset_vars.insert(norm.first);
+            if (norm.first->hasLocalStorage() && current_fn &&
+                norm.first->getDeclContext() != current_fn)
+                enclosing_tainted_offset_writes.insert(norm);
         } else {
-            state.tainted_offset_fields.insert(fp);
-            if (fp.first == nullptr || (fp.first->hasLocalStorage() && current_fn &&
-                                        fp.first->getDeclContext() != current_fn))
-                enclosing_tainted_offset_writes.insert(fp);
+            state.tainted_offset_fields.insert(norm);
+            if (norm.first == nullptr || (norm.first->hasLocalStorage() && current_fn &&
+                                          norm.first->getDeclContext() != current_fn))
+                enclosing_tainted_offset_writes.insert(norm);
         }
     }
 
@@ -4398,7 +4441,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     void clear_taint_strong(const WriteTarget& t, CryptoState& state) const {
         if (t.is_weak || t.via_indirection) return;
         if (t.is_field) {
-            state.erase_field_subtree(t.field);
+            if (!field_path_enters_union(t.field)) state.erase_field_subtree(t.field);
         } else if (t.var && !is_intrinsically_sensitive_decl(t.var)) {
             state.vars.erase(t.var);
             state.erase_all_fields_for(t.var);
@@ -4478,9 +4521,44 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (strong) {
             if (dst.second.empty())
                 dst_state.erase_all_tainted_offset_fields_for(dst.first);
-            else
+            else if (!field_path_enters_union(dst))
                 dst_state.erase_tainted_offset_fields_subtree(dst);
         }
+        auto insert_tainted_offset = [&](const FieldPath& fp) {
+            const FieldPath norm = truncate_at_union_boundary(fp);
+            if (!norm.first && norm.second.empty()) {
+                if (fp.first == nullptr && !fp.second.empty())
+                    dst_state.tainted_offset_fields.insert(norm);
+                return;
+            }
+            if (norm.second.empty())
+                dst_state.tainted_offset_vars.insert(norm.first);
+            else
+                dst_state.tainted_offset_fields.insert(norm);
+        };
+        auto apply_field_init = [&](const FieldDecl* field, const Expr* field_init) {
+            if (!field || !field_init) return;
+            FieldPath child = dst;
+            child.second.push_back(field->getCanonicalDecl());
+            if (field->getType()->isPointerType()) {
+                if (expr_has_tainted_pointer_offset(field_init, src_state))
+                    insert_tainted_offset(child);
+            } else if (field->getType()->isArrayType() &&
+                       context.getBaseElementType(field->getType())->isPointerType()) {
+                std::set<WriteTarget> unused_targets;
+                bool all_ok = true;
+                bool any_offset = false;
+                unsigned leaf_count = 0;
+                collect_ptr_array_init(field_init, src_state, unused_targets, all_ok, any_offset,
+                                       leaf_count);
+                if (any_offset) insert_tainted_offset(child);
+            } else if (field->getType()->isRecordType() ||
+                       (field->getType()->isArrayType() &&
+                        context.getBaseElementType(field->getType())->isRecordType())) {
+                apply_record_tainted_offset_fields(field_init, child, src_state, dst_state,
+                                                   /*strong=*/false, depth + 1);
+            }
+        };
         const Expr* expr = unwrap_value_wrappers(init);
         while (expr) {
             if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr);
@@ -4515,6 +4593,21 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             const auto* rec = target->getType()->getAsCXXRecordDecl();
             const auto* def = rec ? rec->getDefinition() : nullptr;
             if (!def) return;
+            if (def->isUnion()) {
+                if (target->getNumInits() > 0) {
+                    const FieldDecl* uf = target->getInitializedFieldInUnion();
+                    if (!uf) {
+                        for (const auto* field : def->fields()) {
+                            if (!field->isUnnamedBitField()) {
+                                uf = field;
+                                break;
+                            }
+                        }
+                    }
+                    apply_field_init(uf, target->getInit(0));
+                }
+                return;
+            }
             unsigned idx = 0;
             for (unsigned b = 0; b < def->getNumBases() && idx < target->getNumInits(); ++b) {
                 apply_record_tainted_offset_fields(target->getInit(idx++), dst, src_state,
@@ -4522,27 +4615,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             for (const auto* field : def->fields()) {
                 if (field->isUnnamedBitField() || idx >= target->getNumInits()) continue;
-                const Expr* field_init = target->getInit(idx++);
-                FieldPath child = dst;
-                child.second.push_back(field->getCanonicalDecl());
-                if (field->getType()->isPointerType()) {
-                    if (expr_has_tainted_pointer_offset(field_init, src_state))
-                        dst_state.tainted_offset_fields.insert(std::move(child));
-                } else if (field->getType()->isArrayType() &&
-                           context.getBaseElementType(field->getType())->isPointerType()) {
-                    std::set<WriteTarget> unused_targets;
-                    bool all_ok = true;
-                    bool any_offset = false;
-                    unsigned leaf_count = 0;
-                    collect_ptr_array_init(field_init, src_state, unused_targets, all_ok,
-                                           any_offset, leaf_count);
-                    if (any_offset) dst_state.tainted_offset_fields.insert(std::move(child));
-                } else if (field->getType()->isRecordType() ||
-                           (field->getType()->isArrayType() &&
-                            context.getBaseElementType(field->getType())->isRecordType())) {
-                    apply_record_tainted_offset_fields(field_init, child, src_state, dst_state,
-                                                       /*strong=*/false, depth + 1);
-                }
+                apply_field_init(field, target->getInit(idx++));
             }
             return;
         }
@@ -4570,27 +4643,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             for (const auto* field : def->fields()) {
                 if (field->isUnnamedBitField() || idx >= inits.size()) continue;
-                const Expr* field_init = inits[idx++];
-                FieldPath child = dst;
-                child.second.push_back(field->getCanonicalDecl());
-                if (field->getType()->isPointerType()) {
-                    if (expr_has_tainted_pointer_offset(field_init, src_state))
-                        dst_state.tainted_offset_fields.insert(std::move(child));
-                } else if (field->getType()->isArrayType() &&
-                           context.getBaseElementType(field->getType())->isPointerType()) {
-                    std::set<WriteTarget> unused_targets;
-                    bool all_ok = true;
-                    bool any_offset = false;
-                    unsigned leaf_count = 0;
-                    collect_ptr_array_init(field_init, src_state, unused_targets, all_ok,
-                                           any_offset, leaf_count);
-                    if (any_offset) dst_state.tainted_offset_fields.insert(std::move(child));
-                } else if (field->getType()->isRecordType() ||
-                           (field->getType()->isArrayType() &&
-                            context.getBaseElementType(field->getType())->isRecordType())) {
-                    apply_record_tainted_offset_fields(field_init, child, src_state, dst_state,
-                                                       /*strong=*/false, depth + 1);
-                }
+                apply_field_init(field, inits[idx++]);
             }
             return;
         }
@@ -5223,10 +5276,12 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     if (rhs_has_offset_taint) {
                         add_tainted_offset_path(key, state);
                     } else {
-                        if (targets[0].is_field)
-                            state.erase_tainted_offset_fields_subtree(targets[0].field);
-                        else if (targets[0].var)
+                        if (targets[0].is_field) {
+                            if (!field_path_enters_union(targets[0].field))
+                                state.erase_tainted_offset_fields_subtree(targets[0].field);
+                        } else if (targets[0].var) {
                             state.tainted_offset_vars.erase(targets[0].var);
+                        }
                     }
                 } else {
                     weaken_ptr_targets(lhs_expr, state);
@@ -6407,22 +6462,24 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             if (auto tit = lambda_tainted_caps.find(closure); tit != lambda_tainted_caps.end()) {
                 for (const FieldPath& fp : tit->second) {
-                    if (fp.second.empty() && fp.first)
-                        state.vars.insert(fp.first);
-                    else if (!fp.second.empty())
-                        state.fields.insert(fp);
-                    record_enclosing_taint_write(fp);
+                    const FieldPath norm = truncate_at_union_boundary(fp);
+                    if (norm.second.empty() && norm.first)
+                        state.vars.insert(norm.first);
+                    else
+                        state.fields.insert(norm);
+                    record_enclosing_taint_write(norm);
                 }
             }
             if (auto toit = lambda_tainted_offset_caps.find(closure);
                 toit != lambda_tainted_offset_caps.end()) {
                 for (const FieldPath& fp : toit->second) {
+                    const FieldPath norm = truncate_at_union_boundary(fp);
                     add_tainted_offset_path(fp, state);
-                    if (fp.second.empty() && fp.first)
-                        state.vars.insert(fp.first);
-                    else if (!fp.second.empty())
-                        state.fields.insert(fp);
-                    record_enclosing_taint_write(fp);
+                    if (norm.second.empty() && norm.first)
+                        state.vars.insert(norm.first);
+                    else
+                        state.fields.insert(norm);
+                    record_enclosing_taint_write(norm);
                 }
             }
             if (auto wit = lambda_wiped_caps.find(callee); wit != lambda_wiped_caps.end()) {
@@ -7834,7 +7891,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (field->isUnnamedBitField() || is_sensitive_metadata_field(field)) continue;
             FieldPath child = root;
             child.second.push_back(field->getCanonicalDecl());
-            state.fields.insert(child);
+            state.fields.insert(truncate_at_union_boundary(child));
             const QualType fty = field->getType().getNonReferenceType();
             const QualType elem_ty =
                 fty->isArrayType() ? context.getBaseElementType(fty) : fty;
@@ -7885,8 +7942,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         const QualType field_ty = field->getType().getNonReferenceType();
 
         if (is_intrinsically_sensitive_decl(field) || expr_is_sensitive(init_expr, state))
-            state.fields.insert(dst_path);
-        else
+            state.fields.insert(truncate_at_union_boundary(dst_path));
+        else if (!field_path_enters_union(dst_path))
             state.erase_field_subtree(dst_path);
 
         if (field->getType()->isReferenceType()) {
@@ -7901,7 +7958,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             state.set_ptr_targets(dst_path, ptr_targets, ptr_ok);
             if (expr_has_tainted_pointer_offset(init_expr, state))
                 add_tainted_offset_path(dst_path, state);
-            else
+            else if (!field_path_enters_union(dst_path))
                 state.erase_tainted_offset_fields_subtree(dst_path);
         } else if (field_ty->isArrayType() &&
                    context.getBaseElementType(field_ty)->isPointerType()) {
@@ -7921,7 +7978,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             state.ptr_unknown.insert(dst_path);
             if (any_offset)
                 add_tainted_offset_path(dst_path, state);
-            else
+            else if (!field_path_enters_union(dst_path))
                 state.erase_tainted_offset_fields_subtree(dst_path);
         } else if (field_ty->isRecordType() ||
                    (field_ty->isArrayType() &&

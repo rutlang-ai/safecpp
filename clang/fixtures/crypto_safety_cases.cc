@@ -6235,4 +6235,126 @@ void bad_rule_d_sol_r52_free_wipe_soundness() {
     free_wipe_mi_base_cast(k6);
 }
 
+// Round 53: propagate sensitivity across overlapping union members without tainting siblings.
+struct UnionA {
+    u8 value;
+};
+
+struct UnionB {
+    u8 value;
+};
+
+union OverlapU {
+    UnionA a;
+    UnionB b;
+};
+
+struct NestedUnionStruct {
+    OverlapU u;
+    u8 pub_tag;
+};
+
+struct AnonUnionStruct {
+    union {
+        UnionA a;
+        UnionB b;
+    };
+    u8 pub_tag;
+};
+
+struct UnionBig {
+    u8 x;
+    u8 y;
+};
+
+union PartialClearU {
+    UnionBig a;
+    u8 b;
+};
+
+union PtrOverlapU {
+    const u8* p;
+    const u8* q;
+};
+
+union MixedPtrOverlapU {
+    u8 dummy;
+    const u8* q;
+};
+
+struct NestedPtrOverlapStruct {
+    PtrOverlapU u;
+    const u8* pub_ptr;
+};
+
+void bad_rule_c_union_overlap(u8 secret SAFECPP_SENSITIVE) {
+    OverlapU u{};
+    u.a.value = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (u.b.value) use_public(1);
+
+    OverlapU u_init{.a = {secret}};
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (u_init.b.value) use_public(2);
+
+    OverlapU u_ptr{};
+    u8* p = &u_ptr.a.value;
+    *p = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (u_ptr.b.value) use_public(3);
+
+    PartialClearU u_partial{};
+    u_partial.a.y = secret;
+    u_partial.b = 0;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (u_partial.a.y) use_public(4);
+}
+
+void bad_and_good_rule_c_nested_and_anon_union(u8 secret SAFECPP_SENSITIVE) {
+    NestedUnionStruct s{};
+    s.u.a.value = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (s.u.b.value) use_public(1);
+    if (s.pub_tag) use_public(2);
+
+    AnonUnionStruct a{};
+    a.a.value = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (a.b.value) use_public(3);
+    if (a.pub_tag) use_public(4);
+}
+
+u8 bad_rule_c_union_ptr_offset_overlap(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    PtrOverlapU u{};
+    u.p = table + secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    u8 r = *u.q;
+
+    PtrOverlapU u_init{.p = table + secret};
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    r += *u_init.q;
+
+    MixedPtrOverlapU u_mixed{.q = table + secret};
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    r += *u_mixed.q;
+
+    NestedPtrOverlapStruct s{{.p = table + secret}, table};
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    r += *s.u.q;
+    r += *s.pub_ptr;
+    return r;
+}
+
+void good_rule_c_union_full_overwrite(u8 secret SAFECPP_SENSITIVE) {
+    OverlapU u{};
+    u.a.value = secret;
+    u = OverlapU{};
+    if (u.b.value) use_public(1);
+
+    NestedUnionStruct s{};
+    s.u.a.value = secret;
+    s.u = OverlapU{};
+    if (s.u.b.value) use_public(2);
+}
+
 }  // namespace crypto_cases

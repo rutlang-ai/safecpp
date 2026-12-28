@@ -1411,3 +1411,82 @@ int ok_out_of_line_nested_user_ctor_not_expanded() {
     (void)o;
     return 0;
 }
+
+unsigned bad_cond_ref_alias_escape(unsigned d, bool c) {
+    if (!d) return 0;
+    unsigned other = 0;
+    unsigned& a = c ? d : other;
+    a = 2;
+    return 1 + bad_cond_ref_alias_escape(d - 1, c);  // expected-warning {{recursive call to 'bad_cond_ref_alias_escape' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_cond_assign_escape(unsigned d, bool c) {
+    if (!d) return 0;
+    unsigned other = 0;
+    (c ? d : other) = 2;
+    return 1 + bad_cond_assign_escape(d - 1, c);  // expected-warning {{recursive call to 'bad_cond_assign_escape' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_comma_ref_alias_escape(unsigned d) {
+    if (!d) return 0;
+    unsigned other = 0;
+    unsigned& a = (other = 1, d);
+    a = 2;
+    return 1 + bad_comma_ref_alias_escape(d - 1);  // expected-warning {{recursive call to 'bad_comma_ref_alias_escape' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_cond_const_ref_const_cast(unsigned d, bool c) {
+    if (!d) return 0;
+    unsigned other = 0;
+    const unsigned& r = c ? d : other;
+    const_cast<unsigned&>(r) = 2;
+    return 1 + bad_cond_const_ref_const_cast(d - 1, c);  // expected-warning {{recursive call to 'bad_cond_const_ref_const_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+int bad_cond_budget_ref_reset(safecpp::recursion_budget<16> b, bool c) {
+    safecpp::recursion_budget<16> other;
+    safecpp::recursion_budget<16>& a = c ? b : other;
+    a = safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return 1 + bad_cond_budget_ref_reset(next, c);  // expected-warning {{recursive call to 'bad_cond_budget_ref_reset' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+unsigned ok_cond_const_ref_read_only(unsigned d, bool c) {
+    if (!d) return 0;
+    unsigned other = 0;
+    const unsigned& r = c ? d : other;
+    (void)r;
+    return 1 + ok_cond_const_ref_read_only(d - 1, c);
+}
+
+int bad_default_ctor_member_init_rec();
+struct DefaultCtorMemberInitRec {
+    int n = bad_default_ctor_member_init_rec();
+};
+int bad_default_ctor_member_init_rec() {
+    DefaultCtorMemberInitRec s;  // expected-warning {{recursive call to 'bad_default_ctor_member_init_rec' via defaulted constructor 'bad_default_ctor_member_init_rec' has no bounded depth guard}}
+    return s.n;
+}
+
+int bad_explicit_default_ctor_member_init_rec();
+struct ExplicitDefaultCtorMemberInitRec {
+    int n = bad_explicit_default_ctor_member_init_rec();
+    ExplicitDefaultCtorMemberInitRec() = default;
+};
+int bad_explicit_default_ctor_member_init_rec() {
+    ExplicitDefaultCtorMemberInitRec s;  // expected-warning {{recursive call to 'bad_explicit_default_ctor_member_init_rec' via defaulted constructor 'bad_explicit_default_ctor_member_init_rec' has no bounded depth guard}}
+    return s.n;
+}
+
+int ok_unreachable_default_ctor_member_init_rec();
+struct DeadDefaultCtorMemberInit {
+    int n = ok_unreachable_default_ctor_member_init_rec();
+};
+int ok_unreachable_default_ctor_member_init_rec() {
+    if (false) {
+        DeadDefaultCtorMemberInit s;
+        (void)s;
+    }
+    return 0;
+}

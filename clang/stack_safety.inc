@@ -399,6 +399,55 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         return extract_addrof_var(e);
     }
 
+    static void collect_lvalue_targets(const Expr* expr,
+                                       llvm::SmallVectorImpl<const VarDecl*>& out,
+                                       unsigned depth = 0) {
+        if (!expr || depth > 16) return;
+        const Expr* e = strip_budget_wrappers(expr);
+        if (!e) return;
+        if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+            collect_lvalue_targets(cond->getTrueExpr(), out, depth + 1);
+            collect_lvalue_targets(cond->getFalseExpr(), out, depth + 1);
+            return;
+        }
+        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(e)) {
+            collect_lvalue_targets(bcond->getCommon(), out, depth + 1);
+            collect_lvalue_targets(bcond->getFalseExpr(), out, depth + 1);
+            return;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                collect_lvalue_targets(bo->getRHS(), out, depth + 1);
+                return;
+            }
+            if (bo->getOpcode() == BO_Assign) {
+                collect_lvalue_targets(bo->getLHS(), out, depth + 1);
+                return;
+            }
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_Deref || uo->getOpcode() == UO_AddrOf) {
+                collect_lvalue_targets(uo->getSubExpr(), out, depth + 1);
+                return;
+            }
+        }
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (callee && callee->getIdentifier() && call->getNumArgs() == 1 &&
+                (callee->getIdentifier()->getName() == "__builtin_addressof" ||
+                 (callee->isInStdNamespace() &&
+                  callee->getIdentifier()->getName() == "addressof"))) {
+                collect_lvalue_targets(call->getArg(0), out, depth + 1);
+                return;
+            }
+        }
+        if (const auto* ref = dyn_cast<DeclRefExpr>(e)) {
+            if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
+                out.push_back(var);
+            }
+        }
+    }
+
     static bool is_budget_factory_call(const Expr* expr) {
         const auto* call = dyn_cast_or_null<CallExpr>(strip_budget_wrappers(expr));
         if (!call) return false;
@@ -1264,14 +1313,34 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         llvm::DenseMap<const UnaryOperator*, LocalIntFact>& post_ops;
         const llvm::DenseSet<const Expr*>& exempted_addrof_exprs;
 
-        void escape_const_alias_or_var(const Expr* expr) {
-            const Expr* stripped = strip_wrappers(expr);
-            if (!stripped) return;
-            if (const VarDecl* v = extract_local_var(stripped)) {
-                escape_var(state, v);
-            } else if (const VarDecl* target = extract_addrof_var(stripped)) {
+        void escape_lvalue_targets(const Expr* expr) {
+            llvm::SmallVector<const VarDecl*, 4> targets;
+            collect_lvalue_targets(expr, targets);
+            for (const VarDecl* target : targets) {
                 escape_var(state, target);
             }
+        }
+
+        void record_const_aliases(const VarDecl* dst, const Expr* init) {
+            llvm::SmallVector<const VarDecl*, 4> targets;
+            collect_lvalue_targets(init, targets);
+            if (targets.empty()) return;
+            std::set<const VarDecl*> resolved;
+            for (const VarDecl* target : targets) {
+                auto ait = state.const_aliases.find(target);
+                if (ait != state.const_aliases.end()) {
+                    resolved.insert(ait->second.begin(), ait->second.end());
+                } else {
+                    resolved.insert(target);
+                }
+            }
+            if (!resolved.empty()) {
+                state.const_aliases[dst] = std::move(resolved);
+            }
+        }
+
+        void escape_const_alias_or_var(const Expr* expr) {
+            escape_lvalue_targets(expr);
         }
 
     public:
@@ -1306,7 +1375,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                             if (!var->getType().getNonReferenceType().isConstQualified()) {
                                 escape_var(state, var);
                                 if (var->isInitCapture() && var->getInit()) {
-                                    escape_var(state, extract_budget_var(var->getInit()));
+                                    escape_lvalue_targets(var->getInit());
                                 }
                             }
                         }
@@ -1338,32 +1407,16 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 // Binding a non-const reference aliases the target; invalidate target immediately
                 // and never track the non-const reference as an independent value.
                 if (is_nonconst_ref_type(var->getType())) {
-                    escape_var(state, extract_budget_var(init));
+                    escape_lvalue_targets(init);
                     continue;
                 }
                 if (var->getType()->isReferenceType()) {
-                    if (const VarDecl* target = extract_budget_var(init)) {
-                        auto ait = state.const_aliases.find(target);
-                        if (ait != state.const_aliases.end()) {
-                            state.const_aliases[var] = ait->second;
-                        } else {
-                            state.const_aliases[var] = {target};
-                        }
-                    }
+                    record_const_aliases(var, init);
                     continue;
                 }
                 if (var->getType()->isPointerType() &&
                     var->getType()->getPointeeType().isConstQualified()) {
-                    if (const VarDecl* target = extract_addrof_var(init)) {
-                        state.const_aliases[var] = {target};
-                    } else if (const VarDecl* alias = extract_local_var(init)) {
-                        auto ait = state.const_aliases.find(alias);
-                        if (ait != state.const_aliases.end()) {
-                            state.const_aliases[var] = ait->second;
-                        } else if (alias->getType()->isPointerType()) {
-                            state.const_aliases[var] = {alias};
-                        }
-                    }
+                    record_const_aliases(var, init);
                 }
                 if (is_recursion_budget_type(var->getType())) {
                     if (is_budget_factory_call(init)) {
@@ -1427,7 +1480,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (idx >= sem->getNumInits()) break;
                 const Expr* init = sem->getInit(idx++);
                 if (is_nonconst_ref_type(field->getType())) {
-                    escape_var(state, extract_budget_var(init));
+                    escape_lvalue_targets(init);
                 }
             }
             return true;
@@ -1439,7 +1492,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (!ctor) return true;
             for (unsigned i = 0; i < ce->getNumArgs() && i < ctor->getNumParams(); ++i) {
                 if (is_nonconst_ref_type(ctor->getParamDecl(i)->getType())) {
-                    escape_var(state, extract_budget_var(ce->getArg(i)));
+                    escape_lvalue_targets(ce->getArg(i));
                 }
             }
             return true;
@@ -1449,20 +1502,14 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             const BinaryOperatorKind op = bo->getOpcode();
             if (op == BO_Assign) {
                 const auto* lhs_var = extract_local_var(bo->getLHS());
-                if (!lhs_var) return true;
+                if (!lhs_var) {
+                    escape_lvalue_targets(bo->getLHS());
+                    return true;
+                }
                 invalidate_var_facts(state, lhs_var);
                 if (lhs_var->getType()->isPointerType() &&
                     lhs_var->getType()->getPointeeType().isConstQualified()) {
-                    if (const VarDecl* target = extract_addrof_var(bo->getRHS())) {
-                        state.const_aliases[lhs_var] = {target};
-                    } else if (const VarDecl* alias = extract_local_var(bo->getRHS())) {
-                        auto ait = state.const_aliases.find(alias);
-                        if (ait != state.const_aliases.end()) {
-                            state.const_aliases[lhs_var] = ait->second;
-                        } else if (alias->getType()->isPointerType()) {
-                            state.const_aliases[lhs_var] = {alias};
-                        }
-                    }
+                    record_const_aliases(lhs_var, bo->getRHS());
                     // If a mutable alias to lhs_var already exists, the newly
                     // assigned target is immediately reachable through it.
                     if (state.escaped_vars.count(lhs_var) != 0) {
@@ -1531,7 +1578,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             if (bo->isCompoundAssignmentOp()) {
                 const auto* lhs_var = extract_local_var(bo->getLHS());
-                if (!lhs_var) return true;
+                if (!lhs_var) {
+                    escape_lvalue_targets(bo->getLHS());
+                    return true;
+                }
                 invalidate_var_facts(state, lhs_var);
                 if (state.escaped_vars.count(lhs_var) != 0) return true;
                 const ParmVarDecl* origin = nullptr;
@@ -1566,13 +1616,16 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             const UnaryOperatorKind op = uo->getOpcode();
             if (op == UO_AddrOf) {
                 if (exempted_addrof_exprs.count(uo) == 0 && !is_const_only_pointer_use(ctx, uo)) {
-                    escape_var(state, extract_local_var(uo->getSubExpr()));
+                    escape_lvalue_targets(uo->getSubExpr());
                 }
                 return true;
             }
             if (op == UO_PreDec || op == UO_PostDec || op == UO_PreInc || op == UO_PostInc) {
                 const auto* var = extract_local_var(uo->getSubExpr());
-                if (!var) return true;
+                if (!var) {
+                    escape_lvalue_targets(uo->getSubExpr());
+                    return true;
+                }
                 invalidate_var_facts(state, var);
                 if (state.escaped_vars.count(var) != 0) return true;
                 const ParmVarDecl* origin = nullptr;
@@ -1672,7 +1725,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (is_addressof_builtin_call(call)) {
                 if (exempted_addrof_exprs.count(call) == 0 &&
                     !is_const_only_pointer_use(ctx, call)) {
-                    escape_var(state, extract_local_var(call->getArg(0)));
+                    escape_lvalue_targets(call->getArg(0));
                 }
                 return true;
             }
@@ -1723,6 +1776,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     if (pt->isPointerType() && !pt->getPointeeType().isConstQualified()) {
                         escape_var(state, target);
                     }
+                } else if (QualType pt = a->getType().getCanonicalType();
+                           pt->isPointerType() && !pt->getPointeeType().isConstQualified() &&
+                           !extract_local_var(a)) {
+                    escape_lvalue_targets(a);
                 } else if (callee) {
                     unsigned pidx = i;
                     if (isa<CXXOperatorCallExpr>(call) && isa<CXXMethodDecl>(callee) &&
@@ -1732,16 +1789,16 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     }
                     if (pidx < callee->getNumParams()) {
                         if (is_nonconst_ref_type(callee->getParamDecl(pidx)->getType())) {
-                            escape_var(state, extract_deref_or_var(a));
+                            escape_lvalue_targets(a);
                         }
                     }
                 } else if (indirect_proto) {
                     if (i < indirect_proto->getNumParams() &&
                         is_nonconst_ref_type(indirect_proto->getParamType(i))) {
-                        escape_var(state, extract_deref_or_var(a));
+                        escape_lvalue_targets(a);
                     }
                 } else if (a->isLValue() && !a->getType().isConstQualified()) {
-                    escape_var(state, extract_deref_or_var(a));
+                    escape_lvalue_targets(a);
                 }
             }
             return true;
@@ -2039,6 +2096,34 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 bool TraverseBlockDecl(BlockDecl*) { return true; }
                 bool TraverseTypeLoc(TypeLoc, bool = true) { return true; }
                 bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+                bool TraverseCXXDefaultArgExpr(CXXDefaultArgExpr* dae) {
+                    if (!dae || !dae->getExpr()) return true;
+                    const ParmVarDecl* param = dae->getParam();
+                    if (param && !owner.active_default_args.insert(param).second) return true;
+                    const bool ok = TraverseStmt(dae->getExpr());
+                    if (param) owner.active_default_args.erase(param);
+                    return ok;
+                }
+                bool TraverseInitListExpr(InitListExpr* ile) {
+                    if (!ile) return true;
+                    InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+                    if (!sem) sem = ile;
+                    for (Stmt* child : sem->inits()) {
+                        if (child && !TraverseStmt(child)) return false;
+                    }
+                    if (Expr* filler = sem->getArrayFiller()) {
+                        if (!TraverseStmt(filler)) return false;
+                    }
+                    return true;
+                }
+                bool TraverseCXXDefaultInitExpr(CXXDefaultInitExpr* die) {
+                    if (!die || !die->getExpr()) return true;
+                    const FieldDecl* field = die->getField();
+                    if (field && !owner.active_default_inits.insert(field).second) return true;
+                    const bool ok = TraverseStmt(die->getExpr());
+                    if (field) owner.active_default_inits.erase(field);
+                    return ok;
+                }
 
                 bool VisitCallExpr(CallExpr* call) {
                     const FunctionDecl* callee = call ? call->getDirectCallee() : nullptr;

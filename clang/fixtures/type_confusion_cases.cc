@@ -369,6 +369,22 @@ int ok_cis_read() {
     return u.b.kind;
 }
 
+int bad_cis_read_maybe_uninitialized(bool initialize) {
+    CisUnion u;
+    if (initialize) u.a = CisMsgA{1, 99};
+    return u.b.kind;  // expected-warning {{[type] unproven active union member 'b' on read}}
+}
+
+int ok_cis_read_initialized_on_every_path(bool choose_a) {
+    CisUnion u;
+    if (choose_a) {
+        u.a = CisMsgA{1, 99};
+    } else {
+        u.b = CisMsgB{2, 3.0f};
+    }
+    return u.b.kind;
+}
+
 float bad_cis_read_past_prefix() {
     CisUnion u;
     u.a = CisMsgA{1, 99};

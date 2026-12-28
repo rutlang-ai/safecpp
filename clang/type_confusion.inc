@@ -95,7 +95,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
     };
 
     struct UnionState {
-        enum class Kind { Uninitialized, Active, Unknown };
+        enum class Kind { Uninitialized, Active, PossiblyUninitialized, Unknown };
         Kind kind = Kind::Uninitialized;
         const FieldDecl* active_field = nullptr;
 
@@ -103,6 +103,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         static UnionState active(const FieldDecl* fd) {
             return {Kind::Active, fd ? fd->getCanonicalDecl() : nullptr};
         }
+        static UnionState possibly_uninitialized() { return {Kind::PossiblyUninitialized, nullptr}; }
         static UnionState unknown() { return {Kind::Unknown, nullptr}; }
 
         bool operator==(const UnionState& o) const {
@@ -113,6 +114,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
     static UnionState join_union(const UnionState& a, const UnionState& b) {
         if (a == b) return a;
+        if (a.kind == UnionState::Kind::PossiblyUninitialized ||
+            b.kind == UnionState::Kind::PossiblyUninitialized ||
+            a.kind == UnionState::Kind::Uninitialized ||
+            b.kind == UnionState::Kind::Uninitialized) {
+            return UnionState::possibly_uninitialized();
+        }
         return UnionState::unknown();
     }
 
@@ -2195,6 +2202,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (ustate.kind == UnionState::Kind::Uninitialized) {
                 report(diag_range, std::string(verb) + " from uninitialized union member '" +
                                        mname + "'");
+                return;
+            }
+            if (ustate.kind == UnionState::Kind::PossiblyUninitialized) {
+                report(diag_range,
+                       "unproven active union member '" + mname + "' on " + std::string(verb));
                 return;
             }
             if (ustate.kind == UnionState::Kind::Active) {

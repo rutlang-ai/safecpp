@@ -3875,6 +3875,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         const Stmt* root_stmt;
         bool suppress_nested = false;
         unsigned default_expr_depth = 0;
+        bool has_aggregate_prefix = false;
+        PathKey aggregate_prefix;
 
         bool skip_cfg_child(Stmt* s) const {
             return !suppress_nested && s && s != root_stmt && cfg_stmts.count(s) != 0;
@@ -4307,8 +4309,35 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
             }
             if (!has_def_init) {
-                for (Expr* fi : inits) {
-                    if (fi && !TraverseStmt(fi)) return false;
+                if (!has_aggregate_prefix || !rd || rd->isUnion() ||
+                    (cxx && cxx->getNumBases() != 0)) {
+                    for (Expr* fi : inits) {
+                        if (fi && !TraverseStmt(fi)) return false;
+                    }
+                    return walk_done();
+                }
+                size_t idx = cxx ? cxx->getNumBases() : 0;
+                if (rd) {
+                    for (const FieldDecl* fd : rd->fields()) {
+                        if (fd->isBitField() && !fd->getDeclName()) continue;
+                        if (idx >= inits.size()) break;
+                        Expr* fi = inits[idx++];
+                        if (!fi) continue;
+                        const bool had_prefix = has_aggregate_prefix;
+                        const PathKey saved_prefix = aggregate_prefix;
+                        if (has_aggregate_prefix) {
+                            aggregate_prefix.fields.push_back(fd->getCanonicalDecl());
+                        }
+                        if (!TraverseStmt(fi)) return false;
+                        const RecordDecl* field_rd =
+                            fd->getType().getCanonicalType()->getAsRecordDecl();
+                        if (had_prefix && field_rd && record_contains_union(field_rd)) {
+                            self.seed_union_from_init(state, aggregate_prefix, fd->getType(), fi,
+                                                      false, false, 0);
+                        }
+                        has_aggregate_prefix = had_prefix;
+                        aggregate_prefix = saved_prefix;
+                    }
                 }
                 return walk_done();
             }
@@ -4439,10 +4468,26 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                          std::map<PathKey, std::set<std::string>>{});
                         }
                         self.skip_this_root = prev_skip_this;
+                        const bool had_prefix = has_aggregate_prefix;
+                        const PathKey saved_prefix = aggregate_prefix;
+                        if (has_aggregate_prefix) {
+                            aggregate_prefix.fields.push_back(fd->getCanonicalDecl());
+                        }
                         if (!TraverseStmt(fi)) {
                             ok = false;
+                            has_aggregate_prefix = had_prefix;
+                            aggregate_prefix = saved_prefix;
                             break;
                         }
+                        const RecordDecl* explicit_field_rd =
+                            fd->getType().getCanonicalType()->getAsRecordDecl();
+                        if (had_prefix && explicit_field_rd &&
+                            record_contains_union(explicit_field_rd)) {
+                            self.seed_union_from_init(state, aggregate_prefix, fd->getType(), fi,
+                                                      false, false, 0);
+                        }
+                        has_aggregate_prefix = had_prefix;
+                        aggregate_prefix = saved_prefix;
                         if (expr_may_have_call(fi)) saw_call = true;
                         extract_this(state.unions, saved_outer_unions);
                         extract_this(state.proven_derived, saved_outer_derived);
@@ -4948,7 +4993,16 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 // subexpressions execute prior to `DeclStmt`). `skip_cfg_child` prevents
                 // double-visiting subexpressions that are already standalone `CFGStmt`s.
                 if (init) {
+                    const bool had_prefix = has_aggregate_prefix;
+                    const PathKey saved_prefix = aggregate_prefix;
+                    const RecordDecl* init_rd = vtype->getAsRecordDecl();
+                    if (init_rd && !init_rd->isUnion() && record_contains_union(init_rd)) {
+                        has_aggregate_prefix = true;
+                        aggregate_prefix = vkey;
+                    }
                     TraverseStmt(init);
+                    has_aggregate_prefix = had_prefix;
+                    aggregate_prefix = saved_prefix;
                 }
 
                 // Track local aliases for dynamic_cast and tag fields.
@@ -5691,6 +5745,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             const CXXMethodDecl* md = mc->getMethodDecl();
             const Expr* obj = mc->getImplicitObjectArgument();
             if (md && isa<CXXDestructorDecl>(md) && obj) {
+                // Apply arbitrary destructor effects before recording the lifetime end;
+                // otherwise aliased facts written below are immediately widened to Unknown.
+                if (!md->isTrivial()) {
+                    state.invalidate_all_deref_unions();
+                    state.invalidate_all_deref_guards();
+                }
                 const Expr* receiver = strip_trivial(obj);
                 for (unsigned depth = 0; receiver && depth < 8; ++depth) {
                     const auto* opaque = dyn_cast<OpaqueValueExpr>(receiver);
@@ -5700,10 +5760,6 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 const ConditionalOperator* conditional =
                     dyn_cast_or_null<ConditionalOperator>(receiver);
                 if (conditional) {
-                    if (!md->isTrivial()) {
-                        state.invalidate_all_deref_unions();
-                        state.invalidate_all_deref_guards();
-                    }
                     for (const Expr* branch : {conditional->getTrueExpr(),
                                                conditional->getFalseExpr()}) {
                         const UnionAccessChain branch_chain = extract_union_chain(branch);
@@ -5779,7 +5835,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                                           UnionState::uninitialized());
                             }
                         }
-                        if (state.is_aliased_key(obj_key) || !md->isTrivial()) {
+                        if (md->isTrivial() && state.is_aliased_key(obj_key)) {
                             state.invalidate_all_deref_unions();
                             state.invalidate_all_deref_guards();
                         }
@@ -5788,9 +5844,6 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         state.invalidate_all_deref_unions();
                         state.invalidate_all_deref_guards();
                     }
-                } else if (!md->isTrivial()) {
-                    state.invalidate_all_deref_unions();
-                    state.invalidate_all_deref_guards();
                 }
                 return true;
             }

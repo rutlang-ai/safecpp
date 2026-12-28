@@ -58,6 +58,66 @@ union RawPair {
     float b;
 };
 
+union AggregateInitUnion {
+    int a;
+    float b;
+};
+struct AggregateInitHolder {
+    AggregateInitUnion u;
+    int n;
+};
+struct AggregateInitHolderWithDefault {
+    AggregateInitUnion u;
+    int n;
+    int fallback = 0;
+};
+
+int ok_aggregate_init_reads_earlier_field() {
+    AggregateInitHolder h{{.a = 42}, h.u.a};
+    return h.n;
+}
+
+int ok_aggregate_init_reads_earlier_field_with_default() {
+    AggregateInitHolderWithDefault h{{.a = 42}, h.u.a};
+    return h.n;
+}
+
+int bad_aggregate_init_reads_inactive_earlier_field() {
+    AggregateInitHolder h{{.a = 42}, static_cast<int>(h.u.b)};  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return h.n;
+}
+
+union AggregateArrayUnion {
+    int scalar;
+    int values[2];
+    float other;
+};
+float bad_array_union_init_inactive_read() {
+    AggregateArrayUnion value{.values = {42, 43}};
+    return value.other;  // expected-warning {{[type] union type confusion: reading inactive member 'other' (active member is 'values')}}
+}
+
+struct GlobalDtorA {
+    int x;
+    ~GlobalDtorA() {}
+};
+struct GlobalDtorB {
+    int x;
+};
+union GlobalDtorUnion {
+    GlobalDtorA a;
+    GlobalDtorB b;
+    GlobalDtorUnion() : a{} {}
+    ~GlobalDtorUnion() {}
+};
+static GlobalDtorUnion global_dtor_union;
+
+int bad_global_read_after_destructor() {
+    global_dtor_union.a.x = 1;
+    global_dtor_union.a.~GlobalDtorA();
+    return global_dtor_union.a.x;  // expected-warning {{[type] read from uninitialized union member 'a'}}
+}
+
 int ok_union_write_read() {
     RawPair u;
     u.a = 42;

@@ -6066,6 +6066,14 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         ? ctor->getParamDecl(i)->getType() : QualType();
                     record_win64_arg(param_ty, i, 1, call_bytes);
                 }
+                // Microsoft x64 adds a hidden most-derived flag after the
+                // explicit arguments of constructors for classes with virtual
+                // bases. It occupies the next ABI slot and can spill to the
+                // caller's stack even though it is not present in the AST.
+                if (ctx.getTargetInfo().getTriple().isWindowsMSVCEnvironment() &&
+                    ctor->getParent()->getNumVBases() != 0) {
+                    record_win64_arg(ctx.IntTy, ce->getNumArgs(), 1, call_bytes);
+                }
                 full_expr_outgoing_bytes =
                     saturating_add_u64(full_expr_outgoing_bytes, call_bytes);
                 if (full_expr_outgoing_bytes > max_outgoing_bytes) {

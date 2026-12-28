@@ -344,6 +344,14 @@ if(SAFECPP_BUILD_TESTS)
                     -Xclang -add-plugin -Xclang safecpp-uaf-stack-gate
                     -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/stack_safety_win64_destructor_cases.cc
             )
+            add_test(NAME test_safecpp_stack_safety_win64_constructors
+                COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -target x86_64-pc-windows-msvc
+                    -fsyntax-only -ferror-limit=0 -fno-exceptions
+                    -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                    -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
+                    -Xclang -add-plugin -Xclang safecpp-uaf-stack-gate
+                    -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/stack_safety_win64_constructor_cases.cc
+            )
             foreach(suite IN ITEMS contract resource view init_contract span loop interval input callback storage_invalidation reentrant)
                 add_test(NAME test_safecpp_uaf_${suite}s
                     COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0 -Werror=thread-safety

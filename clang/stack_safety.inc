@@ -1468,6 +1468,21 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     if (state.escaped_vars.count(lhs_var) != 0) {
                         escape_var(state, lhs_var);
                     }
+                    if (is_recursion_budget_type(lhs_var->getType())) {
+                        state.budgets.erase(lhs_var);
+                        if (state.escaped_vars.count(lhs_var) == 0) {
+                            if (is_budget_factory_call(bo->getRHS())) {
+                                BudgetFact bf;
+                                bf.from_factory = true;
+                                state.budgets[lhs_var] = bf;
+                            } else if (const auto* src = extract_budget_var(bo->getRHS())) {
+                                auto it = state.budgets.find(src);
+                                if (it != state.budgets.end()) {
+                                    state.budgets[lhs_var] = it->second;
+                                }
+                            }
+                        }
+                    }
                     return true;
                 }
                 if (is_recursion_budget_type(lhs_var->getType())) {
@@ -2043,7 +2058,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         owner.emit_implicit_ctor_edge(it->second, anchor_expr, range);
                         return true;
                     }
-                    if (!c->isTrivial() && !c->isDeleted()) {
+                    if (c->isDefaulted() && !c->isTrivial() && !c->isDeleted()) {
                         owner.expand_defaulted_ctor(c, anchor_expr, range, visited, depth + 1);
                     }
                     return true;
@@ -2058,7 +2073,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                    SourceRange range,
                                    llvm::SmallPtrSetImpl<const CXXConstructorDecl*>& visited,
                                    unsigned depth) {
-            if (!ctor || depth > 16) return;
+            if (!ctor || !ctor->isDefaulted() || depth > 16) return;
             const auto* canon = cast<CXXConstructorDecl>(ctor->getCanonicalDecl());
             if (!visited.insert(canon).second) return;
 
@@ -2081,7 +2096,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     auto it = func_index.find(bctor->getCanonicalDecl());
                     if (it != func_index.end()) {
                         emit_implicit_ctor_edge(it->second, anchor_expr, range);
-                    } else if (!bctor->isTrivial()) {
+                    } else if (bctor->isDefaulted() && !bctor->isTrivial()) {
                         expand_defaulted_ctor(bctor, anchor_expr, range, visited, depth + 1);
                     }
                 }
@@ -2105,7 +2120,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     auto it = func_index.find(fctor->getCanonicalDecl());
                     if (it != func_index.end()) {
                         emit_implicit_ctor_edge(it->second, anchor_expr, range);
-                    } else if (!fctor->isTrivial()) {
+                    } else if (fctor->isDefaulted() && !fctor->isTrivial()) {
                         expand_defaulted_ctor(fctor, anchor_expr, range, visited, depth + 1);
                     }
                 }
@@ -2136,7 +2151,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             // Defaulted / implicitly-declared non-trivial constructors are not in func_index;
             // expand their direct base/member constructors and in-class initializers.
-            if (!ctor->isTrivial() && !ctor->isDeleted()) {
+            if (ctor->isDefaulted() && !ctor->isTrivial() && !ctor->isDeleted()) {
                 const SourceRange range =
                     (in_ctor_init && ctor_expr->getBeginLoc().isInvalid())
                         ? fallback_range

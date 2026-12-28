@@ -1353,3 +1353,61 @@ unsigned bad_may_join_cast_other_then_cast_p(unsigned d, unsigned other, bool c)
     *const_cast<unsigned*>(p) = 2;
     return 1 + bad_may_join_cast_other_then_cast_p(d - 1, other, c);  // expected-warning {{recursive call to 'bad_may_join_cast_other_then_cast_p' has no bounded depth guard or safecpp::recursion_budget descent}}
 }
+
+int bad_rebind_const_budget_ptr_to_root(const safecpp::recursion_budget<16>* b) {
+    safecpp::recursion_budget<16> root = safecpp::recursion_budget<16>::root();
+    b = &root;
+    safecpp::recursion_budget<16> next;
+    if (!b->try_descend(&next)) return 0;
+    return 1 + bad_rebind_const_budget_ptr_to_root(&next);  // expected-warning {{recursive call to 'bad_rebind_const_budget_ptr_to_root' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+const safecpp::recursion_budget<16>* external_budget_ptr();
+int bad_rebind_const_budget_ptr_to_unknown(const safecpp::recursion_budget<16>* b) {
+    b = external_budget_ptr();
+    safecpp::recursion_budget<16> next;
+    if (!b->try_descend(&next)) return 0;
+    return 1 + bad_rebind_const_budget_ptr_to_unknown(&next);  // expected-warning {{recursive call to 'bad_rebind_const_budget_ptr_to_unknown' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+int ok_rebind_const_budget_ptr_to_descended(const safecpp::recursion_budget<16>* b) {
+    const safecpp::recursion_budget<16>* p = nullptr;
+    safecpp::recursion_budget<16> next;
+    if (!b->try_descend(&next)) return 0;
+    p = &next;
+    return 1 + ok_rebind_const_budget_ptr_to_descended(p);
+}
+
+int ok_out_of_line_user_ctor_not_expanded();
+struct OutOfLineCtorMember {
+    OutOfLineCtorMember() { ok_out_of_line_user_ctor_not_expanded(); }
+    explicit OutOfLineCtorMember(int) {}
+};
+struct OutOfLineExternalCtor {
+    OutOfLineCtorMember m;
+    OutOfLineExternalCtor();
+};
+int ok_out_of_line_user_ctor_not_expanded() {
+    OutOfLineExternalCtor e;
+    (void)e;
+    return 0;
+}
+
+int ok_out_of_line_nested_user_ctor_not_expanded();
+struct NestedOutOfLineCtorMember {
+    NestedOutOfLineCtorMember() { ok_out_of_line_nested_user_ctor_not_expanded(); }
+    explicit NestedOutOfLineCtorMember(int) {}
+};
+struct NestedOutOfLineExternalCtor {
+    NestedOutOfLineCtorMember m;
+    NestedOutOfLineExternalCtor();
+};
+struct NestedDefaultedOuter {
+    NestedOutOfLineExternalCtor inner;
+    NestedDefaultedOuter() = default;
+};
+int ok_out_of_line_nested_user_ctor_not_expanded() {
+    NestedDefaultedOuter o;
+    (void)o;
+    return 0;
+}

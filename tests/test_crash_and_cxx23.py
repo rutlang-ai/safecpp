@@ -368,6 +368,21 @@ void statement_expression_pointer_alias(unsigned secret SAFECPP_SENSITIVE) {
 }
 #endif
 
+#ifdef BAD_STMT_EXPR_POINTER_OFFSET
+unsigned char statement_expression_pointer_offset(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned char table[4]{};
+    const unsigned char* p = ({ table + secret; });
+    return *p;
+}
+#endif
+
+unsigned char clean_statement_expression_pointer_offset() {
+    unsigned char table[4]{1, 2, 3, 4};
+    const unsigned char* p = ({ table + 1; });
+    if (!p) return 0;
+    return *p;
+}
+
 void clean_selected_write_target() {
     unsigned out = 0, other = 0;
     _Generic(0, int: out, default: other) = 0;
@@ -397,6 +412,11 @@ void clean_selected_write_target() {
             src, '--', '-std=c++23', '-DBAD_STMT_EXPR_POINTER_ALIAS')
         self.assertEqual(bad_stmt_expr_pointer.returncode, 1, bad_stmt_expr_pointer.stderr)
         self.assertIn('secret-dependent branch condition', bad_stmt_expr_pointer.stderr)
+
+        bad_stmt_expr_offset = self.run_cli_raw(
+            src, '--', '-std=c++23', '-DBAD_STMT_EXPR_POINTER_OFFSET')
+        self.assertEqual(bad_stmt_expr_offset.returncode, 1, bad_stmt_expr_offset.stderr)
+        self.assertIn('secret-dependent pointer offset dereference', bad_stmt_expr_offset.stderr)
 
     def test_cxx23_choose_expr_selected_write_target(self):
         src = self.root / 'choose_expr_write_target.cc'

@@ -3942,6 +3942,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!expr || depth > 16) return false;
         expr = unwrap_value_wrappers(expr);
         if (!expr) return false;
+        if (const auto* stmt_expr = dyn_cast<StmtExpr>(expr)) {
+            const auto* body = dyn_cast<CompoundStmt>(stmt_expr->getSubStmt());
+            const auto* value = body && !body->body_empty()
+                                    ? dyn_cast<Expr>(body->body_back())
+                                    : nullptr;
+            return expr_has_tainted_pointer_offset(value, state, depth + 1);
+        }
         if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr)) {
             const Expr* sub = cast->getSubExpr();
             const bool to_ptr =

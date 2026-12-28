@@ -5798,7 +5798,12 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return ok;
         }
 
-        void add_param(const ParmVarDecl* param) { record_var(param, /*is_param=*/true); }
+        void add_param(const ParmVarDecl* param) {
+            record_var(param, /*is_param=*/true);
+            if (ctx.getTargetInfo().getCXXABI().areArgsDestroyedLeftToRightInCallee()) {
+                record_win64_destructor(param->getType(), param->getSourceRange());
+            }
+        }
 
         void traverse_ctor_init(Expr* init_expr) {
             if (!init_expr) return;

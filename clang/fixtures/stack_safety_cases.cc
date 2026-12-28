@@ -5621,6 +5621,17 @@ void ok_ms_abi_outgoing_stack() {
     win64_six_ints(1, 2, 3, 4, 5, 6);
     (void)b;
 }
+#if defined(__linux__) && defined(__x86_64__)
+struct LinuxMsAbiDestructorParamControl {
+    int value;
+    __attribute__((ms_abi)) ~LinuxMsAbiDestructorParamControl() noexcept;
+};
+void ok_linux_ms_abi_by_value_param_no_shadow_control(LinuxMsAbiDestructorParamControl value) {
+    char b[16368];
+    (void)b;
+    (void)value;
+}
+#endif
 struct Win64SmallNonTrivialReturn {
     Win64SmallNonTrivialReturn();
     int value;

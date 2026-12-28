@@ -1704,3 +1704,117 @@ void CtorInitOpDeleteTarget::operator delete(void*) noexcept {
     CtorInitOpDeleteOwner o;  // expected-warning {{mutually recursive call to 'CtorInitOpDeleteOwner' participates in an unbounded cycle with 'operator delete'}}
     (void)o;
 }
+
+int bad_temp_wrapped_defaulted_dtor_rec();
+struct TempWrapMemberRec {
+    ~TempWrapMemberRec();
+};
+struct TempWrapDefaultDtor {
+    TempWrapMemberRec m;
+};
+int bad_temp_wrapped_defaulted_dtor_rec() {
+    (void)TempWrapDefaultDtor{};  // expected-warning {{mutually recursive call to '~TempWrapMemberRec' participates in an unbounded cycle with 'bad_temp_wrapped_defaulted_dtor_rec' (via implicit destructor '~TempWrapMemberRec' has no bounded depth guard)}}
+    return 0;
+}
+TempWrapMemberRec::~TempWrapMemberRec() {
+    bad_temp_wrapped_defaulted_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_temp_wrapped_defaulted_dtor_rec' participates in an unbounded cycle with '~TempWrapMemberRec'}}
+}
+
+int ok_unreachable_temp_wrapped_defaulted_dtor_rec();
+struct DeadTempWrapMemberRec {
+    ~DeadTempWrapMemberRec();
+};
+struct DeadTempWrapDefaultDtor {
+    DeadTempWrapMemberRec m;
+};
+int ok_unreachable_temp_wrapped_defaulted_dtor_rec() {
+    if (false) (void)DeadTempWrapDefaultDtor{};
+    return 0;
+}
+DeadTempWrapMemberRec::~DeadTempWrapMemberRec() {
+    ok_unreachable_temp_wrapped_defaulted_dtor_rec();
+}
+
+int bad_default_arg_temp_dtor_rec();
+struct DefaultArgDtorRec {
+    ~DefaultArgDtorRec();
+};
+void helper_default_arg_dtor(const DefaultArgDtorRec& = DefaultArgDtorRec{}) {}
+int bad_default_arg_temp_dtor_rec() {
+    helper_default_arg_dtor();  // expected-warning {{mutually recursive call to '~DefaultArgDtorRec' participates in an unbounded cycle with 'bad_default_arg_temp_dtor_rec' (via default argument calling '~DefaultArgDtorRec' has no bounded depth guard)}}
+    return 0;
+}
+DefaultArgDtorRec::~DefaultArgDtorRec() {
+    bad_default_arg_temp_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_default_arg_temp_dtor_rec' participates in an unbounded cycle with '~DefaultArgDtorRec'}}
+}
+
+int bad_default_arg_wrapped_defaulted_dtor_rec();
+struct DefaultArgWrapMemberRec {
+    ~DefaultArgWrapMemberRec();
+};
+struct DefaultArgWrapDtorRec {
+    DefaultArgWrapMemberRec m;
+};
+void helper_default_arg_wrap_dtor(const DefaultArgWrapDtorRec& = DefaultArgWrapDtorRec{}) {}
+int bad_default_arg_wrapped_defaulted_dtor_rec() {
+    helper_default_arg_wrap_dtor();  // expected-warning {{mutually recursive call to '~DefaultArgWrapMemberRec' participates in an unbounded cycle with 'bad_default_arg_wrapped_defaulted_dtor_rec' (via default argument calling '~DefaultArgWrapMemberRec' has no bounded depth guard)}}
+    return 0;
+}
+DefaultArgWrapMemberRec::~DefaultArgWrapMemberRec() {
+    bad_default_arg_wrapped_defaulted_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_default_arg_wrapped_defaulted_dtor_rec' participates in an unbounded cycle with '~DefaultArgWrapMemberRec'}}
+}
+
+int ok_unreachable_default_arg_temp_dtor_rec();
+struct DeadDefaultArgDtorRec {
+    ~DeadDefaultArgDtorRec();
+};
+void helper_dead_default_arg_dtor(const DeadDefaultArgDtorRec& = DeadDefaultArgDtorRec{}) {}
+int ok_unreachable_default_arg_temp_dtor_rec() {
+    if (false) helper_dead_default_arg_dtor();
+    return 0;
+}
+DeadDefaultArgDtorRec::~DeadDefaultArgDtorRec() {
+    ok_unreachable_default_arg_temp_dtor_rec();
+}
+
+struct ConstPtrHolder {
+    const unsigned* p;
+};
+unsigned bad_const_ptr_field_init_list_cast(unsigned d) {
+    if (!d) return 0;
+    ConstPtrHolder h{&d};
+    *const_cast<unsigned*>(h.p) = 2;
+    return 1 + bad_const_ptr_field_init_list_cast(d - 1);  // expected-warning {{recursive call to 'bad_const_ptr_field_init_list_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_const_ptr_field_assign_cast(unsigned d) {
+    if (!d) return 0;
+    ConstPtrHolder h{nullptr};
+    h.p = &d;
+    *const_cast<unsigned*>(h.p) = 2;
+    return 1 + bad_const_ptr_field_assign_cast(d - 1);  // expected-warning {{recursive call to 'bad_const_ptr_field_assign_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_const_ptr_array_init_cast(unsigned d) {
+    if (!d) return 0;
+    const unsigned* arr[1] = {&d};
+    *const_cast<unsigned*>(arr[0]) = 2;
+    return 1 + bad_const_ptr_array_init_cast(d - 1);  // expected-warning {{recursive call to 'bad_const_ptr_array_init_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+struct ConstRefHolder {
+    const unsigned& r;
+};
+unsigned bad_const_ref_field_init_cast(unsigned d) {
+    if (!d) return 0;
+    ConstRefHolder h{d};
+    const_cast<unsigned&>(h.r) = 2;
+    return 1 + bad_const_ref_field_init_cast(d - 1);  // expected-warning {{recursive call to 'bad_const_ref_field_init_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned ok_const_ptr_direct_var_read_only(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    (void)*p;
+    return 1 + ok_const_ptr_direct_var_read_only(d - 1);
+}

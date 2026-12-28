@@ -1491,6 +1491,18 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (!ile) return true;
             const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
             if (!sem) return true;
+            if (sem->getType()->isArrayType()) {
+                const QualType elem = ctx.getBaseElementType(sem->getType()).getCanonicalType();
+                if (elem->isPointerType() || elem->isReferenceType()) {
+                    for (const Expr* init : sem->inits()) {
+                        escape_lvalue_targets(init);
+                    }
+                    if (const Expr* filler = sem->getArrayFiller()) {
+                        escape_lvalue_targets(filler);
+                    }
+                }
+                return true;
+            }
             const CXXRecordDecl* rec = sem->getType()->getAsCXXRecordDecl();
             if (!rec || !rec->isCompleteDefinition()) return true;
             unsigned idx = rec->getNumBases();
@@ -1498,7 +1510,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (field->isUnnamedBitField()) continue;
                 if (idx >= sem->getNumInits()) break;
                 const Expr* init = sem->getInit(idx++);
-                if (is_nonconst_ref_type(field->getType())) {
+                const QualType ft = ctx.getBaseElementType(field->getType()).getCanonicalType();
+                if (ft->isPointerType() || ft->isReferenceType()) {
                     escape_lvalue_targets(init);
                 }
             }
@@ -1523,6 +1536,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 const auto* lhs_var = extract_local_var(bo->getLHS());
                 if (!lhs_var) {
                     escape_lvalue_targets(bo->getLHS());
+                    if (bo->getLHS() && !bo->getLHS()->getType().isNull() &&
+                        (bo->getLHS()->getType()->isPointerType() ||
+                         bo->getLHS()->getType()->isReferenceType())) {
+                        escape_lvalue_targets(bo->getRHS());
+                    }
                     return true;
                 }
                 invalidate_var_facts(state, lhs_var);
@@ -2388,23 +2406,6 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                       0);
         }
 
-        void record_implicit_dtor_decl(const CXXDestructorDecl* dtor,
-                                       SourceRange range,
-                                       bool always_live,
-                                       const Stmt* anchor_stmt = nullptr) {
-            if (!dtor) return;
-            auto it = func_index.find(dtor->getCanonicalDecl());
-            if (it == func_index.end()) return;
-            CallEdge e;
-            e.u = caller_idx;
-            e.v = it->second;
-            e.is_implicit_dtor = true;
-            e.implicit_dtor_always_live = always_live;
-            e.implicit_dtor_stmt = anchor_stmt;
-            e.implicit_range = range;
-            edges.push_back(std::move(e));
-        }
-
         void record_implicit_dtor_impl(QualType type,
                                        SourceRange range,
                                        bool always_live,
@@ -2427,11 +2428,18 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     CallEdge e;
                     e.u = caller_idx;
                     e.v = it->second;
-                    e.is_implicit_dtor = true;
-                    e.implicit_dtor_always_live = always_live;
-                    e.implicit_dtor_var = anchor_var;
-                    e.implicit_dtor_stmt = anchor_stmt;
-                    e.implicit_range = range;
+                    e.in_ctor_init = in_ctor_init;
+                    if (default_arg_anchor) {
+                        e.call_expr = default_arg_anchor;
+                        e.is_default_arg = true;
+                        e.implicit_range = fallback_range;
+                    } else {
+                        e.is_implicit_dtor = true;
+                        e.implicit_dtor_always_live = always_live;
+                        e.implicit_dtor_var = anchor_var;
+                        e.implicit_dtor_stmt = anchor_stmt;
+                        e.implicit_range = range;
+                    }
                     edges.push_back(std::move(e));
                     return;
                 }
@@ -2458,8 +2466,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
         bool VisitCXXBindTemporaryExpr(CXXBindTemporaryExpr* temp) {
             if (!temp || !temp->getTemporary()) return true;
-            record_implicit_dtor_decl(temp->getTemporary()->getDestructor(),
-                                      temp->getSourceRange(), /*always_live=*/false, temp);
+            record_implicit_dtor(temp->getType(), temp->getSourceRange(),
+                                 /*always_live=*/in_ctor_init, /*anchor_var=*/nullptr, temp);
             return true;
         }
 

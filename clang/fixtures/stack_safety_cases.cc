@@ -2004,3 +2004,78 @@ SAFECPP_ALLOW_LARGE_STACK_FRAME void ok_overaligned_allowed_large() {
     alignas(32768) char x;
     (void)&x;
 }
+
+int bad_cond_budget_assign_reset(safecpp::recursion_budget<16> b, bool c) {
+    safecpp::recursion_budget<16> other;
+    (c ? b : other) = safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return 1 + bad_cond_budget_assign_reset(next, c);  // expected-warning {{recursive call to 'bad_cond_budget_assign_reset' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+int bad_cond_budget_member_assign_reset(safecpp::recursion_budget<16> b, bool c) {
+    safecpp::recursion_budget<16> other;
+    (c ? b : other).operator=(safecpp::recursion_budget<16>::root());
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return 1 + bad_cond_budget_member_assign_reset(next, c);  // expected-warning {{recursive call to 'bad_cond_budget_member_assign_reset' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+int bad_comma_budget_assign_reset(safecpp::recursion_budget<16> b) {
+    safecpp::recursion_budget<16> other;
+    (other = safecpp::recursion_budget<16>::root(), b) = safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return 1 + bad_comma_budget_assign_reset(next);  // expected-warning {{recursive call to 'bad_comma_budget_assign_reset' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+int bad_cond_budget_assign_unrelated_other(safecpp::recursion_budget<16> b, bool c) {
+    safecpp::recursion_budget<16> other;
+    safecpp::recursion_budget<16> third;
+    (c ? other : third) = safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return 1 + bad_cond_budget_assign_unrelated_other(next, c);
+}
+
+struct HugeTempFrame {
+    char bytes[32768];
+};
+void consume_huge_temp(const HugeTempFrame&);
+
+void bad_materialized_temp_ref() {
+    const HugeTempFrame& h = HugeTempFrame{};  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    consume_huge_temp(h);
+}
+
+void bad_full_expr_materialized_temp() {
+    consume_huge_temp(HugeTempFrame{});  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+struct OverAligned16KTemp {
+    alignas(16384) char x;
+};
+void consume_overaligned_temp(const OverAligned16KTemp&);
+
+void bad_overaligned_materialized_temp() {  // expected-warning {{stack frame size of 'bad_overaligned_materialized_temp' (32760 bytes) exceeds limit (16384 bytes)}}
+    const OverAligned16KTemp& h = OverAligned16KTemp{};
+    consume_overaligned_temp(h);
+}
+
+void ok_sizeof_huge_temp() {
+    (void)sizeof(HugeTempFrame{});
+}
+
+void ok_noexcept_huge_temp() {
+    (void)noexcept(HugeTempFrame{});
+}
+
+struct SmallTempFrame {
+    char bytes[64];
+};
+void consume_small_temp(const SmallTempFrame&);
+
+void ok_small_materialized_temp_ref() {
+    const SmallTempFrame& s = SmallTempFrame{};
+    consume_small_temp(s);
+}

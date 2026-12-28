@@ -1746,6 +1746,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     invalidate_var_facts(state, dst);
                     invalidate_reverse_dependents(state, dst);
                     state.budgets.erase(dst);
+                } else if (arg) {
+                    escape_lvalue_targets(arg);
                 }
                 return true;
             }
@@ -1780,6 +1782,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                             state.budgets[lhs_var] = it->second;
                         }
                     }
+                } else {
+                    escape_lvalue_targets(budget_lhs);
                 }
                 return true;
             }
@@ -1792,6 +1796,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         BudgetFact bf;
                         bf.from_factory = true;
                         state.budgets[dst] = bf;
+                    } else if (is_recursion_budget_type(call->getArg(i)->getType())) {
+                        escape_lvalue_targets(call->getArg(i));
                     }
                 }
                 return true;
@@ -1812,7 +1818,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 const Expr* obj = mcall->getImplicitObjectArgument();
                 if (obj && (!method || (!method->isStatic() && !method->isConst())) &&
                     is_recursion_budget_type(obj->getType())) {
-                    escape_var(state, extract_budget_var(obj));
+                    escape_lvalue_targets(obj);
                 }
             }
 
@@ -1833,7 +1839,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     }
                     if ((!indirect_proto || !indirect_proto->isConst()) && pmf->getLHS() &&
                         is_recursion_budget_type(pmf->getLHS()->getType())) {
-                        escape_var(state, extract_budget_var(pmf->getLHS()));
+                        escape_lvalue_targets(pmf->getLHS());
                     }
                 } else if (callee_expr) {
                     QualType ct = callee_expr->getType().getCanonicalType();
@@ -2587,6 +2593,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
         ASTContext& ctx;
         llvm::DenseSet<const VarDecl*> seen;
+        llvm::DenseSet<const MaterializeTemporaryExpr*> seen_temps;
 
         static uint64_t saturating_add_u64(uint64_t a, uint64_t b) {
             const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
@@ -2634,6 +2641,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
     public:
         std::vector<std::pair<const VarDecl*, uint64_t>> locals;
+        std::vector<std::pair<const MaterializeTemporaryExpr*, uint64_t>> temporaries;
         llvm::DenseSet<const VarDecl*> params;
         uint64_t total_bytes = 0;
         uint64_t max_align = 0;
@@ -2650,6 +2658,16 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
         bool TraverseLambdaExpr(LambdaExpr*) { return true; }
         bool TraverseBlockDecl(BlockDecl*) { return true; }
+        bool TraverseTypeLoc(TypeLoc, bool = true) { return true; }
+        bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+        bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr* e) {
+            if (!e) return true;
+            if (e->getKind() == UETT_SizeOf || e->getKind() == UETT_AlignOf ||
+                e->getKind() == UETT_PreferredAlignOf) {
+                return true;
+            }
+            return RecursiveASTVisitor<FrameSizeCollector>::TraverseUnaryExprOrTypeTraitExpr(e);
+        }
 
         void add_param(const ParmVarDecl* param) { record_var(param, /*is_param=*/true); }
 
@@ -2658,6 +2676,34 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 return true;
             }
             record_var(var, /*is_param=*/false);
+            return true;
+        }
+
+        bool VisitMaterializeTemporaryExpr(MaterializeTemporaryExpr* mte) {
+            if (!mte || !seen_temps.insert(mte).second) return true;
+            const StorageDuration sd = mte->getStorageDuration();
+            if (sd != SD_FullExpression && sd != SD_Automatic) return true;
+            const QualType t = mte->getType();
+            if (t.isNull() || t->isDependentType() || t->isIncompleteType() ||
+                t->isReferenceType() || t->isVariablyModifiedType() || type_contains_vla(t)) {
+                return true;
+            }
+            uint64_t bytes = 0;
+            if (const auto sz = ctx.getTypeSizeInCharsIfKnown(t)) {
+                bytes = static_cast<uint64_t>(sz->getQuantity());
+            } else {
+                return true;
+            }
+            const int64_t raw_align = ctx.getTypeAlignInChars(t).getQuantity();
+            if (raw_align > 0) {
+                const uint64_t align = static_cast<uint64_t>(raw_align);
+                if (align > kBaseStackAlign) {
+                    bytes = align_up_saturating(bytes, align);
+                    if (align > max_align) max_align = align;
+                }
+            }
+            temporaries.emplace_back(mte, bytes);
+            total_bytes = saturating_add_u64(total_bytes, bytes);
             return true;
         }
     };
@@ -3598,6 +3644,23 @@ public:
                         report(var->getSourceRange(),
                                kind + var->getNameAsString() + "' (" +
                                    std::to_string(bytes) + " bytes) exceeds stack frame limit (" +
+                                   std::to_string(limit) + " bytes)");
+                    }
+                }
+            }
+            for (const auto& [mte, bytes] : collector.temporaries) {
+                if (bytes > limit) {
+                    flagged_individual = true;
+                    if (rec) {
+                        report(mte->getSourceRange(),
+                               "temporary object (" + std::to_string(bytes) +
+                                   " bytes) in recursive function '" + fn_name +
+                                   "' exceeds recursive stack frame limit (" +
+                                   std::to_string(limit) + " bytes)");
+                    } else {
+                        report(mte->getSourceRange(),
+                               "temporary object (" + std::to_string(bytes) +
+                                   " bytes) exceeds stack frame limit (" +
                                    std::to_string(limit) + " bytes)");
                     }
                 }

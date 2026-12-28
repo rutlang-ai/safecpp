@@ -6163,3 +6163,230 @@ int bad_agg_initlist_ref_after_def_init_mut() {
     AggRefOrderAfterDefInit s{};  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
     return s.r;
 }
+
+// 93. Round 50: CIS array-field reads and aggregate default-init self-mutations
+struct CisArrA {
+    int x[2];
+};
+struct CisArrB {
+    int x[2];
+};
+union CisArrU {
+    CisArrA a;
+    CisArrB b;
+};
+
+struct CisArr2DA {
+    int m[2][2];
+};
+struct CisArr2DB {
+    int m[2][2];
+};
+union CisArr2DU {
+    CisArr2DA a;
+    CisArr2DB b;
+};
+
+struct CisArrElem {
+    int y;
+};
+struct CisStructArrA {
+    CisArrElem arr[2];
+};
+struct CisStructArrB {
+    CisArrElem arr[2];
+};
+union CisStructArrU {
+    CisStructArrA a;
+    CisStructArrB b;
+};
+
+struct CisPtrArrA {
+    int* parr[2];
+};
+struct CisPtrArrB {
+    int* parr[2];
+};
+union CisPtrArrU {
+    CisPtrArrA a;
+    CisPtrArrB b;
+};
+
+struct NonCisArrTypeA {
+    int x[2];
+};
+struct NonCisArrTypeB {
+    float x[2];
+};
+union NonCisArrTypeU {
+    NonCisArrTypeA a;
+    NonCisArrTypeB b;
+};
+
+struct NonCisArrBoundA {
+    int x[2];
+};
+struct NonCisArrBoundB {
+    int x[3];
+};
+union NonCisArrBoundU {
+    NonCisArrBoundA a;
+    NonCisArrBoundB b;
+};
+
+struct CisUnionArrA {
+    RawPair arr[2];
+};
+struct CisUnionArrB {
+    RawPair arr[2];
+};
+union CisUnionArrU {
+    CisUnionArrA a;
+    CisUnionArrB b;
+};
+
+union BareArrU {
+    int a[2];
+    float b[2];
+};
+
+int ok_cis_array_elem_read() {
+    CisArrU v{.a = {{3, 4}}};
+    return v.b.x[0];
+}
+
+int ok_cis_2d_array_elem_read() {
+    CisArr2DU v{.a = {{{1, 2}, {3, 4}}}};
+    return v.b.m[0][1];
+}
+
+int ok_cis_struct_array_member_read() {
+    CisStructArrU v{.a = {{{1}, {2}}}};
+    return v.b.arr[0].y;
+}
+
+int ok_cis_array_const_ref_bind() {
+    CisArrU v{.a = {{3, 4}}};
+    const int& r = v.b.x[0];
+    return r;
+}
+
+int ok_cis_ptr_array_deref() {
+    int x = 3, y = 4;
+    CisPtrArrU v{.a = {{&x, &y}}};
+    return *v.b.parr[0];
+}
+
+int ok_cis_ptr_array_subscript() {
+    int arr[2] = {3, 4};
+    CisPtrArrU v{.a = {{arr, arr}}};
+    return v.b.parr[0][0];
+}
+
+int ok_cis_ptr_array_write_through() {
+    int x = 3, y = 4;
+    CisPtrArrU v{.a = {{&x, &y}}};
+    *v.b.parr[0] = 9;
+    return x;
+}
+
+void bad_cis_array_mut_ref_bind() {
+    CisArrU v{.a = {{3, 4}}};
+    int& r = v.b.x[0];  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    (void)r;
+}
+
+float bad_non_cis_array_type_mismatch() {
+    NonCisArrTypeU v{.a = {{1, 2}}};
+    return v.b.x[0];  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_non_cis_array_bound_mismatch() {
+    NonCisArrBoundU v{.a = {{1, 2}}};
+    return v.b.x[0];  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+float bad_cis_array_of_unions_inner_read() {
+    CisUnionArrU v{.a = {{{.a = 1}, {.a = 2}}}};
+    return v.b.arr[0].b;  // expected-warning {{[type] unproven active union member 'b' on read}}
+}
+
+float bad_bare_union_array_read() {
+    BareArrU u{.a = {1, 2}};
+    return u.b[0];  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+struct AggMutSelf {
+    RawPair u{.a = 1};
+    int x = (u.b = 2.0f, 0);
+};
+
+int bad_agg_def_init_mutates_earlier_union_field() {
+    AggMutSelf s{};
+    return s.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+struct WrapAggMutSelf {
+    AggMutSelf s{};
+};
+
+int bad_nested_agg_def_init_mutates_earlier_union_field() {
+    WrapAggMutSelf w{};
+    return w.s.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+struct AggMutSelfRead {
+    RawPair u{.a = 1};
+    int x = (u.b = 2.0f, 0);
+    int y = u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+};
+
+int bad_agg_def_init_intra_read_after_mut() {
+    AggMutSelfRead s{};
+    return s.y;
+}
+
+void escape_raw_pair(RawPair&);
+
+struct AggEscSelf {
+    RawPair u{.a = 1};
+    int x = (escape_raw_pair(u), 0);
+};
+
+int bad_agg_def_init_escape_call() {
+    AggEscSelf s{};
+    return s.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+struct AggAddrEscSelf {
+    RawPair u{.a = 1};
+    RawPair* p = &u;
+};
+
+int bad_agg_def_init_addr_escape() {
+    AggAddrEscSelf s{};
+    return s.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+struct AggReadSelfOk {
+    RawPair u{.a = 1};
+    int x = u.a;
+};
+
+int ok_agg_def_init_pure_read_earlier_union() {
+    AggReadSelfOk s{};
+    return s.u.a;
+}
+
+#if __cplusplus >= 202002L
+struct AggParenMutSelf {
+    int tag;
+    RawPair u{.a = 1};
+    int x = (u.b = 2.0f, 0);
+};
+
+int bad_agg_paren_def_init_mutates_earlier_union_field() {
+    AggParenMutSelf s(1);
+    return s.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+#endif

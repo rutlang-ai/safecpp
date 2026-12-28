@@ -1118,6 +1118,109 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         return true;
     }
 
+    struct CisSubpathInfo {
+        llvm::SmallVector<const FieldDecl*, 4> subpath;
+        bool subpath_ok = true;
+        bool stopped_at_deref = false;
+    };
+
+    static CisSubpathInfo analyze_cis_subpath(const UnionAccessChain& chain, size_t union_idx) {
+        CisSubpathInfo info;
+        QualType cur_ty;
+        for (size_t j = union_idx + 1; j < chain.steps.size(); ++j) {
+            if (chain.steps[j].is_deref) {
+                info.stopped_at_deref = true;
+                break;
+            }
+            if (chain.steps[j].is_array_elem) {
+                if (cur_ty.isNull()) {
+                    // Bare union array member (`union U { int a[2]; float b[2]; }; u.b[0]`).
+                    info.subpath_ok = false;
+                    break;
+                }
+                if (cur_ty->isPointerType()) {
+                    info.stopped_at_deref = true;
+                    break;
+                }
+                if (const auto* cat = dyn_cast<ConstantArrayType>(cur_ty.getTypePtr())) {
+                    cur_ty = cat->getElementType().getCanonicalType();
+                    // Allow remaining subscripts on constant arrays and non-union member
+                    // accesses within the compatible element type; stop at a pointer deref
+                    // or inner union step (checked separately by the caller's outer loop).
+                    for (size_t k = j + 1; k < chain.steps.size(); ++k) {
+                        if (chain.steps[k].is_deref) {
+                            info.stopped_at_deref = true;
+                            break;
+                        }
+                        if (chain.steps[k].is_array_elem) {
+                            if (cur_ty->isPointerType()) {
+                                info.stopped_at_deref = true;
+                                break;
+                            }
+                            if (const auto* inner_cat =
+                                    dyn_cast<ConstantArrayType>(cur_ty.getTypePtr())) {
+                                cur_ty = inner_cat->getElementType().getCanonicalType();
+                                continue;
+                            }
+                            info.subpath_ok = false;
+                            break;
+                        }
+                        if (chain.steps[k].base_cls != nullptr || !chain.steps[k].field) {
+                            info.subpath_ok = false;
+                            break;
+                        }
+                        const RecordDecl* parent_rd = chain.steps[k].field->getParent();
+                        if (parent_rd && parent_rd->isUnion()) {
+                            break;
+                        }
+                        cur_ty = chain.steps[k].field->getType().getCanonicalType();
+                    }
+                    break;
+                }
+                info.subpath_ok = false;
+                break;
+            }
+            if (chain.steps[j].base_cls != nullptr || !chain.steps[j].field) {
+                info.subpath_ok = false;
+                break;
+            }
+            info.subpath.push_back(chain.steps[j].field);
+            cur_ty = chain.steps[j].field->getType().getCanonicalType();
+        }
+        return info;
+    }
+
+    static bool expr_may_mutate_this(const Stmt* s) {
+        if (!s) return false;
+        if (isa<CallExpr>(s) || isa<CXXNewExpr>(s) || isa<CXXDeleteExpr>(s) ||
+            isa<CXXThrowExpr>(s) || isa<AsmStmt>(s) || isa<LambdaExpr>(s) ||
+            isa<CompoundAssignOperator>(s)) {
+            return true;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            if (!cd || !cd->isTrivial()) return true;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(s); bo && bo->isAssignmentOp()) {
+            return true;
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(s)) {
+            const auto op = uo->getOpcode();
+            if (op == UO_PreInc || op == UO_PostInc || op == UO_PreDec || op == UO_PostDec) {
+                return true;
+            }
+            if (op == UO_AddrOf && uo->getType()->isPointerType()) {
+                const QualType pt = uo->getType()->getPointeeType();
+                if (!pt.isConstQualified() || type_exposes_mutable_union(pt)) return true;
+            }
+        }
+        if (isa<CXXDefaultInitExpr>(s)) return false;
+        for (const Stmt* child : s->children()) {
+            if (expr_may_mutate_this(child)) return true;
+        }
+        return false;
+    }
+
     static bool record_is_standard_layout_union(const RecordDecl* union_rd) {
         if (!union_rd || !union_rd->isUnion() || !union_rd->isCompleteDefinition()) return false;
         if (const auto* cxx = dyn_cast<CXXRecordDecl>(union_rd)) {
@@ -1302,6 +1405,16 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (fd->isBitField() && !fd->getDeclName()) continue;
                 if (idx >= inits.size()) break;
                 const Expr* field_init = inits[idx++];
+                if (const auto* die = dyn_cast_or_null<CXXDefaultInitExpr>(field_init)) {
+                    const QualType ftype = fd->getType().getCanonicalType();
+                    const bool ref_escapes =
+                        ftype->isReferenceType() &&
+                        (!is_const_ref_param(ftype) ||
+                         type_exposes_mutable_union(ftype.getNonReferenceType()));
+                    if (ref_escapes || expr_may_mutate_this(die->getExpr())) {
+                        set_nested_unions_unknown(state, prefix, rd, depth);
+                    }
+                }
                 const RecordDecl* frd = fd->getType().getCanonicalType()->getAsRecordDecl();
                 if (!frd) continue;
                 PathKey child = prefix;
@@ -1901,33 +2014,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
             }
 
-            llvm::SmallVector<const FieldDecl*, 4> subpath;
-            bool subpath_ok = true;
-            bool stopped_at_deref = false;
-            for (size_t j = i + 1; j < chain.steps.size(); ++j) {
-                if (chain.steps[j].is_deref) {
-                    stopped_at_deref = true;
-                    break;
-                }
-                if (chain.steps[j].is_array_elem) {
-                    const QualType prev_ty =
-                        chain.steps[j - 1].field
-                            ? chain.steps[j - 1].field->getType().getCanonicalType()
-                            : QualType{};
-                    if (!prev_ty.isNull() && prev_ty->isPointerType()) {
-                        stopped_at_deref = true;
-                    } else {
-                        subpath_ok = false;
-                    }
-                    break;
-                }
-                if (chain.steps[j].base_cls != nullptr) {
-                    subpath_ok = false;
-                    break;
-                }
-                subpath.push_back(chain.steps[j].field);
-            }
-            const bool allow_cis_here = allow_cis || stopped_at_deref;
+            const CisSubpathInfo cis = analyze_cis_subpath(chain, i);
+            const bool allow_cis_here = allow_cis || cis.stopped_at_deref;
 
             const bool is_local = key_valid && union_key.is_local_object();
             const UnionState ustate =
@@ -1943,8 +2031,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (ustate.active_field == st.field->getCanonicalDecl()) {
                     continue;
                 }
-                if (allow_cis_here && subpath_ok && record_is_standard_layout_union(union_rd) &&
-                    is_valid_cis_access(ustate.active_field, st.field, subpath)) {
+                if (allow_cis_here && cis.subpath_ok && record_is_standard_layout_union(union_rd) &&
+                    is_valid_cis_access(ustate.active_field, st.field, cis.subpath)) {
                     continue;
                 }
                 report(diag_range,
@@ -1956,8 +2044,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             }
             // Unknown: allow only universal standard-layout CIS on reads (or pointer deref
             // prefixes, which only read the pointer field itself).
-            if (allow_cis_here && subpath_ok &&
-                is_universal_cis_access(union_rd, st.field, subpath)) {
+            if (allow_cis_here && cis.subpath_ok &&
+                is_universal_cis_access(union_rd, st.field, cis.subpath)) {
                 continue;
             }
             report(diag_range,
@@ -2105,41 +2193,17 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             const UnionState cur_state = lookup_pre_state(i, ukey);
             const bool already_active = cur_state.kind == UnionState::Kind::Active &&
                                         cur_state.active_field == st.field->getCanonicalDecl();
-            bool has_later_deref = false;
-            llvm::SmallVector<const FieldDecl*, 4> cis_subpath;
-            bool cis_subpath_ok = true;
-            for (size_t j = i + 1; j < chain.steps.size(); ++j) {
-                if (chain.steps[j].is_deref) {
-                    has_later_deref = true;
-                    break;
-                }
-                if (chain.steps[j].is_array_elem) {
-                    const QualType prev_ty =
-                        chain.steps[j - 1].field
-                            ? chain.steps[j - 1].field->getType().getCanonicalType()
-                            : QualType{};
-                    if (!prev_ty.isNull() && prev_ty->isPointerType()) {
-                        has_later_deref = true;
-                    } else {
-                        cis_subpath_ok = false;
-                    }
-                    break;
-                }
-                if (chain.steps[j].base_cls != nullptr) {
-                    cis_subpath_ok = false;
-                    break;
-                }
-                cis_subpath.push_back(chain.steps[j].field);
-            }
+            const CisSubpathInfo cis = analyze_cis_subpath(chain, i);
+            const bool has_later_deref = cis.stopped_at_deref;
 
             if (!already_active) {
-                if (!is_placement_new && has_later_deref && cis_subpath_ok) {
+                if (!is_placement_new && has_later_deref && cis.subpath_ok) {
                     const RecordDecl* union_rd = st.field->getParent();
                     if ((cur_state.kind == UnionState::Kind::Active &&
                          record_is_standard_layout_union(union_rd) &&
-                         is_valid_cis_access(cur_state.active_field, st.field, cis_subpath)) ||
+                         is_valid_cis_access(cur_state.active_field, st.field, cis.subpath)) ||
                         (cur_state.kind == UnionState::Kind::Unknown &&
-                         is_universal_cis_access(union_rd, st.field, cis_subpath))) {
+                         is_universal_cis_access(union_rd, st.field, cis.subpath))) {
                         continue;
                     }
                 }
@@ -2882,6 +2946,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         llvm::DenseSet<const Expr*> dtor_targets;
         llvm::DenseSet<const Expr*> non_read_union_exprs;
         llvm::DenseSet<const Expr*> own_ctor_default_inits;
+        llvm::DenseSet<const Expr*> agg_default_inits;
         llvm::DenseSet<const Expr*> visited_default_exprs;
         llvm::DenseMap<const Expr*, GlvalueReadInfo> glvalue_read_leaves;
         unsigned default_expr_depth = 0;
@@ -3310,6 +3375,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (fd->isBitField() && !fd->getDeclName()) continue;
                 if (idx >= inits.size()) break;
                 const Expr* field_init = inits[idx++];
+                if (const auto* die = dyn_cast_or_null<CXXDefaultInitExpr>(field_init)) {
+                    if (own_ctor_default_inits.count(die) == 0) {
+                        agg_default_inits.insert(die);
+                    }
+                }
                 const QualType ftype = fd->getType().getCanonicalType();
                 if (!ftype->isReferenceType() || !field_init) continue;
                 const Expr* target = field_init;
@@ -3734,6 +3804,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
         bool TraverseStmt(Stmt* s) {
             if (!s || pre.unevaluated.count(s) != 0) return true;
+            if (!cfg_stmts.empty() && isa<CXXDefaultInitExpr>(s) &&
+                pre.agg_default_inits.count(cast<Expr>(s)) != 0) {
+                return true;
+            }
             if (skip_cfg_child(s)) return true;
             // In linear-AST mode (namespace-scope and static-local initializers),
             // fork and join branch states instead of executing both arms sequentially,
@@ -3866,15 +3940,208 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
 
         bool TraverseConceptDecl(ConceptDecl*) { return true; }
+        template <typename WalkFn>
+        bool traverse_aggregate_inits(QualType ty, llvm::ArrayRef<Expr*> inits, WalkFn&& walk_done) {
+            ty = ty.getCanonicalType().getUnqualifiedType();
+            const RecordDecl* rd = ty->getAsRecordDecl();
+            const auto* cxx = dyn_cast_or_null<CXXRecordDecl>(rd);
+            bool has_def_init = false;
+            if (rd && rd->isCompleteDefinition() && !rd->isUnion()) {
+                for (Expr* fi : inits) {
+                    if (fi && isa<CXXDefaultInitExpr>(fi) &&
+                        pre.own_ctor_default_inits.count(fi) == 0) {
+                        has_def_init = true;
+                        break;
+                    }
+                }
+            }
+            if (!has_def_init) {
+                for (Expr* fi : inits) {
+                    if (fi && !TraverseStmt(fi)) return false;
+                }
+                return walk_done();
+            }
+
+            // Aggregate contains at least one default member initializer whose `this`
+            // refers to the aggregate under construction rather than the enclosing method's
+            // `this`. Evaluate explicit initializers against the enclosing `this` and
+            // default member initializers in declaration order against `agg_this`.
+            std::map<PathKey, UnionState> saved_outer_unions, agg_unions;
+            std::map<PathKey, std::set<const CXXRecordDecl*>> saved_outer_derived, agg_derived;
+            std::map<PathKey, std::set<const EnumConstantDecl*>> saved_outer_tags, agg_tags;
+            std::map<PathKey, std::set<std::string>> saved_outer_guards, agg_guards;
+            auto extract_this = [](auto& m, auto& out) {
+                out.clear();
+                for (auto it = m.begin(); it != m.end();) {
+                    if (it->first.root == nullptr) {
+                        out.insert(*it);
+                        it = m.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            };
+            auto restore_this = [](auto& m, const auto& saved) {
+                for (auto it = m.begin(); it != m.end();) {
+                    if (it->first.root == nullptr) {
+                        it = m.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                m.insert(saved.begin(), saved.end());
+            };
+            const uint64_t pre_union_epoch = state.deref_union_inval_epoch;
+            const uint64_t pre_guard_epoch = state.deref_guard_inval_epoch;
+            extract_this(state.unions, saved_outer_unions);
+            extract_this(state.proven_derived, saved_outer_derived);
+            extract_this(state.proven_tags, saved_outer_tags);
+            extract_this(state.proven_guard_names, saved_outer_guards);
+            const bool prev_skip_this = self.skip_this_root;
+            bool saw_call = false;
+            bool ok = true;
+
+            size_t idx = 0;
+            if (cxx) {
+                for (size_t b = 0; b < cxx->getNumBases() && idx < inits.size(); ++b, ++idx) {
+                    Expr* bi = inits[idx];
+                    if (!bi) continue;
+                    if (!saw_call && state.deref_union_inval_epoch == pre_union_epoch) {
+                        restore_this(state.unions, saved_outer_unions);
+                    } else {
+                        restore_this(state.unions, std::map<PathKey, UnionState>{});
+                    }
+                    if (!saw_call && state.deref_guard_inval_epoch == pre_guard_epoch) {
+                        restore_this(state.proven_derived, saved_outer_derived);
+                        restore_this(state.proven_tags, saved_outer_tags);
+                        restore_this(state.proven_guard_names, saved_outer_guards);
+                    } else {
+                        restore_this(state.proven_derived,
+                                     std::map<PathKey, std::set<const CXXRecordDecl*>>{});
+                        restore_this(state.proven_tags,
+                                     std::map<PathKey, std::set<const EnumConstantDecl*>>{});
+                        restore_this(state.proven_guard_names,
+                                     std::map<PathKey, std::set<std::string>>{});
+                    }
+                    self.skip_this_root = prev_skip_this;
+                    if (!TraverseStmt(bi)) {
+                        ok = false;
+                        break;
+                    }
+                    if (expr_may_have_call(bi)) saw_call = true;
+                    extract_this(state.unions, saved_outer_unions);
+                    extract_this(state.proven_derived, saved_outer_derived);
+                    extract_this(state.proven_tags, saved_outer_tags);
+                    extract_this(state.proven_guard_names, saved_outer_guards);
+                }
+            }
+
+            if (ok) {
+                for (const FieldDecl* fd : rd->fields()) {
+                    if (fd->isBitField() && !fd->getDeclName()) continue;
+                    if (idx >= inits.size()) break;
+                    Expr* fi = inits[idx++];
+                    if (!fi) continue;
+                    if (const auto* die = dyn_cast<CXXDefaultInitExpr>(fi);
+                        die && pre.own_ctor_default_inits.count(die) == 0 &&
+                        default_expr_depth < 8) {
+                        if (Expr* inner = const_cast<Expr*>(die->getExpr())) {
+                            restore_this(state.unions, agg_unions);
+                            restore_this(state.proven_derived, agg_derived);
+                            restore_this(state.proven_tags, agg_tags);
+                            restore_this(state.proven_guard_names, agg_guards);
+                            self.skip_this_root = false;
+                            const llvm::DenseSet<const Stmt*> empty_cfg;
+                            StmtFlow inner_flow(self, fn, state, diagnose, empty_cfg, pre, inner);
+                            inner_flow.suppress_nested = suppress_nested;
+                            inner_flow.default_expr_depth = default_expr_depth + 1;
+                            if (!inner_flow.TraverseStmt(inner)) {
+                                ok = false;
+                                break;
+                            }
+                            if (expr_may_have_call(inner)) saw_call = true;
+                            extract_this(state.unions, agg_unions);
+                            extract_this(state.proven_derived, agg_derived);
+                            extract_this(state.proven_tags, agg_tags);
+                            extract_this(state.proven_guard_names, agg_guards);
+                        }
+                    } else {
+                        if (!saw_call && state.deref_union_inval_epoch == pre_union_epoch) {
+                            restore_this(state.unions, saved_outer_unions);
+                        } else {
+                            restore_this(state.unions, std::map<PathKey, UnionState>{});
+                        }
+                        if (!saw_call && state.deref_guard_inval_epoch == pre_guard_epoch) {
+                            restore_this(state.proven_derived, saved_outer_derived);
+                            restore_this(state.proven_tags, saved_outer_tags);
+                            restore_this(state.proven_guard_names, saved_outer_guards);
+                        } else {
+                            restore_this(state.proven_derived,
+                                         std::map<PathKey, std::set<const CXXRecordDecl*>>{});
+                            restore_this(state.proven_tags,
+                                         std::map<PathKey, std::set<const EnumConstantDecl*>>{});
+                            restore_this(state.proven_guard_names,
+                                         std::map<PathKey, std::set<std::string>>{});
+                        }
+                        self.skip_this_root = prev_skip_this;
+                        if (!TraverseStmt(fi)) {
+                            ok = false;
+                            break;
+                        }
+                        if (expr_may_have_call(fi)) saw_call = true;
+                        extract_this(state.unions, saved_outer_unions);
+                        extract_this(state.proven_derived, saved_outer_derived);
+                        extract_this(state.proven_tags, saved_outer_tags);
+                        extract_this(state.proven_guard_names, saved_outer_guards);
+                    }
+                    if (const RecordDecl* frd = fd->getType().getCanonicalType()->getAsRecordDecl();
+                        frd && record_contains_union(frd)) {
+                        FlowState agg_state;
+                        agg_state.unions = agg_unions;
+                        PathKey fkey;
+                        fkey.root = nullptr;
+                        fkey.fields.push_back(fd->getCanonicalDecl());
+                        self.seed_union_from_init(agg_state, fkey, fd->getType(), fi, false, false,
+                                                  0, &state);
+                        agg_unions = agg_state.unions;
+                    }
+                }
+            }
+
+            self.skip_this_root = prev_skip_this;
+            restore_this(state.unions, std::map<PathKey, UnionState>{});
+            restore_this(state.proven_derived,
+                         std::map<PathKey, std::set<const CXXRecordDecl*>>{});
+            restore_this(state.proven_tags,
+                         std::map<PathKey, std::set<const EnumConstantDecl*>>{});
+            restore_this(state.proven_guard_names,
+                         std::map<PathKey, std::set<std::string>>{});
+            if (!saw_call && state.deref_union_inval_epoch == pre_union_epoch) {
+                state.unions.insert(saved_outer_unions.begin(), saved_outer_unions.end());
+            }
+            if (!saw_call && state.deref_guard_inval_epoch == pre_guard_epoch) {
+                state.proven_derived.insert(saved_outer_derived.begin(), saved_outer_derived.end());
+                state.proven_tags.insert(saved_outer_tags.begin(), saved_outer_tags.end());
+                state.proven_guard_names.insert(saved_outer_guards.begin(),
+                                                saved_outer_guards.end());
+            }
+            if (!ok) return false;
+            return walk_done();
+        }
+
         bool TraverseInitListExpr(InitListExpr* ile) {
             if (!ile) return true;
             if (InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm()) {
-                for (Stmt* child : sem->children()) {
-                    if (!TraverseStmt(child)) return false;
-                }
-                return WalkUpFromInitListExpr(sem);
+                return traverse_aggregate_inits(sem->getType(), sem->inits(),
+                                                [&]() { return WalkUpFromInitListExpr(sem); });
             }
             return RecursiveASTVisitor<StmtFlow>::TraverseInitListExpr(ile);
+        }
+
+        bool TraverseCXXParenListInitExpr(CXXParenListInitExpr* plie) {
+            if (!plie) return true;
+            return traverse_aggregate_inits(plie->getType(), plie->getInitExprs(),
+                                            [&]() { return WalkUpFromCXXParenListInitExpr(plie); });
         }
 
         bool TraverseCXXDefaultInitExpr(CXXDefaultInitExpr* e) {

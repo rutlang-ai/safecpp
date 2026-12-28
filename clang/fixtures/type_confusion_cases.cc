@@ -7224,12 +7224,50 @@ union RefFloatPair {
 static RefFloatPair g_conditional_ref_return_union;
 static CisUnion g_cis_ref_return_union;
 struct NewMutatesGlobalUnion {
+    int initialized;
     static void* operator new(size_t);
+    static void* operator new[](size_t);
+    static void* operator new(size_t, int);
 };
 alignas(NewMutatesGlobalUnion) static unsigned char new_effect_storage[sizeof(NewMutatesGlobalUnion)];
 void* NewMutatesGlobalUnion::operator new(size_t) {
     g_new_effect_union.b = 2.0f;
     return new_effect_storage;
+}
+
+void* NewMutatesGlobalUnion::operator new(size_t, int) {
+    g_new_effect_union.b = 2.0f;
+    return new_effect_storage;
+}
+
+void* NewMutatesGlobalUnion::operator new[](size_t) {
+    g_new_effect_union.b = 2.0f;
+    return new_effect_storage;
+}
+
+void ok_class_new_placement_arg_precedes_allocation() {
+    g_new_effect_union.a = 1;
+    (void)new (g_new_effect_union.a) NewMutatesGlobalUnion{0};
+}
+
+void ok_class_new_array_bound_precedes_allocation() {
+    g_new_effect_union.a = 1;
+    (void)new NewMutatesGlobalUnion[g_new_effect_union.a];
+}
+
+void bad_class_new_invalidates_before_initializer_read() {
+    g_new_effect_union.a = 1;
+    (void)new NewMutatesGlobalUnion{g_new_effect_union.a};  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+float ok_class_new_preserves_initializer_write() {
+    (void)new NewMutatesGlobalUnion{(g_new_effect_union.a = 3)};
+    return g_new_effect_union.a;
+}
+
+float ok_class_new_custom_placement_preserves_initializer_write() {
+    (void)new (0) NewMutatesGlobalUnion{(g_new_effect_union.a = 3)};
+    return g_new_effect_union.a;
 }
 
 int bad_class_new_invalidates_global_union() {

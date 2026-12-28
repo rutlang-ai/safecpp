@@ -5334,8 +5334,16 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             return true;
         }
 
-        bool VisitCXXNewExpr(CXXNewExpr* ne) {
+        bool TraverseCXXNewExpr(CXXNewExpr* ne) {
             if (!ne) return true;
+            // Evaluate the bound and placement arguments before allocation effects;
+            // the allocated object's initializer runs after them.
+            if (const auto size = ne->getArraySize(); size && *size && !TraverseStmt(*size)) {
+                return false;
+            }
+            for (Expr* arg : ne->placement_arguments()) {
+                if (arg && !TraverseStmt(arg)) return false;
+            }
             const Expr* target = nullptr;
             if (!match_placement_new_target(ne, target)) {
                 if (const FunctionDecl* op_new = ne->getOperatorNew(); op_new &&
@@ -5373,6 +5381,15 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     state.invalidate_all_deref_unions();
                     state.invalidate_all_deref_guards();
                 }
+            }
+            if (Expr* init = ne->getInitializer(); init && !TraverseStmt(init)) return false;
+            return WalkUpFromCXXNewExpr(ne);
+        }
+
+        bool VisitCXXNewExpr(CXXNewExpr* ne) {
+            if (!ne) return true;
+            const Expr* target = nullptr;
+            if (!match_placement_new_target(ne, target)) {
                 return true;
             }
             target = strip_glvalue_comma(target);

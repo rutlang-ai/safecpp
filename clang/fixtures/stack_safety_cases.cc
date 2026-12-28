@@ -2155,3 +2155,41 @@ void ok_many_small_by_value_calls() {
     consume_small_value(SmallTempFrame{});
     consume_small_value(SmallTempFrame{});
 }
+
+int consume_huge_value_ret_int(HugeTempFrame);
+struct BadCtorInitMemberArg {
+    int n;
+    BadCtorInitMemberArg() : n(consume_huge_value_ret_int(HugeTempFrame{})) {}  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+};
+
+struct HugeBaseInitTarget {
+    explicit HugeBaseInitTarget(HugeTempFrame);
+};
+struct BadCtorInitBaseArg : HugeBaseInitTarget {
+    BadCtorInitBaseArg() : HugeBaseInitTarget(HugeTempFrame{}) {}  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+};
+
+struct BadCtorInitDelegatingArg {
+    explicit BadCtorInitDelegatingArg(HugeTempFrame);
+    BadCtorInitDelegatingArg() : BadCtorInitDelegatingArg(HugeTempFrame{}) {}  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+};
+
+struct BadExplicitCtorDefaultMemberInitArg {
+    int n = consume_huge_value_ret_int(HugeTempFrame{});
+    BadExplicitCtorDefaultMemberInitArg() {}  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+};
+
+struct BadCtorInitAlloca {
+    void* p;
+    explicit BadCtorInitAlloca(unsigned n) : p(__builtin_alloca(n)) {}  // expected-warning {{dynamic stack allocation via '__builtin_alloca' is prohibited}}
+};
+
+struct OkSmallCtorInit {
+    int n;
+    OkSmallCtorInit() : n(1) {}
+};
+
+struct OkCtorInitHugeMemberFromSret {
+    HugeTempFrame h;
+    OkCtorInitHugeMemberFromSret() : h(make_huge_temp()) {}
+};

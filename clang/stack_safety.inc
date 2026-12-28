@@ -2595,6 +2595,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         llvm::DenseSet<const VarDecl*> seen;
         llvm::DenseSet<const MaterializeTemporaryExpr*> seen_temps;
         SourceRange default_arg_range;
+        const Expr* current_ctor_init_root = nullptr;
         llvm::SmallPtrSet<const ParmVarDecl*, 8> active_default_args;
         llvm::SmallPtrSet<const FieldDecl*, 8> active_default_inits;
 
@@ -2654,6 +2655,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
 
         bool is_elided_prvalue_result(const Expr* e) const {
+            if (current_ctor_init_root && strip_wrappers(e) == current_ctor_init_root) {
+                return true;
+            }
             const Expr* cur = e;
             for (unsigned depth = 0; depth < 8; ++depth) {
                 const auto parents = ctx.getParents(*cur);
@@ -2829,6 +2833,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
 
         void add_param(const ParmVarDecl* param) { record_var(param, /*is_param=*/true); }
+
+        void traverse_ctor_init(Expr* init_expr) {
+            if (!init_expr) return;
+            llvm::SaveAndRestore<const Expr*> saved(current_ctor_init_root,
+                                                    strip_wrappers(init_expr));
+            TraverseStmt(init_expr);
+        }
 
         bool VisitVarDecl(VarDecl* var) {
             if (!var || var->isImplicit() || isa<ParmVarDecl>(var) || !var->hasLocalStorage()) {
@@ -3818,6 +3829,13 @@ public:
             FrameSizeCollector collector(context);
             for (const ParmVarDecl* param : fn->parameters()) {
                 collector.add_param(param);
+            }
+            if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
+                for (const CXXCtorInitializer* init : ctor->inits()) {
+                    if (init && init->getInit()) {
+                        collector.traverse_ctor_init(init->getInit());
+                    }
+                }
             }
             collector.TraverseStmt(fn->getBody());
             bool flagged_individual = false;

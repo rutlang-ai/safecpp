@@ -8143,4 +8143,37 @@ u8 good_rule_c_redacted_default_member_pointer_offset() {
     return *value.p;
 }
 
+u8 good_rule_c_constant_conditional_pointer_offset_false_arm() {
+    const u8* p = false ? default_pointer_offset_table + default_pointer_offset_secret
+                        : default_pointer_offset_table;
+    return *p;
+}
+
+u8 good_rule_c_constant_conditional_pointer_offset_true_arm() {
+    const u8* p = true ? default_pointer_offset_table
+                       : default_pointer_offset_table + default_pointer_offset_secret;
+    return *p;
+}
+
+u8 bad_rule_c_runtime_conditional_pointer_offset() {
+    const u8* p = default_conditional_selector
+                      ? default_pointer_offset_table + default_pointer_offset_secret
+                      : default_pointer_offset_table;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
+u8 good_rule_c_constant_gnu_conditional_pointer_offset() {
+    const u8* p = static_cast<const u8*>(default_pointer_offset_table)
+                      ?: default_pointer_offset_table + default_pointer_offset_secret;
+    return *p;
+}
+
+u8 bad_rule_c_false_gnu_conditional_pointer_offset() {
+    const u8* p = static_cast<const u8*>(nullptr)
+                  ?: default_pointer_offset_table + default_pointer_offset_secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
 }  // namespace crypto_cases

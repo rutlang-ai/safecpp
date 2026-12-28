@@ -2,6 +2,9 @@
 #if __cplusplus >= 202002L && __has_include(<compare>)
 #include <compare>
 #endif
+#if defined(__cpp_exceptions) && __has_include(<typeinfo>)
+#include <typeinfo>
+#endif
 
 extern "C" void* alloca(unsigned long);
 extern "C" void* _alloca(unsigned long);
@@ -2735,4 +2738,49 @@ void bad_throw_unwinds_dtor_rec() {
 ThrowUnwindDtor::~ThrowUnwindDtor() {
     bad_throw_unwinds_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_throw_unwinds_dtor_rec' participates in an unbounded cycle with '~ThrowUnwindDtor'}}
 }
+
+struct DynCastBase {
+    virtual ~DynCastBase() = default;
+};
+struct DynCastSub : DynCastBase {};
+struct DynCastUnwindDtor {
+    ~DynCastUnwindDtor();
+};
+void bad_dyncast_ref_unwinds_dtor_rec(DynCastBase& base) {
+    DynCastUnwindDtor m;  // expected-warning {{mutually recursive call to '~DynCastUnwindDtor' participates in an unbounded cycle with 'bad_dyncast_ref_unwinds_dtor_rec' (via implicit destructor '~DynCastUnwindDtor' has no bounded depth guard)}}
+    (void)dynamic_cast<DynCastSub&>(base);
+    stop_noexcept_test();
+}
+DynCastUnwindDtor::~DynCastUnwindDtor() {
+    DynCastSub sub;
+    bad_dyncast_ref_unwinds_dtor_rec(sub);  // expected-warning {{mutually recursive call to 'bad_dyncast_ref_unwinds_dtor_rec' participates in an unbounded cycle with '~DynCastUnwindDtor'}}
+}
+
+int may_throw_int_arg();
+void helper_noexcept_throwing_default(int = may_throw_int_arg()) noexcept;
+struct DefaultArgUnwindDtor {
+    ~DefaultArgUnwindDtor();
+};
+void bad_default_arg_unwinds_dtor_rec() {
+    DefaultArgUnwindDtor m;  // expected-warning {{mutually recursive call to '~DefaultArgUnwindDtor' participates in an unbounded cycle with 'bad_default_arg_unwinds_dtor_rec' (via implicit destructor '~DefaultArgUnwindDtor' has no bounded depth guard)}}
+    helper_noexcept_throwing_default();
+    stop_noexcept_test();
+}
+DefaultArgUnwindDtor::~DefaultArgUnwindDtor() {
+    bad_default_arg_unwinds_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_default_arg_unwinds_dtor_rec' participates in an unbounded cycle with '~DefaultArgUnwindDtor'}}
+}
+
+#if __has_include(<typeinfo>)
+struct TypeidUnwindDtor {
+    ~TypeidUnwindDtor();
+};
+void bad_typeid_unwinds_dtor_rec(DynCastBase* p) {
+    TypeidUnwindDtor m;  // expected-warning {{mutually recursive call to '~TypeidUnwindDtor' participates in an unbounded cycle with 'bad_typeid_unwinds_dtor_rec' (via implicit destructor '~TypeidUnwindDtor' has no bounded depth guard)}}
+    (void)typeid(*p);
+    stop_noexcept_test();
+}
+TypeidUnwindDtor::~TypeidUnwindDtor() {
+    bad_typeid_unwinds_dtor_rec(nullptr);  // expected-warning {{mutually recursive call to 'bad_typeid_unwinds_dtor_rec' participates in an unbounded cycle with '~TypeidUnwindDtor'}}
+}
+#endif
 #endif

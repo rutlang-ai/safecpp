@@ -3288,9 +3288,18 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         return false;
     }
 
-    static bool stmt_may_throw(const Stmt* s) {
+    static bool stmt_node_may_throw(const Stmt* s) {
         if (!s) return false;
         if (isa<CXXThrowExpr>(s)) return true;
+        if (const auto* dc = dyn_cast<CXXDynamicCastExpr>(s);
+            dc && !dc->getTypeAsWritten().isNull() &&
+            dc->getTypeAsWritten()->isReferenceType()) {
+            return true;
+        }
+        if (const auto* ti = dyn_cast<CXXTypeidExpr>(s);
+            ti && ti->isPotentiallyEvaluated()) {
+            return true;
+        }
         if (const auto* call = dyn_cast<CallExpr>(s)) {
             if (const FunctionDecl* callee = call->getDirectCallee()) {
                 if (const auto* fpt = callee->getType()->getAs<FunctionProtoType>()) {
@@ -3328,6 +3337,93 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         return false;
     }
 
+    static bool is_unevaluated_expr(const Stmt* s) {
+        if (!s) return false;
+        if (isa<CXXNoexceptExpr>(s) || isa<RequiresExpr>(s)) return true;
+        if (const auto* uett = dyn_cast<UnaryExprOrTypeTraitExpr>(s)) {
+            return uett->getKind() == UETT_SizeOf || uett->getKind() == UETT_AlignOf ||
+                   uett->getKind() == UETT_PreferredAlignOf;
+        }
+        if (const auto* ti = dyn_cast<CXXTypeidExpr>(s)) {
+            return !ti->isPotentiallyEvaluated();
+        }
+        return false;
+    }
+
+    static bool default_expr_may_throw(const Stmt* s, unsigned depth) {
+        if (!s || depth > 16 || is_unevaluated_expr(s)) return false;
+        if (const auto* lam = dyn_cast<LambdaExpr>(s)) {
+            for (const Expr* init : lam->capture_inits()) {
+                if (default_expr_may_throw(init, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(s)) {
+            return default_expr_may_throw(dae->getExpr(), depth + 1);
+        }
+        if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s)) {
+            return default_expr_may_throw(die->getExpr(), depth + 1);
+        }
+        if (stmt_node_may_throw(s)) return true;
+        if (const auto* ile = dyn_cast<InitListExpr>(s)) {
+            const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            if (!sem) sem = ile;
+            for (const Stmt* child : sem->inits()) {
+                if (default_expr_may_throw(child, depth + 1)) return true;
+            }
+            return default_expr_may_throw(sem->getArrayFiller(), depth + 1);
+        }
+        if (const auto* rbo = dyn_cast<CXXRewrittenBinaryOperator>(s)) {
+            return default_expr_may_throw(rbo->getSemanticForm(), depth + 1);
+        }
+        for (const Stmt* child : s->children()) {
+            if (default_expr_may_throw(child, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    static bool stmt_has_throwing_default(const Stmt* s, unsigned depth = 0) {
+        if (!s || depth > 16 || is_unevaluated_expr(s)) return false;
+        if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(s)) {
+            return default_expr_may_throw(dae->getExpr(), depth + 1);
+        }
+        if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s)) {
+            return default_expr_may_throw(die->getExpr(), depth + 1);
+        }
+        if (const auto* call = dyn_cast<CallExpr>(s)) {
+            for (const Expr* arg : call->arguments()) {
+                if (stmt_has_throwing_default(arg, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (const auto* ctor_expr = dyn_cast<CXXConstructExpr>(s)) {
+            for (const Expr* arg : ctor_expr->arguments()) {
+                if (stmt_has_throwing_default(arg, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (const auto* ile = dyn_cast<InitListExpr>(s)) {
+            const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            if (!sem) sem = ile;
+            for (const Stmt* child : sem->inits()) {
+                if (stmt_has_throwing_default(child, depth + 1)) return true;
+            }
+            return stmt_has_throwing_default(sem->getArrayFiller(), depth + 1);
+        }
+        if (const auto* e = dyn_cast<Expr>(s)) {
+            const Expr* stripped = strip_wrappers(e);
+            if (stripped && stripped != e) {
+                return stmt_has_throwing_default(stripped, depth + 1);
+            }
+        }
+        return false;
+    }
+
+    static bool stmt_may_throw(const Stmt* s) {
+        if (!s || is_unevaluated_expr(s)) return false;
+        return stmt_node_may_throw(s) || stmt_has_throwing_default(s);
+    }
+
     void analyze_function_calls(unsigned u,
                                 const std::vector<CallEdge*>& out_edges) {
         const FunctionDecl* fn = funcs[u];
@@ -3356,6 +3452,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         opts.setAlwaysAdd(Stmt::CXXMemberCallExprClass);
         opts.setAlwaysAdd(Stmt::CXXOperatorCallExprClass);
         opts.setAlwaysAdd(Stmt::CXXConstructExprClass);
+        opts.setAlwaysAdd(Stmt::CXXDynamicCastExprClass);
+        opts.setAlwaysAdd(Stmt::CXXTypeidExprClass);
         std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, body, &context, opts);
         if (!cfg || cfg->size() > 4096) {
             for (CallEdge* e : out_edges) {

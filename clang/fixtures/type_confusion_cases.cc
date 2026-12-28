@@ -3306,3 +3306,82 @@ int ok_unrelated_scalar_inc_preserves_ptr_union(RawPair* p) {
     ++x;
     return p->a + x;
 }
+
+// Codex P2 regression 52: unwrap functional list initialization before seeding union facts
+int ok_functional_list_init_union_active() {
+    RawPair u = RawPair{.a = 1};
+    return u.a;
+}
+
+float bad_functional_list_init_union_inactive() {
+    RawPair u = RawPair{.a = 1};
+    return u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int ok_functional_list_init_union_empty() {
+    RawPair u = RawPair{};
+    return u.a;
+}
+
+float ok_functional_list_init_nested_union_active() {
+    OuterUnionHolder o = OuterUnionHolder{.u = RawPair{.b = 2.0f}};
+    return o.u.b;
+}
+
+int bad_functional_list_init_nested_union_inactive() {
+    OuterUnionHolder o = OuterUnionHolder{.u = RawPair{.b = 2.0f}};
+    return o.u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+
+// Codex P2 regression 53: allow implicit union activation with a non-trivial destructor
+struct TrivCtorNonTrivDtorS {
+    int x;
+    ~TrivCtorNonTrivDtorS() {}
+};
+struct WrapTrivCtorNonTrivDtorS {
+    TrivCtorNonTrivDtorS m;
+};
+struct NonTrivCtorAndDtorS {
+    int x;
+    NonTrivCtorAndDtorS() noexcept : x(0) {}
+    ~NonTrivCtorAndDtorS() {}
+};
+union TrivCtorNonTrivDtorU {
+    TrivCtorNonTrivDtorS s;
+    WrapTrivCtorNonTrivDtorS w;
+    NonTrivCtorAndDtorS bad;
+    int n;
+    TrivCtorNonTrivDtorU() noexcept : n(0) {}
+    ~TrivCtorNonTrivDtorU() {}
+};
+
+int ok_activate_nontriv_dtor_subobject() {
+    TrivCtorNonTrivDtorU u;
+    u.s.x = 1;
+    return u.s.x;
+}
+
+int bad_read_other_after_activate_nontriv_dtor() {
+    TrivCtorNonTrivDtorU u;
+    u.s.x = 1;
+    return u.n;  // expected-warning {{[type] union type confusion: reading inactive member 'n' (active member is 's')}}
+}
+
+int ok_activate_nontriv_dtor_whole_assign() {
+    TrivCtorNonTrivDtorU u;
+    u.s = TrivCtorNonTrivDtorS{2};
+    return u.s.x;
+}
+
+int ok_activate_wrapped_nontriv_dtor_subobject() {
+    TrivCtorNonTrivDtorU u;
+    u.w.m.x = 3;
+    return u.w.m.x;
+}
+
+int bad_activate_nontriv_ctor_and_dtor_subobject() {
+    TrivCtorNonTrivDtorU u;
+    u.n = 0;
+    u.bad.x = 4;     // expected-warning {{[type] union type confusion: assigning to inactive non-trivial member 'bad' does not begin its lifetime; use placement new or safecpp::tagged_union}}
+    return u.bad.x;  // expected-warning {{[type] union type confusion: reading inactive member 'bad' (active member is 'n')}}
+}

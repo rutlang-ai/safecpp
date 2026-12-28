@@ -981,7 +981,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         const RecordDecl* rd = obj_type->getAsRecordDecl();
         if (!rd || !rd->isCompleteDefinition()) return;
 
-        // Unwrap ExprWithCleanups / parens / CXXDefaultInitExpr.
+        // Unwrap ExprWithCleanups / parens / CXXDefaultInitExpr / same-type
+        // functional list initialization (e.g. `U u = U{.a = 1};`).
         init = init->IgnoreParens();
         for (unsigned d = 0; init && d < 8; ++d) {
             if (const auto* ec = dyn_cast<ExprWithCleanups>(init)) {
@@ -992,6 +993,16 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 init = die->getExpr();
                 if (init) init = init->IgnoreParens();
                 continue;
+            }
+            if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(init);
+                fce && fce->getCastKind() == CK_NoOp && fce->getSubExpr()) {
+                const QualType dst_ty = fce->getType().getCanonicalType().getUnqualifiedType();
+                const QualType src_ty =
+                    fce->getSubExpr()->getType().getCanonicalType().getUnqualifiedType();
+                if (dst_ty == src_ty) {
+                    init = fce->getSubExpr()->IgnoreParens();
+                    continue;
+                }
             }
             break;
         }
@@ -1524,7 +1535,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
     // C++ [class.union.general]: simple assignment to an inactive union member only
     // implicitly begins its lifetime when the member type (unwrapping arrays) has a
-    // trivial, non-deleted default constructor and trivial, non-deleted destructor.
+    // trivial, non-deleted default constructor (and non-deleted destructor).
     // Checks fields/bases recursively so lazily-declared deleted implicit special
     // members (e.g. `const` or reference members, or wrappers around deleted ctors/dtors)
     // are caught without asserting in Clang's lazy Sema queries.
@@ -1542,7 +1553,6 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         if (!cxx->hasTrivialDefaultConstructor() || cxx->hasNonTrivialDefaultConstructor()) {
             return false;
         }
-        if (cxx->hasNonTrivialDestructor()) return false;
         for (const CXXConstructorDecl* ctor : cxx->ctors()) {
             if (ctor->isDefaultConstructor() && ctor->isDeleted()) return false;
         }

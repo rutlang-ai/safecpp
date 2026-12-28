@@ -3423,4 +3423,120 @@ u8 good_rule_c_receiver_flush_public(const u8* table, u8 pub) {
     return *p;
 }
 
+// Codex round 30 (PRRT_kwDOWaTJHM7JcmfJ): propagate writes through pointer/ref fields of record args.
+static void fill_holder_ref(PtrWriter& h) { h.dst[0] = 1; }
+static void fill_holder_cref(const PtrWriter& h) { h.dst[0] = 1; }
+static void fill_holder_val(PtrWriter h) { h.dst[0] = 1; }
+static void fill_holder_ptr(const PtrWriter* h) { h->dst[0] = 1; }
+static void fill_ref_holder(RefWriter& h) { h.dst = 1; }
+static void flush_restore_holder(RestoreWriter& h) { *h.dst = h.saved; }
+static void inspect_const_holder(const ConstPtrReader& h) { (void)h.src[0]; }
+
+void bad_rule_d_record_arg_pointer_and_ref_fields() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[32]{};
+    PtrWriter w1{k1};
+    fill_holder_ref(w1);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[32]{};
+    PtrWriter w2{k2};
+    fill_holder_cref(w2);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    SAFECPP_SENSITIVE u8 k3[32]{};
+    PtrWriter w3{k3};
+    fill_holder_val(w3);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    SAFECPP_SENSITIVE u8 k4[32]{};
+    PtrWriter w4{k4};
+    fill_holder_ptr(&w4);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k5')}}
+    SAFECPP_SENSITIVE u8 k5[32]{};
+    RefWriter w5{k5[0]};
+    fill_ref_holder(w5);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k6')}}
+    SAFECPP_SENSITIVE u8 k6[32]{};
+    fill_holder_val(PtrWriter{k6});
+}
+
+void bad_rule_c_record_arg_flush_taints_pointee(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    RestoreWriter h{&out, secret};
+    flush_restore_holder(h);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void good_rule_d_const_holder_arg_and_wiped_ref_arg() {
+    SAFECPP_SENSITIVE u8 k1[32]{};
+    ConstPtrReader ch{k1};
+    inspect_const_holder(ch);
+
+    SAFECPP_SENSITIVE u8 k2[32]{};
+    PtrWriter w{k2};
+    fill_holder_ref(w);
+    safecpp::secure_zero(k2, sizeof(k2));
+}
+
+// Codex round 30 (PRRT_kwDOWaTJHM7JcmfO): invalidate wipe proofs for const helpers that mutate storage.
+struct SAFECPP_SENSITIVE MutableConstHelperKey {
+    mutable u8 bytes[32]{};
+    void restore() const { bytes[0] = 1; }
+    ~MutableConstHelperKey() {
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        restore();
+    }
+};
+
+struct SAFECPP_SENSITIVE ConstCastHelperKey {
+    u8 bytes[32]{};
+    void restore() const { const_cast<u8*>(bytes)[0] = 1; }
+    ~ConstCastHelperKey() {
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        restore();
+    }
+};
+
+struct MutableFreeKey;
+static void mutate_const_key(const MutableFreeKey& k);
+
+struct SAFECPP_SENSITIVE MutableFreeKey {
+    mutable u8 bytes[32]{};
+    ~MutableFreeKey() {
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        mutate_const_key(*this);
+    }
+};
+
+static void mutate_const_key(const MutableFreeKey& k) { k.bytes[0] = 1; }
+
+struct SAFECPP_SENSITIVE WipeHelperKey {
+    u8 bytes[32]{};
+    void wipe_impl() { safecpp::secure_zero(bytes, sizeof(bytes)); }
+    ~WipeHelperKey() { wipe_impl(); }
+};
+
+void bad_rule_d_dtor_const_helper_mutates_storage() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    MutableConstHelperKey k1{};
+    fill_bytes(k1.bytes, sizeof(k1.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    ConstCastHelperKey k2{};
+    fill_bytes(k2.bytes, sizeof(k2.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    MutableFreeKey k3{};
+    fill_bytes(k3.bytes, sizeof(k3.bytes));
+}
+
+void good_rule_d_dtor_verified_wipe_helper() {
+    WipeHelperKey k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+}
+
 }  // namespace crypto_cases

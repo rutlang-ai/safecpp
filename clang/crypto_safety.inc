@@ -693,6 +693,25 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                op == OO_GreaterGreaterEqual || op == OO_PlusPlus || op == OO_MinusMinus;
     }
 
+    static bool record_has_mutable_field(const CXXRecordDecl* rec, unsigned depth = 0) {
+        if (!rec || depth > 16) return false;
+        const auto* def = rec->getDefinition();
+        if (!def) return false;
+        for (const auto& base : def->bases()) {
+            if (record_has_mutable_field(base.getType()->getAsCXXRecordDecl(), depth + 1))
+                return true;
+        }
+        for (const auto* field : def->fields()) {
+            if (field->isMutable()) return true;
+            const QualType fty = field->getType().getNonReferenceType();
+            if (fty->isRecordType() &&
+                record_has_mutable_field(fty->getAsCXXRecordDecl(), depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool method_unconditionally_wipes_object(const CXXRecordDecl* rec_def,
                                              const FunctionDecl* method_def,
                                              llvm::SmallPtrSetImpl<const FunctionDecl*>& seen,
@@ -822,6 +841,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             st.invalidate_all();
         };
 
+        const bool has_mutable_field = record_has_mutable_field(rec_def);
+
         auto invalidate_param_arg = [&](QualType pt, const Expr* arg, WipeState& st) {
             if (!arg) return;
             const bool is_mut_ptr = pt->isPointerType() &&
@@ -834,6 +855,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             } else if (is_mut_ref) {
                 invalidate_expr(arg, st);
                 if (pt.getNonReferenceType()->isPointerType()) invalidate_ptr_expr(arg, st);
+            } else if (has_mutable_field && (pt->isPointerType() || pt->isReferenceType())) {
+                invalidate_expr(arg, st);
             }
         };
 
@@ -982,7 +1005,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                             return;
                         }
                     }
-                    if (!method || !method->isConst()) st.invalidate_all();
+                    st.invalidate_all();
                     invalidate_mutating_args(call, callee, 0, st);
                     return;
                 }
@@ -991,7 +1014,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                         st.fields.insert(field);
                     return;
                 }
-                if (!method || !method->isConst()) invalidate_expr(obj, st);
+                invalidate_expr(obj, st);
                 invalidate_mutating_args(call, callee, 0, st);
                 return;
             }
@@ -3680,29 +3703,14 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         }
     }
 
-    void propagate_receiver_pointee_effects(const Expr* obj, const CallExpr* call,
-                                            const FunctionDecl* callee, unsigned arg_start,
-                                            CryptoState& state) {
-        if (!obj || !call) return;
-        if (callee && (has_annot(callee, "safecpp.redacted") || is_ct_verdict_callee(callee) ||
-                       is_secure_zero_callee(callee)))
-            return;
-        std::set<WriteTarget> pointees;
-        collect_receiver_mutable_targets(obj, state, pointees);
+    void apply_pointee_write_effects(const std::set<WriteTarget>& pointees, bool sens,
+                                     bool off, CryptoState& state) {
         if (pointees.empty()) return;
         llvm::SmallVector<WriteTarget, 4> vec(pointees.begin(), pointees.end());
         dirty_write_targets(vec, state);
         weaken_ptr_targets_for_write_targets(vec, state);
-        bool any_arg_sens = expr_is_sensitive(obj, state);
-        bool any_arg_offset = expr_has_tainted_offset_subtree(obj, state);
-        for (unsigned i = arg_start; i < call->getNumArgs(); ++i) {
-            const Expr* arg = call->getArg(i);
-            if (!arg) continue;
-            if (expr_is_sensitive(arg, state)) any_arg_sens = true;
-            if (expr_has_tainted_offset_subtree(arg, state)) any_arg_offset = true;
-        }
-        if (any_arg_sens || any_arg_offset) taint_write_targets(vec, state);
-        if (any_arg_offset) {
+        if (sens || off) taint_write_targets(vec, state);
+        if (off) {
             for (const WriteTarget& t : vec) {
                 const QualType target_ty =
                     t.is_field ? (t.field.second.empty()
@@ -3718,6 +3726,59 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     add_record_ptr_field_offsets(fp, non_ref, state);
             }
         }
+    }
+
+    void propagate_receiver_pointee_effects(const Expr* obj, const CallExpr* call,
+                                            const FunctionDecl* callee, unsigned arg_start,
+                                            CryptoState& state) {
+        if (!obj || !call) return;
+        if (callee && (has_annot(callee, "safecpp.redacted") || is_ct_verdict_callee(callee) ||
+                       is_secure_zero_callee(callee)))
+            return;
+        std::set<WriteTarget> pointees;
+        collect_receiver_mutable_targets(obj, state, pointees);
+        if (pointees.empty()) return;
+        bool any_arg_sens = expr_is_sensitive(obj, state);
+        bool any_arg_offset = expr_has_tainted_offset_subtree(obj, state);
+        for (unsigned i = arg_start; i < call->getNumArgs(); ++i) {
+            const Expr* arg = call->getArg(i);
+            if (!arg) continue;
+            if (expr_is_sensitive(arg, state)) any_arg_sens = true;
+            if (expr_has_tainted_offset_subtree(arg, state)) any_arg_offset = true;
+        }
+        apply_pointee_write_effects(pointees, any_arg_sens, any_arg_offset, state);
+    }
+
+    void propagate_record_arg_pointee_effects(const FunctionDecl* callee,
+                                              llvm::ArrayRef<const Expr*> args,
+                                              unsigned arg_offset, bool receiver_sensitive,
+                                              bool receiver_offset, CryptoState& state) {
+        if (callee && (has_annot(callee, "safecpp.redacted") || is_ct_verdict_callee(callee) ||
+                       is_secure_zero_callee(callee)))
+            return;
+        bool any_sens = receiver_sensitive;
+        bool any_offset = receiver_offset;
+        bool has_record_arg = false;
+        for (unsigned i = arg_offset; i < args.size(); ++i) {
+            const Expr* arg = args[i];
+            if (!arg) continue;
+            if (expr_is_sensitive(arg, state)) any_sens = true;
+            if (expr_has_tainted_offset_subtree(arg, state)) any_offset = true;
+            QualType ty = arg->getType().getNonReferenceType();
+            if (ty->isPointerType()) ty = ty->getPointeeType().getNonReferenceType();
+            if (ty->isRecordType()) has_record_arg = true;
+        }
+        if (!has_record_arg) return;
+        std::set<WriteTarget> all_pointees;
+        for (unsigned i = arg_offset; i < args.size(); ++i) {
+            const Expr* arg = args[i];
+            if (!arg) continue;
+            QualType ty = arg->getType().getNonReferenceType();
+            if (ty->isPointerType()) ty = ty->getPointeeType().getNonReferenceType();
+            if (!ty->isRecordType()) continue;
+            collect_receiver_mutable_targets(arg, state, all_pointees);
+        }
+        apply_pointee_write_effects(all_pointees, any_sens, any_offset, state);
     }
 
     void propagate_call_effects(const CallExpr* call, const FunctionDecl* callee,
@@ -3969,6 +4030,17 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!is_meta_mcall) {
             taint_mutable_out_params(callee, proto, call_args, arg_offset, state,
                                      receiver_sensitive);
+            if (!(isa<CXXOperatorCallExpr>(call) &&
+                  is_comparison_op_call(cast<CXXOperatorCallExpr>(call)))) {
+                bool receiver_offset = false;
+                if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call))
+                    receiver_offset =
+                        expr_has_tainted_offset_subtree(mcall->getImplicitObjectArgument(), state);
+                else if (arg_offset == 1)
+                    receiver_offset = expr_has_tainted_offset_subtree(call->getArg(0), state);
+                propagate_record_arg_pointee_effects(callee, call_args, arg_offset,
+                                                     receiver_sensitive, receiver_offset, state);
+            }
         }
     }
 

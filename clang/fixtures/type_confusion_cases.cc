@@ -6924,4 +6924,90 @@ M* bad_const_strip_outer_via_cstyle_void(const W* p) {
     (void)std::bit_cast<M*>(std::bit_cast<void*>(p));  // expected-warning {{[type] type confusion: cast from 'W*' to 'M*' through void*}}
     return (M*)(void*)p;  // expected-warning {{[type] type confusion: cast from 'W*' to 'M*' through void*}}
 }
+
+// Round 54 regression: exempt direct reinterpret/C-style/bit_cast casts to
+// pointer-interconvertible initial subobjects with the same direction and cv rules.
+M* ok_direct_reinterpret_first_member(W* p) {
+    return reinterpret_cast<M*>(p);
+}
+
+M* ok_direct_first_member_spellings(W* p) {
+    (void)(M*)p;
+    (void)__builtin_bit_cast(M*, p);
+    return std::bit_cast<M*>(p);
+}
+
+M& ok_direct_reinterpret_ref_first_member(W& w) {
+    return reinterpret_cast<M&>(w);
+}
+
+const M& ok_direct_reinterpret_const_ref_first_member(const W& w) {
+    return reinterpret_cast<const M&>(w);
+}
+
+M&& ok_direct_reinterpret_rref_first_member(W&& w) {
+    return reinterpret_cast<M&&>(std::move(w));
+}
+
+const M* ok_direct_const_field_from_mut_wrapper(WithConstM* p) {
+    return reinterpret_cast<const M*>(p);
+}
+
+volatile M* ok_direct_volatile_field_from_mut_wrapper(WithVolM* p) {
+    return reinterpret_cast<volatile M*>(p);
+}
+
+M* ok_direct_transitive_first_member(Outer* p) {
+    return reinterpret_cast<M*>(p);
+}
+
+U* ok_direct_first_member_is_union(WithUnion* p) {
+    return reinterpret_cast<U*>(p);
+}
+
+W* bad_direct_reverse_first_member(M* p) {
+    return reinterpret_cast<W*>(p);  // expected-warning {{[type] type confusion: reinterpret_cast between unrelated record types 'M*' and 'W*'}}
+}
+
+W& bad_direct_reverse_ref_first_member(M& m) {
+    return reinterpret_cast<W&>(m);  // expected-warning {{[type] type confusion: reinterpret_cast between unrelated record types 'M&' and 'W&'}}
+}
+
+M* bad_direct_const_strip_first_member(WithConstM* p) {
+    (void)std::bit_cast<M*>(p);  // expected-warning {{[type] type confusion: std::bit_cast between unrelated record types 'WithConstM*' and 'M*'}}
+    return reinterpret_cast<M*>(p);  // expected-warning {{[type] type confusion: reinterpret_cast between unrelated record types 'WithConstM*' and 'M*'}}
+}
+
+M& bad_direct_const_strip_ref_first_member(WithConstM& w) {
+    return reinterpret_cast<M&>(w);  // expected-warning {{[type] type confusion: reinterpret_cast between unrelated record types 'WithConstM&' and 'M&'}}
+}
+
+M* bad_direct_const_strip_outer_cstyle(const W* p) {
+    (void)(M&)*p;  // expected-warning {{[type] type confusion: C-style cast between unrelated record types 'W&' and 'M&'}}
+    return (M*)p;  // expected-warning {{[type] type confusion: C-style cast between unrelated record types 'W*' and 'M*'}}
+}
+
+M* bad_direct_volatile_strip_first_member(WithVolM* p) {
+    return reinterpret_cast<M*>(p);  // expected-warning {{[type] type confusion: reinterpret_cast between unrelated record types 'WithVolM*' and 'M*'}}
+}
+
+M* bad_direct_second_member(WithPad* p) {
+    return reinterpret_cast<M*>(p);  // expected-warning {{[type] type confusion: reinterpret_cast between unrelated record types 'WithPad*' and 'M*'}}
+}
+
+M* bad_direct_into_union_member(WithUnion* p) {
+    return reinterpret_cast<M*>(p);  // expected-warning {{[type] type confusion: reinterpret_cast between unrelated record types 'WithUnion*' and 'M*'}}
+}
+
+M* bad_direct_union_to_member(U* p) {
+    return reinterpret_cast<M*>(p);  // expected-warning {{[type] type confusion: reinterpret_cast between unrelated record types 'U*' and 'M*'}}
+}
+
+M* bad_direct_non_std_virtual(NonStdVirtual* p) {
+    return reinterpret_cast<M*>(p);  // expected-warning {{[type] type confusion: reinterpret_cast between unrelated record types 'NonStdVirtual*' and 'M*'}}
+}
+
+M* bad_direct_array_first_member(WithArray* p) {
+    return reinterpret_cast<M*>(p);  // expected-warning {{[type] type confusion: reinterpret_cast between unrelated record types 'WithArray*' and 'M*'}}
+}
 }  // namespace pic_void_rt

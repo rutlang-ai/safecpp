@@ -2787,13 +2787,18 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
         bool is_ptr = false;
         QualType from_pt, to_pt;
+        QualType from_pt_qual, to_pt_qual;
         if (dst_canon->isPointerType() && src_canon->isPointerType()) {
             is_ptr = true;
-            from_pt = src_canon->getPointeeType().getCanonicalType().getUnqualifiedType();
-            to_pt = dst_canon->getPointeeType().getCanonicalType().getUnqualifiedType();
+            from_pt_qual = src_canon->getPointeeType().getCanonicalType();
+            to_pt_qual = dst_canon->getPointeeType().getCanonicalType();
+            from_pt = from_pt_qual.getUnqualifiedType();
+            to_pt = to_pt_qual.getUnqualifiedType();
         } else if (dst_canon->isReferenceType() && !src_canon->isPointerType()) {
-            from_pt = src_canon.getNonReferenceType().getCanonicalType().getUnqualifiedType();
-            to_pt = dst_canon->getPointeeType().getCanonicalType().getUnqualifiedType();
+            from_pt_qual = src_canon.getNonReferenceType().getCanonicalType();
+            to_pt_qual = dst_canon->getPointeeType().getCanonicalType();
+            from_pt = from_pt_qual.getUnqualifiedType();
+            to_pt = to_pt_qual.getUnqualifiedType();
         } else {
             return;
         }
@@ -2862,6 +2867,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
 
         if (is_reinterpret) {
+            if (is_pointer_interconvertible_initial_subobject(from_rd, to_rd, from_pt_qual,
+                                                              to_pt_qual)) {
+                return;
+            }
             const std::string suffix = is_ptr ? "*" : (dst_canon->isRValueReferenceType() ? "&&" : "&");
             report(range,
                    "type confusion: " + std::string(cast_spelling) + " between unrelated record "

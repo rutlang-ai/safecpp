@@ -2502,4 +2502,138 @@ void good_rule_c_member_setter_public_arg() {
     if (h.value) use_public(1);
 }
 
+// Codex round 22 (PRRT_kwDOWaTJHM7JblFd): apply CFGInitializer taint during ctor analysis.
+struct CtorTaintHolder {
+    u8 value;
+    explicit CtorTaintHolder(u8 secret SAFECPP_SENSITIVE) : value(secret) {
+        // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+        if (value) use_public(1);
+    }
+    explicit CtorTaintHolder(u8 pub, int) : value(pub) {
+        if (value) use_public(1);
+    }
+};
+
+struct CtorPtrOffsetHolder {
+    const u8* p;
+    u8 out = 0;
+    CtorPtrOffsetHolder(const u8* table, u8 secret SAFECPP_SENSITIVE) : p(table + secret) {
+        // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+        out = *p;
+    }
+};
+
+struct CtorPtrOffsetRead {
+    const u8* p;
+    u8 out;
+    CtorPtrOffsetRead(const u8* table, u8 secret SAFECPP_SENSITIVE)
+        : p(table + secret),
+          // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+          out(*p) {}
+};
+
+struct CtorCondInitHolder {
+    u8 value;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    explicit CtorCondInitHolder(u8 secret SAFECPP_SENSITIVE) : value(secret ? 1 : 0) {}
+};
+
+struct CtorBaseInitCheck {
+    u8 value;
+    explicit CtorBaseInitCheck(u8 v) : value(v) {}
+};
+
+struct CtorDerivedCondInit : CtorBaseInitCheck {
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    explicit CtorDerivedCondInit(u8 secret SAFECPP_SENSITIVE) : CtorBaseInitCheck(secret ? 1 : 0) {}
+};
+
+// Codex round 22 (PRRT_kwDOWaTJHM7JblFg): invalidate dtor wipe proofs for mutable pointer aliases.
+struct SAFECPP_SENSITIVE DtorAliasFillKey {
+    u8 bytes[32]{};
+    ~DtorAliasFillKey() {
+        u8* p = bytes;
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        fill_bytes(p, sizeof(bytes));
+    }
+};
+
+struct SAFECPP_SENSITIVE DtorAliasOffsetFillKey {
+    u8 bytes[32]{};
+    ~DtorAliasOffsetFillKey() {
+        u8* p = bytes;
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        fill_bytes(p + 1, sizeof(bytes) - 1);
+    }
+};
+
+struct SAFECPP_SENSITIVE DtorAliasMemsetKey {
+    u8 bytes[32]{};
+    ~DtorAliasMemsetKey() {
+        u8* p = bytes;
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        // expected-warning@+1 {{[crypto] DSE-vulnerable erasure '__builtin_memset' on sensitive data (use safecpp::secure_zero or safecpp::explicit_zero)}}
+        __builtin_memset(p, 1, sizeof(bytes));
+    }
+};
+
+struct SAFECPP_SENSITIVE DtorPtrArrayAliasFillKey {
+    u8 bytes[32]{};
+    ~DtorPtrArrayAliasFillKey() {
+        u8* ptrs[1] = {bytes};
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        fill_bytes(ptrs[0], sizeof(bytes));
+    }
+};
+
+static void write_int_scalar(int* out) { *out = 1; }
+
+struct SAFECPP_SENSITIVE DtorSafeLocalScratchKey {
+    u8 bytes[32]{};
+    ~DtorSafeLocalScratchKey() {
+        int tmp = 0;
+        u8 scratch[4]{};
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        write_int_scalar(&tmp);
+        fill_bytes(scratch, sizeof(scratch));
+    }
+};
+
+void bad_rule_d_dtor_mutable_ptr_aliases() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    DtorAliasFillKey k1{};
+    fill_bytes(k1.bytes, sizeof(k1.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    DtorAliasOffsetFillKey k2{};
+    fill_bytes(k2.bytes, sizeof(k2.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    DtorAliasMemsetKey k3{};
+    fill_bytes(k3.bytes, sizeof(k3.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    DtorPtrArrayAliasFillKey k4{};
+    fill_bytes(k4.bytes, sizeof(k4.bytes));
+}
+
+void good_rule_d_dtor_safe_local_scratch() {
+    DtorSafeLocalScratchKey k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+}
+
+static void mutate_via_pp(u8** pp) { (*pp)[0] = 1; }
+
+void bad_rule_d_lambda_pp_alias_write() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    auto wipe = [&] {
+        u8* p = key;
+        safecpp::secure_zero(key, sizeof(key));
+        mutate_via_pp(&p);
+    };
+    wipe();
+}
+
 }  // namespace crypto_cases

@@ -324,7 +324,22 @@ void selected_sensitive(unsigned char secret SAFECPP_SENSITIVE) {
     unsigned char out = _Generic(0, int: secret, default: (unsigned char)0);
     if (out) use_public(1);
 }
+
 #endif
+
+#ifdef BAD_GENERIC_SELECTED_WRITE
+void selected_write_target(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned out = 0, other = 0;
+    _Generic(0, int: out, default: other) = secret;
+    if (out) use_public(1);
+}
+#endif
+
+void clean_selected_write_target() {
+    unsigned out = 0, other = 0;
+    _Generic(0, int: out, default: other) = 0;
+    if (out) use_public(1);
+}
 ''')
         clean = self.run_cli_raw(src, '--', '-std=c++23')
         self.assertEqual(clean.returncode, 0, clean.stderr)
@@ -332,6 +347,10 @@ void selected_sensitive(unsigned char secret SAFECPP_SENSITIVE) {
         bad = self.run_cli_raw(src, '--', '-std=c++23', '-DBAD_GENERIC_SELECTED_SENSITIVE')
         self.assertEqual(bad.returncode, 1, bad.stderr)
         self.assertIn('secret-dependent branch condition', bad.stderr)
+
+        bad_write = self.run_cli_raw(src, '--', '-std=c++23', '-DBAD_GENERIC_SELECTED_WRITE')
+        self.assertEqual(bad_write.returncode, 1, bad_write.stderr)
+        self.assertIn('secret-dependent branch condition', bad_write.stderr)
 
 
 if __name__ == '__main__':

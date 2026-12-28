@@ -853,6 +853,21 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
     }
 
+    static void invalidate_aliasing_params_for_type(FlowState& state,
+                                                    QualType ty,
+                                                    const VarDecl* skip_var = nullptr) {
+        if (ty.isNull()) return;
+        ty = ty.getCanonicalType();
+        if (ty->isPointerType() || ty->isReferenceType()) {
+            ty = ty->getPointeeType().getCanonicalType();
+        }
+        ty = ty.getUnqualifiedType();
+        if (ty.isNull()) return;
+        llvm::SmallVector<QualType, 1> pts;
+        pts.push_back(ty);
+        invalidate_aliasing_params_for_pointees(state, pts, skip_var);
+    }
+
     static void invalidate_aliasing_params(
         FlowState& state,
         const llvm::SmallPtrSetImpl<const VarDecl*>& mutated_ptrs,
@@ -1546,6 +1561,28 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             escape_lvalue_targets(expr);
         }
 
+        void invalidate_aliasing_if_nonlocal(const Expr* expr,
+                                             QualType mut_ty,
+                                             const VarDecl* skip_var = nullptr) {
+            if (!is_recursion_budget_type(mut_ty)) return;
+            llvm::SmallVector<const VarDecl*, 4> targets;
+            collect_lvalue_targets(expr, targets);
+            if (targets.empty()) {
+                invalidate_aliasing_params_for_type(state, mut_ty, skip_var);
+                return;
+            }
+            for (const VarDecl* t : targets) {
+                const bool is_local_value =
+                    t && t->hasLocalStorage() && !isa<ParmVarDecl>(t) &&
+                    !t->getType().isNull() && !t->getType()->isPointerType() &&
+                    !t->getType()->isReferenceType();
+                if (!is_local_value) {
+                    invalidate_aliasing_params_for_type(state, mut_ty, skip_var);
+                    return;
+                }
+            }
+        }
+
     public:
         StmtFlow(ASTContext& ctx,
                  FlowState& state,
@@ -1676,6 +1713,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 dst->isPointerType() && !dst->getPointeeType().isConstQualified();
             if (to_nonconst_ptr || is_nonconst_ref_type(dst)) {
                 escape_const_alias_or_var(ce->getSubExpr());
+                invalidate_aliasing_if_nonlocal(ce->getSubExpr(), dst);
             }
             return true;
         }
@@ -1687,6 +1725,33 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 dst->isPointerType() && !dst->getPointeeType().isConstQualified();
             if (to_nonconst_ptr || is_nonconst_ref_type(dst)) {
                 escape_const_alias_or_var(ce->getSubExpr());
+                invalidate_aliasing_if_nonlocal(ce->getSubExpr(), dst);
+            }
+            return true;
+        }
+
+        bool VisitCXXStaticCastExpr(CXXStaticCastExpr* ce) {
+            if (!ce) return true;
+            const QualType dst = ce->getTypeAsWritten().getCanonicalType();
+            const bool to_nonconst_ptr =
+                dst->isPointerType() && !dst->getPointeeType().isConstQualified();
+            if ((to_nonconst_ptr || is_nonconst_ref_type(dst)) &&
+                is_recursion_budget_type(dst)) {
+                escape_const_alias_or_var(ce->getSubExpr());
+                invalidate_aliasing_if_nonlocal(ce->getSubExpr(), dst);
+            }
+            return true;
+        }
+
+        bool VisitCXXReinterpretCastExpr(CXXReinterpretCastExpr* ce) {
+            if (!ce) return true;
+            const QualType dst = ce->getTypeAsWritten().getCanonicalType();
+            const bool to_nonconst_ptr =
+                dst->isPointerType() && !dst->getPointeeType().isConstQualified();
+            if ((to_nonconst_ptr || is_nonconst_ref_type(dst)) &&
+                is_recursion_budget_type(dst)) {
+                escape_const_alias_or_var(ce->getSubExpr());
+                invalidate_aliasing_if_nonlocal(ce->getSubExpr(), dst);
             }
             return true;
         }
@@ -1982,6 +2047,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     }
                 } else {
                     escape_lvalue_targets(budget_lhs);
+                    invalidate_aliasing_if_nonlocal(budget_lhs, budget_lhs->getType());
                 }
                 return true;
             }
@@ -1991,11 +2057,14 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         dst && is_recursion_budget_type(dst->getType())) {
                         invalidate_var_facts(state, dst);
                         invalidate_reverse_dependents(state, dst);
+                        invalidate_aliasing_params(state, dst);
                         BudgetFact bf;
                         bf.from_factory = true;
                         state.budgets[dst] = bf;
                     } else if (is_recursion_budget_type(call->getArg(i)->getType())) {
                         escape_lvalue_targets(call->getArg(i));
+                        invalidate_aliasing_if_nonlocal(call->getArg(i),
+                                                        call->getArg(i)->getType());
                     }
                 }
                 return true;
@@ -2017,6 +2086,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (obj && (!method || (!method->isStatic() && !method->isConst())) &&
                     is_recursion_budget_type(obj->getType())) {
                     escape_lvalue_targets(obj);
+                    invalidate_aliasing_if_nonlocal(obj, obj->getType());
                 }
             }
 
@@ -3430,7 +3500,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (ce->isPRValue() && !is_elided_prvalue_result(ce)) {
                 record_prvalue_temp(ce);
             }
-            if (ctor->isCopyOrMoveConstructor()) return true;
+            if (ctor->isCopyOrMoveConstructor() && ctor->getNumParams() <= 1) return true;
             uint64_t call_bytes = 0;
             for (unsigned i = 0; i < ce->getNumArgs() && i < ctor->getNumParams(); ++i) {
                 record_outgoing_arg(ce->getArg(i), ctor->getParamDecl(i)->getType(), call_bytes,

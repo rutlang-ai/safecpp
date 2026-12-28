@@ -3081,6 +3081,75 @@ int bad_try_descend_unknown_output_ptr(const safecpp::recursion_budget<16>& b) {
     return 1 + bad_try_descend_unknown_output_ptr(next);  // expected-warning {{recursive call to 'bad_try_descend_unknown_output_ptr' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
 }
 
+int bad_erased_void_ptr_budget_cast(const safecpp::recursion_budget<16>& b, const void* p) {
+    *const_cast<safecpp::recursion_budget<16>*>(
+        static_cast<const safecpp::recursion_budget<16>*>(p)) =
+        safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    const safecpp::recursion_budget<16>* q = &next;
+    return 1 + bad_erased_void_ptr_budget_cast(next, q);  // expected-warning {{recursive call to 'bad_erased_void_ptr_budget_cast' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+int bad_erased_void_ptr_cstyle_cast(const safecpp::recursion_budget<16>& b, void* p) {
+    *(safecpp::recursion_budget<16>*)p = safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return 1 + bad_erased_void_ptr_cstyle_cast(next, &next);  // expected-warning {{recursive call to 'bad_erased_void_ptr_cstyle_cast' uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape}}
+}
+
+int bad_try_create_output_aliases_param(const safecpp::recursion_budget<16>& b,
+                                        safecpp::recursion_budget<16>& other) {
+    if (!safecpp::recursion_budget<16>::try_create(16, &other)) return 0;
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return 1 + bad_try_create_output_aliases_param(next, next);  // expected-warning {{recursive call to 'bad_try_create_output_aliases_param' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+int bad_try_create_output_erased_ptr(const safecpp::recursion_budget<16>& b, void* p) {
+    if (!safecpp::recursion_budget<16>::try_create(
+            16, static_cast<safecpp::recursion_budget<16>*>(p))) {
+        return 0;
+    }
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return 1 + bad_try_create_output_erased_ptr(next, &next);  // expected-warning {{recursive call to 'bad_try_create_output_erased_ptr' uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape}}
+}
+
+int ok_erased_void_ptr_read_only(const safecpp::recursion_budget<16>& b, const void* p) {
+    (void)static_cast<const safecpp::recursion_budget<16>*>(p)->remaining();
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    const safecpp::recursion_budget<16>* q = &next;
+    return 1 + ok_erased_void_ptr_read_only(next, q);
+}
+
+struct CopyCtorDefaultBigArg {
+    CopyCtorDefaultBigArg();
+    CopyCtorDefaultBigArg(const CopyCtorDefaultBigArg&, HugeTempFrame = {});
+    CopyCtorDefaultBigArg(CopyCtorDefaultBigArg&&, HugeTempFrame = {});
+};
+void bad_copy_ctor_default_big_arg(const CopyCtorDefaultBigArg& s) {
+    CopyCtorDefaultBigArg copy(s);  // expected-warning {{outgoing argument (65536 bytes) exceeds stack frame limit (16384 bytes)}}
+    (void)copy;
+}
+void bad_copy_ctor_explicit_big_arg(const CopyCtorDefaultBigArg& s) {
+    CopyCtorDefaultBigArg copy(s, HugeTempFrame{});  // expected-warning {{outgoing argument (65536 bytes) exceeds stack frame limit (16384 bytes)}}
+    (void)copy;
+}
+void bad_move_ctor_default_big_arg(CopyCtorDefaultBigArg&& s) {
+    CopyCtorDefaultBigArg moved(static_cast<CopyCtorDefaultBigArg&&>(s));  // expected-warning {{outgoing argument (65536 bytes) exceeds stack frame limit (16384 bytes)}}
+    (void)moved;
+}
+void ok_ordinary_copy_ctor(const HalfFrame& a) {
+    HalfFrame c(a);
+    (void)c;
+}
+void ok_ordinary_move_ctor(HalfFrame&& b) {
+    HalfFrame d(static_cast<HalfFrame&&>(b));
+    (void)d;
+}
+
 #if defined(__cpp_exceptions)
 void ok_throw_huge_ctor() {
     throw HugeCtorDtorTemp{};

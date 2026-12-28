@@ -5197,3 +5197,46 @@ int ok_comma_base_arrow_cis_read(BaseCombUnion* p) {
     p->s2.x = 1;
     return ((void)0, p)->s1.x;
 }
+
+// Sol Round 43 regression: addr-of combinator and combinator + unresolved member pointer
+int bad_addr_of_comma_arrow_member_read() {
+    BaseCombUnion u{.b = 2.0f};
+    return (&((void)0, u))->s1.x;  // expected-warning {{[type] union type confusion: reading inactive member 's1' (active member is 'b')}}
+}
+
+int bad_addr_of_cond_arrow_member_read(bool cond) {
+    BaseCombUnion u1{.b = 2.0f};
+    BaseCombUnion u2{.b = 2.0f};
+    return (&(cond ? u1 : u2))->s1.x;  // expected-warning 2 {{[type] union type confusion: reading inactive member 's1' (active member is 'b')}}
+}
+
+float bad_comma_ptrmem_dynamic_union_read() {
+    PtrMemUnion u{.a = 1};
+    float PtrMemUnion::* member = &PtrMemUnion::b;
+    return ((void)0, u).*member;  // expected-warning {{[type] unproven active union member via member pointer on read}}
+}
+
+float bad_cond_ptrmem_dynamic_union_read(bool cond) {
+    PtrMemUnion u1{.a = 1};
+    PtrMemUnion u2{.a = 1};
+    float PtrMemUnion::* member = &PtrMemUnion::b;
+    return (cond ? u1 : u2).*member;  // expected-warning {{[type] unproven active union member via member pointer on read}}
+}
+
+float bad_comma_arrow_ptrmem_dynamic_union_read(PtrMemUnion* p) {
+    p->a = 1;
+    float PtrMemUnion::* member = &PtrMemUnion::b;
+    return ((void)0, p)->*member;  // expected-warning {{[type] unproven active union member via member pointer on read}}
+}
+
+int bad_comma_nested_ptrmem_dynamic_forbids_cis() {
+    PtrMemCisUnion u{.a = {1, 2}};
+    int PtrMemCisB::* member = &PtrMemCisB::x;
+    return ((void)0, u.b).*member;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_comma_ptrmem_dynamic_member_base_read() {
+    PtrMemUnion u{.a = 1};
+    PtrMemStruct PtrMemUnion::* member = &PtrMemUnion::s;
+    return (((void)0, u).*member).x;  // expected-warning {{[type] unproven active union member via member pointer on read}}
+}

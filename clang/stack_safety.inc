@@ -1486,6 +1486,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (var->getType()->isPointerType() &&
                     var->getType()->getPointeeType().isConstQualified()) {
                     record_const_aliases(var, init);
+                } else if (var->getType()->isPointerType()) {
+                    // Forming a mutable pointer alias (e.g. `B* p = b;`, `B* const p = b;`,
+                    // `void* vp = b;`) allows unmonitored mutation of the pointee.
+                    escape_lvalue_targets(init);
+                    continue;
                 }
                 if (is_recursion_budget_type(var->getType())) {
                     if (is_budget_factory_call(init)) {
@@ -1622,6 +1627,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                             }
                         }
                     }
+                    return true;
+                }
+                if (lhs_var->getType()->isPointerType()) {
+                    state.budgets.erase(lhs_var);
+                    escape_lvalue_targets(bo->getRHS());
                     return true;
                 }
                 if (is_recursion_budget_type(lhs_var->getType())) {
@@ -1954,6 +1964,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         bool TraverseBlockDecl(BlockDecl*) { return true; }
         bool TraverseTypeLoc(TypeLoc, bool = true) { return true; }
         bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+        bool TraverseCXXRewrittenBinaryOperator(CXXRewrittenBinaryOperator* rbo) {
+            return !rbo || TraverseStmt(rbo->getSemanticForm());
+        }
 
         static bool eval_const_bool(const Expr* e, ASTContext& ast_ctx, bool& val) {
             return e && !e->isValueDependent() && !e->isTypeDependent() &&
@@ -2372,6 +2385,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 bool TraverseBlockDecl(BlockDecl*) { return true; }
                 bool TraverseTypeLoc(TypeLoc, bool = true) { return true; }
                 bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+                bool TraverseCXXRewrittenBinaryOperator(CXXRewrittenBinaryOperator* rbo) {
+                    return !rbo || TraverseStmt(rbo->getSemanticForm());
+                }
                 bool TraverseCXXDefaultArgExpr(CXXDefaultArgExpr* dae) {
                     if (!dae || !dae->getExpr()) return true;
                     const ParmVarDecl* param = dae->getParam();
@@ -2990,6 +3006,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         bool TraverseBlockDecl(BlockDecl*) { return true; }
         bool TraverseTypeLoc(TypeLoc, bool = true) { return true; }
         bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+        bool TraverseCXXRewrittenBinaryOperator(CXXRewrittenBinaryOperator* rbo) {
+            return !rbo || TraverseStmt(rbo->getSemanticForm());
+        }
         bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr* e) {
             if (!e) return true;
             if (e->getKind() == UETT_SizeOf || e->getKind() == UETT_AlignOf ||
@@ -3452,6 +3471,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
 
             bool TraverseTypeLoc(TypeLoc, bool = true) { return true; }
+            bool TraverseCXXRewrittenBinaryOperator(CXXRewrittenBinaryOperator* rbo) {
+                return !rbo || TraverseStmt(rbo->getSemanticForm());
+            }
 
             bool VisitCXXBindTemporaryExpr(CXXBindTemporaryExpr* temp) {
                 if (temp) out.insert(temp);
@@ -3911,6 +3933,16 @@ public:
         return true;
     }
 
+    static bool is_comparison_operator(OverloadedOperatorKind op) {
+        return op == OO_EqualEqual || op == OO_ExclaimEqual || op == OO_Spaceship ||
+               op == OO_Less || op == OO_LessEqual || op == OO_Greater || op == OO_GreaterEqual;
+    }
+
+    static bool is_defaulted_comparison_op(const FunctionDecl* fd) {
+        return fd && fd->isDefaulted() && !fd->isDeleted() &&
+               is_comparison_operator(fd->getOverloadedOperator());
+    }
+
     // Collect defined non-dependent, non-system functions for call-graph and frame analysis.
     bool VisitFunctionDecl(const FunctionDecl* fn) {
         if (!fn || !fn->isThisDeclarationADefinition() || fn->isDependentContext() ||
@@ -3920,8 +3952,11 @@ public:
         if (fn->isDefaulted()) {
             if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
                 record_defaulted_ctor(ctor);
+                return true;
             }
-            return true;
+            if (!is_defaulted_comparison_op(fn)) {
+                return true;
+            }
         }
         if (!fn->hasBody()) return true;
         const auto& sm = context.getSourceManager();

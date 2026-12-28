@@ -1,4 +1,7 @@
 #include "safecpp/stack_safety.h"
+#if __cplusplus >= 202002L && __has_include(<compare>)
+#include <compare>
+#endif
 
 extern "C" void* alloca(unsigned long);
 extern "C" void* _alloca(unsigned long);
@@ -2470,21 +2473,57 @@ int bad_named_budget_ptr_reset_by_val(safecpp::recursion_budget<16>* b) {
 int bad_named_budget_ptr_reset_step(safecpp::recursion_budget<16> next) {
     return bad_named_budget_ptr_reset_by_val(&next);  // expected-warning {{mutually recursive call to 'bad_named_budget_ptr_reset_by_val' participates in an unbounded cycle with 'bad_named_budget_ptr_reset_step' (uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape)}}
 }
-int ok_named_budget_ptr_observe_step(safecpp::recursion_budget<16> next);
-int ok_named_budget_ptr_observe(safecpp::recursion_budget<16>* b) {
+int bad_named_budget_ptr_observe_backedge_step(safecpp::recursion_budget<16> next);
+int bad_named_budget_ptr_observe_backedge(safecpp::recursion_budget<16>* b) {
     observe_budget_const_ptr(b);
     safecpp::recursion_budget<16> next;
     if (!b->try_descend(&next)) return 0;
-    return 1 + ok_named_budget_ptr_observe_step(next);  // expected-warning {{mutually recursive call to 'ok_named_budget_ptr_observe_step' participates in an unbounded cycle with 'ok_named_budget_ptr_observe' (no consistent strictly decreasing depth or recursion_budget descent on cycle)}}
+    return 1 + bad_named_budget_ptr_observe_backedge_step(next);  // expected-warning {{mutually recursive call to 'bad_named_budget_ptr_observe_backedge_step' participates in an unbounded cycle with 'bad_named_budget_ptr_observe_backedge' (no consistent strictly decreasing depth or recursion_budget descent on cycle)}}
 }
-int ok_named_budget_ptr_observe_step(safecpp::recursion_budget<16> next) {
-    return ok_named_budget_ptr_observe(&next);  // expected-warning {{mutually recursive call to 'ok_named_budget_ptr_observe' participates in an unbounded cycle with 'ok_named_budget_ptr_observe_step' (uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape)}}
+int bad_named_budget_ptr_observe_backedge_step(safecpp::recursion_budget<16> next) {
+    return bad_named_budget_ptr_observe_backedge(&next);  // expected-warning {{mutually recursive call to 'bad_named_budget_ptr_observe_backedge' participates in an unbounded cycle with 'bad_named_budget_ptr_observe_backedge_step' (uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape)}}
 }
 int ok_const_budget_ptr_observe(const safecpp::recursion_budget<16>* b) {
     observe_budget_const_ptr(b);
     safecpp::recursion_budget<16> next;
     if (!b->try_descend(&next)) return 0;
     return 1 + ok_const_budget_ptr_observe(&next);
+}
+int ok_const_budget_ptr_alias(safecpp::recursion_budget<16> b) {
+    const safecpp::recursion_budget<16>* cp = &b;
+    safecpp::recursion_budget<16> next;
+    if (!cp->try_descend(&next)) return 0;
+    return 1 + ok_const_budget_ptr_alias(next);
+}
+int bad_mutable_budget_ptr_local_alias_step(safecpp::recursion_budget<16> next);
+int bad_mutable_budget_ptr_local_alias(safecpp::recursion_budget<16>* b) {
+    safecpp::recursion_budget<16>* p = b;
+    *p = safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!b->try_descend(&next)) return 0;
+    return 1 + bad_mutable_budget_ptr_local_alias_step(next);  // expected-warning {{mutually recursive call to 'bad_mutable_budget_ptr_local_alias_step' participates in an unbounded cycle with 'bad_mutable_budget_ptr_local_alias' (uses recursion_budget 'next' not proven via try_descend() on all CFG paths)}}
+}
+int bad_mutable_budget_ptr_local_alias_step(safecpp::recursion_budget<16> next) {
+    return bad_mutable_budget_ptr_local_alias(&next);  // expected-warning {{mutually recursive call to 'bad_mutable_budget_ptr_local_alias' participates in an unbounded cycle with 'bad_mutable_budget_ptr_local_alias_step' (uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape)}}
+}
+int bad_mutable_budget_ptr_assign_alias_step(safecpp::recursion_budget<16> next);
+int bad_mutable_budget_ptr_assign_alias(safecpp::recursion_budget<16>* b) {
+    safecpp::recursion_budget<16>* p = nullptr;
+    p = b;
+    *p = safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!b->try_descend(&next)) return 0;
+    return 1 + bad_mutable_budget_ptr_assign_alias_step(next);  // expected-warning {{mutually recursive call to 'bad_mutable_budget_ptr_assign_alias_step' participates in an unbounded cycle with 'bad_mutable_budget_ptr_assign_alias' (uses recursion_budget 'next' not proven via try_descend() on all CFG paths)}}
+}
+int bad_mutable_budget_ptr_assign_alias_step(safecpp::recursion_budget<16> next) {
+    return bad_mutable_budget_ptr_assign_alias(&next);  // expected-warning {{mutually recursive call to 'bad_mutable_budget_ptr_assign_alias' participates in an unbounded cycle with 'bad_mutable_budget_ptr_assign_alias_step' (uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape)}}
+}
+int bad_mutable_budget_ptr_local_alias_direct(safecpp::recursion_budget<16>* b) {
+    safecpp::recursion_budget<16>* p = b;
+    *p = safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!b->try_descend(&next)) return 0;
+    return 1 + bad_mutable_budget_ptr_local_alias_direct(&next);  // expected-warning {{recursive call to 'bad_mutable_budget_ptr_local_alias_direct' uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape}}
 }
 int bad_local_budget_ptr_reset(safecpp::recursion_budget<16> b) {
     safecpp::recursion_budget<16>* p = &b;
@@ -2551,3 +2590,82 @@ int bad_assign_overload_move_selected() {
     a = static_cast<AssignOverloadMoveWrapBad&&>(b);  // expected-warning {{mutually recursive call to 'operator=' participates in an unbounded cycle with 'bad_assign_overload_move_selected' (via defaulted assignment operator 'operator=' has no bounded depth guard)}}
     return 0;
 }
+
+#if __cplusplus >= 202002L
+int bad_defaulted_eq_rec();
+struct EqRecMember {
+    bool operator==(const EqRecMember&) const {
+        return bad_defaulted_eq_rec() != 0;  // expected-warning {{mutually recursive call to 'bad_defaulted_eq_rec' participates in an unbounded cycle with 'operator=='}}
+    }
+};
+struct EqRecWrap {
+    EqRecMember m;
+    bool operator==(const EqRecWrap&) const = default;  // expected-warning {{mutually recursive call to 'operator==' participates in an unbounded cycle with 'operator=='}}
+};
+int bad_defaulted_eq_rec() {
+    EqRecWrap a, b;
+    return (a == b) ? 1 : 0;  // expected-warning {{mutually recursive call to 'operator==' participates in an unbounded cycle with 'bad_defaulted_eq_rec'}}
+}
+
+int bad_defaulted_ne_rewrite_rec();
+struct NeRecMember {
+    bool operator==(const NeRecMember&) const {
+        return bad_defaulted_ne_rewrite_rec() != 0;  // expected-warning {{mutually recursive call to 'bad_defaulted_ne_rewrite_rec' participates in an unbounded cycle with 'operator=='}}
+    }
+};
+struct NeRecWrap {
+    NeRecMember m;
+    bool operator==(const NeRecWrap&) const = default;  // expected-warning {{mutually recursive call to 'operator==' participates in an unbounded cycle with 'operator=='}}
+};
+int bad_defaulted_ne_rewrite_rec() {
+    NeRecWrap a, b;
+    return (a != b) ? 1 : 0;  // expected-warning {{mutually recursive call to 'operator==' participates in an unbounded cycle with 'bad_defaulted_ne_rewrite_rec'}}
+}
+
+int bad_defaulted_friend_eq_rec();
+struct FriendEqRecMember {
+    bool operator==(const FriendEqRecMember&) const {
+        return bad_defaulted_friend_eq_rec() != 0;  // expected-warning {{mutually recursive call to 'bad_defaulted_friend_eq_rec' participates in an unbounded cycle with 'operator=='}}
+    }
+};
+struct FriendEqRecWrap {
+    FriendEqRecMember m;
+    friend bool operator==(const FriendEqRecWrap&, const FriendEqRecWrap&) = default;  // expected-warning {{mutually recursive call to 'operator==' participates in an unbounded cycle with 'operator=='}}
+};
+int bad_defaulted_friend_eq_rec() {
+    FriendEqRecWrap a, b;
+    return (a == b) ? 1 : 0;  // expected-warning {{mutually recursive call to 'operator==' participates in an unbounded cycle with 'bad_defaulted_friend_eq_rec'}}
+}
+
+struct OkEqMember {
+    int x;
+    bool operator==(const OkEqMember& other) const { return x == other.x; }
+};
+struct OkEqWrap {
+    OkEqMember m;
+    bool operator==(const OkEqWrap&) const = default;
+    friend bool operator!=(const OkEqWrap& a, const OkEqWrap& b) { return !(a == b); }
+};
+int ok_defaulted_eq() {
+    OkEqWrap a{{1}}, b{{2}};
+    return (a == b || a != b) ? 1 : 0;
+}
+
+#if __has_include(<compare>)
+int bad_defaulted_spaceship_rec();
+struct SpaceshipRecMember {
+    std::strong_ordering operator<=>(const SpaceshipRecMember&) const {
+        (void)bad_defaulted_spaceship_rec();  // expected-warning {{mutually recursive call to 'bad_defaulted_spaceship_rec' participates in an unbounded cycle with 'operator<=>'}}
+        return std::strong_ordering::equal;
+    }
+};
+struct SpaceshipRecWrap {
+    SpaceshipRecMember m;
+    auto operator<=>(const SpaceshipRecWrap&) const = default;  // expected-warning {{mutually recursive call to 'operator<=>' participates in an unbounded cycle with 'operator<=>'}}
+};
+int bad_defaulted_spaceship_rec() {
+    SpaceshipRecWrap a, b;
+    return (a < b) ? 1 : 0;  // expected-warning {{mutually recursive call to 'operator<=>' participates in an unbounded cycle with 'bad_defaulted_spaceship_rec'}}
+}
+#endif
+#endif

@@ -3812,4 +3812,103 @@ void bad_dtor_throwing_base() {
     ThrowBaseOwner o;  // expected-warning {{mutually recursive call to '~ThrowBaseOwner' participates in an unbounded cycle with 'bad_dtor_throwing_base'}}
     (void)o;
 }
+
+struct LocalThrowDtor {
+    ~LocalThrowDtor() noexcept(false) { throw 1; }
+};
+void bad_dtor_throwing_local_dtor();
+struct ThrowLocalMem {
+    ~ThrowLocalMem() { bad_dtor_throwing_local_dtor(); }  // expected-warning {{mutually recursive call to 'bad_dtor_throwing_local_dtor' participates in an unbounded cycle with '~ThrowLocalMem'}}
+};
+struct ThrowLocalDtorOwner {
+    ThrowLocalMem m;
+    ~ThrowLocalDtorOwner() {  // expected-warning {{mutually recursive call to '~ThrowLocalMem' participates in an unbounded cycle with '~ThrowLocalDtorOwner'}}
+        { LocalThrowDtor local; (void)local; }
+        stop_noreturn_noexcept_test();
+    }
+};
+void bad_dtor_throwing_local_dtor() {
+    ThrowLocalDtorOwner o;  // expected-warning {{mutually recursive call to '~ThrowLocalDtorOwner' participates in an unbounded cycle with 'bad_dtor_throwing_local_dtor'}}
+    (void)o;
+}
+
+void bad_dtor_throwing_temp_dtor();
+struct ThrowTempMem {
+    ~ThrowTempMem() { bad_dtor_throwing_temp_dtor(); }  // expected-warning {{mutually recursive call to 'bad_dtor_throwing_temp_dtor' participates in an unbounded cycle with '~ThrowTempMem'}}
+};
+struct ThrowTempDtorOwner {
+    ThrowTempMem m;
+    ~ThrowTempDtorOwner() {  // expected-warning {{mutually recursive call to '~ThrowTempMem' participates in an unbounded cycle with '~ThrowTempDtorOwner'}}
+        (void)LocalThrowDtor{};
+        stop_noreturn_noexcept_test();
+    }
+};
+void bad_dtor_throwing_temp_dtor() {
+    ThrowTempDtorOwner o;  // expected-warning {{mutually recursive call to '~ThrowTempDtorOwner' participates in an unbounded cycle with 'bad_dtor_throwing_temp_dtor'}}
+    (void)o;
+}
+
+void bad_dtor_throwing_array_local_dtor();
+struct ThrowArrLocalMem {
+    ~ThrowArrLocalMem() { bad_dtor_throwing_array_local_dtor(); }  // expected-warning {{mutually recursive call to 'bad_dtor_throwing_array_local_dtor' participates in an unbounded cycle with '~ThrowArrLocalMem'}}
+};
+struct ThrowArrLocalDtorOwner {
+    ThrowArrLocalMem m;
+    ~ThrowArrLocalDtorOwner() {  // expected-warning {{mutually recursive call to '~ThrowArrLocalMem' participates in an unbounded cycle with '~ThrowArrLocalDtorOwner'}}
+        { LocalThrowDtor arr[2]; (void)arr; }
+        stop_noreturn_noexcept_test();
+    }
+};
+void bad_dtor_throwing_array_local_dtor() {
+    ThrowArrLocalDtorOwner o;  // expected-warning {{mutually recursive call to '~ThrowArrLocalDtorOwner' participates in an unbounded cycle with 'bad_dtor_throwing_array_local_dtor'}}
+    (void)o;
+}
 #endif
+
+// Round 36 Sol follow-up: implicit/defaulted derived virtual destructors.
+struct ImplVirtDelBase {
+    virtual ~ImplVirtDelBase() = default;
+};
+void bad_virtual_delete_implicit_dtor(ImplVirtDelBase* p);
+struct ImplVirtDelMem {
+    ~ImplVirtDelMem() {
+        bad_virtual_delete_implicit_dtor(nullptr);  // expected-warning {{mutually recursive call to 'bad_virtual_delete_implicit_dtor' participates in an unbounded cycle with '~ImplVirtDelMem'}}
+    }
+};
+struct ImplVirtDelDerived : ImplVirtDelBase {
+    ImplVirtDelMem m;
+};
+void bad_virtual_delete_implicit_dtor(ImplVirtDelBase* p) {
+    delete p;  // expected-warning {{mutually recursive call to '~ImplVirtDelMem' participates in an unbounded cycle with 'bad_virtual_delete_implicit_dtor'}}
+}
+
+struct MultiImplVirtBase {
+    virtual ~MultiImplVirtBase() = default;
+};
+struct MultiImplVirtMid : MultiImplVirtBase {};
+void bad_virtual_delete_multilevel_implicit_dtor(MultiImplVirtBase* p);
+struct MultiImplVirtMem {
+    ~MultiImplVirtMem() {
+        bad_virtual_delete_multilevel_implicit_dtor(nullptr);  // expected-warning {{mutually recursive call to 'bad_virtual_delete_multilevel_implicit_dtor' participates in an unbounded cycle with '~MultiImplVirtMem'}}
+    }
+};
+struct MultiImplVirtLeaf : MultiImplVirtMid {
+    MultiImplVirtMem m;
+};
+void bad_virtual_delete_multilevel_implicit_dtor(MultiImplVirtBase* p) {
+    delete p;  // expected-warning {{mutually recursive call to '~MultiImplVirtMem' participates in an unbounded cycle with 'bad_virtual_delete_multilevel_implicit_dtor'}}
+}
+
+struct QualImplVirtBase {
+    virtual ~QualImplVirtBase() = default;
+};
+void ok_qualified_base_dtor_with_implicit_derived(QualImplVirtBase* p);
+struct QualImplVirtMem {
+    ~QualImplVirtMem() { ok_qualified_base_dtor_with_implicit_derived(nullptr); }
+};
+struct QualImplVirtDerived : QualImplVirtBase {
+    QualImplVirtMem m;
+};
+void ok_qualified_base_dtor_with_implicit_derived(QualImplVirtBase* p) {
+    p->QualImplVirtBase::~QualImplVirtBase();
+}

@@ -7161,4 +7161,17 @@ void ok_custom_allocator_placement_argument(const u8* table,
     ::new (CustomPlacementArg{table + secret}) u8(1);
 }
 
+using ShuffleVec = unsigned int __attribute__((vector_size(16)));
+
+void bad_rule_c_sensitive_vector_shuffle(ShuffleVec secret SAFECPP_SENSITIVE) {
+    ShuffleVec out = __builtin_shufflevector(secret, secret, 0, 1, 2, 3);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out[0]) use_public(1);
+}
+
+void good_rule_c_public_vector_shuffle(ShuffleVec input) {
+    ShuffleVec out = __builtin_shufflevector(input, input, 0, 1, 2, 3);
+    if (out[0]) use_public(1);
+}
+
 }  // namespace crypto_cases

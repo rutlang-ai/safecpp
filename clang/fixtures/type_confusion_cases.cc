@@ -4557,3 +4557,115 @@ int bad_ptr_union_nontrivial_copy_assign(UserAssignOuter* p, UserAssignOuter* q)
     *q = *p;
     return q->u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
+
+// Codex P2 regression 75: seed subobject union assignments under aliased enclosing unions
+struct SubobjUnionBox {
+    RawPair u;
+};
+union SubobjUnionOuter {
+    SubobjUnionBox box;
+    int n;
+};
+struct NonTrivSubobjBox {
+    RawPair u;
+    NonTrivSubobjBox() : u{.a = 0} {}
+};
+union NonTrivSubobjOuter {
+    NonTrivSubobjBox box;
+    int n;
+};
+
+int ok_ptr_enclosing_union_subobject_copy_assign(SubobjUnionOuter* p) {
+    SubobjUnionBox rhs{{.a = 1}};
+    p->box.u.a = 0;
+    p->box.u = rhs.u;
+    return p->box.u.a;
+}
+
+int ok_ptr_enclosing_union_subobject_self_assign(SubobjUnionOuter* p) {
+    p->box.u.a = 1;
+    p->box.u = p->box.u;
+    return p->box.u.a;
+}
+
+int ok_ref_enclosing_union_subobject_copy_assign(SubobjUnionOuter& r) {
+    SubobjUnionBox rhs{{.a = 1}};
+    r.box.u.a = 0;
+    r.box.u = rhs.u;
+    return r.box.u.a;
+}
+
+int bad_ptr_enclosing_union_subobject_copy_assign_wrong_member(SubobjUnionOuter* p) {
+    SubobjUnionBox rhs{{.b = 2.0f}};
+    p->box.u.a = 0;
+    p->box.u = rhs.u;
+    return p->box.u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+
+void bad_ptr_enclosing_union_subobject_copy_assign_inactive_nontriv(NonTrivSubobjOuter* p) {
+    SubobjUnionBox rhs{{.a = 1}};
+    p->n = 1;
+    p->box.u = rhs.u;  // expected-warning {{[type] union type confusion: assigning to inactive non-trivial member 'box' does not begin its lifetime; use placement new or safecpp::tagged_union}}
+}
+
+// Codex P2 regression 76: detect const removal at deeper pointer/reference levels
+int bad_const_cast_double_ptr_alias() {
+    RawPair u{.a = 1};
+    const RawPair& r = u;
+    const RawPair* p = &r;
+    const RawPair** pp = &p;
+    RawPair** q = const_cast<RawPair**>(pp);
+    (*q)->b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_cstyle_cast_double_ptr_alias() {
+    RawPair u{.a = 1};
+    const RawPair& r = u;
+    const RawPair* p = &r;
+    const RawPair** pp = &p;
+    RawPair** q = (RawPair**)pp;
+    (*q)->b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_func_cast_double_ptr_alias() {
+    using MutPairPP = RawPair**;
+    RawPair u{.a = 1};
+    const RawPair& r = u;
+    const RawPair* p = &r;
+    const RawPair** pp = &p;
+    RawPair** q = MutPairPP(pp);
+    (*q)->b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_const_cast_triple_ptr_alias() {
+    RawPair u{.a = 1};
+    const RawPair& r = u;
+    const RawPair* p = &r;
+    const RawPair** pp = &p;
+    const RawPair*** ppp = &pp;
+    RawPair*** q = const_cast<RawPair***>(ppp);
+    (**q)->b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_const_cast_ptr_ref_alias() {
+    RawPair u{.a = 1};
+    const RawPair& r = u;
+    const RawPair* p = &r;
+    const RawPair* const& pr = p;
+    RawPair*& qr = const_cast<RawPair*&>(pr);
+    qr->b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_const_cast_unrelated_bool_and_void() {
+    RawPair u{.a = 1};
+    const RawPair& r = u;
+    const RawPair* p = &r;
+    (void)p;
+    bool ok = bool(p);
+    return ok ? u.a : 0;
+}

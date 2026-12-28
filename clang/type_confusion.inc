@@ -2761,15 +2761,74 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             }
         }
 
+        static bool has_const_indirection(QualType ty, unsigned depth = 0) {
+            for (; depth < 16; ++depth) {
+                ty = ty.getCanonicalType();
+                if (const auto* pt = dyn_cast<PointerType>(ty.getTypePtr())) {
+                    ty = pt->getPointeeType();
+                } else if (const auto* mpt = dyn_cast<MemberPointerType>(ty.getTypePtr())) {
+                    ty = mpt->getPointeeType();
+                } else if (const auto* at = dyn_cast<ArrayType>(ty.getTypePtr())) {
+                    ty = at->getElementType();
+                } else {
+                    return false;
+                }
+                if (ty.isConstQualified()) return true;
+            }
+            return false;
+        }
+
         static bool cast_removes_const(QualType dst_ty, const Expr* sub) {
             if (!sub) return false;
-            const QualType src_ty = sub->getType();
+            QualType src_ty = sub->getType().getCanonicalType();
+            dst_ty = dst_ty.getCanonicalType();
             if (dst_ty->isReferenceType()) {
-                return src_ty.isConstQualified() && !dst_ty.getNonReferenceType().isConstQualified();
+                dst_ty = dst_ty.getNonReferenceType().getCanonicalType();
+                src_ty = src_ty.getNonReferenceType().getCanonicalType();
+                if (src_ty.isConstQualified() && !dst_ty.isConstQualified()) return true;
+            } else {
+                src_ty = src_ty.getNonReferenceType().getCanonicalType();
             }
-            if (dst_ty->isPointerType() && src_ty->isPointerType()) {
-                return src_ty->getPointeeType().isConstQualified() &&
-                       !dst_ty->getPointeeType().isConstQualified();
+            for (unsigned depth = 0; depth < 16; ++depth) {
+                const bool dst_is_ptr = dst_ty->isPointerType();
+                const bool src_is_ptr = src_ty->isPointerType();
+                if (dst_is_ptr && src_is_ptr) {
+                    dst_ty = dst_ty->getPointeeType().getCanonicalType();
+                    src_ty = src_ty->getPointeeType().getCanonicalType();
+                    if (src_ty.isConstQualified() && !dst_ty.isConstQualified()) return true;
+                    continue;
+                }
+                const bool dst_is_mptr = dst_ty->isMemberPointerType();
+                const bool src_is_mptr = src_ty->isMemberPointerType();
+                if (dst_is_mptr && src_is_mptr) {
+                    dst_ty = dst_ty->getPointeeType().getCanonicalType();
+                    src_ty = src_ty->getPointeeType().getCanonicalType();
+                    if (src_ty.isConstQualified() && !dst_ty.isConstQualified()) return true;
+                    continue;
+                }
+                const bool dst_is_arr = dst_ty->isArrayType();
+                const bool src_is_arr = src_ty->isArrayType();
+                if (dst_is_arr && src_is_arr) {
+                    dst_ty = dst_ty->getAsArrayTypeUnsafe()->getElementType().getCanonicalType();
+                    src_ty = src_ty->getAsArrayTypeUnsafe()->getElementType().getCanonicalType();
+                    if (src_ty.isConstQualified() && !dst_ty.isConstQualified()) return true;
+                    continue;
+                }
+                if (src_is_arr && dst_is_ptr) {
+                    dst_ty = dst_ty->getPointeeType().getCanonicalType();
+                    src_ty = src_ty->getAsArrayTypeUnsafe()->getElementType().getCanonicalType();
+                    if (src_ty.isConstQualified() && !dst_ty.isConstQualified()) return true;
+                    continue;
+                }
+                // Catch depth-collapsing casts (e.g., `(void*)const_u_pp` or `(uintptr_t)pp`)
+                // while ignoring `(void)p` and `(bool)p`.
+                if (!dst_ty->isVoidType() &&
+                    (dst_is_ptr || dst_is_mptr ||
+                     (dst_ty->isIntegralOrEnumerationType() && !dst_ty->isBooleanType())) &&
+                    !dst_ty.isConstQualified() && has_const_indirection(src_ty, depth)) {
+                    return true;
+                }
+                break;
             }
             return false;
         }
@@ -2798,9 +2857,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (diagnose && !suppress_nested) {
                 self.check_explicit_cast(cast, state, fn);
             }
-            if (const auto* csc = dyn_cast_or_null<CStyleCastExpr>(cast);
-                csc && cast_removes_const(csc->getTypeAsWritten(), csc->getSubExpr())) {
-                invalidate_const_removal(csc->getSubExpr());
+            if (cast && (isa<CStyleCastExpr>(cast) || isa<CXXFunctionalCastExpr>(cast)) &&
+                cast_removes_const(cast->getTypeAsWritten(), cast->getSubExpr())) {
+                invalidate_const_removal(cast->getSubExpr());
             }
             return true;
         }
@@ -3310,7 +3369,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                                /*is_placement_new=*/false, &activated,
                                                &pre_union_states, &write_ok, is_self_assign)) {
                 if (!activated) {
-                    if (write_ok && is_subobject_union_write && has_lhs_key && !is_aliased_write) {
+                    if (write_ok && is_subobject_union_write && has_lhs_key) {
                         if (const RecordDecl* rd =
                                 lhs->getType().getCanonicalType()->getAsRecordDecl()) {
                             if (record_contains_union(rd)) {

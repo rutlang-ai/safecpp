@@ -3124,7 +3124,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     }
                     return;
                 }
-                if (ck == CK_LValueToRValue || ck == CK_FunctionToPointerDecay || ck == CK_NoOp) {
+                if (ck == CK_LValueToRValue || ck == CK_FunctionToPointerDecay || ck == CK_NoOp ||
+                    ck == CK_BaseToDerivedMemberPointer) {
                     collect_static_fn_targets(imp->getSubExpr(), ast_ctx, out, seen_vars, seen_fns,
                                               depth + 1);
                 }
@@ -3132,7 +3133,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             if (const auto* ec = dyn_cast<ExplicitCastExpr>(e)) {
                 const CastKind ck = ec->getCastKind();
-                if (ck == CK_NoOp || ck == CK_FunctionToPointerDecay) {
+                if (ck == CK_NoOp || ck == CK_FunctionToPointerDecay ||
+                    ck == CK_BaseToDerivedMemberPointer || ck == CK_DerivedToBaseMemberPointer) {
                     collect_static_fn_targets(ec->getSubExpr(), ast_ctx, out, seen_vars, seen_fns,
                                               depth + 1);
                 }

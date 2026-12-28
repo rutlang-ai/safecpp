@@ -43,6 +43,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         bool is_implicit_assign = false;
         bool is_default_arg = false;
         bool is_implicit_dtor = false;
+        bool is_implicit_alloc = false;
         bool implicit_dtor_always_live = false;
         bool implicit_dtor_dead = false;
         const VarDecl* implicit_dtor_var = nullptr;
@@ -422,6 +423,16 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             if (bo->getOpcode() == BO_Assign) {
                 collect_lvalue_targets(bo->getLHS(), out, depth + 1);
+                return;
+            }
+            if (bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) {
+                if (bo->getLHS() && !bo->getLHS()->getType().isNull() &&
+                    bo->getLHS()->getType()->isPointerType()) {
+                    collect_lvalue_targets(bo->getLHS(), out, depth + 1);
+                } else if (bo->getRHS() && !bo->getRHS()->getType().isNull() &&
+                           bo->getRHS()->getType()->isPointerType()) {
+                    collect_lvalue_targets(bo->getRHS(), out, depth + 1);
+                }
                 return;
             }
         }
@@ -1589,7 +1600,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     escape_lvalue_targets(bo->getLHS());
                     return true;
                 }
-                invalidate_var_facts(state, lhs_var);
+                const bool is_ptr = lhs_var->getType()->isPointerType();
+                invalidate_var_facts(state, lhs_var, /*erase_const_aliases=*/!is_ptr);
+                if (is_ptr && is_recursion_budget_type(lhs_var->getType())) {
+                    state.budgets.erase(lhs_var);
+                }
                 if (state.escaped_vars.count(lhs_var) != 0) return true;
                 const ParmVarDecl* origin = nullptr;
                 ParamIntState in_st;
@@ -1633,7 +1648,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     escape_lvalue_targets(uo->getSubExpr());
                     return true;
                 }
-                invalidate_var_facts(state, var);
+                const bool is_ptr = var->getType()->isPointerType();
+                invalidate_var_facts(state, var, /*erase_const_aliases=*/!is_ptr);
+                if (is_ptr && is_recursion_budget_type(var->getType())) {
+                    state.budgets.erase(var);
+                }
                 if (state.escaped_vars.count(var) != 0) return true;
                 const ParmVarDecl* origin = nullptr;
                 ParamIntState in_st;
@@ -2239,6 +2258,26 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     }
                     return true;
                 }
+
+                bool VisitCXXDeleteExpr(CXXDeleteExpr* del) {
+                    if (del && del->getOperatorDelete()) {
+                        auto it = owner.func_index.find(del->getOperatorDelete()->getCanonicalDecl());
+                        if (it != owner.func_index.end()) {
+                            owner.emit_implicit_ctor_edge(it->second, anchor_expr, range);
+                        }
+                    }
+                    return true;
+                }
+
+                bool VisitCXXNewExpr(CXXNewExpr* ne) {
+                    if (ne && ne->getOperatorNew()) {
+                        auto it = owner.func_index.find(ne->getOperatorNew()->getCanonicalDecl());
+                        if (it != owner.func_index.end()) {
+                            owner.emit_implicit_ctor_edge(it->second, anchor_expr, range);
+                        }
+                    }
+                    return true;
+                }
             };
             InitScanner scanner(*this, anchor_expr, range, visited, depth);
             scanner.TraverseStmt(init);
@@ -2423,10 +2462,41 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return true;
         }
 
+        void record_implicit_alloc_decl(const FunctionDecl* fn,
+                                        SourceRange range,
+                                        const Stmt* anchor_stmt) {
+            if (!fn) return;
+            auto it = func_index.find(fn->getCanonicalDecl());
+            if (it == func_index.end()) return;
+            CallEdge e;
+            e.u = caller_idx;
+            e.v = it->second;
+            e.in_ctor_init = in_ctor_init;
+            if (default_arg_anchor) {
+                e.call_expr = default_arg_anchor;
+                e.is_default_arg = true;
+                e.implicit_range = fallback_range;
+            } else {
+                e.is_implicit_dtor = true;
+                e.is_implicit_alloc = true;
+                e.implicit_dtor_always_live = false;
+                e.implicit_dtor_stmt = anchor_stmt;
+                e.implicit_range = range;
+            }
+            edges.push_back(std::move(e));
+        }
+
         bool VisitCXXDeleteExpr(CXXDeleteExpr* del) {
             if (!del) return true;
             record_implicit_dtor(del->getDestroyedType(), del->getSourceRange(),
                                  /*always_live=*/false, /*anchor_var=*/nullptr, del);
+            record_implicit_alloc_decl(del->getOperatorDelete(), del->getSourceRange(), del);
+            return true;
+        }
+
+        bool VisitCXXNewExpr(CXXNewExpr* ne) {
+            if (!ne) return true;
+            record_implicit_alloc_decl(ne->getOperatorNew(), ne->getSourceRange(), ne);
             return true;
         }
     };
@@ -2803,6 +2873,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 return true;
             }
 
+            bool VisitCXXNewExpr(CXXNewExpr* ne) {
+                if (ne) out.insert(ne);
+                return true;
+            }
+
             bool VisitCXXDefaultArgExpr(CXXDefaultArgExpr* dae) {
                 if (dae) default_args_out.insert(dae);
                 return true;
@@ -2886,8 +2961,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         // in any reachable CFG block are unreachable dead code; skip reporting them.
         for (CallEdge* e : out_edges) {
             if (e->is_implicit_dtor) {
-                e->failure_reason = "via implicit destructor '" + describe_func(funcs[e->v]) +
-                                    "' has no bounded depth guard";
+                e->failure_reason =
+                    (e->is_implicit_alloc ? "via allocation/deallocation operator '"
+                                          : "via implicit destructor '") +
+                    describe_func(funcs[e->v]) + "' has no bounded depth guard";
                 if (!e->implicit_dtor_always_live) {
                     const bool reachable =
                         (e->implicit_dtor_var &&

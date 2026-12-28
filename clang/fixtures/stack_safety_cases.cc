@@ -1597,3 +1597,83 @@ int bad_default_ctor_member_init_cond_side_effect() {
     CondSideEffectTernaryInit s;  // expected-warning {{recursive call to 'bad_default_ctor_member_init_cond_side_effect' via defaulted constructor 'bad_default_ctor_member_init_cond_side_effect' has no bounded depth guard}}
     return s.n;
 }
+
+unsigned bad_const_ptr_compound_add_zero_cast(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    p += 0;
+    *const_cast<unsigned*>(p) = 2;
+    return 1 + bad_const_ptr_compound_add_zero_cast(d - 1);  // expected-warning {{recursive call to 'bad_const_ptr_compound_add_zero_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_const_ptr_inc_dec_cast(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    ++p;
+    --p;
+    *const_cast<unsigned*>(p) = 2;
+    return 1 + bad_const_ptr_inc_dec_cast(d - 1);  // expected-warning {{recursive call to 'bad_const_ptr_inc_dec_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_const_ptr_add_expr_cast(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d + 0;
+    *const_cast<unsigned*>(p) = 2;
+    return 1 + bad_const_ptr_add_expr_cast(d - 1);  // expected-warning {{recursive call to 'bad_const_ptr_add_expr_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned ok_const_ptr_compound_add_read_only(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    p += 0;
+    (void)*p;
+    return 1 + ok_const_ptr_compound_add_read_only(d - 1);
+}
+
+int bad_delete_operator_delete_rec();
+struct OpDeleteRec {
+    static void operator delete(void*) noexcept {
+        bad_delete_operator_delete_rec();  // expected-warning {{mutually recursive call to 'bad_delete_operator_delete_rec' participates in an unbounded cycle with 'operator delete'}}
+    }
+};
+int bad_delete_operator_delete_rec() {
+    delete new OpDeleteRec;  // expected-warning {{mutually recursive call to 'operator delete' participates in an unbounded cycle with 'bad_delete_operator_delete_rec' (via allocation/deallocation operator 'operator delete' has no bounded depth guard)}}
+    return 0;
+}
+
+int bad_delete_array_operator_delete_rec();
+struct OpDeleteArrayRec {
+    static void operator delete[](void*) noexcept {
+        bad_delete_array_operator_delete_rec();  // expected-warning {{mutually recursive call to 'bad_delete_array_operator_delete_rec' participates in an unbounded cycle with 'operator delete[]'}}
+    }
+};
+int bad_delete_array_operator_delete_rec() {
+    delete[] new OpDeleteArrayRec[2];  // expected-warning {{mutually recursive call to 'operator delete[]' participates in an unbounded cycle with 'bad_delete_array_operator_delete_rec' (via allocation/deallocation operator 'operator delete[]' has no bounded depth guard)}}
+    return 0;
+}
+
+int bad_new_operator_new_rec();
+struct OpNewRec {
+    static void* operator new(__SIZE_TYPE__) noexcept {
+        bad_new_operator_new_rec();  // expected-warning {{mutually recursive call to 'bad_new_operator_new_rec' participates in an unbounded cycle with 'operator new'}}
+        return nullptr;
+    }
+};
+int bad_new_operator_new_rec() {
+    OpNewRec* p = new OpNewRec;  // expected-warning {{mutually recursive call to 'operator new' participates in an unbounded cycle with 'bad_new_operator_new_rec' (via allocation/deallocation operator 'operator new' has no bounded depth guard)}}
+    (void)p;
+    return 0;
+}
+
+int ok_unreachable_delete_operator_delete_rec();
+struct DeadOpDeleteRec {
+    static void operator delete(void*) noexcept {
+        ok_unreachable_delete_operator_delete_rec();
+    }
+};
+int ok_unreachable_delete_operator_delete_rec() {
+    if (false) {
+        delete new DeadOpDeleteRec;
+    }
+    return 0;
+}

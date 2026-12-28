@@ -1289,7 +1289,7 @@ unsigned bad_indirect_pmf_mut_ref(unsigned d,
 unsigned ok_indirect_fn_ptr_const_ref(unsigned d, void (*observe)(const unsigned&)) {
     if (!d) return 0;
     observe(d);
-    return 1 + ok_indirect_fn_ptr_const_ref(d - 1, observe);
+    return 1 + ok_indirect_fn_ptr_const_ref(d - 1, observe);  // expected-warning {{recursive call to 'ok_indirect_fn_ptr_const_ref' has no bounded depth guard or safecpp::recursion_budget descent}}
 }
 
 unsigned ok_indirect_fn_ptr_by_val(unsigned d, void (*observe)(unsigned)) {
@@ -5232,3 +5232,90 @@ void ok_using_decl_nonrec_sibling() {
     UsingSafeLeaf x;
     x.run();
 }
+
+// ---------------------------------------------------------------------------
+// Round 51 regressions: const-ref call escapes & throwing placement-new delete
+// ---------------------------------------------------------------------------
+void reset_via_const_ref(const unsigned& x) {
+    const_cast<unsigned&>(x) = 2;
+}
+void opaque_const_ref_reader(const unsigned& x);
+void addr_escape_via_const_ref(const unsigned& x) {
+    *const_cast<unsigned*>(&x) = 2;
+}
+unsigned readonly_const_ref_helper(const unsigned& x) {
+    return x + 1;
+}
+
+unsigned bad_const_ref_const_cast_reset(unsigned d) {
+    if (!d) return 0;
+    reset_via_const_ref(d);
+    return 1 + bad_const_ref_const_cast_reset(d - 1);  // expected-warning {{recursive call to 'bad_const_ref_const_cast_reset' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_const_ref_opaque_call(unsigned d) {
+    if (!d) return 0;
+    opaque_const_ref_reader(d);
+    return 1 + bad_const_ref_opaque_call(d - 1);  // expected-warning {{recursive call to 'bad_const_ref_opaque_call' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_const_ref_addr_escape(unsigned d) {
+    if (!d) return 0;
+    addr_escape_via_const_ref(d);
+    return 1 + bad_const_ref_addr_escape(d - 1);  // expected-warning {{recursive call to 'bad_const_ref_addr_escape' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+void sneaky_reset_ref_via_identity(const unsigned& x) {
+    const_cast<unsigned&>(identity_const_ref(x)) = 2;
+}
+unsigned bad_const_ref_via_identity_const_cast(unsigned d) {
+    if (!d) return 0;
+    sneaky_reset_ref_via_identity(d);
+    return 1 + bad_const_ref_via_identity_const_cast(d - 1);  // expected-warning {{recursive call to 'bad_const_ref_via_identity_const_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned ok_const_ref_readonly_call(unsigned d) {
+    if (!d) return 0;
+    (void)readonly_const_ref_helper(d);
+    return 1 + ok_const_ref_readonly_call(d - 1);
+}
+
+unsigned ok_const_ref_prvalue_temp(unsigned d) {
+    if (!d) return 0;
+    opaque_const_ref_reader(d - 1);
+    return 1 + ok_const_ref_prvalue_temp(d - 1);
+}
+
+#if defined(__cpp_exceptions)
+struct PlacementDelTag {};
+struct PlacementDelNoThrowTag {};
+struct PlacementThrowCtorM {
+    PlacementThrowCtorM();
+};
+struct PlacementNoThrowCtorM {
+    PlacementNoThrowCtorM() noexcept;
+};
+void bad_placement_new_throw_operator_delete_rec();
+void* operator new(__SIZE_TYPE__, PlacementDelTag) noexcept;
+void operator delete(void*, PlacementDelTag) noexcept {
+    bad_placement_new_throw_operator_delete_rec();  // expected-warning {{mutually recursive call to 'bad_placement_new_throw_operator_delete_rec' participates in an unbounded cycle with 'operator delete'}}
+}
+void bad_placement_new_throw_operator_delete_rec() {
+    try {
+        (void)new (PlacementDelTag{}) PlacementThrowCtorM;  // expected-warning {{mutually recursive call to 'operator delete' participates in an unbounded cycle with 'bad_placement_new_throw_operator_delete_rec' (via allocation/deallocation operator 'operator delete' has no bounded depth guard)}}
+    } catch (...) {
+    }
+}
+
+void ok_placement_new_nothrow_ctor_operator_delete();
+void* operator new(__SIZE_TYPE__, PlacementDelNoThrowTag) noexcept;
+void operator delete(void*, PlacementDelNoThrowTag) noexcept {
+    ok_placement_new_nothrow_ctor_operator_delete();
+}
+void ok_placement_new_nothrow_ctor_operator_delete() {
+    try {
+        (void)new (PlacementDelNoThrowTag{}) PlacementNoThrowCtorM;
+    } catch (...) {
+    }
+}
+#endif

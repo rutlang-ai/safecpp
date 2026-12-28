@@ -929,7 +929,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                !type.getNonReferenceType().isConstQualified();
     }
 
-    static bool is_const_ptr_param_readonly(
+    static bool is_const_ptr_or_ref_param_readonly(
         ASTContext& ctx,
         const CallExpr* call,
         unsigned arg_idx,
@@ -937,7 +937,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         unsigned depth = 0) {
         if (!call || depth > 4) return false;
         const FunctionDecl* callee = call->getDirectCallee();
-        if (!callee) return false;
+        if (!callee || callee->isVariadic()) return false;
         if (const auto* md = dyn_cast<CXXMethodDecl>(callee)) {
             if (md->isVirtual() && !md->hasAttr<FinalAttr>() &&
                 (!md->getParent() || !md->getParent()->isEffectivelyFinal())) {
@@ -950,7 +950,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         const ParmVarDecl* target_param = def->getParamDecl(arg_idx);
         if (!target_param) return false;
         const QualType pt = target_param->getType().getCanonicalType();
-        if (!pt->isPointerType() || !pt->getPointeeType().isConstQualified()) return false;
+        const bool is_const_ptr = pt->isPointerType() && pt->getPointeeType().isConstQualified();
+        const bool is_const_ref =
+            pt->isReferenceType() && pt.getNonReferenceType().isConstQualified();
+        if (!is_const_ptr && !is_const_ref) return false;
         const auto* def_canon = cast<FunctionDecl>(def->getCanonicalDecl());
         if (!active.insert(def_canon).second) return false;
 
@@ -1005,6 +1008,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (!ok || !ref) return ok;
                 const auto* var = dyn_cast_or_null<VarDecl>(ref->getDecl());
                 if (!var || tracked.count(var) == 0) return true;
+                const bool is_ref_var =
+                    !var->getType().isNull() && var->getType()->isReferenceType();
                 const Expr* cur = ref;
                 for (unsigned pdepth = 0; pdepth < 8; ++pdepth) {
                     const auto parents = ctx.getParents(*cur);
@@ -1023,10 +1028,21 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     }
                     if (const auto* imp = parent.get<ImplicitCastExpr>()) {
                         const CastKind ck = imp->getCastKind();
-                        if (ck == CK_PointerToBoolean || ck == CK_ToVoid) return true;
+                        if (ck == CK_ToVoid) return true;
+                        if (!is_ref_var && ck == CK_PointerToBoolean) return true;
+                        if (is_ref_var && ck == CK_LValueToRValue) {
+                            if (value_type_is_safe_read(cur->getType())) return true;
+                            ok = false;
+                            return false;
+                        }
                         if (ck == CK_LValueToRValue || ck == CK_NoOp) {
                             const QualType qt = imp->getType().getCanonicalType();
                             if (qt->isPointerType() && !qt->getPointeeType().isConstQualified()) {
+                                ok = false;
+                                return false;
+                            }
+                            if (is_ref_var && !imp->getType().isNull() &&
+                                !imp->getType().getNonReferenceType().isConstQualified()) {
                                 ok = false;
                                 return false;
                             }
@@ -1037,7 +1053,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         return false;
                     }
                     if (const auto* bo = parent.get<BinaryOperator>()) {
-                        if (bo->isEqualityOp() || bo->isRelationalOp()) return true;
+                        if (!is_ref_var && (bo->isEqualityOp() || bo->isRelationalOp())) {
+                            return true;
+                        }
                         ok = false;
                         return false;
                     }
@@ -1046,8 +1064,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         return true;
                     }
                     if (const auto* uo = parent.get<UnaryOperator>()) {
-                        if (uo->getOpcode() == UO_LNot) return true;
-                        if (uo->getOpcode() == UO_Deref) {
+                        if (!is_ref_var && uo->getOpcode() == UO_LNot) return true;
+                        if (!is_ref_var && uo->getOpcode() == UO_Deref) {
                             const auto dparents = ctx.getParents(*uo);
                             if (dparents.size() == 1) {
                                 if (const auto* dimp = dparents[0].get<ImplicitCastExpr>();
@@ -1065,7 +1083,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         ok = false;
                         return false;
                     }
-                    if (const auto* me = parent.get<MemberExpr>(); me && me->isArrow()) {
+                    if (const auto* me = parent.get<MemberExpr>();
+                        me && (is_ref_var ? !me->isArrow() : me->isArrow())) {
                         const auto mparents = ctx.getParents(*me);
                         if (mparents.size() == 1) {
                             if (const auto* mcall = mparents[0].get<CXXMemberCallExpr>();
@@ -1079,6 +1098,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                           value_type_is_safe_read(me->getType())))) {
                                 return true;
                             }
+                            if (const auto* mec = mparents[0].get<ExplicitCastExpr>();
+                                mec && mec->getCastKind() == CK_ToVoid) {
+                                return true;
+                            }
                         }
                         ok = false;
                         return false;
@@ -1086,7 +1109,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     if (const auto* vd = parent.get<VarDecl>()) {
                         if (vd->hasLocalStorage()) {
                             const QualType vt = vd->getType().getCanonicalType();
-                            if (vt->isPointerType() && vt->getPointeeType().isConstQualified()) {
+                            const bool match_alias =
+                                is_ref_var
+                                    ? (vt->isReferenceType() &&
+                                       vt.getNonReferenceType().isConstQualified())
+                                    : (vt->isPointerType() &&
+                                       vt->getPointeeType().isConstQualified());
+                            if (match_alias) {
                                 if (tracked.insert(vd).second) grew = true;
                                 return true;
                             }
@@ -1097,8 +1126,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     if (const auto* rs = parent.get<ReturnStmt>()) {
                         (void)rs;
                         const QualType rt = def->getReturnType().getCanonicalType();
-                        if (active.size() == 1 && rt->isPointerType() &&
-                            rt->getPointeeType().isConstQualified()) {
+                        if (active.size() == 1 &&
+                            (is_ref_var ? (rt->isReferenceType() &&
+                                           rt.getNonReferenceType().isConstQualified())
+                                        : (rt->isPointerType() &&
+                                           rt->getPointeeType().isConstQualified()))) {
                             return true;
                         }
                         ok = false;
@@ -1134,9 +1166,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                 return false;
                             }
                         }
-                        if (is_const_ptr_param_readonly(ctx, nested_call,
-                                                        static_cast<unsigned>(found_arg), active,
-                                                        depth + 1)) {
+                        if (is_const_ptr_or_ref_param_readonly(ctx, nested_call,
+                                                               static_cast<unsigned>(found_arg),
+                                                               active, depth + 1)) {
                             return true;
                         }
                         ok = false;
@@ -1169,11 +1201,30 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         return result;
     }
 
-    static bool is_const_ptr_param_readonly(ASTContext& ctx,
-                                            const CallExpr* call,
-                                            unsigned arg_idx) {
+    static bool is_const_ptr_or_ref_param_readonly(ASTContext& ctx,
+                                                   const CallExpr* call,
+                                                   unsigned arg_idx) {
         llvm::SmallPtrSet<const FunctionDecl*, 8> active;
-        return is_const_ptr_param_readonly(ctx, call, arg_idx, active, 0);
+        return is_const_ptr_or_ref_param_readonly(ctx, call, arg_idx, active, 0);
+    }
+
+    static bool is_direct_materialized_temp(const Expr* expr) {
+        unsigned depth = 0;
+        while (expr && depth++ < 8) {
+            expr = expr->IgnoreParens();
+            if (isa<MaterializeTemporaryExpr>(expr)) return true;
+            if (const auto* ewc = dyn_cast<ExprWithCleanups>(expr)) {
+                expr = ewc->getSubExpr();
+            } else if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(expr)) {
+                expr = bte->getSubExpr();
+            } else if (const auto* imp = dyn_cast<ImplicitCastExpr>(expr);
+                       imp && imp->getCastKind() == CK_NoOp) {
+                expr = imp->getSubExpr();
+            } else {
+                return false;
+            }
+        }
+        return false;
     }
 
     static bool is_const_only_pointer_use(ASTContext& ctx, const Expr* addr_expr) {
@@ -1227,7 +1278,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 call && !isa<CXXOperatorCallExpr>(call)) {
                 for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                     if (call->getArg(i) == cur) {
-                        return is_const_ptr_param_readonly(ctx, call, i);
+                        return is_const_ptr_or_ref_param_readonly(ctx, call, i);
                     }
                 }
             }
@@ -2532,7 +2583,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     pidx = i - 1;
                 }
                 const bool ptr_is_readonly =
-                    !is_member_op_this && is_const_ptr_param_readonly(ctx, call, pidx);
+                    !is_member_op_this && is_const_ptr_or_ref_param_readonly(ctx, call, pidx);
                 if (const auto* target = extract_addrof_var(a)) {
                     QualType pt = a->getType().getCanonicalType();
                     if (pt->isPointerType() && !ptr_is_readonly) {
@@ -2549,7 +2600,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     if (pidx < callee->getNumParams()) {
                         const QualType param_ty = callee->getParamDecl(pidx)->getType();
                         if (is_nonconst_ref_type(param_ty) ||
-                            (ret_record_has_ptr && param_ty->isReferenceType())) {
+                            (ret_record_has_ptr && param_ty->isReferenceType()) ||
+                            (param_ty->isReferenceType() && !is_direct_materialized_temp(a) &&
+                             !ptr_is_readonly)) {
                             escape_lvalue_targets(a);
                         }
                     }
@@ -2557,7 +2610,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     if (i < indirect_proto->getNumParams()) {
                         const QualType param_ty = indirect_proto->getParamType(i);
                         if (is_nonconst_ref_type(param_ty) ||
-                            (ret_record_has_ptr && param_ty->isReferenceType())) {
+                            (ret_record_has_ptr && param_ty->isReferenceType()) ||
+                            (param_ty->isReferenceType() && !is_direct_materialized_temp(a))) {
                             escape_lvalue_targets(a);
                         }
                     }
@@ -3860,6 +3914,14 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                             owner.emit_implicit_ctor_edge(it->second, anchor_expr, range);
                         }
                     }
+                    if (CallCollector::new_init_may_throw(owner.ctx, ne) &&
+                        ne->getOperatorDelete()) {
+                        auto it =
+                            owner.func_index.find(ne->getOperatorDelete()->getCanonicalDecl());
+                        if (it != owner.func_index.end()) {
+                            owner.emit_implicit_ctor_edge(it->second, anchor_expr, range);
+                        }
+                    }
                     return true;
                 }
             };
@@ -4306,6 +4368,17 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return false;
         }
 
+        static bool new_init_may_throw(ASTContext& ctx, const CXXNewExpr* ne) {
+            if (!ne || !ctx.getLangOpts().CXXExceptions) return false;
+            if (const CXXConstructExpr* ce = ne->getConstructExpr()) {
+                if (ctor_decl_may_throw(ce->getConstructor())) return true;
+            }
+            if (const Expr* init = ne->getInitializer()) {
+                return default_expr_may_throw(ctx, init, 0);
+            }
+            return false;
+        }
+
         bool VisitCXXNewExpr(CXXNewExpr* ne) {
             if (!ne) return true;
             if (array_new_partial_dtor_may_run(ctx, ne)) {
@@ -4315,6 +4388,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                      /*anchor_base_rec=*/nullptr, /*dynamic_dispatch=*/false);
             }
             record_implicit_alloc_decl(ne->getOperatorNew(), ne->getSourceRange(), ne);
+            if (new_init_may_throw(ctx, ne)) {
+                record_implicit_alloc_decl(ne->getOperatorDelete(), ne->getSourceRange(), ne);
+            }
             return true;
         }
     };

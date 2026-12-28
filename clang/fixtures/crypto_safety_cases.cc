@@ -7412,6 +7412,26 @@ void good_rule_d_asm_pointer_alias_without_output_write() {
     safecpp::secure_zero(p, sizeof(key));
 }
 
+void bad_rule_c_sensitive_prefix_increment_write(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    (++out) = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void bad_rule_c_sensitive_prefix_decrement_write(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    (--out) = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(2);
+}
+
+void good_rule_c_public_prefix_increment_write(u8 input) {
+    u8 out = 0;
+    (++out) = input;
+    if (out) use_public(3);
+}
+
 void bad_rule_d_asm_readwrite_pointer_alias_re_dirties_pointee() {
     // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
     SAFECPP_SENSITIVE u8 key[32]{1, 2};

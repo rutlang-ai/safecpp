@@ -2592,6 +2592,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             // named by the inner assignment's left operand.
             return collect_write_targets(bin->getLHS(), state, out, depth + 1, all_resolved);
         }
+        if (const auto* uop = dyn_cast<UnaryOperator>(expr);
+            uop && uop->isIncrementDecrementOp() && uop->isGLValue()) {
+            // Built-in prefix increment/decrement expressions are lvalues naming
+            // the operand's storage, so an assignment to the expression writes it.
+            return collect_write_targets(uop->getSubExpr(), state, out, depth + 1,
+                                         all_resolved);
+        }
         if (const auto* bin = dyn_cast<BinaryOperator>(expr);
             bin && (bin->getOpcode() == BO_PtrMemD || bin->getOpcode() == BO_PtrMemI) &&
             !bin->getType()->isSpecificBuiltinType(BuiltinType::BoundMember)) {

@@ -5651,6 +5651,46 @@ void ok_linux_ms_abi_by_value_param_no_shadow_control(LinuxMsAbiDestructorParamC
     (void)value;
 }
 #endif
+// Mixed ABI delete and SysV wide _BitInt result-pointer regressions.
+#if defined(__linux__) && defined(__x86_64__)
+struct LinuxMsAbiDeleteDestructor {
+    __attribute__((ms_abi)) ~LinuxMsAbiDeleteDestructor() noexcept;
+};
+extern char* stack_safety_escaped_linux_ms_abi_delete;
+void bad_linux_ms_abi_delete_destructor_outgoing_stack(LinuxMsAbiDeleteDestructor* value) {  // expected-warning {{stack frame size of 'bad_linux_ms_abi_delete_destructor_outgoing_stack' (16392 bytes) exceeds limit (16384 bytes)}}
+    char bytes[16352];
+    stack_safety_escaped_linux_ms_abi_delete = bytes;
+    delete value;
+}
+struct LinuxSysVDeleteDestructor {
+    ~LinuxSysVDeleteDestructor() noexcept;
+};
+void ok_linux_sysv_delete_destructor_boundary(LinuxSysVDeleteDestructor* value) {
+    char bytes[16352];
+    stack_safety_escaped_linux_ms_abi_delete = bytes;
+    delete value;
+}
+
+#if defined(__BITINT_MAXWIDTH__) && __BITINT_MAXWIDTH__ >= 256
+using LinuxWideBitInt = _BitInt(256);
+extern LinuxWideBitInt linux_make_wide_bitint(int, int, int, int, int, int);
+extern LinuxWideBitInt linux_make_wide_bitint_five(int, int, int, int, int);
+extern void linux_retain_wide_bitint(const LinuxWideBitInt&);
+extern char* stack_safety_escaped_linux_wide_bitint;
+void bad_linux_wide_bitint_sret_spill() {  // expected-warning {{stack frame size of 'bad_linux_wide_bitint_sret_spill' (16392 bytes) exceeds limit (16384 bytes)}}
+    char bytes[16352];
+    stack_safety_escaped_linux_wide_bitint = bytes;
+    LinuxWideBitInt value = linux_make_wide_bitint(1, 2, 3, 4, 5, 6);
+    linux_retain_wide_bitint(value);
+}
+void ok_linux_wide_bitint_sret_five_registers() {
+    char bytes[16352];
+    stack_safety_escaped_linux_wide_bitint = bytes;
+    LinuxWideBitInt value = linux_make_wide_bitint_five(1, 2, 3, 4, 5);
+    linux_retain_wide_bitint(value);
+}
+#endif
+#endif
 struct Win64SmallNonTrivialReturn {
     Win64SmallNonTrivialReturn();
     int value;

@@ -5271,7 +5271,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 return false;
             }
             ret_ty = ret_ty.getCanonicalType().getUnqualifiedType();
-            if (!ret_ty->isRecordType()) return false;
+            if (!ret_ty->isRecordType() && !ret_ty->isBitIntType()) return false;
             uint64_t bytes = 0;
             if (!size_and_align_for_type(ret_ty, bytes)) return false;
             const RecordDecl* rd = ret_ty->getAsRecordDecl();
@@ -5967,6 +5967,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
         bool VisitCXXDeleteExpr(CXXDeleteExpr* del) {
             if (!del) return true;
+            // A deleted object's destructor and its deallocation function can
+            // use different calling conventions. Account for the destructor
+            // independently; its outgoing area can be reused by operator delete.
+            if (!del->getOperatorDelete() ||
+                !del->getOperatorDelete()->isDestroyingOperatorDelete()) {
+                record_win64_destructor(del->getDestroyedType(), effective_range(del));
+            }
             const CallingConv call_conv = del->getOperatorDelete()
                 ? del->getOperatorDelete()->getType()->castAs<FunctionType>()->getCallConv()
                 : CC_C;

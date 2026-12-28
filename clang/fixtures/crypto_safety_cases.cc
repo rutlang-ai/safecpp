@@ -7882,6 +7882,56 @@ SAFECPP_CONSTANT_TIME void good_rule_c_overridden_default_assignment() {
     if (default_assignment_out) {}
 }
 
+unsigned default_call_out;
+unsigned default_call_secret SAFECPP_SENSITIVE;
+bool default_call_selector;
+void copy_from_evaluated_default(unsigned value =
+                                     (memcpy(&default_call_out, &default_call_secret,
+                                             sizeof(default_call_out)), 0u)) {
+    (void)value;
+}
+void copy_from_constant_skipped_default(unsigned value =
+                                            (false &&
+                                             (memcpy(&default_call_out,
+                                                     &default_call_secret,
+                                                     sizeof(default_call_out)), true))) {
+    (void)value;
+}
+void copy_from_conditional_default(unsigned value =
+                                       (default_call_selector
+                                            ? (memcpy(&default_call_out,
+                                                      &default_call_secret,
+                                                      sizeof(default_call_out)), 0u)
+                                            : 0u)) {
+    (void)value;
+}
+
+SAFECPP_CONSTANT_TIME void bad_rule_c_evaluated_default_nested_call_effect() {
+    default_call_out = 0;
+    copy_from_evaluated_default();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (default_call_out) {}
+}
+
+SAFECPP_CONSTANT_TIME void good_rule_c_overridden_default_nested_call() {
+    default_call_out = 0;
+    copy_from_evaluated_default(1u);
+    if (default_call_out) {}
+}
+
+SAFECPP_CONSTANT_TIME void good_rule_c_skipped_default_nested_call() {
+    default_call_out = 0;
+    copy_from_constant_skipped_default();
+    if (default_call_out) {}
+}
+
+SAFECPP_CONSTANT_TIME void bad_rule_c_conditional_default_nested_call() {
+    default_call_out = 0;
+    copy_from_conditional_default();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (default_call_out) {}
+}
+
 unsigned default_conditional_out;
 unsigned default_conditional_secret SAFECPP_SENSITIVE;
 bool default_conditional_selector;

@@ -8838,6 +8838,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         for (const Stmt* child : stmt->children()) {
             if (child) apply_nested_assignments(child, state, depth + 1, evaluate_control_flow);
         }
+        if (evaluate_control_flow) {
+            if (const auto* call = dyn_cast<CallExpr>(stmt)) {
+                propagate_call_effects(call, call->getDirectCallee(), state,
+                                       /*allow_lambda_refresh=*/false);
+                return;
+            }
+        }
         if (const auto* bin = dyn_cast<BinaryOperator>(stmt); bin && bin->isAssignmentOp()) {
             apply_assignment(bin->getLHS(), bin->getRHS(), bin->getOpcode() == BO_Assign, state);
         } else if (const auto* ae = dyn_cast<AtomicExpr>(stmt)) {

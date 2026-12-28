@@ -2447,3 +2447,107 @@ void ok_cstyle_cast_ctor_conv_init(int x) {
     HalfConvTemp h = (HalfConvTemp)x;
     (void)h;
 }
+
+void reset_budget_ptr(safecpp::recursion_budget<16>* p) {
+    *p = safecpp::recursion_budget<16>::root();
+}
+void observe_budget_const_ptr(const safecpp::recursion_budget<16>* p) {
+    (void)p->remaining();
+}
+int bad_named_budget_ptr_reset(safecpp::recursion_budget<16>* b) {
+    reset_budget_ptr(b);
+    safecpp::recursion_budget<16> next;
+    if (!b->try_descend(&next)) return 0;
+    return 1 + bad_named_budget_ptr_reset(&next);  // expected-warning {{recursive call to 'bad_named_budget_ptr_reset' uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape}}
+}
+int bad_named_budget_ptr_reset_step(safecpp::recursion_budget<16> next);
+int bad_named_budget_ptr_reset_by_val(safecpp::recursion_budget<16>* b) {
+    reset_budget_ptr(b);
+    safecpp::recursion_budget<16> next;
+    if (!b->try_descend(&next)) return 0;
+    return 1 + bad_named_budget_ptr_reset_step(next);  // expected-warning {{mutually recursive call to 'bad_named_budget_ptr_reset_step' participates in an unbounded cycle with 'bad_named_budget_ptr_reset_by_val' (uses recursion_budget 'next' not proven via try_descend() on all CFG paths)}}
+}
+int bad_named_budget_ptr_reset_step(safecpp::recursion_budget<16> next) {
+    return bad_named_budget_ptr_reset_by_val(&next);  // expected-warning {{mutually recursive call to 'bad_named_budget_ptr_reset_by_val' participates in an unbounded cycle with 'bad_named_budget_ptr_reset_step' (uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape)}}
+}
+int ok_named_budget_ptr_observe_step(safecpp::recursion_budget<16> next);
+int ok_named_budget_ptr_observe(safecpp::recursion_budget<16>* b) {
+    observe_budget_const_ptr(b);
+    safecpp::recursion_budget<16> next;
+    if (!b->try_descend(&next)) return 0;
+    return 1 + ok_named_budget_ptr_observe_step(next);  // expected-warning {{mutually recursive call to 'ok_named_budget_ptr_observe_step' participates in an unbounded cycle with 'ok_named_budget_ptr_observe' (no consistent strictly decreasing depth or recursion_budget descent on cycle)}}
+}
+int ok_named_budget_ptr_observe_step(safecpp::recursion_budget<16> next) {
+    return ok_named_budget_ptr_observe(&next);  // expected-warning {{mutually recursive call to 'ok_named_budget_ptr_observe' participates in an unbounded cycle with 'ok_named_budget_ptr_observe_step' (uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape)}}
+}
+int ok_const_budget_ptr_observe(const safecpp::recursion_budget<16>* b) {
+    observe_budget_const_ptr(b);
+    safecpp::recursion_budget<16> next;
+    if (!b->try_descend(&next)) return 0;
+    return 1 + ok_const_budget_ptr_observe(&next);
+}
+int bad_local_budget_ptr_reset(safecpp::recursion_budget<16> b) {
+    safecpp::recursion_budget<16>* p = &b;
+    reset_budget_ptr(p);
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return 1 + bad_local_budget_ptr_reset(next);  // expected-warning {{recursive call to 'bad_local_budget_ptr_reset' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+int ok_assign_overload_nonconst_first();
+struct AssignOverloadMemberOk {
+    AssignOverloadMemberOk& operator=(AssignOverloadMemberOk&) {
+        ok_assign_overload_nonconst_first();
+        return *this;
+    }
+    AssignOverloadMemberOk& operator=(const AssignOverloadMemberOk&) {
+        return *this;
+    }
+};
+struct AssignOverloadWrapOk {
+    AssignOverloadMemberOk m;
+};
+int ok_assign_overload_nonconst_first() {
+    AssignOverloadWrapOk a, b;
+    a = b;
+    return 0;
+}
+
+int bad_assign_overload_nonconst_selected();
+struct AssignOverloadMemberBad {
+    AssignOverloadMemberBad& operator=(AssignOverloadMemberBad&) {
+        bad_assign_overload_nonconst_selected();  // expected-warning {{mutually recursive call to 'bad_assign_overload_nonconst_selected' participates in an unbounded cycle with 'operator='}}
+        return *this;
+    }
+    AssignOverloadMemberBad& operator=(const AssignOverloadMemberBad&) {
+        return *this;
+    }
+};
+struct AssignOverloadWrapBad {
+    AssignOverloadMemberBad m;
+    AssignOverloadWrapBad& operator=(AssignOverloadWrapBad&) = default;
+};
+int bad_assign_overload_nonconst_selected() {
+    AssignOverloadWrapBad a, b;
+    a = b;  // expected-warning {{mutually recursive call to 'operator=' participates in an unbounded cycle with 'bad_assign_overload_nonconst_selected' (via defaulted assignment operator 'operator=' has no bounded depth guard)}}
+    return 0;
+}
+
+int bad_assign_overload_move_selected();
+struct AssignOverloadMoveMemberBad {
+    AssignOverloadMoveMemberBad& operator=(AssignOverloadMoveMemberBad&&) {
+        bad_assign_overload_move_selected();  // expected-warning {{mutually recursive call to 'bad_assign_overload_move_selected' participates in an unbounded cycle with 'operator='}}
+        return *this;
+    }
+    AssignOverloadMoveMemberBad& operator=(const AssignOverloadMoveMemberBad&) {
+        return *this;
+    }
+};
+struct AssignOverloadMoveWrapBad {
+    AssignOverloadMoveMemberBad m;
+};
+int bad_assign_overload_move_selected() {
+    AssignOverloadMoveWrapBad a, b;
+    a = static_cast<AssignOverloadMoveWrapBad&&>(b);  // expected-warning {{mutually recursive call to 'operator=' participates in an unbounded cycle with 'bad_assign_overload_move_selected' (via defaulted assignment operator 'operator=' has no bounded depth guard)}}
+    return 0;
+}

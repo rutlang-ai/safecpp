@@ -1888,8 +1888,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         escape_var(state, target);
                     }
                 } else if (QualType pt = a->getType().getCanonicalType();
-                           pt->isPointerType() && !pt->getPointeeType().isConstQualified() &&
-                           !extract_local_var(a)) {
+                           pt->isPointerType() && !pt->getPointeeType().isConstQualified()) {
                     escape_lvalue_targets(a);
                 } else if (callee) {
                     unsigned pidx = i;
@@ -2078,26 +2077,83 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return ok;
         }
 
+        static int score_special_member_param(QualType cand_param_ty,
+                                              bool src_is_rvalue,
+                                              bool src_is_const,
+                                              bool src_is_volatile) {
+            if (cand_param_ty.isNull()) return -1;
+            const QualType cp = cand_param_ty.getCanonicalType();
+            if (cp->isLValueReferenceType()) {
+                const QualType ci = cp.getNonReferenceType();
+                if (src_is_const && !ci.isConstQualified()) return -1;
+                if (src_is_volatile && !ci.isVolatileQualified()) return -1;
+                if (src_is_rvalue && (!ci.isConstQualified() || ci.isVolatileQualified())) {
+                    return -1;
+                }
+                if (!src_is_rvalue) {
+                    const bool exact_c = (ci.isConstQualified() == src_is_const);
+                    const bool exact_v = (ci.isVolatileQualified() == src_is_volatile);
+                    if (exact_c && exact_v) return 50;
+                    if (exact_c) return 40;
+                    if (exact_v) return 35;
+                    return 30;
+                }
+                return 20;
+            }
+            if (cp->isRValueReferenceType()) {
+                if (!src_is_rvalue) return -1;
+                const QualType ci = cp.getNonReferenceType();
+                if (src_is_const && !ci.isConstQualified()) return -1;
+                if (src_is_volatile && !ci.isVolatileQualified()) return -1;
+                const bool exact_c = (ci.isConstQualified() == src_is_const);
+                const bool exact_v = (ci.isVolatileQualified() == src_is_volatile);
+                if (exact_c && exact_v) return 50;
+                if (exact_c) return 40;
+                if (exact_v) return 35;
+                return 30;
+            }
+            // By-value parameter (e.g. operator=(M)).
+            return 10;
+        }
+
         static const CXXMethodDecl* find_special_assign(const CXXRecordDecl* rec,
-                                                        const CXXMethodDecl* kind_assign) {
-            if (!rec || !rec->isCompleteDefinition() || !kind_assign) return nullptr;
-            const bool want_copy = kind_assign->isCopyAssignmentOperator();
-            const bool want_move = kind_assign->isMoveAssignmentOperator();
-            if (want_move) {
-                for (const CXXMethodDecl* cand : rec->methods()) {
-                    if (cand && !cand->isDeleted() && cand->isMoveAssignmentOperator()) {
-                        return cand;
-                    }
+                                                        const CXXMethodDecl* kind_assign,
+                                                        bool field_is_mutable = false) {
+            if (!rec || !rec->isCompleteDefinition() || !kind_assign ||
+                kind_assign->getNumParams() < 1) {
+                return nullptr;
+            }
+            const QualType src_param = kind_assign->getParamDecl(0)->getType().getCanonicalType();
+            const bool src_is_rvalue = src_param->isRValueReferenceType();
+            const QualType src_inner = src_param.getNonReferenceType();
+            const bool src_is_const = src_inner.isConstQualified() && !field_is_mutable;
+            const bool src_is_volatile = src_inner.isVolatileQualified();
+            const CXXMethodDecl* best = nullptr;
+            int best_score = -1;
+            for (const CXXMethodDecl* cand : rec->methods()) {
+                if (!cand || cand->isDeleted() || cand->getRefQualifier() == RQ_RValue) continue;
+                if (cand->getOverloadedOperator() != OO_Equal || cand->getNumParams() < 1 ||
+                    cand->getMinRequiredArguments() > 1) {
+                    continue;
+                }
+                const QualType cp = cand->getParamDecl(0)->getType().getCanonicalType();
+                const bool by_val_self =
+                    !cp->isReferenceType() &&
+                    cp.getUnqualifiedType()->getAsCXXRecordDecl() == rec;
+                if (!cand->isCopyAssignmentOperator() && !cand->isMoveAssignmentOperator() &&
+                    !by_val_self) {
+                    continue;
+                }
+                int score =
+                    score_special_member_param(cp, src_is_rvalue, src_is_const, src_is_volatile);
+                if (score < 0) continue;
+                if (cand->isVolatile() != kind_assign->isVolatile()) score -= 5;
+                if (score > best_score) {
+                    best_score = score;
+                    best = cand;
                 }
             }
-            if (want_copy || want_move) {
-                for (const CXXMethodDecl* cand : rec->methods()) {
-                    if (cand && !cand->isDeleted() && cand->isCopyAssignmentOperator()) {
-                        return cand;
-                    }
-                }
-            }
-            return nullptr;
+            return best;
         }
 
         void emit_implicit_assign_edge(unsigned callee_idx,
@@ -2123,6 +2179,65 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (!md || depth > 16) return;
             const auto* canon = cast<CXXMethodDecl>(md->getCanonicalDecl());
             if (!visited.insert(canon).second) return;
+            const FunctionDecl* def = nullptr;
+            if (md->hasBody(def) && def && def->getBody()) {
+                struct DefaultedAssignBodyScanner
+                    : public RecursiveASTVisitor<DefaultedAssignBodyScanner> {
+                    CallCollector& owner;
+                    const Expr* anchor_expr;
+                    SourceRange range;
+                    llvm::SmallPtrSetImpl<const CXXMethodDecl*>& visited;
+                    unsigned depth;
+
+                    DefaultedAssignBodyScanner(CallCollector& owner,
+                                               const Expr* anchor_expr,
+                                               SourceRange range,
+                                               llvm::SmallPtrSetImpl<const CXXMethodDecl*>& visited,
+                                               unsigned depth)
+                        : owner(owner),
+                          anchor_expr(anchor_expr),
+                          range(range),
+                          visited(visited),
+                          depth(depth) {}
+
+                    bool TraverseFunctionDecl(FunctionDecl*) { return true; }
+                    bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
+                    bool TraverseLambdaExpr(LambdaExpr*) { return true; }
+                    bool TraverseBlockDecl(BlockDecl*) { return true; }
+                    bool TraverseTypeLoc(TypeLoc, bool = true) { return true; }
+                    bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+
+                    bool VisitCallExpr(CallExpr* call) {
+                        const FunctionDecl* callee = call ? call->getDirectCallee() : nullptr;
+                        if (!callee) return true;
+                        auto it = owner.func_index.find(callee->getCanonicalDecl());
+                        if (it != owner.func_index.end()) {
+                            owner.emit_implicit_assign_edge(it->second, anchor_expr, range);
+                        } else if (const auto* cmd = dyn_cast<CXXMethodDecl>(callee);
+                                   cmd && cmd->isDefaulted() && !cmd->isDeleted() &&
+                                   !cmd->isTrivial() &&
+                                   (cmd->isCopyAssignmentOperator() ||
+                                    cmd->isMoveAssignmentOperator())) {
+                            owner.expand_defaulted_assign(cmd, anchor_expr, range, visited,
+                                                          depth + 1);
+                        }
+                        return true;
+                    }
+
+                    bool VisitCXXConstructExpr(CXXConstructExpr* ce) {
+                        const CXXConstructorDecl* ctor = ce ? ce->getConstructor() : nullptr;
+                        if (!ctor) return true;
+                        auto it = owner.func_index.find(ctor->getCanonicalDecl());
+                        if (it != owner.func_index.end()) {
+                            owner.emit_implicit_assign_edge(it->second, anchor_expr, range);
+                        }
+                        return true;
+                    }
+                };
+                DefaultedAssignBodyScanner scanner(*this, anchor_expr, range, visited, depth);
+                scanner.TraverseStmt(def->getBody());
+                return;
+            }
             const CXXRecordDecl* rec = md->getParent();
             if (!rec || !rec->isCompleteDefinition()) return;
 
@@ -2146,7 +2261,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     continue;
                 }
                 const CXXRecordDecl* frec = bt->getAsCXXRecordDecl();
-                if (const CXXMethodDecl* fassign = find_special_assign(frec, md)) {
+                if (const CXXMethodDecl* fassign =
+                        find_special_assign(frec, md, field->isMutable())) {
                     auto it = func_index.find(fassign->getCanonicalDecl());
                     if (it != func_index.end()) {
                         emit_implicit_assign_edge(it->second, anchor_expr, range);

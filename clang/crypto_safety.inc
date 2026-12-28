@@ -1127,7 +1127,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 st.invalidate_all();
                 return;
             }
-            if (isa<CXXConstructExpr, CXXNewExpr, AtomicExpr>(stmt)) {
+            if (isa<CXXConstructExpr, CXXNewExpr, AtomicExpr, CXXRewrittenBinaryOperator>(stmt)) {
                 st.invalidate_all();
             }
         };
@@ -1623,7 +1623,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             for (const Stmt* child : s->children())
                 if (child) self(child, st, depth + 1, self);
-            if (isa<AtomicExpr>(s)) {
+            if (isa<AtomicExpr, CXXRewrittenBinaryOperator>(s)) {
                 st.invalidate_all();
                 return;
             }
@@ -2198,6 +2198,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 expr = constant->getSubExpr();
             else if (const auto* subst = dyn_cast<SubstNonTypeTemplateParmExpr>(expr))
                 expr = subst->getReplacement();
+            else if (const auto* rw = dyn_cast<CXXRewrittenBinaryOperator>(expr))
+                expr = rw->getSemanticForm();
             else
                 break;
         }

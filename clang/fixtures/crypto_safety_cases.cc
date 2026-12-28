@@ -6705,4 +6705,50 @@ u8 bad_rule_c_mem_access_tainted_offsets(const u8* table, u8* table_mut, const u
     return out;
 }
 
+#if __cplusplus >= 202002L
+// Round 59: unwrap C++20 CXXRewrittenBinaryOperator for branch checks and sensitivity propagation.
+struct RewrittenEqOnly {
+    u8 v;
+    bool operator==(const RewrittenEqOnly& other) const { return v == other.v; }
+};
+
+struct RewrittenSpaceship {
+    u8 v;
+    int operator<=>(const RewrittenSpaceship& other) const {
+        return static_cast<int>(v) - static_cast<int>(other.v);
+    }
+    bool operator==(const RewrittenSpaceship& other) const { return v == other.v; }
+};
+
+struct RewrittenReversed {
+    u8 v;
+    bool operator==(u8 rhs) const { return v == rhs; }
+};
+
+SAFECPP_CONSTANT_TIME void bad_rule_c_rewritten_cmp_in_ct(
+    RewrittenEqOnly secret SAFECPP_SENSITIVE, RewrittenEqOnly other,
+    RewrittenSpaceship s_secret SAFECPP_SENSITIVE, RewrittenSpaceship s_other,
+    RewrittenReversed r_secret SAFECPP_SENSITIVE, u8 r_other, RewrittenEqOnly pub1,
+    RewrittenEqOnly pub2) {
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (secret != other) use_public(1);
+
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (s_secret < s_other) use_public(2);
+
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (r_other == r_secret) use_public(3);
+
+    if (pub1 != pub2) use_public(4);
+}
+
+void bad_rule_c_rewritten_cmp_taint_prop(RewrittenEqOnly secret SAFECPP_SENSITIVE,
+                                         RewrittenEqOnly other) {
+    // expected-warning@+1 {{[crypto] non-constant-time comparison operator on sensitive data (use safecpp::constant_time_equal or SAFECPP_CONSTANT_TIME)}}
+    bool ne = (secret != other);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (ne) use_public(1);
+}
+#endif
+
 }  // namespace crypto_cases

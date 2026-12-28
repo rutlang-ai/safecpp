@@ -6496,4 +6496,82 @@ u8 good_rule_c_public_int_to_ptr_cast(const u8* table, uintptr_t pub_idx) {
     return *reinterpret_cast<const u8*>(reinterpret_cast<uintptr_t>(table) + pub_idx);
 }
 
+// Round 56: resolve storage-preserving lvalue/pointer bitcasts for writes without treating
+// partial representation writes as strong clears.
+struct BitcastPair {
+    unsigned int a;
+    unsigned int b;
+};
+
+u8 bad_rule_c_lvalue_bitcast_writes(const u8* table, u8 secret SAFECPP_SENSITIVE, u8 pub) {
+    unsigned int out = 0;
+    reinterpret_cast<unsigned char&>(out) = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+
+    unsigned int s = secret;
+    reinterpret_cast<unsigned char&>(s) = 0;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (s) use_public(2);
+
+    unsigned int out_ref = 0;
+    unsigned char& r = reinterpret_cast<unsigned char&>(out_ref);
+    r = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out_ref) use_public(3);
+
+    unsigned int out_ptr = 0;
+    *reinterpret_cast<unsigned char*>(&out_ptr) = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out_ptr) use_public(4);
+
+    unsigned int s_ptr = secret;
+    *reinterpret_cast<unsigned char*>(&s_ptr) = 0;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (s_ptr) use_public(5);
+
+    unsigned int out_idx = 0;
+    reinterpret_cast<unsigned char*>(&out_idx)[1] = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out_idx) use_public(6);
+
+    BitcastPair pair{};
+    reinterpret_cast<unsigned char&>(pair.a) = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (pair.a) use_public(7);
+    if (pair.b) use_public(8);
+
+    unsigned int pub_out = 0;
+    reinterpret_cast<unsigned char&>(pub_out) = pub;
+    if (pub_out) use_public(9);
+
+    unsigned int s_read = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (reinterpret_cast<unsigned char&>(s_read)) use_public(10);
+
+    const u8* p = table;
+    reinterpret_cast<u8&>(p) = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    u8 v = *p;
+
+    const u8* p2 = table;
+    *reinterpret_cast<u8*>(&p2) = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    v += *p2;
+
+    const u8* p3 = table;
+    u8& pr = reinterpret_cast<u8&>(p3);
+    pr = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    v += *p3;
+    return v;
+}
+
+void good_rule_c_char_bitcast_param_write(u8* key, u8 secret SAFECPP_SENSITIVE) {
+    char* c = reinterpret_cast<char*>(key);
+    c[0] = static_cast<char>(secret);
+    // `key` itself does not get a tainted offset from writing through `c[0]`.
+    use_public(key[0]);
+}
+
 }  // namespace crypto_cases

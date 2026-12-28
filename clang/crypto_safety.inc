@@ -2513,9 +2513,23 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             return false;
         }
         expr = expr->IgnoreParenImpCasts();
-        if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr);
-            cast && cast->getCastKind() == CK_NoOp) {
-            return collect_write_targets(cast->getSubExpr(), state, out, depth + 1, all_resolved);
+        if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr)) {
+            const CastKind ck = cast->getCastKind();
+            if (ck == CK_NoOp) {
+                return collect_write_targets(cast->getSubExpr(), state, out, depth + 1,
+                                             all_resolved);
+            }
+            if (ck == CK_LValueBitCast) {
+                const size_t before = out.size();
+                const bool ok = collect_write_targets(cast->getSubExpr(), state, out, depth + 1,
+                                                      all_resolved);
+                if (all_resolved) *all_resolved = false;
+                for (size_t i = before; i < out.size(); ++i) {
+                    out[i].is_weak = true;
+                    out[i].via_indirection = true;
+                }
+                return ok;
+            }
         }
         if (const auto* call = dyn_cast<CallExpr>(expr); call && call->getNumArgs() == 1) {
             if (const auto* callee = call->getDirectCallee();
@@ -5296,6 +5310,52 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         }
     }
 
+    static bool is_repr_bitcast_ptr(const Expr* expr, unsigned depth = 0) {
+        if (!expr || depth > 8) return false;
+        expr = expr->IgnoreParenImpCasts();
+        if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr)) {
+            if (cast->getCastKind() == CK_BitCast) {
+                const Expr* sub = cast->getSubExpr()->IgnoreParenImpCasts();
+                if (safecpp_addr_of_operand(sub)) return true;
+                const QualType sub_ty = sub->getType().getNonReferenceType();
+                if (sub_ty->isPointerType()) {
+                    const QualType pt = sub_ty->getPointeeType().getNonReferenceType();
+                    if (pt->isPointerType() || pt->isRecordType()) return true;
+                }
+            }
+            return is_repr_bitcast_ptr(cast->getSubExpr(), depth + 1);
+        }
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* var = dyn_cast<VarDecl>(ref->getDecl());
+                var && var->hasLocalStorage() && var->hasInit() &&
+                var->getType().getNonReferenceType()->isPointerType()) {
+                return is_repr_bitcast_ptr(var->getInit(), depth + 1);
+            }
+        }
+        return false;
+    }
+
+    static bool is_repr_bitcast_lvalue(const Expr* expr, unsigned depth = 0) {
+        if (!expr || depth > 8) return false;
+        expr = expr->IgnoreParenImpCasts();
+        if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr)) {
+            if (cast->getCastKind() == CK_LValueBitCast) return true;
+            return is_repr_bitcast_lvalue(cast->getSubExpr(), depth + 1);
+        }
+        if (const auto* uop = dyn_cast<UnaryOperator>(expr); uop && uop->getOpcode() == UO_Deref)
+            return is_repr_bitcast_ptr(uop->getSubExpr(), depth + 1);
+        if (const auto* sub = dyn_cast<ArraySubscriptExpr>(expr))
+            return is_repr_bitcast_ptr(sub->getBase(), depth + 1);
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* var = dyn_cast<VarDecl>(ref->getDecl());
+                var && var->hasLocalStorage() && var->hasInit() &&
+                var->getType()->isReferenceType()) {
+                return is_repr_bitcast_lvalue(var->getInit(), depth + 1);
+            }
+        }
+        return false;
+    }
+
     void apply_assignment(const Expr* lhs_expr, const Expr* rhs_expr, bool is_plain_assign,
                           CryptoState& state) {
         if (!lhs_expr || !rhs_expr) return;
@@ -5304,15 +5364,33 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         bool all_resolved = true;
         collect_write_targets(lhs_expr, state, targets, 0, &all_resolved);
 
+        const QualType lhs_type = lhs_expr->getType().getNonReferenceType();
         if (rhs_sensitive) {
             taint_write_targets(targets, state);
+            if (!lhs_type->isPointerType() && !lhs_type->isRecordType() &&
+                is_repr_bitcast_lvalue(lhs_expr)) {
+                for (const WriteTarget& t : targets) {
+                    const QualType target_ty =
+                        t.is_field ? (t.field.second.empty()
+                                          ? (t.field.first ? t.field.first->getType() : QualType())
+                                          : t.field.second.back()->getType())
+                                   : (t.var ? t.var->getType() : QualType());
+                    if (target_ty.isNull()) continue;
+                    const QualType non_ref = target_ty.getNonReferenceType();
+                    const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                    if (non_ref->isPointerType() || non_ref->isMemberPointerType()) {
+                        add_tainted_offset_path(fp, state);
+                    } else if (non_ref->isRecordType()) {
+                        add_record_ptr_field_offsets(fp, non_ref, state);
+                    }
+                }
+            }
         } else if (is_plain_assign && all_resolved && targets.size() == 1 && !targets[0].is_weak &&
                    !targets[0].via_indirection) {
             clear_taint_strong(targets[0], state);
         }
 
         // Update pointer alias map and tainted-offset tracking on pointer/record assignments.
-        const QualType lhs_type = lhs_expr->getType().getNonReferenceType();
         if (lhs_type->isPointerType()) {
             const bool rhs_has_offset_taint =
                 is_plain_assign ? expr_has_tainted_pointer_offset(rhs_expr, state)

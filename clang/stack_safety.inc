@@ -5517,6 +5517,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                      (rd && !rd->canPassInRegisters()) || ms_nontrivial_return)) {
                     ++hidden_slots;
                 }
+            } else if (!return_ty.isNull() && return_ty->isAnyComplexType()) {
+                // Clang lowers wide complex results to an sret pointer for
+                // Win64, even though the source type is not a record.
+                uint64_t return_bytes = 0;
+                if (size_and_align_for_type(return_ty, return_bytes) && return_bytes > 8) {
+                    ++hidden_slots;
+                }
             }
             for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                 QualType arg_ty = call->getArg(i)->getType();

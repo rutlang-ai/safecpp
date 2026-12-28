@@ -5752,6 +5752,12 @@ extern long double win64_long_double_global;
 extern void win64_take_wide_integer(Win64WideInteger) __attribute__((ms_abi));
 extern void win64_take_complex_double(Win64ComplexDouble) __attribute__((ms_abi));
 extern void win64_take_long_double(long double) __attribute__((ms_abi));
+extern Win64ComplexDouble win64_make_complex_double(int, int, int, int)
+    __attribute__((ms_abi));
+extern Win64ComplexDouble win64_make_complex_double_three_args(int, int, int)
+    __attribute__((ms_abi));
+extern Win64WideInteger win64_make_wide_integer(int, int, int, int)
+    __attribute__((ms_abi));
 extern void win64_take_wide_integer_ref(const Win64WideInteger&)
     __attribute__((ms_abi));
 void bad_ms_abi_wide_integer_copy() {  // expected-warning {{stack frame size of 'bad_ms_abi_wide_integer_copy' (16400 bytes) exceeds limit (16384 bytes)}}
@@ -5768,6 +5774,24 @@ void bad_ms_abi_long_double_copy() {  // expected-warning {{stack frame size of 
     char b[16340];
     win64_take_long_double(win64_long_double_global);
     (void)b;
+}
+void bad_ms_abi_complex_double_return() {  // expected-warning {{stack frame size of 'bad_ms_abi_complex_double_return' (16392 bytes) exceeds limit (16384 bytes)}}
+    char b[16336];
+    Win64ComplexDouble value = win64_make_complex_double(1, 2, 3, 4);
+    (void)b;
+    (void)value;
+}
+void ok_ms_abi_complex_double_return_three_args() {
+    char b[16336];
+    Win64ComplexDouble value = win64_make_complex_double_three_args(1, 2, 3);
+    (void)b;
+    (void)value;
+}
+void ok_ms_abi_wide_integer_return() {
+    char b[16336];
+    Win64WideInteger value = win64_make_wide_integer(1, 2, 3, 4);
+    (void)b;
+    (void)value;
 }
 void ok_ms_abi_wide_integer_copy_below_limit() {
     char b[16320];

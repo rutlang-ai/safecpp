@@ -2364,3 +2364,65 @@ void bad_two_default_init_half_refs() {  // expected-warning {{stack frame size 
     TwoDefaultHalfRefInit s{};
     (void)s;
 }
+
+struct HugeCtorDtorTemp {
+    char bytes[32768];
+    HugeCtorDtorTemp();
+    ~HugeCtorDtorTemp();
+};
+void bad_discarded_ctor_temp_cast() {
+    (void)HugeCtorDtorTemp{};  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+void bad_discarded_ctor_temp_stmt() {
+    HugeCtorDtorTemp{};  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+void bad_discarded_pod_temp() {
+    (void)HugeTempFrame{};  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+struct HalfCtorDtorTemp {
+    char bytes[12000];
+    HalfCtorDtorTemp();
+    ~HalfCtorDtorTemp();
+};
+void bad_two_discarded_half_temps_same_full_expr() {  // expected-warning {{stack frame size of 'bad_two_discarded_half_temps_same_full_expr' (24000 bytes) exceeds limit (16384 bytes)}}
+    (HalfCtorDtorTemp{}, HalfCtorDtorTemp{});
+}
+
+void ok_sequential_discarded_half_temps() {
+    HalfCtorDtorTemp{};
+    HalfCtorDtorTemp{};
+}
+
+void ok_heap_new_huge_ctor() {
+    HugeCtorDtorTemp* p = new HugeCtorDtorTemp();
+    delete p;
+}
+
+void consume_default_huge_ctor_val(HugeCtorDtorTemp = HugeCtorDtorTemp{});
+void bad_default_arg_by_val_ctor_temp() {
+    consume_default_huge_ctor_val();  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+void consume_default_discarded_temp(int = ((void)HugeCtorDtorTemp{}, 0));
+void bad_default_arg_discarded_temp() {
+    consume_default_discarded_temp();  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+struct DefaultHalfValInit {
+    HalfFrame h = HalfFrame{};
+};
+void ok_default_init_by_val_half() {
+    DefaultHalfValInit s{};
+    (void)s;
+}
+
+struct DefaultHalfCtorValInit {
+    HalfCtorDtorTemp h = HalfCtorDtorTemp{};
+};
+void ok_default_init_ctor_by_val_half() {
+    DefaultHalfCtorValInit s{};
+    (void)s;
+}

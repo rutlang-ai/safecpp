@@ -2696,11 +2696,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
 
         bool is_elided_prvalue_result(const Expr* e) const {
-            if (current_ctor_init_root && strip_wrappers(e) == current_ctor_init_root) {
-                return true;
-            }
             const Expr* cur = e;
             for (unsigned depth = 0; depth < 8; ++depth) {
+                if (current_ctor_init_root && cur == current_ctor_init_root) return true;
                 const auto parents = ctx.getParents(*cur);
                 if (parents.size() != 1) return false;
                 const auto& parent = parents[0];
@@ -2716,10 +2714,21 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     cur = bind;
                     continue;
                 }
+                if (const auto* imp = parent.get<ImplicitCastExpr>();
+                    imp && imp->getCastKind() == CK_NoOp) {
+                    cur = imp;
+                    continue;
+                }
+                if (const auto* fce = parent.get<CXXFunctionalCastExpr>();
+                    fce && (fce->getCastKind() == CK_NoOp ||
+                            fce->getCastKind() == CK_ConstructorConversion)) {
+                    cur = fce;
+                    continue;
+                }
                 if (parent.get<VarDecl>() || parent.get<ReturnStmt>() ||
                     parent.get<MaterializeTemporaryExpr>() || parent.get<CXXDefaultArgExpr>() ||
                     parent.get<CXXDefaultInitExpr>() || parent.get<CXXCtorInitializer>() ||
-                    parent.get<InitListExpr>()) {
+                    parent.get<InitListExpr>() || parent.get<CXXNewExpr>()) {
                     return true;
                 }
                 if (const auto* outer_call = parent.get<CallExpr>()) {
@@ -2751,6 +2760,21 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             if (e && e->getSourceRange().isValid()) return e->getSourceRange();
             return fallback ? fallback->getSourceRange() : SourceRange();
+        }
+
+        void record_prvalue_temp(const Expr* e) {
+            if (!e || e->getType().isNull() || e->getType()->isVoidType()) return;
+            uint64_t bytes = 0;
+            if (!size_and_align_for_type(e->getType(), bytes)) return;
+            if (!e->getType()->isRecordType() && !e->getType()->isArrayType() &&
+                bytes <= kBaseStackAlign) {
+                return;
+            }
+            temporaries.emplace_back(effective_range(e), bytes);
+            full_expr_outgoing_bytes = saturating_add_u64(full_expr_outgoing_bytes, bytes);
+            if (full_expr_outgoing_bytes > max_outgoing_bytes) {
+                max_outgoing_bytes = full_expr_outgoing_bytes;
+            }
         }
 
         void record_outgoing_arg(const Expr* arg,
@@ -2865,6 +2889,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (Expr* filler = sem->getArrayFiller()) {
                 if (!TraverseStmt(filler)) return false;
             }
+            if (ile->isPRValue() && !ile->getType().isNull() &&
+                (ile->getType()->isRecordType() || ile->getType()->isArrayType()) &&
+                !is_elided_prvalue_result(ile)) {
+                record_prvalue_temp(ile);
+            }
             return true;
         }
         bool TraverseCXXDefaultArgExpr(CXXDefaultArgExpr* dae) {
@@ -2878,6 +2907,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             llvm::SaveAndRestore<SourceRange> saved_range(default_arg_range, used_range);
             llvm::SaveAndRestore<uint64_t> saved_instance(current_eval_instance_id,
                                                           next_eval_instance_id++);
+            llvm::SaveAndRestore<const Expr*> saved_root(current_ctor_init_root, dae->getExpr());
             const bool ok = TraverseStmt(dae->getExpr());
             if (param) active_default_args.erase(param);
             return ok;
@@ -2893,6 +2923,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             llvm::SaveAndRestore<SourceRange> saved_range(default_arg_range, used_range);
             llvm::SaveAndRestore<uint64_t> saved_instance(current_eval_instance_id,
                                                           next_eval_instance_id++);
+            llvm::SaveAndRestore<const Expr*> saved_root(current_ctor_init_root, die->getExpr());
             const bool ok = TraverseStmt(die->getExpr());
             if (field) active_default_inits.erase(field);
             return ok;
@@ -2902,8 +2933,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
         void traverse_ctor_init(Expr* init_expr) {
             if (!init_expr) return;
-            llvm::SaveAndRestore<const Expr*> saved(current_ctor_init_root,
-                                                    strip_wrappers(init_expr));
+            llvm::SaveAndRestore<const Expr*> saved(current_ctor_init_root, init_expr);
             TraverseStmt(init_expr);
         }
 
@@ -2964,17 +2994,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             if (call->isPRValue() && !call->getType().isNull() && !call->getType()->isVoidType() &&
                 !is_elided_prvalue_result(call)) {
-                uint64_t ret_bytes = 0;
-                if (size_and_align_for_type(call->getType(), ret_bytes) &&
-                    (call->getType()->isRecordType() || call->getType()->isArrayType() ||
-                     ret_bytes > kBaseStackAlign)) {
-                    temporaries.emplace_back(effective_range(call), ret_bytes);
-                    full_expr_outgoing_bytes =
-                        saturating_add_u64(full_expr_outgoing_bytes, ret_bytes);
-                    if (full_expr_outgoing_bytes > max_outgoing_bytes) {
-                        max_outgoing_bytes = full_expr_outgoing_bytes;
-                    }
-                }
+                record_prvalue_temp(call);
             }
             return true;
         }
@@ -2985,6 +3005,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (!ctor) return true;
             if (ctor->isDefaulted() && !ctor->isTrivial() && !ctor->isDeleted()) {
                 nested_defaulted_ctors.push_back(ctor);
+            }
+            if (ce->isPRValue() && !is_elided_prvalue_result(ce)) {
+                record_prvalue_temp(ce);
             }
             if (ctor->isCopyOrMoveConstructor()) return true;
             uint64_t call_bytes = 0;

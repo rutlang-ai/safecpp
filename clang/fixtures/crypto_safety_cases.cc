@@ -7568,6 +7568,41 @@ void bad_rule_d_member_asm_memory_input_invalidates_wipe_summary() {
     key.wipe_then_asm_write();
 }
 
+SAFECPP_SECURE_ZERO void free_wipe_then_asm_write(u8 (&key)[32]) {
+    const u8 saved = key[0];
+    safecpp::secure_zero(key, sizeof(key));
+    asm volatile("movb %1, %0" : "=m"(key[0]) : "r"(saved));
+}
+
+void bad_rule_d_free_fn_asm_output_invalidates_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    free_wipe_then_asm_write(key);
+}
+
+SAFECPP_SECURE_ZERO void free_wipe_then_memory_asm_write(u8* key) {
+    safecpp::secure_zero(key, 32);
+    asm volatile("movb $1, (%0)" : : "r"(key) : "memory");
+}
+
+void bad_rule_d_free_fn_memory_asm_input_invalidates_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    free_wipe_then_memory_asm_write(key);
+}
+
+SAFECPP_SECURE_ZERO void free_wipe_inside_typeid_operand(u8 (&key)[32]) {
+    const auto& info = typeid((safecpp::secure_zero(key, sizeof(key)), 0));
+    (void)info;
+}
+
+void bad_rule_d_free_fn_typeid_operand_does_not_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    free_wipe_inside_typeid_operand(key);
+}
+
 void good_rule_d_lambda_wipe_summary_without_asm_write() {
     SAFECPP_SENSITIVE u8 key[32]{};
     fill_bytes(key, sizeof(key));

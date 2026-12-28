@@ -1057,6 +1057,33 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
         auto apply_stmt = [&](const Stmt* stmt, ParamWipeState& st) {
             if (!stmt) return;
+            // CFG can expose calls nested inside an unevaluated typeid operand as
+            // separate elements. Do not let those calls contribute to the wipe proof.
+            auto in_unevaluated_typeid_operand = [&](const Stmt* node) {
+                llvm::SmallVector<const Stmt*, 8> pending{node};
+                llvm::SmallPtrSet<const Stmt*, 16> visited;
+                while (!pending.empty() && visited.size() < 64) {
+                    const Stmt* cur = pending.pop_back_val();
+                    if (!visited.insert(cur).second) continue;
+                    for (const auto& parent : context.getParents(*cur)) {
+                        if (const auto* typeid_expr = parent.get<CXXTypeidExpr>();
+                            typeid_expr && !typeid_expr->isTypeOperand() &&
+                            !typeid_expr->isPotentiallyEvaluated())
+                            return true;
+                        if (const auto* parent_stmt = parent.get<Stmt>())
+                            pending.push_back(parent_stmt);
+                    }
+                }
+                return false;
+            };
+            if (isa<Expr>(stmt) && in_unevaluated_typeid_operand(stmt)) return;
+            if (const auto* asm_stmt = dyn_cast<AsmStmt>(stmt)) {
+                // An output can overwrite the target directly; a memory clobber
+                // paired with a pointer input can write through that pointer.
+                if (asm_stmt->getNumOutputs() != 0 || asm_may_write_through_input(asm_stmt))
+                    st.invalidate_all();
+                return;
+            }
             if (const auto* ds = dyn_cast<DeclStmt>(stmt)) {
                 for (const Decl* d : ds->decls()) {
                     const auto* var = dyn_cast<VarDecl>(d);

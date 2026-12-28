@@ -3659,6 +3659,19 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 out.insert(it->second.begin(), it->second.end());
             }
         };
+        if (isa<CXXThisExpr>(obj)) {
+            add_root_targets({nullptr, {}});
+            return;
+        }
+        if (obj->getType().getNonReferenceType()->isPointerType()) {
+            std::set<WriteTarget> ptr_targets;
+            collect_pointer_expr_targets(obj, state, ptr_targets, depth + 1);
+            for (const WriteTarget& t : ptr_targets) {
+                const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                if (fp.first || !fp.second.empty()) add_root_targets(fp);
+            }
+            return;
+        }
         if (const auto* uop = dyn_cast<UnaryOperator>(obj);
             uop && uop->getOpcode() == UO_Deref) {
             collect_receiver_mutable_targets(uop->getSubExpr(), state, out, depth + 1);
@@ -3667,6 +3680,35 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (FieldPath path; member_path(obj, path, depth + 1)) {
             add_root_targets(path);
             return;
+        }
+        if (const auto* mem_expr = dyn_cast<MemberExpr>(obj)) {
+            std::vector<const FieldDecl*> reversed_fields;
+            const Expr* cur = mem_expr;
+            while (const auto* m = dyn_cast_or_null<MemberExpr>(cur)) {
+                if (m->isArrow()) break;
+                const auto* f = dyn_cast<FieldDecl>(m->getMemberDecl());
+                if (!f || reversed_fields.size() >= 16) break;
+                reversed_fields.push_back(f->getCanonicalDecl());
+                cur = unwrap_value_wrappers(m->getBase());
+            }
+            if (const auto* arrow = dyn_cast_or_null<MemberExpr>(cur);
+                arrow && arrow->isArrow() &&
+                !isa<CXXThisExpr>(arrow->getBase()->IgnoreParenImpCasts())) {
+                if (const auto* f = dyn_cast<FieldDecl>(arrow->getMemberDecl())) {
+                    reversed_fields.push_back(f->getCanonicalDecl());
+                    std::vector<const FieldDecl*> tail(reversed_fields.rbegin(),
+                                                       reversed_fields.rend());
+                    std::set<WriteTarget> ptr_targets;
+                    collect_pointer_expr_targets(arrow->getBase(), state, ptr_targets, depth + 1);
+                    for (const WriteTarget& t : ptr_targets) {
+                        FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                        if (!fp.first && fp.second.empty()) continue;
+                        fp.second.insert(fp.second.end(), tail.begin(), tail.end());
+                        add_root_targets(fp);
+                    }
+                    return;
+                }
+            }
         }
         if (const auto* ref = dyn_cast<DeclRefExpr>(obj)) {
             if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
@@ -3687,18 +3729,6 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 if (const auto* canonical = canonical_local_var(var); canonical && canonical != var)
                     add_root_targets({canonical, {}});
                 return;
-            }
-        }
-        if (isa<CXXThisExpr>(obj)) {
-            add_root_targets({nullptr, {}});
-            return;
-        }
-        if (obj->getType().getNonReferenceType()->isPointerType()) {
-            std::set<WriteTarget> ptr_targets;
-            collect_pointer_expr_targets(obj, state, ptr_targets, depth + 1);
-            for (const WriteTarget& t : ptr_targets) {
-                const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
-                if (fp.first || !fp.second.empty()) add_root_targets(fp);
             }
         }
     }

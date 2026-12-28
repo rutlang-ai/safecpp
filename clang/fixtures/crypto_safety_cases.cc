@@ -3539,4 +3539,63 @@ void good_rule_d_dtor_verified_wipe_helper() {
     fill_bytes(k.bytes, sizeof(k.bytes));
 }
 
+// Codex round 31 (PRRT_kwDOWaTJHM7Jcswk): resolve pointer receivers before collecting mutable fields.
+struct OuterPtrWriter {
+    PtrWriter inner;
+};
+
+void bad_rule_d_pointer_receiver_mutable_fields() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[32]{};
+    PtrWriter w1{k1};
+    PtrWriter* p1 = &w1;
+    p1->fill();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[32]{};
+    PtrWriter w2{k2};
+    PtrWriter* p2 = &w2;
+    (*p2).fill();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    SAFECPP_SENSITIVE u8 k3[32]{};
+    PtrWriter w3{k3};
+    const PtrWriter* cp3 = &w3;
+    cp3->fill_const();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    SAFECPP_SENSITIVE u8 k4[32]{};
+    PtrWriter w4{k4};
+    PtrWriter* p4 = &w4;
+    fill_holder_ptr(p4);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k5')}}
+    SAFECPP_SENSITIVE u8 k5[32]{};
+    RefWriter rw5{k5[0]};
+    RefWriter* rwp5 = &rw5;
+    rwp5->fill();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k6')}}
+    SAFECPP_SENSITIVE u8 k6[32]{};
+    OuterPtrWriter o6{{k6}};
+    OuterPtrWriter* op6 = &o6;
+    op6->inner.fill();
+}
+
+void bad_rule_c_pointer_receiver_flush(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    RestoreWriter w{&out, secret};
+    RestoreWriter* p = &w;
+    p->flush();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void good_rule_d_const_reader_pointer_receiver() {
+    SAFECPP_SENSITIVE u8 k[32]{};
+    ConstPtrReader r{k};
+    ConstPtrReader* rp = &r;
+    rp->inspect();
+}
+
 }  // namespace crypto_cases

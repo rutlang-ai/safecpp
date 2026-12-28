@@ -2092,31 +2092,36 @@ HugeTempFrame make_huge_temp();
 const HugeTempFrame& get_huge_ref();
 
 void bad_outgoing_huge_prvalue_arg() {
-    consume_huge_value(HugeTempFrame{});  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    consume_huge_value(HugeTempFrame{});  // expected-warning {{outgoing argument (65536 bytes) exceeds stack frame limit (16384 bytes)}}
 }
 
 void bad_outgoing_huge_global_arg() {
-    consume_huge_value(g_huge_temp);  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    consume_huge_value(g_huge_temp);  // expected-warning {{outgoing argument (65536 bytes) exceeds stack frame limit (16384 bytes)}}
 }
 
 void bad_outgoing_huge_fn_ptr_arg(void (*fp)(HugeTempFrame)) {
-    fp(HugeTempFrame{});  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    fp(HugeTempFrame{});  // expected-warning {{outgoing argument (65536 bytes) exceeds stack frame limit (16384 bytes)}}
 }
 
 struct HugeCtorArgConsumer {
     explicit HugeCtorArgConsumer(HugeTempFrame);
 };
 void bad_outgoing_huge_ctor_arg() {
-    HugeCtorArgConsumer c(HugeTempFrame{});  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    HugeCtorArgConsumer c(HugeTempFrame{});  // expected-warning {{outgoing argument (65536 bytes) exceeds stack frame limit (16384 bytes)}}
     (void)c;
 }
 
 struct HalfFrame {
     char bytes[12000];
 };
-void consume_two_half(HalfFrame, HalfFrame);
+struct HalfOverlapArg {
+    char bytes[12000];
+    HalfOverlapArg();
+    ~HalfOverlapArg();
+};
+void consume_two_half(HalfOverlapArg, HalfOverlapArg);
 void bad_outgoing_two_half_args() {  // expected-warning {{stack frame size of 'bad_outgoing_two_half_args' (24000 bytes) exceeds limit (16384 bytes)}}
-    consume_two_half(HalfFrame{}, HalfFrame{});
+    consume_two_half(HalfOverlapArg{}, HalfOverlapArg{});
 }
 
 void bad_discarded_sret_call() {
@@ -2130,7 +2135,7 @@ void bad_default_arg_const_ref_temp() {
 
 void consume_default_huge_val(HugeTempFrame = HugeTempFrame{});
 void bad_default_arg_by_val_temp() {
-    consume_default_huge_val();  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    consume_default_huge_val();  // expected-warning {{outgoing argument (65536 bytes) exceeds stack frame limit (16384 bytes)}}
 }
 
 struct DefaultHugeRefInit {
@@ -2165,24 +2170,24 @@ void ok_many_small_by_value_calls() {
 int consume_huge_value_ret_int(HugeTempFrame);
 struct BadCtorInitMemberArg {
     int n;
-    BadCtorInitMemberArg() : n(consume_huge_value_ret_int(HugeTempFrame{})) {}  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    BadCtorInitMemberArg() : n(consume_huge_value_ret_int(HugeTempFrame{})) {}  // expected-warning {{outgoing argument (65536 bytes) exceeds stack frame limit (16384 bytes)}}
 };
 
 struct HugeBaseInitTarget {
     explicit HugeBaseInitTarget(HugeTempFrame);
 };
 struct BadCtorInitBaseArg : HugeBaseInitTarget {
-    BadCtorInitBaseArg() : HugeBaseInitTarget(HugeTempFrame{}) {}  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    BadCtorInitBaseArg() : HugeBaseInitTarget(HugeTempFrame{}) {}  // expected-warning {{outgoing argument (65536 bytes) exceeds stack frame limit (16384 bytes)}}
 };
 
 struct BadCtorInitDelegatingArg {
     explicit BadCtorInitDelegatingArg(HugeTempFrame);
-    BadCtorInitDelegatingArg() : BadCtorInitDelegatingArg(HugeTempFrame{}) {}  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    BadCtorInitDelegatingArg() : BadCtorInitDelegatingArg(HugeTempFrame{}) {}  // expected-warning {{outgoing argument (65536 bytes) exceeds stack frame limit (16384 bytes)}}
 };
 
 struct BadExplicitCtorDefaultMemberInitArg {
     int n = consume_huge_value_ret_int(HugeTempFrame{});
-    BadExplicitCtorDefaultMemberInitArg() {}  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    BadExplicitCtorDefaultMemberInitArg() {}  // expected-warning {{outgoing argument (65536 bytes) exceeds stack frame limit (16384 bytes)}}
 };
 
 struct BadCtorInitAlloca {
@@ -2201,7 +2206,7 @@ struct OkCtorInitHugeMemberFromSret {
 };
 
 int bad_lambda_capture_init_huge_arg() {
-    auto l = [n = consume_huge_value_ret_int(HugeTempFrame{})] { return n; };  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    auto l = [n = consume_huge_value_ret_int(HugeTempFrame{})] { return n; };  // expected-warning {{outgoing argument (65536 bytes) exceeds stack frame limit (16384 bytes)}}
     return l();
 }
 
@@ -2215,7 +2220,7 @@ int ok_lambda_small_capture_init() {
     return l();
 }
 
-struct BadImplicitDefaultCtorHugeArg {  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+struct BadImplicitDefaultCtorHugeArg {  // expected-warning {{outgoing argument (65536 bytes) exceeds stack frame limit (16384 bytes)}}
     int n = consume_huge_value_ret_int(HugeTempFrame{});
 };
 int use_bad_implicit_default_ctor_huge() {
@@ -2224,11 +2229,11 @@ int use_bad_implicit_default_ctor_huge() {
 }
 
 struct BadExplicitDefaultCtorHugeArg {
-    int n = consume_huge_value_ret_int(HugeTempFrame{});  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    int n = consume_huge_value_ret_int(HugeTempFrame{});  // expected-warning {{outgoing argument (65536 bytes) exceeds stack frame limit (16384 bytes)}}
     BadExplicitDefaultCtorHugeArg() = default;
 };
 
-struct BadInnerDefaultCtorHuge {  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+struct BadInnerDefaultCtorHuge {  // expected-warning {{outgoing argument (65536 bytes) exceeds stack frame limit (16384 bytes)}}
     int n = consume_huge_value_ret_int(HugeTempFrame{});
 };
 struct BadOuterDefaultCtorWrap {
@@ -2282,26 +2287,27 @@ int bad_union_user_dtor_explicit_member_dtor() {
 }
 
 int inner_half_arg(HalfFrame);
-void outer_half_arg_and_int(HalfFrame, int);
+int inner_half_overlap_arg(HalfOverlapArg);
+void outer_half_arg_and_int(HalfOverlapArg, int);
 void bad_nested_call_overlapping_args() {  // expected-warning {{stack frame size of 'bad_nested_call_overlapping_args' (24000 bytes) exceeds limit (16384 bytes)}}
-    outer_half_arg_and_int(HalfFrame{}, inner_half_arg(HalfFrame{}));
+    outer_half_arg_and_int(HalfOverlapArg{}, inner_half_overlap_arg(HalfOverlapArg{}));
 }
 
 struct HalfCtorAndInt {
-    HalfCtorAndInt(HalfFrame, int);
+    HalfCtorAndInt(HalfOverlapArg, int);
 };
 void bad_nested_ctor_and_call_overlapping_args() {  // expected-warning {{stack frame size of 'bad_nested_ctor_and_call_overlapping_args' (24001 bytes) exceeds limit (16384 bytes)}}
-    HalfCtorAndInt h(HalfFrame{}, inner_half_arg(HalfFrame{}));
+    HalfCtorAndInt h(HalfOverlapArg{}, inner_half_overlap_arg(HalfOverlapArg{}));
     (void)h;
 }
 
 int bad_same_full_expr_two_half_calls() {  // expected-warning {{stack frame size of 'bad_same_full_expr_two_half_calls' (24000 bytes) exceeds limit (16384 bytes)}}
-    return inner_half_arg(HalfFrame{}) + inner_half_arg(HalfFrame{});
+    return inner_half_overlap_arg(HalfOverlapArg{}) + inner_half_overlap_arg(HalfOverlapArg{});
 }
 
 void ok_sequential_half_arg_calls() {
-    (void)inner_half_arg(HalfFrame{});
-    (void)inner_half_arg(HalfFrame{});
+    (void)inner_half_overlap_arg(HalfOverlapArg{});
+    (void)inner_half_overlap_arg(HalfOverlapArg{});
 }
 
 unsigned bad_lambda_byval_const_ptr_capture_cast(unsigned d) {
@@ -2899,6 +2905,120 @@ unsigned ok_postinc_read_depth(unsigned d) {
     const unsigned* p = &d;
     unsigned v = *(p++);
     return v ? 1 + ok_postinc_read_depth(d - 1) : 0;
+}
+
+int bad_aliasing_budget_ref_params(const safecpp::recursion_budget<16>& b,
+                                   safecpp::recursion_budget<16>& other) {
+    other = safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return 1 + bad_aliasing_budget_ref_params(next, next);  // expected-warning {{recursive call to 'bad_aliasing_budget_ref_params' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+int bad_aliasing_budget_ptr_params_step(safecpp::recursion_budget<16> next);
+int bad_aliasing_budget_ptr_params(safecpp::recursion_budget<16>* b,
+                                   safecpp::recursion_budget<16>* other) {
+    *other = safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!b->try_descend(&next)) return 0;
+    return 1 + bad_aliasing_budget_ptr_params_step(next);  // expected-warning {{mutually recursive call to 'bad_aliasing_budget_ptr_params_step' participates in an unbounded cycle with 'bad_aliasing_budget_ptr_params' (uses recursion_budget 'next' not proven via try_descend() on all CFG paths)}}
+}
+int bad_aliasing_budget_ptr_params_step(safecpp::recursion_budget<16> next) {
+    return bad_aliasing_budget_ptr_params(&next, &next);  // expected-warning {{mutually recursive call to 'bad_aliasing_budget_ptr_params' participates in an unbounded cycle with 'bad_aliasing_budget_ptr_params_step' (uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape)}}
+}
+
+int bad_aliasing_budget_const_ptr_mut_ptr_step(safecpp::recursion_budget<16> next);
+int bad_aliasing_budget_const_ptr_mut_ptr(const safecpp::recursion_budget<16>* b,
+                                          safecpp::recursion_budget<16>* other) {
+    *other = safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!b->try_descend(&next)) return 0;
+    return 1 + bad_aliasing_budget_const_ptr_mut_ptr_step(next);  // expected-warning {{mutually recursive call to 'bad_aliasing_budget_const_ptr_mut_ptr_step' participates in an unbounded cycle with 'bad_aliasing_budget_const_ptr_mut_ptr' (uses recursion_budget 'next' not proven via try_descend() on all CFG paths)}}
+}
+int bad_aliasing_budget_const_ptr_mut_ptr_step(safecpp::recursion_budget<16> next) {
+    return bad_aliasing_budget_const_ptr_mut_ptr(&next, &next);  // expected-warning {{mutually recursive call to 'bad_aliasing_budget_const_ptr_mut_ptr' participates in an unbounded cycle with 'bad_aliasing_budget_const_ptr_mut_ptr_step' (uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape)}}
+}
+
+int ok_non_aliasing_const_budget_ptr_params(const safecpp::recursion_budget<16>* b,
+                                            const safecpp::recursion_budget<16>* other) {
+    safecpp::recursion_budget<16> next;
+    if (!b->try_descend(&next)) return 0;
+    return 1 + ok_non_aliasing_const_budget_ptr_params(&next, other);
+}
+
+const unsigned* identity_const_ptr(const unsigned* p) { return p; }
+unsigned bad_call_returned_alias_cast(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    const unsigned* q = identity_const_ptr(p);
+    *const_cast<unsigned*>(q) = 2;
+    return 1 + bad_call_returned_alias_cast(d - 1);  // expected-warning {{recursive call to 'bad_call_returned_alias_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_call_returned_alias_direct(unsigned d) {
+    if (!d) return 0;
+    *const_cast<unsigned*>(identity_const_ptr(&d)) = 2;
+    return 1 + bad_call_returned_alias_direct(d - 1);  // expected-warning {{recursive call to 'bad_call_returned_alias_direct' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_call_returned_alias_chained(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    const unsigned* q = identity_const_ptr(identity_const_ptr(p));
+    *const_cast<unsigned*>(q) = 2;
+    return 1 + bad_call_returned_alias_chained(d - 1);  // expected-warning {{recursive call to 'bad_call_returned_alias_chained' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned ok_call_returned_alias_read_only(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    const unsigned* q = identity_const_ptr(p);
+    return *q ? 1 + ok_call_returned_alias_read_only(d - 1) : 0;
+}
+
+struct PtrBox {
+    const unsigned* p;
+};
+PtrBox wrap_const_ptr(const unsigned* p) { return PtrBox{p}; }
+unsigned bad_call_returned_ptr_box_cast(unsigned d) {
+    if (!d) return 0;
+    PtrBox b = wrap_const_ptr(&d);
+    *const_cast<unsigned*>(b.p) = 2;
+    return 1 + bad_call_returned_ptr_box_cast(d - 1);  // expected-warning {{recursive call to 'bad_call_returned_ptr_box_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+const safecpp::recursion_budget<16>* identity_budget_ptr(const safecpp::recursion_budget<16>* p) {
+    return p;
+}
+int bad_call_returned_budget_alias_cast(const safecpp::recursion_budget<16>* b) {
+    const safecpp::recursion_budget<16>* q = identity_budget_ptr(b);
+    *const_cast<safecpp::recursion_budget<16>*>(q) = safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!b->try_descend(&next)) return 0;
+    return 1 + bad_call_returned_budget_alias_cast(&next);  // expected-warning {{recursive call to 'bad_call_returned_budget_alias_cast' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+void bad_single_trivial_half_prvalue_arg() {
+    (void)inner_half_arg(HalfFrame{});  // expected-warning {{outgoing argument (24000 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+HalfFrame make_half_frame();
+void bad_single_trivial_half_call_arg() {
+    (void)inner_half_arg(make_half_frame());  // expected-warning {{outgoing argument (24000 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+void consume_half_dtor(HalfCtorDtorTemp);
+void ok_single_nontrivial_half_arg() {
+    consume_half_dtor(HalfCtorDtorTemp{});
+}
+
+struct QuarterFrame {
+    char bytes[6000];
+};
+int inner_quarter_arg(QuarterFrame);
+void ok_sequential_quarter_arg_calls() {
+    (void)inner_quarter_arg(QuarterFrame{});
+    (void)inner_quarter_arg(QuarterFrame{});
 }
 
 #if defined(__cpp_exceptions)

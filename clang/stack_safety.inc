@@ -416,6 +416,53 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         return extract_addrof_var(e);
     }
 
+    static const FunctionProtoType* resolve_call_indirect_proto(const Expr* callee_expr) {
+        if (!callee_expr) return nullptr;
+        const Expr* ce = strip_wrappers(callee_expr);
+        if (!ce) return nullptr;
+        if (const auto* pmf = dyn_cast<BinaryOperator>(ce);
+            pmf && (pmf->getOpcode() == BO_PtrMemD || pmf->getOpcode() == BO_PtrMemI)) {
+            if (const auto* mpt = pmf->getRHS()
+                                      ->getType()
+                                      .getCanonicalType()
+                                      ->getAs<MemberPointerType>()) {
+                return mpt->getPointeeType().getCanonicalType()->getAs<FunctionProtoType>();
+            }
+            return nullptr;
+        }
+        QualType ct = ce->getType().getCanonicalType();
+        if (ct->isPointerType() || ct->isReferenceType()) {
+            ct = ct->getPointeeType().getCanonicalType();
+        }
+        return ct->getAs<FunctionProtoType>();
+    }
+
+    static bool record_contains_ptr_or_ref(ASTContext& ctx,
+                                           QualType ty,
+                                           llvm::SmallPtrSetImpl<const CXXRecordDecl*>& visited,
+                                           unsigned depth = 0) {
+        if (ty.isNull() || depth > 8) return false;
+        ty = ctx.getBaseElementType(ty).getCanonicalType().getUnqualifiedType();
+        if (ty->isPointerType() || ty->isReferenceType()) return true;
+        const CXXRecordDecl* rec = ty->getAsCXXRecordDecl();
+        if (!rec || !rec->isCompleteDefinition() || !visited.insert(rec).second) return false;
+        for (const auto& base : rec->bases()) {
+            if (record_contains_ptr_or_ref(ctx, base.getType(), visited, depth + 1)) return true;
+        }
+        for (const FieldDecl* field : rec->fields()) {
+            if (field->isUnnamedBitField()) continue;
+            if (record_contains_ptr_or_ref(ctx, field->getType(), visited, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    static QualType canonical_alias_base_type(QualType ty) {
+        if (ty.isNull()) return {};
+        ty = ty.getCanonicalType();
+        if (!ty->isPointerType() && !ty->isReferenceType()) return {};
+        return ty->getPointeeType().getCanonicalType().getUnqualifiedType();
+    }
+
     static void collect_lvalue_targets(const Expr* expr,
                                        llvm::SmallVectorImpl<const VarDecl*>& out,
                                        unsigned depth = 0) {
@@ -481,6 +528,46 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                  (callee->isInStdNamespace() &&
                   callee->getIdentifier()->getName() == "addressof"))) {
                 collect_lvalue_targets(call->getArg(0), out, depth + 1);
+                return;
+            }
+            if (!call->getType().isNull() &&
+                (call->getType()->isPointerType() || call->getType()->isReferenceType())) {
+                if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                    collect_lvalue_targets(mcall->getImplicitObjectArgument(), out, depth + 1);
+                }
+                const FunctionProtoType* indirect_proto =
+                    callee ? nullptr : resolve_call_indirect_proto(call->getCallee());
+                for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                    const Expr* arg = call->getArg(i);
+                    if (!arg) continue;
+                    QualType param_ty;
+                    if (callee) {
+                        unsigned pidx = i;
+                        if (isa<CXXOperatorCallExpr>(call) && isa<CXXMethodDecl>(callee) &&
+                            !cast<CXXMethodDecl>(callee)->isStatic()) {
+                            if (i == 0) {
+                                collect_lvalue_targets(arg, out, depth + 1);
+                                continue;
+                            }
+                            pidx = i - 1;
+                        }
+                        if (pidx < callee->getNumParams()) {
+                            param_ty = callee->getParamDecl(pidx)->getType();
+                        }
+                    } else if (indirect_proto && i < indirect_proto->getNumParams()) {
+                        param_ty = indirect_proto->getParamType(i);
+                    }
+                    const bool arg_is_ptr_or_ref =
+                        !arg->getType().isNull() &&
+                        (arg->getType()->isPointerType() || arg->getType()->isReferenceType());
+                    const bool param_is_ptr_or_ref =
+                        !param_ty.isNull() &&
+                        (param_ty->isPointerType() || param_ty->isReferenceType());
+                    if (arg_is_ptr_or_ref || param_is_ptr_or_ref ||
+                        (!callee && !indirect_proto && arg->isGLValue())) {
+                        collect_lvalue_targets(arg, out, depth + 1);
+                    }
+                }
                 return;
             }
         }
@@ -740,6 +827,44 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         invalidate_reverse_dependents(state, roots, /*skip_roots=*/true);
     }
 
+    static void invalidate_aliasing_params(
+        FlowState& state,
+        const llvm::SmallPtrSetImpl<const VarDecl*>& mutated_ptrs) {
+        llvm::SmallVector<QualType, 4> mutated_pointees;
+        for (const VarDecl* mv : mutated_ptrs) {
+            if (!mv) continue;
+            const QualType pt = canonical_alias_base_type(mv->getType());
+            if (!pt.isNull()) mutated_pointees.push_back(pt);
+        }
+        if (mutated_pointees.empty()) return;
+        llvm::SmallVector<const VarDecl*, 8> to_invalidate;
+        for (const auto& [v, bf] : state.budgets) {
+            (void)bf;
+            const auto* p = dyn_cast<ParmVarDecl>(v);
+            if (!p) continue;
+            const QualType pt = canonical_alias_base_type(p->getType());
+            if (pt.isNull()) continue;
+            for (const QualType mpt : mutated_pointees) {
+                if (mpt == pt) {
+                    to_invalidate.push_back(p);
+                    break;
+                }
+            }
+        }
+        for (const VarDecl* p : to_invalidate) {
+            invalidate_reverse_dependents(state, p);
+            clear_var_value_facts(state, p, /*mark_escaped=*/true,
+                                  /*erase_const_aliases=*/false);
+        }
+    }
+
+    static void invalidate_aliasing_params(FlowState& state, const VarDecl* mutated_var) {
+        if (!mutated_var || canonical_alias_base_type(mutated_var->getType()).isNull()) return;
+        llvm::SmallPtrSet<const VarDecl*, 4> mutated;
+        mutated.insert(mutated_var);
+        invalidate_aliasing_params(state, mutated);
+    }
+
     static void escape_var(FlowState& state, const VarDecl* target) {
         if (!target) return;
         // Phase 1: transitively follow forward alias edges to find every
@@ -764,6 +889,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             clear_var_value_facts(state, cur, /*mark_escaped=*/true,
                                   /*erase_const_aliases=*/true);
         }
+        invalidate_aliasing_params(state, mutated);
     }
 
     static bool is_nonconst_ref_type(QualType type) {
@@ -1823,6 +1949,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     invalidate_var_facts(state, lhs_var);
                     invalidate_reverse_dependents(state, lhs_var);
                     state.budgets.erase(lhs_var);
+                    invalidate_aliasing_params(state, lhs_var);
                     if (state.escaped_vars.count(lhs_var) != 0) return true;
                     if (is_budget_factory_call(budget_rhs)) {
                         BudgetFact bf;
@@ -1901,34 +2028,57 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     indirect_proto = ct->getAs<FunctionProtoType>();
                 }
             }
+            bool ret_record_has_ptr = false;
+            if (!call->getType().isNull() &&
+                (call->getType()->isRecordType() || call->getType()->isArrayType())) {
+                llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited_ret;
+                ret_record_has_ptr =
+                    record_contains_ptr_or_ref(ctx, call->getType(), visited_ret);
+            }
+            if (ret_record_has_ptr) {
+                if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                    escape_lvalue_targets(mcall->getImplicitObjectArgument());
+                }
+            }
             for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                 const Expr* a = call->getArg(i);
                 if (const auto* target = extract_addrof_var(a)) {
                     QualType pt = a->getType().getCanonicalType();
-                    if (pt->isPointerType() && !pt->getPointeeType().isConstQualified()) {
+                    if (pt->isPointerType() &&
+                        (ret_record_has_ptr || !pt->getPointeeType().isConstQualified())) {
                         escape_var(state, target);
                     }
                 } else if (QualType pt = a->getType().getCanonicalType();
-                           pt->isPointerType() && !pt->getPointeeType().isConstQualified()) {
+                           pt->isPointerType() &&
+                           (ret_record_has_ptr || !pt->getPointeeType().isConstQualified())) {
                     escape_lvalue_targets(a);
                 } else if (callee) {
                     unsigned pidx = i;
                     if (isa<CXXOperatorCallExpr>(call) && isa<CXXMethodDecl>(callee) &&
                         !cast<CXXMethodDecl>(callee)->isStatic()) {
-                        if (i == 0) continue;
+                        if (i == 0) {
+                            if (ret_record_has_ptr) escape_lvalue_targets(a);
+                            continue;
+                        }
                         pidx = i - 1;
                     }
                     if (pidx < callee->getNumParams()) {
-                        if (is_nonconst_ref_type(callee->getParamDecl(pidx)->getType())) {
+                        const QualType param_ty = callee->getParamDecl(pidx)->getType();
+                        if (is_nonconst_ref_type(param_ty) ||
+                            (ret_record_has_ptr && param_ty->isReferenceType())) {
                             escape_lvalue_targets(a);
                         }
                     }
                 } else if (indirect_proto) {
-                    if (i < indirect_proto->getNumParams() &&
-                        is_nonconst_ref_type(indirect_proto->getParamType(i))) {
-                        escape_lvalue_targets(a);
+                    if (i < indirect_proto->getNumParams()) {
+                        const QualType param_ty = indirect_proto->getParamType(i);
+                        if (is_nonconst_ref_type(param_ty) ||
+                            (ret_record_has_ptr && param_ty->isReferenceType())) {
+                            escape_lvalue_targets(a);
+                        }
                     }
-                } else if (a->isLValue() && !a->getType().isConstQualified()) {
+                } else if (a->isLValue() &&
+                           (ret_record_has_ptr || !a->getType().isConstQualified())) {
                     escape_lvalue_targets(a);
                 }
             }
@@ -3017,8 +3167,25 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (!obj_ty->isRecordType() && !obj_ty->isArrayType() && bytes <= kBaseStackAlign) {
                 return;
             }
-            outgoing_args.emplace_back(effective_range(arg, fallback), bytes);
-            call_bytes = saturating_add_u64(call_bytes, bytes);
+            // On System V / Itanium ABIs, a large record that canPassInRegisters()
+            // (trivial copy/move/dtor) is passed in caller stack memory, so a
+            // non-local source (prvalue, call result, global, reference) also
+            // needs its own source/temp slot in addition to the outgoing ABI copy.
+            uint64_t total_arg_bytes = bytes;
+            if (bytes > kBaseStackAlign) {
+                const VarDecl* arg_var = extract_local_var(strip_budget_wrappers(arg));
+                const bool already_local_value =
+                    arg_var && arg_var->hasLocalStorage() && !arg_var->getType().isNull() &&
+                    !arg_var->getType()->isReferenceType();
+                if (!already_local_value) {
+                    if (const RecordDecl* rec = obj_ty->getAsRecordDecl();
+                        rec && rec->isCompleteDefinition() && rec->canPassInRegisters()) {
+                        total_arg_bytes = saturating_add_u64(bytes, bytes);
+                    }
+                }
+            }
+            outgoing_args.emplace_back(effective_range(arg, fallback), total_arg_bytes);
+            call_bytes = saturating_add_u64(call_bytes, total_arg_bytes);
         }
 
         void record_var(const VarDecl* var, bool is_param) {

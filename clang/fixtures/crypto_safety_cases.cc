@@ -1670,4 +1670,99 @@ u8 good_indirect_ptr_untainted_assign(const u8* table) {
     return *p;
 }
 
+// Codex round 12 (PRRT_kwDOWaTJHM7JaqD8): propagate scalar/field taint written by ref-capturing lambdas.
+void bad_rule_c_lambda_taints_ref_scalar(u8 secret SAFECPP_SENSITIVE) {
+    u8 value = 0;
+    auto set = [&] { value = secret; };
+    set();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (value) use_public(1);
+}
+
+void bad_rule_c_lambda_taints_ref_struct_field(u8 secret SAFECPP_SENSITIVE) {
+    struct Box {
+        u8 v;
+    };
+    Box b{0};
+    auto set = [&] { b.v = secret; };
+    set();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (b.v) use_public(1);
+}
+
+struct ThisTaintBox {
+    u8 v = 0;
+    void bad_lambda_taints_this_field(u8 secret SAFECPP_SENSITIVE) {
+        [this, secret] { this->v = secret; }();
+        // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+        if (this->v) use_public(1);
+    }
+#if __cplusplus >= 201703L
+    void good_star_this_copy_does_not_taint_outer(u8 secret SAFECPP_SENSITIVE) {
+        [*this, secret]() mutable { this->v = secret; }();
+        if (this->v) use_public(1);
+    }
+#endif
+};
+
+void bad_rule_c_nested_lambda_taints_ref_scalar(u8 secret SAFECPP_SENSITIVE) {
+    u8 value = 0;
+    auto outer = [&] {
+        auto inner = [&] { value = secret; };
+        inner();
+    };
+    outer();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (value) use_public(1);
+}
+
+void good_rule_c_lambda_writes_public_scalar() {
+    u8 value = 0;
+    auto set = [&] { value = 1; };
+    set();
+    if (value) use_public(1);
+}
+
+// Codex round 12 (PRRT_kwDOWaTJHM7JaqD9): resolve pointer-offset taint through indirect pointer reads.
+u8 bad_rule_c_double_ptr_deref_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = table + secret;
+    const u8** pp = &p;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return **pp;
+}
+
+u8 bad_rule_c_double_ptr_copy_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = table + secret;
+    const u8** pp = &p;
+    const u8* q = *pp;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *q;
+}
+
+u8 bad_rule_c_double_ptr_subscript_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = table + secret;
+    const u8** pp = &p;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return pp[0][0];
+}
+
+u8 bad_rule_c_arrow_ptr_field_read_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    MultiPtrHolder h{table + secret, table};
+    MultiPtrHolder* hp = &h;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *(hp->p);
+}
+
+u8 good_rule_c_arrow_ptr_field_untainted_sibling(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    MultiPtrHolder h{table + secret, table};
+    MultiPtrHolder* hp = &h;
+    return *(hp->clean);
+}
+
+u8 good_rule_c_double_ptr_untainted(const u8* table) {
+    const u8* p = table;
+    const u8** pp = &p;
+    return **pp;
+}
+
 }  // namespace crypto_cases

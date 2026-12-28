@@ -5359,14 +5359,11 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (method && !method->isStatic() && method->getParent() &&
                 !method->getParent()->isLambda()) {
                 receiver_sensitive = expr_is_sensitive(oce->getArg(0), state);
-                if (!is_comparison_op_call(oce)) {
-                    propagate_receiver_pointee_effects(oce->getArg(0), call, callee, 1, state);
-                }
+                propagate_receiver_pointee_effects(oce->getArg(0), call, callee, 1, state);
                 const QualType oce_recv_ty = oce->getArg(0)->getType().getNonReferenceType();
                 const bool oce_may_mutate =
                     !method->isConst() ||
-                    (!is_comparison_op_call(oce) &&
-                     record_has_mutable_field(oce_recv_ty->getAsCXXRecordDecl()));
+                    record_has_mutable_field(oce_recv_ty->getAsCXXRecordDecl());
                 if (oce_may_mutate) {
                     llvm::SmallVector<WriteTarget, 4> targets;
                     collect_write_targets(oce->getArg(0), state, targets);
@@ -5407,8 +5404,87 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 collect_write_targets(byte_op.dst, state, dst_targets);
             if (byte_op.src && expr_is_sensitive(byte_op.src, state))
                 taint_write_targets(dst_targets, state);
+            llvm::SmallVector<WriteTarget, 4> src_targets;
+            bool copy_src_meta = false;
+            if (byte_op.is_raw_copy && byte_op.src && !dst_targets.empty()) {
+                std::set<WriteTarget> src_ptr_targets;
+                const bool src_ptr_ok =
+                    collect_pointer_expr_targets(byte_op.src, state, src_ptr_targets);
+                for (const WriteTarget& wt : src_ptr_targets) src_targets.push_back(wt);
+                if (!src_ptr_ok || src_targets.empty())
+                    collect_write_targets(byte_op.src, state, src_targets);
+                auto has_copyable_meta = [&](const FieldPath& fp) {
+                    if (!fp.first && fp.second.empty()) return false;
+                    if (fp.second.empty() && state.tainted_offset_vars.count(fp.first))
+                        return true;
+                    auto has_prefix = [&](const auto& c) {
+                        for (auto it = c.lower_bound({fp.first, {}});
+                             it != c.end() && it->first == fp.first; ++it) {
+                            if (CryptoState::is_prefix(fp.second, it->second)) return true;
+                        }
+                        return false;
+                    };
+                    auto has_map_prefix = [&](const auto& m) {
+                        for (auto it = m.lower_bound({fp.first, {}});
+                             it != m.end() && it->first.first == fp.first; ++it) {
+                            if (CryptoState::is_prefix(fp.second, it->first.second)) return true;
+                        }
+                        return false;
+                    };
+                    return has_map_prefix(state.ptr_targets) || has_prefix(state.ptr_unknown) ||
+                           has_map_prefix(state.ref_field_targets) ||
+                           has_prefix(state.ref_field_unknown) ||
+                           has_prefix(state.tainted_offset_fields);
+                };
+                for (const WriteTarget& st : src_targets) {
+                    const FieldPath src_fp = st.is_field ? st.field : FieldPath{st.var, {}};
+                    if (has_copyable_meta(src_fp)) {
+                        copy_src_meta = true;
+                        break;
+                    }
+                }
+            }
+            const CryptoState src_state = copy_src_meta ? state : CryptoState{};
             dirty_write_targets(dst_targets, state);
             weaken_ptr_targets_for_write_targets(dst_targets, state);
+            if (copy_src_meta) {
+                for (const WriteTarget& dt : dst_targets) {
+                    const FieldPath dst_fp = dt.is_field ? dt.field : FieldPath{dt.var, {}};
+                    if (!dst_fp.first && dst_fp.second.empty()) continue;
+                    for (const WriteTarget& st : src_targets) {
+                        const FieldPath src_fp = st.is_field ? st.field : FieldPath{st.var, {}};
+                        if (!src_fp.first && src_fp.second.empty()) continue;
+                        copy_ptr_targets_subtree(src_fp, dst_fp, src_state, state,
+                                                 /*weaken=*/true);
+                        for (auto it = src_state.ptr_targets.lower_bound({src_fp.first, {}});
+                             it != src_state.ptr_targets.end() && it->first.first == src_fp.first;
+                             ++it) {
+                            if (!CryptoState::is_prefix(src_fp.second, it->first.second)) continue;
+                            std::vector<const FieldDecl*> mapped = dst_fp.second;
+                            mapped.insert(mapped.end(),
+                                          it->first.second.begin() + src_fp.second.size(),
+                                          it->first.second.end());
+                            record_enclosing_ptr_targets({dst_fp.first, std::move(mapped)},
+                                                         it->second);
+                        }
+                        if (src_fp.second.empty() &&
+                            src_state.tainted_offset_vars.count(src_fp.first)) {
+                            add_tainted_offset_path(dst_fp, state);
+                        }
+                        for (auto it =
+                                 src_state.tainted_offset_fields.lower_bound({src_fp.first, {}});
+                             it != src_state.tainted_offset_fields.end() &&
+                             it->first == src_fp.first;
+                             ++it) {
+                            if (!CryptoState::is_prefix(src_fp.second, it->second)) continue;
+                            std::vector<const FieldDecl*> mapped = dst_fp.second;
+                            mapped.insert(mapped.end(), it->second.begin() + src_fp.second.size(),
+                                          it->second.end());
+                            add_tainted_offset_path({dst_fp.first, std::move(mapped)}, state);
+                        }
+                    }
+                }
+            }
             return;
         }
 
@@ -5469,17 +5545,14 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!is_meta_mcall) {
             taint_mutable_out_params(callee, proto, call_args, arg_offset, state,
                                      receiver_sensitive);
-            if (!(isa<CXXOperatorCallExpr>(call) &&
-                  is_comparison_op_call(cast<CXXOperatorCallExpr>(call)))) {
-                bool receiver_offset = false;
-                if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call))
-                    receiver_offset =
-                        expr_has_tainted_offset_subtree(mcall->getImplicitObjectArgument(), state);
-                else if (arg_offset == 1)
-                    receiver_offset = expr_has_tainted_offset_subtree(call->getArg(0), state);
-                propagate_record_arg_pointee_effects(callee, call_args, arg_offset,
-                                                     receiver_sensitive, receiver_offset, state);
-            }
+            bool receiver_offset = false;
+            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call))
+                receiver_offset =
+                    expr_has_tainted_offset_subtree(mcall->getImplicitObjectArgument(), state);
+            else if (arg_offset == 1)
+                receiver_offset = expr_has_tainted_offset_subtree(call->getArg(0), state);
+            propagate_record_arg_pointee_effects(callee, call_args, arg_offset,
+                                                 receiver_sensitive, receiver_offset, state);
         }
     }
 

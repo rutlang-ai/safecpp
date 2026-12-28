@@ -15,6 +15,7 @@ int strncasecmp(const char*, const char*, unsigned long);
 void* memset(void*, int, unsigned long);
 void bzero(void*, unsigned long);
 void* memcpy(void*, const void*, unsigned long);
+void* memmove(void*, const void*, unsigned long);
 void explicit_bzero(void*, unsigned long);
 void OPENSSL_cleanse(void*, unsigned long);
 void sodium_memzero(void*, unsigned long);
@@ -5087,6 +5088,112 @@ void bad_rule_d_dtor_const_mut_ptr_ptr() {
 void good_rule_d_dtor_const_const_ptr_ptr() {
     KeyReadOnlyViaConstConstPtrPtr k{};
     fill_bytes(k.bytes, sizeof(k.bytes));
+}
+
+// Round 44 Finding 1: preserve possible pointee aliases & offset taint across raw copies.
+void bad_rule_d_memcpy_ptr_alias_after_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    u8* p = nullptr;
+    u8* q = key;
+    memcpy(&p, &q, sizeof(p));
+    safecpp::secure_zero(key, sizeof(key));
+    fill_bytes(p, sizeof(key));
+}
+
+void bad_rule_d_memmove_holder_alias_after_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    MutPtrHolder dst{};
+    MutPtrHolder src{key};
+    memmove(&dst, &src, sizeof(dst));
+    safecpp::secure_zero(key, sizeof(key));
+    fill_bytes(dst.p, sizeof(key));
+}
+
+void bad_rule_d_memcpy_ptr_alias_uncertain_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    u8* p = nullptr;
+    u8* q = key;
+    memcpy(&p, &q, sizeof(p));
+    fill_bytes(p, sizeof(key));
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+u8 bad_rule_c_memcpy_ptr_offset_taint(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = table;
+    const u8* q = table + secret;
+    memcpy(&p, &q, sizeof(p));
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
+void good_rule_d_memcpy_ptr_alias_then_direct_wipe() {
+    SAFECPP_SENSITIVE u8 key[16]{};
+    u8* p = nullptr;
+    u8* q = key;
+    memcpy(&p, &q, sizeof(p));
+    fill_bytes(p, sizeof(key));
+    safecpp::secure_zero(key, sizeof(key));
+}
+
+// Round 44 Finding 2: propagate receiver and record-argument writes from comparison operators.
+struct CmpWriterMember {
+    u8* p;
+    SAFECPP_CONSTANT_TIME bool operator==(int) const {
+        p[0] = 1;
+        return true;
+    }
+    SAFECPP_CONSTANT_TIME bool operator==(u8 x) const {
+        p[0] = x;
+        return true;
+    }
+};
+
+struct CmpWriterFree {
+    u8* p;
+};
+
+SAFECPP_CONSTANT_TIME inline bool operator==(const CmpWriterFree& w, int) {
+    w.p[0] = 1;
+    return true;
+}
+
+struct CmpReadOnly {
+    const u8* p;
+    SAFECPP_CONSTANT_TIME bool operator==(int) const;
+};
+
+SAFECPP_CONSTANT_TIME bool operator==(const CmpReadOnly& r, u8);
+
+void bad_rule_d_cmp_op_member_writer() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    CmpWriterMember w{key};
+    (void)(w == 1);
+}
+
+void bad_rule_d_cmp_op_free_writer() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    CmpWriterFree w{key};
+    (void)(w == 1);
+}
+
+void bad_rule_c_cmp_op_out_taint(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    CmpWriterMember w{&out};
+    if (w == secret) use_public(1);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(2);
+}
+
+void good_rule_d_cmp_op_readonly() {
+    SAFECPP_SENSITIVE u8 key[16]{};
+    CmpReadOnly r{key};
+    safecpp::secure_zero(key, sizeof(key));
+    (void)(r == 1);
 }
 
 }  // namespace crypto_cases

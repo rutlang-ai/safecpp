@@ -1578,4 +1578,96 @@ void bad_rule_d_partial_or_invalid_wrappers(const u8* src, size_t len) {
     fill_bytes(reinterpret_cast<u8*>(&w4), 1);
 }
 
+// Codex round 11 (PRRT_kwDOWaTJHM7Jakpj): invalidate ptr aliases mutated by ref-capturing lambdas.
+void bad_rule_d_lambda_redirects_ptr(u8* other) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = key;
+    auto redirect = [&] { p = other; };
+    redirect();
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+void bad_rule_d_lambda_redirects_holder_ptr(u8* other) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    MutPtrHolder h{key};
+    auto redirect = [&] { h.p = other; };
+    redirect();
+    safecpp::secure_zero(h.p, sizeof(key));
+}
+
+void bad_rule_d_lambda_redirects_ptr_out_param(u8* other) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = key;
+    auto redirect = [&] { redirect_ptr(p, other); };
+    redirect();
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+u8 bad_rule_c_lambda_taints_ptr_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = table;
+    auto shift = [&] { p = table + secret; };
+    shift();
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
+void good_rule_d_lambda_readonly_ptr_capture() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = key;
+    auto peek = [&] { return p[0]; };
+    (void)peek();
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+// Codex round 11 (PRRT_kwDOWaTJHM7Jakpm): preserve pointer-offset taint through indirect assigns.
+u8 bad_indirect_ptr_offset_assign(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = table;
+    const u8** pp = &p;
+    *pp = table + secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
+u8 bad_indirect_ptr_offset_compound(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = table;
+    const u8** pp = &p;
+    *pp += secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
+struct MultiPtrHolder {
+    const u8* p;
+    const u8* clean;
+};
+
+u8 bad_arrow_field_indirect_tainted_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    MultiPtrHolder h{table, table};
+    MultiPtrHolder* hp = &h;
+    hp->p = table + secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *h.p;
+}
+
+u8 good_arrow_field_untainted_sibling(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    MultiPtrHolder h{table, table};
+    MultiPtrHolder* hp = &h;
+    hp->p = table + secret;
+    return *h.clean;
+}
+
+u8 good_indirect_ptr_untainted_assign(const u8* table) {
+    const u8* p = table;
+    const u8** pp = &p;
+    *pp = table;
+    return *p;
+}
+
 }  // namespace crypto_cases

@@ -1931,8 +1931,23 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             return t && f;
         }
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
-            if (bin->getOpcode() == BO_Comma)
+            if (bin->getOpcode() == BO_Comma || bin->getOpcode() == BO_Assign)
                 return collect_pointer_expr_targets(bin->getRHS(), state, out, depth + 1);
+            if (bin->getOpcode() == BO_AddAssign || bin->getOpcode() == BO_SubAssign) {
+                const Expr* lhs = bin->getLHS();
+                if (!lhs->getType()->isPointerType()) return false;
+                const bool zero_off = is_const_zero_offset(bin->getRHS(), context);
+                std::set<WriteTarget> base_out;
+                const bool ok = collect_pointer_expr_targets(lhs, state, base_out, depth + 1);
+                for (WriteTarget wt : base_out) {
+                    if (!zero_off) {
+                        wt.is_weak = true;
+                        wt.via_indirection = true;
+                    }
+                    out.insert(std::move(wt));
+                }
+                return zero_off && ok && !base_out.empty();
+            }
             if (bin->getOpcode() == BO_Add || bin->getOpcode() == BO_Sub) {
                 const Expr* ptr = bin->getLHS()->getType()->isPointerType()
                                       ? bin->getLHS()
@@ -2029,34 +2044,45 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             return false;
         }
-        if (const auto* uop = dyn_cast<UnaryOperator>(expr);
-            uop && uop->getOpcode() == UO_Deref && depth <= 8) {
-            std::set<WriteTarget> ptr_keys;
-            const bool base_ok =
-                collect_pointer_expr_targets(uop->getSubExpr(), state, ptr_keys, depth + 1);
-            bool all_ok = base_ok && !ptr_keys.empty();
-            const bool multi = ptr_keys.size() > 1;
-            for (const WriteTarget& k : ptr_keys) {
-                const FieldPath fp = k.is_field ? k.field : FieldPath{k.var, {}};
-                if (!fp.first && fp.second.empty()) {
-                    all_ok = false;
-                    continue;
+        if (const auto* uop = dyn_cast<UnaryOperator>(expr)) {
+            if (uop->isIncrementDecrementOp() && uop->getType()->isPointerType()) {
+                std::set<WriteTarget> base_out;
+                collect_pointer_expr_targets(uop->getSubExpr(), state, base_out, depth + 1);
+                for (WriteTarget wt : base_out) {
+                    wt.is_weak = true;
+                    wt.via_indirection = true;
+                    out.insert(std::move(wt));
                 }
-                if (auto it = state.ptr_targets.find(fp);
-                    it != state.ptr_targets.end() && !it->second.empty()) {
-                    for (WriteTarget wt : it->second) {
-                        if (multi || k.is_weak || k.via_indirection) {
-                            wt.is_weak = true;
-                            wt.via_indirection = true;
-                        }
-                        out.insert(std::move(wt));
-                    }
-                    if (state.ptr_unknown.count(fp) != 0) all_ok = false;
-                } else {
-                    all_ok = false;
-                }
+                return false;
             }
-            return all_ok && !out.empty();
+            if (uop->getOpcode() == UO_Deref && depth <= 8) {
+                std::set<WriteTarget> ptr_keys;
+                const bool base_ok =
+                    collect_pointer_expr_targets(uop->getSubExpr(), state, ptr_keys, depth + 1);
+                bool all_ok = base_ok && !ptr_keys.empty();
+                const bool multi = ptr_keys.size() > 1;
+                for (const WriteTarget& k : ptr_keys) {
+                    const FieldPath fp = k.is_field ? k.field : FieldPath{k.var, {}};
+                    if (!fp.first && fp.second.empty()) {
+                        all_ok = false;
+                        continue;
+                    }
+                    if (auto it = state.ptr_targets.find(fp);
+                        it != state.ptr_targets.end() && !it->second.empty()) {
+                        for (WriteTarget wt : it->second) {
+                            if (multi || k.is_weak || k.via_indirection) {
+                                wt.is_weak = true;
+                                wt.via_indirection = true;
+                            }
+                            out.insert(std::move(wt));
+                        }
+                        if (state.ptr_unknown.count(fp) != 0) all_ok = false;
+                    } else {
+                        all_ok = false;
+                    }
+                }
+                return all_ok && !out.empty();
+            }
         }
         if (const auto* sub = dyn_cast<ArraySubscriptExpr>(expr);
             sub && sub->getType()->isArrayType() &&

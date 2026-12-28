@@ -4822,4 +4822,67 @@ void good_rule_d_lambda_const_capture_return_dst() {
     *get_dst() = 1;
 }
 
+// Codex round 42 (PRRT_kwDOWaTJHM7JesCn): preserve pointees through pointer inc/dec & assign exprs.
+void bad_rule_d_ptr_inc_dec_and_assign_writes() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[16]{};
+    u8* p1 = k1;
+    fill_bytes(p1++, sizeof(k1));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[16]{};
+    u8* p2 = k2;
+    fill_bytes(++p2, sizeof(k2));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    SAFECPP_SENSITIVE u8 k3[16]{};
+    u8* p3 = k3;
+    fill_bytes(p3 += 1, sizeof(k3));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    SAFECPP_SENSITIVE u8 k4[16]{};
+    u8* p4 = nullptr;
+    fill_bytes(p4 = k4, sizeof(k4));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k5')}}
+    SAFECPP_SENSITIVE u8 k5[16]{};
+    u8* p5 = k5;
+    fill_bytes(k5, sizeof(k5));
+    // Uncertain incremented pointer must not prove full erasure.
+    safecpp::secure_zero(++p5, sizeof(k5) - 1);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k6')}}
+    SAFECPP_SENSITIVE u8 k6[16]{};
+    u8* p6 = k6;
+    fill_bytes(k6, sizeof(k6));
+    safecpp::secure_zero(p6++, sizeof(k6));
+}
+
+void bad_rule_c_ptr_inc_and_compound_write(u8 secret SAFECPP_SENSITIVE) {
+    u8 out1 = 0;
+    u8* p1 = &out1;
+    *p1++ = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out1) use_public(1);
+
+    u8 out2 = 0;
+    u8* p2 = &out2;
+    *(p2 += 1) = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out2) use_public(1);
+
+    u8 out3 = 0;
+    u8* p3 = &out3;
+    out3 = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (*p3++) use_public(1);
+}
+
+void good_rule_d_ptr_inc_write_wiped() {
+    SAFECPP_SENSITIVE u8 key[16]{};
+    u8* p = key;
+    fill_bytes(p++, sizeof(key));
+    safecpp::secure_zero(key, sizeof(key));
+}
+
 }  // namespace crypto_cases

@@ -972,6 +972,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     invalidate_mutating_args(call, callee, 1, st);
                     return;
                 }
+                if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
+                    method && !method->isStatic() && op_call->getNumArgs() >= 1 &&
+                    (!method->isConst() || record_has_mutable_field(method->getParent()))) {
+                    invalidate_expr(op_call->getArg(0), st);
+                    invalidate_mutating_args(call, callee, 1, st);
+                    return;
+                }
             }
 
             if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
@@ -1663,6 +1670,35 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
                 if (const Expr* ref_target = local_ref_target_expr(var, depth + 1))
                     return collect_pointer_expr_targets(ref_target, state, out, depth + 1);
+                if (var->getType()->isReferenceType() && var->hasLocalStorage()) {
+                    if (auto rit = state.ref_targets.find(var); rit != state.ref_targets.end()) {
+                        const bool ref_uncertain = state.ref_unknown.count(var) != 0;
+                        bool all_ok = !ref_uncertain && !rit->second.empty();
+                        const bool multi = rit->second.size() > 1;
+                        for (const WriteTarget& k : rit->second) {
+                            const FieldPath fp = k.is_field ? k.field : FieldPath{k.var, {}};
+                            if (!fp.first && fp.second.empty()) {
+                                all_ok = false;
+                                continue;
+                            }
+                            if (auto pit = state.ptr_targets.find(fp);
+                                pit != state.ptr_targets.end() && !pit->second.empty()) {
+                                for (WriteTarget wt : pit->second) {
+                                    if (multi || ref_uncertain || k.is_weak || k.via_indirection) {
+                                        wt.is_weak = true;
+                                        wt.via_indirection = true;
+                                    }
+                                    out.insert(std::move(wt));
+                                }
+                                if (state.ptr_unknown.count(fp) != 0) all_ok = false;
+                            } else {
+                                all_ok = false;
+                            }
+                        }
+                        return all_ok && !out.empty();
+                    }
+                    if (state.ref_unknown.count(var) != 0) return false;
+                }
                 const auto* canonical = canonical_local_var(var);
                 if (canonical) {
                     if (canonical->getType()->isArrayType()) {
@@ -3190,6 +3226,15 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 if (pt.getNonReferenceType()->isPointerType()) invalidate_ptr_target(arg, st);
             } else if (is_const_ref_to_mut_ptr(pt)) {
                 invalidate_ptr_target(arg, st);
+            } else if (pt->isReferenceType() && pt.getNonReferenceType()->isRecordType() &&
+                       record_has_mutable_field(
+                           pt.getNonReferenceType()->getAsCXXRecordDecl())) {
+                invalidate_target(arg, st);
+            } else if (pt->isPointerType() && !pt->isFunctionPointerType() &&
+                       pt->getPointeeType().getNonReferenceType()->isRecordType() &&
+                       record_has_mutable_field(
+                           pt->getPointeeType().getNonReferenceType()->getAsCXXRecordDecl())) {
+                invalidate_ptr_target(arg, st);
             }
         };
 
@@ -3237,13 +3282,22 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
                 self(mcall->getImplicitObjectArgument(), st, depth + 1, self);
                 if (const auto* method = dyn_cast<CXXMethodDecl>(callee);
-                    method && !method->isStatic() && !method->isConst()) {
+                    method && !method->isStatic()) {
+                    // Don't trust `isConst()` on a non-wipe member call: it can mutate
+                    // `mutable` fields, write through pointer fields, or const_cast.
                     invalidate_target(mcall->getImplicitObjectArgument(), st);
                 }
             } else if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(call);
-                       op_call && is_mutating_overloaded_op(op_call->getOperator()) &&
-                       op_call->getNumArgs() >= 1) {
-                invalidate_target(op_call->getArg(0), st);
+                       op_call && op_call->getNumArgs() >= 1) {
+                if (const auto* method = dyn_cast<CXXMethodDecl>(callee);
+                    method && !method->isStatic()) {
+                    if (is_mutating_overloaded_op(op_call->getOperator()) || !method->isConst() ||
+                        record_has_mutable_field(method->getParent())) {
+                        invalidate_target(op_call->getArg(0), st);
+                    }
+                } else if (is_mutating_overloaded_op(op_call->getOperator())) {
+                    invalidate_target(op_call->getArg(0), st);
+                }
             }
             const unsigned num_params = callee->getNumParams();
             const unsigned arg_offset =

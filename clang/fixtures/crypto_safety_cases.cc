@@ -3686,4 +3686,136 @@ void bad_rule_c_pmf_receiver_flush(u8 secret SAFECPP_SENSITIVE) {
     if (out) use_public(1);
 }
 
+// Codex round 33 (PRRT_kwDOWaTJHM7Jc-5E): resolve pointer-reference snapshots when collecting pointees.
+void bad_rule_d_ptr_ref_snapshot_indirect_fill() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[32]{};
+    u8* p1 = k1;
+    u8** pp1 = &p1;
+    u8*& r1 = *pp1;
+    fill_bytes(r1, sizeof(k1));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[32]{};
+    u8* p2 = k2;
+    u8** pp2 = &p2;
+    u8* const& r2 = *pp2;
+    fill_bytes(r2, sizeof(k2));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    SAFECPP_SENSITIVE u8 k3[32]{};
+    u8* p3 = k3;
+    u8** pp3 = &p3;
+    u8*& r3a = *pp3;
+    u8*& r3b = r3a;
+    fill_bytes(r3b, sizeof(k3));
+}
+
+void bad_rule_d_ptr_ref_snapshot_ambiguous_no_false_wipe(bool cond, u8* other) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p1 = key;
+    u8* p2 = other;
+    u8** pp = cond ? &p1 : &p2;
+    u8*& r = *pp;
+    safecpp::secure_zero(r, sizeof(key));
+}
+
+void good_rule_d_ptr_ref_snapshot_wiped() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8* p = key;
+    u8** pp = &p;
+    u8*& r = *pp;
+    fill_bytes(r, sizeof(key));
+    safecpp::secure_zero(key, sizeof(key));
+}
+
+// Codex round 33 (PRRT_kwDOWaTJHM7Jc-5I): invalidate lambda MUST-wipe proofs on const receiver mutations.
+struct SAFECPP_SENSITIVE MutStorageOpKey {
+    mutable u8 bytes[32]{};
+    void restore() const { bytes[0] = 1; }
+    int operator+() const {
+        bytes[0] = 1;
+        return 0;
+    }
+};
+
+void bad_rule_d_lambda_wipe_then_const_restore(u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    MutStorageKey k1{};
+    fill_bytes(k1.bytes, sizeof(k1.bytes));
+    auto w1 = [&] {
+        safecpp::secure_zero_object(k1);
+        k1.fill(secret);
+    };
+    w1();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    MutStorageOpKey k2{};
+    fill_bytes(k2.bytes, sizeof(k2.bytes));
+    auto w2 = [&] {
+        safecpp::secure_zero_object(k2);
+        (void)(+k2);
+    };
+    w2();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    MutStorageKey k3{};
+    fill_bytes(k3.bytes, sizeof(k3.bytes));
+    auto w3 = [&] {
+        safecpp::secure_zero_object(k3);
+        fill_mut_const_ref(k3, secret);
+    };
+    w3();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    MutStorageKey k4{};
+    fill_bytes(k4.bytes, sizeof(k4.bytes));
+    auto w4 = [&] {
+        safecpp::secure_zero_object(k4);
+        fill_mut_const_ptr(&k4, secret);
+    };
+    w4();
+}
+
+void bad_rule_d_lambda_wipe_then_const_cast_restore() {
+    struct SAFECPP_SENSITIVE CastKey {
+        u8 bytes[32]{};
+        void restore() const { const_cast<u8*>(bytes)[0] = 1; }
+    };
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k')}}
+    CastKey k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+    auto w = [&] {
+        safecpp::secure_zero_object(k);
+        k.restore();
+    };
+    w();
+}
+
+void bad_rule_d_dtor_wipe_then_const_op_mutates() {
+    struct SAFECPP_SENSITIVE DtorOpKey {
+        mutable u8 bytes[32]{};
+        int operator+() const {
+            bytes[0] = 1;
+            return 0;
+        }
+        ~DtorOpKey() {
+            safecpp::secure_zero(bytes, sizeof(bytes));
+            (void)(+*this);
+        }
+    };
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k')}}
+    DtorOpKey k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+}
+
+void good_rule_d_lambda_unconditional_wipe_only() {
+    MutStorageKey k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+    auto w = [&] { safecpp::secure_zero_object(k); };
+    w();
+}
+
 }  // namespace crypto_cases

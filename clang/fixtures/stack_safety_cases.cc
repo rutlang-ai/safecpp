@@ -5510,6 +5510,40 @@ void ok_global_virtual_delete_skips_derived_operator_delete_rec() {
 }
 
 // ---------------------------------------------------------------------------
+// Round 54 regressions: SysV vector argument spills and selected delete overload
+// ---------------------------------------------------------------------------
+using StackVec128 = float __attribute__((vector_size(16)));
+void sink_eight_doubles_vectors(double, double, double, double, double, double, double, double,
+                                StackVec128, StackVec128, StackVec128);
+void sink_eight_doubles_two_vectors(double, double, double, double, double, double, double, double,
+                                    StackVec128, StackVec128);
+void bad_sse_vector_spill_after_eight_doubles() {  // expected-warning {{stack frame size of 'bad_sse_vector_spill_after_eight_doubles' (16400 bytes) exceeds limit (16384 bytes)}}
+    char bytes[16352];
+    retain_sse_bytes(bytes);
+    sink_eight_doubles_vectors(0, 0, 0, 0, 0, 0, 0, 0, StackVec128{}, StackVec128{}, StackVec128{});
+}
+void ok_two_sse_vectors_fit_after_eight_doubles() {
+    char bytes[16352];
+    retain_sse_bytes(bytes);
+    sink_eight_doubles_two_vectors(0, 0, 0, 0, 0, 0, 0, 0, StackVec128{}, StackVec128{});
+}
+
+void ok_virtual_delete_ignores_unselected_sized_overload();
+struct VirtDelSizedBase {
+    virtual ~VirtDelSizedBase() {}
+};
+struct VirtDelSizedDerived final : VirtDelSizedBase {
+    static void operator delete(void*) noexcept {}
+    static void operator delete(void*, __SIZE_TYPE__) noexcept {
+        ok_virtual_delete_ignores_unselected_sized_overload();
+    }
+};
+void ok_virtual_delete_ignores_unselected_sized_overload() {
+    VirtDelSizedBase* p = new VirtDelSizedDerived;
+    delete p;
+}
+
+// ---------------------------------------------------------------------------
 // Round 54 regression: partial aggregate initialization subobject cleanup
 // ---------------------------------------------------------------------------
 #if defined(__cpp_exceptions)

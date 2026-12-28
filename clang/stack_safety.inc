@@ -5581,6 +5581,21 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             max_outgoing_bytes = std::max(max_outgoing_bytes, call_bytes);
         }
 
+        void record_win64_cleanup(const CleanupAttr* attr, SourceRange range) {
+            if (!attr) return;
+            const FunctionDecl* fn = attr->getFunctionDecl();
+            if (!fn) return;
+            const auto& target = ctx.getTargetInfo().getTriple();
+            if (fn->getType()->castAs<FunctionType>()->getCallConv() != CC_Win64 &&
+                !(target.getArch() == llvm::Triple::x86_64 && target.isOSWindows() &&
+                  fn->getType()->castAs<FunctionType>()->getCallConv() != CC_X86_64SysV)) {
+                return;
+            }
+            constexpr uint64_t call_bytes = 32;  // Microsoft x64 shadow space.
+            outgoing_args.emplace_back(range, call_bytes);
+            max_outgoing_bytes = std::max(max_outgoing_bytes, call_bytes);
+        }
+
         void record_var(const VarDecl* var, bool is_param) {
             if (!var || var->isInvalidDecl() || !seen.insert(var).second) return;
             const QualType t = var->getType();
@@ -5631,6 +5646,20 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
 
         explicit FrameSizeCollector(ASTContext& ctx) : ctx(ctx) {}
+
+        void record_win64_subobject_destructors(const CXXDestructorDecl* dtor) {
+            if (!dtor) return;
+            const CXXRecordDecl* rec = dtor->getParent();
+            if (!rec || !rec->isCompleteDefinition() || rec->isUnion()) return;
+            for (const auto& base : rec->bases()) {
+                record_win64_destructor(base.getType(), dtor->getLocation());
+            }
+            for (const FieldDecl* field : rec->fields()) {
+                if (!field->isUnnamedBitField()) {
+                    record_win64_destructor(field->getType(), dtor->getLocation());
+                }
+            }
+        }
 
         bool TraverseStmt(Stmt* s) {
             if (!s) return true;
@@ -5782,6 +5811,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             record_var(var, /*is_param=*/false);
             record_win64_destructor(var->getType(), var->getSourceRange());
+            record_win64_cleanup(var->getAttr<CleanupAttr>(), var->getSourceRange());
             return true;
         }
 
@@ -7890,6 +7920,9 @@ public:
                     }
                 }
             }
+        }
+        if (const auto* dtor = dyn_cast<CXXDestructorDecl>(fn)) {
+            collector.record_win64_subobject_destructors(dtor);
         }
         if (fn->hasBody() && fn->getBody()) {
             collector.TraverseStmt(fn->getBody());

@@ -2847,6 +2847,64 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
             bool TraverseStmt(Stmt* s) {
                 if (!s || pre.unevaluated.count(s) != 0) return true;
+                // Classify mutating operations directly in `TraverseStmt` because
+                // `RecursiveASTVisitor` dispatches by concrete subclass (so overriding
+                // `TraverseCallExpr`, `TraverseCXXConstructExpr`, or
+                // `TraverseBinaryOperator` would miss `CXXMemberCallExpr`,
+                // `CXXOperatorCallExpr`, `UserDefinedLiteral`,
+                // `CXXTemporaryObjectExpr`, and `CompoundAssignOperator`).
+                if (const auto* call = dyn_cast<CallExpr>(s)) {
+                    if (call->isUnevaluatedBuiltinCall(ctx)) return true;
+                    const FunctionDecl* callee = call->getDirectCallee();
+                    const bool is_pure =
+                        call->getBuiltinCallee() == Builtin::BI__builtin_addressof ||
+                        (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                         (callee->getName() == "move" || callee->getName() == "forward" ||
+                          callee->getName() == "addressof") &&
+                         call->getNumArgs() == 1);
+                    if (is_pure) {
+                        return RecursiveASTVisitor<SelfInitScanner>::TraverseStmt(s);
+                    }
+                    const bool prev = in_mutating;
+                    in_mutating = true;
+                    const bool ok = RecursiveASTVisitor<SelfInitScanner>::TraverseStmt(s);
+                    in_mutating = prev;
+                    return ok;
+                }
+                if (const auto* ce = dyn_cast<CXXConstructExpr>(s)) {
+                    const CXXConstructorDecl* cd = ce->getConstructor();
+                    if (cd && cd->isCopyOrMoveConstructor() && cd->isTrivial()) {
+                        return RecursiveASTVisitor<SelfInitScanner>::TraverseStmt(s);
+                    }
+                    const bool prev = in_mutating;
+                    in_mutating = true;
+                    const bool ok = RecursiveASTVisitor<SelfInitScanner>::TraverseStmt(s);
+                    in_mutating = prev;
+                    return ok;
+                }
+                if (isa<CXXNewExpr>(s) || isa<StmtExpr>(s)) {
+                    const bool prev = in_mutating;
+                    in_mutating = true;
+                    const bool ok = RecursiveASTVisitor<SelfInitScanner>::TraverseStmt(s);
+                    in_mutating = prev;
+                    return ok;
+                }
+                if (const auto* bo = dyn_cast<BinaryOperator>(s); bo && bo->isAssignmentOp()) {
+                    const bool prev = in_mutating;
+                    in_mutating = true;
+                    const bool lhs_ok = TraverseStmt(bo->getLHS());
+                    in_mutating = prev;
+                    if (!lhs_ok) return false;
+                    return TraverseStmt(bo->getRHS());
+                }
+                if (const auto* uo = dyn_cast<UnaryOperator>(s);
+                    uo && uo->isIncrementDecrementOp()) {
+                    const bool prev = in_mutating;
+                    in_mutating = true;
+                    const bool ok = TraverseStmt(uo->getSubExpr());
+                    in_mutating = prev;
+                    return ok;
+                }
                 return RecursiveASTVisitor<SelfInitScanner>::TraverseStmt(s);
             }
 
@@ -2889,82 +2947,6 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     }
                 }
                 return true;
-            }
-
-            bool TraverseCallExpr(CallExpr* call) {
-                if (!call || call->isUnevaluatedBuiltinCall(ctx)) return true;
-                const FunctionDecl* callee = call->getDirectCallee();
-                const bool is_pure =
-                    call->getBuiltinCallee() == Builtin::BI__builtin_addressof ||
-                    (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
-                     (callee->getName() == "move" || callee->getName() == "forward" ||
-                      callee->getName() == "addressof") &&
-                     call->getNumArgs() == 1);
-                if (is_pure) {
-                    return RecursiveASTVisitor<SelfInitScanner>::TraverseCallExpr(call);
-                }
-                const bool prev = in_mutating;
-                in_mutating = true;
-                const bool ok = RecursiveASTVisitor<SelfInitScanner>::TraverseCallExpr(call);
-                in_mutating = prev;
-                return ok;
-            }
-
-            bool TraverseCXXConstructExpr(CXXConstructExpr* ce) {
-                if (!ce) return true;
-                const CXXConstructorDecl* cd = ce->getConstructor();
-                if (cd && cd->isCopyOrMoveConstructor() && cd->isTrivial()) {
-                    return RecursiveASTVisitor<SelfInitScanner>::TraverseCXXConstructExpr(ce);
-                }
-                const bool prev = in_mutating;
-                in_mutating = true;
-                const bool ok =
-                    RecursiveASTVisitor<SelfInitScanner>::TraverseCXXConstructExpr(ce);
-                in_mutating = prev;
-                return ok;
-            }
-
-            bool TraverseCXXNewExpr(CXXNewExpr* ne) {
-                if (!ne) return true;
-                const bool prev = in_mutating;
-                in_mutating = true;
-                const bool ok = RecursiveASTVisitor<SelfInitScanner>::TraverseCXXNewExpr(ne);
-                in_mutating = prev;
-                return ok;
-            }
-
-            bool TraverseStmtExpr(StmtExpr* se) {
-                if (!se) return true;
-                const bool prev = in_mutating;
-                in_mutating = true;
-                const bool ok = RecursiveASTVisitor<SelfInitScanner>::TraverseStmtExpr(se);
-                in_mutating = prev;
-                return ok;
-            }
-
-            bool TraverseBinaryOperator(BinaryOperator* bo) {
-                if (!bo) return true;
-                if (bo->isAssignmentOp()) {
-                    const bool prev = in_mutating;
-                    in_mutating = true;
-                    const bool lhs_ok = TraverseStmt(bo->getLHS());
-                    in_mutating = prev;
-                    if (!lhs_ok) return false;
-                    return TraverseStmt(bo->getRHS());
-                }
-                return RecursiveASTVisitor<SelfInitScanner>::TraverseBinaryOperator(bo);
-            }
-
-            bool TraverseUnaryOperator(UnaryOperator* uo) {
-                if (!uo) return true;
-                if (uo->isIncrementDecrementOp()) {
-                    const bool prev = in_mutating;
-                    in_mutating = true;
-                    const bool ok = TraverseStmt(uo->getSubExpr());
-                    in_mutating = prev;
-                    return ok;
-                }
-                return RecursiveASTVisitor<SelfInitScanner>::TraverseUnaryOperator(uo);
             }
         };
 

@@ -4431,3 +4431,49 @@ int ok_loop_redecl_clears_prior_escape(RawPair* raw) {
     }
     return sum;
 }
+
+struct SelfMemMethod {
+    RawPair u;
+    int x;
+    int mutate() {
+        u.b = 2.0f;
+        return 0;
+    }
+};
+struct MutateFunctor {
+    int operator()(RawPair* p) const {
+        p->b = 2.0f;
+        return 0;
+    }
+};
+struct TempMutator {
+    explicit TempMutator(RawPair* p) { p->b = 2.0f; }
+};
+
+int bad_self_ref_member_call_in_init() {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wuninitialized"
+    SelfMemMethod h{{.a = 1}, h.mutate()};
+#pragma clang diagnostic pop
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_self_ref_functor_call_in_init(MutateFunctor f) {
+    SelfPtrHolder h{{.a = 1}, (f(&h.u), &h.u)};
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_self_ref_temp_ctor_in_init() {
+    SelfPtrHolder h{{.a = 1}, (TempMutator(&h.u), &h.u)};
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_self_ref_compound_assign_in_init() {
+    SelfPtrHolder h{{.a = 1}, (h.u.a += 1, &h.u)};  // expected-warning {{[type] read from uninitialized union member 'a'}}
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_self_ref_assign_to_other_ptr_in_init(RawPair** out) {
+    SelfPtrHolder h{{.a = 1}, (*out = &h.u, &h.u)};
+    return h.u.a;
+}

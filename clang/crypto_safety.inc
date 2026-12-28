@@ -1630,6 +1630,11 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 st.invalidate_all();
                 return;
             }
+            if (const auto* ne = dyn_cast<CXXNewExpr>(s);
+                is_reserved_global_placement_new(ne)) {
+                st.invalidate_all();
+                return;
+            }
             if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
                 const auto* cd = ctor->getConstructor();
                 if (!cd) {
@@ -1728,7 +1733,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 return;
             }
             if (const auto* new_expr = dyn_cast<CXXNewExpr>(stmt)) {
-                if (new_expr->getNumPlacementArgs() > 0)
+                if (is_reserved_global_placement_new(new_expr) &&
+                    new_expr->getNumPlacementArgs() > 0)
                     invalidate_ptr_expr(new_expr->getPlacementArg(0), st);
                 invalidate_nested_constructs(new_expr->getConstructExpr(), st, 0,
                                              invalidate_nested_constructs);
@@ -4529,6 +4535,9 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 op == "__atomic_exchange" || op == "__scoped_atomic_exchange" ||
                 op == "__atomic_compare_exchange" || op == "__scoped_atomic_compare_exchange";
             if (val2_is_ptr) check_deref_ptr_offset(ae->getVal2());
+        } else if (const auto* ne = dyn_cast<CXXNewExpr>(stmt)) {
+            if (is_reserved_global_placement_new(ne) && ne->getNumPlacementArgs() > 0)
+                check_deref_ptr_offset(ne->getPlacementArg(0));
         } else if (const auto* cond = dyn_cast<ConditionalOperator>(stmt)) {
             check_branch_cond(cond->getCond(), state);
         } else if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(stmt)) {
@@ -7903,10 +7912,138 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             weaken_nested_ptr_inc_dec(ae, state);
             return;
         }
+        if (const auto* ne = dyn_cast<CXXNewExpr>(stmt)) {
+            if (!diagnose) process_lambdas_in_stmt(ne, state);
+            propagate_nested_construct_effects(ne, state);
+            for (unsigned i = 0; i < ne->getNumPlacementArgs(); ++i)
+                apply_nested_assignments(ne->getPlacementArg(i), state);
+            if (const Expr* init = ne->getInitializer()) apply_nested_assignments(init, state);
+            apply_placement_new(ne, state);
+            weaken_nested_ptr_inc_dec(ne, state);
+            return;
+        }
         propagate_nested_construct_effects(stmt, state);
         apply_nested_assignments(stmt, state);
         weaken_nested_ptr_inc_dec(stmt, state);
         if (!diagnose) process_lambdas_in_stmt(stmt, state);
+    }
+
+    void apply_placement_new(const CXXNewExpr* ne, CryptoState& state) {
+        if (!ne || !is_reserved_global_placement_new(ne) || ne->getNumPlacementArgs() == 0)
+            return;
+        const Expr* placement_ptr = ne->getPlacementArg(0);
+        if (!placement_ptr || !placement_ptr->getType()->isPointerType()) return;
+
+        std::set<WriteTarget> target_set;
+        collect_pointer_expr_targets(placement_ptr, state, target_set);
+        if (target_set.empty()) return;
+        llvm::SmallVector<WriteTarget, 4> targets(target_set.begin(), target_set.end());
+
+        // Placement new always writes storage and is never a DSE-safe erasure.
+        dirty_write_targets(targets, state);
+        const Expr* init = ne->getInitializer();
+        if (!init) {
+            weaken_ptr_targets_for_write_targets(targets, state);
+            return;
+        }
+
+        const bool init_sensitive = expr_is_sensitive(init, state);
+        if (init_sensitive) taint_write_targets(targets, state);
+
+        const QualType alloc_ty = ne->getAllocatedType().getNonReferenceType();
+        const bool is_scalar_alloc = !ne->isArray();
+        const bool alloc_is_ptr =
+            is_scalar_alloc && (alloc_ty->isPointerType() || alloc_ty->isMemberPointerType());
+        const bool alloc_is_rec = is_scalar_alloc && alloc_ty->isRecordType();
+        const CXXRecordDecl* alloc_rec = alloc_is_rec ? alloc_ty->getAsCXXRecordDecl() : nullptr;
+        const CXXRecordDecl* alloc_rec_canon = alloc_rec ? alloc_rec->getCanonicalDecl() : nullptr;
+        const bool init_offset =
+            alloc_is_ptr ? expr_has_tainted_pointer_offset(init, state)
+                         : (alloc_is_rec ? expr_has_tainted_offset_subtree(init, state) : false);
+        std::set<WriteTarget> rhs_ptrs;
+        const bool ptr_ok =
+            alloc_is_ptr ? collect_pointer_expr_targets(init, state, rhs_ptrs) : false;
+        const CryptoState src_state = alloc_is_rec ? state : CryptoState{};
+
+        for (const WriteTarget& dt : targets) {
+            const FieldPath fp = dt.is_field ? dt.field : FieldPath{dt.var, {}};
+            if (!fp.first && fp.second.empty()) continue;
+            const QualType target_ty =
+                dt.is_field ? (dt.field.second.empty()
+                                   ? (dt.field.first ? dt.field.first->getType() : QualType())
+                                   : dt.field.second.back()->getType())
+                            : (dt.var ? dt.var->getType() : QualType());
+            const QualType non_ref =
+                target_ty.isNull() ? QualType() : target_ty.getNonReferenceType();
+            const bool strong = targets.size() == 1 && !dt.is_weak && !dt.via_indirection;
+            const bool is_ptr_match =
+                alloc_is_ptr && !non_ref.isNull() &&
+                (non_ref->isPointerType() || non_ref->isMemberPointerType());
+            const CXXRecordDecl* target_rec =
+                (!non_ref.isNull() && non_ref->isRecordType()) ? non_ref->getAsCXXRecordDecl()
+                                                               : nullptr;
+            const bool is_rec_match =
+                alloc_rec_canon && target_rec && target_rec->getCanonicalDecl() == alloc_rec_canon;
+
+            if (is_ptr_match) {
+                if (strong) {
+                    state.set_ptr_targets(fp, rhs_ptrs, ptr_ok);
+                    record_enclosing_ptr_targets(fp, rhs_ptrs);
+                    if (init_offset) {
+                        add_tainted_offset_path(fp, state);
+                    } else if (dt.is_field) {
+                        if (!field_path_enters_union(dt.field))
+                            state.erase_tainted_offset_fields_subtree(dt.field);
+                    } else if (dt.var) {
+                        state.tainted_offset_vars.erase(dt.var);
+                    }
+                } else {
+                    weaken_ptr_targets_subtree(fp, state);
+                    if (!rhs_ptrs.empty()) {
+                        std::set<WriteTarget> weakened_rhs;
+                        for (WriteTarget wt : rhs_ptrs) {
+                            wt.is_weak = true;
+                            wt.via_indirection = true;
+                            weakened_rhs.insert(std::move(wt));
+                        }
+                        auto& dst = state.ptr_targets[fp];
+                        dst.insert(weakened_rhs.begin(), weakened_rhs.end());
+                        record_enclosing_ptr_targets(fp, rhs_ptrs);
+                    }
+                    state.ptr_unknown.insert(fp);
+                    if (init_offset) add_tainted_offset_path(fp, state);
+                }
+                continue;
+            }
+            if (is_rec_match) {
+                apply_record_tainted_offset_fields(init, fp, src_state, state, strong);
+                apply_record_ptr_field_targets(init, fp, src_state, state, strong);
+                for (auto it = state.ptr_targets.lower_bound({fp.first, {}});
+                     it != state.ptr_targets.end() && it->first.first == fp.first; ++it) {
+                    if (CryptoState::is_prefix(fp.second, it->first.second))
+                        record_enclosing_ptr_targets(it->first, it->second);
+                }
+                continue;
+            }
+
+            // Type-punned or mismatched placement new: weaken alias precision and
+            // conservatively propagate sensitivity/offset taint to compatible fields.
+            weaken_ptr_targets_subtree(fp, state);
+            if (!non_ref.isNull() && (init_sensitive || init_offset)) {
+                const QualType elem_ty =
+                    non_ref->isArrayType() ? context.getBaseElementType(non_ref) : non_ref;
+                if (elem_ty->isPointerType() || elem_ty->isMemberPointerType()) {
+                    add_tainted_offset_path(fp, state);
+                } else if (elem_ty->isRecordType()) {
+                    add_record_ptr_field_offsets(fp, elem_ty, state);
+                }
+            }
+        }
+    }
+
+    bool is_reserved_global_placement_new(const CXXNewExpr* ne) const {
+        const FunctionDecl* op = ne ? ne->getOperatorNew() : nullptr;
+        return op && op->isReservedGlobalPlacementOperator();
     }
 
     void apply_atomic_expr(const AtomicExpr* ae, CryptoState& state) {
@@ -8056,6 +8193,9 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             apply_assignment(bin->getLHS(), bin->getRHS(), bin->getOpcode() == BO_Assign, state);
         } else if (const auto* ae = dyn_cast<AtomicExpr>(stmt)) {
             apply_atomic_expr(ae, state);
+        } else if (const auto* ne = dyn_cast<CXXNewExpr>(stmt);
+                   is_reserved_global_placement_new(ne)) {
+            apply_placement_new(ne, state);
         }
     }
 

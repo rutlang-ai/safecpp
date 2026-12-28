@@ -30,6 +30,13 @@ void secure_zero(void* p, unsigned long n) {
 }
 extern "C" void explicit_zero(void* p, unsigned long n) { (void)p; (void)n; }
 
+struct CustomPlacementArg {
+    const unsigned char* source;
+};
+static unsigned char custom_new_storage;
+void* operator new(::size_t, CustomPlacementArg) noexcept { return &custom_new_storage; }
+void operator delete(void*, CustomPlacementArg) noexcept {}
+
 namespace crypto_cases {
 
 using safecpp::u8;
@@ -6937,6 +6944,110 @@ void bad_and_good_qualified_wipe_names(u8 secret SAFECPP_SENSITIVE) {
     // Recognized `safecpp::secure_zero_object` continues to pass.
     SAFECPP_SENSITIVE u8 k4[32]{1, 2};
     safecpp::secure_zero_object(k4);
+}
+
+// Round 62: propagate sensitivity, pointer aliases, offset taint, and dirty-storage obligations
+// for placement-new initialization.
+struct SAFECPP_SENSITIVE PlacementKey {
+    u8 bytes[4];
+};
+
+struct SAFECPP_SENSITIVE PlacementDtorKey {
+    u8 bytes[4]{};
+    ~PlacementDtorKey() {
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        ::new (&bytes[0]) u8(1);
+    }
+};
+
+void bad_and_good_placement_new(u8 secret SAFECPP_SENSITIVE, u8 pub, const u8* table,
+                                u8* table_mut, u8 pub_idx) {
+    u8 out = 0;
+    ::new (&out) u8(secret);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+
+    u8 pub_out = 0;
+    ::new (&pub_out) u8(pub);
+    if (pub_out) use_public(2);
+
+    u8 nested_out = 0;
+    u8* nested_ptr = (::new (&nested_out) u8(secret), &nested_out);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (*nested_ptr) use_public(3);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    PlacementKey key{};
+    ::new (&key) PlacementKey{{1}};
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('dk')}}
+    PlacementDtorKey dk{};
+    fill_bytes(dk.bytes, sizeof(dk.bytes));
+
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    ::new (table_mut + secret) u8(1);
+
+    // Deduplication: `&table_mut[secret]` emits a single Rule C warning on the subscript.
+    // expected-warning@+1 {{[crypto] secret-dependent array subscript (cache-timing side-channel)}}
+    ::new (&table_mut[secret]) u8(1);
+
+    const u8* p = table;
+    ::new (&p) const u8*(table + secret);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    use_public(*p);
+
+    const u8* p_pub = table;
+    ::new (&p_pub) const u8*(table + pub_idx);
+    use_public(*p_pub);
+
+    WipeRetPtrBox box{};
+    ::new (&box) WipeRetPtrBox{table + secret};
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    use_public(*box.p);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('alias_key')}}
+    SAFECPP_SENSITIVE u8 alias_key[4]{};
+    WipeRetOutPtr alias_box{};
+    ::new (&alias_box) WipeRetOutPtr{&alias_key[0]};
+    fill_bytes(alias_box.p, sizeof(alias_key));
+
+    // Non-placement `new (std::nothrow)` stays clean.
+    u8* heap_p = new (std::nothrow) u8(pub);
+    delete heap_p;
+}
+
+// Sol Round 62 fixup: type-punned / mismatched placement-new target handling.
+struct AltPtrBox {
+    const u8* q;
+};
+
+void bad_rule_c_type_punned_placement_new(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    WipeRetPtrBox box{table};
+    ::new (&box) const u8*(table + secret);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    use_public(*box.p);
+
+    const u8* arr[2]{table, table};
+    ::new (arr) const u8*(table + secret);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    use_public(*arr[0]);
+
+    const u8* p = table;
+    ::new (&p) WipeRetPtrBox{table + secret};
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    use_public(*p);
+
+    AltPtrBox alt{table};
+    ::new (&alt) WipeRetPtrBox{table + secret};
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    use_public(*alt.q);
+}
+
+void ok_custom_allocator_placement_argument(const u8* table,
+                                            u8 secret SAFECPP_SENSITIVE) {
+    // This user-defined allocator ignores its pointer argument and returns separate storage.
+    // The pointer offset is passed to the allocator, not dereferenced as a placement address.
+    ::new (CustomPlacementArg{table + secret}) u8(1);
 }
 
 }  // namespace crypto_cases

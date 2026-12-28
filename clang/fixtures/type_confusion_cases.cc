@@ -3170,6 +3170,43 @@ int ok_placement_new_matching_whole_union() {
     return u.a;
 }
 
+int bad_placement_new_comma_glvalue_target() {
+    RawPair u{.a = 1};
+    new (&((void)0, u.b)) float(2.0f);
+    return u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+
+int ok_placement_new_comma_glvalue_target() {
+    RawPair u{.b = 1.0f};
+    new (&((void)0, u.a)) int(2);
+    return u.a;
+}
+
+struct PlacementNewUnionHolder {
+    RawPair u;
+};
+
+int bad_placement_new_conditional_member_glvalue_target(bool c) {
+    PlacementNewUnionHolder h{.u = {.a = 1}};
+    new (&(c ? h.u.b : h.u.b)) float(2.0f);
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_placement_new_member_wrapped_conditional_target(bool c) {
+    RawPair u{.a = 1};
+    RawPair v{.a = 2};
+    new (&(c ? u : v).b) float(3.0f);
+    return u.a + v.a;  // expected-warning 2 {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_placement_new_member_wrapped_conditional_preserves_unrelated(bool c) {
+    RawPair u{.a = 1};
+    RawPair v{.a = 2};
+    RawPair unrelated{.a = 3};
+    new (&(c ? u : v).b) float(4.0f);
+    return unrelated.a;
+}
+
 // Codex P2 regression 50: inherited data members in CIS layout-compatibility checks
 struct CisBaseInt {
     int x;

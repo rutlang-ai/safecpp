@@ -3782,15 +3782,24 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
         const Expr* arg = strip_placement_arg(ne->getPlacementArg(0));
         if (!arg) return false;
-        if (const auto* uo = dyn_cast<UnaryOperator>(arg); uo && uo->getOpcode() == UO_AddrOf) {
-            target_out = uo->getSubExpr();
+        auto set_definite_target = [&](const Expr* target) {
+            target = strip_trivial(target);
+            for (unsigned depth = 0; depth < 16; ++depth) {
+                const auto* comma = dyn_cast_or_null<BinaryOperator>(target);
+                if (!comma || comma->getOpcode() != BO_Comma) break;
+                target = strip_trivial(comma->getRHS());
+            }
+            if (expr_contains_glvalue_combinator(target)) return false;
+            target_out = target;
             return true;
+        };
+        if (const auto* uo = dyn_cast<UnaryOperator>(arg); uo && uo->getOpcode() == UO_AddrOf) {
+            return set_definite_target(uo->getSubExpr());
         }
         if (const auto* call = dyn_cast<CallExpr>(arg);
             call && call->getBuiltinCallee() == Builtin::BI__builtin_addressof &&
             call->getNumArgs() == 1) {
-            target_out = call->getArg(0);
-            return true;
+            return set_definite_target(call->getArg(0));
         }
         return false;
     }
@@ -5317,6 +5326,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
                 return true;
             }
+            target = strip_glvalue_comma(target);
             PathKey target_key;
             const bool has_target_key = extract_path_key(target, target_key);
             const UnionAccessChain chain = extract_union_chain(target);

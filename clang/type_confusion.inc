@@ -1187,9 +1187,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             }
         }
         for (const FieldDecl* fd : rd->fields()) {
-            const bool field_mut = under_mutable || fd->isMutable();
-            if (under_mutable && !fd->isMutable() && fd->getType().isConstQualified()) continue;
-            if (field_mut && fd->getType()->isPointerType()) continue;
+            if (rd->isUnion() && fd->isMutable()) return true;
+            const bool field_mut =
+                fd->isMutable() || (under_mutable && !fd->getType().isConstQualified());
             if (type_exposes_mutable_union(fd->getType(), field_mut, depth + 1)) return true;
         }
         return false;

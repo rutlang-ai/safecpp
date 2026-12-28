@@ -2923,6 +2923,35 @@ int ok_const_ref_plain_union_holder_no_mutable() {
     return h.u.a;
 }
 
+struct MutLeaf {
+    mutable RawPair u;
+};
+struct ConstMutLeafMid {
+    const MutLeaf leaf;
+};
+struct OuterMutThroughConstMid {
+    mutable ConstMutLeafMid m;
+};
+
+int bad_const_ref_nested_mut_under_const_subobject() {
+    OuterMutThroughConstMid o{{{{.a = 1}}}};
+    const OuterMutThroughConstMid& r = o;
+    r.m.leaf.u.b = 2.0f;
+    return o.m.leaf.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+union MutMemberUnion {
+    mutable int a;
+    float b;
+};
+
+float bad_const_ref_union_with_mutable_member() {
+    MutMemberUnion u{.b = 2.0f};
+    const MutMemberUnion& r = u;
+    r.a = 1;
+    return u.b;  // expected-warning {{[type] unproven active union member 'b' on read}}
+}
+
 // Codex P2 regression 48: validate all reference args before applying escape invalidations
 void inspect_union_and_active_member(RawPair&, const int&) {}
 void inspect_union_and_active_float(RawPair&, const float&) {}

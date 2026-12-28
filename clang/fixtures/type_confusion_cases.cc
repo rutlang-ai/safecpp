@@ -1493,11 +1493,59 @@ union NuaMatchU {
     NuaMatchB b;
 };
 
-int ok_cis_no_unique_address_match() {
+int bad_cis_no_unique_address_match() {
     NuaMatchU u{.a = {42}};
-    return u.b.x;
+    return u.b.x;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
 }
 #endif
+
+// Codex P2 regression 22: scalar pseudo-destructors through glvalue combinators
+using PseudoDestructorInt = int;
+union PseudoDestructorUnion {
+    int a;
+    float b;
+};
+
+int bad_pseudo_destructor_comma_glvalue() {
+    PseudoDestructorUnion u{.a = 1};
+    ((void)0, u.a).~PseudoDestructorInt();
+    return u.a;  // expected-warning {{[type] read from uninitialized union member 'a'}}
+}
+
+int bad_pseudo_destructor_conditional_glvalue(bool choose_a) {
+    union TwoIntPseudoDestructorUnion {
+        int a;
+        int b;
+    } u{.a = 1};
+    (choose_a ? u.a : u.b).~PseudoDestructorInt();  // expected-warning {{[type] union type confusion: accessing inactive member 'b' (active member is 'a')}}
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_pseudo_destructor_member_wrapped_conditional(bool choose_a) {
+    PseudoDestructorUnion u{.a = 1};
+    PseudoDestructorUnion v{.a = 2};
+    (choose_a ? u : v).a.~PseudoDestructorInt();
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_pseudo_destructor_preserves_sibling_subobject() {
+    struct PseudoDestructorSubobject {
+        int x;
+        int y;
+    };
+    union PseudoDestructorNestedUnion {
+        PseudoDestructorSubobject a;
+        int b;
+    } u{.a = {1, 2}};
+    u.a.x.~PseudoDestructorInt();
+    return u.a.y;
+}
+
+int ok_pseudo_destructor_direct_target() {
+    PseudoDestructorUnion u{.a = 1};
+    u.a.~PseudoDestructorInt();
+    return 0;
+}
 
 // Codex P2 regression 20: non-const member-call receiver must be recorded in escaped_roots
 void mutate_saved_escape();

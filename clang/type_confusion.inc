@@ -1049,7 +1049,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         if (fa->isBitField() != fb->isBitField()) return false;
         if (is_unnamed_bitfield(fa) != is_unnamed_bitfield(fb)) return false;
         if (fa->isBitField() && bit_width(fa) != bit_width(fb)) return false;
-        if (fa->hasAttr<NoUniqueAddressAttr>() != fb->hasAttr<NoUniqueAddressAttr>()) return false;
+        if (fa->hasAttr<NoUniqueAddressAttr>() || fb->hasAttr<NoUniqueAddressAttr>()) return false;
         if (context.getFieldOffset(fa) != context.getFieldOffset(fb)) return false;
         if (context.getDeclAlign(fa) != context.getDeclAlign(fb)) return false;
         return types_layout_compatible(fa->getType(), fb->getType(), depth + 1);
@@ -1348,7 +1348,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (fa[i]->isBitField() != fb[i]->isBitField()) return false;
             if (is_unnamed_bitfield(fa[i]) != is_unnamed_bitfield(fb[i])) return false;
             if (fa[i]->isBitField() && bit_width(fa[i]) != bit_width(fb[i])) return false;
-            if (fa[i]->hasAttr<NoUniqueAddressAttr>() != fb[i]->hasAttr<NoUniqueAddressAttr>()) {
+            if (fa[i]->hasAttr<NoUniqueAddressAttr>() || fb[i]->hasAttr<NoUniqueAddressAttr>()) {
                 return false;
             }
             if (context.getFieldOffset(fa[i]) != context.getFieldOffset(fb[i])) return false;
@@ -3539,7 +3539,15 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
 
         bool VisitCXXPseudoDestructorExpr(CXXPseudoDestructorExpr* pd) {
-            if (pd && pd->getBase()) dtor_targets.insert(pd->getBase()->IgnoreParens());
+            if (pd && pd->getBase()) {
+                const Expr* base = pd->getBase();
+                dtor_targets.insert(base->IgnoreParens());
+                if (expr_contains_glvalue_combinator(base)) {
+                    llvm::SmallVector<AccessStep, 4> rev_suffix;
+                    record_glvalue_read_leaves(base, /*allow_cis=*/false, rev_suffix, false, 0,
+                                               "destroy");
+                }
+            }
             return true;
         }
 
@@ -5445,11 +5453,56 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (!pd || !pd->getBase()) return true;
             const Expr* base = pd->getBase();
             if (diagnose && !suppress_nested) {
-                self.check_union_access(base, state, false, "destroy", pd->getSourceRange());
+                if (!expr_contains_glvalue_combinator(base)) {
+                    self.check_union_access(base, state, false, "destroy", pd->getSourceRange());
+                }
             }
-            const UnionAccessChain chain = extract_union_chain(base);
-            if (chain_has_union_member(chain) && chain.has_root &&
-                chain.steps.back().field && chain.steps.back().field->getParent()->isUnion()) {
+            llvm::SmallVector<UnionAccessChain, 4> targets;
+            bool has_conditional = false;
+            llvm::SmallVector<AccessStep, 4> suffix;
+            auto collect_targets = [&](auto&& collect, const Expr* expr) -> void {
+                expr = strip_trivial(expr);
+                if (!expr) return;
+                if (const auto* bo = dyn_cast<BinaryOperator>(expr);
+                    bo && bo->getOpcode() == BO_Comma) {
+                    collect(collect, bo->getRHS());
+                    return;
+                }
+                if (const auto* co = dyn_cast<ConditionalOperator>(expr)) {
+                    has_conditional = true;
+                    collect(collect, co->getTrueExpr());
+                    collect(collect, co->getFalseExpr());
+                    return;
+                }
+                if (const auto* bco = dyn_cast<BinaryConditionalOperator>(expr)) {
+                    has_conditional = true;
+                    collect(collect, bco->getCommon());
+                    collect(collect, bco->getFalseExpr());
+                    return;
+                }
+                if (const auto* me = dyn_cast<MemberExpr>(expr);
+                    me && expr_contains_glvalue_combinator(me->getBase())) {
+                    const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
+                    if (fd) {
+                        suffix.push_back({fd->getCanonicalDecl(), false, false});
+                        collect(collect, me->getBase());
+                        suffix.pop_back();
+                        return;
+                    }
+                }
+                UnionAccessChain chain = extract_union_chain(expr);
+                for (auto it = suffix.rbegin(); it != suffix.rend(); ++it) {
+                    chain.steps.push_back(*it);
+                }
+                targets.push_back(std::move(chain));
+            };
+            collect_targets(collect_targets, base);
+            for (const UnionAccessChain& chain : targets) {
+                if (!chain.has_root || chain.steps.empty() || !chain.steps.back().field ||
+                    !chain.steps.back().field->getParent() ||
+                    !chain.steps.back().field->getParent()->isUnion()) {
+                    continue;
+                }
                 PathKey ukey;
                 ukey.root = chain.is_this_root ? nullptr : chain.root;
                 bool ok = true;
@@ -5460,7 +5513,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     }
                     ukey.fields.push_back(chain.steps[j].as_key_decl());
                 }
-                if (ok) state.set_union(ukey, UnionState::uninitialized());
+                if (ok) {
+                    state.set_union(ukey, has_conditional ? UnionState::unknown()
+                                                         : UnionState::uninitialized());
+                }
             }
             return true;
         }

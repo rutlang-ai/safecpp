@@ -6418,4 +6418,45 @@ u8 bad_rule_c_union_binding_lambda_offset(const u8* table, u8 secret SAFECPP_SEN
     return fn();
 }
 
+// Round 54: fail closed when fixed-point worklist exhausts its iteration budget.
+// expected-warning@+1 {{[crypto] incomplete crypto safety analysis: worklist iteration limit exceeded}}
+u8 bad_incomplete_worklist_budget(u8 secret SAFECPP_SENSITIVE, volatile bool& loop) {
+    u8 v0 = secret, v1 = 0, v2 = 0, v3 = 0, v4 = 0, v5 = 0, v6 = 0, v7 = 0, v8 = 0, v9 = 0;
+    u8 v10 = 0, v11 = 0, v12 = 0, v13 = 0, v14 = 0, v15 = 0, v16 = 0, v17 = 0, v18 = 0, v19 = 0;
+    u8 v20 = 0, v21 = 0, v22 = 0, v23 = 0, v24 = 0, v25 = 0, v26 = 0, v27 = 0, v28 = 0, v29 = 0;
+    u8 v30 = 0, v31 = 0, v32 = 0, v33 = 0, v34 = 0, v35 = 0, v36 = 0, v37 = 0, v38 = 0, v39 = 0;
+    u8 v40 = 0, v41 = 0, v42 = 0, v43 = 0, v44 = 0, v45 = 0, v46 = 0, v47 = 0, v48 = 0, v49 = 0;
+    u8 v50 = 0, v51 = 0, v52 = 0, v53 = 0, v54 = 0, v55 = 0, v56 = 0, v57 = 0, v58 = 0, v59 = 0;
+    u8 v60 = 0;
+    while (loop) {
+        v60 = v59; v59 = v58; v58 = v57; v57 = v56; v56 = v55;
+        v55 = v54; v54 = v53; v53 = v52; v52 = v51; v51 = v50;
+        v50 = v49; v49 = v48; v48 = v47; v47 = v46; v46 = v45;
+        v45 = v44; v44 = v43; v43 = v42; v42 = v41; v41 = v40;
+        v40 = v39; v39 = v38; v38 = v37; v37 = v36; v36 = v35;
+        v35 = v34; v34 = v33; v33 = v32; v32 = v31; v31 = v30;
+        v30 = v29; v29 = v28; v28 = v27; v27 = v26; v26 = v25;
+        v25 = v24; v24 = v23; v23 = v22; v22 = v21; v21 = v20;
+        v20 = v19; v19 = v18; v18 = v17; v17 = v16; v16 = v15;
+        v15 = v14; v14 = v13; v13 = v12; v12 = v11; v11 = v10;
+        v10 = v9; v9 = v8; v8 = v7; v7 = v6; v6 = v5;
+        v5 = v4; v4 = v3; v3 = v2; v2 = v1; v1 = v0;
+    }
+    if (v60) use_public(1);
+    return v60;
+}
+
+u8 bad_rule_c_short_loop_carried_taint(u8 secret SAFECPP_SENSITIVE, volatile bool& loop) {
+    u8 v0 = secret, v1 = 0, v2 = 0, v3 = 0, v4 = 0;
+    while (loop) {
+        v4 = v3;
+        v3 = v2;
+        v2 = v1;
+        v1 = v0;
+    }
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (v4) use_public(1);
+    return v4;
+}
+
 }  // namespace crypto_cases

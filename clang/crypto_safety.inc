@@ -8345,6 +8345,11 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 }
             }
         }
+        if (!work.empty()) {
+            report(fn->getSourceRange(),
+                   "incomplete crypto safety analysis: worklist iteration limit exceeded");
+            return;
+        }
 
         // Diagnostic pass over all reachable CFG blocks.
         for (const auto& [block, start] : incoming) {

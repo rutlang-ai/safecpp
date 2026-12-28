@@ -3211,8 +3211,9 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
     void taint_mutable_out_params(const FunctionDecl* callee, const FunctionProtoType* proto,
                                   llvm::ArrayRef<const Expr*> args, unsigned arg_offset,
-                                  CryptoState& state) {
-        if (callee && (has_annot(callee, "safecpp.redacted") || is_ct_verdict_callee(callee)))
+                                  CryptoState& state, bool receiver_sensitive = false) {
+        if (callee && (has_annot(callee, "safecpp.redacted") || is_ct_verdict_callee(callee) ||
+                       is_secure_zero_callee(callee)))
             return;
         if (!callee && !proto) return;
         const unsigned num_params = callee ? callee->getNumParams() : proto->getNumParams();
@@ -3230,14 +3231,16 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             const bool is_mut_ref = pt->isReferenceType() && !non_ref.isConstQualified();
             const bool is_cref_mut_ptr = is_const_ref_to_mut_ptr(pt);
             if (!is_mut_ptr && !is_mut_ref && !is_cref_mut_ptr) continue;
-            bool other_sensitive = false;
-            for (unsigned j = arg_offset; j < args.size(); ++j) {
-                if (j != i && args[j] && expr_is_sensitive(args[j], state)) {
-                    other_sensitive = true;
-                    break;
+            bool source_sensitive = receiver_sensitive;
+            if (!source_sensitive) {
+                for (unsigned j = arg_offset; j < args.size(); ++j) {
+                    if (j != i && args[j] && expr_is_sensitive(args[j], state)) {
+                        source_sensitive = true;
+                        break;
+                    }
                 }
             }
-            if (!other_sensitive) continue;
+            if (!source_sensitive) continue;
             const FieldDecl* arrow_field = nullptr;
             if (const auto* mem = dyn_cast<MemberExpr>(arg->IgnoreParenImpCasts());
                 mem && mem->isArrow() &&
@@ -3365,36 +3368,34 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
         }
 
-        // Propagate pointer out-parameters of sensitive receivers (e.g. try_forward).
+        bool receiver_sensitive = false;
+        bool is_meta_mcall = false;
         if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
-            const bool recv_sensitive = expr_is_sensitive(mcall->getImplicitObjectArgument(), state);
-            const bool sanitized =
-                callee && (has_annot(callee, "safecpp.redacted") || is_ct_verdict_callee(callee));
-            if (recv_sensitive && !sanitized) {
-                const unsigned num_params = callee ? callee->getNumParams() : 0;
-                for (unsigned i = 0; i < mcall->getNumArgs(); ++i) {
-                    const Expr* arg = mcall->getArg(i);
-                    if (const Expr* sub = safecpp_addr_of_operand(arg->IgnoreParenImpCasts())) {
-                        if (sub->getType()->isPointerType()) {
-                            llvm::SmallVector<WriteTarget, 4> targets;
-                            collect_write_targets(sub, state, targets);
-                            taint_write_targets(targets, state);
-                        }
-                    } else if (callee && i < num_params) {
-                        const QualType pt = callee->getParamDecl(i)->getType();
-                        if (pt->isLValueReferenceType() &&
-                            !pt.getNonReferenceType().isConstQualified() &&
-                            pt.getNonReferenceType()->isPointerType()) {
-                            llvm::SmallVector<WriteTarget, 4> targets;
-                            collect_write_targets(arg, state, targets);
-                            taint_write_targets(targets, state);
-                        }
-                    }
+            is_meta_mcall = is_metadata_method_call(mcall);
+            const bool recv_sens = expr_is_sensitive(mcall->getImplicitObjectArgument(), state);
+            const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
+            if (!is_meta_mcall && (!method || !method->isStatic())) receiver_sensitive = recv_sens;
+
+            // Preserve pointer out-param taint for sensitive_value::try_forward without
+            // tainting its public length out-parameter (`&out_len`).
+            if (is_meta_mcall && recv_sens && method &&
+                is_safecpp_record(method->getParent(), "sensitive_value") &&
+                method->getName() == "try_forward" && mcall->getNumArgs() >= 4) {
+                const Expr* arg = mcall->getArg(3);
+                std::set<WriteTarget> ptr_targets;
+                if (collect_pointer_expr_targets(arg, state, ptr_targets) && !ptr_targets.empty()) {
+                    llvm::SmallVector<WriteTarget, 4> targets(ptr_targets.begin(),
+                                                              ptr_targets.end());
+                    taint_write_targets(targets, state);
+                } else if (const Expr* sub = safecpp_addr_of_operand(arg->IgnoreParenImpCasts());
+                           sub && sub->getType()->isPointerType()) {
+                    llvm::SmallVector<WriteTarget, 4> targets;
+                    collect_write_targets(sub, state, targets);
+                    taint_write_targets(targets, state);
                 }
             }
             // Non-const member calls on a tracked local may write to it or rebind pointer fields.
-            if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
-                method && !method->isStatic() && !method->isConst()) {
+            if (method && !method->isStatic() && !method->isConst()) {
                 llvm::SmallVector<WriteTarget, 4> targets;
                 collect_write_targets(mcall->getImplicitObjectArgument(), state, targets);
                 dirty_write_targets(targets, state);
@@ -3425,6 +3426,11 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
         // Non-const overloaded member operators (e.g. `key += secret`, `h += other`).
         if (const auto* oce = dyn_cast<CXXOperatorCallExpr>(call); oce && oce->getNumArgs() >= 1) {
+            if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
+                method && !method->isStatic() && method->getParent() &&
+                !method->getParent()->isLambda()) {
+                receiver_sensitive = expr_is_sensitive(oce->getArg(0), state);
+            }
             if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
                 method && !method->isStatic() && !method->isConst() && method->getParent() &&
                 !method->getParent()->isLambda()) {
@@ -3476,6 +3482,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         // or rebind a pointer / pointer-bearing record alias.
         const BinaryOperator* pmf_bin = nullptr;
         const FunctionProtoType* proto = extract_callee_proto(call, callee, &pmf_bin);
+        if (pmf_bin && proto) receiver_sensitive = expr_is_sensitive(pmf_bin->getLHS(), state);
         if (pmf_bin && proto && !proto->isConst()) {
             llvm::SmallVector<WriteTarget, 4> targets;
             QualType recv_ty = pmf_bin->getLHS()->getType().getNonReferenceType();
@@ -3520,9 +3527,9 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 : 0;
         const llvm::ArrayRef<const Expr*> call_args(call->getArgs(), call->getNumArgs());
         propagate_mutable_args(callee, proto, call_args, arg_offset, state);
-        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call);
-            !mcall || !is_metadata_method_call(mcall)) {
-            taint_mutable_out_params(callee, proto, call_args, arg_offset, state);
+        if (!is_meta_mcall) {
+            taint_mutable_out_params(callee, proto, call_args, arg_offset, state,
+                                     receiver_sensitive);
         }
     }
 
@@ -3964,7 +3971,21 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
         if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(stmt)) {
             if (op_call->getOperator() == OO_Equal && op_call->getNumArgs() == 2) {
+                const auto* method = dyn_cast_or_null<CXXMethodDecl>(op_call->getDirectCallee());
+                const bool is_trivial_copy_or_move =
+                    method && (method->isCopyAssignmentOperator() ||
+                               method->isMoveAssignmentOperator()) &&
+                    method->isTrivial();
+                if (is_trivial_copy_or_move) {
+                    apply_assignment(op_call->getArg(0), op_call->getArg(1), true, state);
+                    weaken_nested_ptr_inc_dec(op_call, state);
+                    return;
+                }
+                if (!diagnose) process_lambdas_in_stmt(op_call, state);
+                propagate_nested_construct_effects(op_call, state);
                 apply_assignment(op_call->getArg(0), op_call->getArg(1), true, state);
+                propagate_call_effects(op_call, op_call->getDirectCallee(), state,
+                                       /*allow_lambda_refresh=*/!diagnose);
                 weaken_nested_ptr_inc_dec(op_call, state);
                 return;
             }

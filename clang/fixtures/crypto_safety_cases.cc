@@ -2636,4 +2636,104 @@ void bad_rule_d_lambda_pp_alias_write() {
     wipe();
 }
 
+// Codex round 23 (PRRT_kwDOWaTJHM7JbrLh): propagate sensitive receivers into scalar out-params.
+struct SAFECPP_SENSITIVE SecretOutHolder {
+    u8 value = 0;
+    const u8* ptr = nullptr;
+    void read_ref(u8& out) const { out = value; }
+    void read_ptr(u8* out) const { *out = value; }
+    void read_addr(const u8*& out_p) const { out_p = ptr; }
+    void operator>>(u8& out) const { out = value; }
+};
+
+struct PublicOutHolder {
+    u8 value = 0;
+    void read_ref(u8& out) const { out = value; }
+};
+
+void bad_rule_c_sensitive_receiver_scalar_out_params(const SecretOutHolder& h) {
+    u8 out_ref = 0;
+    h.read_ref(out_ref);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out_ref) use_public(1);
+
+    u8 out_ptr = 0;
+    h.read_ptr(&out_ptr);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out_ptr) use_public(1);
+
+    u8 out_op = 0;
+    h >> out_op;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out_op) use_public(1);
+}
+
+u8 bad_rule_c_sensitive_receiver_ptr_offset_out_param(const SecretOutHolder& h, const u8* table) {
+    const u8* out_p = table;
+    h.read_addr(out_p);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *out_p;
+}
+
+void bad_rule_c_sensitive_receiver_pmf_out_param(const SecretOutHolder& h,
+                                                 void (SecretOutHolder::*pmf)(u8&) const) {
+    u8 out = 0;
+    (h.*pmf)(out);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void good_rule_c_public_receiver_scalar_out_param(const PublicOutHolder& h) {
+    u8 out = 0;
+    h.read_ref(out);
+    if (out) use_public(1);
+}
+
+void bad_rule_c_tainted_unannotated_receiver_scalar_out_param(u8 secret SAFECPP_SENSITIVE) {
+    PublicOutHolder h{};
+    h.value = secret;
+    u8 out = 0;
+    h.read_ref(out);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+// Codex round 23 (PRRT_kwDOWaTJHM7JbrLn): apply call effects to user-defined operator=.
+extern const u8 g_assign_lookup_table[256];
+
+struct UserAssignPtrHolder {
+    const u8* p = nullptr;
+    UserAssignPtrHolder& operator=(u8 offset) {
+        p = g_assign_lookup_table + offset;
+        return *this;
+    }
+};
+
+struct SAFECPP_SENSITIVE UserAssignKey {
+    u8 bytes[32]{};
+    UserAssignKey& operator=(const UserAssignKey& other) {
+        bytes[0] = other.bytes[0];
+        return *this;
+    }
+};
+
+u8 bad_rule_c_user_assign_op_taints_ptr_offset(u8 secret SAFECPP_SENSITIVE) {
+    UserAssignPtrHolder h{};
+    h = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *h.p;
+}
+
+void bad_rule_d_user_copy_assign_dirties_key(const UserAssignKey& other) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k')}}
+    UserAssignKey k{};
+    k = other;
+}
+
+u8 good_rule_c_user_assign_op_public_rhs() {
+    UserAssignPtrHolder h{};
+    h = 1;
+    return *h.p;
+}
+
 }  // namespace crypto_cases

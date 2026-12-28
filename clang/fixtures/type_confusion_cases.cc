@@ -3385,3 +3385,95 @@ int bad_activate_nontriv_ctor_and_dtor_subobject() {
     u.bad.x = 4;     // expected-warning {{[type] union type confusion: assigning to inactive non-trivial member 'bad' does not begin its lifetime; use placement new or safecpp::tagged_union}}
     return u.bad.x;  // expected-warning {{[type] union type confusion: reading inactive member 'bad' (active member is 'n')}}
 }
+
+// Codex P2 regression 54: mutable unions exposed through const-ref/ptr lambda captures
+struct ConstCapMutUnionHolder {
+    mutable RawPair u;
+};
+struct ConstCapPlainUnionHolder {
+    RawPair u;
+};
+union ConstCapMutMemberU {
+    mutable int a;
+    float b;
+};
+
+int bad_lambda_const_ref_capture_mutable_union() {
+    const ConstCapMutUnionHolder h{{.a = 1}};
+    auto f = [&h] { h.u.b = 2.0f; };
+    f();
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_lambda_implicit_ref_capture_mutable_union() {
+    const ConstCapMutUnionHolder h{{.a = 1}};
+    auto f = [&] { h.u.b = 2.0f; };
+    f();
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_lambda_init_ref_capture_mutable_union() {
+    const ConstCapMutUnionHolder h{{.a = 1}};
+    auto f = [&r = h] { r.u.b = 2.0f; };
+    f();
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_lambda_init_ptr_capture_mutable_union() {
+    const ConstCapMutUnionHolder h{{.a = 1}};
+    auto f = [p = &h] { p->u.b = 2.0f; };
+    f();
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+float bad_lambda_const_ref_capture_mut_member_union() {
+    const ConstCapMutMemberU u{.b = 2.0f};
+    auto f = [&u] { u.a = 1; };
+    f();
+    return u.b;  // expected-warning {{[type] unproven active union member 'b' on read}}
+}
+
+int ok_lambda_const_ref_capture_plain_union() {
+    const ConstCapPlainUnionHolder h{{.a = 1}};
+    auto f = [&h] { return &h; };
+    f();
+    return h.u.a;
+}
+
+// Codex P2 regression 55: respect user-provided default constructors on nested unions
+union UserCtorOverrideNsdmiU {
+    int a = 1;
+    float b;
+    UserCtorOverrideNsdmiU() { b = 2.0f; }
+};
+struct UserCtorOverrideNsdmiS {
+    UserCtorOverrideNsdmiU u;
+};
+union DefaultedNsdmiU {
+    int a = 1;
+    float b;
+    DefaultedNsdmiU() = default;
+};
+struct DefaultedNsdmiS {
+    DefaultedNsdmiU u;
+};
+
+int bad_nested_union_user_default_ctor_default_init() {
+    UserCtorOverrideNsdmiS s;
+    return s.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_nested_union_user_default_ctor_value_init() {
+    UserCtorOverrideNsdmiS s{};
+    return s.u.a;  // expected-warning {{[type] read from uninitialized union member 'a'}}
+}
+
+int ok_nested_union_defaulted_ctor_nsdmi() {
+    DefaultedNsdmiS s;
+    return s.u.a;
+}
+
+int ok_nested_union_defaulted_ctor_value_init_nsdmi() {
+    DefaultedNsdmiS s{};
+    return s.u.a;
+}

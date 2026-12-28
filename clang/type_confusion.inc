@@ -1013,6 +1013,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             }
             if (rd->isUnion()) {
                 if (ile->getNumInits() == 0) {
+                    if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd);
+                        cxx && cxx->hasUserProvidedDefaultConstructor()) {
+                        set_nested_unions_unknown(state, prefix, rd, depth);
+                        return;
+                    }
                     if (const FieldDecl* df = default_union_active_field(rd, true)) {
                         state.set_union(prefix, UnionState::active(df));
                         if (const Expr* field_init = df->getInClassInitializer()) {
@@ -1072,6 +1077,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
         if (rd->isUnion()) {
             if (is_value_init_expr(init)) {
+                if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd);
+                    cxx && cxx->hasUserProvidedDefaultConstructor()) {
+                    set_nested_unions_unknown(state, prefix, rd, depth);
+                    return;
+                }
                 if (const FieldDecl* df = default_union_active_field(rd, true)) {
                     state.set_union(prefix, UnionState::active(df));
                     if (const Expr* field_init = df->getInClassInitializer()) {
@@ -1238,6 +1248,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                            unsigned depth = 0) {
         if (!rd || !rd->isCompleteDefinition() || depth > 8) return;
         if (rd->isUnion()) {
+            if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd);
+                cxx && cxx->hasUserProvidedDefaultConstructor()) {
+                set_nested_unions_unknown(state, prefix, rd, depth);
+                return;
+            }
             const FieldDecl* df = default_union_active_field(rd, value_init);
             if (df) {
                 state.set_union(prefix, UnionState::active(df));
@@ -2391,16 +2406,37 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         bool TraverseConceptDecl(ConceptDecl*) { return true; }
         bool TraverseLambdaExpr(LambdaExpr* le) {
             if (!le) return true;
-            // Capturing a union or guarded pointer by non-const reference escapes it.
+            // Capturing a union or guarded pointer by non-const reference (or by const
+            // reference/pointer when it exposes a mutable union) escapes it.
             for (const LambdaCapture& cap : le->captures()) {
                 if (cap.capturesVariable() && cap.getCaptureKind() == LCK_ByRef) {
                     if (const auto* vd = dyn_cast_or_null<VarDecl>(cap.getCapturedVar())) {
-                        PathKey k;
-                        k.root = vd->getCanonicalDecl();
-                        if (!vd->getType().getNonReferenceType().isConstQualified()) {
+                        const QualType vt = vd->getType().getNonReferenceType();
+                        if (!vt.isConstQualified() || type_exposes_mutable_union(vt)) {
+                            PathKey k;
+                            k.root = vd->getCanonicalDecl();
                             state.escaped_roots.insert(k.root);
                             state.invalidate_union_prefix(k);
                             state.invalidate_guards_prefix(k);
+                            if (vd->isInitCapture() && vd->getInit()) {
+                                invalidate_escaped_expr(vd->getInit());
+                            }
+                        }
+                    }
+                } else if (cap.capturesVariable() && cap.getCaptureKind() == LCK_ByCopy) {
+                    if (const auto* vd = dyn_cast_or_null<VarDecl>(cap.getCapturedVar());
+                        vd && vd->isInitCapture() && vd->getInit()) {
+                        const QualType vt = vd->getType().getNonReferenceType();
+                        if (vt->isPointerType() &&
+                            (!vt->getPointeeType().isConstQualified() ||
+                             type_exposes_mutable_union(vt->getPointeeType()))) {
+                            const Expr* ie = strip_trivial(vd->getInit());
+                            if (const auto* uo = dyn_cast_or_null<UnaryOperator>(ie);
+                                uo && uo->getOpcode() == UO_AddrOf) {
+                                invalidate_escaped_expr(uo->getSubExpr());
+                            } else {
+                                invalidate_escaped_expr(ie);
+                            }
                         }
                     }
                 } else if (cap.capturesThis()) {

@@ -2899,9 +2899,19 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 dst_state.erase_tainted_offset_fields_subtree(dst);
         }
         const Expr* expr = unwrap_value_wrappers(init);
-        while (const auto* cast = dyn_cast_or_null<ExplicitCastExpr>(expr)) {
-            if (cast->getCastKind() != CK_NoOp) break;
-            expr = unwrap_value_wrappers(cast->getSubExpr());
+        while (expr) {
+            if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr);
+                cast && cast->getCastKind() == CK_NoOp) {
+                expr = unwrap_value_wrappers(cast->getSubExpr());
+            } else if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(expr)) {
+                expr = unwrap_value_wrappers(mte->getSubExpr());
+            } else if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(expr)) {
+                expr = unwrap_value_wrappers(bte->getSubExpr());
+            } else if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(expr)) {
+                expr = unwrap_value_wrappers(fce->getSubExpr());
+            } else {
+                break;
+            }
         }
         if (!expr) return;
         if (const auto* list = dyn_cast<InitListExpr>(expr)) {
@@ -3074,6 +3084,103 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         }
     }
 
+    void collect_call_arg_ptr_targets(llvm::ArrayRef<const Expr*> args,
+                                      const FunctionDecl* callee, const CryptoState& src_state,
+                                      std::set<WriteTarget>& mut_targets,
+                                      std::set<WriteTarget>& all_targets,
+                                      unsigned depth = 0) const {
+        if (depth > 8) return;
+        const unsigned num_params = callee ? callee->getNumParams() : 0;
+        for (unsigned i = 0; i < args.size(); ++i) {
+            const Expr* arg = args[i];
+            if (!arg) continue;
+            const QualType pt =
+                (callee && i < num_params) ? callee->getParamDecl(i)->getType() : arg->getType();
+            const QualType non_ref = pt.getNonReferenceType();
+            const bool is_mut_ptr = pt->isPointerType() &&
+                                    !pt->getPointeeType().isConstQualified() &&
+                                    !pt->isFunctionPointerType();
+            const bool is_const_ptr = pt->isPointerType() &&
+                                      pt->getPointeeType().isConstQualified() &&
+                                      !pt->isFunctionPointerType();
+            const bool is_mut_ref = pt->isReferenceType() && !non_ref.isConstQualified();
+            if (is_mut_ptr || is_const_ref_to_mut_ptr(pt)) {
+                std::set<WriteTarget> tmp;
+                collect_pointer_expr_targets(arg, src_state, tmp, depth + 1);
+                mut_targets.insert(tmp.begin(), tmp.end());
+                all_targets.insert(tmp.begin(), tmp.end());
+            } else if (is_const_ptr) {
+                std::set<WriteTarget> tmp;
+                collect_pointer_expr_targets(arg, src_state, tmp, depth + 1);
+                all_targets.insert(tmp.begin(), tmp.end());
+            } else if (is_mut_ref) {
+                if (non_ref->isPointerType()) {
+                    std::set<WriteTarget> tmp;
+                    collect_pointer_expr_targets(arg, src_state, tmp, depth + 1);
+                    mut_targets.insert(tmp.begin(), tmp.end());
+                    all_targets.insert(tmp.begin(), tmp.end());
+                } else if (non_ref->isRecordType()) {
+                    std::set<WriteTarget> tmp;
+                    collect_receiver_mutable_targets(arg, src_state, tmp, depth + 1);
+                    mut_targets.insert(tmp.begin(), tmp.end());
+                    all_targets.insert(tmp.begin(), tmp.end());
+                } else {
+                    llvm::SmallVector<WriteTarget, 4> wt;
+                    collect_write_targets(arg, src_state, wt, depth + 1);
+                    mut_targets.insert(wt.begin(), wt.end());
+                    all_targets.insert(wt.begin(), wt.end());
+                }
+            } else if (non_ref->isRecordType()) {
+                std::set<WriteTarget> tmp;
+                collect_receiver_mutable_targets(arg, src_state, tmp, depth + 1);
+                mut_targets.insert(tmp.begin(), tmp.end());
+                all_targets.insert(tmp.begin(), tmp.end());
+            } else if (pt->isReferenceType()) {
+                llvm::SmallVector<WriteTarget, 4> wt;
+                collect_write_targets(arg, src_state, wt, depth + 1);
+                all_targets.insert(wt.begin(), wt.end());
+            }
+        }
+    }
+
+    void add_record_ptr_field_targets(const FieldPath& root, QualType rec_type,
+                                      const std::set<WriteTarget>& mut_targets,
+                                      const std::set<WriteTarget>& all_targets,
+                                      CryptoState& dst_state, unsigned depth = 0) const {
+        if (depth > 8 || rec_type.isNull()) return;
+        if (mut_targets.empty() && all_targets.empty()) return;
+        const auto* rec = rec_type->getAsCXXRecordDecl();
+        const auto* def = rec ? rec->getDefinition() : nullptr;
+        if (!def) return;
+        for (const auto& base : def->bases()) {
+            add_record_ptr_field_targets(root, base.getType(), mut_targets, all_targets, dst_state,
+                                         depth + 1);
+        }
+        for (const auto* field : def->fields()) {
+            if (field->isUnnamedBitField()) continue;
+            FieldPath child = root;
+            child.second.push_back(field->getCanonicalDecl());
+            const QualType fty = field->getType().getNonReferenceType();
+            const QualType elem_ty =
+                fty->isArrayType() ? context.getBaseElementType(fty) : fty;
+            if (elem_ty->isPointerType() && !elem_ty->isFunctionPointerType()) {
+                const std::set<WriteTarget>& chosen =
+                    elem_ty->getPointeeType().isConstQualified() ? all_targets : mut_targets;
+                if (chosen.empty()) continue;
+                auto& out_set = dst_state.ptr_targets[child];
+                for (WriteTarget wt : chosen) {
+                    wt.is_weak = true;
+                    wt.via_indirection = true;
+                    out_set.insert(std::move(wt));
+                }
+                dst_state.ptr_unknown.insert(child);
+            } else if (elem_ty->isRecordType()) {
+                add_record_ptr_field_targets(child, elem_ty, mut_targets, all_targets, dst_state,
+                                             depth + 1);
+            }
+        }
+    }
+
     void apply_record_ptr_field_targets(const Expr* init, const FieldPath& dst,
                                         const CryptoState& src_state, CryptoState& dst_state,
                                         bool strong, unsigned depth = 0,
@@ -3086,9 +3193,19 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 dst_state.erase_ptr_targets_subtree(dst);
         }
         const Expr* expr = unwrap_value_wrappers(init);
-        while (const auto* cast = dyn_cast_or_null<ExplicitCastExpr>(expr)) {
-            if (cast->getCastKind() != CK_NoOp) break;
-            expr = unwrap_value_wrappers(cast->getSubExpr());
+        while (expr) {
+            if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr);
+                cast && cast->getCastKind() == CK_NoOp) {
+                expr = unwrap_value_wrappers(cast->getSubExpr());
+            } else if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(expr)) {
+                expr = unwrap_value_wrappers(mte->getSubExpr());
+            } else if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(expr)) {
+                expr = unwrap_value_wrappers(bte->getSubExpr());
+            } else if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(expr)) {
+                expr = unwrap_value_wrappers(fce->getSubExpr());
+            } else {
+                break;
+            }
         }
         if (!expr) return;
         if (const auto* list = dyn_cast<InitListExpr>(expr)) {
@@ -3230,12 +3347,26 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             return;
         }
-        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr);
-            ctor && ctor->getNumArgs() == 1 && ctor->getConstructor() &&
-            (ctor->getConstructor()->isCopyConstructor() ||
-             ctor->getConstructor()->isMoveConstructor())) {
-            apply_record_ptr_field_targets(ctor->getArg(0), dst, src_state, dst_state,
-                                           /*strong=*/false, depth + 1, merge_array);
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            const auto* cd = ctor->getConstructor();
+            if (cd && ctor->getNumArgs() == 1 &&
+                (cd->isCopyConstructor() || cd->isMoveConstructor())) {
+                apply_record_ptr_field_targets(ctor->getArg(0), dst, src_state, dst_state,
+                                               /*strong=*/false, depth + 1, merge_array);
+                return;
+            }
+            if (cd && (has_annot(cd, "safecpp.redacted") || is_ct_verdict_callee(cd) ||
+                       is_secure_zero_callee(cd)))
+                return;
+            std::set<WriteTarget> mut_targets;
+            std::set<WriteTarget> all_targets;
+            const llvm::ArrayRef<const Expr*> args(ctor->getArgs(), ctor->getNumArgs());
+            collect_call_arg_ptr_targets(args, cd, src_state, mut_targets, all_targets,
+                                         depth + 1);
+            const QualType dst_ty = expr->getType().getNonReferenceType();
+            if (dst_ty->isRecordType()) {
+                add_record_ptr_field_targets(dst, dst_ty, mut_targets, all_targets, dst_state);
+            }
             return;
         }
         FieldPath src_path;
@@ -3918,10 +4049,12 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             FieldPath child = root;
             child.second.push_back(field->getCanonicalDecl());
             const QualType fty = field->getType().getNonReferenceType();
-            if (fty->isPointerType()) {
+            const QualType elem_ty =
+                fty->isArrayType() ? context.getBaseElementType(fty) : fty;
+            if (elem_ty->isPointerType()) {
                 add_tainted_offset_path(child, state);
-            } else if (fty->isRecordType()) {
-                add_record_ptr_field_offsets(child, fty, state, depth + 1);
+            } else if (elem_ty->isRecordType()) {
+                add_record_ptr_field_offsets(child, elem_ty, state, depth + 1);
             }
         }
     }
@@ -4363,8 +4496,25 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 } else {
                     collect_write_targets(obj, state, targets);
                 }
+                std::set<WriteTarget> mcall_mut_targets;
+                std::set<WriteTarget> mcall_all_targets;
+                if (mcall_recv_ty->isRecordType() && !is_metadata_method_call(mcall) &&
+                    !has_annot(method, "safecpp.redacted") && !is_ct_verdict_callee(method) &&
+                    !is_secure_zero_callee(method)) {
+                    const llvm::ArrayRef<const Expr*> margs(mcall->getArgs(), mcall->getNumArgs());
+                    collect_call_arg_ptr_targets(margs, method, state, mcall_mut_targets,
+                                                 mcall_all_targets);
+                }
                 dirty_write_targets(targets, state);
                 weaken_ptr_targets_for_write_targets(targets, state);
+                if (!mcall_mut_targets.empty() || !mcall_all_targets.empty()) {
+                    for (const WriteTarget& t : targets) {
+                        const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                        if (!fp.first && fp.second.empty()) continue;
+                        add_record_ptr_field_targets(fp, mcall_recv_ty, mcall_mut_targets,
+                                                     mcall_all_targets, state);
+                    }
+                }
                 if (!is_metadata_method_call(mcall) && !has_annot(method, "safecpp.redacted") &&
                     !is_ct_verdict_callee(method) && !is_secure_zero_callee(method)) {
                     bool any_arg_sens = false;

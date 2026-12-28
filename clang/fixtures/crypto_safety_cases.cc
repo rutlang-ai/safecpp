@@ -4131,4 +4131,108 @@ u8 good_rule_c_ptr_array_member_clean(const u8* table) {
     return *q;
 }
 
+// Codex round 36 (PRRT_kwDOWaTJHM7JdpdR): include array fields in conservative offset propagation.
+struct CtorPtrArrayOffsetHolder {
+    const u8* p[1];
+    CtorPtrArrayOffsetHolder(const u8* t, u8 x) : p{t + x} {}
+    void set(const u8* t, u8 x) { p[0] = t + x; }
+};
+
+struct CtorRecArrayOffsetOuter {
+    PtrGetterHolder arr[2];
+    CtorRecArrayOffsetOuter(const u8* t, u8 x) : arr{{t}, {t + x}} {}
+};
+
+u8 bad_rule_c_ctor_ptr_array_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    CtorPtrArrayOffsetHolder h(table, secret);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 a = *h.p[0];
+
+    CtorPtrArrayOffsetHolder h2(table, 0);
+    h2.set(table, secret);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 b = *h2.p[0];
+
+    CtorRecArrayOffsetOuter o(table, secret);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 c = *o.arr[0].p;
+
+    return static_cast<u8>(a ^ b ^ c);
+}
+
+u8 good_rule_c_ctor_ptr_array_public(const u8* table, u8 pub) {
+    CtorPtrArrayOffsetHolder h(table, pub);
+    return *h.p[0];
+}
+
+// Codex round 36 (PRRT_kwDOWaTJHM7JdpdY): preserve constructor- and method-derived pointer aliases.
+struct CtorPtrAliasHolder {
+    u8* p;
+    CtorPtrAliasHolder(u8* q) : p(q) {}
+    void bind(u8* q) { p = q; }
+};
+
+struct CtorPtrAliasArrHolder {
+    u8* p[1];
+    CtorPtrAliasArrHolder(u8* q) : p{q} {}
+};
+
+struct CtorPtrAliasOuter {
+    CtorPtrAliasHolder h;
+    CtorPtrAliasOuter(u8* q) : h(q) {}
+};
+
+struct CtorConstSrcMutDst {
+    const u8* src;
+    u8* dst;
+    CtorConstSrcMutDst(const u8* s, u8* d) : src(s), dst(d) {}
+};
+
+void bad_rule_d_ctor_ptr_alias_after_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    CtorPtrAliasHolder h(key);
+    safecpp::secure_zero(key, sizeof(key));
+    fill_bytes(h.p, sizeof(key));
+}
+
+void bad_rule_d_ctor_ptr_alias_temp_assign() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    CtorPtrAliasHolder h(nullptr);
+    h = CtorPtrAliasHolder(key);
+    safecpp::secure_zero(key, sizeof(key));
+    fill_bytes(h.p, sizeof(key));
+}
+
+void bad_rule_d_ctor_ptr_alias_arr_and_outer() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[16]{};
+    CtorPtrAliasArrHolder ha(k1);
+    safecpp::secure_zero(k1, sizeof(k1));
+    fill_bytes(ha.p[0], sizeof(k1));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[16]{};
+    CtorPtrAliasOuter ho(k2);
+    safecpp::secure_zero(k2, sizeof(k2));
+    fill_bytes(ho.h.p, sizeof(k2));
+}
+
+void bad_rule_d_member_bind_after_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    CtorPtrAliasHolder h(nullptr);
+    h.bind(key);
+    safecpp::secure_zero(key, sizeof(key));
+    fill_bytes(h.p, sizeof(key));
+}
+
+void good_rule_d_ctor_const_src_mut_dst_no_fp(u8* out) {
+    SAFECPP_SENSITIVE u8 key[16]{};
+    CtorConstSrcMutDst c(key, out);
+    fill_bytes(c.dst, 16);
+    safecpp::secure_zero(key, sizeof(key));
+}
+
 }  // namespace crypto_cases

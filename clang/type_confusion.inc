@@ -3256,6 +3256,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
                 if (escapes) {
                     invalidate_escaped_expr(call->getArg(0));
+                } else if (is_ptr && pt.isConstQualified()) {
+                    record_const_alias(call->getArg(0));
                 }
                 return true;
             }

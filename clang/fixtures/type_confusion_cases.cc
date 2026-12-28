@@ -3625,6 +3625,14 @@ int bad_const_cast_through_reassigned_const_ptr_alias() {
     return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
 
+int bad_const_cast_through_builtin_addressof() {
+    RawPair u{.a = 1};
+    const RawPair* p = __builtin_addressof(u);
+    RawPair* mp = const_cast<RawPair*>(p);
+    mp->b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
 int bad_cstyle_const_removal_through_const_ref_alias() {
     RawPair u{.a = 1};
     const RawPair& q = u;

@@ -2279,8 +2279,9 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         return nullptr;
     }
 
-    const VarDecl* resolve_full_wipe_arg_var(const Expr* expr) const {
+    const VarDecl* resolve_full_wipe_arg_var(const Expr* expr, bool is_obj_arg) const {
         const Expr* cur = unwrap_value_wrappers(expr);
+        bool saw_addr = false;
         while (cur) {
             cur = unwrap_value_wrappers(cur);
             if (!cur) return nullptr;
@@ -2289,6 +2290,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 continue;
             }
             if (const auto* addr_op = safecpp_addr_of_operand(cur)) {
+                saw_addr = true;
                 const Expr* inner = unwrap_value_wrappers(addr_op);
                 if (const auto* sub = dyn_cast<ArraySubscriptExpr>(inner)) {
                     const auto* base = unwrap_value_wrappers(sub->getBase());
@@ -2306,6 +2308,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (const auto* ref = dyn_cast<DeclRefExpr>(cur)) {
                 const auto* var = dyn_cast<VarDecl>(ref->getDecl());
                 if (!var || var->getType()->isReferenceType()) return nullptr;
+                if (!is_obj_arg && !saw_addr && var->getType()->isPointerType()) return nullptr;
                 return var;
             }
             return nullptr;
@@ -2389,9 +2392,12 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (callee && is_secure_zero_callee(callee)) {
                 const VarDecl* target = nullptr;
                 if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
-                    target = resolve_full_wipe_arg_var(mcall->getImplicitObjectArgument());
+                    target = resolve_full_wipe_arg_var(mcall->getImplicitObjectArgument(),
+                                                       /*is_obj_arg=*/true);
                 } else if (call->getNumArgs() >= 1) {
-                    target = resolve_full_wipe_arg_var(call->getArg(0));
+                    const bool is_obj_arg = callee->getNumParams() >= 1 &&
+                                            callee->getParamDecl(0)->getType()->isReferenceType();
+                    target = resolve_full_wipe_arg_var(call->getArg(0), is_obj_arg);
                 }
                 if (target && candidates.count(target)) {
                     const QualType ty = target->getType();
@@ -2449,7 +2455,11 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
         auto transfer = [&](const Stmt* s, std::set<const VarDecl*>& st, unsigned depth,
                             auto&& self) -> void {
-            if (!s || depth > 24) return;
+            if (!s) return;
+            if (depth > 24) {
+                st.clear();
+                return;
+            }
             if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(s)) return;
             if (const auto* call = dyn_cast<CallExpr>(s)) {
                 transfer_call_like(call, st, self, depth);
@@ -2459,7 +2469,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 for (const Expr* arg : ctor->arguments())
                     if (arg) self(arg, st, depth + 1, self);
                 const auto* cd = ctor->getConstructor();
-                if (!cd) return;
+                if (!cd) {
+                    st.clear();
+                    return;
+                }
                 const unsigned num_params = cd->getNumParams();
                 for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                     if (i >= num_params) {
@@ -2702,6 +2715,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     collect_pointer_expr_targets(arg, state, ptr_targets);
                     for (const WriteTarget& wt : ptr_targets) pointees.push_back(wt);
                     dirty_write_targets(pointees, state);
+                    weaken_ptr_targets_for_write_targets(pointees, state);
                 }
             } else if (arg->getType()->isPointerType()) {
                 std::set<WriteTarget> ptr_targets;

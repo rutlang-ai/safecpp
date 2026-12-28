@@ -1460,4 +1460,40 @@ void bad_rule_d_lambda_try_catch_missing_wipe() {
     }
 }
 
+void bad_lambda_wipes_pointee_not_sensitive_ptr(u8* other) {
+    // Note: `is_rule_d_tracked_local` currently tracks only arrays/records (not pointer
+    // locals), so Rule D does not warn on `p`; `resolve_full_wipe_arg_var` still rejects
+    // `secure_zero(p, sizeof(p))` so it can never be credited as wiping `p` itself.
+    SAFECPP_SENSITIVE u8* p = other;
+    p = other;
+    auto wipe = [&] { safecpp::secure_zero(p, sizeof(p)); };
+    wipe();
+}
+
+void good_lambda_wipes_sensitive_ptr_addr(u8* other) {
+    SAFECPP_SENSITIVE u8* p = other;
+    p = other;
+    auto wipe = [&] { safecpp::secure_zero(&p, sizeof(p)); };
+    wipe();
+}
+
+void good_lambda_secure_zero_object_array() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    auto wipe = [&] { safecpp::secure_zero_object(key); };
+    wipe();
+}
+
+void redirect_holder_ptr_ref(MutPtrHolder*& hp);
+
+void bad_rule_d_struct_ptr_ref_redirect_pointee() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    MutPtrHolder h{key};
+    MutPtrHolder* hp = &h;
+    redirect_holder_ptr_ref(hp);
+    safecpp::secure_zero(h.p, sizeof(key));
+}
+
 }  // namespace crypto_cases

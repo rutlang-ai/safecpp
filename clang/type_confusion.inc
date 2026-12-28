@@ -2120,10 +2120,36 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         return true;
     }
 
-    // Extract `(obj_key, derived_record)` from a `dynamic_cast<Derived*>(obj)` expression.
+    bool has_unique_base_subobject(const CXXRecordDecl* derived,
+                                   const CXXRecordDecl* base) const {
+        if (!derived || !base || !derived->hasDefinition() || !base->hasDefinition()) return false;
+        const CXXRecordDecl* d = derived->getCanonicalDecl();
+        const CXXRecordDecl* b = base->getCanonicalDecl();
+        if (d == b) return true;
+        CXXBasePaths paths(/*FindAmbiguities=*/true, /*RecordPaths=*/true,
+                           /*DetectVirtual=*/true);
+        if (!d->lookupInBases(
+                [b](const CXXBaseSpecifier* spec, CXXBasePath&) {
+                    const auto* rd = spec->getType()->getAsCXXRecordDecl();
+                    return rd && rd->getCanonicalDecl() == b;
+                },
+                paths)) {
+            return false;
+        }
+#if LLVM_VERSION_MAJOR >= 22
+        const CanQualType b_ty = context.getCanonicalTagType(b);
+#else
+        const CanQualType b_ty =
+            context.getCanonicalType(context.getRecordType(const_cast<CXXRecordDecl*>(b)));
+#endif
+        return !paths.isAmbiguous(b_ty);
+    }
+
+    // Extract `(obj_key, derived_record, source_record)` from `dynamic_cast<Derived*>(obj)`.
     static bool match_dynamic_cast_ptr(const Expr* expr,
                                        PathKey& obj_out,
-                                       const CXXRecordDecl*& derived_out) {
+                                       const CXXRecordDecl*& derived_out,
+                                       const CXXRecordDecl*& source_out) {
         if (!expr) return false;
         expr = strip_trivial(expr);
         const auto* dc = dyn_cast<CXXDynamicCastExpr>(expr);
@@ -2132,9 +2158,88 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         if (!dst->isPointerType()) return false;
         const auto* to_rd = dst->getPointeeCXXRecordDecl();
         if (!to_rd) return false;
+        const QualType src = dc->getSubExpr()->getType().getCanonicalType();
+        if (!src->isPointerType()) return false;
+        const auto* from_rd = src->getPointeeCXXRecordDecl();
+        if (!from_rd) return false;
         if (!extract_path_key(dc->getSubExpr(), obj_out)) return false;
         derived_out = to_rd->getCanonicalDecl();
+        source_out = from_rd->getCanonicalDecl();
         return true;
+    }
+
+    // Match `d == b`, `static_cast<const Base*>(d) == b`, or
+    // `dynamic_cast<Derived*>(b) == b` proving the cast result refers to the same
+    // base subobject as `b` (ruling out cross-casts from sibling bases).
+    bool match_dyncast_identity_eq(const Expr* maybe_dyncast_side,
+                                   const Expr* base_side,
+                                   const FlowState& state,
+                                   PathKey& obj_out,
+                                   const CXXRecordDecl*& derived_out) const {
+        if (!maybe_dyncast_side || !base_side) return false;
+        const QualType cmp_lhs_ty = maybe_dyncast_side->getType().getCanonicalType();
+        const QualType cmp_rhs_ty = base_side->getType().getCanonicalType();
+        if (!cmp_lhs_ty->isPointerType() || !cmp_rhs_ty->isPointerType()) return false;
+        const auto* cmp_lhs_rd = cmp_lhs_ty->getPointeeCXXRecordDecl();
+        const auto* cmp_rhs_rd = cmp_rhs_ty->getPointeeCXXRecordDecl();
+        if (!cmp_lhs_rd || !cmp_rhs_rd) return false;
+        const CXXRecordDecl* base_rd = cmp_lhs_rd->getCanonicalDecl();
+        if (base_rd != cmp_rhs_rd->getCanonicalDecl()) return false;
+
+        PathKey base_key;
+        const Expr* base_expr = strip_trivial(base_side);
+        if (!base_expr || !extract_path_key(base_expr, base_key)) return false;
+        const QualType raw_base_ty = base_expr->getType().getCanonicalType();
+        if (!raw_base_ty->isPointerType()) return false;
+        const auto* raw_base_rd = raw_base_ty->getPointeeCXXRecordDecl();
+        if (!raw_base_rd || raw_base_rd->getCanonicalDecl() != base_rd) return false;
+
+        const Expr* cur = maybe_dyncast_side;
+        for (unsigned depth = 0; cur && depth < 8; ++depth) {
+            cur = strip_trivial(cur);
+            if (!cur) return false;
+            if (const auto* ice = dyn_cast<ImplicitCastExpr>(cur);
+                ice && (ice->getCastKind() == CK_DerivedToBase ||
+                        ice->getCastKind() == CK_UncheckedDerivedToBase)) {
+                cur = ice->getSubExpr();
+                continue;
+            }
+            if (const auto* sc = dyn_cast<CXXStaticCastExpr>(cur)) {
+                const QualType dst = sc->getTypeAsWritten().getCanonicalType();
+                const auto* dst_rd = dst->isPointerType() ? dst->getPointeeCXXRecordDecl() : nullptr;
+                if (dst_rd && dst_rd->getCanonicalDecl() == base_rd) {
+                    cur = sc->getSubExpr();
+                    continue;
+                }
+            }
+            break;
+        }
+        if (!cur) return false;
+
+        PathKey dc_obj;
+        const CXXRecordDecl* dc_derived = nullptr;
+        const CXXRecordDecl* dc_source = nullptr;
+        if (match_dynamic_cast_ptr(cur, dc_obj, dc_derived, dc_source)) {
+            if (dc_obj == base_key && dc_source == base_rd &&
+                has_unique_base_subobject(dc_derived, base_rd)) {
+                obj_out = dc_obj;
+                derived_out = dc_derived;
+                return true;
+            }
+            return false;
+        }
+        if (const auto* dre = dyn_cast<DeclRefExpr>(cur)) {
+            if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                auto it = state.dyn_cast_aliases.find(vd->getCanonicalDecl());
+                if (it != state.dyn_cast_aliases.end() && it->second.first == base_key &&
+                    has_unique_base_subobject(it->second.second, base_rd)) {
+                    obj_out = it->second.first;
+                    derived_out = it->second.second;
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     static bool is_crtp_downcast(const ExplicitCastExpr* cast,
@@ -2441,9 +2546,16 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         return;
                     }
                 }
-                // `base->kind == Kind::Derived`
+                // `base->kind == Kind::Derived` or `d == base` /
+                // `static_cast<const Base*>(d) == base` / `dynamic_cast<Derived*>(base) == base`
                 if (eq_holds) {
                     PathKey obj_key;
+                    const CXXRecordDecl* id_derived = nullptr;
+                    if (match_dyncast_identity_eq(lhs, rhs, state, obj_key, id_derived) ||
+                        match_dyncast_identity_eq(rhs, lhs, state, obj_key, id_derived)) {
+                        state.proven_derived[obj_key].insert(id_derived);
+                        return;
+                    }
                     const EnumConstantDecl* ecd = nullptr;
                     if (extract_enum_const(rhs, ecd) &&
                         extract_tag_object(lhs, state, context, obj_key, ecd)) {
@@ -2456,11 +2568,18 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             }
             return;
         }
-        // `if (dynamic_cast<Derived*>(base))`
+        // `if (dynamic_cast<Derived*>(base))` — only proves a static downcast from `base`
+        // when `Derived` is `final` and contains a unique `Base` subobject (otherwise a
+        // cross-cast from a sibling `Other : Base` subobject in `Most : Derived, Other`
+        // succeeds while `static_cast<Derived*>(base)` is UB).
         PathKey dc_obj;
         const CXXRecordDecl* dc_derived = nullptr;
-        if (polarity && match_dynamic_cast_ptr(cond, dc_obj, dc_derived)) {
-            state.proven_derived[dc_obj].insert(dc_derived);
+        const CXXRecordDecl* dc_source = nullptr;
+        if (polarity && match_dynamic_cast_ptr(cond, dc_obj, dc_derived, dc_source)) {
+            if (dc_derived->hasAttr<FinalAttr>() &&
+                has_unique_base_subobject(dc_derived, dc_source)) {
+                state.proven_derived[dc_obj].insert(dc_derived);
+            }
             return;
         }
         // `if (d)` where `auto* d = dynamic_cast<Derived*>(base);`
@@ -2468,7 +2587,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (const auto* dre = dyn_cast<DeclRefExpr>(cond)) {
                 if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
                     auto it = state.dyn_cast_aliases.find(vd->getCanonicalDecl());
-                    if (it != state.dyn_cast_aliases.end()) {
+                    if (it != state.dyn_cast_aliases.end() &&
+                        it->second.second->hasAttr<FinalAttr>()) {
                         state.proven_derived[it->second.first].insert(it->second.second);
                     }
                 }
@@ -3843,8 +3963,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (init) {
                     PathKey obj_key;
                     const CXXRecordDecl* dc_cls = nullptr;
-                    if (match_dynamic_cast_ptr(init, obj_key, dc_cls)) {
-                        state.dyn_cast_aliases[canon] = {obj_key, dc_cls};
+                    const CXXRecordDecl* dc_src = nullptr;
+                    if (match_dynamic_cast_ptr(init, obj_key, dc_cls, dc_src)) {
+                        if (self.has_unique_base_subobject(dc_cls, dc_src)) {
+                            state.dyn_cast_aliases[canon] = {obj_key, dc_cls};
+                        }
                     } else if (extract_tag_object(init, state, self.context, obj_key)) {
                         state.tag_aliases[canon] = obj_key;
                     }
@@ -4122,8 +4245,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (lhs_key.fields.empty() && lhs_key.root) {
                     PathKey obj_key;
                     const CXXRecordDecl* dc_cls = nullptr;
-                    if (match_dynamic_cast_ptr(rhs, obj_key, dc_cls)) {
-                        state.dyn_cast_aliases[lhs_key.root] = {obj_key, dc_cls};
+                    const CXXRecordDecl* dc_src = nullptr;
+                    if (match_dynamic_cast_ptr(rhs, obj_key, dc_cls, dc_src)) {
+                        if (self.has_unique_base_subobject(dc_cls, dc_src)) {
+                            state.dyn_cast_aliases[lhs_key.root] = {obj_key, dc_cls};
+                        }
                     } else if (extract_tag_object(rhs, state, self.context, obj_key)) {
                         state.tag_aliases[lhs_key.root] = obj_key;
                     }

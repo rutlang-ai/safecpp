@@ -505,17 +505,17 @@ Derived* ok_dynamic_cast(Base* b) {
     return dynamic_cast<Derived*>(b);
 }
 
-Derived* ok_guard_dynamic_cast_cmp(Base* b) {
+Derived* bad_guard_nonfinal_dynamic_cast_cmp(Base* b) {
     if (dynamic_cast<Derived*>(b) != nullptr) {
-        return static_cast<Derived*>(b);
+        return static_cast<Derived*>(b);  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via static_cast without verified type-tag guard}}
     }
     return nullptr;
 }
 
-Derived* ok_guard_dynamic_cast_alias(Base* b) {
+Derived* bad_guard_nonfinal_dynamic_cast_alias(Base* b) {
     if (auto* d = dynamic_cast<Derived*>(b)) {
         (void)d;
-        return static_cast<Derived*>(b);
+        return static_cast<Derived*>(b);  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via static_cast without verified type-tag guard}}
     }
     return nullptr;
 }
@@ -913,9 +913,9 @@ int ok_cis_compatible_nested_struct() {
 }
 
 // Codex P2 regression 3: dereferenced reference downcast matches pointer guard
-Derived& ok_ref_downcast_from_dyncast_guard(Base* b, Derived& fallback) {
+Derived& bad_ref_downcast_from_nonfinal_dyncast_guard(Base* b, Derived& fallback) {
     if (dynamic_cast<Derived*>(b)) {
-        return static_cast<Derived&>(*b);
+        return static_cast<Derived&>(*b);  // expected-warning {{[type] type confusion: unsafe downcast from 'Base&' to 'Derived&' via static_cast without verified type-tag guard}}
     }
     return fallback;
 }
@@ -5405,4 +5405,168 @@ int ok_cond_receiver_branch_local_call(bool cond) {
 void ok_comma_receiver_active_dtor() {
     RecvUnion u{.s = {7}};
     ((void)0, u.s).~RecvS();
+}
+
+// 88. Round 45: distinguish cross-casts from sound static downcasts
+struct CrossBase {
+    virtual ~CrossBase() = default;
+};
+
+struct CrossD : CrossBase {
+    int x = 0;
+};
+
+struct CrossOther : CrossBase {
+    int y = 0;
+};
+
+struct CrossMost : CrossD, CrossOther {};
+
+struct CrossFinalMost final : CrossD, CrossOther {};
+
+struct CrossFinalD final : CrossBase {
+    int x = 0;
+};
+
+struct CrossMid : CrossBase {
+    int m = 0;
+};
+
+struct CrossFinalSub final : CrossMid {
+    int z = 0;
+};
+
+struct CrossVBase : virtual CrossBase {};
+struct CrossMixedFinal final : CrossD, CrossVBase {};
+
+CrossD* bad_dyncast_crosscast_static_downcast(CrossMost* m) {
+    CrossBase* b = static_cast<CrossOther*>(m);
+    if (dynamic_cast<CrossD*>(b)) {
+        return static_cast<CrossD*>(b);  // expected-warning {{[type] type confusion: unsafe downcast from 'CrossBase*' to 'CrossD*' via static_cast without verified type-tag guard}}
+    }
+    return nullptr;
+}
+
+CrossD* bad_dyncast_final_most_ambiguous_base(CrossBase* b) {
+    if (dynamic_cast<CrossFinalMost*>(b)) {
+        return static_cast<CrossD*>(b);  // expected-warning {{[type] type confusion: unsafe downcast from 'CrossBase*' to 'CrossD*' via static_cast without verified type-tag guard}}
+    }
+    return nullptr;
+}
+
+CrossOther* bad_dyncast_final_most_other_ambiguous_base(CrossBase* b) {
+    if (dynamic_cast<CrossFinalMost*>(b)) {
+        return static_cast<CrossOther*>(b);  // expected-warning {{[type] type confusion: unsafe downcast from 'CrossBase*' to 'CrossOther*' via static_cast without verified type-tag guard}}
+    }
+    return nullptr;
+}
+
+CrossD* bad_dyncast_mixed_virtual_nonvirtual_final(CrossBase* b) {
+    if (dynamic_cast<CrossMixedFinal*>(b)) {
+        return static_cast<CrossD*>(b);  // expected-warning {{[type] type confusion: unsafe downcast from 'CrossBase*' to 'CrossD*' via static_cast without verified type-tag guard}}
+    }
+    return nullptr;
+}
+
+CrossD* bad_dyncast_alias_compare_wrong_base(CrossBase* b, CrossBase* other_b) {
+    auto* d = dynamic_cast<CrossD*>(b);
+    if (d == other_b) {
+        return static_cast<CrossD*>(b);  // expected-warning {{[type] type confusion: unsafe downcast from 'CrossBase*' to 'CrossD*' via static_cast without verified type-tag guard}}
+    }
+    return nullptr;
+}
+
+CrossD* bad_dyncast_alias_ne_compare(CrossBase* b) {
+    auto* d = dynamic_cast<CrossD*>(b);
+    if (d != b) {
+        return static_cast<CrossD*>(b);  // expected-warning {{[type] type confusion: unsafe downcast from 'CrossBase*' to 'CrossD*' via static_cast without verified type-tag guard}}
+    }
+    return nullptr;
+}
+
+CrossFinalD* ok_dyncast_final_unique_base(CrossBase* b) {
+    if (dynamic_cast<CrossFinalD*>(b) != nullptr) {
+        return static_cast<CrossFinalD*>(b);
+    }
+    return nullptr;
+}
+
+CrossFinalD* ok_dyncast_final_alias(CrossBase* b) {
+    if (auto* d = dynamic_cast<CrossFinalD*>(b)) {
+        (void)d;
+        return static_cast<CrossFinalD*>(b);
+    }
+    return nullptr;
+}
+
+CrossFinalD& ok_dyncast_final_ref_downcast(CrossBase* b, CrossFinalD& fallback) {
+    if (dynamic_cast<CrossFinalD*>(b)) {
+        return static_cast<CrossFinalD&>(*b);
+    }
+    return fallback;
+}
+
+CrossMid* ok_dyncast_final_sub_to_mid(CrossBase* b) {
+    if (dynamic_cast<CrossFinalSub*>(b)) {
+        return static_cast<CrossMid*>(b);
+    }
+    return nullptr;
+}
+
+CrossD* ok_dyncast_subobject_identity_explicit_cast(CrossBase* b) {
+    if (auto* d = dynamic_cast<CrossD*>(b)) {
+        if (static_cast<const CrossBase*>(d) == b) {
+            return static_cast<CrossD*>(b);
+        }
+    }
+    return nullptr;
+}
+
+CrossD* ok_dyncast_subobject_identity_implicit_cmp(CrossBase* b) {
+    auto* d = dynamic_cast<CrossD*>(b);
+    if (b == d) {
+        return static_cast<CrossD*>(b);
+    }
+    return nullptr;
+}
+
+CrossD* ok_dyncast_inline_identity_cmp(CrossBase* b) {
+    if (dynamic_cast<CrossD*>(b) == b) {
+        return static_cast<CrossD*>(b);
+    }
+    return nullptr;
+}
+
+const CrossD* ok_dyncast_const_identity_cmp(const CrossBase* b) {
+    if (const auto* d = dynamic_cast<const CrossD*>(b)) {
+        if (static_cast<const CrossBase*>(d) == b) {
+            return static_cast<const CrossD*>(b);
+        }
+    }
+    return nullptr;
+}
+
+CrossD* ok_dyncast_direct_use_without_static_cast(CrossBase* b) {
+    if (auto* d = dynamic_cast<CrossD*>(b)) {
+        return d;
+    }
+    return nullptr;
+}
+
+CrossD* bad_dyncast_identity_lost_after_reassign_alias(CrossBase* b, CrossD* other_d) {
+    auto* d = dynamic_cast<CrossD*>(b);
+    d = other_d;
+    if (d == b) {
+        return static_cast<CrossD*>(b);  // expected-warning {{[type] type confusion: unsafe downcast from 'CrossBase*' to 'CrossD*' via static_cast without verified type-tag guard}}
+    }
+    return nullptr;
+}
+
+CrossD* bad_dyncast_identity_lost_after_reassign_base(CrossBase* b, CrossBase* other_b) {
+    auto* d = dynamic_cast<CrossD*>(b);
+    b = other_b;
+    if (d == b) {
+        return static_cast<CrossD*>(b);  // expected-warning {{[type] type confusion: unsafe downcast from 'CrossBase*' to 'CrossD*' via static_cast without verified type-tag guard}}
+    }
+    return nullptr;
 }

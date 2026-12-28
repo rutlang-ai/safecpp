@@ -4477,3 +4477,83 @@ int ok_self_ref_assign_to_other_ptr_in_init(RawPair** out) {
     SelfPtrHolder h{{.a = 1}, (*out = &h.u, &h.u)};
     return h.u.a;
 }
+
+// Codex P2 regression 74: snapshot copy-source union facts before aliased-write invalidation
+int ok_ptr_union_copy_assign(RawPair* p, RawPair* q) {
+    p->a = 1;
+    *q = *p;
+    return q->a;
+}
+
+int ok_ptr_union_self_assign(RawPair* p) {
+    p->a = 1;
+    *p = *p;
+    return p->a;
+}
+
+int ok_ptr_union_move_assign(RawPair* p, RawPair* q) {
+    p->a = 1;
+    *q = std::move(*p);
+    return q->a;
+}
+
+int ok_ref_union_copy_assign(RawPair& r1, RawPair& r2) {
+    r1.a = 1;
+    r2 = r1;
+    return r2.a;
+}
+
+int ok_ptr_struct_nested_union_copy_assign(OuterUnionHolder* sa, OuterUnionHolder* sb) {
+    sa->u.a = 1;
+    *sb = *sa;
+    return sb->u.a;
+}
+
+struct NestedInnerWrap {
+    RawPair i;
+};
+union NestedOuterAlt {
+    NestedInnerWrap s;
+    int n;
+};
+
+int ok_ptr_nested_union_alt_copy_assign(NestedOuterAlt* pa, NestedOuterAlt* pb) {
+    pa->s.i.a = 1;
+    *pb = *pa;
+    return pb->s.i.a;
+}
+
+float bad_ptr_nested_union_alt_copy_assign_inactive(NestedOuterAlt* pa, NestedOuterAlt* pb) {
+    pa->s.i.a = 1;
+    *pb = *pa;
+    return pb->s.i.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int ok_escaped_local_to_ptr_copy_assign(RawPair* q) {
+    RawPair u{.a = 1};
+    RawPair* alias = &u;
+    (void)alias;
+    u.a = 1;
+    *q = u;
+    return q->a;
+}
+
+int bad_ptr_union_copy_assign_wrong_member(RawPair* p, RawPair* q) {
+    p->b = 2.0f;
+    *q = *p;
+    return q->a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+
+int bad_ptr_union_copy_assign_invalidates_third_ptr(RawPair* p, RawPair* q, RawPair* r) {
+    r->a = 1;
+    p->b = 2.0f;
+    *q = *p;
+    return r->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_ptr_union_nontrivial_copy_assign(UserAssignOuter* p, UserAssignOuter* q) {
+    p->u.a = 1;
+    q->u.a = 1;
+    *q = *p;
+    return q->u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}

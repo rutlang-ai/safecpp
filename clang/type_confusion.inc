@@ -1141,7 +1141,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                      const Expr* init,
                                      bool is_assign = false,
                                      bool is_move_op = false,
-                                     unsigned depth = 0) {
+                                     unsigned depth = 0,
+                                     const FlowState* src_state = nullptr) {
         if (!init || depth > 8) return;
         obj_type = obj_type.getCanonicalType().getUnqualifiedType();
         const RecordDecl* rd = obj_type->getAsRecordDecl();
@@ -1189,7 +1190,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     PathKey base_prefix = prefix;
                     base_prefix.fields.push_back(brd->getCanonicalDecl());
                     seed_union_from_init(state, base_prefix, base.getType(), base_init, false,
-                                         false, depth + 1);
+                                         false, depth + 1, src_state);
                 }
             }
             for (const FieldDecl* fd : rd->fields()) {
@@ -1201,7 +1202,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 PathKey child = prefix;
                 child.fields.push_back(fd->getCanonicalDecl());
                 seed_union_from_init(state, child, fd->getType(), field_init, false, false,
-                                     depth + 1);
+                                     depth + 1, src_state);
             }
         };
         if (const auto* ile = dyn_cast<InitListExpr>(init)) {
@@ -1227,7 +1228,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                             PathKey child = prefix;
                             child.fields.push_back(df->getCanonicalDecl());
                             seed_union_from_init(state, child, df->getType(), field_init, false,
-                                                 false, depth + 1);
+                                                 false, depth + 1, src_state);
                         }
                     } else {
                         state.set_union(prefix, UnionState::unknown());
@@ -1240,7 +1241,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     child.fields.push_back(active->getCanonicalDecl());
                     if (ile->getNumInits() >= 1) {
                         seed_union_from_init(state, child, active->getType(), ile->getInit(0),
-                                             false, false, depth + 1);
+                                             false, false, depth + 1, src_state);
                     }
                     return;
                 }
@@ -1284,7 +1285,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     PathKey child = prefix;
                     child.fields.push_back(first);
                     seed_union_from_init(state, child, first->getType(), inits[0], false, false,
-                                         depth + 1);
+                                         depth + 1, src_state);
                 } else {
                     state.set_union(prefix, UnionState::unknown());
                 }
@@ -1340,7 +1341,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     PathKey src_key;
                     if (has_trivial_union_copy_or_move(rd, ce_is_move, is_assign) &&
                         extract_path_key(copy_src, src_key)) {
-                        copy_union_and_nested(state, prefix, src_key);
+                        copy_union_and_nested(state, prefix, src_key, src_state);
                         return;
                     }
                 }
@@ -1350,7 +1351,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (has_trivial_union_copy_or_move(rd, is_move_op || (init && init->isXValue()),
                                                is_assign) &&
                 extract_path_key(unwrap_move_forward_cast(init), src_key)) {
-                copy_union_and_nested(state, prefix, src_key);
+                copy_union_and_nested(state, prefix, src_key, src_state);
                 return;
             }
             // External return value or user-provided constructor.
@@ -1401,7 +1402,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         // Copy from another tracked struct.
         PathKey src_key;
         if (extract_path_key(copy_src, src_key)) {
-            copy_nested_unions(state, prefix, src_key, rd, is_move, is_assign);
+            copy_nested_unions(state, prefix, src_key, rd, is_move, is_assign, 0, src_state);
             return;
         }
         if (const auto* ce = dyn_cast<CXXConstructExpr>(init)) {
@@ -1631,12 +1632,14 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
     static void copy_union_and_nested(FlowState& state,
                                       const PathKey& dst_key,
-                                      const PathKey& src_key) {
-        const UnionState src_root = state.lookup_union(src_key, src_key.is_local_object());
+                                      const PathKey& src_key,
+                                      const FlowState* src_state = nullptr) {
+        const FlowState& src = src_state ? *src_state : state;
+        const UnionState src_root = src.lookup_union(src_key, src_key.is_local_object());
         const size_t src_len = src_key.fields.size();
         // Snapshot before mutating `dst_key` so self-assignment (`u = u`) stays sound.
         llvm::SmallVector<std::pair<PathKey, UnionState>, 8> nested_snapshot;
-        for (const auto& kv : state.unions) {
+        for (const auto& kv : src.unions) {
             if (kv.first.has_prefix(src_key) && kv.first.fields.size() > src_len) {
                 nested_snapshot.push_back(kv);
             }
@@ -1661,11 +1664,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                    const RecordDecl* rd,
                                    bool is_move = false,
                                    bool is_assign = false,
-                                   unsigned depth = 0) {
+                                   unsigned depth = 0,
+                                   const FlowState* src_state = nullptr) {
         if (!rd || !rd->isCompleteDefinition() || depth > 8) return;
         if (rd->isUnion()) {
             if (has_trivial_union_copy_or_move(rd, is_move, is_assign)) {
-                copy_union_and_nested(state, dst_prefix, src_prefix);
+                copy_union_and_nested(state, dst_prefix, src_prefix, src_state);
             } else {
                 reset_strict_nested_unions(state, dst_prefix, UnionState::unknown());
                 state.set_union(dst_prefix, UnionState::unknown());
@@ -1685,7 +1689,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 dbase.fields.push_back(brd->getCanonicalDecl());
                 PathKey sbase = src_prefix;
                 sbase.fields.push_back(brd->getCanonicalDecl());
-                copy_nested_unions(state, dbase, sbase, brd, is_move, is_assign, depth + 1);
+                copy_nested_unions(state, dbase, sbase, brd, is_move, is_assign, depth + 1,
+                                   src_state);
             }
         }
         for (const FieldDecl* fd : rd->fields()) {
@@ -1695,7 +1700,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             dchild.fields.push_back(fd->getCanonicalDecl());
             PathKey schild = src_prefix;
             schild.fields.push_back(fd->getCanonicalDecl());
-            copy_nested_unions(state, dchild, schild, frd, is_move, is_assign, depth + 1);
+            copy_nested_unions(state, dchild, schild, frd, is_move, is_assign, depth + 1,
+                               src_state);
         }
     }
 
@@ -3272,10 +3278,19 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             }
 
             // Writing through a pointer/this/unresolved lvalue may alias any other
-            // pointee-rooted union or guarded object, so invalidate before recording
-            // the newly written active member for `lhs` itself.
+            // pointee-rooted union or guarded object, so snapshot copy-source union
+            // facts first and then invalidate before seeding `lhs` itself.
             const bool is_aliased_write = !has_lhs_key || state.is_aliased_key(lhs_key);
+            FlowState pre_src_state;
+            const FlowState* src_snapshot = nullptr;
             if (is_aliased_write) {
+                if (const RecordDecl* lhs_rd =
+                        lhs->getType().getCanonicalType()->getAsRecordDecl();
+                    lhs_rd && record_contains_union(lhs_rd)) {
+                    pre_src_state.unions = state.unions;
+                    pre_src_state.local_union_keys = state.local_union_keys;
+                    src_snapshot = &pre_src_state;
+                }
                 state.invalidate_all_deref_unions();
                 state.invalidate_all_deref_guards();
             }
@@ -3300,7 +3315,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                 lhs->getType().getCanonicalType()->getAsRecordDecl()) {
                             if (record_contains_union(rd)) {
                                 seed_union_from_init(state, lhs_key, lhs->getType(), rhs,
-                                                     /*is_assign=*/true, is_move_assign);
+                                                     /*is_assign=*/true, is_move_assign, 0,
+                                                     src_snapshot);
                             }
                         }
                     }
@@ -3324,7 +3340,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                             }
                             if (ok) {
                                 seed_union_from_init(state, mkey, mf->getType(), rhs,
-                                                     /*is_assign=*/true, is_move_assign);
+                                                     /*is_assign=*/true, is_move_assign, 0,
+                                                     src_snapshot);
                             }
                         }
                     }
@@ -3335,7 +3352,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (const RecordDecl* rd = lhs->getType().getCanonicalType()->getAsRecordDecl()) {
                 if (record_contains_union(rd) && has_lhs_key) {
                     seed_union_from_init(state, lhs_key, lhs->getType(), rhs, /*is_assign=*/true,
-                                         is_move_assign);
+                                         is_move_assign, 0, src_snapshot);
                 }
             }
         }

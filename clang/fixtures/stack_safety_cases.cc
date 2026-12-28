@@ -1303,7 +1303,7 @@ int bad_budget_ptr_copy_const_cast(const safecpp::recursion_budget<16>* b) {
     *const_cast<safecpp::recursion_budget<16>*>(p) = safecpp::recursion_budget<16>::root();
     safecpp::recursion_budget<16> next;
     if (!b->try_descend(&next)) return 0;
-    return 1 + bad_budget_ptr_copy_const_cast(&next);  // expected-warning {{recursive call to 'bad_budget_ptr_copy_const_cast' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+    return 1 + bad_budget_ptr_copy_const_cast(&next);  // expected-warning {{recursive call to 'bad_budget_ptr_copy_const_cast' uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape}}
 }
 
 int bad_budget_ptr_assign_copy_const_cast(const safecpp::recursion_budget<16>* b) {
@@ -1312,7 +1312,7 @@ int bad_budget_ptr_assign_copy_const_cast(const safecpp::recursion_budget<16>* b
     *const_cast<safecpp::recursion_budget<16>*>(p) = safecpp::recursion_budget<16>::root();
     safecpp::recursion_budget<16> next;
     if (!b->try_descend(&next)) return 0;
-    return 1 + bad_budget_ptr_assign_copy_const_cast(&next);  // expected-warning {{recursive call to 'bad_budget_ptr_assign_copy_const_cast' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+    return 1 + bad_budget_ptr_assign_copy_const_cast(&next);  // expected-warning {{recursive call to 'bad_budget_ptr_assign_copy_const_cast' uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape}}
 }
 
 int bad_budget_ptr_copy_const_cast_reverse(const safecpp::recursion_budget<16>* b) {
@@ -1320,7 +1320,7 @@ int bad_budget_ptr_copy_const_cast_reverse(const safecpp::recursion_budget<16>* 
     *const_cast<safecpp::recursion_budget<16>*>(b) = safecpp::recursion_budget<16>::root();
     safecpp::recursion_budget<16> next;
     if (!p->try_descend(&next)) return 0;
-    return 1 + bad_budget_ptr_copy_const_cast_reverse(&next);  // expected-warning {{recursive call to 'bad_budget_ptr_copy_const_cast_reverse' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+    return 1 + bad_budget_ptr_copy_const_cast_reverse(&next);  // expected-warning {{recursive call to 'bad_budget_ptr_copy_const_cast_reverse' uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape}}
 }
 
 int bad_budget_ptr_sibling_const_cast(const safecpp::recursion_budget<16>* b) {
@@ -1329,7 +1329,7 @@ int bad_budget_ptr_sibling_const_cast(const safecpp::recursion_budget<16>* b) {
     *const_cast<safecpp::recursion_budget<16>*>(p) = safecpp::recursion_budget<16>::root();
     safecpp::recursion_budget<16> next;
     if (!q->try_descend(&next)) return 0;
-    return 1 + bad_budget_ptr_sibling_const_cast(&next);  // expected-warning {{recursive call to 'bad_budget_ptr_sibling_const_cast' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+    return 1 + bad_budget_ptr_sibling_const_cast(&next);  // expected-warning {{recursive call to 'bad_budget_ptr_sibling_const_cast' uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape}}
 }
 
 int ok_budget_ptr_copy_read_only(const safecpp::recursion_budget<16>* b) {
@@ -1371,7 +1371,7 @@ int bad_rebind_const_budget_ptr_to_root(const safecpp::recursion_budget<16>* b) 
     b = &root;
     safecpp::recursion_budget<16> next;
     if (!b->try_descend(&next)) return 0;
-    return 1 + bad_rebind_const_budget_ptr_to_root(&next);  // expected-warning {{recursive call to 'bad_rebind_const_budget_ptr_to_root' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+    return 1 + bad_rebind_const_budget_ptr_to_root(&next);  // expected-warning {{recursive call to 'bad_rebind_const_budget_ptr_to_root' uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape}}
 }
 
 const safecpp::recursion_budget<16>* external_budget_ptr();
@@ -1379,7 +1379,7 @@ int bad_rebind_const_budget_ptr_to_unknown(const safecpp::recursion_budget<16>* 
     b = external_budget_ptr();
     safecpp::recursion_budget<16> next;
     if (!b->try_descend(&next)) return 0;
-    return 1 + bad_rebind_const_budget_ptr_to_unknown(&next);  // expected-warning {{recursive call to 'bad_rebind_const_budget_ptr_to_unknown' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+    return 1 + bad_rebind_const_budget_ptr_to_unknown(&next);  // expected-warning {{recursive call to 'bad_rebind_const_budget_ptr_to_unknown' uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape}}
 }
 
 int ok_rebind_const_budget_ptr_to_descended(const safecpp::recursion_budget<16>* b) {
@@ -3001,7 +3001,7 @@ int bad_call_returned_budget_alias_cast(const safecpp::recursion_budget<16>* b) 
     *const_cast<safecpp::recursion_budget<16>*>(q) = safecpp::recursion_budget<16>::root();
     safecpp::recursion_budget<16> next;
     if (!b->try_descend(&next)) return 0;
-    return 1 + bad_call_returned_budget_alias_cast(&next);  // expected-warning {{recursive call to 'bad_call_returned_budget_alias_cast' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+    return 1 + bad_call_returned_budget_alias_cast(&next);  // expected-warning {{recursive call to 'bad_call_returned_budget_alias_cast' uses recursion_budget 'next' invalidated by an earlier mutable alias or pointer escape}}
 }
 
 void bad_single_trivial_half_prvalue_arg() {
@@ -3970,7 +3970,7 @@ void read_const_u32_ptr(const unsigned* p);
 unsigned ok_const_ptr_direct_call_read(unsigned d) {
     if (!d) return 0;
     read_const_u32_ptr(&d);
-    return 1 + ok_const_ptr_direct_call_read(d - 1);
+    return 1 + ok_const_ptr_direct_call_read(d - 1);  // expected-warning {{recursive call to 'ok_const_ptr_direct_call_read' has no bounded depth guard or safecpp::recursion_budget descent}}
 }
 
 unsigned ok_const_ptr_null_check(unsigned d) {
@@ -4956,3 +4956,112 @@ void ok_normal_char_locals_unpadded() {
 #undef DECL_ALIGN_CHAR_100
 #undef DECL_ALIGN_CHAR_10
 #undef DECL_ALIGN_CHAR_1
+
+// ---------------------------------------------------------------------------
+// Round 48 regressions: const-pointer call escapes & partial array-new dtors
+// ---------------------------------------------------------------------------
+void reset_via_const_ptr(const unsigned* p) {
+    *const_cast<unsigned*>(p) = 2;
+}
+void opaque_const_ptr_reader(const unsigned* p);
+
+unsigned bad_const_ptr_call_addrof(unsigned d) {
+    if (!d) return 0;
+    reset_via_const_ptr(&d);
+    return 1 + bad_const_ptr_call_addrof(d - 1);  // expected-warning {{recursive call to 'bad_const_ptr_call_addrof' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_const_ptr_call_alias(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    reset_via_const_ptr(p);
+    return 1 + bad_const_ptr_call_alias(d - 1);  // expected-warning {{recursive call to 'bad_const_ptr_call_alias' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_opaque_const_ptr_call(unsigned d) {
+    if (!d) return 0;
+    opaque_const_ptr_reader(&d);
+    return 1 + bad_opaque_const_ptr_call(d - 1);  // expected-warning {{recursive call to 'bad_opaque_const_ptr_call' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned ok_const_ptr_call_unrelated_local(unsigned d) {
+    if (!d) return 0;
+    unsigned tmp = d;
+    opaque_const_ptr_reader(&tmp);
+    return 1 + ok_const_ptr_call_unrelated_local(d - 1);
+}
+
+void read_const_u32_ptr_defined(const unsigned* p) {
+    if (p) (void)*p;
+}
+unsigned ok_const_ptr_defined_readonly_call(unsigned d) {
+    if (!d) return 0;
+    read_const_u32_ptr_defined(&d);
+    return 1 + ok_const_ptr_defined_readonly_call(d - 1);
+}
+
+void sneaky_reset_via_identity(const unsigned* p) {
+    *const_cast<unsigned*>(identity_const_ptr(p)) = 2;
+}
+unsigned bad_const_ptr_call_via_identity_const_cast(unsigned d) {
+    if (!d) return 0;
+    sneaky_reset_via_identity(&d);
+    return 1 + bad_const_ptr_call_via_identity_const_cast(d - 1);  // expected-warning {{recursive call to 'bad_const_ptr_call_via_identity_const_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+#if defined(__cpp_exceptions)
+struct ArrayNewThrowElem;
+ArrayNewThrowElem* bad_array_new_partial_dtor_rec();
+struct ArrayNewThrowElem {
+    ArrayNewThrowElem();
+    ~ArrayNewThrowElem();
+};
+inline ArrayNewThrowElem::~ArrayNewThrowElem() {
+    (void)bad_array_new_partial_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_array_new_partial_dtor_rec' participates in an unbounded cycle with '~ArrayNewThrowElem'}}
+}
+ArrayNewThrowElem* bad_array_new_partial_dtor_rec() {
+    return new ArrayNewThrowElem[2];  // expected-warning {{mutually recursive call to '~ArrayNewThrowElem' participates in an unbounded cycle with 'bad_array_new_partial_dtor_rec' (via implicit destructor '~ArrayNewThrowElem' has no bounded depth guard)}}
+}
+
+struct ArrayNewWrapElem;
+ArrayNewWrapElem* bad_array_new_partial_dtor_wrap_rec();
+struct ArrayNewInnerM {
+    ArrayNewInnerM();
+    ~ArrayNewInnerM();
+};
+struct ArrayNewWrapElem {
+    ArrayNewInnerM m;
+};
+inline ArrayNewInnerM::~ArrayNewInnerM() {
+    (void)bad_array_new_partial_dtor_wrap_rec();  // expected-warning {{mutually recursive call to 'bad_array_new_partial_dtor_wrap_rec' participates in an unbounded cycle with '~ArrayNewInnerM'}}
+}
+ArrayNewWrapElem* bad_array_new_partial_dtor_wrap_rec() {
+    return new ArrayNewWrapElem[2];  // expected-warning {{mutually recursive call to '~ArrayNewInnerM' participates in an unbounded cycle with 'bad_array_new_partial_dtor_wrap_rec' (via implicit destructor '~ArrayNewInnerM' has no bounded depth guard)}}
+}
+
+struct ArrayNewNoThrowElem;
+ArrayNewNoThrowElem* ok_array_new_nothrow_elem();
+struct ArrayNewNoThrowElem {
+    ArrayNewNoThrowElem() noexcept;
+    ~ArrayNewNoThrowElem();
+};
+inline ArrayNewNoThrowElem::~ArrayNewNoThrowElem() {
+    (void)ok_array_new_nothrow_elem();
+}
+ArrayNewNoThrowElem* ok_array_new_nothrow_elem() {
+    return new ArrayNewNoThrowElem[2];
+}
+
+struct ArrayNewSingleElem;
+ArrayNewSingleElem* ok_array_new_single_elem();
+struct ArrayNewSingleElem {
+    ArrayNewSingleElem();
+    ~ArrayNewSingleElem();
+};
+inline ArrayNewSingleElem::~ArrayNewSingleElem() {
+    (void)ok_array_new_single_elem();
+}
+ArrayNewSingleElem* ok_array_new_single_elem() {
+    return new ArrayNewSingleElem[1];
+}
+#endif

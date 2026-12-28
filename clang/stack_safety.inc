@@ -929,6 +929,244 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                !type.getNonReferenceType().isConstQualified();
     }
 
+    static bool is_const_ptr_param_readonly(
+        ASTContext& ctx,
+        const CallExpr* call,
+        unsigned arg_idx,
+        llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
+        unsigned depth = 0) {
+        if (!call || depth > 4) return false;
+        const FunctionDecl* callee = call->getDirectCallee();
+        if (!callee) return false;
+        if (const auto* md = dyn_cast<CXXMethodDecl>(callee)) {
+            if (md->isVirtual() && !md->hasAttr<FinalAttr>() &&
+                (!md->getParent() || !md->getParent()->isEffectivelyFinal())) {
+                return false;
+            }
+        }
+        const FunctionDecl* def = nullptr;
+        if (!callee->hasBody(def) || !def || !def->getBody()) return false;
+        if (arg_idx >= def->getNumParams()) return false;
+        const ParmVarDecl* target_param = def->getParamDecl(arg_idx);
+        if (!target_param) return false;
+        const QualType pt = target_param->getType().getCanonicalType();
+        if (!pt->isPointerType() || !pt->getPointeeType().isConstQualified()) return false;
+        const auto* def_canon = cast<FunctionDecl>(def->getCanonicalDecl());
+        if (!active.insert(def_canon).second) return false;
+
+        struct Checker : public RecursiveASTVisitor<Checker> {
+            ASTContext& ctx;
+            const FunctionDecl* def;
+            const FunctionDecl* def_canon;
+            unsigned root_pidx;
+            llvm::SmallPtrSetImpl<const FunctionDecl*>& active;
+            unsigned depth;
+            llvm::SmallPtrSet<const VarDecl*, 8>& tracked;
+            bool ok = true;
+            bool grew = false;
+
+            Checker(ASTContext& ctx,
+                    const FunctionDecl* def,
+                    const FunctionDecl* def_canon,
+                    unsigned root_pidx,
+                    llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
+                    unsigned depth,
+                    llvm::SmallPtrSet<const VarDecl*, 8>& tracked)
+                : ctx(ctx),
+                  def(def),
+                  def_canon(def_canon),
+                  root_pidx(root_pidx),
+                  active(active),
+                  depth(depth),
+                  tracked(tracked) {}
+
+            bool TraverseLambdaExpr(LambdaExpr* lam) {
+                if (!lam) return true;
+                for (const LambdaCapture& cap : lam->captures()) {
+                    if (cap.capturesVariable() &&
+                        tracked.count(dyn_cast_or_null<VarDecl>(cap.getCapturedVar())) != 0) {
+                        ok = false;
+                        return false;
+                    }
+                }
+                return RecursiveASTVisitor<Checker>::TraverseLambdaExpr(lam);
+            }
+
+            bool VisitDeclRefExpr(DeclRefExpr* ref) {
+                if (!ok || !ref) return ok;
+                const auto* var = dyn_cast_or_null<VarDecl>(ref->getDecl());
+                if (!var || tracked.count(var) == 0) return true;
+                const Expr* cur = ref;
+                for (unsigned pdepth = 0; pdepth < 8; ++pdepth) {
+                    const auto parents = ctx.getParents(*cur);
+                    if (parents.size() != 1) {
+                        ok = false;
+                        return false;
+                    }
+                    const auto& parent = parents[0];
+                    if (const auto* paren = parent.get<ParenExpr>()) {
+                        cur = paren;
+                        continue;
+                    }
+                    if (const auto* ewc = parent.get<ExprWithCleanups>()) {
+                        cur = ewc;
+                        continue;
+                    }
+                    if (const auto* imp = parent.get<ImplicitCastExpr>()) {
+                        const CastKind ck = imp->getCastKind();
+                        if (ck == CK_PointerToBoolean || ck == CK_ToVoid) return true;
+                        if (ck == CK_LValueToRValue || ck == CK_NoOp) {
+                            const QualType qt = imp->getType().getCanonicalType();
+                            if (qt->isPointerType() && !qt->getPointeeType().isConstQualified()) {
+                                ok = false;
+                                return false;
+                            }
+                            cur = imp;
+                            continue;
+                        }
+                        ok = false;
+                        return false;
+                    }
+                    if (const auto* bo = parent.get<BinaryOperator>()) {
+                        if (bo->isEqualityOp() || bo->isRelationalOp()) return true;
+                        ok = false;
+                        return false;
+                    }
+                    if (const auto* ec = parent.get<ExplicitCastExpr>();
+                        ec && ec->getCastKind() == CK_ToVoid) {
+                        return true;
+                    }
+                    if (const auto* uo = parent.get<UnaryOperator>()) {
+                        if (uo->getOpcode() == UO_LNot) return true;
+                        if (uo->getOpcode() == UO_Deref) {
+                            const auto dparents = ctx.getParents(*uo);
+                            if (dparents.size() == 1) {
+                                if (const auto* dimp = dparents[0].get<ImplicitCastExpr>();
+                                    dimp && (dimp->getCastKind() == CK_LValueToRValue ||
+                                             dimp->getCastKind() == CK_ToVoid)) {
+                                    return true;
+                                }
+                                if (const auto* dec = dparents[0].get<ExplicitCastExpr>();
+                                    dec && dec->getCastKind() == CK_ToVoid) {
+                                    return true;
+                                }
+                            }
+                        }
+                        ok = false;
+                        return false;
+                    }
+                    if (const auto* me = parent.get<MemberExpr>(); me && me->isArrow()) {
+                        const auto mparents = ctx.getParents(*me);
+                        if (mparents.size() == 1) {
+                            if (const auto* mcall = mparents[0].get<CXXMemberCallExpr>();
+                                mcall && mcall->getCallee() == me &&
+                                is_const_budget_method_call(mcall)) {
+                                return true;
+                            }
+                            if (const auto* mimp = mparents[0].get<ImplicitCastExpr>();
+                                mimp && (mimp->getCastKind() == CK_LValueToRValue ||
+                                         mimp->getCastKind() == CK_ToVoid) &&
+                                !me->getType().isNull() && !me->getType()->isPointerType() &&
+                                !me->getType()->isReferenceType()) {
+                                return true;
+                            }
+                        }
+                        ok = false;
+                        return false;
+                    }
+                    if (const auto* vd = parent.get<VarDecl>()) {
+                        if (vd->hasLocalStorage()) {
+                            const QualType vt = vd->getType().getCanonicalType();
+                            if (vt->isPointerType() && vt->getPointeeType().isConstQualified()) {
+                                if (tracked.insert(vd).second) grew = true;
+                                return true;
+                            }
+                        }
+                        ok = false;
+                        return false;
+                    }
+                    if (const auto* rs = parent.get<ReturnStmt>()) {
+                        (void)rs;
+                        const QualType rt = def->getReturnType().getCanonicalType();
+                        if (active.size() == 1 && rt->isPointerType() &&
+                            rt->getPointeeType().isConstQualified()) {
+                            return true;
+                        }
+                        ok = false;
+                        return false;
+                    }
+                    if (const auto* nested_call = parent.get<CallExpr>();
+                        nested_call && !isa<CXXOperatorCallExpr>(nested_call)) {
+                        int found_arg = -1;
+                        for (unsigned i = 0; i < nested_call->getNumArgs(); ++i) {
+                            if (nested_call->getArg(i) == cur) {
+                                found_arg = static_cast<int>(i);
+                                break;
+                            }
+                        }
+                        if (found_arg < 0) {
+                            ok = false;
+                            return false;
+                        }
+                        const FunctionDecl* nested_callee = nested_call->getDirectCallee();
+                        if (nested_callee && nested_callee->getCanonicalDecl() == def_canon &&
+                            static_cast<unsigned>(found_arg) == root_pidx) {
+                            return true;
+                        }
+                        const QualType nrt = nested_call->getType();
+                        if (!nrt.isNull() && (nrt->isPointerType() || nrt->isReferenceType())) {
+                            ok = false;
+                            return false;
+                        }
+                        if (!nrt.isNull() && (nrt->isRecordType() || nrt->isArrayType())) {
+                            llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited_ret;
+                            if (record_contains_ptr_or_ref(ctx, nrt, visited_ret)) {
+                                ok = false;
+                                return false;
+                            }
+                        }
+                        if (is_const_ptr_param_readonly(ctx, nested_call,
+                                                        static_cast<unsigned>(found_arg), active,
+                                                        depth + 1)) {
+                            return true;
+                        }
+                        ok = false;
+                        return false;
+                    }
+                    ok = false;
+                    return false;
+                }
+                ok = false;
+                return false;
+            }
+        };
+
+        llvm::SmallPtrSet<const VarDecl*, 8> tracked;
+        tracked.insert(target_param);
+        bool result = false;
+        for (unsigned iter = 0; iter < 8; ++iter) {
+            Checker checker(ctx, def, def_canon, arg_idx, active, depth, tracked);
+            checker.TraverseStmt(def->getBody());
+            if (!checker.ok) {
+                result = false;
+                break;
+            }
+            if (!checker.grew) {
+                result = true;
+                break;
+            }
+        }
+        active.erase(def_canon);
+        return result;
+    }
+
+    static bool is_const_ptr_param_readonly(ASTContext& ctx,
+                                            const CallExpr* call,
+                                            unsigned arg_idx) {
+        llvm::SmallPtrSet<const FunctionDecl*, 8> active;
+        return is_const_ptr_param_readonly(ctx, call, arg_idx, active, 0);
+    }
+
     static bool is_const_only_pointer_use(ASTContext& ctx, const Expr* addr_expr) {
         if (!addr_expr) return false;
         const QualType init_t = addr_expr->getType().getCanonicalType();
@@ -976,8 +1214,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (const auto* uo = parent.get<UnaryOperator>()) {
                 return uo->getOpcode() == UO_Deref || uo->getOpcode() == UO_LNot;
             }
-            if (const auto* call = parent.get<CallExpr>()) {
-                return !isa<CXXOperatorCallExpr>(call);
+            if (const auto* call = parent.get<CallExpr>();
+                call && !isa<CXXOperatorCallExpr>(call)) {
+                for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                    if (call->getArg(i) == cur) {
+                        return is_const_ptr_param_readonly(ctx, call, i);
+                    }
+                }
             }
             return false;
         }
@@ -2271,25 +2514,28 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                 const Expr* a = call->getArg(i);
+                unsigned pidx = i;
+                const bool is_member_op_this =
+                    callee && isa<CXXOperatorCallExpr>(call) && isa<CXXMethodDecl>(callee) &&
+                    !cast<CXXMethodDecl>(callee)->isStatic() && i == 0;
+                if (callee && isa<CXXOperatorCallExpr>(call) && isa<CXXMethodDecl>(callee) &&
+                    !cast<CXXMethodDecl>(callee)->isStatic() && i > 0) {
+                    pidx = i - 1;
+                }
+                const bool ptr_is_readonly =
+                    !is_member_op_this && is_const_ptr_param_readonly(ctx, call, pidx);
                 if (const auto* target = extract_addrof_var(a)) {
                     QualType pt = a->getType().getCanonicalType();
-                    if (pt->isPointerType() &&
-                        (ret_record_has_ptr || !pt->getPointeeType().isConstQualified())) {
+                    if (pt->isPointerType() && !ptr_is_readonly) {
                         escape_var(state, target);
                     }
                 } else if (QualType pt = a->getType().getCanonicalType();
-                           pt->isPointerType() &&
-                           (ret_record_has_ptr || !pt->getPointeeType().isConstQualified())) {
+                           pt->isPointerType() && !ptr_is_readonly) {
                     escape_lvalue_targets(a);
                 } else if (callee) {
-                    unsigned pidx = i;
-                    if (isa<CXXOperatorCallExpr>(call) && isa<CXXMethodDecl>(callee) &&
-                        !cast<CXXMethodDecl>(callee)->isStatic()) {
-                        if (i == 0) {
-                            if (ret_record_has_ptr) escape_lvalue_targets(a);
-                            continue;
-                        }
-                        pidx = i - 1;
+                    if (is_member_op_this) {
+                        if (ret_record_has_ptr) escape_lvalue_targets(a);
+                        continue;
                     }
                     if (pidx < callee->getNumParams()) {
                         const QualType param_ty = callee->getParamDecl(pidx)->getType();
@@ -3557,7 +3803,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
 
                 bool VisitCXXNewExpr(CXXNewExpr* ne) {
-                    if (ne && ne->getOperatorNew()) {
+                    if (!ne) return true;
+                    if (CallCollector::array_new_partial_dtor_may_run(owner.ctx, ne)) {
+                        llvm::SmallPtrSet<const CXXRecordDecl*, 16> seen_recs;
+                        emit_temp_dtor_edges(owner.ctx.getBaseElementType(ne->getAllocatedType()),
+                                             seen_recs, 0, /*dynamic_dispatch=*/false);
+                    }
+                    if (ne->getOperatorNew()) {
                         auto it = owner.func_index.find(ne->getOperatorNew()->getCanonicalDecl());
                         if (it != owner.func_index.end()) {
                             owner.emit_implicit_ctor_edge(it->second, anchor_expr, range);
@@ -3974,8 +4226,47 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return true;
         }
 
+        static bool array_new_partial_dtor_may_run(ASTContext& ctx, const CXXNewExpr* ne) {
+            if (!ne || !ne->isArray() || !ctx.getLangOpts().CXXExceptions) return false;
+            const QualType elem_ty = ctx.getBaseElementType(ne->getAllocatedType());
+            if (elem_ty.isNull()) return false;
+            const CXXRecordDecl* elem_rec = elem_ty->getAsCXXRecordDecl();
+            if (!elem_rec || !elem_rec->isCompleteDefinition() ||
+                elem_rec->hasTrivialDestructor()) {
+                return false;
+            }
+            if (std::optional<const Expr*> sz_opt = ne->getArraySize()) {
+                if (const Expr* sz = *sz_opt; sz && !sz->isValueDependent() &&
+                    !ne->getAllocatedType()->isConstantArrayType()) {
+                    Expr::EvalResult res;
+                    if (sz->EvaluateAsInt(res, ctx) && res.Val.isInt() &&
+                        res.Val.getInt().ule(1)) {
+                        return false;
+                    }
+                }
+            } else if (const auto* ile = dyn_cast_or_null<InitListExpr>(ne->getInitializer())) {
+                const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+                if (sem && sem->getNumInits() <= 1 && !sem->getArrayFiller()) {
+                    return false;
+                }
+            }
+            if (const CXXConstructExpr* ce = ne->getConstructExpr()) {
+                if (ctor_decl_may_throw(ce->getConstructor())) return true;
+            }
+            if (const Expr* init = ne->getInitializer()) {
+                return default_expr_may_throw(ctx, init, 0);
+            }
+            return false;
+        }
+
         bool VisitCXXNewExpr(CXXNewExpr* ne) {
             if (!ne) return true;
+            if (array_new_partial_dtor_may_run(ctx, ne)) {
+                record_implicit_dtor(ctx.getBaseElementType(ne->getAllocatedType()),
+                                     ne->getSourceRange(), /*always_live=*/in_ctor_init,
+                                     /*anchor_var=*/nullptr, ne, /*anchor_field=*/nullptr,
+                                     /*anchor_base_rec=*/nullptr, /*dynamic_dispatch=*/false);
+            }
             record_implicit_alloc_decl(ne->getOperatorNew(), ne->getSourceRange(), ne);
             return true;
         }

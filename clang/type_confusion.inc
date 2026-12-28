@@ -629,11 +629,109 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         return expr;
     }
 
+    static QualType resolve_underlying_integral(QualType ty) {
+        if (ty.isNull()) return QualType{};
+        ty = ty.getCanonicalType().getUnqualifiedType();
+        if (const auto* et = ty->getAs<EnumType>()) {
+            const EnumDecl* ed = et->getDecl();
+            if (!ed || !ed->isComplete()) return QualType{};
+            ty = ed->getIntegerType();
+            if (ty.isNull()) return QualType{};
+            ty = ty.getCanonicalType().getUnqualifiedType();
+        }
+        return ty;
+    }
+
+    static bool is_value_preserving_integral_cast(const ASTContext& ctx,
+                                                  QualType src_ty,
+                                                  QualType dst_ty) {
+        src_ty = resolve_underlying_integral(src_ty);
+        dst_ty = resolve_underlying_integral(dst_ty);
+        if (src_ty.isNull() || dst_ty.isNull()) return false;
+        if (ctx.hasSameUnqualifiedType(src_ty, dst_ty)) return true;
+        if (!src_ty->isIntegralType(ctx) || !dst_ty->isIntegralType(ctx)) return false;
+        if (dst_ty->isBooleanType()) return false;
+        const uint64_t src_bits = ctx.getTypeSize(src_ty);
+        const uint64_t dst_bits = ctx.getTypeSize(dst_ty);
+        const bool src_signed = src_ty->isSignedIntegerType();
+        const bool dst_signed = dst_ty->isSignedIntegerType();
+        if (src_signed == dst_signed) return dst_bits >= src_bits;
+        return !src_signed && dst_signed && dst_bits > src_bits;
+    }
+
+    static bool fits_in_integral_type(const ASTContext& ctx,
+                                      const llvm::APSInt& val,
+                                      QualType ty) {
+        ty = resolve_underlying_integral(ty);
+        if (ty.isNull() || !ty->isIntegralType(ctx)) return false;
+        const uint64_t bits = ctx.getTypeSize(ty);
+        if (ty->isBooleanType()) return val == 0 || val == 1;
+        if (ty->isSignedIntegerType()) {
+            return val.isNegative() ? (val.getSignificantBits() <= bits)
+                                    : (val.getActiveBits() < bits);
+        }
+        return !val.isNegative() && val.getActiveBits() <= bits;
+    }
+
+    static const Expr* strip_tag_expr(const Expr* e,
+                                      const ASTContext& ctx,
+                                      const EnumConstantDecl* cmp_enum = nullptr) {
+        while (e) {
+            e = e->IgnoreParens();
+            if (const auto* ec = dyn_cast<ExprWithCleanups>(e)) {
+                e = ec->getSubExpr();
+                continue;
+            }
+            if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(e)) {
+                e = mte->getSubExpr();
+                continue;
+            }
+            if (const auto* ce = dyn_cast<ConstantExpr>(e)) {
+                e = ce->getSubExpr();
+                continue;
+            }
+            if (const auto* ice = dyn_cast<ImplicitCastExpr>(e)) {
+                const auto ck = ice->getCastKind();
+                if (ck == CK_NoOp || ck == CK_LValueToRValue || ck == CK_DerivedToBase ||
+                    ck == CK_UncheckedDerivedToBase) {
+                    e = ice->getSubExpr();
+                    continue;
+                }
+                if (ck == CK_IntegralCast && ice->getSubExpr()) {
+                    const QualType src_ty = ice->getSubExpr()->getType();
+                    const QualType dst_ty = ice->getType();
+                    if (is_value_preserving_integral_cast(ctx, src_ty, dst_ty)) {
+                        e = ice->getSubExpr();
+                        continue;
+                    }
+                    if (cmp_enum) {
+                        const QualType sr = resolve_underlying_integral(src_ty);
+                        const QualType dr = resolve_underlying_integral(dst_ty);
+                        if (!sr.isNull() && !dr.isNull() && sr->isIntegralType(ctx) &&
+                            dr->isIntegralType(ctx) && !sr->isBooleanType() &&
+                            !dr->isBooleanType() &&
+                            ctx.getTypeSize(sr) == ctx.getTypeSize(dr) &&
+                            fits_in_integral_type(ctx, cmp_enum->getInitVal(), sr)) {
+                            e = ice->getSubExpr();
+                            continue;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        return e;
+    }
+
     // Extracts the guard object PathKey from a tag expression like `base->kind`,
     // `base.kind`, `base->get_kind()`, or a local tag alias `k` initialized from `base->kind`.
-    static bool extract_tag_object(const Expr* expr, const FlowState& state, PathKey& out) {
+    static bool extract_tag_object(const Expr* expr,
+                                   const FlowState& state,
+                                   const ASTContext& ctx,
+                                   PathKey& out,
+                                   const EnumConstantDecl* cmp_enum = nullptr) {
         if (!expr) return false;
-        expr = strip_trivial(expr);
+        expr = strip_tag_expr(expr, ctx, cmp_enum);
         if (const auto* dre = dyn_cast<DeclRefExpr>(expr)) {
             if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
                 auto it = state.tag_aliases.find(vd->getCanonicalDecl());
@@ -1010,6 +1108,37 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             break;
         }
         if (!init) return;
+        auto seed_aggregate_inits = [&](llvm::ArrayRef<Expr*> inits) {
+            if (inits.empty()) {
+                seed_default_nested_unions(state, prefix, rd, true, depth + 1);
+                return;
+            }
+            size_t idx = 0;
+            if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+                for (const CXXBaseSpecifier& base : cxx->bases()) {
+                    if (idx >= inits.size()) break;
+                    const Expr* base_init = inits[idx++];
+                    if (base.isVirtual()) continue;
+                    const RecordDecl* brd = base.getType().getCanonicalType()->getAsRecordDecl();
+                    if (!brd || !record_contains_union(brd)) continue;
+                    PathKey base_prefix = prefix;
+                    base_prefix.fields.push_back(brd->getCanonicalDecl());
+                    seed_union_from_init(state, base_prefix, base.getType(), base_init, false,
+                                         false, depth + 1);
+                }
+            }
+            for (const FieldDecl* fd : rd->fields()) {
+                if (fd->isBitField() && !fd->getDeclName()) continue;
+                if (idx >= inits.size()) break;
+                const Expr* field_init = inits[idx++];
+                const RecordDecl* frd = fd->getType().getCanonicalType()->getAsRecordDecl();
+                if (!frd) continue;
+                PathKey child = prefix;
+                child.fields.push_back(fd->getCanonicalDecl());
+                seed_union_from_init(state, child, fd->getType(), field_init, false, false,
+                                     depth + 1);
+            }
+        };
         if (const auto* ile = dyn_cast<InitListExpr>(init)) {
             if (ile->isSyntacticForm() && ile->getSemanticForm()) {
                 ile = ile->getSemanticForm();
@@ -1047,35 +1176,50 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 state.set_union(prefix, UnionState::unknown());
                 return;
             }
-            if (ile->getNumInits() == 0) {
-                seed_default_nested_unions(state, prefix, rd, true, depth + 1);
+            seed_aggregate_inits(ile->inits());
+            return;
+        }
+        if (const auto* plie = dyn_cast<CXXParenListInitExpr>(init)) {
+            const llvm::ArrayRef<Expr*> inits = plie->getInitExprs();
+            if (rd->isUnion()) {
+                if (inits.empty()) {
+                    if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd);
+                        cxx && cxx->hasUserProvidedDefaultConstructor()) {
+                        set_nested_unions_unknown(state, prefix, rd, depth);
+                        return;
+                    }
+                    if (const FieldDecl* df = default_union_active_field(rd, true)) {
+                        state.set_union(prefix, UnionState::active(df));
+                        if (const Expr* field_init = df->getInClassInitializer()) {
+                            PathKey child = prefix;
+                            child.fields.push_back(df->getCanonicalDecl());
+                            seed_union_from_init(state, child, df->getType(), field_init, false,
+                                                 false, depth + 1);
+                        }
+                    } else {
+                        state.set_union(prefix, UnionState::unknown());
+                    }
+                    return;
+                }
+                const FieldDecl* first = nullptr;
+                for (const FieldDecl* fd : rd->fields()) {
+                    if (!is_unnamed_bitfield(fd)) {
+                        first = fd->getCanonicalDecl();
+                        break;
+                    }
+                }
+                if (first) {
+                    state.set_union(prefix, UnionState::active(first));
+                    PathKey child = prefix;
+                    child.fields.push_back(first);
+                    seed_union_from_init(state, child, first->getType(), inits[0], false, false,
+                                         depth + 1);
+                } else {
+                    state.set_union(prefix, UnionState::unknown());
+                }
                 return;
             }
-            unsigned idx = 0;
-            if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
-                for (const CXXBaseSpecifier& base : cxx->bases()) {
-                    if (idx >= ile->getNumInits()) break;
-                    const Expr* base_init = ile->getInit(idx++);
-                    if (base.isVirtual()) continue;
-                    const RecordDecl* brd = base.getType().getCanonicalType()->getAsRecordDecl();
-                    if (!brd || !record_contains_union(brd)) continue;
-                    PathKey base_prefix = prefix;
-                    base_prefix.fields.push_back(brd->getCanonicalDecl());
-                    seed_union_from_init(state, base_prefix, base.getType(), base_init, false,
-                                         false, depth + 1);
-                }
-            }
-            for (const FieldDecl* fd : rd->fields()) {
-                if (fd->isBitField() && !fd->getDeclName()) continue;
-                if (idx >= ile->getNumInits()) break;
-                const Expr* field_init = ile->getInit(idx++);
-                const RecordDecl* frd = fd->getType().getCanonicalType()->getAsRecordDecl();
-                if (!frd) continue;
-                PathKey child = prefix;
-                child.fields.push_back(fd->getCanonicalDecl());
-                seed_union_from_init(state, child, fd->getType(), field_init, false, false,
-                                     depth + 1);
-            }
+            seed_aggregate_inits(inits);
             return;
         }
         if (rd->isUnion()) {
@@ -2013,7 +2157,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         return nullptr;
     }
 
-    static void apply_condition(FlowState& state, const Expr* cond, bool polarity) {
+    void apply_condition(FlowState& state, const Expr* cond, bool polarity) const {
         if (!cond) return;
         cond = strip_trivial(cond);
         if (const auto* uo = dyn_cast<UnaryOperator>(cond)) {
@@ -2059,10 +2203,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (eq_holds) {
                     PathKey obj_key;
                     const EnumConstantDecl* ecd = nullptr;
-                    if (extract_tag_object(lhs, state, obj_key) && extract_enum_const(rhs, ecd)) {
+                    if (extract_enum_const(rhs, ecd) &&
+                        extract_tag_object(lhs, state, context, obj_key, ecd)) {
                         state.proven_tags[obj_key].insert(ecd);
-                    } else if (extract_tag_object(rhs, state, obj_key) &&
-                               extract_enum_const(lhs, ecd)) {
+                    } else if (extract_enum_const(lhs, ecd) &&
+                               extract_tag_object(rhs, state, context, obj_key, ecd)) {
                         state.proven_tags[obj_key].insert(ecd);
                     }
                 }
@@ -2601,7 +2746,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     const CXXRecordDecl* dc_cls = nullptr;
                     if (match_dynamic_cast_ptr(init, obj_key, dc_cls)) {
                         state.dyn_cast_aliases[canon] = {obj_key, dc_cls};
-                    } else if (extract_tag_object(init, state, obj_key)) {
+                    } else if (extract_tag_object(init, state, self.context, obj_key)) {
                         state.tag_aliases[canon] = obj_key;
                     }
                 }
@@ -2640,24 +2785,20 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             return true;
         }
 
-        bool VisitInitListExpr(InitListExpr* ile) {
-            if (!ile) return true;
-            if (ile->isSyntacticForm() && ile->getSemanticForm()) {
-                ile = ile->getSemanticForm();
-            }
-            const QualType ty = ile->getType().getCanonicalType().getUnqualifiedType();
+        void process_aggregate_init(QualType ty, llvm::ArrayRef<Expr*> inits) {
+            ty = ty.getCanonicalType().getUnqualifiedType();
             const RecordDecl* rd = ty->getAsRecordDecl();
-            if (!rd || !rd->isCompleteDefinition() || rd->isUnion()) return true;
+            if (!rd || !rd->isCompleteDefinition() || rd->isUnion()) return;
 
-            unsigned idx = 0;
+            size_t idx = 0;
             if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
                 idx = cxx->getNumBases();
             }
             llvm::SmallVector<const Expr*, 4> to_escape;
             for (const FieldDecl* fd : rd->fields()) {
                 if (fd->isBitField() && !fd->getDeclName()) continue;
-                if (idx >= ile->getNumInits()) break;
-                const Expr* field_init = ile->getInit(idx++);
+                if (idx >= inits.size()) break;
+                const Expr* field_init = inits[idx++];
                 const QualType ftype = fd->getType().getCanonicalType();
                 if (!ftype->isReferenceType() || !field_init) continue;
                 const Expr* target = field_init;
@@ -2686,6 +2827,20 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             for (const Expr* target : to_escape) {
                 invalidate_escaped_expr(target);
             }
+        }
+
+        bool VisitInitListExpr(InitListExpr* ile) {
+            if (!ile) return true;
+            if (ile->isSyntacticForm() && ile->getSemanticForm()) {
+                ile = ile->getSemanticForm();
+            }
+            process_aggregate_init(ile->getType(), ile->inits());
+            return true;
+        }
+
+        bool VisitCXXParenListInitExpr(CXXParenListInitExpr* plie) {
+            if (!plie) return true;
+            process_aggregate_init(plie->getType(), plie->getInitExprs());
             return true;
         }
 
@@ -2811,7 +2966,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     const CXXRecordDecl* dc_cls = nullptr;
                     if (match_dynamic_cast_ptr(rhs, obj_key, dc_cls)) {
                         state.dyn_cast_aliases[lhs_key.root] = {obj_key, dc_cls};
-                    } else if (extract_tag_object(rhs, state, obj_key)) {
+                    } else if (extract_tag_object(rhs, state, self.context, obj_key)) {
                         state.tag_aliases[lhs_key.root] = obj_key;
                     }
                 }
@@ -3521,13 +3676,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         if (const auto* cv = sw->getConditionVariable(); cv && cv->getInit()) {
                             sw_cond = cv->getInit();
                         }
-                        if (extract_tag_object(sw_cond, state, obj_key)) {
-                            if (const auto* cs = dyn_cast_or_null<CaseStmt>(succ->getLabel())) {
-                                if (!cs->getRHS()) {
-                                    const EnumConstantDecl* ecd = nullptr;
-                                    if (extract_enum_const(cs->getLHS(), ecd)) {
-                                        edge_state.proven_tags[obj_key].insert(ecd);
-                                    }
+                        if (const auto* cs = dyn_cast_or_null<CaseStmt>(succ->getLabel())) {
+                            if (!cs->getRHS()) {
+                                const EnumConstantDecl* ecd = nullptr;
+                                if (extract_enum_const(cs->getLHS(), ecd) &&
+                                    extract_tag_object(sw_cond, state, context, obj_key, ecd)) {
+                                    edge_state.proven_tags[obj_key].insert(ecd);
                                 }
                             }
                         }

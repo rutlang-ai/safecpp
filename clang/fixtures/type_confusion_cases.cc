@@ -3667,3 +3667,114 @@ int bad_nontrivial_default_ctor_invalidates_ptr_union(RawPair* p) {
     (void)e;
     return p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
+
+// Codex P2 regression 60: reject value-changing conversions when recognizing tag aliases
+namespace tag_narrow_ns {
+enum Kind { Derived = 0, Other = 256 };
+enum BigKind : unsigned int { BigZero = 0, BigMax = 0xFFFFFFFFu };
+struct Base {
+    SAFECPP_TYPE_TAG int tag;
+    virtual ~Base() = default;
+};
+}  // namespace tag_narrow_ns
+namespace tag_narrow_sub {
+struct Derived : tag_narrow_ns::Base {
+    int value = 0;
+};
+}  // namespace tag_narrow_sub
+
+int bad_tag_alias_narrow_uchar(tag_narrow_ns::Base* p) {
+    unsigned char k = static_cast<unsigned char>(p->tag);
+    if (k == tag_narrow_ns::Derived) {
+        return static_cast<tag_narrow_sub::Derived*>(p)->value;  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via static_cast without verified type-tag guard}}
+    }
+    return 0;
+}
+
+int bad_tag_alias_implicit_narrow_uchar(tag_narrow_ns::Base* p) {
+    unsigned char k = p->tag;
+    if (k == tag_narrow_ns::Derived) {
+        return static_cast<tag_narrow_sub::Derived*>(p)->value;  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via static_cast without verified type-tag guard}}
+    }
+    return 0;
+}
+
+int bad_tag_alias_signed_to_unsigned(tag_narrow_ns::Base* p) {
+    unsigned int k = p->tag;
+    if (k == tag_narrow_ns::Derived) {
+        return static_cast<tag_narrow_sub::Derived*>(p)->value;  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via static_cast without verified type-tag guard}}
+    }
+    return 0;
+}
+
+int bad_tag_direct_explicit_narrow(tag_narrow_ns::Base* p) {
+    if (static_cast<unsigned char>(p->tag) == tag_narrow_ns::Derived) {
+        return static_cast<tag_narrow_sub::Derived*>(p)->value;  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via static_cast without verified type-tag guard}}
+    }
+    return 0;
+}
+
+int ok_tag_alias_widening_long_long(tag_narrow_ns::Base* p) {
+    long long k = p->tag;
+    if (k == tag_narrow_ns::Derived) {
+        return static_cast<tag_narrow_sub::Derived*>(p)->value;
+    }
+    return 0;
+}
+
+int ok_tag_alias_same_type_int(tag_narrow_ns::Base* p) {
+    int k = p->tag;
+    if (k == tag_narrow_ns::Derived) {
+        return static_cast<tag_narrow_sub::Derived*>(p)->value;
+    }
+    return 0;
+}
+
+// Codex P2 regression 61: track reference escapes in C++20 parenthesized aggregate init
+struct ParenRefWrap {
+    RawPair& u;
+};
+struct ParenConstMutRefWrap {
+    const ConstCapMutUnionHolder& h;
+};
+struct ParenConstRefWrap {
+    const RawPair& u;
+};
+
+int bad_paren_agg_ref_member_escape() {
+    RawPair x{.a = 1};
+    ParenRefWrap r(x);
+    r.u.b = 2.0f;
+    return x.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_paren_agg_const_ref_mut_union_escape() {
+    const ConstCapMutUnionHolder h{{.a = 1}};
+    ParenConstMutRefWrap r(h);
+    r.h.u.b = 2.0f;
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_paren_agg_const_ref_const_cast_escape() {
+    RawPair x{.a = 1};
+    ParenConstRefWrap r(x);
+    const_cast<RawPair&>(r.u).b = 2.0f;
+    return x.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_paren_agg_const_ref_no_escape() {
+    RawPair x{.a = 1};
+    ParenConstRefWrap r(x);
+    (void)r;
+    return x.a;
+}
+
+float ok_paren_agg_holder_union_init() {
+    OuterUnionHolder h(RawPair{.b = 2.0f});
+    return h.u.b;
+}
+
+int bad_paren_agg_holder_union_inactive() {
+    OuterUnionHolder h(RawPair{.b = 2.0f});
+    return h.u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}

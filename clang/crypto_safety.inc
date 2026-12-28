@@ -8087,18 +8087,27 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             propagate_nested_construct_effects(asm_stmt, state);
             apply_nested_assignments(asm_stmt, state);
             bool inputs_sensitive = false;
+            bool inputs_offset_tainted = false;
             const bool has_memory_clobber = asm_has_memory_clobber(asm_stmt);
-            for (unsigned i = 0; i < asm_stmt->getNumInputs(); ++i)
-                inputs_sensitive |= expr_is_sensitive(asm_stmt->getInputExpr(i), state);
+            for (unsigned i = 0; i < asm_stmt->getNumInputs(); ++i) {
+                const Expr* input = asm_stmt->getInputExpr(i);
+                inputs_sensitive |= expr_is_sensitive(input, state);
+                inputs_offset_tainted |= expr_has_tainted_pointer_offset(input, state);
+            }
             llvm::SmallVector<WriteTarget, 4> outputs;
+            llvm::SmallVector<WriteTarget, 4> pointer_outputs;
             for (unsigned i = 0; i < asm_stmt->getNumOutputs(); ++i) {
                 const Expr* output = asm_stmt->getOutputExpr(i);
                 // Read/write constraints consume the old output value too.
-                if (asm_stmt->getOutputConstraint(i).find('+') != std::string::npos)
+                if (asm_stmt->getOutputConstraint(i).find('+') != std::string::npos) {
                     inputs_sensitive |= expr_is_sensitive(output, state);
+                    inputs_offset_tainted |= expr_has_tainted_pointer_offset(output, state);
+                }
                 llvm::SmallVector<WriteTarget, 4> targets;
                 collect_write_targets(output, state, targets);
                 outputs.append(targets.begin(), targets.end());
+                if (output && output->getType()->isPointerType())
+                    pointer_outputs.append(targets.begin(), targets.end());
             }
             if (has_memory_clobber) {
                 for (unsigned i = 0; i < asm_stmt->getNumInputs(); ++i) {
@@ -8111,6 +8120,12 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             dirty_write_targets(outputs, state);
             if (inputs_sensitive) taint_write_targets(outputs, state);
+            if (inputs_offset_tainted) {
+                for (const WriteTarget& target : pointer_outputs)
+                    add_tainted_offset_path(target.is_field ? target.field
+                                                            : FieldPath{target.var, {}},
+                                            state);
+            }
             weaken_ptr_targets_for_write_targets(outputs, state);
             weaken_nested_ptr_inc_dec(asm_stmt, state);
             return;

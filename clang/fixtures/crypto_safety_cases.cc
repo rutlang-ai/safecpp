@@ -7332,6 +7332,31 @@ void good_rule_c_inline_asm_output_public(u8 input) {
     if (out) use_public(1);
 }
 
+u8 bad_rule_c_inline_asm_pointer_offset_output(u32 secret SAFECPP_SENSITIVE) {
+    u8 table[4]{};
+    u8* p = table;
+    asm("" : "=r"(p) : "0"(table + secret));
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
+u8 good_rule_c_inline_asm_pointer_output_public(u32 index) {
+    u8 table[4]{};
+    u8* p = table;
+    asm("" : "=r"(p) : "0"(table + index));
+    return *p;
+}
+
+u8 bad_rule_c_asm_public_input_preserves_prior_pointer_offset(
+    u32 secret SAFECPP_SENSITIVE, bool choose_other) {
+    u8 table[4]{};
+    u8* p = table + secret;
+    u8* q = table;
+    asm("" : "=r"(choose_other ? p : q) : "0"(table));
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
 void bad_rule_c_inline_asm_memory_clobber_pointer_input(u8 secret SAFECPP_SENSITIVE) {
     u8 out = 0;
     asm volatile("movb %1, (%0)" : : "r"(&out), "r"(secret) : "memory");

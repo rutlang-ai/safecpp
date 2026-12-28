@@ -2274,3 +2274,26 @@ int bad_union_user_dtor_explicit_member_dtor() {
     BadUnionExplicitDtor u;  // expected-warning {{mutually recursive call to '~BadUnionExplicitDtor' participates in an unbounded cycle with 'bad_union_user_dtor_explicit_member_dtor' (via implicit destructor '~BadUnionExplicitDtor' has no bounded depth guard)}}
     return u.i;
 }
+
+int inner_half_arg(HalfFrame);
+void outer_half_arg_and_int(HalfFrame, int);
+void bad_nested_call_overlapping_args() {  // expected-warning {{stack frame size of 'bad_nested_call_overlapping_args' (24000 bytes) exceeds limit (16384 bytes)}}
+    outer_half_arg_and_int(HalfFrame{}, inner_half_arg(HalfFrame{}));
+}
+
+struct HalfCtorAndInt {
+    HalfCtorAndInt(HalfFrame, int);
+};
+void bad_nested_ctor_and_call_overlapping_args() {  // expected-warning {{stack frame size of 'bad_nested_ctor_and_call_overlapping_args' (24001 bytes) exceeds limit (16384 bytes)}}
+    HalfCtorAndInt h(HalfFrame{}, inner_half_arg(HalfFrame{}));
+    (void)h;
+}
+
+int bad_same_full_expr_two_half_calls() {  // expected-warning {{stack frame size of 'bad_same_full_expr_two_half_calls' (24000 bytes) exceeds limit (16384 bytes)}}
+    return inner_half_arg(HalfFrame{}) + inner_half_arg(HalfFrame{});
+}
+
+void ok_sequential_half_arg_calls() {
+    (void)inner_half_arg(HalfFrame{});
+    (void)inner_half_arg(HalfFrame{});
+}

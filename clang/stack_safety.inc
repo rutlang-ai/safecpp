@@ -2785,8 +2785,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         std::vector<const CXXConstructorDecl*> nested_defaulted_ctors;
         llvm::DenseSet<const VarDecl*> params;
         uint64_t total_bytes = 0;
+        uint64_t full_expr_outgoing_bytes = 0;
         uint64_t max_outgoing_bytes = 0;
         uint64_t max_align = 0;
+        bool in_full_expr = false;
 
         uint64_t effective_total_bytes() const {
             const uint64_t realign_pad =
@@ -2796,6 +2798,16 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
 
         explicit FrameSizeCollector(ASTContext& ctx) : ctx(ctx) {}
+
+        bool TraverseStmt(Stmt* s) {
+            if (!s) return true;
+            if (isa<Expr>(s) && !in_full_expr) {
+                llvm::SaveAndRestore<bool> saved_in(in_full_expr, true);
+                llvm::SaveAndRestore<uint64_t> saved_bytes(full_expr_outgoing_bytes, 0);
+                return RecursiveASTVisitor<FrameSizeCollector>::TraverseStmt(s);
+            }
+            return RecursiveASTVisitor<FrameSizeCollector>::TraverseStmt(s);
+        }
 
         bool TraverseFunctionDecl(FunctionDecl*) { return true; }
         bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
@@ -2910,7 +2922,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
                 record_outgoing_arg(arg, param_ty, call_bytes, call);
             }
-            if (call_bytes > max_outgoing_bytes) max_outgoing_bytes = call_bytes;
+            full_expr_outgoing_bytes =
+                saturating_add_u64(full_expr_outgoing_bytes, call_bytes);
+            if (full_expr_outgoing_bytes > max_outgoing_bytes) {
+                max_outgoing_bytes = full_expr_outgoing_bytes;
+            }
             if (call->isPRValue() && !call->getType().isNull() && !call->getType()->isVoidType() &&
                 !is_elided_prvalue_result(call)) {
                 uint64_t ret_bytes = 0;
@@ -2918,7 +2934,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     (call->getType()->isRecordType() || call->getType()->isArrayType() ||
                      ret_bytes > kBaseStackAlign)) {
                     temporaries.emplace_back(effective_range(call), ret_bytes);
-                    if (ret_bytes > max_outgoing_bytes) max_outgoing_bytes = ret_bytes;
+                    full_expr_outgoing_bytes =
+                        saturating_add_u64(full_expr_outgoing_bytes, ret_bytes);
+                    if (full_expr_outgoing_bytes > max_outgoing_bytes) {
+                        max_outgoing_bytes = full_expr_outgoing_bytes;
+                    }
                 }
             }
             return true;
@@ -2937,7 +2957,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 record_outgoing_arg(ce->getArg(i), ctor->getParamDecl(i)->getType(), call_bytes,
                                     ce);
             }
-            if (call_bytes > max_outgoing_bytes) max_outgoing_bytes = call_bytes;
+            full_expr_outgoing_bytes =
+                saturating_add_u64(full_expr_outgoing_bytes, call_bytes);
+            if (full_expr_outgoing_bytes > max_outgoing_bytes) {
+                max_outgoing_bytes = full_expr_outgoing_bytes;
+            }
             return true;
         }
     };

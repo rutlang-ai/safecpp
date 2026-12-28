@@ -849,6 +849,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             void invalidate_all() {
                 whole = false;
                 fields.clear();
+                ptr_fields.clear();
             }
 
             void invalidate_field(const FieldDecl* field) {
@@ -1057,6 +1058,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     }
                     if (const Expr* addr = safecpp_addr_of_operand(unwrap_value_wrappers(var->getInit())))
                         erase_ptr_alias(addr, st);
+                    if (ty->isReferenceType() && !ty.getNonReferenceType().isConstQualified())
+                        erase_ptr_alias(var->getInit(), st);
                 }
                 return;
             }
@@ -1065,7 +1068,40 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 invalidate_nested_constructs(bin->getLHS(), st, 0, invalidate_nested_constructs);
                 if (bin->isAssignmentOp()) {
                     erase_ptr_alias(bin->getLHS(), st);
-                    invalidate_expr(bin->getLHS(), st, /*is_direct_write_lhs=*/true);
+                    bool preserve_ptr_aliases = false;
+                    if (bin->getOpcode() == BO_Assign && !st.ptr_fields.empty()) {
+                        const Expr* lhs_e = bin->getLHS()->IgnoreParenImpCasts();
+                        const QualType lhs_ty = lhs_e->getType();
+                        const Expr* base_e = nullptr;
+                        if (const auto* sub = dyn_cast<ArraySubscriptExpr>(lhs_e)) {
+                            base_e = sub->getBase()->getType()->isPointerType() ? sub->getBase()
+                                                                                : sub->getIdx();
+                        } else if (const auto* deref = dyn_cast<UnaryOperator>(lhs_e);
+                                   deref && deref->getOpcode() == UO_Deref) {
+                            const Expr* inner = deref->getSubExpr()->IgnoreParenImpCasts();
+                            if (const auto* add = dyn_cast<BinaryOperator>(inner);
+                                add && add->getOpcode() == BO_Add) {
+                                base_e = add->getLHS()->getType()->isPointerType()
+                                             ? add->getLHS()
+                                             : add->getRHS();
+                            }
+                        }
+                        if (base_e && !lhs_ty.isNull() && lhs_ty->isScalarType() &&
+                            !lhs_ty->isPointerType() && !lhs_ty->isMemberPointerType()) {
+                            if (const auto* bref =
+                                    dyn_cast<DeclRefExpr>(unwrap_value_wrappers(base_e))) {
+                                if (const auto* bv = dyn_cast<VarDecl>(bref->getDecl());
+                                    bv && st.ptr_fields.count(bv) != 0)
+                                    preserve_ptr_aliases = true;
+                            }
+                        }
+                    }
+                    if (preserve_ptr_aliases) {
+                        st.whole = false;
+                        st.fields.clear();
+                    } else {
+                        invalidate_expr(bin->getLHS(), st, /*is_direct_write_lhs=*/true);
+                    }
                 }
                 return;
             }
@@ -1170,7 +1206,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 }
                 if (is_this_expr_unwrapped(obj)) {
                     if (callee && has_annot(callee, "safecpp.secure_zero") &&
-                        member_wipe_covers_whole_object(callee)) {
+                        member_wipe_covers_whole_object(callee, mcall)) {
                         st.whole = true;
                         return;
                     }
@@ -1190,7 +1226,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     return;
                 }
                 if (callee && has_annot(callee, "safecpp.secure_zero") &&
-                    member_wipe_covers_whole_object(callee)) {
+                    member_wipe_covers_whole_object(callee, mcall)) {
                     if (const FieldDecl* field = direct_this_field(obj))
                         st.fields.insert(field);
                     return;
@@ -1310,7 +1346,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                                     !ft->isDependentType()) {
                                     const int64_t fbytes =
                                         context.getTypeSizeInChars(ft).getQuantity();
-                                    if (fbytes >= 0 &&
+                                    if (fbytes > 0 &&
                                         total_bytes >= static_cast<uint64_t>(fbytes)) {
                                         edge_out.fields.insert(target_field->getCanonicalDecl());
                                     }
@@ -4685,13 +4721,39 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         dirty_write_targets(targets, state);
     }
 
-    bool member_wipe_covers_whole_object(const FunctionDecl* callee) const {
+    bool member_wipe_covers_whole_object(const FunctionDecl* callee,
+                                         const CXXMemberCallExpr* mcall) const {
         if (!callee || !is_secure_zero_callee(callee)) return false;
         if (callee->getNumParams() != 0) return false;
+        const auto* method = dyn_cast<CXXMethodDecl>(callee);
+        if (!method || method->isStatic()) return false;
+        if (method->isVirtual()) {
+            const bool is_final =
+                method->hasAttr<FinalAttr>() ||
+                (method->getParent() && method->getParent()->hasAttr<FinalAttr>());
+            bool is_qualified = false;
+            bool is_concrete_obj = false;
+            if (mcall) {
+                if (const auto* me = dyn_cast<MemberExpr>(mcall->getCallee()->IgnoreParenImpCasts()))
+                    is_qualified = me->hasQualifier();
+                const Expr* obj = unwrap_value_wrappers(mcall->getImplicitObjectArgument());
+                if (obj && !obj->getType()->isPointerType()) {
+                    if (const auto* ref = dyn_cast<DeclRefExpr>(obj)) {
+                        if (const auto* vd = dyn_cast<VarDecl>(ref->getDecl()))
+                            is_concrete_obj = !vd->getType()->isReferenceType();
+                    } else if (isa<CXXConstructExpr>(obj) || isa<InitListExpr>(obj) ||
+                               isa<CXXTemporaryObjectExpr>(obj) ||
+                               isa<CXXFunctionalCastExpr>(obj)) {
+                        is_concrete_obj = true;
+                    }
+                }
+            }
+            if (!is_final && !is_qualified && !is_concrete_obj) return false;
+        }
         const FunctionDecl* def = nullptr;
         if (callee->hasBody(def) && def) {
-            const auto* method = dyn_cast<CXXMethodDecl>(def);
-            const auto* rec = method ? method->getParent() : nullptr;
+            const auto* def_method = dyn_cast<CXXMethodDecl>(def);
+            const auto* rec = def_method ? def_method->getParent() : nullptr;
             const auto* rec_def = rec ? rec->getDefinition() : nullptr;
             if (!rec_def) return false;
             llvm::SmallPtrSet<const FunctionDecl*, 8> seen;
@@ -4706,7 +4768,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!callee || !is_secure_zero_callee(callee)) return;
         // Member wipe method (e.g. `k.wipe()`).
         if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
-            if (!member_wipe_covers_whole_object(callee)) return;
+            if (!member_wipe_covers_whole_object(callee, mcall)) return;
             llvm::SmallVector<WriteTarget, 4> targets;
             bool all_ok = true;
             collect_write_targets(mcall->getImplicitObjectArgument(), state, targets, 0, &all_ok);
@@ -4927,7 +4989,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                         const int64_t bytes = context.getTypeSizeInChars(ty).getQuantity();
                         const bool full_wipe =
                             isa<CXXMemberCallExpr>(call)
-                                ? member_wipe_covers_whole_object(callee)
+                                ? member_wipe_covers_whole_object(callee,
+                                                                  cast<CXXMemberCallExpr>(call))
                                 : verify_wipe_call_args(call, callee, bytes);
                         if (full_wipe) {
                             st.insert(target);

@@ -5721,4 +5721,66 @@ void good_rule_d_full_member_wipe_calls() {
     k2.clear_extern_full();
 }
 
+// Sol r48 follow-up: ref-retargeted volatile loop ptr, static decl-only clear(), virtual clear().
+struct SAFECPP_SENSITIVE RefRetargetedLoopWipeKey {
+    u8 bytes[32]{};
+    SAFECPP_SECURE_ZERO void clear() noexcept {
+        u8 other[32]{};
+        volatile u8* p = bytes;
+        volatile u8*& rp = p;
+        rp = other;
+        for (size_t i = 0; i < sizeof(bytes); ++i) p[i] = 0;
+    }
+};
+
+struct SAFECPP_SENSITIVE StaticDeclOnlyWipeKey {
+    u8 bytes[32]{};
+    SAFECPP_SECURE_ZERO static void clear() noexcept;
+};
+
+struct SAFECPP_SENSITIVE VirtualWipeBase {
+    u8 bytes[32]{};
+    SAFECPP_SECURE_ZERO virtual void clear() noexcept {
+        safecpp::secure_zero(bytes, sizeof(bytes));
+    }
+    virtual ~VirtualWipeBase() = default;
+};
+
+struct SAFECPP_SENSITIVE VirtualWipeNoopDerived : VirtualWipeBase {
+    void clear() noexcept override {}
+};
+
+void bad_rule_d_sol_r48_member_wipes() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    RefRetargetedLoopWipeKey k1{};
+    fill_bytes(k1.bytes, sizeof(k1.bytes));
+    k1.clear();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    StaticDeclOnlyWipeKey k2{};
+    fill_bytes(k2.bytes, sizeof(k2.bytes));
+    k2.clear();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    VirtualWipeNoopDerived k3{};
+    VirtualWipeBase& base_ref = k3;
+    fill_bytes(k3.bytes, sizeof(k3.bytes));
+    base_ref.clear();
+}
+
+void bad_rule_d_virtual_wipe_via_base_ref(VirtualWipeBase& base_ref) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k')}}
+    SAFECPP_SENSITIVE VirtualWipeBase k{};
+    (void)base_ref;
+    fill_bytes(k.bytes, sizeof(k.bytes));
+    VirtualWipeBase& r = k;
+    r.clear();
+}
+
+void good_rule_d_devirtualized_virtual_wipe() {
+    VirtualWipeBase k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+    k.clear();
+}
+
 }  // namespace crypto_cases

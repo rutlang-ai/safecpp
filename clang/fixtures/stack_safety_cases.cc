@@ -4785,3 +4785,53 @@ unsigned ok_local_const_ptr_alias_bounded(unsigned d) {
     (void)q;
     return 1 + ok_local_const_ptr_alias_bounded(d - 1);
 }
+
+// ---------------------------------------------------------------------------
+// Round 45 regressions: inline assembly operand & alias invalidation
+// ---------------------------------------------------------------------------
+unsigned bad_asm_output_overwrites_depth(unsigned d) {
+    if (!d) return 0;
+    asm volatile("" : "=r"(d));
+    return 1 + bad_asm_output_overwrites_depth(d - 1);  // expected-warning {{recursive call to 'bad_asm_output_overwrites_depth' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_asm_readwrite_output_overwrites_depth(unsigned d) {
+    if (!d) return 0;
+    asm volatile("" : "+r"(d));
+    return 1 + bad_asm_readwrite_output_overwrites_depth(d - 1);  // expected-warning {{recursive call to 'bad_asm_readwrite_output_overwrites_depth' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_asm_const_ptr_alias_input_memory_clobber(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    asm volatile("" :: "r"(p) : "memory");
+    return 1 + bad_asm_const_ptr_alias_input_memory_clobber(d - 1);  // expected-warning {{recursive call to 'bad_asm_const_ptr_alias_input_memory_clobber' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_asm_readwrite_const_ptr_alias(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    asm volatile("" : "+r"(p));
+    *const_cast<unsigned*>(p) = 2;
+    return 1 + bad_asm_readwrite_const_ptr_alias(d - 1);  // expected-warning {{recursive call to 'bad_asm_readwrite_const_ptr_alias' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_asm_mem_input_depth(unsigned d) {
+    if (!d) return 0;
+    asm volatile("" :: "m"(d));
+    return 1 + bad_asm_mem_input_depth(d - 1);  // expected-warning {{recursive call to 'bad_asm_mem_input_depth' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned ok_asm_memory_barrier_unescaped_depth(unsigned d) {
+    if (!d) return 0;
+    asm volatile("" ::: "memory");
+    return 1 + ok_asm_memory_barrier_unescaped_depth(d - 1);
+}
+
+unsigned ok_asm_output_unrelated_var(unsigned d) {
+    if (!d) return 0;
+    unsigned tmp = 0;
+    asm volatile("" : "=r"(tmp));
+    (void)tmp;
+    return 1 + ok_asm_output_unrelated_var(d - 1);
+}

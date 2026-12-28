@@ -1586,6 +1586,35 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             escape_lvalue_targets(expr);
         }
 
+        void invalidate_escaped() {
+            llvm::SmallVector<const VarDecl*, 8> escaped;
+            escaped.reserve(state.escaped_vars.size());
+            for (const VarDecl* v : state.escaped_vars) {
+                escaped.push_back(v);
+            }
+            for (const VarDecl* v : escaped) {
+                invalidate_reverse_dependents(state, v);
+                clear_var_value_facts(state, v, /*mark_escaped=*/false,
+                                      /*erase_const_aliases=*/false);
+            }
+        }
+
+        static bool asm_constraint_allows_memory(llvm::StringRef constraint) {
+            return constraint.find_first_of("moV<>pgX") != llvm::StringRef::npos;
+        }
+
+        bool expr_needs_asm_escape(const Expr* e, llvm::StringRef constraint) const {
+            if (asm_constraint_allows_memory(constraint)) return true;
+            if (!e || e->getType().isNull()) return false;
+            const QualType ty = e->getType();
+            if (ty->isPointerType() || ty->isReferenceType()) return true;
+            if (ty->isRecordType() || ty->isArrayType()) {
+                llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited_rec;
+                return record_contains_ptr_or_ref(ctx, ty, visited_rec);
+            }
+            return false;
+        }
+
         void invalidate_aliasing_if_nonlocal(const Expr* expr,
                                              QualType mut_ty,
                                              const VarDecl* skip_var = nullptr) {
@@ -2282,6 +2311,64 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     escape_lvalue_targets(a);
                 }
             }
+            return true;
+        }
+
+        bool VisitGCCAsmStmt(GCCAsmStmt* s) {
+            if (!s) return true;
+            bool may_write_memory = false;
+            for (unsigned i = 0; i < s->getNumClobbers(); ++i) {
+                if (s->getClobber(i) == "memory") {
+                    may_write_memory = true;
+                    break;
+                }
+            }
+            for (unsigned i = 0; i < s->getNumInputs(); ++i) {
+                const Expr* in = s->getInputExpr(i);
+                if (!in) continue;
+                const std::string c = s->getInputConstraint(i);
+                if (expr_needs_asm_escape(in, c)) {
+                    escape_lvalue_targets(in);
+                }
+            }
+            for (unsigned i = 0; i < s->getNumOutputs(); ++i) {
+                const Expr* out = s->getOutputExpr(i);
+                if (!out) continue;
+                const std::string c = s->getOutputConstraint(i);
+                const bool is_plus = !c.empty() && c[0] == '+';
+                const bool escape_out =
+                    asm_constraint_allows_memory(c) || (is_plus && expr_needs_asm_escape(out, c));
+                const VarDecl* out_var = extract_local_var(out);
+                if (out_var && out_var->hasLocalStorage() &&
+                    !out_var->getType()->isReferenceType()) {
+                    if (escape_out) {
+                        escape_var(state, out_var);
+                    } else {
+                        invalidate_reverse_dependents(state, out_var);
+                        clear_var_value_facts(state, out_var, /*mark_escaped=*/false,
+                                              /*erase_const_aliases=*/true);
+                    }
+                } else {
+                    escape_lvalue_targets(out);
+                    invalidate_aliasing_if_nonlocal(out, out->getType());
+                    may_write_memory = true;
+                }
+            }
+            if (may_write_memory) {
+                invalidate_escaped();
+            }
+            return true;
+        }
+
+        bool VisitMSAsmStmt(MSAsmStmt*) {
+            for (auto& [p, st] : state.param_ints) {
+                (void)p;
+                st.unknown = true;
+            }
+            state.local_ints.clear();
+            state.budgets.clear();
+            state.bool_facts.clear();
+            state.const_aliases.clear();
             return true;
         }
     };

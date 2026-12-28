@@ -5411,7 +5411,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             uint64_t call_bytes = 32;  // Microsoft x64 shadow space.
             unsigned hidden_slots = 0;
             if (callee && isa<CXXMethodDecl>(callee) &&
-                !cast<CXXMethodDecl>(callee)->isStatic() && !isa<CXXOperatorCallExpr>(call)) {
+                !cast<CXXMethodDecl>(callee)->isStatic() &&
+                !cast<CXXMethodDecl>(callee)->isExplicitObjectMemberFunction() &&
+                !isa<CXXOperatorCallExpr>(call)) {
                 ++hidden_slots;
             }
             QualType return_ty = callee ? callee->getReturnType()
@@ -5436,7 +5438,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 unsigned pidx = i;
                 const auto* op_call = dyn_cast<CXXOperatorCallExpr>(call);
                 const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
-                const bool is_member_operator = op_call && method && !method->isStatic();
+                const bool is_member_operator = op_call && method && !method->isStatic() &&
+                    !method->isExplicitObjectMemberFunction();
                 const bool is_static_subscript = op_call && method && method->isStatic() &&
                     op_call->getOperator() == OO_Subscript;
                 if (is_static_subscript && i == 0) {
@@ -5731,7 +5734,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     if (is_static_subscript) {
                         if (i == 0) continue;
                         pidx = i - 1;
-                    } else if (op_call && method && !method->isStatic()) {
+                    } else if (op_call && method && !method->isStatic() &&
+                               !method->isExplicitObjectMemberFunction()) {
                         if (i == 0) {
                             if (regs.gpr_used < CallArgRegs::kMaxGprArgs) ++regs.gpr_used;
                             continue;
@@ -7512,11 +7516,10 @@ public:
                        "' is prohibited (CWE-121/CWE-770)");
         }
         // A direct generic-lambda invocation names the selected call-operator
-        // specialization in its CXXOperatorCallExpr. The LambdaExpr visitor
-        // only sees the dependent primary operator, so index this concrete
+        // specialization on the call expression. The LambdaExpr visitor only
+        // sees the dependent primary operator, so index this concrete
         // specialization here for call-graph and frame analysis.
-        if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(call)) {
-            const auto* method = dyn_cast_or_null<CXXMethodDecl>(op_call->getDirectCallee());
+        if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(call->getDirectCallee())) {
             if (method && method->getParent()->isLambda() && method->getPrimaryTemplate() &&
                 method->getTemplateSpecializationArgs()) {
                 VisitFunctionDecl(method);

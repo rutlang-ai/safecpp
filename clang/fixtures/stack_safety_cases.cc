@@ -243,6 +243,34 @@ unsigned ok_generic_lambda_pointer() {
     return target();
 }
 
+unsigned bad_generic_lambda_explicit_member_rec();
+unsigned bad_generic_lambda_explicit_member_rec() {
+    auto l = []<class T>() {
+        return 1u + bad_generic_lambda_explicit_member_rec();  // expected-warning {{mutually recursive call to 'bad_generic_lambda_explicit_member_rec' participates in an unbounded cycle with 'operator()'}}
+    };
+    return l.template operator()<void>();  // expected-warning {{mutually recursive call to 'operator()' participates in an unbounded cycle with 'bad_generic_lambda_explicit_member_rec'}}
+}
+unsigned ok_generic_lambda_explicit_member() {
+    auto l = []<class T>() { return 7u; };
+    return l.template operator()<void>();
+}
+
+struct StackExplicitObjectCall {
+    void operator()(this const StackExplicitObjectCall&, HugeByVal);
+};
+extern HugeByVal stack_explicit_object_global;
+void bad_explicit_object_operator_arg() {
+    StackExplicitObjectCall callable;
+    callable(stack_explicit_object_global);  // expected-warning {{outgoing argument (40000 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+struct StackExplicitObjectControl {
+    void operator()(this const StackExplicitObjectControl&, int);
+};
+void ok_explicit_object_operator_arg() {
+    StackExplicitObjectControl callable;
+    callable(1);
+}
+
 void bad_direct_generic_lambda_rec();
 void bad_direct_generic_lambda_rec() {
     char frame[4096]{};  // expected-warning {{local variable 'frame' (4096 bytes) in recursive function 'bad_direct_generic_lambda_rec' exceeds recursive stack frame limit (2048 bytes)}}

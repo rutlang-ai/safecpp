@@ -293,5 +293,38 @@ int main() {
         EXPECT(evil.try_get<0>() != nullptr && evil.try_get<0>()->x == 99);
     }
 
+    // 6. Narrow tag types that can represent all alternatives distinctly
+    {
+        enum class NarrowSigned : signed char { A, B, C };
+        tagged_union<NarrowSigned, int, long, float> nu;
+        nu.emplace<2>(3.5f);
+        EXPECT(nu.tag_or_trap() == NarrowSigned::C);
+        NarrowSigned t = NarrowSigned::A;
+        EXPECT(nu.try_tag(&t) && t == NarrowSigned::C);
+
+        tagged_union<unsigned char, int, double> uu;
+        uu.emplace<1>(2.5);
+        EXPECT(uu.tag_or_trap() == 1);
+
+        static_assert(safecpp::tagged_union_detail::max_tag_value<signed char>() == 127ULL,
+                      "signed char max tag value");
+        static_assert(safecpp::tagged_union_detail::max_tag_value<unsigned char>() == 255ULL,
+                      "unsigned char max tag value");
+        static_assert(
+            safecpp::tagged_union_detail::tag_can_represent_count<signed char, 128>::value,
+            "128 alternatives fit in signed char");
+        static_assert(
+            !safecpp::tagged_union_detail::tag_can_represent_count<signed char, 129>::value,
+            "129 alternatives overflow signed char");
+        static_assert(
+            safecpp::tagged_union_detail::tag_can_represent_count<unsigned char, 256>::value,
+            "256 alternatives fit in unsigned char");
+        static_assert(
+            !safecpp::tagged_union_detail::tag_can_represent_count<unsigned char, 257>::value,
+            "257 alternatives overflow unsigned char");
+        static_assert(!safecpp::tagged_union_detail::tag_can_represent_count<bool, 2>::value,
+                      "bool rejected as tag type");
+    }
+
     return failures == 0 ? 0 : 1;
 }

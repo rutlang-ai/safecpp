@@ -61,7 +61,44 @@ void reject_oob_index(tagged_union<Tag, int, double>& u) {
 }
 
 void reject_bad_tag_type() {
-    tagged_union<NotATag, int> u;  // expected-error@* {{TagEnum must be an enum or integral type}}
+    tagged_union<NotATag, int> u;  // expected-error@* {{TagEnum must be an enum or non-bool integral type}}
+    (void)u;
+}
+
+enum class BoolBackedTag : bool { Off, On };
+enum class TinySignedTag : signed char { A, B };
+
+void reject_bool_tag_type() {
+    tagged_union<bool, int, long, float> u;  // expected-error@* {{TagEnum must be an enum or non-bool integral type}}
+    (void)u;
+}
+
+void reject_bool_backed_enum_tag_type() {
+    tagged_union<BoolBackedTag, int, long, float> u;  // expected-error@* {{TagEnum must be an enum or non-bool integral type}}
+    (void)u;
+}
+
+template <typename Tag, typename... Ts>
+struct repeat8 {
+    using type = tagged_union<Tag, Ts..., Ts..., Ts..., Ts..., Ts..., Ts..., Ts..., Ts...>;
+};
+
+template <typename Tag, typename... Ts>
+struct repeat129 {
+    using type = tagged_union<
+        Tag,
+        int,
+        Ts..., Ts..., Ts..., Ts..., Ts..., Ts..., Ts..., Ts...,
+        Ts..., Ts..., Ts..., Ts..., Ts..., Ts..., Ts..., Ts...>;
+};
+
+void reject_overflowing_signed_char_tag() {
+    repeat129<signed char, char, char, char, char, char, char, char, char>::type u;  // expected-error@* {{TagEnum cannot represent every alternative index distinctly}}
+    (void)u;
+}
+
+void reject_overflowing_tiny_enum_tag() {
+    repeat129<TinySignedTag, char, char, char, char, char, char, char, char>::type u;  // expected-error@* {{TagEnum cannot represent every alternative index distinctly}}
     (void)u;
 }
 

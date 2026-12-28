@@ -113,8 +113,65 @@ struct is_void_ty {
 };
 
 template <typename T>
+struct remove_cv {
+    using type = T;
+};
+template <typename T>
+struct remove_cv<const T> {
+    using type = T;
+};
+template <typename T>
+struct remove_cv<volatile T> {
+    using type = T;
+};
+template <typename T>
+struct remove_cv<const volatile T> {
+    using type = T;
+};
+
+template <typename T>
 struct is_tag_type {
     static constexpr bool value = __is_enum(T) || is_integral<T>::value;
+};
+
+template <typename T, bool IsEnum = __is_enum(T)>
+struct tag_underlying {
+    using type = typename remove_cv<T>::type;
+};
+template <typename T>
+struct tag_underlying<T, true> {
+    using type = typename remove_cv<__underlying_type(T)>::type;
+};
+
+template <typename T, bool Valid = is_tag_type<T>::value>
+struct is_bool_tag {
+    static constexpr bool value = false;
+};
+template <typename T>
+struct is_bool_tag<T, true> {
+    static constexpr bool value = is_same<typename tag_underlying<T>::type, bool>::value;
+};
+
+template <typename T>
+constexpr unsigned long long max_tag_value() noexcept {
+    using U = typename tag_underlying<T>::type;
+    const bool is_signed = static_cast<U>(-1) < static_cast<U>(0);
+    const size_t bits = sizeof(U) * 8u;
+    const size_t raw_shift = is_signed ? (bits - 2u) : (bits - 1u);
+    const unsigned shift = static_cast<unsigned>(raw_shift > 63u ? 63u : raw_shift);
+    return ((1ULL << shift) - 1ULL) * 2ULL + 1ULL;
+}
+
+template <typename TagEnum,
+          size_t Count,
+          bool Valid = is_tag_type<TagEnum>::value && !is_bool_tag<TagEnum>::value>
+struct tag_can_represent_count {
+    static constexpr bool value = false;
+};
+template <typename TagEnum, size_t Count>
+struct tag_can_represent_count<TagEnum, Count, true> {
+    static constexpr bool value =
+        Count == 0 || static_cast<unsigned long long>(Count - 1) <= max_tag_value<TagEnum>();
 };
 
 template <typename T>
@@ -357,9 +414,11 @@ struct visit_ops<I, Head, Tail...> {
 
 template <typename TagEnum, typename... Ts>
 class tagged_union_storage {
-    static_assert(is_tag_type<TagEnum>::value,
-                  "tagged_union TagEnum must be an enum or integral type");
+    static_assert(is_tag_type<TagEnum>::value && !is_bool_tag<TagEnum>::value,
+                  "tagged_union TagEnum must be an enum or non-bool integral type");
     static_assert(sizeof...(Ts) > 0, "tagged_union requires at least one alternative");
+    static_assert(tag_can_represent_count<TagEnum, sizeof...(Ts)>::value,
+                  "tagged_union TagEnum cannot represent every alternative index distinctly");
     static_assert(all_valid_alternatives<Ts...>::value,
                   "tagged_union alternatives cannot be void or reference types");
 

@@ -1074,6 +1074,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
         unsigned count = 0;
         for (const FieldDecl* fd : union_rd->fields()) {
+            if (is_unnamed_bitfield(fd)) continue;
             ++count;
             if (fd->getCanonicalDecl() == read_field->getCanonicalDecl()) continue;
             if (!is_valid_cis_access(fd, read_field, subpath)) return false;
@@ -1085,6 +1086,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         if (!union_rd || !union_rd->isUnion() || !union_rd->isCompleteDefinition()) return nullptr;
         const FieldDecl* first = nullptr;
         for (const FieldDecl* fd : union_rd->fields()) {
+            if (is_unnamed_bitfield(fd)) continue;
             if (!first) first = fd->getCanonicalDecl();
             if (fd->hasInClassInitializer()) return fd->getCanonicalDecl();
         }
@@ -1191,7 +1193,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         set_nested_unions_unknown(state, prefix, rd, depth);
                         return;
                     }
-                    if (const FieldDecl* df = default_union_active_field(rd, true)) {
+                    const FieldDecl* df = ile->getInitializedFieldInUnion();
+                    if (!df || is_unnamed_bitfield(df)) {
+                        df = default_union_active_field(rd, true);
+                    } else {
+                        df = df->getCanonicalDecl();
+                    }
+                    if (df) {
                         state.set_union(prefix, UnionState::active(df));
                         if (const Expr* field_init = df->getInClassInitializer()) {
                             PathKey child = prefix;
@@ -3648,87 +3656,110 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
         PreScan pre(context);
         pre.TraverseStmt(fn->getBody());
+        if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
+            for (const CXXCtorInitializer* ci : ctor->inits()) {
+                if (ci && ci->getInit()) {
+                    pre.TraverseStmt(const_cast<Expr*>(ci->getInit()));
+                }
+            }
+        }
+
+        auto apply_ctor_initializer = [](const CXXCtorInitializer* ci, FlowState& st) {
+            if (!ci || (!ci->isMemberInitializer() && !ci->isIndirectMemberInitializer())) return;
+            const Expr* init = ci->getInit();
+            if (const auto* ifd = ci->getIndirectMember()) {
+                PathKey cur_key;
+                cur_key.root = nullptr;
+                const FieldDecl* last_fd = nullptr;
+                for (const NamedDecl* nd : ifd->chain()) {
+                    const auto* step_fd = dyn_cast<FieldDecl>(nd);
+                    if (!step_fd) {
+                        last_fd = nullptr;
+                        break;
+                    }
+                    if (step_fd->getParent() && step_fd->getParent()->isUnion()) {
+                        st.set_union(cur_key, UnionState::active(step_fd));
+                    }
+                    cur_key.fields.push_back(step_fd->getCanonicalDecl());
+                    last_fd = step_fd->getCanonicalDecl();
+                }
+                if (last_fd &&
+                    record_contains_union(
+                        last_fd->getType().getCanonicalType()->getAsRecordDecl())) {
+                    if (init) {
+                        seed_union_from_init(st, cur_key, last_fd->getType(), init);
+                    } else {
+                        seed_default_nested_unions(
+                            st, cur_key, last_fd->getType().getCanonicalType()->getAsRecordDecl(),
+                            false);
+                    }
+                }
+            } else if (const FieldDecl* fd = ci->getMember()) {
+                if (fd->getParent() && fd->getParent()->isUnion()) {
+                    st.set_union(PathKey{nullptr, {}}, UnionState::active(fd));
+                }
+                if (record_contains_union(fd->getType().getCanonicalType()->getAsRecordDecl())) {
+                    PathKey fkey;
+                    fkey.root = nullptr;
+                    fkey.fields.push_back(fd->getCanonicalDecl());
+                    if (init) {
+                        seed_union_from_init(st, fkey, fd->getType(), init);
+                    } else {
+                        seed_default_nested_unions(
+                            st, fkey, fd->getType().getCanonicalType()->getAsRecordDecl(), false);
+                    }
+                }
+            }
+        };
 
         FlowState entry_state;
-        // For constructors, inspect member initializers and seed `this->u` union fields.
+        // Seed uninitialized union/record-containing-union members not explicitly named
+        // in `ctor->inits()` before CFG execution; explicit initializers run through
+        // `CFGInitializer` elements in exact initialization order so conditional
+        // branches inside initializers are properly joined before the constructor body.
         if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
             const CXXRecordDecl* parent = ctor->getParent();
-            for (const CXXCtorInitializer* ci : ctor->inits()) {
-                if (!ci) continue;
-                const Expr* init = ci->getInit();
-                if (init) {
-                    llvm::DenseSet<const Stmt*> empty_cfg;
-                    StmtFlow flow(*this, fn, entry_state, /*diagnose=*/true, empty_cfg, pre, init);
-                    flow.TraverseStmt(const_cast<Expr*>(init));
-                }
-                if (ci->isMemberInitializer() || ci->isIndirectMemberInitializer()) {
-                    if (const auto* ifd = ci->getIndirectMember()) {
-                        PathKey cur_key;
-                        cur_key.root = nullptr;
-                        const FieldDecl* last_fd = nullptr;
-                        for (const NamedDecl* nd : ifd->chain()) {
-                            const auto* step_fd = dyn_cast<FieldDecl>(nd);
-                            if (!step_fd) {
-                                last_fd = nullptr;
-                                break;
-                            }
-                            if (step_fd->getParent() && step_fd->getParent()->isUnion()) {
-                                entry_state.set_union(cur_key, UnionState::active(step_fd));
-                            }
-                            cur_key.fields.push_back(step_fd->getCanonicalDecl());
-                            last_fd = step_fd->getCanonicalDecl();
-                        }
-                        if (last_fd &&
-                            record_contains_union(
-                                last_fd->getType().getCanonicalType()->getAsRecordDecl())) {
-                            if (init) {
-                                seed_union_from_init(entry_state, cur_key, last_fd->getType(),
-                                                     init);
-                            } else {
-                                seed_default_nested_unions(
-                                    entry_state, cur_key,
-                                    last_fd->getType().getCanonicalType()->getAsRecordDecl(),
-                                    false);
+            if (parent && !ctor->isDelegatingConstructor()) {
+                bool has_union_mem_init = false;
+                llvm::SmallPtrSet<const FieldDecl*, 8> init_fields;
+                for (const CXXCtorInitializer* ci : ctor->inits()) {
+                    if (!ci) continue;
+                    if (ci->isMemberInitializer()) {
+                        if (const FieldDecl* fd = ci->getMember()) {
+                            init_fields.insert(fd->getCanonicalDecl());
+                            if (fd->getParent() && fd->getParent()->isUnion()) {
+                                has_union_mem_init = true;
                             }
                         }
-                    } else if (const FieldDecl* fd = ci->getMember()) {
-                        if (fd->getParent() && fd->getParent()->isUnion()) {
-                            entry_state.set_union(PathKey{nullptr, {}}, UnionState::active(fd));
-                        }
-                        if (record_contains_union(
-                                fd->getType().getCanonicalType()->getAsRecordDecl())) {
-                            PathKey fkey;
-                            fkey.root = nullptr;
-                            fkey.fields.push_back(fd->getCanonicalDecl());
-                            if (init) {
-                                seed_union_from_init(entry_state, fkey, fd->getType(), init);
-                            } else {
-                                seed_default_nested_unions(
-                                    entry_state, fkey,
-                                    fd->getType().getCanonicalType()->getAsRecordDecl(), false);
+                    } else if (ci->isIndirectMemberInitializer()) {
+                        if (const auto* ifd = ci->getIndirectMember()) {
+                            for (const NamedDecl* nd : ifd->chain()) {
+                                if (const auto* step_fd = dyn_cast<FieldDecl>(nd)) {
+                                    init_fields.insert(step_fd->getCanonicalDecl());
+                                    if (step_fd->getParent() && step_fd->getParent()->isUnion()) {
+                                        has_union_mem_init = true;
+                                    }
+                                    break;
+                                }
                             }
                         }
                     }
                 }
-            }
-            if (parent && !ctor->isDelegatingConstructor()) {
                 if (parent->isUnion()) {
-                    const PathKey self_key{nullptr, {}};
-                    if (entry_state.unions.count(self_key) == 0) {
+                    if (!has_union_mem_init) {
                         if (const FieldDecl* df = default_union_active_field(parent, false)) {
-                            entry_state.set_union(self_key, UnionState::active(df));
+                            entry_state.set_union(PathKey{nullptr, {}}, UnionState::active(df));
                         }
                     }
                 } else {
                     for (const FieldDecl* fd : parent->fields()) {
+                        if (init_fields.count(fd->getCanonicalDecl()) != 0) continue;
                         if (const auto* frd = fd->getType().getCanonicalType()->getAsRecordDecl()) {
                             if (!record_contains_union(frd)) continue;
                             PathKey fkey;
                             fkey.root = nullptr;
                             fkey.fields.push_back(fd->getCanonicalDecl());
-                            if (entry_state.unions.count(fkey) == 0) {
-                                seed_default_nested_unions(entry_state, fkey, frd, false);
-                            }
+                            seed_default_nested_unions(entry_state, fkey, frd, false);
                         }
                     }
                 }
@@ -3739,6 +3770,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         opts.AddImplicitDtors = true;
         opts.AddTemporaryDtors = true;
         opts.AddEHEdges = true;
+        opts.AddInitializers = isa<CXXConstructorDecl>(fn);
         std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, fn->getBody(), &context, opts);
         if (!cfg) {
             report(fn->getLocation(),
@@ -3890,6 +3922,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     StmtFlow flow(*this, fn, state, /*diagnose=*/false, cfg_stmts, pre, s);
                     flow.TraverseStmt(const_cast<Stmt*>(s));
                     if (has_eh_succ) merge_state_into(eh_state, state, /*first=*/false);
+                } else if (auto ci_elem = elem.getAs<CFGInitializer>()) {
+                    apply_ctor_initializer(ci_elem->getInitializer(), state);
+                    if (has_eh_succ) merge_state_into(eh_state, state, /*first=*/false);
                 } else if (auto dtor_elem = elem.getAs<CFGImplicitDtor>()) {
                     const CXXDestructorDecl* dtor = dtor_elem->getDestructorDecl(context);
                     if (dtor && !dtor->isTrivial()) {
@@ -3922,6 +3957,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     if (!s || pre.unevaluated.count(s) != 0) continue;
                     StmtFlow flow(*this, fn, state, /*diagnose=*/true, cfg_stmts, pre, s);
                     flow.TraverseStmt(const_cast<Stmt*>(s));
+                } else if (auto ci_elem = elem.getAs<CFGInitializer>()) {
+                    apply_ctor_initializer(ci_elem->getInitializer(), state);
                 } else if (auto dtor_elem = elem.getAs<CFGImplicitDtor>()) {
                     const CXXDestructorDecl* dtor = dtor_elem->getDestructorDecl(context);
                     if (dtor && !dtor->isTrivial()) {

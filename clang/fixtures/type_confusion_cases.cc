@@ -4048,3 +4048,80 @@ CisEnumUint bad_cis_enum_diff_underlying() {
     CisEnumDiffUnderU u{.a = {CisE1_A, 1}};
     return u.b.kind;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
 }
+
+// Codex P2 regression 67: analyze constructor initializer branches through the CFG
+struct CtorInitTernaryS {
+    int x;
+    CtorInitTernaryS(RawPair& u, bool c) : x(c ? (u.a = 1, 0) : (u.b = 2.0f, 0)) {
+        float y = u.b;  // expected-warning {{[type] unproven active union member 'b' on read}}
+        (void)y;
+    }
+};
+struct CtorInitShortCircuitS {
+    int x;
+    CtorInitShortCircuitS(RawPair& u, bool c) : x(c && (u.b = 2.0f, 1)) {
+        float y = u.b;  // expected-warning {{[type] unproven active union member 'b' on read}}
+        (void)y;
+    }
+};
+struct CtorInitUncondS {
+    int x;
+    explicit CtorInitUncondS(RawPair& u) : x((u.b = 2.0f, 0)) {
+        float y = u.b;
+        (void)y;
+    }
+};
+struct CtorInitUnionMemberOkS {
+    RawPair u;
+    CtorInitUnionMemberOkS() : u{.a = 1} {}
+    int get_a() {
+        u.a = 1;
+        return u.a;
+    }
+};
+struct CtorInitUnionMemberCheckS {
+    RawPair u;
+    CtorInitUnionMemberCheckS() : u{.a = 1} {
+        int ok = u.a;
+        (void)ok;
+        float bad = u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+        (void)bad;
+    }
+};
+
+// Codex P2 regression 68: skip unnamed bit-fields when selecting default union member
+union LeadingUnnamedBfZeroU {
+    int : 0;
+    int a;
+    float b;
+};
+union LeadingUnnamedBfWidthU {
+    int : 3;
+    int a;
+    float b;
+};
+
+int ok_leading_unnamed_bf_zero_value_init() {
+    LeadingUnnamedBfZeroU u{};
+    return u.a;
+}
+
+float bad_leading_unnamed_bf_zero_value_init_inactive() {
+    LeadingUnnamedBfZeroU u{};
+    return u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int ok_leading_unnamed_bf_width_value_init() {
+    LeadingUnnamedBfWidthU u{};
+    return u.a;
+}
+
+float bad_leading_unnamed_bf_width_value_init_inactive() {
+    LeadingUnnamedBfWidthU u{};
+    return u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int ok_leading_unnamed_bf_paren_init() {
+    LeadingUnnamedBfZeroU u(1);
+    return u.a;
+}

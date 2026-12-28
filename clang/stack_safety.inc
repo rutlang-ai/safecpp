@@ -23,6 +23,22 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
     std::vector<const FunctionDecl*> funcs;
     llvm::DenseMap<const FunctionDecl*, unsigned> func_index;
+    std::vector<const CXXConstructorDecl*> defaulted_ctors;
+    llvm::DenseSet<const CXXConstructorDecl*> seen_defaulted_ctors;
+
+    void record_defaulted_ctor(const CXXConstructorDecl* ctor) {
+        if (!ctor || !ctor->isDefaulted() || ctor->isTrivial() || ctor->isDeleted() ||
+            ctor->isDependentContext()) {
+            return;
+        }
+        const auto* canon = cast<CXXConstructorDecl>(ctor->getCanonicalDecl());
+        const auto* def = dyn_cast_or_null<CXXConstructorDecl>(canon->getDefinition());
+        const CXXConstructorDecl* target = def ? def : canon;
+        if (!in_scope(target->getLocation())) return;
+        if (seen_defaulted_ctors.insert(canon).second) {
+            defaulted_ctors.push_back(target);
+        }
+    }
 
     enum class ProofKind { Budget, IntDesc, IntAsc };
 
@@ -2335,7 +2351,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                             return;
                         }
                     }
-                    if (!seen_recs.insert(rec).second) return;
+                    if (rec->isUnion() || !seen_recs.insert(rec).second) return;
                     for (const auto& base : rec->bases()) {
                         emit_temp_dtor_edges(base.getType(), seen_recs, dtor_depth + 1);
                     }
@@ -2524,7 +2540,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             // Implicitly defaulted/synthesized destructors are not in func_index;
             // walk their direct bases and fields to expose nested user destructors.
-            if (!visited.insert(rec).second) return;
+            // Unions never implicitly destroy members.
+            if (rec->isUnion() || !visited.insert(rec).second) return;
             for (const auto& base : rec->bases()) {
                 record_implicit_dtor_impl(base.getType(), range, always_live, anchor_var,
                                           anchor_stmt, visited, depth + 1);
@@ -2765,6 +2782,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         std::vector<std::pair<const VarDecl*, uint64_t>> locals;
         std::vector<std::pair<SourceRange, uint64_t>> temporaries;
         std::vector<std::pair<SourceRange, uint64_t>> outgoing_args;
+        std::vector<const CXXConstructorDecl*> nested_defaulted_ctors;
         llvm::DenseSet<const VarDecl*> params;
         uint64_t total_bytes = 0;
         uint64_t max_outgoing_bytes = 0;
@@ -2781,7 +2799,15 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
         bool TraverseFunctionDecl(FunctionDecl*) { return true; }
         bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
-        bool TraverseLambdaExpr(LambdaExpr*) { return true; }
+        bool TraverseLambdaExpr(LambdaExpr* lam) {
+            if (!lam) return true;
+            // Capture initializers execute in the enclosing caller; the lambda
+            // call operator body is analyzed as its own function.
+            for (Expr* init : lam->capture_inits()) {
+                if (init) traverse_ctor_init(init);
+            }
+            return true;
+        }
         bool TraverseBlockDecl(BlockDecl*) { return true; }
         bool TraverseTypeLoc(TypeLoc, bool = true) { return true; }
         bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
@@ -2901,7 +2927,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         bool VisitCXXConstructExpr(CXXConstructExpr* ce) {
             if (!ce) return true;
             const CXXConstructorDecl* ctor = ce->getConstructor();
-            if (!ctor || ctor->isCopyOrMoveConstructor()) return true;
+            if (!ctor) return true;
+            if (ctor->isDefaulted() && !ctor->isTrivial() && !ctor->isDeleted()) {
+                nested_defaulted_ctors.push_back(ctor);
+            }
+            if (ctor->isCopyOrMoveConstructor()) return true;
             uint64_t call_bytes = 0;
             for (unsigned i = 0; i < ce->getNumArgs() && i < ctor->getNumParams(); ++i) {
                 record_outgoing_arg(ce->getArg(i), ctor->getParamDecl(i)->getType(), call_bytes,
@@ -3673,12 +3703,26 @@ public:
         return true;
     }
 
+    bool VisitCXXConstructExpr(const CXXConstructExpr* ce) {
+        if (ce && ce->getConstructor()) {
+            record_defaulted_ctor(ce->getConstructor());
+        }
+        return true;
+    }
+
     // Collect defined non-dependent, non-system functions for call-graph and frame analysis.
     bool VisitFunctionDecl(const FunctionDecl* fn) {
-        if (!fn || !fn->isThisDeclarationADefinition() || !fn->hasBody() ||
-            fn->isDependentContext() || fn->isDefaulted() || fn->isDeleted()) {
+        if (!fn || !fn->isThisDeclarationADefinition() || fn->isDependentContext() ||
+            fn->isDeleted()) {
             return true;
         }
+        if (fn->isDefaulted()) {
+            if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
+                record_defaulted_ctor(ctor);
+            }
+            return true;
+        }
+        if (!fn->hasBody()) return true;
         const auto& sm = context.getSourceManager();
         const SourceLocation loc = sm.getExpansionLoc(fn->getLocation());
         if (loc.isInvalid() || sm.isInSystemHeader(loc)) return true;
@@ -3689,9 +3733,139 @@ public:
         return true;
     }
 
+    void check_frame_size_for_decl(const FunctionDecl* fn, bool rec, bool is_defaulted_ctor) {
+        if (!in_scope(fn->getLocation())) return;
+        if (!is_defaulted_ctor) {
+            (void)get_max_recursion_depth_annot(fn, /*diagnose=*/true);
+        }
+        const bool allow_large =
+            !rec && decl_has_annot_any_redecl(fn, "safecpp.allow_large_stack_frame");
+        if (allow_large) return;
+
+        const uint64_t limit = rec ? max_recursive_stack_bytes : max_stack_bytes;
+        FrameSizeCollector collector(context);
+        for (const ParmVarDecl* param : fn->parameters()) {
+            collector.add_param(param);
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
+            if (ctor->getNumCtorInitializers() > 0) {
+                for (const CXXCtorInitializer* init : ctor->inits()) {
+                    if (init && init->getInit()) {
+                        collector.traverse_ctor_init(init->getInit());
+                    }
+                }
+            } else if (is_defaulted_ctor) {
+                if (const CXXRecordDecl* rec_decl = ctor->getParent();
+                    rec_decl && rec_decl->isCompleteDefinition()) {
+                    for (const auto& base : rec_decl->bases()) {
+                        if (const CXXConstructorDecl* bctor = CallCollector::find_special_ctor(
+                                base.getType()->getAsCXXRecordDecl(), ctor)) {
+                            record_defaulted_ctor(bctor);
+                        }
+                    }
+                    for (const FieldDecl* field : rec_decl->fields()) {
+                        if (field->isUnnamedBitField()) continue;
+                        if (ctor->isDefaultConstructor() && field->hasInClassInitializer() &&
+                            field->getInClassInitializer()) {
+                            collector.traverse_ctor_init(field->getInClassInitializer());
+                            continue;
+                        }
+                        const QualType bt = context.getBaseElementType(field->getType())
+                                                .getCanonicalType()
+                                                .getUnqualifiedType();
+                        if (bt->isDependentType() || bt->isIncompleteType() ||
+                            bt->isPointerType() || bt->isReferenceType()) {
+                            continue;
+                        }
+                        if (const CXXConstructorDecl* fctor = CallCollector::find_special_ctor(
+                                bt->getAsCXXRecordDecl(), ctor)) {
+                            record_defaulted_ctor(fctor);
+                        }
+                    }
+                }
+            }
+        }
+        if (fn->hasBody() && fn->getBody()) {
+            collector.TraverseStmt(fn->getBody());
+        }
+        for (const CXXConstructorDecl* nested : collector.nested_defaulted_ctors) {
+            record_defaulted_ctor(nested);
+        }
+        bool flagged_individual = false;
+        const std::string fn_name = describe_func(fn);
+        for (const auto& [var, bytes] : collector.locals) {
+            if (bytes > limit) {
+                flagged_individual = true;
+                const std::string kind =
+                    collector.params.count(var) != 0 ? "parameter '" : "local variable '";
+                if (rec) {
+                    report(var->getSourceRange(),
+                           kind + var->getNameAsString() + "' (" + std::to_string(bytes) +
+                               " bytes) in recursive function '" + fn_name +
+                               "' exceeds recursive stack frame limit (" + std::to_string(limit) +
+                               " bytes)");
+                } else {
+                    report(var->getSourceRange(),
+                           kind + var->getNameAsString() + "' (" + std::to_string(bytes) +
+                               " bytes) exceeds stack frame limit (" + std::to_string(limit) +
+                               " bytes)");
+                }
+            }
+        }
+        for (const auto& [range, bytes] : collector.temporaries) {
+            if (bytes > limit) {
+                flagged_individual = true;
+                if (rec) {
+                    report(range,
+                           "temporary object (" + std::to_string(bytes) +
+                               " bytes) in recursive function '" + fn_name +
+                               "' exceeds recursive stack frame limit (" + std::to_string(limit) +
+                               " bytes)");
+                } else {
+                    report(range,
+                           "temporary object (" + std::to_string(bytes) +
+                               " bytes) exceeds stack frame limit (" + std::to_string(limit) +
+                               " bytes)");
+                }
+            }
+        }
+        for (const auto& [range, bytes] : collector.outgoing_args) {
+            if (bytes > limit) {
+                flagged_individual = true;
+                if (rec) {
+                    report(range,
+                           "outgoing argument (" + std::to_string(bytes) +
+                               " bytes) in recursive function '" + fn_name +
+                               "' exceeds recursive stack frame limit (" + std::to_string(limit) +
+                               " bytes)");
+                } else {
+                    report(range,
+                           "outgoing argument (" + std::to_string(bytes) +
+                               " bytes) exceeds stack frame limit (" + std::to_string(limit) +
+                               " bytes)");
+                }
+            }
+        }
+        const uint64_t effective_total = collector.effective_total_bytes();
+        if (!flagged_individual && effective_total > limit) {
+            if (rec) {
+                report(fn->getLocation(),
+                       "stack frame size of recursive function '" + fn_name + "' (" +
+                           std::to_string(effective_total) +
+                           " bytes) exceeds recursive stack frame limit (" +
+                           std::to_string(limit) + " bytes)");
+            } else {
+                report(fn->getLocation(),
+                       "stack frame size of '" + fn_name + "' (" +
+                           std::to_string(effective_total) + " bytes) exceeds limit (" +
+                           std::to_string(limit) + " bytes)");
+            }
+        }
+    }
+
     bool finish_analysis() {
         const unsigned n = static_cast<unsigned>(funcs.size());
-        if (n == 0) return true;
+        if (n == 0 && defaulted_ctors.empty()) return true;
 
         // 1. Build TU-local call graph across all collected definitions.
         std::vector<CallEdge> all_edges;
@@ -3716,7 +3890,9 @@ public:
                 }
             }
             if (const auto* dtor_decl = dyn_cast<CXXDestructorDecl>(funcs[u])) {
-                if (const CXXRecordDecl* rec = dtor_decl->getParent()) {
+                // Unions never implicitly destroy members; explicit calls in
+                // the destructor body are collected normally below.
+                if (const CXXRecordDecl* rec = dtor_decl->getParent(); rec && !rec->isUnion()) {
                     for (const auto& base : rec->bases()) {
                         collector.record_implicit_dtor(base.getType(), dtor_decl->getLocation(),
                                                        /*always_live=*/true);
@@ -3817,97 +3993,11 @@ public:
         // 4. Rule B: Check stack frame size (stricter threshold for truly recursive functions),
         //    and validate SAFECPP_MAX_RECURSION_DEPTH annotations on all in-scope functions.
         for (unsigned u = 0; u < n; ++u) {
-            const FunctionDecl* fn = funcs[u];
-            if (!in_scope(fn->getLocation())) continue;
-            (void)get_max_recursion_depth_annot(fn, /*diagnose=*/true);
-            const bool rec = is_recursive[u];
-            const bool allow_large =
-                !rec && decl_has_annot_any_redecl(fn, "safecpp.allow_large_stack_frame");
-            if (allow_large) continue;
-
-            const uint64_t limit = rec ? max_recursive_stack_bytes : max_stack_bytes;
-            FrameSizeCollector collector(context);
-            for (const ParmVarDecl* param : fn->parameters()) {
-                collector.add_param(param);
-            }
-            if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
-                for (const CXXCtorInitializer* init : ctor->inits()) {
-                    if (init && init->getInit()) {
-                        collector.traverse_ctor_init(init->getInit());
-                    }
-                }
-            }
-            collector.TraverseStmt(fn->getBody());
-            bool flagged_individual = false;
-            const std::string fn_name = describe_func(fn);
-            for (const auto& [var, bytes] : collector.locals) {
-                if (bytes > limit) {
-                    flagged_individual = true;
-                    const std::string kind =
-                        collector.params.count(var) != 0 ? "parameter '" : "local variable '";
-                    if (rec) {
-                        report(var->getSourceRange(),
-                               kind + var->getNameAsString() + "' (" +
-                                   std::to_string(bytes) + " bytes) in recursive function '" +
-                                   fn_name + "' exceeds recursive stack frame limit (" +
-                                   std::to_string(limit) + " bytes)");
-                    } else {
-                        report(var->getSourceRange(),
-                               kind + var->getNameAsString() + "' (" +
-                                   std::to_string(bytes) + " bytes) exceeds stack frame limit (" +
-                                   std::to_string(limit) + " bytes)");
-                    }
-                }
-            }
-            for (const auto& [range, bytes] : collector.temporaries) {
-                if (bytes > limit) {
-                    flagged_individual = true;
-                    if (rec) {
-                        report(range,
-                               "temporary object (" + std::to_string(bytes) +
-                                   " bytes) in recursive function '" + fn_name +
-                                   "' exceeds recursive stack frame limit (" +
-                                   std::to_string(limit) + " bytes)");
-                    } else {
-                        report(range,
-                               "temporary object (" + std::to_string(bytes) +
-                                   " bytes) exceeds stack frame limit (" +
-                                   std::to_string(limit) + " bytes)");
-                    }
-                }
-            }
-            for (const auto& [range, bytes] : collector.outgoing_args) {
-                if (bytes > limit) {
-                    flagged_individual = true;
-                    if (rec) {
-                        report(range,
-                               "outgoing argument (" + std::to_string(bytes) +
-                                   " bytes) in recursive function '" + fn_name +
-                                   "' exceeds recursive stack frame limit (" +
-                                   std::to_string(limit) + " bytes)");
-                    } else {
-                        report(range,
-                               "outgoing argument (" + std::to_string(bytes) +
-                                   " bytes) exceeds stack frame limit (" +
-                                   std::to_string(limit) + " bytes)");
-                    }
-                }
-            }
-            const uint64_t effective_total = collector.effective_total_bytes();
-            if (!flagged_individual && effective_total > limit) {
-                if (rec) {
-                    report(fn->getLocation(),
-                           "stack frame size of recursive function '" + fn_name + "' (" +
-                               std::to_string(effective_total) +
-                               " bytes) exceeds recursive stack frame limit (" +
-                               std::to_string(limit) + " bytes)");
-                } else {
-                    report(fn->getLocation(),
-                           "stack frame size of '" + fn_name + "' (" +
-                               std::to_string(effective_total) + " bytes) exceeds limit (" +
-                               std::to_string(limit) + " bytes)");
-                }
-            }
+            check_frame_size_for_decl(funcs[u], is_recursive[u], /*is_defaulted_ctor=*/false);
+        }
+        for (size_t i = 0; i < defaulted_ctors.size(); ++i) {
+            check_frame_size_for_decl(defaulted_ctors[i], /*rec=*/false,
+                                      /*is_defaulted_ctor=*/true);
         }
 
         // 5. Rule C: Verify bounded depth proof on each recomputed reachable recursive SCC.

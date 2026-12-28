@@ -2193,3 +2193,84 @@ struct OkCtorInitHugeMemberFromSret {
     HugeTempFrame h;
     OkCtorInitHugeMemberFromSret() : h(make_huge_temp()) {}
 };
+
+int bad_lambda_capture_init_huge_arg() {
+    auto l = [n = consume_huge_value_ret_int(HugeTempFrame{})] { return n; };  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    return l();
+}
+
+int bad_lambda_capture_init_huge_sret_no_double_count() {
+    auto l = [h = make_huge_temp()] { return h.bytes[0]; };  // expected-warning {{local variable 'l' (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    return l();
+}
+
+int ok_lambda_small_capture_init() {
+    auto l = [n = 1] { return n; };
+    return l();
+}
+
+struct BadImplicitDefaultCtorHugeArg {  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    int n = consume_huge_value_ret_int(HugeTempFrame{});
+};
+int use_bad_implicit_default_ctor_huge() {
+    BadImplicitDefaultCtorHugeArg s;
+    return s.n;
+}
+
+struct BadExplicitDefaultCtorHugeArg {
+    int n = consume_huge_value_ret_int(HugeTempFrame{});  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    BadExplicitDefaultCtorHugeArg() = default;
+};
+
+struct BadInnerDefaultCtorHuge {  // expected-warning {{outgoing argument (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    int n = consume_huge_value_ret_int(HugeTempFrame{});
+};
+struct BadOuterDefaultCtorWrap {
+    BadInnerDefaultCtorHuge in;
+};
+int use_bad_outer_default_ctor_wrap() {
+    BadOuterDefaultCtorWrap o;
+    return o.in.n;
+}
+
+struct OkSmallImplicitDefaultCtor {
+    int n = 42;
+};
+int use_ok_small_implicit_default_ctor() {
+    OkSmallImplicitDefaultCtor s;
+    return s.n;
+}
+
+int ok_union_user_dtor_no_implicit_member_dtor();
+struct OkUnionMemberRec {
+    ~OkUnionMemberRec() { ok_union_user_dtor_no_implicit_member_dtor(); }
+};
+union OkUnionUserDtor {
+    OkUnionMemberRec m;
+    int i;
+    OkUnionUserDtor() : i(0) {}
+    ~OkUnionUserDtor() {}
+};
+int ok_union_user_dtor_no_implicit_member_dtor() {
+    OkUnionUserDtor u;
+    return u.i;
+}
+
+int bad_union_user_dtor_explicit_member_dtor();
+struct BadUnionMemberRec {
+    ~BadUnionMemberRec() {
+        bad_union_user_dtor_explicit_member_dtor();  // expected-warning {{mutually recursive call to 'bad_union_user_dtor_explicit_member_dtor' participates in an unbounded cycle with '~BadUnionMemberRec'}}
+    }
+};
+union BadUnionExplicitDtor {
+    BadUnionMemberRec m;
+    int i;
+    BadUnionExplicitDtor() : i(0) {}
+    ~BadUnionExplicitDtor() {
+        m.~BadUnionMemberRec();  // expected-warning {{mutually recursive call to '~BadUnionMemberRec' participates in an unbounded cycle with '~BadUnionExplicitDtor'}}
+    }
+};
+int bad_union_user_dtor_explicit_member_dtor() {
+    BadUnionExplicitDtor u;  // expected-warning {{mutually recursive call to '~BadUnionExplicitDtor' participates in an unbounded cycle with 'bad_union_user_dtor_explicit_member_dtor' (via implicit destructor '~BadUnionExplicitDtor' has no bounded depth guard)}}
+    return u.i;
+}

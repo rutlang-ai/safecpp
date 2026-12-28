@@ -1486,6 +1486,65 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             return false;
         }
+        if (const auto* uop = dyn_cast<UnaryOperator>(expr);
+            uop && uop->getOpcode() == UO_Deref && depth <= 8) {
+            std::set<WriteTarget> ptr_keys;
+            const bool base_ok =
+                collect_pointer_expr_targets(uop->getSubExpr(), state, ptr_keys, depth + 1);
+            bool all_ok = base_ok && !ptr_keys.empty();
+            const bool multi = ptr_keys.size() > 1;
+            for (const WriteTarget& k : ptr_keys) {
+                const FieldPath fp = k.is_field ? k.field : FieldPath{k.var, {}};
+                if (!fp.first && fp.second.empty()) {
+                    all_ok = false;
+                    continue;
+                }
+                if (auto it = state.ptr_targets.find(fp);
+                    it != state.ptr_targets.end() && !it->second.empty()) {
+                    for (WriteTarget wt : it->second) {
+                        if (multi || k.is_weak || k.via_indirection) {
+                            wt.is_weak = true;
+                            wt.via_indirection = true;
+                        }
+                        out.insert(std::move(wt));
+                    }
+                    if (state.ptr_unknown.count(fp) != 0) all_ok = false;
+                } else {
+                    all_ok = false;
+                }
+            }
+            return all_ok && !out.empty();
+        }
+        if (const auto* sub = dyn_cast<ArraySubscriptExpr>(expr);
+            sub && sub->getType()->isPointerType() && depth <= 8) {
+            const bool zero_idx = is_const_zero_offset(sub->getIdx(), context);
+            std::set<WriteTarget> ptr_keys;
+            const bool base_ok =
+                collect_pointer_expr_targets(sub->getBase(), state, ptr_keys, depth + 1);
+            bool all_ok = base_ok && !ptr_keys.empty();
+            const bool multi = ptr_keys.size() > 1;
+            for (const WriteTarget& k : ptr_keys) {
+                const FieldPath fp = k.is_field ? k.field : FieldPath{k.var, {}};
+                if (!fp.first && fp.second.empty()) {
+                    all_ok = false;
+                    continue;
+                }
+                if (auto it = state.ptr_targets.find(fp);
+                    it != state.ptr_targets.end() && !it->second.empty()) {
+                    for (WriteTarget wt : it->second) {
+                        if (!zero_idx || multi || k.is_weak || k.via_indirection) {
+                            wt.is_weak = true;
+                            wt.via_indirection = true;
+                        }
+                        out.insert(std::move(wt));
+                    }
+                    if (state.ptr_unknown.count(fp) != 0) all_ok = false;
+                } else {
+                    all_ok = false;
+                }
+            }
+            return all_ok && !out.empty();
+        }
         if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
             FieldPath path;
             if (member_path(mem, path, depth + 1)) {
@@ -1497,6 +1556,42 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 if (mem->getType()->isArrayType()) {
                     out.insert({std::move(path), nullptr, true, false, false});
                     return true;
+                }
+            } else if (mem->isArrow() && depth <= 8 &&
+                       !isa<CXXThisExpr>(mem->getBase()->IgnoreParenImpCasts())) {
+                if (const auto* f = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
+                    const FieldDecl* canon_f = f->getCanonicalDecl();
+                    std::set<WriteTarget> ptr_keys;
+                    const bool base_ok =
+                        collect_pointer_expr_targets(mem->getBase(), state, ptr_keys, depth + 1);
+                    bool all_ok = base_ok && !ptr_keys.empty();
+                    const bool multi = ptr_keys.size() > 1;
+                    for (const WriteTarget& k : ptr_keys) {
+                        FieldPath fp;
+                        if (k.is_field) {
+                            fp = k.field;
+                            fp.second.push_back(canon_f);
+                        } else if (k.var) {
+                            fp = {k.var, {canon_f}};
+                        } else {
+                            all_ok = false;
+                            continue;
+                        }
+                        if (auto it = state.ptr_targets.find(fp);
+                            it != state.ptr_targets.end() && !it->second.empty()) {
+                            for (WriteTarget wt : it->second) {
+                                if (multi || k.is_weak || k.via_indirection) {
+                                    wt.is_weak = true;
+                                    wt.via_indirection = true;
+                                }
+                                out.insert(std::move(wt));
+                            }
+                            if (state.ptr_unknown.count(fp) != 0) all_ok = false;
+                        } else {
+                            all_ok = false;
+                        }
+                    }
+                    return all_ok && !out.empty();
                 }
             }
             return false;
@@ -3088,16 +3183,50 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!closure || !call_op) return;
         lambda_expr_by_closure.try_emplace(closure, lambda);
 
+        auto copy_this_state = [](CryptoState& dst, const CryptoState& src,
+                                  bool check_ptr_mismatch) {
+            for (auto it = src.fields.lower_bound({nullptr, {}});
+                 it != src.fields.end() && it->first == nullptr; ++it) {
+                dst.fields.insert(*it);
+            }
+            for (auto it = src.tainted_offset_fields.lower_bound({nullptr, {}});
+                 it != src.tainted_offset_fields.end() && it->first == nullptr; ++it) {
+                dst.tainted_offset_fields.insert(*it);
+            }
+            if (check_ptr_mismatch) {
+                for (auto it = dst.ptr_targets.lower_bound({nullptr, {}});
+                     it != dst.ptr_targets.end() && it->first.first == nullptr; ++it) {
+                    if (it->second.empty()) continue;
+                    auto oit = src.ptr_targets.find(it->first);
+                    if (oit == src.ptr_targets.end() || oit->second.empty())
+                        dst.ptr_unknown.insert(it->first);
+                }
+                for (auto it = src.ptr_targets.lower_bound({nullptr, {}});
+                     it != src.ptr_targets.end() && it->first.first == nullptr; ++it) {
+                    if (it->second.empty()) continue;
+                    auto dit = dst.ptr_targets.find(it->first);
+                    if (dit == dst.ptr_targets.end() || dit->second.empty())
+                        dst.ptr_unknown.insert(it->first);
+                }
+            }
+            for (auto it = src.ptr_targets.lower_bound({nullptr, {}});
+                 it != src.ptr_targets.end() && it->first.first == nullptr; ++it) {
+                auto& target_set = dst.ptr_targets[it->first];
+                target_set.insert(it->second.begin(), it->second.end());
+            }
+            for (auto it = src.ptr_unknown.lower_bound({nullptr, {}});
+                 it != src.ptr_unknown.end() && it->first == nullptr; ++it) {
+                dst.ptr_unknown.insert(*it);
+            }
+        };
+
         if (ref_captures_only) {
             auto existing_it = lambda_captured_state.find(closure);
             CryptoState captured =
                 existing_it != lambda_captured_state.end() ? existing_it->second : CryptoState{};
             for (const auto& cap : lambda->captures()) {
                 if (cap.capturesThis() && cap.getCaptureKind() == LCK_This) {
-                    for (auto it = state.fields.lower_bound({nullptr, {}});
-                         it != state.fields.end() && it->first == nullptr; ++it) {
-                        captured.fields.insert(*it);
-                    }
+                    copy_this_state(captured, state, /*check_ptr_mismatch=*/true);
                     continue;
                 }
                 if (!cap.capturesVariable() || cap.getCaptureKind() != LCK_ByRef) continue;
@@ -3131,10 +3260,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             for (const auto& cap : lambda->captures()) {
                 const Expr* init = init_it != lambda->capture_init_end() ? *init_it++ : nullptr;
                 if (cap.capturesThis()) {
-                    for (auto it = state.fields.lower_bound({nullptr, {}});
-                         it != state.fields.end() && it->first == nullptr; ++it) {
-                        captured.fields.insert(*it);
-                    }
+                    copy_this_state(captured, state, /*check_ptr_mismatch=*/false);
                     continue;
                 }
                 if (!cap.capturesVariable()) continue;

@@ -1999,4 +1999,79 @@ void good_rule_d_const_rvalue_ref_does_not_dirty() {
     observe_rv(static_cast<const RawKey&&>(key));
 }
 
+// Codex round 16 (PRRT_kwDOWaTJHM7JbDNN): resolve pointer-valued derefs in pointer target map.
+void bad_rule_d_double_ptr_fill() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8* p = key;
+    u8** pp = &p;
+    fill_bytes(*pp, sizeof(key));
+}
+
+void bad_rule_d_double_ptr_subscript_fill() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8* p = key;
+    u8** pp = &p;
+    fill_bytes(pp[0], sizeof(key));
+}
+
+void bad_rule_d_arrow_holder_ptr_fill() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    MutPtrHolder h{key};
+    MutPtrHolder* hp = &h;
+    fill_bytes(hp->p, sizeof(key));
+}
+
+void good_rule_d_double_ptr_fill_and_wipe() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8* p = key;
+    u8** pp = &p;
+    fill_bytes(*pp, sizeof(key));
+    safecpp::secure_zero(key, sizeof(key));
+}
+
+// Codex round 16 (PRRT_kwDOWaTJHM7JbDNQ): copy/refresh this pointer-offset and alias state.
+struct ThisPtrOffsetBox {
+    const u8* p = nullptr;
+    u8* mp = nullptr;
+
+    u8 bad_rule_c_this_capture_late_tainted_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+        auto read = [this] {
+            // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+            return *p;
+        };
+        p = table + secret;
+        return read();
+    }
+
+    u8 bad_rule_c_this_capture_init_tainted_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+        p = table + secret;
+        auto read = [this] {
+            // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+            return *p;
+        };
+        return read();
+    }
+
+    void bad_rule_d_this_capture_ptr_fill() {
+        // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+        SAFECPP_SENSITIVE u8 key[32]{};
+        mp = key;
+        auto fill = [this] { fill_bytes(this->mp, sizeof(key)); };
+        fill();
+    }
+
+#if __cplusplus >= 201703L
+    u8 good_rule_c_star_this_copy_late_tainted_offset(const u8* table,
+                                                      u8 secret SAFECPP_SENSITIVE) {
+        p = table;
+        auto read = [*this] { return *p; };
+        p = table + secret;
+        return read();
+    }
+#endif
+};
+
 }  // namespace crypto_cases

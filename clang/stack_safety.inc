@@ -5495,7 +5495,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 (return_ty->isDependentType() || return_ty->isIncompleteType())) {
                 ++hidden_slots;
             } else if (!return_ty.isNull() && !return_ty->isVoidType() &&
-                       return_ty->isRecordType()) {
+                       (return_ty->isRecordType() || return_ty->isBitIntType())) {
                 uint64_t return_bytes = 0;
                 const RecordDecl* rd = return_ty->getAsRecordDecl();
                 const auto* cxx_rd = dyn_cast_or_null<CXXRecordDecl>(rd);

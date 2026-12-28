@@ -5819,6 +5819,19 @@ extern Win64WideInteger win64_make_wide_integer(int, int, int, int)
     __attribute__((ms_abi));
 extern void win64_take_wide_integer_ref(const Win64WideInteger&)
     __attribute__((ms_abi));
+using Win64BitInt64 = _BitInt(64);
+using Win64BitInt65 = _BitInt(65);
+using Win64BitInt128 = _BitInt(128);
+using Win64BitInt129 = _BitInt(129);
+extern Win64BitInt64 win64_make_bitint64(int, int, int, int) __attribute__((ms_abi));
+extern Win64BitInt65 win64_make_bitint65(int, int, int, int) __attribute__((ms_abi));
+extern Win64BitInt65 win64_make_bitint65_three_args(int, int, int) __attribute__((ms_abi));
+extern Win64BitInt128 win64_make_bitint128_three_args(int, int, int)
+    __attribute__((ms_abi));
+extern Win64BitInt128 win64_make_bitint128(int, int, int, int) __attribute__((ms_abi));
+extern Win64BitInt129 win64_make_bitint129_three_args(int, int, int)
+    __attribute__((ms_abi));
+extern Win64BitInt129 win64_make_bitint129(int, int, int, int) __attribute__((ms_abi));
 void bad_ms_abi_wide_integer_copy() {  // expected-warning {{stack frame size of 'bad_ms_abi_wide_integer_copy' (16400 bytes) exceeds limit (16384 bytes)}}
     char b[16340];
     win64_take_wide_integer(win64_wide_integer_global);
@@ -5861,6 +5874,48 @@ void ok_ms_abi_wide_integer_reference() {
     char b[16340];
     win64_take_wide_integer_ref(win64_wide_integer_global);
     (void)b;
+}
+void ok_ms_abi_bitint64_return_boundary() {
+    char b[16336];
+    Win64BitInt64 value = win64_make_bitint64(1, 2, 3, 4);
+    (void)b;
+    (void)value;
+}
+void bad_ms_abi_bitint65_return_sret() {  // expected-warning {{stack frame size of 'bad_ms_abi_bitint65_return_sret' (16392 bytes) exceeds limit (16384 bytes)}}
+    char b[16336];
+    Win64BitInt65 value = win64_make_bitint65(1, 2, 3, 4);
+    (void)b;
+    (void)value;
+}
+void ok_ms_abi_bitint65_return_three_args_control() {
+    char b[16336];
+    Win64BitInt65 value = win64_make_bitint65_three_args(1, 2, 3);
+    (void)b;
+    (void)value;
+}
+void ok_ms_abi_bitint128_return_three_args_boundary() {
+    char b[16336];
+    Win64BitInt128 value = win64_make_bitint128_three_args(1, 2, 3);
+    (void)b;
+    (void)value;
+}
+void bad_ms_abi_bitint128_return_sret() {  // expected-warning {{stack frame size of 'bad_ms_abi_bitint128_return_sret' (16392 bytes) exceeds limit (16384 bytes)}}
+    char b[16336];
+    Win64BitInt128 value = win64_make_bitint128(1, 2, 3, 4);
+    (void)b;
+    (void)value;
+}
+void ok_ms_abi_bitint129_return_three_args_boundary() {
+    char b[16320];
+    Win64BitInt129 value = win64_make_bitint129_three_args(1, 2, 3);
+    (void)b;
+    (void)value;
+}
+void bad_ms_abi_bitint129_return_sret() {  // expected-warning {{stack frame size of 'bad_ms_abi_bitint129_return_sret' (16400 bytes) exceeds limit (16384 bytes)}}
+    char b[16336];
+    Win64BitInt129 value = win64_make_bitint129(1, 2, 3, 4);
+    (void)b;
+    (void)value;
 }
 #endif
 struct StaticMsAbiSubscript {

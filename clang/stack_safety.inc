@@ -931,13 +931,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
     static bool is_const_ptr_or_ref_param_readonly(
         ASTContext& ctx,
-        const CallExpr* call,
+        const FunctionDecl* callee,
         unsigned arg_idx,
         llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
         unsigned depth = 0) {
-        if (!call || depth > 4) return false;
-        const FunctionDecl* callee = call->getDirectCallee();
-        if (!callee || callee->isVariadic()) return false;
+        if (!callee || depth > 4 || callee->isVariadic()) return false;
         if (const auto* md = dyn_cast<CXXMethodDecl>(callee)) {
             if (md->isVirtual() && !md->hasAttr<FinalAttr>() &&
                 (!md->getParent() || !md->getParent()->isEffectivelyFinal())) {
@@ -1166,7 +1164,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                 return false;
                             }
                         }
-                        if (is_const_ptr_or_ref_param_readonly(ctx, nested_call,
+                        if (is_const_ptr_or_ref_param_readonly(ctx, nested_call->getDirectCallee(),
                                                                static_cast<unsigned>(found_arg),
                                                                active, depth + 1)) {
                             return true;
@@ -1202,10 +1200,17 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
     }
 
     static bool is_const_ptr_or_ref_param_readonly(ASTContext& ctx,
-                                                   const CallExpr* call,
+                                                   const FunctionDecl* callee,
                                                    unsigned arg_idx) {
         llvm::SmallPtrSet<const FunctionDecl*, 8> active;
-        return is_const_ptr_or_ref_param_readonly(ctx, call, arg_idx, active, 0);
+        return is_const_ptr_or_ref_param_readonly(ctx, callee, arg_idx, active, 0);
+    }
+
+    static bool is_const_ptr_or_ref_param_readonly(ASTContext& ctx,
+                                                   const CallExpr* call,
+                                                   unsigned arg_idx) {
+        if (!call) return false;
+        return is_const_ptr_or_ref_param_readonly(ctx, call->getDirectCallee(), arg_idx);
     }
 
     static bool is_direct_materialized_temp(const Expr* expr) {
@@ -2698,11 +2703,29 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         if (!pt.isNull()) {
                             if (is_nonconst_ref_type(pt) || pt->isPointerType()) {
                                 escape_arg = true;
-                            } else if (pt->isReferenceType() || pt->isRecordType() ||
-                                       pt->isArrayType()) {
+                            } else if (pt->isReferenceType()) {
+                                if (!is_direct_materialized_temp(arg)) {
+                                    escape_arg =
+                                        !is_const_ptr_or_ref_param_readonly(ctx, op_new, pidx);
+                                    if (!escape_arg &&
+                                        CallCollector::new_init_may_throw(ctx, ne)) {
+                                        if (const FunctionDecl* op_del = ne->getOperatorDelete()) {
+                                            const unsigned del_pidx =
+                                                1 + (ne->passAlignment() ? 1 : 0) + i;
+                                            if (del_pidx < op_del->getNumParams() &&
+                                                op_del->getParamDecl(del_pidx)
+                                                    ->getType()
+                                                    ->isReferenceType() &&
+                                                !is_const_ptr_or_ref_param_readonly(ctx, op_del,
+                                                                                    del_pidx)) {
+                                                escape_arg = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if (pt->isRecordType() || pt->isArrayType()) {
                                 llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited_rec;
-                                escape_arg = record_contains_ptr_or_ref(
-                                    ctx, pt.getNonReferenceType(), visited_rec);
+                                escape_arg = record_contains_ptr_or_ref(ctx, pt, visited_rec);
                             }
                         }
                     } else if (!arg->getType().isNull()) {
@@ -3890,6 +3913,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         llvm::SmallPtrSet<const CXXRecordDecl*, 16> seen_recs;
                         emit_temp_dtor_edges(del->getDestroyedType(), seen_recs, 0,
                                              /*dynamic_dispatch=*/true);
+                        owner.for_each_virtual_delete_operator(
+                            del, [&](const FunctionDecl* op_del) {
+                                auto it = owner.func_index.find(op_del->getCanonicalDecl());
+                                if (it != owner.func_index.end()) {
+                                    owner.emit_implicit_ctor_edge(it->second, anchor_expr, range);
+                                }
+                            });
                     }
                     if (del->getOperatorDelete()) {
                         auto it =
@@ -4321,6 +4351,87 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             edges.push_back(std::move(e));
         }
 
+        template <typename EmitFn>
+        static void collect_class_operator_deletes(
+            ASTContext& ctx,
+            const CXXRecordDecl* cand_rec,
+            llvm::SmallPtrSetImpl<const FunctionDecl*>& seen_fns,
+            EmitFn&& emit) {
+            if (!cand_rec || !cand_rec->isCompleteDefinition()) return;
+            if (const CXXDestructorDecl* dtor = cand_rec->getDestructor()) {
+                if (const FunctionDecl* op_del = dtor->getOperatorDelete()) {
+                    const auto* fcanon = cast<FunctionDecl>(op_del->getCanonicalDecl());
+                    if (seen_fns.insert(fcanon).second) emit(op_del);
+                }
+            }
+            const DeclarationName del_name =
+                ctx.DeclarationNames.getCXXOperatorName(OO_Delete);
+            llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited;
+            llvm::SmallVector<const CXXRecordDecl*, 8> worklist;
+            worklist.push_back(cand_rec);
+            while (!worklist.empty()) {
+                const CXXRecordDecl* cur = worklist.pop_back_val();
+                if (!cur || !cur->isCompleteDefinition()) continue;
+                if (!visited.insert(cast<CXXRecordDecl>(cur->getCanonicalDecl())).second) continue;
+                auto found = cur->lookup(del_name);
+                if (!found.empty()) {
+                    for (NamedDecl* nd : found) {
+                        if (auto* usd = dyn_cast<UsingShadowDecl>(nd)) {
+                            nd = usd->getTargetDecl();
+                        }
+                        const auto* fn = dyn_cast<FunctionDecl>(nd);
+                        if (!fn) continue;
+                        if (const auto* md = dyn_cast<CXXMethodDecl>(fn)) {
+                            llvm::SmallVector<const FunctionDecl*, 2> prevented;
+                            if (!md->isUsualDeallocationFunction(prevented) && prevented.empty()) {
+                                continue;
+                            }
+                        }
+                        const auto* fcanon = cast<FunctionDecl>(fn->getCanonicalDecl());
+                        if (seen_fns.insert(fcanon).second) emit(fn);
+                    }
+                    // Member operator delete hides base-class declarations along this path.
+                    continue;
+                }
+                for (const auto& base : cur->bases()) {
+                    if (const CXXRecordDecl* brec = base.getType()->getAsCXXRecordDecl()) {
+                        worklist.push_back(brec);
+                    }
+                }
+            }
+        }
+
+        template <typename EmitFn>
+        void for_each_virtual_delete_operator(const CXXDeleteExpr* del, EmitFn&& emit) {
+            if (!del || del->isArrayForm()) return;
+            QualType ty = del->getDestroyedType();
+            if (ty.isNull()) return;
+            ty = ty.getCanonicalType().getUnqualifiedType();
+            const CXXRecordDecl* rec = ty->getAsCXXRecordDecl();
+            if (!rec || !rec->isCompleteDefinition() || rec->isUnion()) return;
+            const CXXDestructorDecl* dtor = rec->getDestructor();
+            if (!dtor || !dtor->isVirtual() || rec->isEffectivelyFinal()) return;
+            llvm::SmallPtrSet<const FunctionDecl*, 8> seen_fns;
+            if (const FunctionDecl* direct_del = del->getOperatorDelete()) {
+                seen_fns.insert(cast<FunctionDecl>(direct_del->getCanonicalDecl()));
+            }
+            collect_class_operator_deletes(ctx, rec, seen_fns, emit);
+            emit_virtual_overrides(dtor, rec, [&](unsigned ov_idx) {
+                if (ov_idx < funcs.size()) {
+                    if (const auto* ov_md = dyn_cast<CXXMethodDecl>(funcs[ov_idx])) {
+                        collect_class_operator_deletes(ctx, ov_md->getParent(), seen_fns, emit);
+                    }
+                }
+            });
+            const auto* rec_canon = cast<CXXRecordDecl>(rec->getCanonicalDecl());
+            if (auto dit = virtual_dtor_overrides.find(rec_canon);
+                dit != virtual_dtor_overrides.end()) {
+                for (const CXXRecordDecl* drec : dit->second) {
+                    collect_class_operator_deletes(ctx, drec, seen_fns, emit);
+                }
+            }
+        }
+
         bool VisitCXXDeleteExpr(CXXDeleteExpr* del) {
             if (!del) return true;
             if (!is_provably_null_pointer(del->getArgument(), ctx)) {
@@ -4328,6 +4439,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                      /*always_live=*/in_ctor_init, /*anchor_var=*/nullptr, del,
                                      /*anchor_field=*/nullptr, /*anchor_base_rec=*/nullptr,
                                      /*dynamic_dispatch=*/true);
+                for_each_virtual_delete_operator(del, [&](const FunctionDecl* op_del) {
+                    record_implicit_alloc_decl(op_del, del->getSourceRange(), del);
+                });
             }
             record_implicit_alloc_decl(del->getOperatorDelete(), del->getSourceRange(), del);
             return true;

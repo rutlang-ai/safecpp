@@ -5378,3 +5378,79 @@ void bad_long_double_rec_classified_memory() {  // expected-warning {{stack fram
     retain_sse_bytes(bytes);
     sink_long_double_rec(LongDoubleRec{1.0L});
 }
+
+// ---------------------------------------------------------------------------
+// Round 53 regressions: const-ref placement-new & virtual derived operator delete
+// ---------------------------------------------------------------------------
+struct PlacementConstRefMutTag {};
+struct PlacementConstRefOpaqueTag {};
+struct PlacementConstRefReadOnlyTag {};
+alignas(alignof(int)) unsigned char g_placement_const_ref_buf[sizeof(int)];
+void* operator new(__SIZE_TYPE__, PlacementConstRefMutTag, const unsigned& d) noexcept {
+    const_cast<unsigned&>(d) = 2;
+    return g_placement_const_ref_buf;
+}
+void* operator new(__SIZE_TYPE__, PlacementConstRefOpaqueTag, const unsigned&) noexcept;
+void* operator new(__SIZE_TYPE__, PlacementConstRefReadOnlyTag, const unsigned& d) noexcept {
+    (void)d;
+    return g_placement_const_ref_buf;
+}
+
+unsigned bad_placement_new_const_ref_const_cast(unsigned d) {
+    if (!d) return 0;
+    (void)new (PlacementConstRefMutTag{}, d) int;
+    return 1 + bad_placement_new_const_ref_const_cast(d - 1);  // expected-warning {{recursive call to 'bad_placement_new_const_ref_const_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_placement_new_opaque_const_ref(unsigned d) {
+    if (!d) return 0;
+    (void)new (PlacementConstRefOpaqueTag{}, d) int;
+    return 1 + bad_placement_new_opaque_const_ref(d - 1);  // expected-warning {{recursive call to 'bad_placement_new_opaque_const_ref' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned ok_placement_new_const_ref_readonly(unsigned d) {
+    if (!d) return 0;
+    (void)new (PlacementConstRefReadOnlyTag{}, d) int;
+    (void)new (PlacementConstRefOpaqueTag{}, d - 1) int;
+    return 1 + ok_placement_new_const_ref_readonly(d - 1);
+}
+
+void bad_virtual_delete_derived_operator_delete_rec();
+struct VirtDelBase {
+    virtual ~VirtDelBase() {}
+};
+struct VirtDelDerived : VirtDelBase {
+    static void operator delete(void*) noexcept {
+        bad_virtual_delete_derived_operator_delete_rec();  // expected-warning {{mutually recursive call to 'bad_virtual_delete_derived_operator_delete_rec' participates in an unbounded cycle with 'operator delete'}}
+    }
+};
+void bad_virtual_delete_derived_operator_delete_rec() {
+    VirtDelBase* p = new VirtDelDerived;
+    delete p;  // expected-warning {{mutually recursive call to 'operator delete' participates in an unbounded cycle with 'bad_virtual_delete_derived_operator_delete_rec' (via allocation/deallocation operator 'operator delete' has no bounded depth guard)}}
+}
+
+void bad_virtual_delete_grandchild_operator_delete_rec();
+struct VirtDelGrandBase {
+    virtual ~VirtDelGrandBase() {}
+};
+struct VirtDelGrandMid : VirtDelGrandBase {
+    static void operator delete(void*) noexcept {
+        bad_virtual_delete_grandchild_operator_delete_rec();  // expected-warning {{mutually recursive call to 'bad_virtual_delete_grandchild_operator_delete_rec' participates in an unbounded cycle with 'operator delete'}}
+    }
+};
+struct VirtDelGrandChild : VirtDelGrandMid {};
+void bad_virtual_delete_grandchild_operator_delete_rec() {
+    VirtDelGrandBase* p = new VirtDelGrandChild;
+    delete p;  // expected-warning {{mutually recursive call to 'operator delete' participates in an unbounded cycle with 'bad_virtual_delete_grandchild_operator_delete_rec' (via allocation/deallocation operator 'operator delete' has no bounded depth guard)}}
+}
+
+struct VirtDelSafeBase {
+    virtual ~VirtDelSafeBase() {}
+};
+struct VirtDelSafeDerived : VirtDelSafeBase {
+    static void operator delete(void*) noexcept {}
+};
+void ok_virtual_delete_nonrec_derived_operator_delete() {
+    VirtDelSafeBase* p = new VirtDelSafeDerived;
+    delete p;
+}

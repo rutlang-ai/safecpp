@@ -1818,3 +1818,51 @@ unsigned ok_const_ptr_direct_var_read_only(unsigned d) {
     (void)*p;
     return 1 + ok_const_ptr_direct_var_read_only(d - 1);
 }
+
+struct ConstPtrCtorHolder {
+    const unsigned* p;
+    explicit ConstPtrCtorHolder(const unsigned* q) : p(q) {}
+};
+unsigned bad_ctor_const_ptr_cast(unsigned d) {
+    if (!d) return 0;
+    ConstPtrCtorHolder h(&d);
+    *const_cast<unsigned*>(h.p) = 2;
+    return 1 + bad_ctor_const_ptr_cast(d - 1);  // expected-warning {{recursive call to 'bad_ctor_const_ptr_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_ctor_copied_const_ptr_cast(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    ConstPtrCtorHolder h(p);
+    *const_cast<unsigned*>(h.p) = 2;
+    return 1 + bad_ctor_copied_const_ptr_cast(d - 1);  // expected-warning {{recursive call to 'bad_ctor_copied_const_ptr_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+struct ConstRefCtorHolder {
+    const unsigned& r;
+    explicit ConstRefCtorHolder(const unsigned& q) : r(q) {}
+};
+unsigned bad_ctor_const_ref_cast(unsigned d) {
+    if (!d) return 0;
+    ConstRefCtorHolder h(d);
+    const_cast<unsigned&>(h.r) = 2;
+    return 1 + bad_ctor_const_ref_cast(d - 1);  // expected-warning {{recursive call to 'bad_ctor_const_ref_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+int bad_default_ctor_temp_dtor_rec();
+struct DefaultCtorTempDtorMember {
+    ~DefaultCtorTempDtorMember();
+};
+struct DefaultCtorTempDtorWrap {
+    DefaultCtorTempDtorMember m;
+};
+struct DefaultCtorInClassTempDtor {
+    int x = (static_cast<void>(DefaultCtorTempDtorWrap{}), 0);
+};
+int bad_default_ctor_temp_dtor_rec() {
+    DefaultCtorInClassTempDtor s;  // expected-warning {{mutually recursive call to '~DefaultCtorTempDtorMember' participates in an unbounded cycle with 'bad_default_ctor_temp_dtor_rec' (via defaulted constructor '~DefaultCtorTempDtorMember' has no bounded depth guard)}}
+    return s.x;
+}
+DefaultCtorTempDtorMember::~DefaultCtorTempDtorMember() {
+    bad_default_ctor_temp_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_default_ctor_temp_dtor_rec' participates in an unbounded cycle with '~DefaultCtorTempDtorMember'}}
+}

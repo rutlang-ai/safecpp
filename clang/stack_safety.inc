@@ -1522,8 +1522,12 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (!ce) return true;
             const CXXConstructorDecl* ctor = ce->getConstructor();
             if (!ctor) return true;
+            const bool escape_const_ptr_ref = !ctor->isCopyOrMoveConstructor() &&
+                                              !is_recursion_budget_record(ctor->getParent());
             for (unsigned i = 0; i < ce->getNumArgs() && i < ctor->getNumParams(); ++i) {
-                if (is_nonconst_ref_type(ctor->getParamDecl(i)->getType())) {
+                const QualType pt = ctor->getParamDecl(i)->getType();
+                if (is_nonconst_ref_type(pt) ||
+                    (escape_const_ptr_ref && (pt->isPointerType() || pt->isReferenceType()))) {
                     escape_lvalue_targets(ce->getArg(i));
                 }
             }
@@ -2275,6 +2279,45 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     if (c->isDefaulted() && !c->isTrivial() && !c->isDeleted()) {
                         owner.expand_defaulted_ctor(c, anchor_expr, range, visited, depth + 1);
                     }
+                    return true;
+                }
+
+                void emit_temp_dtor_edges(QualType type,
+                                          llvm::SmallPtrSetImpl<const CXXRecordDecl*>& seen_recs,
+                                          unsigned dtor_depth) {
+                    if (type.isNull() || dtor_depth > 16) return;
+                    type = owner.ctx.getBaseElementType(type)
+                               .getCanonicalType()
+                               .getUnqualifiedType();
+                    if (type->isDependentType() || type->isIncompleteType() ||
+                        type->isPointerType() || type->isReferenceType()) {
+                        return;
+                    }
+                    const CXXRecordDecl* rec = type->getAsCXXRecordDecl();
+                    if (!rec || !rec->isCompleteDefinition() || rec->hasTrivialDestructor()) {
+                        return;
+                    }
+                    if (const CXXDestructorDecl* dtor = rec->getDestructor()) {
+                        auto it = owner.func_index.find(dtor->getCanonicalDecl());
+                        if (it != owner.func_index.end()) {
+                            owner.emit_implicit_ctor_edge(it->second, anchor_expr, range);
+                            return;
+                        }
+                    }
+                    if (!seen_recs.insert(rec).second) return;
+                    for (const auto& base : rec->bases()) {
+                        emit_temp_dtor_edges(base.getType(), seen_recs, dtor_depth + 1);
+                    }
+                    for (const FieldDecl* field : rec->fields()) {
+                        if (field->isUnnamedBitField()) continue;
+                        emit_temp_dtor_edges(field->getType(), seen_recs, dtor_depth + 1);
+                    }
+                }
+
+                bool VisitCXXBindTemporaryExpr(CXXBindTemporaryExpr* temp) {
+                    if (!temp || !temp->getTemporary()) return true;
+                    llvm::SmallPtrSet<const CXXRecordDecl*, 16> seen_recs;
+                    emit_temp_dtor_edges(temp->getType(), seen_recs, 0);
                     return true;
                 }
 

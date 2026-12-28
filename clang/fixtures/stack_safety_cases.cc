@@ -206,6 +206,38 @@ struct DerivedVirtualPtrMem : BaseVirtualPtrMem {
     }
 };
 
+// Captureless lambda conversion to an immutable function pointer preserves the
+// call operator as a possible target.
+unsigned bad_const_lambda_pointer_rec();
+unsigned bad_const_lambda_pointer_rec() {
+    char frame[4096]{};  // expected-warning {{local variable 'frame' (4096 bytes) in recursive function 'bad_const_lambda_pointer_rec' exceeds recursive stack frame limit (2048 bytes)}}
+    unsigned (*const target)() = [] { return 1u + bad_const_lambda_pointer_rec(); };  // expected-warning {{mutually recursive call to 'bad_const_lambda_pointer_rec' participates in an unbounded cycle with 'operator()'}}
+    return target();  // expected-warning {{mutually recursive call to 'operator()' participates in an unbounded cycle with 'bad_const_lambda_pointer_rec'}}
+}
+unsigned ok_const_lambda_pointer() {
+    unsigned (*const target)() = [] { return 7u; };
+    return target();
+}
+
+// An inherited constructor's generated forwarding path calls its base target.
+void bad_inherited_ctor_rec();
+struct InheritedCtorRecBase {
+    explicit InheritedCtorRecBase(int) { bad_inherited_ctor_rec(); }  // expected-warning {{mutually recursive call to 'bad_inherited_ctor_rec' participates in an unbounded cycle with 'InheritedCtorRecBase'}}
+};
+struct InheritedCtorRec : InheritedCtorRecBase {
+    using InheritedCtorRecBase::InheritedCtorRecBase;
+};
+void bad_inherited_ctor_rec() {
+    InheritedCtorRec value(0);  // expected-warning {{mutually recursive call to 'InheritedCtorRecBase' participates in an unbounded cycle with 'bad_inherited_ctor_rec' (has no bounded depth guard or safecpp::recursion_budget descent)}}
+}
+struct InheritedCtorControlBase {
+    explicit InheritedCtorControlBase(int) {}
+};
+struct InheritedCtorControl : InheritedCtorControlBase {
+    using InheritedCtorControlBase::InheritedCtorControlBase;
+};
+void ok_inherited_ctor_control() { InheritedCtorControl value(0); }
+
 // === Rule C1: Direct recursion with safecpp::recursion_budget ===
 
 int ok_budget_early_return(safecpp::recursion_budget<32> b, int x) {

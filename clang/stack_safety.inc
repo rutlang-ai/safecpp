@@ -3063,6 +3063,22 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             if (const auto* imp = dyn_cast<ImplicitCastExpr>(e)) {
                 const CastKind ck = imp->getCastKind();
+                if (ck == CK_UserDefinedConversion) {
+                    if (const auto* call = dyn_cast<CXXMemberCallExpr>(
+                            imp->getSubExpr()->IgnoreParens())) {
+                        if (const auto* conversion =
+                                dyn_cast_or_null<CXXConversionDecl>(call->getMethodDecl())) {
+                            const CXXRecordDecl* record = conversion->getParent();
+                            if (record && record->isLambda()) {
+                                const CXXMethodDecl* method = record->getLambdaCallOperator();
+                                if (method && seen_fns.insert(method->getCanonicalDecl()).second) {
+                                    out.push_back(method);
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
                 if (ck == CK_LValueToRValue || ck == CK_FunctionToPointerDecay || ck == CK_NoOp) {
                     collect_static_fn_targets(imp->getSubExpr(), ast_ctx, out, seen_vars, seen_fns,
                                               depth + 1);
@@ -4083,6 +4099,16 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 bool VisitCXXConstructExpr(CXXConstructExpr* ce) {
                     const CXXConstructorDecl* c = ce ? ce->getConstructor() : nullptr;
                     if (!c) return true;
+                    if (c->isInheritingConstructor()) {
+                        const CXXConstructorDecl* base_ctor =
+                            c->getInheritedConstructor().getConstructor();
+                        auto base_it = base_ctor
+                                           ? owner.func_index.find(base_ctor->getCanonicalDecl())
+                                           : owner.func_index.end();
+                        if (base_it != owner.func_index.end()) {
+                            owner.emit_implicit_ctor_edge(base_it->second, anchor_expr, range);
+                        }
+                    }
                     auto it = owner.func_index.find(c->getCanonicalDecl());
                     if (it != owner.func_index.end()) {
                         owner.emit_implicit_ctor_edge(it->second, anchor_expr, range);
@@ -4090,6 +4116,16 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     }
                     if (c->isDefaulted() && !c->isTrivial() && !c->isDeleted()) {
                         owner.expand_defaulted_ctor(c, anchor_expr, range, visited, depth + 1);
+                    }
+                    return true;
+                }
+
+                bool VisitCXXInheritedCtorInitExpr(CXXInheritedCtorInitExpr* init) {
+                    const CXXConstructorDecl* c = init ? init->getConstructor() : nullptr;
+                    if (!c) return true;
+                    auto it = owner.func_index.find(c->getCanonicalDecl());
+                    if (it != owner.func_index.end()) {
+                        owner.emit_implicit_ctor_edge(it->second, anchor_expr, range);
                     }
                     return true;
                 }
@@ -4379,6 +4415,20 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         bool VisitCXXConstructExpr(CXXConstructExpr* ctor_expr) {
             const CXXConstructorDecl* ctor = ctor_expr ? ctor_expr->getConstructor() : nullptr;
             if (!ctor) return true;
+            if (ctor->isInheritingConstructor()) {
+                const CXXConstructorDecl* base_ctor =
+                    ctor->getInheritedConstructor().getConstructor();
+                auto base_it = base_ctor ? func_index.find(base_ctor->getCanonicalDecl())
+                                         : func_index.end();
+                if (base_it != func_index.end()) {
+                    CallEdge edge;
+                    edge.u = caller_idx;
+                    edge.v = base_it->second;
+                    edge.call_expr = ctor_expr;
+                    edge.in_ctor_init = in_ctor_init;
+                    edges.push_back(std::move(edge));
+                }
+            }
             auto it = func_index.find(ctor->getCanonicalDecl());
             if (it != func_index.end()) {
                 CallEdge e;
@@ -4407,6 +4457,16 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         : ctor_expr->getSourceRange();
                 llvm::SmallPtrSet<const CXXConstructorDecl*, 16> visited;
                 expand_defaulted_ctor(ctor, ctor_expr, range, visited, 0);
+            }
+            return true;
+        }
+
+        bool VisitCXXInheritedCtorInitExpr(CXXInheritedCtorInitExpr* init) {
+            const CXXConstructorDecl* ctor = init ? init->getConstructor() : nullptr;
+            if (!ctor) return true;
+            auto it = func_index.find(ctor->getCanonicalDecl());
+            if (it != func_index.end()) {
+                emit_implicit_ctor_edge(it->second, init, init->getSourceRange());
             }
             return true;
         }

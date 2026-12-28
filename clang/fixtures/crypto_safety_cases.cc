@@ -6709,6 +6709,22 @@ void bad_rule_d_atomic_redirty(u8 secret SAFECPP_SENSITIVE) {
     __atomic_store_n(&key2[0], static_cast<u8>(0), __ATOMIC_RELAXED);
 }
 
+void bad_rule_d_atomic_pointer_load_redirty(u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[1]{};
+    u8* p = key;
+    u8* q = __atomic_load_n(&p, __ATOMIC_RELAXED);
+    safecpp::secure_zero(key, sizeof(key));
+    q[0] = secret;
+}
+
+void good_rule_d_atomic_pointer_load_wiped_alias() {
+    SAFECPP_SENSITIVE u8 key[1]{};
+    u8* p = key;
+    u8* q = __atomic_load_n(&p, __ATOMIC_RELAXED);
+    safecpp::secure_zero(q, sizeof(key));
+}
+
 u8 bad_rule_c_atomic_ptr_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
     const u8* p = table + secret;
     // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}

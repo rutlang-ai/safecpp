@@ -2828,6 +2828,39 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         expr = unwrap_value_wrappers(expr);
         if (!expr) return false;
         if (is_null_ptr_expr(expr)) return true;
+        if (const auto* ae = dyn_cast<AtomicExpr>(expr);
+            ae && expr->getType()->isPointerType()) {
+            const StringRef op = ae->getOpAsString();
+            const bool is_val_load = op.ends_with("_load_n") || op == "__c11_atomic_load" ||
+                                     op == "__opencl_atomic_load" ||
+                                     op == "__hip_atomic_load";
+            if (!is_val_load) return false;
+
+            std::set<WriteTarget> source_slots;
+            const bool slots_known =
+                collect_pointer_expr_targets(ae->getPtr(), state, source_slots, depth + 1);
+            bool all_known = slots_known && !source_slots.empty();
+            for (const WriteTarget& slot : source_slots) {
+                const FieldPath key = slot.is_field ? slot.field : FieldPath{slot.var, {}};
+                if (!key.first && key.second.empty()) {
+                    all_known = false;
+                    continue;
+                }
+                if (auto it = state.ptr_targets.find(key);
+                    it != state.ptr_targets.end() && !it->second.empty()) {
+                    for (WriteTarget wt : it->second) {
+                        wt.is_weak = true;
+                        wt.via_indirection = true;
+                        out.insert(std::move(wt));
+                    }
+                    if (state.ptr_unknown.count(key) != 0 || slot.is_weak || slot.via_indirection)
+                        all_known = false;
+                } else {
+                    all_known = false;
+                }
+            }
+            return all_known && !out.empty();
+        }
         if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr))
             return collect_pointer_expr_targets(cast->getSubExpr(), state, out, depth + 1);
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {

@@ -439,6 +439,14 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             if (bo->getOpcode() == BO_Assign) {
                 collect_lvalue_targets(bo->getLHS(), out, depth + 1);
+                if (!bo->getType().isNull() && bo->getType()->isPointerType()) {
+                    collect_lvalue_targets(bo->getRHS(), out, depth + 1);
+                }
+                return;
+            }
+            if ((bo->getOpcode() == BO_AddAssign || bo->getOpcode() == BO_SubAssign) &&
+                !bo->getType().isNull() && bo->getType()->isPointerType()) {
+                collect_lvalue_targets(bo->getLHS(), out, depth + 1);
                 return;
             }
             if ((bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) &&
@@ -454,7 +462,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
         }
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
-            if (uo->getOpcode() == UO_Deref || uo->getOpcode() == UO_AddrOf) {
+            if (uo->getOpcode() == UO_Deref || uo->getOpcode() == UO_AddrOf ||
+                ((uo->getOpcode() == UO_PreInc || uo->getOpcode() == UO_PostInc ||
+                  uo->getOpcode() == UO_PreDec || uo->getOpcode() == UO_PostDec) &&
+                 !uo->getType().isNull() && uo->getType()->isPointerType())) {
                 collect_lvalue_targets(uo->getSubExpr(), out, depth + 1);
                 return;
             }

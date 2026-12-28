@@ -2857,6 +2857,50 @@ QualBaseRecMember::~QualBaseRecMember() {
     ok_qualified_base_defaulted_dtor(nullptr);
 }
 
+unsigned bad_const_cast_postinc_depth(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    *const_cast<unsigned*>(p++) = 2;
+    return 1 + bad_const_cast_postinc_depth(d - 1);  // expected-warning {{recursive call to 'bad_const_cast_postinc_depth' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_const_cast_preinc_depth(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    *const_cast<unsigned*>(++p) = 2;
+    return 1 + bad_const_cast_preinc_depth(d - 1);  // expected-warning {{recursive call to 'bad_const_cast_preinc_depth' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_const_cast_compound_assign_depth(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    *const_cast<unsigned*>(p += 0) = 2;
+    return 1 + bad_const_cast_compound_assign_depth(d - 1);  // expected-warning {{recursive call to 'bad_const_cast_compound_assign_depth' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_const_cast_ptr_assign_expr_depth(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    const unsigned* q = nullptr;
+    *const_cast<unsigned*>(q = p) = 2;
+    return 1 + bad_const_cast_ptr_assign_expr_depth(d - 1);  // expected-warning {{recursive call to 'bad_const_cast_ptr_assign_expr_depth' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+int bad_const_cast_postinc_budget(safecpp::recursion_budget<16> b) {
+    const safecpp::recursion_budget<16>* p = &b;
+    *const_cast<safecpp::recursion_budget<16>*>(p++) = safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return 1 + bad_const_cast_postinc_budget(next);  // expected-warning {{recursive call to 'bad_const_cast_postinc_budget' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+unsigned ok_postinc_read_depth(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    unsigned v = *(p++);
+    return v ? 1 + ok_postinc_read_depth(d - 1) : 0;
+}
+
 #if defined(__cpp_exceptions)
 void ok_throw_huge_ctor() {
     throw HugeCtorDtorTemp{};

@@ -590,14 +590,29 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
     static void escape_var(FlowState& state, const VarDecl* target) {
         if (!target) return;
-        state.escaped_vars.insert(target);
-        invalidate_var_facts(state, target);
-        state.budgets.erase(target);
-        if (const auto* p = dyn_cast<ParmVarDecl>(target)) {
-            auto it = state.param_ints.find(p);
-            if (it != state.param_ints.end()) it->second.unknown = true;
-        } else {
-            state.local_ints.erase(target);
+        llvm::SmallPtrSet<const VarDecl*, 16> visited;
+        llvm::SmallVector<const VarDecl*, 8> worklist;
+        worklist.push_back(target);
+        while (!worklist.empty()) {
+            const VarDecl* cur = worklist.pop_back_val();
+            if (!visited.insert(cur).second) continue;
+            // Transitively escape any targets aliased by this pointer/reference
+            // before invalidate_var_facts() erases its const_aliases entry.
+            auto ait = state.const_aliases.find(cur);
+            if (ait != state.const_aliases.end()) {
+                for (const VarDecl* alias_target : ait->second) {
+                    worklist.push_back(alias_target);
+                }
+            }
+            state.escaped_vars.insert(cur);
+            invalidate_var_facts(state, cur);
+            state.budgets.erase(cur);
+            if (const auto* p = dyn_cast<ParmVarDecl>(cur)) {
+                auto it = state.param_ints.find(p);
+                if (it != state.param_ints.end()) it->second.unknown = true;
+            } else {
+                state.local_ints.erase(cur);
+            }
         }
     }
 
@@ -1217,21 +1232,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             const Expr* stripped = strip_wrappers(expr);
             if (!stripped) return;
             if (const VarDecl* v = extract_local_var(stripped)) {
-                llvm::SmallPtrSet<const VarDecl*, 16> visited;
-                llvm::SmallVector<const VarDecl*, 8> worklist;
-                worklist.push_back(v);
-                while (!worklist.empty()) {
-                    const VarDecl* cur = worklist.pop_back_val();
-                    if (!visited.insert(cur).second) continue;
-                    auto it = state.const_aliases.find(cur);
-                    if (it != state.const_aliases.end()) {
-                        const std::set<const VarDecl*> targets = it->second;
-                        for (const VarDecl* target : targets) {
-                            worklist.push_back(target);
-                        }
-                    }
-                    escape_var(state, cur);
-                }
+                escape_var(state, v);
             } else if (const VarDecl* target = extract_addrof_var(stripped)) {
                 escape_var(state, target);
             }
@@ -1422,6 +1423,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                             state.const_aliases[lhs_var] = ait->second;
                         }
                     }
+                    // If a mutable alias to lhs_var already exists, the newly
+                    // assigned target is immediately reachable through it.
+                    if (state.escaped_vars.count(lhs_var) != 0) {
+                        escape_var(state, lhs_var);
+                    }
                     return true;
                 }
                 if (is_recursion_budget_type(lhs_var->getType())) {
@@ -1563,18 +1569,31 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
                 return true;
             }
+            const Expr* budget_lhs = nullptr;
+            const Expr* budget_rhs = nullptr;
             if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
                 op && op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
                 is_recursion_budget_type(op->getArg(0)->getType())) {
-                if (const auto* lhs_var = extract_local_var(op->getArg(0))) {
+                budget_lhs = op->getArg(0);
+                budget_rhs = op->getArg(1);
+            } else if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call);
+                       mcall && mcall->getNumArgs() == 1 && mcall->getMethodDecl() &&
+                       mcall->getMethodDecl()->getOverloadedOperator() == OO_Equal &&
+                       mcall->getImplicitObjectArgument() &&
+                       is_recursion_budget_type(mcall->getImplicitObjectArgument()->getType())) {
+                budget_lhs = mcall->getImplicitObjectArgument();
+                budget_rhs = mcall->getArg(0);
+            }
+            if (budget_lhs) {
+                if (const auto* lhs_var = extract_budget_var(budget_lhs)) {
                     invalidate_var_facts(state, lhs_var);
                     state.budgets.erase(lhs_var);
                     if (state.escaped_vars.count(lhs_var) != 0) return true;
-                    if (is_budget_factory_call(op->getArg(1))) {
+                    if (is_budget_factory_call(budget_rhs)) {
                         BudgetFact bf;
                         bf.from_factory = true;
                         state.budgets[lhs_var] = bf;
-                    } else if (const auto* src = extract_budget_var(op->getArg(1))) {
+                    } else if (const auto* src = extract_budget_var(budget_rhs)) {
                         auto it = state.budgets.find(src);
                         if (it != state.budgets.end()) {
                             state.budgets[lhs_var] = it->second;
@@ -1603,6 +1622,17 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 return true;
             }
             if (is_const_budget_method_call(call)) return true;
+
+            // Any other non-const member call on a tracked recursion_budget
+            // conservatively invalidates the implicit object argument.
+            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                const CXXMethodDecl* method = mcall->getMethodDecl();
+                const Expr* obj = mcall->getImplicitObjectArgument();
+                if (obj && (!method || (!method->isStatic() && !method->isConst())) &&
+                    is_recursion_budget_type(obj->getType())) {
+                    escape_var(state, extract_budget_var(obj));
+                }
+            }
 
             // Non-const pointer/reference escapes invalidate tracked state conservatively.
             const FunctionDecl* callee = call->getDirectCallee();

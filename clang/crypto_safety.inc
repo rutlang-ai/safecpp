@@ -774,7 +774,9 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (ty->isPointerType() && !ty->isFunctionPointerType()) {
             const QualType pointee = ty->getPointeeType().getNonReferenceType();
             if (!pointee.isConstQualified()) return true;
-            return pointee->isRecordType() && type_has_mutable_indirection(pointee, depth + 1);
+            return (pointee->isRecordType() || pointee->isPointerType() ||
+                    pointee->isArrayType()) &&
+                   type_has_mutable_indirection(pointee, depth + 1);
         }
         if (!ty->isRecordType()) return false;
         const auto* rec = ty->getAsCXXRecordDecl();
@@ -4686,11 +4688,39 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         const bool can_merge_aliases =
             !callee ||
             (!has_annot(callee, "safecpp.redacted") && !is_secure_zero_callee(callee));
-        const CryptoState pre_state = can_merge_aliases ? state : CryptoState{};
-        const llvm::ArrayRef<const Expr*> eff_args =
-            arg_offset <= args.size() ? args.slice(arg_offset) : llvm::ArrayRef<const Expr*>{};
         const unsigned num_params =
             callee ? callee->getNumParams() : (proto ? proto->getNumParams() : 0);
+        bool needs_alias_merge = false;
+        if (can_merge_aliases && (callee || proto)) {
+            for (unsigned i = arg_offset; i < args.size(); ++i) {
+                const unsigned p_idx = i - arg_offset;
+                if (p_idx >= num_params) break;
+                const QualType pty =
+                    callee ? callee->getParamDecl(p_idx)->getType() : proto->getParamType(p_idx);
+                const QualType non_ref = pty.getNonReferenceType();
+                const bool is_mut_rec_or_ptr =
+                    (pty->isReferenceType() && !non_ref.isConstQualified() &&
+                     (non_ref->isRecordType() ||
+                      (non_ref->isPointerType() && !non_ref->isFunctionPointerType()))) ||
+                    (pty->isReferenceType() && non_ref->isRecordType() &&
+                     record_has_mutable_field(non_ref->getAsCXXRecordDecl())) ||
+                    (pty->isPointerType() && !pty->isFunctionPointerType() &&
+                     ((!pty->getPointeeType().isConstQualified() &&
+                       (pty->getPointeeType().getNonReferenceType()->isRecordType() ||
+                        (pty->getPointeeType()->isPointerType() &&
+                         !pty->getPointeeType()->isFunctionPointerType()))) ||
+                      (pty->getPointeeType().getNonReferenceType()->isRecordType() &&
+                       record_has_mutable_field(
+                           pty->getPointeeType().getNonReferenceType()->getAsCXXRecordDecl()))));
+                if (is_mut_rec_or_ptr) {
+                    needs_alias_merge = true;
+                    break;
+                }
+            }
+        }
+        const CryptoState pre_state = needs_alias_merge ? state : CryptoState{};
+        const llvm::ArrayRef<const Expr*> eff_args =
+            arg_offset <= args.size() ? args.slice(arg_offset) : llvm::ArrayRef<const Expr*>{};
         for (unsigned i = arg_offset; i < args.size(); ++i) {
             const unsigned p_idx = i - arg_offset;
             const Expr* arg = args[i];
@@ -4763,7 +4793,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 dirty_write_targets(targets, state);
                 weaken_ptr_targets_for_write_targets(targets, state);
             }
-            if (can_merge_aliases && !pointee_only && !pt.isNull() && !targets.empty()) {
+            if (needs_alias_merge && !pointee_only && !pt.isNull() && !targets.empty()) {
                 const QualType non_ref = pt.getNonReferenceType();
                 const QualType dst_ty =
                     pt->isReferenceType()

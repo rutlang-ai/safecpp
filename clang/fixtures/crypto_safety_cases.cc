@@ -5030,4 +5030,63 @@ void good_rule_d_dtor_readonly_view_after_wipe() {
     fill_bytes(k.bytes, sizeof(k.bytes));
 }
 
+// Sol r43 follow-up: recurse through const-qualified inner pointers in type_has_mutable_indirection().
+struct PtrToConstMutPtrWrap {
+    u8* const* pp;
+};
+
+struct PtrToConstConstPtrWrap {
+    const u8* const* pp;
+};
+
+void restore_via_ptr_to_const_mut_ptr(u8* const* pp) { (*pp)[0] = 1; }
+void restore_via_wrapped_const_mut_ptr(PtrToConstMutPtrWrap w) { (*w.pp)[0] = 1; }
+void inspect_via_ptr_to_const_const_ptr(const u8* const* pp);
+void inspect_via_wrapped_const_const_ptr(PtrToConstConstPtrWrap w);
+
+struct SAFECPP_SENSITIVE KeyRestoreViaConstMutPtrPtr {
+    u8 bytes[16]{};
+    ~KeyRestoreViaConstMutPtrPtr() {
+        u8* p = bytes;
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        restore_via_ptr_to_const_mut_ptr(&p);
+    }
+};
+
+struct SAFECPP_SENSITIVE KeyRestoreViaWrappedConstMutPtrPtr {
+    u8 bytes[16]{};
+    ~KeyRestoreViaWrappedConstMutPtrPtr() {
+        u8* p = bytes;
+        PtrToConstMutPtrWrap w{&p};
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        restore_via_wrapped_const_mut_ptr(w);
+    }
+};
+
+struct SAFECPP_SENSITIVE KeyReadOnlyViaConstConstPtrPtr {
+    u8 bytes[16]{};
+    ~KeyReadOnlyViaConstConstPtrPtr() {
+        const u8* p = bytes;
+        PtrToConstConstPtrWrap w{&p};
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        inspect_via_ptr_to_const_const_ptr(&p);
+        inspect_via_wrapped_const_const_ptr(w);
+    }
+};
+
+void bad_rule_d_dtor_const_mut_ptr_ptr() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    KeyRestoreViaConstMutPtrPtr k1{};
+    fill_bytes(k1.bytes, sizeof(k1.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    KeyRestoreViaWrappedConstMutPtrPtr k2{};
+    fill_bytes(k2.bytes, sizeof(k2.bytes));
+}
+
+void good_rule_d_dtor_const_const_ptr_ptr() {
+    KeyReadOnlyViaConstConstPtrPtr k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+}
+
 }  // namespace crypto_cases

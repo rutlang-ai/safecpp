@@ -1252,3 +1252,104 @@ unsigned ok_const_ptr_rebind_then_cast_other(unsigned d, unsigned other) {
     *const_cast<unsigned*>(p) = 2;
     return 1 + ok_const_ptr_rebind_then_cast_other(d - 1, other);
 }
+
+unsigned bad_indirect_fn_ptr_mut_ref(unsigned d, void (*reset)(unsigned&)) {
+    if (!d) return 0;
+    reset(d);
+    return 1 + bad_indirect_fn_ptr_mut_ref(d - 1, reset);  // expected-warning {{recursive call to 'bad_indirect_fn_ptr_mut_ref' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_indirect_fn_ref_mut_ref(unsigned d, void (&reset)(unsigned&)) {
+    if (!d) return 0;
+    reset(d);
+    return 1 + bad_indirect_fn_ref_mut_ref(d - 1, reset);  // expected-warning {{recursive call to 'bad_indirect_fn_ref_mut_ref' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+struct IndirectMemHelper {};
+unsigned bad_indirect_pmf_mut_ref(unsigned d,
+                                  IndirectMemHelper& h,
+                                  void (IndirectMemHelper::*pmf)(unsigned&)) {
+    if (!d) return 0;
+    (h.*pmf)(d);
+    return 1 + bad_indirect_pmf_mut_ref(d - 1, h, pmf);  // expected-warning {{recursive call to 'bad_indirect_pmf_mut_ref' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned ok_indirect_fn_ptr_const_ref(unsigned d, void (*observe)(const unsigned&)) {
+    if (!d) return 0;
+    observe(d);
+    return 1 + ok_indirect_fn_ptr_const_ref(d - 1, observe);
+}
+
+unsigned ok_indirect_fn_ptr_by_val(unsigned d, void (*observe)(unsigned)) {
+    if (!d) return 0;
+    observe(d);
+    return 1 + ok_indirect_fn_ptr_by_val(d - 1, observe);
+}
+
+int bad_budget_ptr_copy_const_cast(const safecpp::recursion_budget<16>* b) {
+    const safecpp::recursion_budget<16>* p = b;
+    *const_cast<safecpp::recursion_budget<16>*>(p) = safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!b->try_descend(&next)) return 0;
+    return 1 + bad_budget_ptr_copy_const_cast(&next);  // expected-warning {{recursive call to 'bad_budget_ptr_copy_const_cast' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+int bad_budget_ptr_assign_copy_const_cast(const safecpp::recursion_budget<16>* b) {
+    const safecpp::recursion_budget<16>* p = nullptr;
+    p = b;
+    *const_cast<safecpp::recursion_budget<16>*>(p) = safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!b->try_descend(&next)) return 0;
+    return 1 + bad_budget_ptr_assign_copy_const_cast(&next);  // expected-warning {{recursive call to 'bad_budget_ptr_assign_copy_const_cast' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+int bad_budget_ptr_copy_const_cast_reverse(const safecpp::recursion_budget<16>* b) {
+    const safecpp::recursion_budget<16>* p = b;
+    *const_cast<safecpp::recursion_budget<16>*>(b) = safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!p->try_descend(&next)) return 0;
+    return 1 + bad_budget_ptr_copy_const_cast_reverse(&next);  // expected-warning {{recursive call to 'bad_budget_ptr_copy_const_cast_reverse' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+int bad_budget_ptr_sibling_const_cast(const safecpp::recursion_budget<16>* b) {
+    const safecpp::recursion_budget<16>* p = b;
+    const safecpp::recursion_budget<16>* q = b;
+    *const_cast<safecpp::recursion_budget<16>*>(p) = safecpp::recursion_budget<16>::root();
+    safecpp::recursion_budget<16> next;
+    if (!q->try_descend(&next)) return 0;
+    return 1 + bad_budget_ptr_sibling_const_cast(&next);  // expected-warning {{recursive call to 'bad_budget_ptr_sibling_const_cast' uses recursion_budget 'next' not proven via try_descend() on all CFG paths}}
+}
+
+int ok_budget_ptr_copy_read_only(const safecpp::recursion_budget<16>* b) {
+    const safecpp::recursion_budget<16>* p = b;
+    safecpp::recursion_budget<16> next;
+    if (!p->try_descend(&next)) return 0;
+    return 1 + ok_budget_ptr_copy_read_only(&next);
+}
+
+unsigned ok_may_join_cast_other_rebind_d(unsigned d, unsigned other, bool c) {
+    if (!d) return 0;
+    const unsigned* p = nullptr;
+    if (c) {
+        p = &d;
+    } else {
+        p = &other;
+    }
+    *const_cast<unsigned*>(&other) = 2;
+    p = &d;
+    (void)*p;
+    return 1 + ok_may_join_cast_other_rebind_d(d - 1, other, c);
+}
+
+unsigned bad_may_join_cast_other_then_cast_p(unsigned d, unsigned other, bool c) {
+    if (!d) return 0;
+    const unsigned* p = nullptr;
+    if (c) {
+        p = &d;
+    } else {
+        p = &other;
+    }
+    *const_cast<unsigned*>(&other) = 2;
+    *const_cast<unsigned*>(p) = 2;
+    return 1 + bad_may_join_cast_other_then_cast_p(d - 1, other, c);  // expected-warning {{recursive call to 'bad_may_join_cast_other_then_cast_p' has no bounded depth guard or safecpp::recursion_budget descent}}
+}

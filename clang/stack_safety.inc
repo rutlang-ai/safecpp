@@ -575,7 +575,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         return true;
     }
 
-    static void invalidate_var_facts(FlowState& state, const VarDecl* var) {
+    static void invalidate_var_facts(FlowState& state,
+                                     const VarDecl* var,
+                                     bool erase_const_aliases = true) {
         if (!var) return;
         for (auto it = state.bool_facts.begin(); it != state.bool_facts.end();) {
             if (it->first == var || it->second.budget_dst == var ||
@@ -585,34 +587,68 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 ++it;
             }
         }
-        state.const_aliases.erase(var);
+        if (erase_const_aliases) {
+            state.const_aliases.erase(var);
+        }
+    }
+
+    static void clear_var_value_facts(FlowState& state,
+                                      const VarDecl* var,
+                                      bool mark_escaped,
+                                      bool erase_const_aliases) {
+        if (mark_escaped) state.escaped_vars.insert(var);
+        invalidate_var_facts(state, var, erase_const_aliases);
+        state.budgets.erase(var);
+        if (const auto* p = dyn_cast<ParmVarDecl>(var)) {
+            auto it = state.param_ints.find(p);
+            if (it != state.param_ints.end()) it->second.unknown = true;
+        } else {
+            state.local_ints.erase(var);
+        }
     }
 
     static void escape_var(FlowState& state, const VarDecl* target) {
         if (!target) return;
-        llvm::SmallPtrSet<const VarDecl*, 16> visited;
-        llvm::SmallVector<const VarDecl*, 8> worklist;
-        worklist.push_back(target);
-        while (!worklist.empty()) {
-            const VarDecl* cur = worklist.pop_back_val();
-            if (!visited.insert(cur).second) continue;
-            // Transitively escape any targets aliased by this pointer/reference
-            // before invalidate_var_facts() erases its const_aliases entry.
+        // Phase 1: transitively follow forward alias edges to find every
+        // variable whose pointee/target may be mutated.
+        llvm::SmallPtrSet<const VarDecl*, 16> mutated;
+        llvm::SmallVector<const VarDecl*, 8> fwd_worklist;
+        fwd_worklist.push_back(target);
+        while (!fwd_worklist.empty()) {
+            const VarDecl* cur = fwd_worklist.pop_back_val();
+            if (!mutated.insert(cur).second) continue;
             auto ait = state.const_aliases.find(cur);
             if (ait != state.const_aliases.end()) {
                 for (const VarDecl* alias_target : ait->second) {
-                    worklist.push_back(alias_target);
+                    fwd_worklist.push_back(alias_target);
                 }
             }
-            state.escaped_vars.insert(cur);
-            invalidate_var_facts(state, cur);
-            state.budgets.erase(cur);
-            if (const auto* p = dyn_cast<ParmVarDecl>(cur)) {
-                auto it = state.param_ints.find(p);
-                if (it != state.param_ints.end()) it->second.unknown = true;
-            } else {
-                state.local_ints.erase(cur);
+        }
+        // Phase 2: walk reverse alias edges (without chasing forward edges
+        // from reverse dependents, so unrelated MAY-alias targets stay valid).
+        // Keep const_aliases on dependents so a later const_cast on the
+        // dependent still invalidates all of its possible targets.
+        llvm::SmallPtrSet<const VarDecl*, 16> dependents;
+        llvm::SmallVector<const VarDecl*, 8> rev_worklist;
+        for (const VarDecl* cur : mutated) {
+            rev_worklist.push_back(cur);
+        }
+        while (!rev_worklist.empty()) {
+            const VarDecl* cur = rev_worklist.pop_back_val();
+            for (const auto& [alias_var, targets] : state.const_aliases) {
+                if (targets.count(cur) != 0 && mutated.count(alias_var) == 0 &&
+                    dependents.insert(alias_var).second) {
+                    rev_worklist.push_back(alias_var);
+                }
             }
+        }
+        for (const VarDecl* cur : mutated) {
+            clear_var_value_facts(state, cur, /*mark_escaped=*/true,
+                                  /*erase_const_aliases=*/true);
+        }
+        for (const VarDecl* dep : dependents) {
+            clear_var_value_facts(state, dep, /*mark_escaped=*/false,
+                                  /*erase_const_aliases=*/false);
         }
     }
 
@@ -1324,6 +1360,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         auto ait = state.const_aliases.find(alias);
                         if (ait != state.const_aliases.end()) {
                             state.const_aliases[var] = ait->second;
+                        } else if (alias->getType()->isPointerType()) {
+                            state.const_aliases[var] = {alias};
                         }
                     }
                 }
@@ -1421,6 +1459,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         auto ait = state.const_aliases.find(alias);
                         if (ait != state.const_aliases.end()) {
                             state.const_aliases[lhs_var] = ait->second;
+                        } else if (alias->getType()->isPointerType()) {
+                            state.const_aliases[lhs_var] = {alias};
                         }
                     }
                     // If a mutable alias to lhs_var already exists, the newly
@@ -1636,6 +1676,31 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
             // Non-const pointer/reference escapes invalidate tracked state conservatively.
             const FunctionDecl* callee = call->getDirectCallee();
+            const FunctionProtoType* indirect_proto = nullptr;
+            if (!callee && call->getCallee()) {
+                const Expr* callee_expr = strip_wrappers(call->getCallee());
+                if (const auto* pmf = dyn_cast_or_null<BinaryOperator>(callee_expr);
+                    pmf && (pmf->getOpcode() == BO_PtrMemD || pmf->getOpcode() == BO_PtrMemI)) {
+                    if (const auto* mpt = pmf->getRHS()
+                                              ->getType()
+                                              .getCanonicalType()
+                                              ->getAs<MemberPointerType>()) {
+                        indirect_proto = mpt->getPointeeType()
+                                             .getCanonicalType()
+                                             ->getAs<FunctionProtoType>();
+                    }
+                    if ((!indirect_proto || !indirect_proto->isConst()) && pmf->getLHS() &&
+                        is_recursion_budget_type(pmf->getLHS()->getType())) {
+                        escape_var(state, extract_budget_var(pmf->getLHS()));
+                    }
+                } else if (callee_expr) {
+                    QualType ct = callee_expr->getType().getCanonicalType();
+                    if (ct->isPointerType() || ct->isReferenceType()) {
+                        ct = ct->getPointeeType().getCanonicalType();
+                    }
+                    indirect_proto = ct->getAs<FunctionProtoType>();
+                }
+            }
             for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                 const Expr* a = call->getArg(i);
                 if (const auto* target = extract_addrof_var(a)) {
@@ -1652,9 +1717,16 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     }
                     if (pidx < callee->getNumParams()) {
                         if (is_nonconst_ref_type(callee->getParamDecl(pidx)->getType())) {
-                            escape_var(state, extract_local_var(a));
+                            escape_var(state, extract_deref_or_var(a));
                         }
                     }
+                } else if (indirect_proto) {
+                    if (i < indirect_proto->getNumParams() &&
+                        is_nonconst_ref_type(indirect_proto->getParamType(i))) {
+                        escape_var(state, extract_deref_or_var(a));
+                    }
+                } else if (a->isLValue() && !a->getType().isConstQualified()) {
+                    escape_var(state, extract_deref_or_var(a));
                 }
             }
             return true;

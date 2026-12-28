@@ -1211,4 +1211,86 @@ int bad_non_ct_overloaded_eq(const NonCtComparableKey& a, const NonCtComparableK
     return 0;
 }
 
+// Codex round 8 (PRRT_kwDOWaTJHM7JaQrH): preserve null alternatives when merging pointer targets.
+void bad_rule_d_ptr_null_branch_wipe(bool skip) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = key;
+    if (skip) p = nullptr;
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+void bad_rule_d_ptr_init_null_cond_wipe(bool cond) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = nullptr;
+    if (cond) p = key;
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+void good_rule_d_ptr_both_branches_same_key(bool cond) {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = nullptr;
+    if (cond)
+        p = key;
+    else
+        p = key;
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+void bad_rule_d_ptr_null_guarded_wipe(bool skip) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = key;
+    if (skip) p = nullptr;
+    if (p != nullptr) safecpp::secure_zero(p, sizeof(key));
+}
+
+void good_rule_d_ptr_null_branch_wiped_directly(bool skip) {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = key;
+    if (skip) {
+        p = nullptr;
+        safecpp::secure_zero(key, sizeof(key));
+    } else {
+        safecpp::secure_zero(p, sizeof(key));
+    }
+}
+
+// Codex round 8 (PRRT_kwDOWaTJHM7JaQrJ): refresh reference-capture taint when invoking lambdas.
+void use_public(int);
+
+void bad_lambda_ref_capture_tainted_after_creation(u8 secret SAFECPP_SENSITIVE) {
+    u8 value = 0;
+    auto check = [&] {
+        // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+        if (value) use_public(1);
+    };
+    value = secret;
+    check();
+}
+
+void good_lambda_ref_capture_never_tainted() {
+    u8 value = 0;
+    auto check = [&] {
+        if (value) use_public(1);
+    };
+    value = 1;
+    check();
+}
+
+void good_lambda_copy_capture_tainted_after_creation(u8 secret SAFECPP_SENSITIVE) {
+    u8 value = 0;
+    auto check = [value] {
+        if (value) use_public(1);
+    };
+    value = secret;
+    check();
+}
+
 }  // namespace crypto_cases

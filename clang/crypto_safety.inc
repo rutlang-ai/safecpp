@@ -69,14 +69,23 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             fields.insert(other.fields.begin(), other.fields.end());
             if (fields.size() != fields_before) changed = true;
 
+            const size_t u_before = ptr_unknown.size();
+            for (const auto& [key, targets] : ptr_targets) {
+                if (targets.empty()) continue;
+                auto oit = other.ptr_targets.find(key);
+                if (oit == other.ptr_targets.end() || oit->second.empty())
+                    ptr_unknown.insert(key);
+            }
             for (const auto& [key, targets] : other.ptr_targets) {
                 if (targets.empty()) continue;
+                auto dit = ptr_targets.find(key);
+                if (dit == ptr_targets.end() || dit->second.empty())
+                    ptr_unknown.insert(key);
                 auto& dst = ptr_targets[key];
                 const size_t before = dst.size();
                 dst.insert(targets.begin(), targets.end());
                 if (dst.size() != before) changed = true;
             }
-            const size_t u_before = ptr_unknown.size();
             ptr_unknown.insert(other.ptr_unknown.begin(), other.ptr_unknown.end());
             if (ptr_unknown.size() != u_before) changed = true;
 
@@ -266,6 +275,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     std::map<const FunctionDecl*, CryptoState> analyzed_entry_state;
     std::map<const CXXRecordDecl*, CryptoState> lambda_captured_state;
     std::map<const CXXRecordDecl*, std::set<const VarDecl*>> lambda_dirty_caps;
+    std::map<const CXXRecordDecl*, const LambdaExpr*> lambda_expr_by_closure;
 
     // Per-function state during CFG analysis.
     const FunctionDecl* current_fn = nullptr;
@@ -2230,18 +2240,24 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     }
 
     void propagate_call_effects(const CallExpr* call, const FunctionDecl* callee,
-                                CryptoState& state) {
+                                CryptoState& state, bool allow_lambda_refresh) {
         if (!call) return;
         if (callee && is_secure_zero_callee(callee)) {
             handle_secure_zero_call(call, callee, state);
             return;
         }
 
-        // Propagate mutations to by-ref captured locals when invoking a lambda.
+        // Refresh by-ref capture taint and propagate mutations when invoking a lambda.
         if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
             method && method->getParent() && method->getParent()->isLambda()) {
-            if (auto it = lambda_dirty_caps.find(method->getParent());
-                it != lambda_dirty_caps.end()) {
+            const CXXRecordDecl* closure = method->getParent();
+            if (allow_lambda_refresh) {
+                if (auto lam_it = lambda_expr_by_closure.find(closure);
+                    lam_it != lambda_expr_by_closure.end()) {
+                    process_lambda(lam_it->second, state, /*ref_captures_only=*/true);
+                }
+            }
+            if (auto it = lambda_dirty_caps.find(closure); it != lambda_dirty_caps.end()) {
                 for (const VarDecl* v : it->second) {
                     if (is_rule_d_tracked_local(v)) {
                         state.dirty_locals.insert(v);
@@ -2342,36 +2358,78 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         }
     }
 
-    void process_lambda(const LambdaExpr* lambda, const CryptoState& state) {
+    void process_lambda(const LambdaExpr* lambda, const CryptoState& state,
+                        bool ref_captures_only = false) {
         if (!lambda) return;
         CXXRecordDecl* closure = lambda->getLambdaClass();
         CXXMethodDecl* call_op = lambda->getCallOperator();
         if (!closure || !call_op) return;
+        lambda_expr_by_closure.try_emplace(closure, lambda);
 
-        CryptoState captured;
-        auto init_it = lambda->capture_init_begin();
-        for (const auto& cap : lambda->captures()) {
-            const Expr* init = init_it != lambda->capture_init_end() ? *init_it++ : nullptr;
-            if (cap.capturesThis()) {
-                for (auto it = state.fields.lower_bound({nullptr, {}});
-                     it != state.fields.end() && it->first == nullptr; ++it) {
-                    captured.fields.insert(*it);
+        if (ref_captures_only) {
+            auto existing_it = lambda_captured_state.find(closure);
+            CryptoState captured =
+                existing_it != lambda_captured_state.end() ? existing_it->second : CryptoState{};
+            for (const auto& cap : lambda->captures()) {
+                if (cap.capturesThis()) {
+                    for (auto it = state.fields.lower_bound({nullptr, {}});
+                         it != state.fields.end() && it->first == nullptr; ++it) {
+                        captured.fields.insert(*it);
+                    }
+                    continue;
                 }
-                continue;
+                if (!cap.capturesVariable() || cap.getCaptureKind() != LCK_ByRef) continue;
+                if (isa<BindingDecl>(cap.getCapturedVar())) continue;
+                const auto* var = dyn_cast<VarDecl>(cap.getCapturedVar());
+                if (!var) continue;
+                if (var_is_sensitive_capture(var, state, 0)) captured.vars.insert(var);
+                for (auto it = captured.ptr_targets.lower_bound({var, {}});
+                     it != captured.ptr_targets.end() && it->first.first == var; ++it) {
+                    if (it->second.empty()) continue;
+                    auto oit = state.ptr_targets.find(it->first);
+                    if (oit == state.ptr_targets.end() || oit->second.empty())
+                        captured.ptr_unknown.insert(it->first);
+                }
+                for (auto it = state.ptr_targets.lower_bound({var, {}});
+                     it != state.ptr_targets.end() && it->first.first == var; ++it) {
+                    if (it->second.empty()) continue;
+                    auto dit = captured.ptr_targets.find(it->first);
+                    if (dit == captured.ptr_targets.end() || dit->second.empty())
+                        captured.ptr_unknown.insert(it->first);
+                }
+                captured.copy_var_taint_from(state, var, var);
             }
-            if (!cap.capturesVariable()) continue;
-            if (isa<BindingDecl>(cap.getCapturedVar())) continue;
-            const auto* var = dyn_cast<VarDecl>(cap.getCapturedVar());
-            if (!var) continue;
-            if (var_is_sensitive_capture(var, state, 0) ||
-                (init && expr_is_sensitive(init, state))) {
-                captured.vars.insert(var);
+            if (existing_it != lambda_captured_state.end())
+                existing_it->second = std::move(captured);
+            else
+                lambda_captured_state.emplace(closure, std::move(captured));
+        } else {
+            CryptoState captured;
+            auto init_it = lambda->capture_init_begin();
+            for (const auto& cap : lambda->captures()) {
+                const Expr* init = init_it != lambda->capture_init_end() ? *init_it++ : nullptr;
+                if (cap.capturesThis()) {
+                    for (auto it = state.fields.lower_bound({nullptr, {}});
+                         it != state.fields.end() && it->first == nullptr; ++it) {
+                        captured.fields.insert(*it);
+                    }
+                    continue;
+                }
+                if (!cap.capturesVariable()) continue;
+                if (isa<BindingDecl>(cap.getCapturedVar())) continue;
+                const auto* var = dyn_cast<VarDecl>(cap.getCapturedVar());
+                if (!var) continue;
+                if (var_is_sensitive_capture(var, state, 0) ||
+                    (init && expr_is_sensitive(init, state))) {
+                    captured.vars.insert(var);
+                }
+                captured.copy_var_taint_from(state, var, var);
+                if (init && expr_has_tainted_pointer_offset(init, state))
+                    captured.tainted_offset_vars.insert(var);
             }
-            captured.copy_var_taint_from(state, var, var);
-            if (init && expr_has_tainted_pointer_offset(init, state))
-                captured.tainted_offset_vars.insert(var);
+            auto [cit, cfresh] = lambda_captured_state.try_emplace(closure, captured);
+            if (!cfresh) cit->second.merge_taint_from(captured);
         }
-        lambda_captured_state[closure].merge_taint_from(captured);
 
         // Save/restore outer function analysis context while analyzing the lambda body
         // and any instantiated specializations of a generic lambda.
@@ -2599,7 +2657,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
         if (const auto* call = dyn_cast<CallExpr>(stmt)) {
             if (!diagnose) process_lambdas_in_stmt(call, state);
-            propagate_call_effects(call, call->getDirectCallee(), state);
+            propagate_call_effects(call, call->getDirectCallee(), state,
+                                   /*allow_lambda_refresh=*/!diagnose);
             weaken_nested_ptr_inc_dec(call, state);
             return;
         }
@@ -2909,16 +2968,16 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         }
 
         CryptoState entry_state;
-        for (const auto* param : fn->parameters()) {
-            if (is_intrinsically_sensitive_decl(param)) entry_state.vars.insert(param);
-        }
         if (const auto* method = dyn_cast<CXXMethodDecl>(fn)) {
             if (const auto* parent = method->getParent(); parent && parent->isLambda()) {
                 if (auto it = lambda_captured_state.find(parent);
                     it != lambda_captured_state.end()) {
-                    entry_state.merge_taint_from(it->second);
+                    entry_state = it->second;
                 }
             }
+        }
+        for (const auto* param : fn->parameters()) {
+            if (is_intrinsically_sensitive_decl(param)) entry_state.vars.insert(param);
         }
 
         auto [entry_it, fresh_fn] = analyzed_entry_state.try_emplace(fn, entry_state);

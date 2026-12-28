@@ -4646,8 +4646,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         llvm::DenseSet<const Stmt*> seen_dtor_stmts;
         llvm::DenseSet<const FieldDecl*> seen_dtor_fields;
         llvm::DenseSet<const CXXRecordDecl*> seen_dtor_bases;
-        const bool is_dtor_fn = isa<CXXDestructorDecl>(fn);
-        bool dtor_may_unwind = false;
+        const unsigned exit_id = cfg->getExit().getBlockID();
+        bool normal_return_reachable = false;
+        bool fn_may_unwind = false;
         llvm::DenseSet<const CXXBindTemporaryExpr*> seen_constructed_temps;
         llvm::DenseSet<const CXXBindTemporaryExpr*> seen_temp_dtors;
         llvm::DenseSet<const Expr*> seen_default_args;
@@ -4811,21 +4812,37 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
         for (const CFGBlock* block : *cfg) {
             if (!block || !visited[block->getBlockID()]) continue;
+            if (!block->hasNoReturnElement()) {
+                for (unsigned sid : feasible_succs[block->getBlockID()]) {
+                    if (sid == exit_id) {
+                        normal_return_reachable = true;
+                        break;
+                    }
+                }
+            }
             FlowState state = in_states[block->getBlockID()];
             llvm::DenseMap<const CallExpr*, PendingTryDescend> try_calls;
             llvm::DenseMap<const UnaryOperator*, LocalIntFact> post_ops;
 
             for (const CFGElement& elem : *block) {
+                if (auto ci = elem.getAs<CFGInitializer>()) {
+                    if (const CXXCtorInitializer* init = ci->getInitializer();
+                        init && init->getInit() && context.getLangOpts().CXXExceptions &&
+                        default_expr_may_throw(init->getInit(), 0)) {
+                        fn_may_unwind = true;
+                    }
+                    continue;
+                }
                 if (auto dtor = elem.getAs<CFGAutomaticObjDtor>()) {
                     if (const VarDecl* var = dtor->getVarDecl()) {
                         seen_dtor_vars.insert(var);
-                        if (is_dtor_fn && context.getLangOpts().CXXExceptions) {
+                        if (context.getLangOpts().CXXExceptions) {
                             const QualType destroyed_ty =
                                 var->getType()->isReferenceType()
                                     ? var->getType()->getPointeeType()
                                     : var->getType();
                             if (type_dtor_may_throw(context, destroyed_ty)) {
-                                dtor_may_unwind = true;
+                                fn_may_unwind = true;
                             }
                         }
                     }
@@ -4855,8 +4872,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (!cs) continue;
                 const Stmt* s = cs->getStmt();
                 if (!s) continue;
-                if (is_dtor_fn && context.getLangOpts().CXXExceptions && stmt_may_throw(s)) {
-                    dtor_may_unwind = true;
+                if (context.getLangOpts().CXXExceptions && stmt_may_throw(s)) {
+                    fn_may_unwind = true;
                 }
                 ReachableTempCollector temp_collector(cfg_stmts, s, seen_dtor_stmts,
                                                       seen_constructed_temps, seen_default_args);
@@ -4918,9 +4935,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         for (const CXXBindTemporaryExpr* temp : seen_temp_dtors) {
             if (seen_constructed_temps.count(temp) != 0) {
                 seen_dtor_stmts.insert(temp);
-                if (is_dtor_fn && context.getLangOpts().CXXExceptions &&
+                if (context.getLangOpts().CXXExceptions &&
                     type_dtor_may_throw(context, temp->getType())) {
-                    dtor_may_unwind = true;
+                    fn_may_unwind = true;
                 }
             }
         }
@@ -5060,14 +5077,17 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (!e->implicit_dtor_always_live) {
                     const bool reachable =
                         (e->implicit_dtor_var &&
-                         seen_dtor_vars.count(e->implicit_dtor_var) != 0) ||
+                         (isa<ParmVarDecl>(e->implicit_dtor_var)
+                              ? (normal_return_reachable || fn_may_unwind ||
+                                 seen_dtor_vars.count(e->implicit_dtor_var) != 0)
+                              : (seen_dtor_vars.count(e->implicit_dtor_var) != 0))) ||
                         (e->implicit_dtor_stmt &&
                          seen_dtor_stmts.count(e->implicit_dtor_stmt) != 0) ||
                         (e->implicit_dtor_field &&
-                         (dtor_may_unwind ||
+                         (fn_may_unwind ||
                           seen_dtor_fields.count(e->implicit_dtor_field) != 0)) ||
                         (e->implicit_dtor_base_rec &&
-                         (dtor_may_unwind ||
+                         (fn_may_unwind ||
                           seen_dtor_bases.count(e->implicit_dtor_base_rec) != 0));
                     if (!reachable) {
                         e->implicit_dtor_dead = true;
@@ -5673,7 +5693,7 @@ public:
             for (const ParmVarDecl* param : funcs[u]->parameters()) {
                 if (param && !param->getType()->isReferenceType()) {
                     collector.record_implicit_dtor(param->getType(), param->getSourceRange(),
-                                                   /*always_live=*/true);
+                                                   /*always_live=*/false, /*anchor_var=*/param);
                 }
             }
             if (const auto* dtor_decl = dyn_cast<CXXDestructorDecl>(funcs[u])) {

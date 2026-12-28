@@ -4045,3 +4045,109 @@ struct CastCtorMid : CastCtorBase {
 struct CastCtorLeaf : CastCtorMid {
     int run() override { return 0; }
 };
+
+// ---------------------------------------------------------------------------
+// Round 38 regressions: by-value parameter destructor reachability
+// ---------------------------------------------------------------------------
+#if !defined(__cpp_exceptions)
+struct NoRetParamMem {
+    ~NoRetParamMem();
+};
+[[noreturn]] void ok_noreturn_param_dtor(NoRetParamMem m) {
+    (void)m;
+    stop_noreturn_noexcept_test();
+}
+NoRetParamMem::~NoRetParamMem() {
+    ok_noreturn_param_dtor(NoRetParamMem{});
+}
+
+struct NoRetParamWrapMem {
+    ~NoRetParamWrapMem();
+};
+struct NoRetParamWrap {
+    NoRetParamWrapMem m;
+};
+[[noreturn]] void ok_noreturn_param_wrapper_dtor(NoRetParamWrap w) {
+    (void)w;
+    stop_noreturn_noexcept_test();
+}
+NoRetParamWrapMem::~NoRetParamWrapMem() {
+    ok_noreturn_param_wrapper_dtor(NoRetParamWrap{});
+}
+
+struct InfLoopParamMem {
+    ~InfLoopParamMem();
+};
+[[noreturn]] void ok_infinite_loop_param_dtor(InfLoopParamMem m) {
+    (void)m;
+    for (;;) {}
+}
+InfLoopParamMem::~InfLoopParamMem() {
+    ok_infinite_loop_param_dtor(InfLoopParamMem{});
+}
+#endif
+
+struct CondRetParamMem {
+    ~CondRetParamMem();
+};
+void bad_cond_return_param_dtor(CondRetParamMem m, bool c) {  // expected-warning {{mutually recursive call to '~CondRetParamMem' participates in an unbounded cycle with 'bad_cond_return_param_dtor'}}
+    (void)m;
+    if (c) return;
+    stop_noreturn_noexcept_test();
+}
+CondRetParamMem::~CondRetParamMem() {
+    bad_cond_return_param_dtor(CondRetParamMem{}, true);  // expected-warning {{mutually recursive call to 'bad_cond_return_param_dtor' participates in an unbounded cycle with '~CondRetParamMem'}} expected-warning {{mutually recursive call to '~CondRetParamMem' participates in an unbounded cycle with '~CondRetParamMem'}}
+}
+
+#if defined(__cpp_exceptions)
+struct NoexceptNoRetParamMem {
+    ~NoexceptNoRetParamMem();
+};
+[[noreturn]] void ok_noexcept_noreturn_param_dtor(NoexceptNoRetParamMem m) {
+    (void)m;
+    stop_noreturn_noexcept_test();
+}
+NoexceptNoRetParamMem::~NoexceptNoRetParamMem() {
+    ok_noexcept_noreturn_param_dtor(NoexceptNoRetParamMem{});
+}
+
+struct ThrowParamMem {
+    ~ThrowParamMem();
+};
+[[noreturn]] void bad_throwing_noreturn_param_dtor(ThrowParamMem m) {  // expected-warning {{mutually recursive call to '~ThrowParamMem' participates in an unbounded cycle with 'bad_throwing_noreturn_param_dtor'}}
+    (void)m;
+    may_throw_temp_test();
+    stop_noreturn_noexcept_test();
+}
+ThrowParamMem::~ThrowParamMem() {
+    bad_throwing_noreturn_param_dtor(ThrowParamMem{});  // expected-warning {{mutually recursive call to 'bad_throwing_noreturn_param_dtor' participates in an unbounded cycle with '~ThrowParamMem'}}
+}
+
+struct ThrowLocalDtorParamMem {
+    ~ThrowLocalDtorParamMem();
+};
+[[noreturn]] void bad_throwing_local_dtor_param_dtor(ThrowLocalDtorParamMem m) {  // expected-warning {{mutually recursive call to '~ThrowLocalDtorParamMem' participates in an unbounded cycle with 'bad_throwing_local_dtor_param_dtor'}}
+    (void)m;
+    { LocalThrowDtor local; (void)local; }
+    stop_noreturn_noexcept_test();
+}
+ThrowLocalDtorParamMem::~ThrowLocalDtorParamMem() {
+    bad_throwing_local_dtor_param_dtor(ThrowLocalDtorParamMem{});  // expected-warning {{mutually recursive call to 'bad_throwing_local_dtor_param_dtor' participates in an unbounded cycle with '~ThrowLocalDtorParamMem'}}
+}
+
+struct ThrowCtorInitParamMem {
+    ~ThrowCtorInitParamMem();
+};
+int may_throw_int_init();
+struct BadThrowCtorInitParam {
+    int n;
+    BadThrowCtorInitParam(ThrowCtorInitParamMem m) : n(may_throw_int_init()) {  // expected-warning {{mutually recursive call to '~ThrowCtorInitParamMem' participates in an unbounded cycle with 'BadThrowCtorInitParam'}}
+        (void)m;
+        stop_noreturn_noexcept_test();
+    }
+};
+ThrowCtorInitParamMem::~ThrowCtorInitParamMem() {
+    BadThrowCtorInitParam b{ThrowCtorInitParamMem{}};  // expected-warning {{mutually recursive call to 'BadThrowCtorInitParam' participates in an unbounded cycle with '~ThrowCtorInitParamMem'}} expected-warning {{mutually recursive call to '~ThrowCtorInitParamMem' participates in an unbounded cycle with '~ThrowCtorInitParamMem'}}
+    (void)b;
+}
+#endif

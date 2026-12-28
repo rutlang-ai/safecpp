@@ -2904,4 +2904,52 @@ u8 good_rule_c_addressof_sensitive_scalar(u8 secret SAFECPP_SENSITIVE) {
     return *p;
 }
 
+// Sol r25 fixups: temporary converting ctor offset taint, aggregate ref guard, nested addressof.
+u8 bad_rule_c_temp_converting_ctor_ptr_offset(u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *ConvertingCtorPtrHolder(secret).p;
+}
+
+u8 good_rule_c_temp_safe_ptr_ctor(const u8* secret_ptr SAFECPP_SENSITIVE) {
+    return *SafePtrCtorWrapper(secret_ptr).data;
+}
+
+struct ScopeRestoreRefAgg {
+    u8& dst;
+    u8 saved;
+    ~ScopeRestoreRefAgg() { dst = saved; }
+};
+
+void bad_rule_d_agg_ref_guard(u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    ScopeRestoreRefAgg g{key[0], secret};
+    safecpp::secure_zero(key, sizeof(key));
+    (void)g;
+}
+
+struct NestedAddrEntry {
+    u8 inner;
+    struct {
+        u8 leaf;
+    } sub;
+};
+
+u8 bad_rule_c_addressof_nested_member_tainted_offset(const NestedAddrEntry* table,
+                                                     u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] secret-dependent array subscript (cache-timing side-channel)}}
+    const u8* p = __builtin_addressof(table[secret].sub.leaf);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
+u8 bad_rule_c_addressof_arrow_nested_member_tainted_offset(const NestedAddrEntry* table,
+                                                           u8 secret SAFECPP_SENSITIVE) {
+    const NestedAddrEntry* e = table + secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8* p = __builtin_addressof(e->sub.leaf);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
 }  // namespace crypto_cases

@@ -2024,6 +2024,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         }
         if (const Expr* sub_addr = safecpp_addr_of_operand(expr)) {
             const Expr* inner = sub_addr->IgnoreParenImpCasts();
+            while (const auto* mem = dyn_cast<MemberExpr>(inner)) {
+                if (mem->isArrow()) break;
+                inner = mem->getBase()->IgnoreParenImpCasts();
+            }
             if (const auto* sub = dyn_cast<ArraySubscriptExpr>(inner)) {
                 return expr_is_sensitive(sub->getIdx(), state) ||
                        expr_has_tainted_pointer_offset(sub->getBase(), state, depth + 1);
@@ -2099,6 +2103,25 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 }
             }
             return expr_has_tainted_pointer_offset(mem->getBase(), state, depth + 1);
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            const auto* cd = ctor->getConstructor();
+            if (cd && ctor->getNumArgs() == 1 &&
+                (cd->isCopyConstructor() || cd->isMoveConstructor())) {
+                return expr_has_tainted_pointer_offset(ctor->getArg(0), state, depth + 1);
+            }
+            if (cd && (has_annot(cd, "safecpp.redacted") || is_ct_verdict_callee(cd) ||
+                       is_secure_zero_callee(cd)))
+                return false;
+            for (const Expr* arg : ctor->arguments()) {
+                if (!arg) continue;
+                if (expr_has_tainted_pointer_offset(arg, state, depth + 1)) return true;
+                const QualType arg_ty = arg->getType().getNonReferenceType();
+                if (arg_ty->isIntegralOrEnumerationType() &&
+                    expr_is_sensitive(arg, state, depth + 1))
+                    return true;
+            }
+            return false;
         }
         if (const auto* call = dyn_cast<CallExpr>(expr);
             call && call->getType()->isPointerType()) {
@@ -4465,6 +4488,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                         out.insert(wt.begin(), wt.end());
                         if (non_ref->isPointerType())
                             collect_pointer_expr_targets(arg, state, out);
+                        else if (non_ref->isRecordType())
+                            collect_dtor_captured_targets(arg, state, out, depth + 1);
+                    } else if (non_ref->isRecordType()) {
+                        collect_dtor_captured_targets(arg, state, out, depth + 1);
                     }
                 } else {
                     const QualType at = arg->getType().getNonReferenceType();
@@ -4475,29 +4502,68 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             return;
         }
+        auto absorb_init_elem = [&](QualType fty, const Expr* elem) {
+            if (!elem) return;
+            const QualType non_ref = fty.getNonReferenceType();
+            const bool is_mut_ptr = fty->isPointerType() &&
+                                    !fty->getPointeeType().isConstQualified() &&
+                                    !fty->isFunctionPointerType();
+            const bool is_mut_ref = fty->isReferenceType() && !non_ref.isConstQualified();
+            if (is_mut_ptr || is_const_ref_to_mut_ptr(fty)) {
+                collect_pointer_expr_targets(elem, state, out);
+            } else if (is_mut_ref) {
+                llvm::SmallVector<WriteTarget, 4> wt;
+                collect_write_targets(elem, state, wt);
+                out.insert(wt.begin(), wt.end());
+                if (non_ref->isPointerType())
+                    collect_pointer_expr_targets(elem, state, out);
+                else if (non_ref->isRecordType())
+                    collect_dtor_captured_targets(elem, state, out, depth + 1);
+            } else if (non_ref->isRecordType()) {
+                collect_dtor_captured_targets(elem, state, out, depth + 1);
+            }
+        };
         if (const auto* list = dyn_cast<InitListExpr>(expr)) {
             const InitListExpr* sem = list->isSemanticForm() ? list : list->getSemanticForm();
             const InitListExpr* target = sem ? sem : list;
+            if (const auto* rec = target->getType()->getAsCXXRecordDecl()) {
+                if (const auto* def = rec->getDefinition()) {
+                    unsigned idx = 0;
+                    for (unsigned b = 0; b < def->getNumBases() && idx < target->getNumInits();
+                         ++b) {
+                        collect_dtor_captured_targets(target->getInit(idx++), state, out,
+                                                      depth + 1);
+                    }
+                    for (const auto* field : def->fields()) {
+                        if (field->isUnnamedBitField() || idx >= target->getNumInits()) continue;
+                        absorb_init_elem(field->getType(), target->getInit(idx++));
+                    }
+                    return;
+                }
+            }
             for (const Expr* elem : target->inits()) {
                 if (!elem) continue;
-                const QualType et = elem->getType().getNonReferenceType();
-                if (et->isPointerType() && !et->getPointeeType().isConstQualified() &&
-                    !et->isFunctionPointerType())
-                    collect_pointer_expr_targets(elem, state, out);
-                else if (et->isRecordType())
-                    collect_dtor_captured_targets(elem, state, out, depth + 1);
+                absorb_init_elem(elem->getType(), elem);
             }
             return;
         }
         if (const auto* paren = dyn_cast<CXXParenListInitExpr>(expr)) {
-            for (const Expr* elem : paren->getInitExprs()) {
+            const auto inits = paren->getInitExprs();
+            if (const auto* rec = paren->getType()->getAsCXXRecordDecl()) {
+                if (const auto* def = rec->getDefinition()) {
+                    unsigned idx = 0;
+                    for (unsigned b = 0; b < def->getNumBases() && idx < inits.size(); ++b)
+                        collect_dtor_captured_targets(inits[idx++], state, out, depth + 1);
+                    for (const auto* field : def->fields()) {
+                        if (field->isUnnamedBitField() || idx >= inits.size()) continue;
+                        absorb_init_elem(field->getType(), inits[idx++]);
+                    }
+                    return;
+                }
+            }
+            for (const Expr* elem : inits) {
                 if (!elem) continue;
-                const QualType et = elem->getType().getNonReferenceType();
-                if (et->isPointerType() && !et->getPointeeType().isConstQualified() &&
-                    !et->isFunctionPointerType())
-                    collect_pointer_expr_targets(elem, state, out);
-                else if (et->isRecordType())
-                    collect_dtor_captured_targets(elem, state, out, depth + 1);
+                absorb_init_elem(elem->getType(), elem);
             }
             return;
         }

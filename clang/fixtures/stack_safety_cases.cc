@@ -3415,3 +3415,166 @@ void bad_throw_comma_discarded_huge() {
     throw ((void)HugeCtorDtorTemp{}, 1);  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// Round 35 regressions
+// ---------------------------------------------------------------------------
+[[noreturn]] void stop_noreturn_noexcept_test() noexcept;
+void normal_noexcept_fn() noexcept;
+void may_throw_temp_test();
+
+#if !defined(__cpp_exceptions)
+void ok_unreachable_temp_dtor_before_noreturn();
+struct UnreachTemp {
+    UnreachTemp();
+    ~UnreachTemp() { ok_unreachable_temp_dtor_before_noreturn(); }
+};
+void ok_unreachable_temp_dtor_before_noreturn() {
+    (UnreachTemp{}, stop_noreturn_noexcept_test());
+}
+
+void ok_unreachable_ref_temp_before_noreturn();
+struct UnreachRefTemp {
+    UnreachRefTemp();
+    ~UnreachRefTemp() { ok_unreachable_ref_temp_before_noreturn(); }
+};
+void ok_unreachable_ref_temp_before_noreturn() {
+    const UnreachRefTemp& r = UnreachRefTemp{};
+    (void)r;
+    stop_noreturn_noexcept_test();
+}
+
+void ok_short_circuit_temp_dtor();
+struct UnreachShortTemp {
+    UnreachShortTemp();
+    bool ok() const noexcept;
+    ~UnreachShortTemp() { ok_short_circuit_temp_dtor(); }
+};
+void ok_short_circuit_temp_dtor() {
+    if (false && UnreachShortTemp{}.ok()) normal_noexcept_fn();
+}
+#endif
+
+void bad_reachable_temp_dtor();
+struct ReachTemp {
+    ReachTemp();
+    ~ReachTemp() { bad_reachable_temp_dtor(); }  // expected-warning {{recursive call to 'bad_reachable_temp_dtor'}}
+};
+void bad_reachable_temp_dtor() {
+    (ReachTemp{}, normal_noexcept_fn());  // expected-warning {{mutually recursive call to '~ReachTemp' participates in an unbounded cycle with 'bad_reachable_temp_dtor' (via implicit destructor '~ReachTemp' has no bounded depth guard)}}
+}
+
+void bad_reachable_ref_temp();
+struct ReachRefTemp {
+    ReachRefTemp();
+    ~ReachRefTemp() { bad_reachable_ref_temp(); }  // expected-warning {{recursive call to 'bad_reachable_ref_temp'}}
+};
+void bad_reachable_ref_temp() {
+    const ReachRefTemp& r = ReachRefTemp{};  // expected-warning {{mutually recursive call to '~ReachRefTemp' participates in an unbounded cycle with 'bad_reachable_ref_temp' (via implicit destructor '~ReachRefTemp' has no bounded depth guard)}}
+    (void)r;
+    normal_noexcept_fn();
+}
+
+#if defined(__cpp_exceptions)
+void bad_unwinding_temp_dtor_before_noreturn();
+struct UnwindTemp {
+    UnwindTemp();
+    ~UnwindTemp() { bad_unwinding_temp_dtor_before_noreturn(); }  // expected-warning {{recursive call to 'bad_unwinding_temp_dtor_before_noreturn'}}
+};
+void bad_unwinding_temp_dtor_before_noreturn() {
+    (UnwindTemp{}, may_throw_temp_test(), stop_noreturn_noexcept_test());  // expected-warning {{mutually recursive call to '~UnwindTemp' participates in an unbounded cycle with 'bad_unwinding_temp_dtor_before_noreturn' (via implicit destructor '~UnwindTemp' has no bounded depth guard)}}
+}
+
+void ok_unreachable_temp_dtor_before_noexcept_noreturn();
+struct OkNoexceptTemp {
+    OkNoexceptTemp();
+    ~OkNoexceptTemp() { ok_unreachable_temp_dtor_before_noexcept_noreturn(); }
+};
+void ok_unreachable_temp_dtor_before_noexcept_noreturn() {
+    (OkNoexceptTemp{}, stop_noreturn_noexcept_test());
+}
+#endif
+
+void ok_delete_static_cast_null();
+struct NullDelRec {
+    ~NullDelRec() { ok_delete_static_cast_null(); }
+};
+void ok_delete_static_cast_null() {
+    delete static_cast<NullDelRec*>(nullptr);
+}
+
+void ok_delete_array_static_cast_null();
+struct NullDelArrRec {
+    ~NullDelArrRec() { ok_delete_array_static_cast_null(); }
+};
+void ok_delete_array_static_cast_null() {
+    delete[] static_cast<NullDelArrRec*>(nullptr);
+}
+
+void ok_delete_constexpr_null();
+struct NullDelConstexprRec {
+    ~NullDelConstexprRec() { ok_delete_constexpr_null(); }
+};
+void ok_delete_constexpr_null() {
+    constexpr NullDelConstexprRec* p = nullptr;
+    delete p;
+}
+
+void ok_in_class_init_delete_null();
+struct NullDelInitRec {
+    ~NullDelInitRec() { ok_in_class_init_delete_null(); }
+};
+struct NullDelInitWrap {
+    int n = (delete static_cast<NullDelInitRec*>(nullptr), 0);
+};
+void ok_in_class_init_delete_null() {
+    NullDelInitWrap w;
+    (void)w;
+}
+
+struct UnknownDelRec;
+void bad_delete_unknown_ptr(UnknownDelRec* p);
+struct UnknownDelRec {
+    ~UnknownDelRec() { bad_delete_unknown_ptr(nullptr); }  // expected-warning {{recursive call to 'bad_delete_unknown_ptr'}}
+};
+void bad_delete_unknown_ptr(UnknownDelRec* p) {
+    delete p;  // expected-warning {{mutually recursive call to '~UnknownDelRec' participates in an unbounded cycle with 'bad_delete_unknown_ptr' (via implicit destructor '~UnknownDelRec' has no bounded depth guard)}}
+}
+
+void sink_six_int_eight_double(int, int, int, int, int, int, double, double, double, double,
+                               double, double, double, double);
+void ok_six_int_eight_double_args() {
+    sink_six_int_eight_double(1, 2, 3, 4, 5, 6, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0);
+}
+
+void sink_many_ints(int, ...);
+void sink_many_doubles(double, ...);
+struct ManyCtorArgs {
+    ManyCtorArgs(int, ...);
+};
+#define SC_A10(x) x, x, x, x, x, x, x, x, x, x
+#define SC_A100(x) \
+    SC_A10(x), SC_A10(x), SC_A10(x), SC_A10(x), SC_A10(x), SC_A10(x), SC_A10(x), SC_A10(x), \
+        SC_A10(x), SC_A10(x)
+#define SC_A1000(x) \
+    SC_A100(x), SC_A100(x), SC_A100(x), SC_A100(x), SC_A100(x), SC_A100(x), SC_A100(x), \
+        SC_A100(x), SC_A100(x), SC_A100(x)
+#define SC_A2200(x) SC_A1000(x), SC_A1000(x), SC_A100(x), SC_A100(x)
+
+void ok_many_args_under_limit() {
+    sink_many_ints(SC_A100(1));
+}
+void bad_many_int_args() {  // expected-warning {{stack frame size of 'bad_many_int_args' (17552 bytes) exceeds limit (16384 bytes)}}
+    sink_many_ints(SC_A2200(1));
+}
+void bad_many_double_args() {  // expected-warning {{stack frame size of 'bad_many_double_args' (17536 bytes) exceeds limit (16384 bytes)}}
+    sink_many_doubles(SC_A2200(1.0));
+}
+void bad_many_ctor_args() {  // expected-warning {{stack frame size of 'bad_many_ctor_args' (17561 bytes) exceeds limit (16384 bytes)}}
+    ManyCtorArgs m(SC_A2200(1));
+    (void)m;
+}
+#undef SC_A2200
+#undef SC_A1000
+#undef SC_A100
+#undef SC_A10

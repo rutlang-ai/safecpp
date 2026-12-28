@@ -6123,3 +6123,43 @@ PiBase* bad_reinterpret_virtual_base_upcast(PiVirt* d) {
 PiPolyBase* bad_reinterpret_poly_upcast(PiPolyDerived* d) {
     return reinterpret_cast<PiPolyBase*>(d);  // expected-warning {{[type] type confusion: reinterpret_cast upcast from 'PiPolyDerived' to 'PiPolyBase' is not pointer-interconvertible (or skips base-subobject offset adjustment)}}
 }
+
+// Sol Round 49 regressions: non-call mutation in inner default init, ctor default-arg
+// sequencing, and InitListExpr field-before-aggregate ordering.
+static RawPair* g_def_ptr = nullptr;
+
+struct OuterMutViaGlobalPtr {
+    RawPair u;
+    int m() {
+        g_def_ptr = &u;
+        u.a = 1;
+        struct Inner {
+            int x = (g_def_ptr->b = 2.0f, 0);
+        };
+        Inner in{};
+        (void)in;
+        return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+    }
+};
+
+struct DefArgCtorMut {
+    explicit DefArgCtorMut(int x = (g_def_u.b = 2.0f, 0));
+};
+
+float bad_ctor_default_arg_then_read() {
+    g_def_u.a = 1;
+    DefArgCtorMut s;
+    (void)s;
+    return g_def_u.b;  // expected-warning {{[type] unproven active union member 'b' on read}}
+}
+
+struct AggRefOrderAfterDefInit {
+    int a = (g_def_u.b = 2.0f, 0);
+    const int& r = g_def_u.a;
+};
+
+int bad_agg_initlist_ref_after_def_init_mut() {
+    g_def_u.a = 1;
+    AggRefOrderAfterDefInit s{};  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+    return s.r;
+}

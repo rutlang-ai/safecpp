@@ -132,6 +132,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         // MAY-set (unioned across CFG joins): local/param VarDecls that have a const
         // reference or pointer alias (promoted into escaped_roots on const-removing casts).
         std::set<const VarDecl*> const_aliased_roots;
+        // Transient monotonic counters tracking broad/deref invalidations (not part
+        // of the lattice equality/join).
+        uint64_t deref_union_inval_epoch = 0;
+        uint64_t deref_guard_inval_epoch = 0;
 
         UnionState lookup_union(const PathKey& key, bool is_known_local) const {
             auto it = unions.find(key);
@@ -167,6 +171,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
 
         void invalidate_all_deref_unions() {
+            ++deref_union_inval_epoch;
             for (auto& kv : unions) {
                 if (is_aliased_key(kv.first)) {
                     kv.second = UnionState::unknown();
@@ -204,6 +209,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
 
         void invalidate_all_deref_guards() {
+            ++deref_guard_inval_epoch;
             auto is_pointee_key = [&](const PathKey& k) {
                 return k.root == nullptr || k.has_deref() || k.root->getType()->isPointerType() ||
                        k.root->getType()->isReferenceType() || k.has_ptr_or_ref_field() ||
@@ -238,6 +244,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
 
         void widen_all() {
+            ++deref_union_inval_epoch;
+            ++deref_guard_inval_epoch;
             for (auto& kv : unions) {
                 kv.second = UnionState::unknown();
             }
@@ -2372,11 +2380,37 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
     static bool expr_may_have_call(const Stmt* s) {
         if (!s) return false;
         if (isa<CallExpr>(s) || isa<CXXConstructExpr>(s) || isa<CXXNewExpr>(s) ||
-            isa<CXXDeleteExpr>(s) || isa<CXXThrowExpr>(s)) {
+            isa<CXXDeleteExpr>(s) || isa<CXXThrowExpr>(s) || isa<AsmStmt>(s) ||
+            isa<LambdaExpr>(s)) {
             return true;
         }
         for (const Stmt* child : s->children()) {
             if (expr_may_have_call(child)) return true;
+        }
+        return false;
+    }
+
+    static bool expr_contains_default_arg(const Expr* e, unsigned depth = 0) {
+        for (; e && depth < 16; ++depth) {
+            e = e->IgnoreParens();
+            if (isa<CXXDefaultArgExpr>(e)) return true;
+            if (const auto* fe = dyn_cast<FullExpr>(e)) {
+                e = fe->getSubExpr();
+                continue;
+            }
+            if (const auto* ice = dyn_cast<ImplicitCastExpr>(e)) {
+                e = ice->getSubExpr();
+                continue;
+            }
+            if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(e)) {
+                e = mte->getSubExpr();
+                continue;
+            }
+            if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(e)) {
+                e = bte->getSubExpr();
+                continue;
+            }
+            break;
         }
         return false;
     }
@@ -3793,7 +3827,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (auto* ce = dyn_cast<CallExpr>(s)) {
                     bool has_default_arg = false;
                     for (const Expr* arg : ce->arguments()) {
-                        if (arg && isa<CXXDefaultArgExpr>(arg)) {
+                        if (expr_contains_default_arg(arg)) {
                             has_default_arg = true;
                             break;
                         }
@@ -3808,6 +3842,23 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         return true;
                     }
                 }
+                if (auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
+                    bool has_default_arg = false;
+                    for (const Expr* arg : ctor->arguments()) {
+                        if (expr_contains_default_arg(arg)) {
+                            has_default_arg = true;
+                            break;
+                        }
+                    }
+                    if (has_default_arg) {
+                        for (Expr* arg : ctor->arguments()) {
+                            if (arg && !TraverseStmt(arg)) return false;
+                        }
+                        VisitCXXConstructExpr(ctor);
+                        check_glvalue_read_leaf(s);
+                        return true;
+                    }
+                }
             }
             const bool ok = RecursiveASTVisitor<StmtFlow>::TraverseStmt(s);
             check_glvalue_read_leaf(s);
@@ -3818,17 +3869,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         bool TraverseInitListExpr(InitListExpr* ile) {
             if (!ile) return true;
             if (InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm()) {
-                if (cfg_stmts.empty()) {
-                    for (Stmt* child : sem->children()) {
-                        if (!TraverseStmt(child)) return false;
-                    }
-                    return WalkUpFromInitListExpr(sem);
-                }
-                if (!WalkUpFromInitListExpr(sem)) return false;
                 for (Stmt* child : sem->children()) {
                     if (!TraverseStmt(child)) return false;
                 }
-                return true;
+                return WalkUpFromInitListExpr(sem);
             }
             return RecursiveASTVisitor<StmtFlow>::TraverseInitListExpr(ile);
         }
@@ -3875,6 +3919,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             extract_this_entries(state.proven_derived, saved_derived);
             extract_this_entries(state.proven_tags, saved_tags);
             extract_this_entries(state.proven_guard_names, saved_guards);
+            const uint64_t pre_union_epoch = state.deref_union_inval_epoch;
+            const uint64_t pre_guard_epoch = state.deref_guard_inval_epoch;
             const bool prev_skip_this = self.skip_this_root;
             self.skip_this_root = true;
             StmtFlow inner_flow(self, fn, state, diagnose, empty_cfg, pre, inner);
@@ -3886,8 +3932,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             erase_this_entries(state.proven_derived);
             erase_this_entries(state.proven_tags);
             erase_this_entries(state.proven_guard_names);
-            if (!expr_may_have_call(inner)) {
+            const bool may_call = expr_may_have_call(inner);
+            if (!may_call && state.deref_union_inval_epoch == pre_union_epoch) {
                 state.unions.insert(saved_unions.begin(), saved_unions.end());
+            }
+            if (!may_call && state.deref_guard_inval_epoch == pre_guard_epoch) {
                 state.proven_derived.insert(saved_derived.begin(), saved_derived.end());
                 state.proven_tags.insert(saved_tags.begin(), saved_tags.end());
                 state.proven_guard_names.insert(saved_guards.begin(), saved_guards.end());

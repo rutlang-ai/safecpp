@@ -6725,3 +6725,69 @@ void bad_sret_union_ld_6_args() {  // expected-warning {{stack frame size of 'ba
     SretUnionLd u = make_sret_uld_6(1, 2, 3, 4, 5, 6);
     (void)u;
 }
+
+// Round 55: SysV base-constructor VTT and indirect virtual-base destructor calls.
+struct SysVVttVirtual {};
+struct SysVVttBase : virtual SysVVttVirtual {
+    SysVVttBase(int, int, int, int, int);
+};
+extern char* stack_safety_escaped_sysv_vtt;
+struct SysVVttDerived : SysVVttBase {
+    SysVVttDerived() : SysVVttBase(1, 2, 3, 4, 5) {  // expected-warning {{stack frame size of 'SysVVttDerived' (16392 bytes) exceeds limit (16384 bytes)}}
+        char bytes[16384];
+        stack_safety_escaped_sysv_vtt = bytes;
+    }
+};
+
+struct SysVNoVttBase {
+    SysVNoVttBase(int, int, int, int, int);
+};
+extern char* stack_safety_escaped_sysv_no_vtt;
+struct SysVNoVttDerived : SysVNoVttBase {
+    SysVNoVttDerived() : SysVNoVttBase(1, 2, 3, 4, 5) {
+        char bytes[16384];
+        stack_safety_escaped_sysv_no_vtt = bytes;
+    }
+};
+
+struct SysVVttRoot {};
+struct SysVVttVirtualBase : virtual SysVVttRoot {
+    SysVVttVirtualBase(int, int, int, int, int);
+};
+extern char* stack_safety_escaped_sysv_virtual_vtt;
+struct SysVVttVirtualDerived : virtual SysVVttVirtualBase {
+    SysVVttVirtualDerived() : SysVVttVirtualBase(1, 2, 3, 4, 5) {  // expected-warning {{stack frame size of 'SysVVttVirtualDerived' (16392 bytes) exceeds limit (16384 bytes)}}
+        char bytes[16384];
+        stack_safety_escaped_sysv_virtual_vtt = bytes;
+    }
+};
+
+struct SysVIndirectDtorVirtual {
+    __attribute__((ms_abi)) ~SysVIndirectDtorVirtual();
+};
+struct SysVIndirectDtorBase : virtual SysVIndirectDtorVirtual {
+    ~SysVIndirectDtorBase();
+};
+extern char* stack_safety_escaped_indirect_vbase_dtor;
+struct SysVIndirectDtorDerived : SysVIndirectDtorBase {
+    ~SysVIndirectDtorDerived();
+};
+SysVIndirectDtorDerived::~SysVIndirectDtorDerived() {  // expected-warning {{stack frame size of '~SysVIndirectDtorDerived' (16400 bytes) exceeds limit (16384 bytes)}}
+    char bytes[16368];
+    stack_safety_escaped_indirect_vbase_dtor = bytes;
+}
+
+struct SysVIndirectDtorBoundaryVirtual {
+    __attribute__((ms_abi)) ~SysVIndirectDtorBoundaryVirtual();
+};
+struct SysVIndirectDtorBoundaryBase : virtual SysVIndirectDtorBoundaryVirtual {
+    ~SysVIndirectDtorBoundaryBase();
+};
+extern char* stack_safety_escaped_indirect_vbase_dtor_boundary;
+struct SysVIndirectDtorBoundaryDerived : SysVIndirectDtorBoundaryBase {
+    ~SysVIndirectDtorBoundaryDerived();
+};
+SysVIndirectDtorBoundaryDerived::~SysVIndirectDtorBoundaryDerived() {
+    char bytes[16352];
+    stack_safety_escaped_indirect_vbase_dtor_boundary = bytes;
+}

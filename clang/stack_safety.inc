@@ -5670,6 +5670,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             const CXXRecordDecl* rec = dtor->getParent();
             if (!rec || !rec->isCompleteDefinition() || rec->isUnion()) return;
             for (const auto& base : rec->bases()) {
+                if (!base.isVirtual()) {
+                    record_win64_destructor(base.getType(), dtor->getLocation());
+                }
+            }
+            for (const auto& base : rec->vbases()) {
                 record_win64_destructor(base.getType(), dtor->getLocation());
             }
             for (const FieldDecl* field : rec->fields()) {
@@ -6089,11 +6094,19 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             CallArgRegs regs;
             regs.gpr_used = 1;  // Implicit `this` pointer.
+            // Itanium base-subobject constructors for classes with virtual
+            // bases receive a hidden VTT pointer after `this`.
+            const CXXConstructionKind construction_kind = ce->getConstructionKind();
+            const bool has_vtt = ctx.getTargetInfo().getCXXABI().isItaniumFamily() &&
+                (construction_kind == CXXConstructionKind::NonVirtualBase ||
+                 construction_kind == CXXConstructionKind::VirtualBase) &&
+                ctor->getParent()->getNumVBases() != 0;
+            if (has_vtt) ++regs.gpr_used;
             uint64_t call_bytes = 0;
             if (is_unsupported_abi) {
                 regs.gpr_used = CallArgRegs::kMaxGprArgs;
                 regs.fp_used = CallArgRegs::kMaxFpArgs;
-                record_conservative_hidden_args(ce, 1, call_bytes);
+                record_conservative_hidden_args(ce, 1 + static_cast<unsigned>(has_vtt), call_bytes);
             }
             for (unsigned i = 0; i < ce->getNumArgs(); ++i) {
                 const Expr* arg = ce->getArg(i);

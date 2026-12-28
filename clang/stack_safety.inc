@@ -4583,6 +4583,181 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             unsigned fp_used = 0;
         };
 
+        enum class AbiClass : unsigned char {
+            NoClass = 0,
+            Sse = 1,
+            Integer = 2,
+            Memory = 3,
+        };
+
+        static AbiClass merge_abi_class(AbiClass a, AbiClass b) {
+            if (a == b) return a;
+            if (a == AbiClass::NoClass) return b;
+            if (b == AbiClass::NoClass) return a;
+            if (a == AbiClass::Memory || b == AbiClass::Memory) return AbiClass::Memory;
+            if (a == AbiClass::Integer || b == AbiClass::Integer) return AbiClass::Integer;
+            return AbiClass::Sse;
+        }
+
+        void classify_eightbytes(QualType ty,
+                                 uint64_t bit_offset,
+                                 AbiClass (&classes)[2],
+                                 unsigned depth = 0) {
+            if (depth > 16 || ty.isNull() || ty->isDependentType() || ty->isIncompleteType()) {
+                classes[0] = classes[1] = AbiClass::Memory;
+                return;
+            }
+            ty = ty.getCanonicalType().getUnqualifiedType();
+            if (ty->isArrayType()) {
+                const auto* cat = ctx.getAsConstantArrayType(ty);
+                if (!cat) {
+                    classes[0] = classes[1] = AbiClass::Memory;
+                    return;
+                }
+                const auto elem_sz = ctx.getTypeSizeInCharsIfKnown(cat->getElementType());
+                if (!elem_sz) {
+                    classes[0] = classes[1] = AbiClass::Memory;
+                    return;
+                }
+                const uint64_t elem_bits = static_cast<uint64_t>(elem_sz->getQuantity()) * 8;
+                const uint64_t count = cat->getLimitedSize();
+                if (count > 16 && elem_bits > 0) {
+                    classes[0] = classes[1] = AbiClass::Memory;
+                    return;
+                }
+                for (uint64_t i = 0; i < count; ++i) {
+                    if (elem_bits > 0 && (i >= 128 || elem_bits * i >= 128 - bit_offset)) {
+                        classes[0] = classes[1] = AbiClass::Memory;
+                        return;
+                    }
+                    classify_eightbytes(cat->getElementType(), bit_offset + elem_bits * i, classes,
+                                        depth + 1);
+                    if (classes[0] == AbiClass::Memory || classes[1] == AbiClass::Memory) return;
+                }
+                return;
+            }
+            if (const RecordDecl* rd = ty->getAsRecordDecl()) {
+                if (!rd->isCompleteDefinition() || !rd->canPassInRegisters() ||
+                    rd->hasAttr<PackedAttr>()) {
+                    classes[0] = classes[1] = AbiClass::Memory;
+                    return;
+                }
+                const ASTRecordLayout& layout = ctx.getASTRecordLayout(rd);
+                if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+                    if (cxx->isDynamicClass() || cxx->getNumVBases() > 0) {
+                        classes[0] = classes[1] = AbiClass::Memory;
+                        return;
+                    }
+                    for (const CXXBaseSpecifier& base : cxx->bases()) {
+                        const CXXRecordDecl* base_rd = base.getType()->getAsCXXRecordDecl();
+                        if (!base_rd || !base_rd->isCompleteDefinition()) {
+                            classes[0] = classes[1] = AbiClass::Memory;
+                            return;
+                        }
+                        const CharUnits base_off = layout.getBaseClassOffset(base_rd);
+                        if (base_off.isNegative()) {
+                            classes[0] = classes[1] = AbiClass::Memory;
+                            return;
+                        }
+                        const uint64_t base_bits =
+                            static_cast<uint64_t>(base_off.getQuantity()) * 8;
+                        if (base_bits > 128 || bit_offset > 128 - base_bits) {
+                            classes[0] = classes[1] = AbiClass::Memory;
+                            return;
+                        }
+                        classify_eightbytes(base.getType(), bit_offset + base_bits, classes,
+                                            depth + 1);
+                        if (classes[0] == AbiClass::Memory || classes[1] == AbiClass::Memory) {
+                            return;
+                        }
+                    }
+                }
+                unsigned fidx = 0;
+                for (const FieldDecl* field : rd->fields()) {
+                    const uint64_t field_off = layout.getFieldOffset(fidx++);
+                    if (field->isUnnamedBitField()) continue;
+                    if (field->hasAttr<PackedAttr>() || field->getType().isNull() ||
+                        field->getType()->isIncompleteType()) {
+                        classes[0] = classes[1] = AbiClass::Memory;
+                        return;
+                    }
+                    if (field_off > 128 || bit_offset > 128 - field_off) {
+                        classes[0] = classes[1] = AbiClass::Memory;
+                        return;
+                    }
+                    const uint64_t field_bit_off = bit_offset + field_off;
+                    if (field->isBitField()) {
+                        const uint64_t width = field->getBitWidthValue();
+                        if (width == 0) continue;
+                        const QualType fty = field->getType().getCanonicalType();
+                        if (!fty->isIntegralType(ctx) && !fty->isEnumeralType()) {
+                            classes[0] = classes[1] = AbiClass::Memory;
+                            return;
+                        }
+                        if (width > 128 || field_bit_off > 128 - width) {
+                            classes[0] = classes[1] = AbiClass::Memory;
+                            return;
+                        }
+                        const uint64_t start_eb = field_bit_off / 64;
+                        const uint64_t end_eb = (field_bit_off + width - 1) / 64;
+                        if (start_eb >= 2 || end_eb >= 2 || start_eb != end_eb) {
+                            classes[0] = classes[1] = AbiClass::Memory;
+                            return;
+                        }
+                        classes[start_eb] = merge_abi_class(classes[start_eb], AbiClass::Integer);
+                    } else {
+                        const uint64_t falign = ctx.getTypeAlign(field->getType());
+                        if (falign > 0 && field_bit_off % falign != 0) {
+                            classes[0] = classes[1] = AbiClass::Memory;
+                            return;
+                        }
+                        classify_eightbytes(field->getType(), field_bit_off, classes, depth + 1);
+                    }
+                    if (classes[0] == AbiClass::Memory || classes[1] == AbiClass::Memory) return;
+                }
+                return;
+            }
+            const auto sz_opt = ctx.getTypeSizeInCharsIfKnown(ty);
+            if (!sz_opt) {
+                classes[0] = classes[1] = AbiClass::Memory;
+                return;
+            }
+            const uint64_t size_bits = static_cast<uint64_t>(sz_opt->getQuantity()) * 8;
+            if (size_bits == 0) return;
+            if (bit_offset % 8 != 0 || bit_offset >= 128 || size_bits > 128 - bit_offset) {
+                classes[0] = classes[1] = AbiClass::Memory;
+                return;
+            }
+            const uint64_t align_bytes =
+                static_cast<uint64_t>(ctx.getTypeAlignInChars(ty).getQuantity());
+            if (align_bytes > 0 && (bit_offset / 8) % align_bytes != 0) {
+                classes[0] = classes[1] = AbiClass::Memory;
+                return;
+            }
+            AbiClass cls = AbiClass::Memory;
+            if (ty->isPointerType() || ty->isNullPtrType() || ty->isEnumeralType() ||
+                ty->isIntegralType(ctx)) {
+                cls = AbiClass::Integer;
+            } else if (const auto* bt = ty->getAs<BuiltinType>();
+                       bt && (bt->getKind() == BuiltinType::Float ||
+                              bt->getKind() == BuiltinType::Double)) {
+                cls = AbiClass::Sse;
+            }
+            if (cls == AbiClass::Memory) {
+                classes[0] = classes[1] = AbiClass::Memory;
+                return;
+            }
+            const uint64_t start_eb = bit_offset / 64;
+            const uint64_t end_eb = (bit_offset + size_bits - 1) / 64;
+            if (start_eb >= 2 || end_eb >= 2) {
+                classes[0] = classes[1] = AbiClass::Memory;
+                return;
+            }
+            for (uint64_t eb = start_eb; eb <= end_eb; ++eb) {
+                classes[eb] = merge_abi_class(classes[eb], cls);
+            }
+        }
+
         void record_outgoing_arg(const Expr* arg,
                                  QualType param_ty,
                                  CallArgRegs& regs,
@@ -4619,8 +4794,41 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
                 total_arg_bytes = saturating_add_u64(bytes, ptr_stack_bytes);
             } else if (bytes <= kBaseStackAlign) {
-                if (!obj_ty->isRecordType() && !obj_ty->isArrayType() &&
-                    obj_ty->isRealFloatingType()) {
+                const int64_t raw_align = ctx.getTypeAlignInChars(obj_ty).getQuantity();
+                const uint64_t slot_align =
+                    raw_align > 0 ? std::max<uint64_t>(CallArgRegs::kStackSlotBytes,
+                                                       static_cast<uint64_t>(raw_align))
+                                  : CallArgRegs::kStackSlotBytes;
+                const uint64_t stack_bytes = std::max<uint64_t>(
+                    CallArgRegs::kStackSlotBytes, align_up_saturating(bytes, slot_align));
+                if (obj_ty->isRecordType()) {
+                    AbiClass classes[2] = {AbiClass::NoClass, AbiClass::NoClass};
+                    if (obj_ty.isTriviallyCopyableType(ctx)) {
+                        classify_eightbytes(obj_ty, 0, classes, 0);
+                    } else {
+                        classes[0] = classes[1] = AbiClass::Memory;
+                    }
+                    if (classes[0] != AbiClass::Memory && classes[1] != AbiClass::Memory) {
+                        unsigned need_gpr = 0;
+                        unsigned need_sse = 0;
+                        for (AbiClass cls : classes) {
+                            if (cls == AbiClass::Integer) ++need_gpr;
+                            else if (cls == AbiClass::Sse) ++need_sse;
+                        }
+                        if (need_gpr == 0 && need_sse == 0) {
+                            // Empty C++ class (NO_CLASS in both eightbytes) takes no
+                            // registers or stack slot on SysV x86-64.
+                            return;
+                        }
+                        if (regs.gpr_used + need_gpr <= CallArgRegs::kMaxGprArgs &&
+                            regs.fp_used + need_sse <= CallArgRegs::kMaxFpArgs) {
+                            regs.gpr_used += need_gpr;
+                            regs.fp_used += need_sse;
+                            return;
+                        }
+                    }
+                    total_arg_bytes = stack_bytes;
+                } else if (!obj_ty->isArrayType() && obj_ty->isRealFloatingType()) {
                     if (bytes <= CallArgRegs::kStackSlotBytes) {
                         if (regs.fp_used < CallArgRegs::kMaxFpArgs) {
                             ++regs.fp_used;
@@ -4638,9 +4846,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         regs.gpr_used += regs_needed;
                         return;
                     }
-                    total_arg_bytes = std::max<uint64_t>(
-                        CallArgRegs::kStackSlotBytes,
-                        align_up_saturating(bytes, CallArgRegs::kStackSlotBytes));
+                    total_arg_bytes = stack_bytes;
                 }
             } else {
                 // On System V / Itanium ABIs, a large record that canPassInRegisters()

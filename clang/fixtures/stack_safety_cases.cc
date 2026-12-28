@@ -5319,3 +5319,62 @@ void ok_placement_new_nothrow_ctor_operator_delete() {
     }
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// Round 52 regression: SysV x86-64 eightbyte ABI classification for small records
+// ---------------------------------------------------------------------------
+struct SseDoubleRec {
+    double x;
+};
+struct MixedIntDoubleRec {
+    int a;
+    double b;
+};
+struct MergedIntFloatRec {
+    int a;
+    float b;
+};
+struct LongDoubleRec {
+    long double x;
+};
+void retain_sse_bytes(char*);
+void sink_eight_doubles_six_d(double, double, double, double, double, double, double, double,
+                              SseDoubleRec, SseDoubleRec, SseDoubleRec, SseDoubleRec,
+                              SseDoubleRec, SseDoubleRec);
+void sink_eight_doubles_mixed(double, double, double, double, double, double, double, double,
+                              MixedIntDoubleRec);
+void sink_eight_doubles_merged(double, double, double, double, double, double, double, double,
+                               MergedIntFloatRec);
+void sink_small_sse_rec(SseDoubleRec);
+void sink_long_double_rec(LongDoubleRec);
+
+void bad_sse_record_spill_after_eight_doubles() {  // expected-warning {{stack frame size of 'bad_sse_record_spill_after_eight_doubles' (16416 bytes) exceeds limit (16384 bytes)}}
+    char bytes[16360];
+    retain_sse_bytes(bytes);
+    sink_eight_doubles_six_d(0, 0, 0, 0, 0, 0, 0, 0, SseDoubleRec{1}, SseDoubleRec{2},
+                             SseDoubleRec{3}, SseDoubleRec{4}, SseDoubleRec{5}, SseDoubleRec{6});
+}
+
+void bad_mixed_int_double_spill_after_eight_doubles() {  // expected-warning {{stack frame size of 'bad_mixed_int_double_spill_after_eight_doubles' (16400 bytes) exceeds limit (16384 bytes)}}
+    char bytes[16376];
+    retain_sse_bytes(bytes);
+    sink_eight_doubles_mixed(0, 0, 0, 0, 0, 0, 0, 0, MixedIntDoubleRec{1, 2.0});
+}
+
+void ok_merged_int_float_fits_in_gpr_after_eight_doubles() {
+    char bytes[16376];
+    retain_sse_bytes(bytes);
+    sink_eight_doubles_merged(0, 0, 0, 0, 0, 0, 0, 0, MergedIntFloatRec{1, 2.0f});
+}
+
+void ok_small_sse_rec_fits_in_xmm() {
+    char bytes[16376];
+    retain_sse_bytes(bytes);
+    sink_small_sse_rec(SseDoubleRec{1.0});
+}
+
+void bad_long_double_rec_classified_memory() {  // expected-warning {{stack frame size of 'bad_long_double_rec_classified_memory' (16400 bytes) exceeds limit (16384 bytes)}}
+    char bytes[16376];
+    retain_sse_bytes(bytes);
+    sink_long_double_rec(LongDoubleRec{1.0L});
+}

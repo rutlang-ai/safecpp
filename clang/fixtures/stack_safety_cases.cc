@@ -5495,6 +5495,20 @@ void ok_virtual_delete_nonrec_derived_operator_delete() {
     delete p;
 }
 
+void ok_global_virtual_delete_skips_derived_operator_delete_rec();
+struct GlobalVirtDelBase {
+    virtual ~GlobalVirtDelBase() {}
+};
+struct GlobalVirtDelDerived : GlobalVirtDelBase {
+    static void operator delete(void*) noexcept {
+        ok_global_virtual_delete_skips_derived_operator_delete_rec();
+    }
+};
+void ok_global_virtual_delete_skips_derived_operator_delete_rec() {
+    GlobalVirtDelBase* p = new GlobalVirtDelDerived;
+    ::delete p;
+}
+
 // ---------------------------------------------------------------------------
 // Round 54 regression: partial aggregate initialization subobject cleanup
 // ---------------------------------------------------------------------------

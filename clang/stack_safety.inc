@@ -4664,7 +4664,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
         template <typename EmitFn>
         void for_each_virtual_delete_operator(const CXXDeleteExpr* del, EmitFn&& emit) {
-            if (!del || del->isArrayForm()) return;
+            if (!del || del->isArrayForm() || del->isGlobalDelete()) return;
             QualType ty = del->getDestroyedType();
             if (ty.isNull()) return;
             ty = ty.getCanonicalType().getUnqualifiedType();

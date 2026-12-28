@@ -6809,6 +6809,12 @@ struct WithNuaEmpty {
 struct WithConstM {
     const M first;
 };
+struct WithVolM {
+    volatile M first;
+};
+struct OuterConstMid {
+    const Mid mid;
+};
 
 M* ok_first_member(W* p) {
     return static_cast<M*>(static_cast<void*>(p));
@@ -6886,5 +6892,36 @@ M* bad_after_nua_empty(WithNuaEmpty* p) {
 
 Empty* bad_empty_base_with_member(WithEmptyBase* p) {
     return static_cast<Empty*>(static_cast<void*>(p));  // expected-warning {{[type] type confusion: cast from 'WithEmptyBase*' to 'Empty*' through void*}}
+}
+
+// Sol Round 53 fixup: preserve const/volatile qualifiers on outer pointer and first members.
+const M* ok_const_field_from_mut_wrapper(WithConstM* p) {
+    return static_cast<const M*>(static_cast<void*>(p));
+}
+
+volatile M* ok_volatile_field_from_mut_wrapper(WithVolM* p) {
+    return static_cast<volatile M*>(static_cast<void*>(p));
+}
+
+const volatile M* ok_cv_field_from_mut_wrapper(WithVolM* p) {
+    return static_cast<const volatile M*>(static_cast<void*>(p));
+}
+
+M* bad_const_strip_via_first_member(WithConstM* p) {
+    (void)std::bit_cast<M*>(std::bit_cast<void*>(p));  // expected-warning {{[type] type confusion: cast from 'WithConstM*' to 'M*' through void*}}
+    return static_cast<M*>(static_cast<void*>(p));  // expected-warning {{[type] type confusion: cast from 'WithConstM*' to 'M*' through void*}}
+}
+
+M* bad_volatile_strip_via_first_member(WithVolM* p) {
+    return static_cast<M*>(static_cast<void*>(p));  // expected-warning {{[type] type confusion: cast from 'WithVolM*' to 'M*' through void*}}
+}
+
+M* bad_const_strip_transitive(OuterConstMid* p) {
+    return static_cast<M*>(static_cast<void*>(p));  // expected-warning {{[type] type confusion: cast from 'OuterConstMid*' to 'M*' through void*}}
+}
+
+M* bad_const_strip_outer_via_cstyle_void(const W* p) {
+    (void)std::bit_cast<M*>(std::bit_cast<void*>(p));  // expected-warning {{[type] type confusion: cast from 'W*' to 'M*' through void*}}
+    return (M*)(void*)p;  // expected-warning {{[type] type confusion: cast from 'W*' to 'M*' through void*}}
 }
 }  // namespace pic_void_rt

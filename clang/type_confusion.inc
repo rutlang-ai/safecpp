@@ -2616,8 +2616,16 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
     // member, or base subobject at offset 0 when `outer` has no non-static data
     // members). Never descends into unions and never allows `inner* -> outer*`.
     bool is_pointer_interconvertible_initial_subobject(const RecordDecl* outer,
-                                                       const RecordDecl* target) const {
+                                                       const RecordDecl* target,
+                                                       QualType outer_pt,
+                                                       QualType target_pt) const {
         if (!outer || !target) return false;
+        const bool dst_is_const = target_pt.isConstQualified();
+        const bool dst_is_volatile = target_pt.isVolatileQualified();
+        if ((outer_pt.isConstQualified() && !dst_is_const) ||
+            (outer_pt.isVolatileQualified() && !dst_is_volatile)) {
+            return false;
+        }
         const TagDecl* target_canon = target->getCanonicalDecl();
         llvm::DenseSet<const CXXRecordDecl*> visited;
         const auto dfs = [&](auto&& self_fn, const RecordDecl* cur, unsigned depth) -> bool {
@@ -2632,7 +2640,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 const FieldDecl* first = *cxx->field_begin();
                 const ASTRecordLayout& layout = context.getASTRecordLayout(cxx);
                 if (layout.getFieldCount() == 0 || layout.getFieldOffset(0) != 0) return false;
-                const RecordDecl* member_rd = first->getType()->getAsRecordDecl();
+                const QualType first_ty = first->getType().getCanonicalType();
+                if ((first_ty.isConstQualified() && !dst_is_const) ||
+                    (first_ty.isVolatileQualified() && !dst_is_volatile)) {
+                    return false;
+                }
+                const RecordDecl* member_rd = first_ty->getAsRecordDecl();
                 if (!member_rd) return false;
                 if (member_rd->getCanonicalDecl() == target_canon) return true;
                 return self_fn(self_fn, member_rd, depth + 1);
@@ -2691,7 +2704,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                            QualType dst_canon,
                                            const ExplicitCastExpr* outer_cast,
                                            const RecordDecl*& from_out,
-                                           const RecordDecl*& to_out) {
+                                           const RecordDecl*& to_out,
+                                           QualType& from_pt_out) {
         if (outer_cast &&
             (isa<CXXDynamicCastExpr>(outer_cast) || isa<CXXConstCastExpr>(outer_cast))) {
             return false;
@@ -2730,12 +2744,14 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         if (!origin) return false;
         const QualType src_q = origin->getType().getCanonicalType();
         if (!src_q->isPointerType()) return false;
-        const QualType src_pt = src_q->getPointeeType().getCanonicalType().getUnqualifiedType();
+        const QualType src_pt_qual = src_q->getPointeeType().getCanonicalType();
+        const QualType src_pt = src_pt_qual.getUnqualifiedType();
         if (is_raw_byte_or_void(src_pt)) return false;
         const auto* from_rd = src_pt->getAsRecordDecl();
         if (!from_rd || from_rd->getCanonicalDecl() == to_rd->getCanonicalDecl()) return false;
         from_out = from_rd;
         to_out = to_rd;
+        from_pt_out = src_pt_qual;
         return true;
     }
 
@@ -2754,8 +2770,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         // reinterpret_cast, and std::bit_cast) without flagging opaque void* params.
         const RecordDecl* rt_from = nullptr;
         const RecordDecl* rt_to = nullptr;
-        if (is_explicit_void_roundtrip(src_expr, dst_canon, explicit_cast, rt_from, rt_to)) {
-            if (!is_pointer_interconvertible_initial_subobject(rt_from, rt_to)) {
+        QualType rt_from_pt;
+        if (is_explicit_void_roundtrip(src_expr, dst_canon, explicit_cast, rt_from, rt_to,
+                                       rt_from_pt)) {
+            const QualType dst_pt_qual = dst_canon->getPointeeType().getCanonicalType();
+            if (!is_pointer_interconvertible_initial_subobject(rt_from, rt_to, rt_from_pt,
+                                                               dst_pt_qual)) {
                 report(range,
                        "type confusion: cast from '" + rt_from->getNameAsString() + "*' to '" +
                            rt_to->getNameAsString() + "*' through void*");

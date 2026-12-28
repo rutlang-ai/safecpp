@@ -6357,4 +6357,65 @@ void good_rule_c_union_full_overwrite(u8 secret SAFECPP_SENSITIVE) {
     if (s.u.b.value) use_public(2);
 }
 
+struct PtrBoxA {
+    const u8* p;
+};
+
+struct PtrBoxB {
+    const u8* p;
+};
+
+union WrapU {
+    PtrBoxA a;
+    PtrBoxB b;
+};
+
+struct NestedWrapU {
+    WrapU u;
+    const u8* pub_ptr;
+};
+
+u8 bad_rule_c_union_copy_ptr_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    PtrOverlapU u{};
+    u.p = table + secret;
+
+    PtrOverlapU u2{};
+    u2 = u;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    u8 r = *u2.q;
+
+    PtrOverlapU u3 = u;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    r += *u3.q;
+
+    NestedPtrOverlapStruct s{};
+    s.u = u;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    r += *s.u.q;
+    r += *s.pub_ptr;
+
+    PtrBoxA inner_with_tainted_ptr{table + secret};
+    NestedWrapU nw{};
+    nw.u.a = inner_with_tainted_ptr;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    r += *nw.u.b.p;
+    r += *nw.pub_ptr;
+
+    WrapU wu{};
+    wu.a.p = table + secret;
+    PtrBoxA copied_out = wu.a;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    r += *copied_out.p;
+    return r;
+}
+
+u8 bad_rule_c_union_binding_lambda_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    WrapU u{};
+    u.a.p = table + secret;
+    auto& [p] = u.a;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    auto fn = [&]() -> u8 { return *p; };
+    return fn();
+}
+
 }  // namespace crypto_cases

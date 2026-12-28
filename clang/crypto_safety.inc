@@ -4450,12 +4450,43 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
     void copy_tainted_offset_subtree(const FieldPath& src, const FieldPath& dst,
                                      const CryptoState& src_state, CryptoState& dst_state) const {
-        for (auto it = src_state.tainted_offset_fields.lower_bound({src.first, {}});
-             it != src_state.tainted_offset_fields.end() && it->first == src.first; ++it) {
-            if (!CryptoState::is_prefix(src.second, it->second)) continue;
+        auto insert_tainted_offset = [&](const FieldPath& fp) {
+            const FieldPath norm = truncate_at_union_boundary(fp);
+            if (!norm.first && norm.second.empty()) {
+                if (fp.first == nullptr && !fp.second.empty())
+                    dst_state.tainted_offset_fields.insert(norm);
+                return;
+            }
+            if (norm.second.empty())
+                dst_state.tainted_offset_vars.insert(norm.first);
+            else
+                dst_state.tainted_offset_fields.insert(norm);
+        };
+        auto insert_whole_dst_tainted = [&]() {
+            const FieldPath dst_norm = truncate_at_union_boundary(dst);
+            insert_tainted_offset(dst);
+            // If copying out of a tainted union/ancestor into a non-union record
+            // variable, also record `{dst, {}}` in `tainted_offset_fields` so
+            // member reads like `*x.p` match via prefix lookup.
+            if (dst_norm.first && dst_norm.second.empty() && !src.second.empty())
+                dst_state.tainted_offset_fields.insert(dst_norm);
+        };
+        const FieldPath src_norm = truncate_at_union_boundary(src);
+        if (src_norm.first && src_norm.second.empty() &&
+            src_state.tainted_offset_vars.count(src_norm.first) != 0) {
+            insert_whole_dst_tainted();
+        }
+        for (auto it = src_state.tainted_offset_fields.lower_bound({src_norm.first, {}});
+             it != src_state.tainted_offset_fields.end() && it->first == src_norm.first; ++it) {
+            if (CryptoState::is_prefix(it->second, src_norm.second)) {
+                insert_whole_dst_tainted();
+                continue;
+            }
+            if (!CryptoState::is_prefix(src_norm.second, it->second)) continue;
             std::vector<const FieldDecl*> mapped = dst.second;
-            mapped.insert(mapped.end(), it->second.begin() + src.second.size(), it->second.end());
-            dst_state.tainted_offset_fields.emplace(dst.first, std::move(mapped));
+            mapped.insert(mapped.end(), it->second.begin() + src_norm.second.size(),
+                          it->second.end());
+            insert_tainted_offset({dst.first, std::move(mapped)});
         }
     }
 
@@ -4636,6 +4667,19 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             const auto* def = rec ? rec->getDefinition() : nullptr;
             if (!def) return;
             const auto inits = paren->getInitExprs();
+            if (def->isUnion()) {
+                if (!inits.empty()) {
+                    const FieldDecl* uf = nullptr;
+                    for (const auto* field : def->fields()) {
+                        if (!field->isUnnamedBitField()) {
+                            uf = field;
+                            break;
+                        }
+                    }
+                    apply_field_init(uf, inits[0]);
+                }
+                return;
+            }
             unsigned idx = 0;
             for (unsigned b = 0; b < def->getNumBases() && idx < inits.size(); ++b) {
                 apply_record_tainted_offset_fields(inits[idx++], dst, src_state, dst_state,
@@ -6852,11 +6896,12 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         auto copy_var_field_prefix = [&](CryptoState& dst, const CryptoState& src,
                                          const FieldPath& fp, bool check_ptr_mismatch) {
             if (!fp.first) return;
+            const FieldPath norm = truncate_at_union_boundary(fp);
             if (src.vars.count(fp.first) != 0) dst.vars.insert(fp.first);
-            for (auto it = src.fields.lower_bound({fp.first, {}});
-                 it != src.fields.end() && it->first == fp.first; ++it) {
-                if (CryptoState::is_prefix(fp.second, it->second) ||
-                    CryptoState::is_prefix(it->second, fp.second))
+            for (auto it = src.fields.lower_bound({norm.first, {}});
+                 it != src.fields.end() && it->first == norm.first; ++it) {
+                if (CryptoState::is_prefix(norm.second, it->second) ||
+                    CryptoState::is_prefix(it->second, norm.second))
                     dst.fields.insert(*it);
             }
             if (check_ptr_mismatch) {
@@ -6912,12 +6957,12 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 if (CryptoState::is_prefix(fp.second, it->second))
                     dst.ref_field_unknown.insert(*it);
             }
-            if (fp.second.empty() && src.tainted_offset_vars.count(fp.first) != 0)
-                dst.tainted_offset_vars.insert(fp.first);
-            for (auto it = src.tainted_offset_fields.lower_bound({fp.first, {}});
-                 it != src.tainted_offset_fields.end() && it->first == fp.first; ++it) {
-                if (CryptoState::is_prefix(fp.second, it->second) ||
-                    CryptoState::is_prefix(it->second, fp.second))
+            if (norm.second.empty() && src.tainted_offset_vars.count(norm.first) != 0)
+                dst.tainted_offset_vars.insert(norm.first);
+            for (auto it = src.tainted_offset_fields.lower_bound({norm.first, {}});
+                 it != src.tainted_offset_fields.end() && it->first == norm.first; ++it) {
+                if (CryptoState::is_prefix(norm.second, it->second) ||
+                    CryptoState::is_prefix(it->second, norm.second))
                     dst.tainted_offset_fields.insert(*it);
             }
         };

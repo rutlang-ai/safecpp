@@ -38,6 +38,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
     ASTContext& context;
     std::string checkout;
     std::set<std::pair<unsigned, std::string>> reported;
+    llvm::DenseSet<const FunctionDecl*> analyzed_fns;
     const CXXMethodDecl* current_method = nullptr;
 
     struct PathKey {
@@ -582,6 +583,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 cur = me->getBase();
                 continue;
             }
+            if (const auto* uo = dyn_cast<UnaryOperator>(cur); uo && uo->getOpcode() == UO_Deref) {
+                if (!isa<CXXThisExpr>(uo->getSubExpr()->IgnoreParenImpCasts())) {
+                    rev.push_back(nullptr);
+                }
+                cur = uo->getSubExpr();
+                continue;
+            }
             return false;
         }
         return false;
@@ -698,6 +706,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     rev.push_back({nullptr, true, false});
                 }
                 cur = me->getBase();
+                continue;
+            }
+            if (const auto* uo = dyn_cast<UnaryOperator>(cur); uo && uo->getOpcode() == UO_Deref) {
+                if (!isa<CXXThisExpr>(uo->getSubExpr()->IgnoreParenImpCasts())) {
+                    rev.push_back({nullptr, true, false});
+                }
+                cur = uo->getSubExpr();
                 continue;
             }
             if (const auto* dre = dyn_cast<DeclRefExpr>(cur)) {
@@ -2928,6 +2943,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         if (fn->isDefaulted() || fn->isDeleted()) return;
         if (!in_scope(fn->getLocation())) return;
         if (is_tcb_decl(fn)) return;
+        if (!analyzed_fns.insert(fn->getCanonicalDecl()).second) return;
 
         llvm::SaveAndRestore<const CXXMethodDecl*> method_scope(
             current_method, dyn_cast<CXXMethodDecl>(fn));
@@ -3257,6 +3273,26 @@ public:
 
     bool VisitFunctionDecl(FunctionDecl* fn) {
         if (fn->isThisDeclarationADefinition()) analyze_function(fn);
+        return true;
+    }
+
+    bool VisitLambdaExpr(LambdaExpr* le) {
+        if (!le) return true;
+        CXXMethodDecl* call_op = le->getCallOperator();
+        if (call_op) analyze_function(call_op);
+        if (const CXXRecordDecl* lambda_cls = le->getLambdaClass(); lambda_cls && call_op) {
+            const DeclarationName call_name = call_op->getDeclName();
+            for (const Decl* d : lambda_cls->decls()) {
+                if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(d);
+                    ftd && ftd->getDeclName() == call_name) {
+                    for (FunctionDecl* spec : ftd->specializations()) {
+                        if (spec && spec->isThisDeclarationADefinition()) {
+                            analyze_function(spec);
+                        }
+                    }
+                }
+            }
+        }
         return true;
     }
 };

@@ -2322,6 +2322,122 @@ float bad_outer_wrapping_user_default_ctor_field_default_init() {
     return o.s.u.b;  // expected-warning {{[type] unproven active union member 'b' on read}}
 }
 
+// Codex P2 regression 36: analyze lambda call operators as separate functions
+float bad_lambda_inactive_union_read() {
+    auto f = [] {
+        RawPair u{.a = 1};
+        return u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    };
+    return f();
+}
+
+int ok_lambda_active_union_read() {
+    auto f = [] {
+        RawPair u{.a = 1};
+        return u.a;
+    };
+    return f();
+}
+
+Derived* bad_lambda_unsafe_downcast(Base* b) {
+    auto f = [](Base* p) {
+        return static_cast<Derived*>(p);  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via static_cast without verified type-tag guard}}
+    };
+    return f(b);
+}
+
+Derived* ok_lambda_guarded_downcast(Base* b) {
+    auto f = [](Base* p) -> Derived* {
+        if (p->kind == NodeKind::Derived) return static_cast<Derived*>(p);
+        return nullptr;
+    };
+    return f(b);
+}
+
+float bad_nested_lambda_inactive_union_read() {
+    auto outer = [] {
+        auto inner = [] {
+            RawPair u{.a = 1};
+            return u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+        };
+        return inner();
+    };
+    return outer();
+}
+
+float bad_generic_lambda_inactive_union_read() {
+    auto f = [](auto x) {
+        RawPair u{.a = x};
+        return u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    };
+    return f(1);
+}
+
+float bad_lambda_captured_ref_union_read() {
+    RawPair u{.a = 1};
+    auto f = [&u] {
+        return u.b;  // expected-warning {{[type] read from uninitialized union member 'b'}}
+    };
+    return f();
+}
+
+// Codex P2 regression 37: normalize explicit dereferences `(*p).member` to match `p->member`
+int ok_explicit_deref_union_write_and_read(RawPair* p) {
+    (*p).a = 1;
+    return (*p).a;
+}
+
+float bad_explicit_deref_union_wrong_member(RawPair* p) {
+    (*p).a = 1;
+    return (*p).b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int ok_mix_deref_write_arrow_read(RawPair* p) {
+    (*p).a = 1;
+    return p->a;
+}
+
+int ok_mix_arrow_write_deref_read(RawPair* p) {
+    p->a = 1;
+    return (*p).a;
+}
+
+int bad_explicit_deref_alias_invalidation(RawPair* p, RawPair* q) {
+    (*p).a = 1;
+    (*q).b = 2.0f;
+    return (*p).a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_double_deref_union_read(RawPair** pp) {
+    (**pp).a = 1;
+    return (*pp)->a;
+}
+
+int ok_nested_explicit_deref_subobject(OuterSubUnion* p) {
+    (*p).s.u.a = 1;
+    return p->s.u.a;
+}
+
+union ThisDerefUnion {
+    int a;
+    float b;
+    int ok_deref_this_write_arrow_read() {
+        (*this).a = 1;
+        return this->a;
+    }
+};
+
+int bad_explicit_deref_whole_union_dtor(RawPair* p) {
+    (*p).a = 1;
+    (*p).~RawPair();
+    return p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_explicit_deref_placement_new(PNewPair* p) {
+    new (&(*p).a) PNewInt{1};
+    return p->a.v;
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

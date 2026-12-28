@@ -5027,3 +5027,26 @@ int bad_glvalue_comma_dtor_receiver() {
     ((void)0, u).~MutMethodUnion();
     return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
+
+// Codex P2 regression 83: sequence operands before assignment/call effects in namespace-scope initializers
+RawPair g_seq_u;
+RawPair g_seq_u2;
+int g_seq_consume_and_mutate(RawPair& u, int v);
+void g_seq_mutate_ptr(RawPair* u);
+
+float g_bad_ns_init_nested_assign_order =
+    (g_seq_u.a = (g_seq_u.b = 2.0f, 3),
+     g_seq_u.b + 0.0f);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+int g_ok_ns_init_read_rhs_before_assign =
+    (g_seq_u.b = 2.0f, g_seq_u.a = static_cast<int>(g_seq_u.b));
+int g_ok_ns_init_call_arg_before_invalidate =
+    (g_seq_u.a = 1, g_seq_consume_and_mutate(g_seq_u, g_seq_u.a));
+int g_ok_ns_init_escape_rhs_before_assign =
+    (g_seq_u.a = (g_seq_mutate_ptr(&g_seq_u), 1), g_seq_u.a);
+int g_ok_ns_init_union_assign_order =
+    (g_seq_u.b = 2.0f, g_seq_u2 = (g_seq_u.a = 1, g_seq_u), g_seq_u2.a);
+float g_bad_ns_init_union_assign_order =
+    (g_seq_u.b = 2.0f, g_seq_u2 = (g_seq_u.a = 1, g_seq_u),
+     g_seq_u2.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+int g_ok_ns_init_comma_glvalue_assign_read =
+    ((void)0, g_seq_u.a = 1);

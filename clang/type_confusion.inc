@@ -1137,6 +1137,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
     static const Expr* unwrap_move_forward_cast(const Expr* e) {
         e = strip_trivial(e);
         for (unsigned d = 0; e && d < 8; ++d) {
+            if (const auto* bo = dyn_cast<BinaryOperator>(e); bo && bo->getOpcode() == BO_Comma) {
+                e = strip_trivial(bo->getRHS());
+                continue;
+            }
             if (const auto* sc = dyn_cast<CXXStaticCastExpr>(e);
                 sc && sc->getTypeAsWritten()->isRValueReferenceType()) {
                 e = strip_trivial(sc->getSubExpr());
@@ -1401,6 +1405,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             }
             if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(copy_src)) {
                 copy_src = strip_trivial(fce->getSubExpr());
+                continue;
+            }
+            if (const auto* bo = dyn_cast<BinaryOperator>(copy_src);
+                bo && bo->getOpcode() == BO_Comma) {
+                copy_src = strip_trivial(bo->getRHS());
                 continue;
             }
             if (const auto* sc = dyn_cast<CXXStaticCastExpr>(copy_src);
@@ -2891,12 +2900,48 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
               pre(pre),
               root_stmt(root_stmt) {}
 
+        bool shouldTraversePostOrder() const { return cfg_stmts.empty(); }
+
+        void check_glvalue_read_leaf(Stmt* s) {
+            if (!diagnose || suppress_nested) return;
+            if (const auto* e = dyn_cast<Expr>(s)) {
+                auto it = pre.glvalue_read_leaves.find(e);
+                if (it != pre.glvalue_read_leaves.end() &&
+                    pre.non_read_union_exprs.count(e->IgnoreParens()) == 0 &&
+                    pre.dtor_targets.count(e->IgnoreParens()) == 0) {
+                    self.check_union_access(e, state, it->second, "read", e->getSourceRange());
+                }
+            }
+        }
+
         bool TraverseStmt(Stmt* s) {
             if (!s || pre.unevaluated.count(s) != 0) return true;
             if (skip_cfg_child(s)) return true;
             // In linear-AST mode (namespace-scope and static-local initializers),
-            // fork and join branch states instead of executing both arms sequentially.
+            // fork and join branch states instead of executing both arms sequentially,
+            // and sequence assignment operands (RHS before LHS, matching C++17)
+            // before applying the write effect.
             if (cfg_stmts.empty()) {
+                if (const auto* bo = dyn_cast<BinaryOperator>(s); bo && bo->isAssignmentOp()) {
+                    if (!TraverseStmt(bo->getRHS())) return false;
+                    if (!TraverseStmt(bo->getLHS())) return false;
+                    if (const auto* cao = dyn_cast<CompoundAssignOperator>(bo)) {
+                        VisitCompoundAssignOperator(const_cast<CompoundAssignOperator*>(cao));
+                    } else if (bo->getOpcode() == BO_Assign) {
+                        VisitBinaryOperator(const_cast<BinaryOperator*>(bo));
+                    }
+                    check_glvalue_read_leaf(s);
+                    return true;
+                }
+                if (auto* oce = dyn_cast<CXXOperatorCallExpr>(s);
+                    oce && oce->getOperator() == OO_Equal && oce->getNumArgs() == 2) {
+                    if (!TraverseStmt(oce->getCallee())) return false;
+                    if (!TraverseStmt(oce->getArg(1))) return false;
+                    if (!TraverseStmt(oce->getArg(0))) return false;
+                    VisitCallExpr(oce);
+                    check_glvalue_read_leaf(s);
+                    return true;
+                }
                 if (const auto* co = dyn_cast<ConditionalOperator>(s)) {
                     if (!TraverseStmt(co->getCond())) return false;
                     bool const_val = false;
@@ -2955,16 +3000,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
             }
             const bool ok = RecursiveASTVisitor<StmtFlow>::TraverseStmt(s);
-            if (diagnose && !suppress_nested) {
-                if (const auto* e = dyn_cast<Expr>(s)) {
-                    auto it = pre.glvalue_read_leaves.find(e);
-                    if (it != pre.glvalue_read_leaves.end() &&
-                        pre.non_read_union_exprs.count(e->IgnoreParens()) == 0 &&
-                        pre.dtor_targets.count(e->IgnoreParens()) == 0) {
-                        self.check_union_access(e, state, it->second, "read", e->getSourceRange());
-                    }
-                }
-            }
+            check_glvalue_read_leaf(s);
             return ok;
         }
 

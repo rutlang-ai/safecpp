@@ -2611,6 +2611,44 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         return base_offset_is_zero(derived, base);
     }
 
+    // [basic.compound]/4.3: one-way check that `outer*` is unconditionally
+    // pointer-interconvertible with a `target` subobject (first non-static data
+    // member, or base subobject at offset 0 when `outer` has no non-static data
+    // members). Never descends into unions and never allows `inner* -> outer*`.
+    bool is_pointer_interconvertible_initial_subobject(const RecordDecl* outer,
+                                                       const RecordDecl* target) const {
+        if (!outer || !target) return false;
+        const TagDecl* target_canon = target->getCanonicalDecl();
+        llvm::DenseSet<const CXXRecordDecl*> visited;
+        const auto dfs = [&](auto&& self_fn, const RecordDecl* cur, unsigned depth) -> bool {
+            if (!cur || depth > 16 || cur->isUnion()) return false;
+            const auto* cxx = dyn_cast<CXXRecordDecl>(cur);
+            if (!cxx || !cxx->hasDefinition() || cxx->isInvalidDecl() ||
+                cxx->isDependentContext() || !cxx->isStandardLayout()) {
+                return false;
+            }
+            if (!visited.insert(cxx->getCanonicalDecl()).second) return false;
+            if (!cxx->field_empty()) {
+                const FieldDecl* first = *cxx->field_begin();
+                const ASTRecordLayout& layout = context.getASTRecordLayout(cxx);
+                if (layout.getFieldCount() == 0 || layout.getFieldOffset(0) != 0) return false;
+                const RecordDecl* member_rd = first->getType()->getAsRecordDecl();
+                if (!member_rd) return false;
+                if (member_rd->getCanonicalDecl() == target_canon) return true;
+                return self_fn(self_fn, member_rd, depth + 1);
+            }
+            for (const CXXBaseSpecifier& bs : cxx->bases()) {
+                if (bs.isVirtual()) continue;
+                const auto* base_cxx = bs.getType()->getAsCXXRecordDecl();
+                if (!base_cxx || !is_pointer_interconvertible_base(base_cxx, cxx)) continue;
+                if (base_cxx->getCanonicalDecl() == target_canon) return true;
+                if (self_fn(self_fn, base_cxx, depth + 1)) return true;
+            }
+            return false;
+        };
+        return dfs(dfs, outer, 0);
+    }
+
     static bool expr_may_have_call(const Stmt* s) {
         if (!s) return false;
         if (isa<CallExpr>(s) || isa<CXXConstructExpr>(s) || isa<CXXNewExpr>(s) ||
@@ -2717,9 +2755,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         const RecordDecl* rt_from = nullptr;
         const RecordDecl* rt_to = nullptr;
         if (is_explicit_void_roundtrip(src_expr, dst_canon, explicit_cast, rt_from, rt_to)) {
-            report(range,
-                   "type confusion: cast from '" + rt_from->getNameAsString() + "*' to '" +
-                       rt_to->getNameAsString() + "*' through void*");
+            if (!is_pointer_interconvertible_initial_subobject(rt_from, rt_to)) {
+                report(range,
+                       "type confusion: cast from '" + rt_from->getNameAsString() + "*' to '" +
+                           rt_to->getNameAsString() + "*' through void*");
+            }
             return;
         }
 

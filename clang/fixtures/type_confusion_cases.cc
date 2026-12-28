@@ -6746,3 +6746,145 @@ int bad_builtin_bit_cast_nested_inactive() {
     Outer o{.w = {{.a = 1}}};
     return __builtin_bit_cast(int, o.w.inner.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
 }
+
+// Round 53 regression: exempt pointer-interconvertible standard-layout outer* -> void* -> inner*
+// round-trips while keeping reverse, union-member, non-first, and non-standard-layout rejections.
+namespace pic_void_rt {
+struct M {
+    int x;
+};
+struct Other {
+    int y;
+};
+struct W {
+    M first;
+    int tail;
+};
+struct Mid {
+    M inner;
+};
+struct Outer {
+    Mid mid;
+};
+struct Empty {};
+struct Base {
+    int x;
+};
+struct Derived : Base {};
+struct BaseWithM {
+    M first;
+};
+struct DerivedFromBaseWithM : BaseWithM {};
+struct WithEmptyBase : Empty {
+    M first;
+};
+union U {
+    M a;
+    Other b;
+};
+struct WithUnion {
+    U first;
+};
+struct WithPad {
+    int pad;
+    M second;
+};
+struct NonStdVirtual {
+    virtual ~NonStdVirtual() = default;
+    M first;
+};
+struct NonStdMixed {
+    M first;
+
+   private:
+    int secret;
+};
+struct WithArray {
+    M arr[2];
+};
+struct WithNuaEmpty {
+    [[no_unique_address]] Empty e;
+    M second;
+};
+struct WithConstM {
+    const M first;
+};
+
+M* ok_first_member(W* p) {
+    return static_cast<M*>(static_cast<void*>(p));
+}
+
+M* ok_first_member_spellings(W* p) {
+    (void)reinterpret_cast<M*>(static_cast<void*>(p));
+    (void)(M*)(void*)p;
+    return std::bit_cast<M*>(std::bit_cast<void*>(p));
+}
+
+const M* ok_first_member_const(const W* p) {
+    return static_cast<const M*>(static_cast<const void*>(p));
+}
+
+const M* ok_const_field_const_ptr(const WithConstM* p) {
+    return static_cast<const M*>(static_cast<const void*>(p));
+}
+
+M* ok_transitive_first_member(Outer* p) {
+    return static_cast<M*>(static_cast<void*>(p));
+}
+
+Base* ok_std_layout_base(Derived* p) {
+    return static_cast<Base*>(static_cast<void*>(p));
+}
+
+M* ok_base_with_first_member(DerivedFromBaseWithM* p) {
+    return static_cast<M*>(static_cast<void*>(p));
+}
+
+M* ok_first_member_after_empty_base(WithEmptyBase* p) {
+    return static_cast<M*>(static_cast<void*>(p));
+}
+
+U* ok_first_member_is_union(WithUnion* p) {
+    return static_cast<U*>(static_cast<void*>(p));
+}
+
+W* bad_reverse_first_member(M* p) {
+    return static_cast<W*>(static_cast<void*>(p));  // expected-warning {{[type] type confusion: cast from 'M*' to 'W*' through void*}}
+}
+
+Derived* bad_reverse_base(Base* p) {
+    return static_cast<Derived*>(static_cast<void*>(p));  // expected-warning {{[type] type confusion: cast from 'Base*' to 'Derived*' through void*}}
+}
+
+M* bad_second_member(WithPad* p) {
+    return static_cast<M*>(static_cast<void*>(p));  // expected-warning {{[type] type confusion: cast from 'WithPad*' to 'M*' through void*}}
+}
+
+M* bad_into_union_member(WithUnion* p) {
+    return static_cast<M*>(static_cast<void*>(p));  // expected-warning {{[type] type confusion: cast from 'WithUnion*' to 'M*' through void*}}
+}
+
+M* bad_union_to_member(U* p) {
+    return static_cast<M*>(static_cast<void*>(p));  // expected-warning {{[type] type confusion: cast from 'U*' to 'M*' through void*}}
+}
+
+M* bad_non_std_virtual(NonStdVirtual* p) {
+    return static_cast<M*>(static_cast<void*>(p));  // expected-warning {{[type] type confusion: cast from 'NonStdVirtual*' to 'M*' through void*}}
+}
+
+M* bad_non_std_mixed(NonStdMixed* p) {
+    return static_cast<M*>(static_cast<void*>(p));  // expected-warning {{[type] type confusion: cast from 'NonStdMixed*' to 'M*' through void*}}
+}
+
+M* bad_array_first_member(WithArray* p) {
+    return static_cast<M*>(static_cast<void*>(p));  // expected-warning {{[type] type confusion: cast from 'WithArray*' to 'M*' through void*}}
+}
+
+M* bad_after_nua_empty(WithNuaEmpty* p) {
+    return static_cast<M*>(static_cast<void*>(p));  // expected-warning {{[type] type confusion: cast from 'WithNuaEmpty*' to 'M*' through void*}}
+}
+
+Empty* bad_empty_base_with_member(WithEmptyBase* p) {
+    return static_cast<Empty*>(static_cast<void*>(p));  // expected-warning {{[type] type confusion: cast from 'WithEmptyBase*' to 'Empty*' through void*}}
+}
+}  // namespace pic_void_rt

@@ -2312,4 +2312,92 @@ void good_rule_d_const_ref_to_const_ptr_does_not_dirty() {
     observe_via_cref_const_ptr(p);
 }
 
+// Codex round 20 (PRRT_kwDOWaTJHM7JbYup): invalidate dtor wipe proofs on mutating constructors.
+struct BufLoader {
+    explicit BufLoader(u8* dst) { fill_bytes(dst, 32); }
+};
+
+struct BufRefLoader {
+    explicit BufRefLoader(u8 (&dst)[32]) { fill_bytes(dst, 32); }
+};
+
+struct SAFECPP_SENSITIVE DtorWipeThenCtorLoaderKey {
+    u8 bytes[32]{};
+    ~DtorWipeThenCtorLoaderKey() {
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        BufLoader l(bytes);
+        (void)l;
+    }
+};
+
+struct SAFECPP_SENSITIVE DtorWipeThenTempCtorKey {
+    u8 bytes[32]{};
+    ~DtorWipeThenTempCtorKey() {
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        (void)BufRefLoader(bytes);
+    }
+};
+
+struct BufReader {
+    explicit BufReader(const u8* src) { (void)src[0]; }
+};
+
+struct SAFECPP_SENSITIVE DtorWipeThenConstCtorKey {
+    u8 bytes[32]{};
+    ~DtorWipeThenConstCtorKey() {
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        BufReader r(bytes);
+        (void)r;
+    }
+};
+
+void bad_rule_d_dtor_wipe_then_mut_ctor() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    DtorWipeThenCtorLoaderKey k1{};
+    fill_bytes(k1.bytes, sizeof(k1.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    DtorWipeThenTempCtorKey k2{};
+    fill_bytes(k2.bytes, sizeof(k2.bytes));
+}
+
+void good_rule_d_dtor_wipe_then_const_ctor() {
+    DtorWipeThenConstCtorKey k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+}
+
+// Codex round 20 (PRRT_kwDOWaTJHM7JbYuu): propagate pointer-offset taint via mutable out-params.
+void advance_const_ptr_ref(const u8*& p, u8 offset);
+void advance_const_ptr_pp(const u8** pp, u8 offset);
+void advance_holder_ref(MutPtrHolder& h, u8 offset);
+void write_secret_byte(u8* buf, u8 secret);
+
+u8 bad_rule_c_out_param_advances_ptr_ref(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = table;
+    advance_const_ptr_ref(p, secret);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
+u8 bad_rule_c_out_param_advances_ptr_pp(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = table;
+    advance_const_ptr_pp(&p, secret);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
+u8 bad_rule_c_out_param_advances_holder(u8* table, u8 secret SAFECPP_SENSITIVE) {
+    MutPtrHolder h{table};
+    advance_holder_ref(h, secret);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *h.p;
+}
+
+u8 good_rule_c_out_param_byte_buf_not_offset_tainted(u8 secret SAFECPP_SENSITIVE) {
+    u8 buf[32]{};
+    write_secret_byte(buf, secret);
+    // Reading buf[0] is reading secret data (not a secret-dependent table offset dereference).
+    return buf[0];
+}
+
 }  // namespace crypto_cases

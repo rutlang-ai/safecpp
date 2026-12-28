@@ -751,47 +751,97 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
         };
 
+        auto invalidate_param_arg = [&](QualType pt, const Expr* arg, WipeState& st) {
+            if (!arg) return;
+            const bool is_mut_ptr = pt->isPointerType() &&
+                                    !pt->getPointeeType().isConstQualified() &&
+                                    !pt->isFunctionPointerType();
+            const bool is_mut_ref = pt->isReferenceType() &&
+                                    !pt.getNonReferenceType().isConstQualified();
+            if (is_mut_ptr || is_mut_ref || is_const_ref_to_mut_ptr(pt))
+                invalidate_expr(arg, st);
+        };
+
         auto invalidate_mutating_args = [&](const CallExpr* call, const FunctionDecl* callee,
                                             unsigned arg_offset, WipeState& st) {
             const unsigned num_params = callee ? callee->getNumParams() : 0;
             for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
                 const unsigned p_idx = i - arg_offset;
                 const Expr* arg = call->getArg(i);
-                bool may_write = false;
+                if (!arg) continue;
                 if (callee && p_idx < num_params) {
-                    const QualType pt = callee->getParamDecl(p_idx)->getType();
-                    if (pt->isPointerType() && !pt->getPointeeType().isConstQualified() &&
-                        !pt->isFunctionPointerType())
-                        may_write = true;
-                    else if (pt->isLValueReferenceType() &&
-                             !pt.getNonReferenceType().isConstQualified())
-                        may_write = true;
+                    invalidate_param_arg(callee->getParamDecl(p_idx)->getType(), arg, st);
                 } else if (!callee || callee->isVariadic()) {
                     const QualType at = arg->getType().getNonReferenceType();
-                    if (at->isPointerType() && !at->getPointeeType().isConstQualified())
-                        may_write = true;
+                    if (at->isPointerType() && !at->getPointeeType().isConstQualified() &&
+                        !at->isFunctionPointerType())
+                        invalidate_expr(arg, st);
                 }
-                if (may_write) invalidate_expr(arg, st);
+            }
+        };
+
+        auto invalidate_nested_constructs = [&](const Stmt* s, WipeState& st, unsigned depth,
+                                                auto&& self) -> void {
+            if (!s) return;
+            if (depth > 24) {
+                st.invalidate_all();
+                return;
+            }
+            if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(s)) return;
+            if (const auto* ds = dyn_cast<DeclStmt>(s)) {
+                for (const Decl* d : ds->decls()) {
+                    if (const auto* vd = dyn_cast<VarDecl>(d); vd && vd->hasInit())
+                        self(vd->getInit(), st, depth + 1, self);
+                }
+                return;
+            }
+            for (const Stmt* child : s->children())
+                if (child) self(child, st, depth + 1, self);
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
+                const auto* cd = ctor->getConstructor();
+                if (!cd) {
+                    st.invalidate_all();
+                    return;
+                }
+                if (cd->isCopyOrMoveConstructor()) return;
+                const unsigned num_params = cd->getNumParams();
+                for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                    if (i >= num_params) {
+                        st.invalidate_all();
+                        return;
+                    }
+                    invalidate_param_arg(cd->getParamDecl(i)->getType(), ctor->getArg(i), st);
+                }
             }
         };
 
         auto apply_wipe_stmt = [&](const Stmt* stmt, WipeState& st) {
             if (!stmt) return;
             if (const auto* bin = dyn_cast<BinaryOperator>(stmt)) {
+                invalidate_nested_constructs(bin->getRHS(), st, 0, invalidate_nested_constructs);
+                invalidate_nested_constructs(bin->getLHS(), st, 0, invalidate_nested_constructs);
                 if (bin->isAssignmentOp()) invalidate_expr(bin->getLHS(), st);
                 return;
             }
             if (const auto* uo = dyn_cast<UnaryOperator>(stmt)) {
+                invalidate_nested_constructs(uo->getSubExpr(), st, 0, invalidate_nested_constructs);
                 if (uo->isIncrementDecrementOp()) invalidate_expr(uo->getSubExpr(), st);
                 return;
             }
             if (const auto* new_expr = dyn_cast<CXXNewExpr>(stmt)) {
                 if (new_expr->getNumPlacementArgs() > 0)
                     invalidate_expr(new_expr->getPlacementArg(0), st);
+                invalidate_nested_constructs(new_expr->getConstructExpr(), st, 0,
+                                             invalidate_nested_constructs);
                 return;
             }
             const auto* call = dyn_cast<CallExpr>(stmt);
-            if (!call) return;
+            if (!call) {
+                invalidate_nested_constructs(stmt, st, 0, invalidate_nested_constructs);
+                return;
+            }
+            for (const Expr* arg : call->arguments())
+                invalidate_nested_constructs(arg, st, 0, invalidate_nested_constructs);
             const auto* callee = call->getDirectCallee();
 
             if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(call)) {
@@ -2743,10 +2793,11 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (pt->isPointerType() && !pt->getPointeeType().isConstQualified() &&
                 !pt->isFunctionPointerType()) {
                 invalidate_ptr_target(arg, st);
-            } else if (pt->isLValueReferenceType() &&
-                       !pt.getNonReferenceType().isConstQualified()) {
+            } else if (pt->isReferenceType() && !pt.getNonReferenceType().isConstQualified()) {
                 invalidate_target(arg, st);
                 if (pt.getNonReferenceType()->isPointerType()) invalidate_ptr_target(arg, st);
+            } else if (is_const_ref_to_mut_ptr(pt)) {
+                invalidate_ptr_target(arg, st);
             }
         };
 
@@ -3057,6 +3108,28 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         }
     }
 
+    void add_record_ptr_field_offsets(const FieldPath& root, QualType rec_type,
+                                      CryptoState& state, unsigned depth = 0) {
+        if (depth > 8 || rec_type.isNull()) return;
+        const auto* rec = rec_type->getAsCXXRecordDecl();
+        const auto* def = rec ? rec->getDefinition() : nullptr;
+        if (!def) return;
+        for (const auto& base : def->bases()) {
+            add_record_ptr_field_offsets(root, base.getType(), state, depth + 1);
+        }
+        for (const auto* field : def->fields()) {
+            if (field->isUnnamedBitField()) continue;
+            FieldPath child = root;
+            child.second.push_back(field->getCanonicalDecl());
+            const QualType fty = field->getType().getNonReferenceType();
+            if (fty->isPointerType()) {
+                add_tainted_offset_path(child, state);
+            } else if (fty->isRecordType()) {
+                add_record_ptr_field_offsets(child, fty, state, depth + 1);
+            }
+        }
+    }
+
     void taint_mutable_out_params(const FunctionDecl* callee, const FunctionProtoType* proto,
                                   llvm::ArrayRef<const Expr*> args, unsigned arg_offset,
                                   CryptoState& state) {
@@ -3071,11 +3144,11 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (!arg) continue;
             const QualType pt =
                 callee ? callee->getParamDecl(p_idx)->getType() : proto->getParamType(p_idx);
+            const QualType non_ref = pt.getNonReferenceType();
             const bool is_mut_ptr = pt->isPointerType() &&
                                     !pt->getPointeeType().isConstQualified() &&
                                     !pt->isFunctionPointerType();
-            const bool is_mut_ref = pt->isReferenceType() &&
-                                    !pt.getNonReferenceType().isConstQualified();
+            const bool is_mut_ref = pt->isReferenceType() && !non_ref.isConstQualified();
             const bool is_cref_mut_ptr = is_const_ref_to_mut_ptr(pt);
             if (!is_mut_ptr && !is_mut_ref && !is_cref_mut_ptr) continue;
             bool other_sensitive = false;
@@ -3086,6 +3159,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 }
             }
             if (!other_sensitive) continue;
+            const FieldDecl* arrow_field = nullptr;
+            if (const auto* mem = dyn_cast<MemberExpr>(arg->IgnoreParenImpCasts());
+                mem && mem->isArrow() &&
+                !isa<CXXThisExpr>(mem->getBase()->IgnoreParenImpCasts())) {
+                if (const auto* f = dyn_cast<FieldDecl>(mem->getMemberDecl()))
+                    arrow_field = f->getCanonicalDecl();
+            }
             llvm::SmallVector<WriteTarget, 4> targets;
             if (is_mut_ref) {
                 collect_write_targets(arg, state, targets);
@@ -3100,6 +3180,25 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 if (!ok) collect_write_targets(arg, state, targets);
             }
             taint_write_targets(targets, state);
+
+            // Propagate pointer-offset taint only when the callee can overwrite a pointer
+            // address itself (T*&, T*&&, T**, T** const&, or record-bearing out-params),
+            // never for plain byte buffers (u8* out).
+            const QualType dst_ty = is_mut_ref ? non_ref : non_ref->getPointeeType().getNonReferenceType();
+            if (dst_ty->isPointerType() || dst_ty->isRecordType()) {
+                for (const WriteTarget& t : targets) {
+                    const FieldPath fp =
+                        t.is_field
+                            ? t.field
+                            : (arrow_field && t.var ? FieldPath{t.var, {arrow_field}}
+                                                    : FieldPath{t.var, {}});
+                    if (!fp.first && fp.second.empty()) continue;
+                    if (dst_ty->isPointerType())
+                        add_tainted_offset_path(fp, state);
+                    else
+                        add_record_ptr_field_offsets(fp, dst_ty, state);
+                }
+            }
         }
     }
 

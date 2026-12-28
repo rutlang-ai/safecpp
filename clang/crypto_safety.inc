@@ -1016,10 +1016,50 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         return false;
     }
 
+    bool record_default_ctor_is_zero_init(const CXXRecordDecl* rec, unsigned depth) const {
+        if (!rec || depth > 12) return false;
+        const auto* def = rec->getDefinition();
+        if (!def) return false;
+        for (const auto* ctor : def->ctors()) {
+            if (!ctor->isDefaultConstructor()) continue;
+            if (ctor->isDeleted()) return false;
+            if (!ctor->isTrivial() && !ctor->isDefaulted()) return false;
+            for (const auto* param : ctor->parameters()) {
+                if (param->hasDefaultArg() &&
+                    !is_zero_or_empty_init(param->getDefaultArg(), depth + 1))
+                    return false;
+            }
+            break;
+        }
+        for (const auto& base : def->bases()) {
+            const QualType bty = base.getType();
+            if (bty.isNull() || bty->isDependentType() || bty->isIncompleteType()) return false;
+            if (!record_default_ctor_is_zero_init(bty->getAsCXXRecordDecl(), depth + 1))
+                return false;
+        }
+        for (const auto* field : def->fields()) {
+            if (field->isUnnamedBitField()) continue;
+            if (field->hasInClassInitializer()) {
+                if (!is_zero_or_empty_init(field->getInClassInitializer(), depth + 1))
+                    return false;
+            } else {
+                const QualType fty = field->getType();
+                if (fty.isNull() || fty->isDependentType() || fty->isIncompleteType() ||
+                    fty->isReferenceType())
+                    return false;
+                const QualType elem_ty = context.getBaseElementType(fty);
+                if (elem_ty->isRecordType() &&
+                    !record_default_ctor_is_zero_init(elem_ty->getAsCXXRecordDecl(), depth + 1))
+                    return false;
+            }
+        }
+        return true;
+    }
+
     bool is_zero_or_empty_init(const Expr* expr, unsigned depth = 0) const {
-        if (!expr || depth > 12) return true;
+        if (!expr || depth > 12) return false;
         expr = unwrap_value_wrappers(expr);
-        if (!expr) return true;
+        if (!expr) return false;
         if (isa<ImplicitValueInitExpr, CXXNullPtrLiteralExpr, GNUNullExpr>(expr)) return true;
         if (is_zero_constant_expr(expr)) return true;
         if (const auto* list = dyn_cast<InitListExpr>(expr)) {
@@ -1031,6 +1071,44 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (const Expr* filler = target->getArrayFiller()) {
                 if (!is_zero_or_empty_init(filler, depth + 1)) return false;
             }
+            if (const auto* rec = target->getType()->getAsCXXRecordDecl();
+                rec && rec->getDefinition()) {
+                const auto* def = rec->getDefinition();
+                unsigned idx = 0;
+                for (const auto& base : def->bases()) {
+                    if (idx < target->getNumInits()) {
+                        ++idx;
+                        continue;
+                    }
+                    const QualType bty = base.getType();
+                    if (bty.isNull() || bty->isDependentType() || bty->isIncompleteType() ||
+                        !record_default_ctor_is_zero_init(bty->getAsCXXRecordDecl(), depth + 1))
+                        return false;
+                }
+                if (!def->isUnion()) {
+                    for (const auto* field : def->fields()) {
+                        if (field->isUnnamedBitField()) continue;
+                        if (idx < target->getNumInits()) {
+                            ++idx;
+                            continue;
+                        }
+                        if (field->hasInClassInitializer()) {
+                            if (!is_zero_or_empty_init(field->getInClassInitializer(), depth + 1))
+                                return false;
+                        } else {
+                            const QualType fty = field->getType();
+                            if (fty.isNull() || fty->isDependentType() || fty->isIncompleteType() ||
+                                fty->isReferenceType())
+                                return false;
+                            const QualType elem_ty = context.getBaseElementType(fty);
+                            if (elem_ty->isRecordType() &&
+                                !record_default_ctor_is_zero_init(elem_ty->getAsCXXRecordDecl(),
+                                                                   depth + 1))
+                                return false;
+                        }
+                    }
+                }
+            }
             return true;
         }
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
@@ -1040,14 +1118,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             for (const Expr* arg : ctor->arguments()) {
                 if (!is_zero_or_empty_init(arg, depth + 1)) return false;
             }
-            if (const auto* rec = cd->getParent(); rec && rec->getDefinition()) {
-                for (const auto* field : rec->getDefinition()->fields()) {
-                    if (field->hasInClassInitializer() &&
-                        !is_zero_or_empty_init(field->getInClassInitializer(), depth + 1))
-                        return false;
-                }
-            }
-            return true;
+            return record_default_ctor_is_zero_init(cd->getParent(), depth + 1);
         }
         return false;
     }

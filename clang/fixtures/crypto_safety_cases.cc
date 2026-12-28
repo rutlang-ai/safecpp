@@ -1765,4 +1765,72 @@ u8 good_rule_c_double_ptr_untainted(const u8* table) {
     return **pp;
 }
 
+// Codex round 13 (PRRT_kwDOWaTJHM7JaviD): include base and member ctors in zero-init proofs.
+struct SecretLoadingBase {
+    u8 raw[16];
+    SecretLoadingBase() { fill_bytes(raw, sizeof(raw)); }
+};
+
+struct SAFECPP_SENSITIVE DerivedDefaultCtorKey : SecretLoadingBase {
+    DerivedDefaultCtorKey() = default;
+};
+
+struct SAFECPP_SENSITIVE MemberCtorKey {
+    SecretLoadingBase b;
+    MemberCtorKey() = default;
+};
+
+#if __cplusplus >= 201703L
+struct SAFECPP_SENSITIVE DerivedAggSecretBaseKey : SecretLoadingBase {
+    u8 extra[16];
+};
+#endif
+
+struct NonZeroBase {
+    u8 raw[16] = {1};
+};
+
+struct SAFECPP_SENSITIVE DerivedNonZeroBaseKey : NonZeroBase {
+    DerivedNonZeroBaseKey() = default;
+};
+
+struct ZeroBase {
+    u8 raw[16]{};
+};
+
+struct SAFECPP_SENSITIVE ZeroDerivedKey : ZeroBase {
+    ZeroDerivedKey() = default;
+};
+
+void bad_rule_d_derived_default_ctor_loads_secret() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k')}}
+    DerivedDefaultCtorKey k{};
+    (void)k;
+}
+
+void bad_rule_d_member_ctor_loads_secret() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k')}}
+    MemberCtorKey k{};
+    (void)k;
+}
+
+#if __cplusplus >= 201703L
+void bad_rule_d_derived_agg_init_base_loads_secret() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k')}}
+    DerivedAggSecretBaseKey k{};
+    (void)k;
+}
+#endif
+
+void bad_rule_d_derived_nonzero_base_init() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k')}}
+    DerivedNonZeroBaseKey k{};
+    (void)k;
+}
+
+void good_rule_d_derived_trivial_zero_init() {
+    ZeroDerivedKey k{};
+    (void)k;
+}
+
 }  // namespace crypto_cases

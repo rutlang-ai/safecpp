@@ -64,6 +64,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         bool implicit_dtor_dead = false;
         const VarDecl* implicit_dtor_var = nullptr;
         const Stmt* implicit_dtor_stmt = nullptr;
+        const FieldDecl* implicit_dtor_field = nullptr;
+        const CXXRecordDecl* implicit_dtor_base_rec = nullptr;
         SourceRange implicit_range;
         std::vector<Transition> transitions;
         std::string failure_reason;
@@ -2197,7 +2199,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
     class CallCollector : public RecursiveASTVisitor<CallCollector> {
         ASTContext& ctx;
+        const std::vector<const FunctionDecl*>& funcs;
         const llvm::DenseMap<const FunctionDecl*, unsigned>& func_index;
+        const llvm::DenseMap<const CXXMethodDecl*, std::vector<unsigned>>& virtual_overrides;
         unsigned caller_idx;
         std::vector<CallEdge>& edges;
         bool in_ctor_init;
@@ -2207,18 +2211,154 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         llvm::SmallPtrSet<const FieldDecl*, 8> active_default_inits;
 
     public:
-        CallCollector(ASTContext& ctx,
-                      const llvm::DenseMap<const FunctionDecl*, unsigned>& func_index,
-                      unsigned caller_idx,
-                      std::vector<CallEdge>& edges,
-                      bool in_ctor_init = false,
-                      SourceRange fallback_range = {})
+        CallCollector(
+            ASTContext& ctx,
+            const std::vector<const FunctionDecl*>& funcs,
+            const llvm::DenseMap<const FunctionDecl*, unsigned>& func_index,
+            const llvm::DenseMap<const CXXMethodDecl*, std::vector<unsigned>>& virtual_overrides,
+            unsigned caller_idx,
+            std::vector<CallEdge>& edges,
+            bool in_ctor_init = false,
+            SourceRange fallback_range = {})
             : ctx(ctx),
+              funcs(funcs),
               func_index(func_index),
+              virtual_overrides(virtual_overrides),
               caller_idx(caller_idx),
               edges(edges),
               in_ctor_init(in_ctor_init),
               fallback_range(fallback_range) {}
+
+        static bool receiver_has_static_dynamic_type(const Expr* obj) {
+            unsigned depth = 0;
+            while (obj && depth++ < 16) {
+                obj = obj->IgnoreParens();
+                if (const auto* ice = dyn_cast<ImplicitCastExpr>(obj)) {
+                    const CastKind ck = ice->getCastKind();
+                    if (ck == CK_NoOp || ck == CK_DerivedToBase ||
+                        ck == CK_UncheckedDerivedToBase) {
+                        obj = ice->getSubExpr();
+                        continue;
+                    }
+                    return false;
+                }
+                if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(obj)) {
+                    obj = bte->getSubExpr();
+                    continue;
+                }
+                if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(obj)) {
+                    obj = mte->getSubExpr();
+                    continue;
+                }
+                if (const auto* ewc = dyn_cast<ExprWithCleanups>(obj)) {
+                    obj = ewc->getSubExpr();
+                    continue;
+                }
+                if (isa<CXXConstructExpr>(obj) || isa<CXXTemporaryObjectExpr>(obj)) {
+                    return true;
+                }
+                if (const auto* dre = dyn_cast<DeclRefExpr>(obj)) {
+                    if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                        return !vd->getType().isNull() && !vd->getType()->isReferenceType() &&
+                               !vd->getType()->isPointerType();
+                    }
+                    return false;
+                }
+                if (const auto* me = dyn_cast<MemberExpr>(obj)) {
+                    if (const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl())) {
+                        return !fd->getType().isNull() && !fd->getType()->isReferenceType() &&
+                               !fd->getType()->isPointerType();
+                    }
+                    return false;
+                }
+                if (obj->isPRValue() && !obj->getType().isNull() &&
+                    !obj->getType()->isPointerType()) {
+                    return true;
+                }
+                return false;
+            }
+            return false;
+        }
+
+        static const CXXRecordDecl* get_receiver_record(const CallExpr* call,
+                                                        const CXXMethodDecl* md) {
+            const Expr* obj = nullptr;
+            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                obj = mcall->getImplicitObjectArgument();
+            } else if (isa<CXXOperatorCallExpr>(call) && md && !md->isStatic() &&
+                       call->getNumArgs() >= 1) {
+                obj = call->getArg(0);
+            }
+            if (obj && !obj->getType().isNull()) {
+                QualType t = obj->getType().getCanonicalType();
+                if (t->isPointerType() || t->isReferenceType()) {
+                    t = t->getPointeeType().getCanonicalType();
+                }
+                if (const CXXRecordDecl* rec = t->getAsCXXRecordDecl()) return rec;
+            }
+            return md ? md->getParent() : nullptr;
+        }
+
+        static bool is_dynamically_dispatched_call(const CallExpr* call, const CXXMethodDecl* md) {
+            if (!call || !md || !md->isVirtual() || md->hasAttr<FinalAttr>() ||
+                (md->getParent() && md->getParent()->isEffectivelyFinal())) {
+                return false;
+            }
+            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                if (const auto* me = dyn_cast_or_null<MemberExpr>(mcall->getCallee()->IgnoreParens());
+                    me && me->hasQualifier()) {
+                    return false;
+                }
+                return !receiver_has_static_dynamic_type(mcall->getImplicitObjectArgument());
+            }
+            if (isa<CXXOperatorCallExpr>(call) && !md->isStatic() && call->getNumArgs() >= 1) {
+                return !receiver_has_static_dynamic_type(call->getArg(0));
+            }
+            return false;
+        }
+
+        template <typename EmitFn>
+        void emit_virtual_overrides(const CXXMethodDecl* md,
+                                    const CXXRecordDecl* recv_rec,
+                                    EmitFn&& emit) {
+            if (!md || !md->isVirtual()) return;
+            const auto* canon = cast<CXXMethodDecl>(md->getCanonicalDecl());
+            auto ov_it = virtual_overrides.find(canon);
+            if (ov_it == virtual_overrides.end()) return;
+            const CXXRecordDecl* recv_canon =
+                recv_rec ? cast<CXXRecordDecl>(recv_rec->getCanonicalDecl()) : nullptr;
+            for (unsigned ov_idx : ov_it->second) {
+                if (recv_canon && ov_idx < funcs.size()) {
+                    const auto* ov_md = dyn_cast<CXXMethodDecl>(funcs[ov_idx]);
+                    const CXXRecordDecl* ov_rec = ov_md ? ov_md->getParent() : nullptr;
+                    if (ov_rec) {
+                        const auto* ov_canon = cast<CXXRecordDecl>(ov_rec->getCanonicalDecl());
+                        if (ov_canon != recv_canon && !ov_rec->isDerivedFrom(recv_canon)) {
+                            continue;
+                        }
+                    }
+                }
+                emit(ov_idx);
+            }
+        }
+
+        void emit_call_edge(unsigned callee_idx, CallExpr* call) {
+            CallEdge e;
+            e.u = caller_idx;
+            e.v = callee_idx;
+            e.in_ctor_init = in_ctor_init;
+            if (default_arg_anchor) {
+                e.call_expr = default_arg_anchor;
+                e.is_default_arg = true;
+                e.implicit_range = fallback_range;
+            } else {
+                e.call_expr = call;
+                if (in_ctor_init && call->getBeginLoc().isInvalid()) {
+                    e.implicit_range = fallback_range;
+                }
+            }
+            edges.push_back(std::move(e));
+        }
 
         bool TraverseFunctionDecl(FunctionDecl*) { return true; }
         bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
@@ -2617,52 +2757,41 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             const FunctionDecl* callee = call ? call->getDirectCallee() : nullptr;
             if (!callee) return true;
             auto it = func_index.find(callee->getCanonicalDecl());
-            if (it == func_index.end()) {
-                if (const auto* dtor = dyn_cast<CXXDestructorDecl>(callee);
-                    dtor && dtor->isDefaulted() && !dtor->isDeleted() && !dtor->isTrivial()) {
-                    const CXXRecordDecl* rec = dtor->getParent();
-                    if (rec && rec->isCompleteDefinition() && !rec->isUnion()) {
-                        const SourceRange range =
-                            default_arg_anchor
-                                ? fallback_range
-                                : ((in_ctor_init && call->getBeginLoc().isInvalid())
-                                       ? fallback_range
-                                       : call->getSourceRange());
-                        llvm::SmallPtrSet<const CXXRecordDecl*, 16> visited;
-                        record_defaulted_dtor_members(rec, range, /*always_live=*/in_ctor_init,
-                                                      /*anchor_var=*/nullptr, call, visited, 0);
-                    }
-                    return true;
-                }
-                if (const auto* md = dyn_cast<CXXMethodDecl>(callee);
-                    md && md->isDefaulted() && !md->isDeleted() && !md->isTrivial() &&
-                    (md->isCopyAssignmentOperator() || md->isMoveAssignmentOperator())) {
+            if (it != func_index.end()) {
+                emit_call_edge(it->second, call);
+            } else if (const auto* dtor = dyn_cast<CXXDestructorDecl>(callee);
+                       dtor && dtor->isDefaulted() && !dtor->isDeleted() && !dtor->isTrivial()) {
+                const CXXRecordDecl* rec = dtor->getParent();
+                if (rec && rec->isCompleteDefinition() && !rec->isUnion()) {
                     const SourceRange range =
                         default_arg_anchor
                             ? fallback_range
                             : ((in_ctor_init && call->getBeginLoc().isInvalid())
                                    ? fallback_range
                                    : call->getSourceRange());
-                    llvm::SmallPtrSet<const CXXMethodDecl*, 16> visited;
-                    expand_defaulted_assign(md, call, range, visited, 0);
+                    llvm::SmallPtrSet<const CXXRecordDecl*, 16> visited;
+                    record_defaulted_dtor_members(rec, range, /*always_live=*/in_ctor_init,
+                                                  /*anchor_var=*/nullptr, call,
+                                                  /*anchor_field=*/nullptr,
+                                                  /*anchor_base_rec=*/nullptr, visited, 0);
                 }
-                return true;
+            } else if (const auto* md = dyn_cast<CXXMethodDecl>(callee);
+                       md && md->isDefaulted() && !md->isDeleted() && !md->isTrivial() &&
+                       (md->isCopyAssignmentOperator() || md->isMoveAssignmentOperator())) {
+                const SourceRange range =
+                    default_arg_anchor
+                        ? fallback_range
+                        : ((in_ctor_init && call->getBeginLoc().isInvalid())
+                               ? fallback_range
+                               : call->getSourceRange());
+                llvm::SmallPtrSet<const CXXMethodDecl*, 16> visited;
+                expand_defaulted_assign(md, call, range, visited, 0);
             }
-            CallEdge e;
-            e.u = caller_idx;
-            e.v = it->second;
-            e.in_ctor_init = in_ctor_init;
-            if (default_arg_anchor) {
-                e.call_expr = default_arg_anchor;
-                e.is_default_arg = true;
-                e.implicit_range = fallback_range;
-            } else {
-                e.call_expr = call;
-                if (in_ctor_init && call->getBeginLoc().isInvalid()) {
-                    e.implicit_range = fallback_range;
-                }
+            if (const auto* md = dyn_cast<CXXMethodDecl>(callee);
+                md && is_dynamically_dispatched_call(call, md)) {
+                emit_virtual_overrides(md, get_receiver_record(call, md),
+                                       [&](unsigned ov_idx) { emit_call_edge(ov_idx, call); });
             }
-            edges.push_back(std::move(e));
             return true;
         }
 
@@ -2814,22 +2943,28 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     auto it = owner.func_index.find(callee->getCanonicalDecl());
                     if (it != owner.func_index.end()) {
                         owner.emit_implicit_ctor_edge(it->second, anchor_expr, range);
-                        return true;
-                    }
-                    if (const auto* dtor = dyn_cast<CXXDestructorDecl>(callee);
-                        dtor && dtor->isDefaulted() && !dtor->isDeleted() && !dtor->isTrivial()) {
+                    } else if (const auto* dtor = dyn_cast<CXXDestructorDecl>(callee);
+                               dtor && dtor->isDefaulted() && !dtor->isDeleted() &&
+                               !dtor->isTrivial()) {
                         const CXXRecordDecl* rec = dtor->getParent();
                         if (rec && rec->isCompleteDefinition() && !rec->isUnion()) {
                             llvm::SmallPtrSet<const CXXRecordDecl*, 16> seen_recs;
                             emit_defaulted_dtor_members(rec, seen_recs, 0);
                         }
-                        return true;
-                    }
-                    if (const auto* md = dyn_cast<CXXMethodDecl>(callee);
-                        md && md->isDefaulted() && !md->isDeleted() && !md->isTrivial() &&
-                        (md->isCopyAssignmentOperator() || md->isMoveAssignmentOperator())) {
+                    } else if (const auto* md = dyn_cast<CXXMethodDecl>(callee);
+                               md && md->isDefaulted() && !md->isDeleted() && !md->isTrivial() &&
+                               (md->isCopyAssignmentOperator() ||
+                                md->isMoveAssignmentOperator())) {
                         llvm::SmallPtrSet<const CXXMethodDecl*, 16> assign_visited;
                         owner.expand_defaulted_assign(md, anchor_expr, range, assign_visited, 0);
+                    }
+                    if (const auto* md = dyn_cast<CXXMethodDecl>(callee);
+                        md && CallCollector::is_dynamically_dispatched_call(call, md)) {
+                        owner.emit_virtual_overrides(
+                            md, CallCollector::get_receiver_record(call, md),
+                            [&](unsigned ov_idx) {
+                                owner.emit_implicit_ctor_edge(ov_idx, anchor_expr, range);
+                            });
                     }
                     return true;
                 }
@@ -2864,7 +2999,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
                 void emit_temp_dtor_edges(QualType type,
                                           llvm::SmallPtrSetImpl<const CXXRecordDecl*>& seen_recs,
-                                          unsigned dtor_depth) {
+                                          unsigned dtor_depth,
+                                          bool dynamic_dispatch = false) {
                     if (type.isNull() || dtor_depth > 16) return;
                     type = owner.ctx.getBaseElementType(type)
                                .getCanonicalType()
@@ -2881,6 +3017,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         auto it = owner.func_index.find(dtor->getCanonicalDecl());
                         if (it != owner.func_index.end()) {
                             owner.emit_implicit_ctor_edge(it->second, anchor_expr, range);
+                        }
+                        if (dynamic_dispatch && dtor->isVirtual() && !rec->isEffectivelyFinal()) {
+                            owner.emit_virtual_overrides(dtor, rec, [&](unsigned ov_idx) {
+                                owner.emit_implicit_ctor_edge(ov_idx, anchor_expr, range);
+                            });
+                        }
+                        if (it != owner.func_index.end()) {
                             return;
                         }
                     }
@@ -2898,7 +3041,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     if (!del) return true;
                     if (!CallCollector::is_provably_null_pointer(del->getArgument(), owner.ctx)) {
                         llvm::SmallPtrSet<const CXXRecordDecl*, 16> seen_recs;
-                        emit_temp_dtor_edges(del->getDestroyedType(), seen_recs, 0);
+                        emit_temp_dtor_edges(del->getDestroyedType(), seen_recs, 0,
+                                             /*dynamic_dispatch=*/true);
                     }
                     if (del->getOperatorDelete()) {
                         auto it =
@@ -3022,10 +3166,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                   SourceRange range,
                                   bool always_live,
                                   const VarDecl* anchor_var = nullptr,
-                                  const Stmt* anchor_stmt = nullptr) {
+                                  const Stmt* anchor_stmt = nullptr,
+                                  const FieldDecl* anchor_field = nullptr,
+                                  const CXXRecordDecl* anchor_base_rec = nullptr,
+                                  bool dynamic_dispatch = false) {
             llvm::SmallPtrSet<const CXXRecordDecl*, 16> visited;
-            record_implicit_dtor_impl(type, range, always_live, anchor_var, anchor_stmt, visited,
-                                      0);
+            record_implicit_dtor_impl(type, range, always_live, anchor_var, anchor_stmt,
+                                      anchor_field, anchor_base_rec, dynamic_dispatch, visited, 0);
         }
 
         void record_defaulted_dtor_members(const CXXRecordDecl* rec,
@@ -3033,6 +3180,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                            bool always_live,
                                            const VarDecl* anchor_var,
                                            const Stmt* anchor_stmt,
+                                           const FieldDecl* anchor_field,
+                                           const CXXRecordDecl* anchor_base_rec,
                                            llvm::SmallPtrSetImpl<const CXXRecordDecl*>& visited,
                                            unsigned depth) {
             // Implicitly defaulted/synthesized destructors are not in func_index;
@@ -3041,13 +3190,42 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (!rec || rec->isUnion() || !visited.insert(rec).second) return;
             for (const auto& base : rec->bases()) {
                 record_implicit_dtor_impl(base.getType(), range, always_live, anchor_var,
-                                          anchor_stmt, visited, depth + 1);
+                                          anchor_stmt, anchor_field, anchor_base_rec,
+                                          /*dynamic_dispatch=*/false, visited, depth + 1);
             }
             for (const FieldDecl* field : rec->fields()) {
                 if (field->isUnnamedBitField()) continue;
                 record_implicit_dtor_impl(field->getType(), range, always_live, anchor_var,
-                                          anchor_stmt, visited, depth + 1);
+                                          anchor_stmt, anchor_field, anchor_base_rec,
+                                          /*dynamic_dispatch=*/false, visited, depth + 1);
             }
+        }
+
+        void emit_implicit_dtor_edge(unsigned callee_idx,
+                                     SourceRange range,
+                                     bool always_live,
+                                     const VarDecl* anchor_var,
+                                     const Stmt* anchor_stmt,
+                                     const FieldDecl* anchor_field,
+                                     const CXXRecordDecl* anchor_base_rec) {
+            CallEdge e;
+            e.u = caller_idx;
+            e.v = callee_idx;
+            e.in_ctor_init = in_ctor_init;
+            if (default_arg_anchor) {
+                e.call_expr = default_arg_anchor;
+                e.is_default_arg = true;
+                e.implicit_range = fallback_range;
+            } else {
+                e.is_implicit_dtor = true;
+                e.implicit_dtor_always_live = always_live;
+                e.implicit_dtor_var = anchor_var;
+                e.implicit_dtor_stmt = anchor_stmt;
+                e.implicit_dtor_field = anchor_field;
+                e.implicit_dtor_base_rec = anchor_base_rec;
+                e.implicit_range = range;
+            }
+            edges.push_back(std::move(e));
         }
 
         void record_implicit_dtor_impl(QualType type,
@@ -3055,6 +3233,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                        bool always_live,
                                        const VarDecl* anchor_var,
                                        const Stmt* anchor_stmt,
+                                       const FieldDecl* anchor_field,
+                                       const CXXRecordDecl* anchor_base_rec,
+                                       bool dynamic_dispatch,
                                        llvm::SmallPtrSetImpl<const CXXRecordDecl*>& visited,
                                        unsigned depth) {
             if (type.isNull() || depth > 16) return;
@@ -3069,27 +3250,21 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (dtor) {
                 auto it = func_index.find(dtor->getCanonicalDecl());
                 if (it != func_index.end()) {
-                    CallEdge e;
-                    e.u = caller_idx;
-                    e.v = it->second;
-                    e.in_ctor_init = in_ctor_init;
-                    if (default_arg_anchor) {
-                        e.call_expr = default_arg_anchor;
-                        e.is_default_arg = true;
-                        e.implicit_range = fallback_range;
-                    } else {
-                        e.is_implicit_dtor = true;
-                        e.implicit_dtor_always_live = always_live;
-                        e.implicit_dtor_var = anchor_var;
-                        e.implicit_dtor_stmt = anchor_stmt;
-                        e.implicit_range = range;
-                    }
-                    edges.push_back(std::move(e));
+                    emit_implicit_dtor_edge(it->second, range, always_live, anchor_var, anchor_stmt,
+                                            anchor_field, anchor_base_rec);
+                }
+                if (dynamic_dispatch && dtor->isVirtual() && !rec->isEffectivelyFinal()) {
+                    emit_virtual_overrides(dtor, rec, [&](unsigned ov_idx) {
+                        emit_implicit_dtor_edge(ov_idx, range, always_live, anchor_var, anchor_stmt,
+                                                anchor_field, anchor_base_rec);
+                    });
+                }
+                if (it != func_index.end()) {
                     return;
                 }
             }
-            record_defaulted_dtor_members(rec, range, always_live, anchor_var, anchor_stmt, visited,
-                                          depth);
+            record_defaulted_dtor_members(rec, range, always_live, anchor_var, anchor_stmt,
+                                          anchor_field, anchor_base_rec, visited, depth);
         }
 
         bool VisitVarDecl(VarDecl* var) {
@@ -3133,7 +3308,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (!del) return true;
             if (!is_provably_null_pointer(del->getArgument(), ctx)) {
                 record_implicit_dtor(del->getDestroyedType(), del->getSourceRange(),
-                                     /*always_live=*/in_ctor_init, /*anchor_var=*/nullptr, del);
+                                     /*always_live=*/in_ctor_init, /*anchor_var=*/nullptr, del,
+                                     /*anchor_field=*/nullptr, /*anchor_base_rec=*/nullptr,
+                                     /*dynamic_dispatch=*/true);
             }
             record_implicit_alloc_decl(del->getOperatorDelete(), del->getSourceRange(), del);
             return true;
@@ -4212,6 +4389,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         llvm::DenseSet<const Expr*> seen_calls;
         llvm::DenseSet<const VarDecl*> seen_dtor_vars;
         llvm::DenseSet<const Stmt*> seen_dtor_stmts;
+        llvm::DenseSet<const FieldDecl*> seen_dtor_fields;
+        llvm::DenseSet<const CXXRecordDecl*> seen_dtor_bases;
+        const bool is_dtor_fn = isa<CXXDestructorDecl>(fn);
+        bool dtor_may_unwind = false;
         llvm::DenseSet<const CXXBindTemporaryExpr*> seen_constructed_temps;
         llvm::DenseSet<const CXXBindTemporaryExpr*> seen_temp_dtors;
         llvm::DenseSet<const Expr*> seen_default_args;
@@ -4386,6 +4567,20 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     }
                     continue;
                 }
+                if (auto mdtor = elem.getAs<CFGMemberDtor>()) {
+                    if (const FieldDecl* field = mdtor->getFieldDecl()) {
+                        seen_dtor_fields.insert(cast<FieldDecl>(field->getCanonicalDecl()));
+                    }
+                    continue;
+                }
+                if (auto bdtor = elem.getAs<CFGBaseDtor>()) {
+                    if (const CXXBaseSpecifier* bs = bdtor->getBaseSpecifier()) {
+                        if (const CXXRecordDecl* brec = bs->getType()->getAsCXXRecordDecl()) {
+                            seen_dtor_bases.insert(cast<CXXRecordDecl>(brec->getCanonicalDecl()));
+                        }
+                    }
+                    continue;
+                }
                 if (auto tdtor = elem.getAs<CFGTemporaryDtor>()) {
                     if (const CXXBindTemporaryExpr* temp = tdtor->getBindTemporaryExpr()) {
                         seen_temp_dtors.insert(temp);
@@ -4396,6 +4591,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (!cs) continue;
                 const Stmt* s = cs->getStmt();
                 if (!s) continue;
+                if (is_dtor_fn && context.getLangOpts().CXXExceptions && stmt_may_throw(s)) {
+                    dtor_may_unwind = true;
+                }
                 ReachableTempCollector temp_collector(cfg_stmts, s, seen_dtor_stmts,
                                                       seen_constructed_temps, seen_default_args);
                 temp_collector.TraverseStmt(const_cast<Stmt*>(s));
@@ -4596,7 +4794,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         (e->implicit_dtor_var &&
                          seen_dtor_vars.count(e->implicit_dtor_var) != 0) ||
                         (e->implicit_dtor_stmt &&
-                         seen_dtor_stmts.count(e->implicit_dtor_stmt) != 0);
+                         seen_dtor_stmts.count(e->implicit_dtor_stmt) != 0) ||
+                        (e->implicit_dtor_field &&
+                         (dtor_may_unwind ||
+                          seen_dtor_fields.count(e->implicit_dtor_field) != 0)) ||
+                        (e->implicit_dtor_base_rec &&
+                         (dtor_may_unwind ||
+                          seen_dtor_bases.count(e->implicit_dtor_base_rec) != 0));
                     if (!reachable) {
                         e->implicit_dtor_dead = true;
                     }
@@ -5117,22 +5321,43 @@ public:
         const unsigned n = static_cast<unsigned>(funcs.size());
         if (n == 0 && defaulted_ctors.empty()) return true;
 
-        // 1. Build TU-local call graph across all collected definitions.
+        // 1. Build TU-local virtual-override index and call graph across all collected definitions.
+        llvm::DenseMap<const CXXMethodDecl*, std::vector<unsigned>> virtual_overrides;
+        for (unsigned u = 0; u < n; ++u) {
+            const auto* md = dyn_cast<CXXMethodDecl>(funcs[u]);
+            if (!md || !md->isVirtual()) continue;
+            llvm::SmallPtrSet<const CXXMethodDecl*, 8> seen_bases;
+            llvm::SmallVector<const CXXMethodDecl*, 8> stack;
+            stack.push_back(md);
+            while (!stack.empty()) {
+                const CXXMethodDecl* cur = stack.pop_back_val();
+                for (const CXXMethodDecl* base : cur->overridden_methods()) {
+                    if (!base) continue;
+                    const auto* base_canon = cast<CXXMethodDecl>(base->getCanonicalDecl());
+                    if (seen_bases.insert(base_canon).second) {
+                        virtual_overrides[base_canon].push_back(u);
+                        stack.push_back(base);
+                    }
+                }
+            }
+        }
+
         std::vector<CallEdge> all_edges;
         std::vector<std::vector<unsigned>> adj(n);
 
         for (unsigned u = 0; u < n; ++u) {
             const size_t before = all_edges.size();
             if (const auto* ctor = dyn_cast<CXXConstructorDecl>(funcs[u])) {
-                CallCollector ctor_collector(context, func_index, u, all_edges,
-                                             /*in_ctor_init=*/true, ctor->getLocation());
+                CallCollector ctor_collector(context, funcs, func_index, virtual_overrides, u,
+                                             all_edges, /*in_ctor_init=*/true, ctor->getLocation());
                 for (const CXXCtorInitializer* init : ctor->inits()) {
                     if (init && init->getInit()) {
                         ctor_collector.TraverseStmt(init->getInit());
                     }
                 }
             }
-            CallCollector collector(context, func_index, u, all_edges, /*in_ctor_init=*/false);
+            CallCollector collector(context, funcs, func_index, virtual_overrides, u, all_edges,
+                                    /*in_ctor_init=*/false);
             for (const ParmVarDecl* param : funcs[u]->parameters()) {
                 if (param && !param->getType()->isReferenceType()) {
                     collector.record_implicit_dtor(param->getType(), param->getSourceRange(),
@@ -5144,13 +5369,25 @@ public:
                 // the destructor body are collected normally below.
                 if (const CXXRecordDecl* rec = dtor_decl->getParent(); rec && !rec->isUnion()) {
                     for (const auto& base : rec->bases()) {
+                        const CXXRecordDecl* brec = base.getType()->getAsCXXRecordDecl();
+                        const CXXRecordDecl* bcanon =
+                            brec ? cast<CXXRecordDecl>(brec->getCanonicalDecl()) : nullptr;
                         collector.record_implicit_dtor(base.getType(), dtor_decl->getLocation(),
-                                                       /*always_live=*/true);
+                                                       /*always_live=*/(bcanon == nullptr),
+                                                       /*anchor_var=*/nullptr,
+                                                       /*anchor_stmt=*/nullptr,
+                                                       /*anchor_field=*/nullptr,
+                                                       /*anchor_base_rec=*/bcanon);
                     }
                     for (const FieldDecl* field : rec->fields()) {
                         if (field->isUnnamedBitField()) continue;
+                        const auto* fcanon = cast<FieldDecl>(field->getCanonicalDecl());
                         collector.record_implicit_dtor(field->getType(), dtor_decl->getLocation(),
-                                                       /*always_live=*/true);
+                                                       /*always_live=*/false,
+                                                       /*anchor_var=*/nullptr,
+                                                       /*anchor_stmt=*/nullptr,
+                                                       /*anchor_field=*/fcanon,
+                                                       /*anchor_base_rec=*/nullptr);
                     }
                 }
             }

@@ -3578,3 +3578,238 @@ void bad_many_ctor_args() {  // expected-warning {{stack frame size of 'bad_many
 #undef SC_A1000
 #undef SC_A100
 #undef SC_A10
+
+// ---------------------------------------------------------------------------
+// Round 36 regressions
+// ---------------------------------------------------------------------------
+// Finding 1: virtual override call edges.
+struct VirtBase {
+    virtual ~VirtBase() = default;
+    virtual int run() { return 0; }
+};
+int bad_virtual_ref_cycle(VirtBase& b) {
+    return b.run();  // expected-warning {{mutually recursive call to 'run' participates in an unbounded cycle with 'bad_virtual_ref_cycle'}}
+}
+struct VirtDerived : VirtBase {
+    int run() override {
+        return 1 + bad_virtual_ref_cycle(*this);  // expected-warning {{mutually recursive call to 'bad_virtual_ref_cycle' participates in an unbounded cycle with 'run'}}
+    }
+};
+
+struct VirtPureBase {
+    virtual ~VirtPureBase() = default;
+    virtual int step() = 0;
+};
+struct VirtMid : VirtPureBase {
+    int step() override;  // out-of-line
+};
+int bad_virtual_pure_multilevel_cycle(VirtPureBase& b) {
+    return b.step();  // expected-warning {{mutually recursive call to 'step' participates in an unbounded cycle with 'bad_virtual_pure_multilevel_cycle'}}
+}
+struct VirtLeaf : VirtMid {
+    int step() override {
+        return 1 + bad_virtual_pure_multilevel_cycle(*this);  // expected-warning {{mutually recursive call to 'bad_virtual_pure_multilevel_cycle' participates in an unbounded cycle with 'step'}}
+    }
+};
+
+struct DelVirtBase {
+    virtual ~DelVirtBase() = default;
+};
+void bad_virtual_delete_cycle(DelVirtBase* p) {
+    delete p;  // expected-warning {{mutually recursive call to '~DelVirtDerived' participates in an unbounded cycle with 'bad_virtual_delete_cycle'}}
+}
+struct DelVirtDerived : DelVirtBase {
+    ~DelVirtDerived() override {
+        bad_virtual_delete_cycle(nullptr);  // expected-warning {{mutually recursive call to 'bad_virtual_delete_cycle' participates in an unbounded cycle with '~DelVirtDerived'}}
+    }
+};
+
+struct ExplicitVirtBase {
+    virtual ~ExplicitVirtBase() = default;
+};
+void bad_virtual_explicit_dtor_cycle(ExplicitVirtBase* p) {
+    p->~ExplicitVirtBase();  // expected-warning {{mutually recursive call to '~ExplicitVirtDerived' participates in an unbounded cycle with 'bad_virtual_explicit_dtor_cycle'}}
+}
+struct ExplicitVirtDerived : ExplicitVirtBase {
+    ~ExplicitVirtDerived() override {
+        bad_virtual_explicit_dtor_cycle(nullptr);  // expected-warning {{mutually recursive call to 'bad_virtual_explicit_dtor_cycle' participates in an unbounded cycle with '~ExplicitVirtDerived'}}
+    }
+};
+
+struct QualVirtBase {
+    virtual ~QualVirtBase() = default;
+    virtual int run() { return 0; }
+};
+int ok_virtual_qualified_call(QualVirtBase& b) {
+    return b.QualVirtBase::run();
+}
+struct QualVirtDerived : QualVirtBase {
+    int run() override { return 1 + ok_virtual_qualified_call(*this); }
+};
+
+struct ValVirtBase {
+    virtual ~ValVirtBase() = default;
+    virtual int run() { return 0; }
+};
+int ok_virtual_value_receiver() {
+    ValVirtBase b;
+    return b.run();
+}
+struct ValVirtDerived : ValVirtBase {
+    int run() override { return 1 + ok_virtual_value_receiver(); }
+};
+
+struct SibVirtBase {
+    virtual ~SibVirtBase() = default;
+    virtual int run() { return 0; }
+};
+struct SibVirtA : SibVirtBase {
+    int run() override { return 0; }
+};
+int ok_virtual_sibling_ref(SibVirtA& a) {
+    return a.run();
+}
+struct SibVirtB : SibVirtBase {
+    SibVirtA a;
+    int run() override { return 1 + ok_virtual_sibling_ref(a); }
+};
+
+struct BudgetVirtBase {
+    virtual ~BudgetVirtBase() = default;
+    virtual int run(safecpp::recursion_budget<16> b) = 0;
+};
+int ok_virtual_budget_descent(BudgetVirtBase& obj, safecpp::recursion_budget<16> b) {
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return 0;
+    return obj.run(next);
+}
+struct BudgetVirtDerived : BudgetVirtBase {
+    int run(safecpp::recursion_budget<16> b) override {
+        return 1 + ok_virtual_budget_descent(*this, b);
+    }
+};
+
+// Finding 2: reachability of implicit member/base destruction in user-defined dtors.
+#if !defined(__cpp_exceptions)
+void ok_dtor_noreturn_member();
+struct NoRetMem {
+    ~NoRetMem() { ok_dtor_noreturn_member(); }
+};
+struct NoRetMemOwner {
+    NoRetMem m;
+    ~NoRetMemOwner() { stop_noreturn_noexcept_test(); }
+};
+void ok_dtor_noreturn_member() {
+    NoRetMemOwner o;
+    (void)o;
+}
+
+void ok_dtor_noreturn_base();
+struct NoRetBase {
+    ~NoRetBase() { ok_dtor_noreturn_base(); }
+};
+struct NoRetBaseOwner : NoRetBase {
+    ~NoRetBaseOwner() { stop_noreturn_noexcept_test(); }
+};
+void ok_dtor_noreturn_base() {
+    NoRetBaseOwner o;
+    (void)o;
+}
+
+void ok_dtor_noreturn_array_member();
+struct NoRetArrMem {
+    ~NoRetArrMem() { ok_dtor_noreturn_array_member(); }
+};
+struct NoRetArrOwner {
+    NoRetArrMem arr[2];
+    ~NoRetArrOwner() { stop_noreturn_noexcept_test(); }
+};
+void ok_dtor_noreturn_array_member() {
+    NoRetArrOwner o;
+    (void)o;
+}
+#endif
+
+void bad_dtor_normal_member();
+struct NormMem {
+    ~NormMem() { bad_dtor_normal_member(); }  // expected-warning {{mutually recursive call to 'bad_dtor_normal_member' participates in an unbounded cycle with '~NormMem'}}
+};
+struct NormMemOwner {
+    NormMem m;
+    ~NormMemOwner() {}  // expected-warning {{mutually recursive call to '~NormMem' participates in an unbounded cycle with '~NormMemOwner'}}
+};
+void bad_dtor_normal_member() {
+    NormMemOwner o;  // expected-warning {{mutually recursive call to '~NormMemOwner' participates in an unbounded cycle with 'bad_dtor_normal_member'}}
+    (void)o;
+}
+
+void bad_dtor_normal_base();
+struct NormBase {
+    ~NormBase() { bad_dtor_normal_base(); }  // expected-warning {{mutually recursive call to 'bad_dtor_normal_base' participates in an unbounded cycle with '~NormBase'}}
+};
+struct NormBaseOwner : NormBase {
+    ~NormBaseOwner() {}  // expected-warning {{mutually recursive call to '~NormBase' participates in an unbounded cycle with '~NormBaseOwner'}}
+};
+void bad_dtor_normal_base() {
+    NormBaseOwner o;  // expected-warning {{mutually recursive call to '~NormBaseOwner' participates in an unbounded cycle with 'bad_dtor_normal_base'}}
+    (void)o;
+}
+
+void bad_dtor_normal_array_member();
+struct NormArrMem {
+    ~NormArrMem() { bad_dtor_normal_array_member(); }  // expected-warning {{mutually recursive call to 'bad_dtor_normal_array_member' participates in an unbounded cycle with '~NormArrMem'}}
+};
+struct NormArrOwner {
+    NormArrMem arr[2];
+    ~NormArrOwner() {}  // expected-warning {{mutually recursive call to '~NormArrMem' participates in an unbounded cycle with '~NormArrOwner'}}
+};
+void bad_dtor_normal_array_member() {
+    NormArrOwner o;  // expected-warning {{mutually recursive call to '~NormArrOwner' participates in an unbounded cycle with 'bad_dtor_normal_array_member'}}
+    (void)o;
+}
+
+#if defined(__cpp_exceptions)
+void ok_dtor_noexcept_noreturn_member();
+struct NoexceptNoRetMem {
+    ~NoexceptNoRetMem() { ok_dtor_noexcept_noreturn_member(); }
+};
+struct NoexceptNoRetOwner {
+    NoexceptNoRetMem m;
+    ~NoexceptNoRetOwner() { stop_noreturn_noexcept_test(); }
+};
+void ok_dtor_noexcept_noreturn_member() {
+    NoexceptNoRetOwner o;
+    (void)o;
+}
+
+void bad_dtor_throwing_member();
+struct ThrowMem {
+    ~ThrowMem() { bad_dtor_throwing_member(); }  // expected-warning {{mutually recursive call to 'bad_dtor_throwing_member' participates in an unbounded cycle with '~ThrowMem'}}
+};
+struct ThrowMemOwner {
+    ThrowMem m;
+    ~ThrowMemOwner() {  // expected-warning {{mutually recursive call to '~ThrowMem' participates in an unbounded cycle with '~ThrowMemOwner'}}
+        may_throw_temp_test();
+        stop_noreturn_noexcept_test();
+    }
+};
+void bad_dtor_throwing_member() {
+    ThrowMemOwner o;  // expected-warning {{mutually recursive call to '~ThrowMemOwner' participates in an unbounded cycle with 'bad_dtor_throwing_member'}}
+    (void)o;
+}
+
+void bad_dtor_throwing_base();
+struct ThrowBase {
+    ~ThrowBase() { bad_dtor_throwing_base(); }  // expected-warning {{mutually recursive call to 'bad_dtor_throwing_base' participates in an unbounded cycle with '~ThrowBase'}}
+};
+struct ThrowBaseOwner : ThrowBase {
+    ~ThrowBaseOwner() {  // expected-warning {{mutually recursive call to '~ThrowBase' participates in an unbounded cycle with '~ThrowBaseOwner'}}
+        may_throw_temp_test();
+        stop_noreturn_noexcept_test();
+    }
+};
+void bad_dtor_throwing_base() {
+    ThrowBaseOwner o;  // expected-warning {{mutually recursive call to '~ThrowBaseOwner' participates in an unbounded cycle with 'bad_dtor_throwing_base'}}
+    (void)o;
+}
+#endif

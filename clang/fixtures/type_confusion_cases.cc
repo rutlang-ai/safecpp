@@ -6508,3 +6508,46 @@ int bad_union_copy_ctor_reinterpret_non_identity() {
     OtherCopyRawPair dst = reinterpret_cast<OtherCopyRawPair&>(src);  // expected-warning {{[type] type confusion: reinterpret_cast between unrelated record types 'RawPair&' and 'OtherCopyRawPair&'}}
     return dst.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
+
+// Sol Round 51 regression: inner move/rvalue cast inside copy/lvalue-ref/const-rref
+// must not flip `is_move = true`.
+union CustomCopyDefaultMoveU {
+    int a;
+    float b;
+    CustomCopyDefaultMoveU() = default;
+    CustomCopyDefaultMoveU(const CustomCopyDefaultMoveU&) : b(2.0f) {}
+    CustomCopyDefaultMoveU(CustomCopyDefaultMoveU&&) = default;
+};
+
+struct CustomCopyDefaultMoveOuter {
+    CustomCopyDefaultMoveU u;
+};
+
+int bad_struct_copy_lref_wrapping_std_move() {
+    CustomCopyDefaultMoveOuter src{};
+    src.u.a = 1;
+    CustomCopyDefaultMoveOuter dst = static_cast<const CustomCopyDefaultMoveOuter&>(std::move(src));
+    return dst.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_struct_copy_lref_wrapping_rref_cast() {
+    CustomCopyDefaultMoveOuter src{};
+    src.u.a = 1;
+    CustomCopyDefaultMoveOuter dst =
+        static_cast<const CustomCopyDefaultMoveOuter&>(static_cast<CustomCopyDefaultMoveOuter&&>(src));
+    return dst.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_struct_copy_const_rref_cast() {
+    CustomCopyDefaultMoveOuter src{};
+    src.u.a = 1;
+    CustomCopyDefaultMoveOuter dst = static_cast<const CustomCopyDefaultMoveOuter&&>(src);
+    return dst.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_struct_real_move_with_custom_copy() {
+    CustomCopyDefaultMoveOuter src{};
+    src.u.a = 1;
+    CustomCopyDefaultMoveOuter dst = std::move(src);
+    return dst.u.a;
+}

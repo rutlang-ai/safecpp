@@ -1683,8 +1683,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             }
             // Copy from another tracked union object.
             PathKey src_key;
-            if (has_trivial_union_copy_or_move(rd, is_move_op || (init && init->isXValue()),
-                                               is_assign) &&
+            if (has_trivial_union_copy_or_move(
+                    rd,
+                    is_move_op ||
+                        (!is_assign && init && init->isXValue() &&
+                         !init->getType().isConstQualified()),
+                    is_assign) &&
                 extract_path_key(unwrap_move_forward_cast(init), src_key)) {
                 copy_union_and_nested(state, prefix, src_key, src_state);
                 return;
@@ -1701,13 +1705,20 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
         // Unwrap implicit copy/move construction (`Outer b = a;`, `Outer b = Outer(a);`,
         // `Outer b(static_cast<Outer&&>(a));`).
-        bool is_move = is_move_op || (init && init->isXValue());
+        bool is_move = is_move_op ||
+                       (!is_assign && init && init->isXValue() &&
+                        !init->getType().isConstQualified());
+        bool saw_copy_or_lref = (is_assign && !is_move_op);
         const Expr* copy_src = strip_trivial(init);
         for (unsigned depth = 0; copy_src && depth < 8; ++depth) {
             if (const auto* ce = dyn_cast<CXXConstructExpr>(copy_src)) {
                 if (ce->getConstructor()->isCopyOrMoveConstructor() &&
                     !ce->getConstructor()->isUserProvided() && ce->getNumArgs() == 1) {
-                    if (ce->getConstructor()->isMoveConstructor()) is_move = true;
+                    if (ce->getConstructor()->isMoveConstructor()) {
+                        if (!saw_copy_or_lref) is_move = true;
+                    } else {
+                        saw_copy_or_lref = true;
+                    }
                     copy_src = strip_trivial(ce->getArg(0));
                     continue;
                 }
@@ -1722,19 +1733,35 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 continue;
             }
             if (const auto* ec = dyn_cast<ExplicitCastExpr>(copy_src); is_identity_ref_cast(ec)) {
-                if (ec->getTypeAsWritten()->isRValueReferenceType()) is_move = true;
+                const QualType dst_w = ec->getTypeAsWritten().getCanonicalType();
+                if (dst_w->isRValueReferenceType() &&
+                    !dst_w.getNonReferenceType().isConstQualified()) {
+                    if (!saw_copy_or_lref) is_move = true;
+                } else {
+                    saw_copy_or_lref = true;
+                }
                 copy_src = strip_trivial(ec->getSubExpr());
                 continue;
             }
             if (const auto* call = dyn_cast<CallExpr>(copy_src)) {
                 const FunctionDecl* callee = call->getDirectCallee();
                 if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
-                    call->getNumArgs() == 1 &&
-                    (callee->getName() == "move" || callee->getName() == "forward" ||
-                     callee->getName() == "as_const")) {
-                    if (callee->getName() != "as_const") is_move = true;
-                    copy_src = strip_trivial(call->getArg(0));
-                    continue;
+                    call->getNumArgs() == 1) {
+                    const llvm::StringRef nm = callee->getName();
+                    if (nm == "as_const") {
+                        saw_copy_or_lref = true;
+                        copy_src = strip_trivial(call->getArg(0));
+                        continue;
+                    }
+                    if (nm == "move" || nm == "forward") {
+                        if (call->isXValue() && !call->getType().isConstQualified()) {
+                            if (!saw_copy_or_lref) is_move = true;
+                        } else {
+                            saw_copy_or_lref = true;
+                        }
+                        copy_src = strip_trivial(call->getArg(0));
+                        continue;
+                    }
                 }
             }
             break;

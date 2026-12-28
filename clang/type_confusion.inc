@@ -2618,6 +2618,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
     struct GlvalueReadInfo {
         bool allow_cis = true;
+        const char* verb = "read";
         llvm::SmallVector<AccessStep, 4> suffix;
     };
 
@@ -2633,7 +2634,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
         void record_glvalue_leaf(const Expr* e,
                                  bool allow_cis,
-                                 llvm::ArrayRef<AccessStep> rev_suffix) {
+                                 llvm::ArrayRef<AccessStep> rev_suffix,
+                                 const char* verb = "read") {
             const auto* bo_e = dyn_cast<BinaryOperator>(e);
             const bool is_ptrmem =
                 bo_e && (bo_e->getOpcode() == BO_PtrMemD || bo_e->getOpcode() == BO_PtrMemI);
@@ -2644,11 +2646,15 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             auto [it, inserted] = glvalue_read_leaves.try_emplace(e);
             if (inserted) {
                 it->second.allow_cis = allow_cis;
+                it->second.verb = verb;
                 it->second.suffix.assign(rev_suffix.rbegin(), rev_suffix.rend());
             } else {
                 if (!allow_cis) it->second.allow_cis = false;
                 if (it->second.suffix.size() != rev_suffix.size()) {
                     it->second.allow_cis = false;
+                }
+                if (llvm::StringRef(verb) != "read") {
+                    it->second.verb = verb;
                 }
             }
         }
@@ -2657,7 +2663,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                         bool allow_cis,
                                         llvm::SmallVectorImpl<AccessStep>& rev_suffix,
                                         bool wrapped = false,
-                                        unsigned depth = 0) {
+                                        unsigned depth = 0,
+                                        const char* verb = "read") {
             if (!e || depth > 16) return;
             e = strip_trivial(e);
             if (!e) return;
@@ -2666,17 +2673,18 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     uo && uo->getOpcode() == UO_AddrOf && !rev_suffix.empty() &&
                     rev_suffix.back().is_deref) {
                     const AccessStep saved = rev_suffix.pop_back_val();
-                    record_glvalue_leaf(strip_trivial(uo->getSubExpr()), allow_cis, rev_suffix);
+                    record_glvalue_leaf(strip_trivial(uo->getSubExpr()), allow_cis, rev_suffix,
+                                        verb);
                     rev_suffix.push_back(saved);
                     return;
                 }
-                record_glvalue_leaf(e, allow_cis, rev_suffix);
+                record_glvalue_leaf(e, allow_cis, rev_suffix, verb);
                 return;
             }
             if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
                 if (bo->getOpcode() == BO_Comma) {
                     record_glvalue_read_leaves(bo->getRHS(), allow_cis, rev_suffix, true,
-                                               depth + 1);
+                                               depth + 1, verb);
                     return;
                 }
                 if (bo->getOpcode() == BO_PtrMemD || bo->getOpcode() == BO_PtrMemI) {
@@ -2692,7 +2700,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                             ++pushed;
                         }
                         record_glvalue_read_leaves(bo->getLHS(), allow_cis, rev_suffix, wrapped,
-                                                   depth + 1);
+                                                   depth + 1, verb);
                         rev_suffix.truncate(rev_suffix.size() - pushed);
                     } else if (expr_contains_glvalue_combinator(bo->getLHS())) {
                         QualType lty = bo->getLHS()->getType().getCanonicalType();
@@ -2701,10 +2709,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         }
                         llvm::SmallVector<AccessStep, 4> empty;
                         if (const RecordDecl* lrd = lty->getAsRecordDecl(); lrd && lrd->isUnion()) {
-                            record_glvalue_leaf(bo, /*allow_cis=*/false, empty);
+                            record_glvalue_leaf(bo, /*allow_cis=*/false, empty, verb);
                         } else {
                             record_glvalue_read_leaves(bo->getLHS(), /*allow_cis=*/false, empty,
-                                                       wrapped, depth + 1);
+                                                       wrapped, depth + 1, verb);
                         }
                     }
                     return;
@@ -2713,23 +2721,23 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             }
             if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
                 record_glvalue_read_leaves(co->getTrueExpr(), allow_cis, rev_suffix, true,
-                                           depth + 1);
+                                           depth + 1, verb);
                 record_glvalue_read_leaves(co->getFalseExpr(), allow_cis, rev_suffix, true,
-                                           depth + 1);
+                                           depth + 1, verb);
                 return;
             }
             if (const auto* bco = dyn_cast<BinaryConditionalOperator>(e)) {
                 record_glvalue_read_leaves(bco->getCommon(), allow_cis, rev_suffix, true,
-                                           depth + 1);
+                                           depth + 1, verb);
                 record_glvalue_read_leaves(bco->getFalseExpr(), allow_cis, rev_suffix, true,
-                                           depth + 1);
+                                           depth + 1, verb);
                 return;
             }
             if (const auto* ice = dyn_cast<ImplicitCastExpr>(e)) {
                 const auto ck = ice->getCastKind();
                 if (ck == CK_LValueToRValue || ck == CK_ArrayToPointerDecay) {
                     record_glvalue_read_leaves(ice->getSubExpr(), allow_cis, rev_suffix, wrapped,
-                                               depth + 1);
+                                               depth + 1, verb);
                     return;
                 }
                 if (ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase) {
@@ -2745,7 +2753,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         rev_suffix.push_back({nullptr, false, false, *it});
                     }
                     record_glvalue_read_leaves(ice->getSubExpr(), allow_cis, rev_suffix, wrapped,
-                                               depth + 1);
+                                               depth + 1, verb);
                     rev_suffix.truncate(old_sz);
                     return;
                 }
@@ -2775,14 +2783,14 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     rev_suffix.push_back({nullptr, true, false});
                 }
                 record_glvalue_read_leaves(me->getBase(), allow_cis, rev_suffix, wrapped,
-                                           depth + 1);
+                                           depth + 1, verb);
                 rev_suffix.truncate(old_sz);
                 return;
             }
             if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
                 rev_suffix.push_back({nullptr, false, true});
                 record_glvalue_read_leaves(ase->getBase(), allow_cis, rev_suffix, wrapped,
-                                           depth + 1);
+                                           depth + 1, verb);
                 rev_suffix.pop_back();
                 return;
             }
@@ -2791,11 +2799,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     if (!isa<CXXThisExpr>(uo->getSubExpr()->IgnoreParenImpCasts())) {
                         rev_suffix.push_back({nullptr, true, false});
                         record_glvalue_read_leaves(uo->getSubExpr(), allow_cis, rev_suffix,
-                                                   wrapped, depth + 1);
+                                                   wrapped, depth + 1, verb);
                         rev_suffix.pop_back();
                     } else {
                         record_glvalue_read_leaves(uo->getSubExpr(), allow_cis, rev_suffix,
-                                                   wrapped, depth + 1);
+                                                   wrapped, depth + 1, verb);
                     }
                     return;
                 }
@@ -2803,7 +2811,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     rev_suffix.back().is_deref) {
                     const AccessStep saved = rev_suffix.pop_back_val();
                     record_glvalue_read_leaves(uo->getSubExpr(), allow_cis, rev_suffix, wrapped,
-                                               depth + 1);
+                                               depth + 1, verb);
                     rev_suffix.push_back(saved);
                     return;
                 }
@@ -2815,7 +2823,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     (callee->getName() == "move" || callee->getName() == "forward") &&
                     call->getNumArgs() == 1) {
                     record_glvalue_read_leaves(call->getArg(0), allow_cis, rev_suffix, wrapped,
-                                               depth + 1);
+                                               depth + 1, verb);
                 }
             }
         }
@@ -2924,10 +2932,27 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
 
         bool VisitCXXMemberCallExpr(CXXMemberCallExpr* mc) {
-            if (mc && isa_and_nonnull<CXXDestructorDecl>(mc->getMethodDecl())) {
-                if (mc->getImplicitObjectArgument()) {
-                    dtor_targets.insert(mc->getImplicitObjectArgument()->IgnoreParens());
+            if (!mc) return true;
+            const CXXMethodDecl* md = mc->getMethodDecl();
+            const bool is_dtor = (md && isa<CXXDestructorDecl>(md));
+            const Expr* obj = mc->getImplicitObjectArgument();
+            if (is_dtor && obj) {
+                dtor_targets.insert(obj->IgnoreParens());
+            }
+            if (obj && expr_contains_glvalue_combinator(obj)) {
+                llvm::SmallVector<AccessStep, 4> rev_suffix;
+                const Expr* callee = strip_trivial(mc->getCallee());
+                bool is_arrow = false;
+                if (const auto* me = dyn_cast_or_null<MemberExpr>(callee)) {
+                    is_arrow = me->isArrow();
+                } else if (const auto* bo = dyn_cast_or_null<BinaryOperator>(callee)) {
+                    is_arrow = (bo->getOpcode() == BO_PtrMemI);
                 }
+                if (is_arrow && !isa<CXXThisExpr>(obj->IgnoreParenImpCasts())) {
+                    rev_suffix.push_back({nullptr, true, false});
+                }
+                record_glvalue_read_leaves(obj, /*allow_cis=*/false, rev_suffix, false, 0,
+                                           is_dtor ? "destroy" : "read");
             }
             return true;
         }
@@ -2950,15 +2975,23 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
 
         bool VisitCXXOperatorCallExpr(CXXOperatorCallExpr* oce) {
-            if (!oce || oce->getOperator() != OO_Equal || oce->getNumArgs() != 2) return true;
+            if (!oce || oce->getNumArgs() == 0) return true;
             const auto* md = dyn_cast_or_null<CXXMethodDecl>(oce->getDirectCallee());
             const bool is_trivial_copy_or_move_assign =
-                !md || (md->isTrivial() &&
-                        (md->isCopyAssignmentOperator() || md->isMoveAssignmentOperator()));
-            if (!is_trivial_copy_or_move_assign) return true;
-            const bool is_const =
-                !md || md->getNumParams() == 0 || is_const_ref_param(md->getParamDecl(0)->getType());
-            record_glvalue_read_leaves(oce->getArg(1), is_const);
+                oce->getOperator() == OO_Equal && oce->getNumArgs() == 2 &&
+                (!md || (md->isTrivial() &&
+                         (md->isCopyAssignmentOperator() || md->isMoveAssignmentOperator())));
+            if (is_trivial_copy_or_move_assign) {
+                const bool is_const = !md || md->getNumParams() == 0 ||
+                                      is_const_ref_param(md->getParamDecl(0)->getType());
+                record_glvalue_read_leaves(oce->getArg(1), is_const);
+                return true;
+            }
+            if (md && !md->isStatic() && expr_contains_glvalue_combinator(oce->getArg(0))) {
+                llvm::SmallVector<AccessStep, 4> rev_suffix;
+                record_glvalue_read_leaves(oce->getArg(0), /*allow_cis=*/false, rev_suffix, false,
+                                           0, "read");
+            }
             return true;
         }
     };
@@ -3079,6 +3112,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (!e || depth > 16) return;
             e = unwrap_std_move_forward(e);
             if (!e) return;
+            if (const auto* ec = dyn_cast<ExplicitCastExpr>(e);
+                ec && ec->getTypeAsWritten()->isReferenceType()) {
+                invalidate_glvalue_targets(ec->getSubExpr(), depth + 1);
+                return;
+            }
             if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
                 if (bo->getOpcode() == BO_Comma) {
                     invalidate_glvalue_targets(bo->getRHS(), depth + 1);
@@ -3153,6 +3191,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (!e || depth > 16) return;
             e = unwrap_std_move_forward(e);
             if (!e) return;
+            if (const auto* ec = dyn_cast<ExplicitCastExpr>(e);
+                ec && ec->getTypeAsWritten()->isReferenceType()) {
+                invalidate_escaped_expr(ec->getSubExpr(), depth + 1);
+                return;
+            }
             if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
                 if (bo->getOpcode() == BO_Comma) {
                     invalidate_escaped_expr(bo->getRHS(), depth + 1);
@@ -3193,6 +3236,26 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 state.invalidate_guards_prefix(key);
             }
             const UnionAccessChain chain = extract_union_chain(e);
+            if (chain.has_root && !has_key && !chain_has_union_member(chain)) {
+                PathKey prefix;
+                prefix.root = chain.is_this_root ? nullptr : chain.root;
+                bool prefix_ok = true;
+                for (const AccessStep& st : chain.steps) {
+                    if (st.is_array_elem) {
+                        prefix_ok = false;
+                        break;
+                    }
+                    prefix.fields.push_back(st.as_key_decl());
+                }
+                if (prefix_ok) {
+                    if (!chain.is_this_root && chain.root != nullptr) {
+                        state.escaped_roots.insert(chain.root);
+                        if (prefix.fields.empty()) state.invalidate_var_aliases(chain.root);
+                    }
+                    state.invalidate_union_prefix(prefix);
+                    state.invalidate_guards_prefix(prefix);
+                }
+            }
             if (chain_has_union_member(chain) && chain.has_root) {
                 if (!chain.is_this_root && chain.root != nullptr) {
                     state.escaped_roots.insert(chain.root);
@@ -3249,7 +3312,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (it != pre.glvalue_read_leaves.end() &&
                     pre.non_read_union_exprs.count(e->IgnoreParens()) == 0 &&
                     pre.dtor_targets.count(e->IgnoreParens()) == 0) {
-                    self.check_union_access(e, state, it->second.allow_cis, "read",
+                    self.check_union_access(e, state, it->second.allow_cis, it->second.verb,
                                             e->getSourceRange(), it->second.suffix);
                 }
             }
@@ -3340,6 +3403,14 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     return true;
                 }
             }
+            if (!cfg_stmts.empty()) {
+                if (auto* uo = dyn_cast<UnaryOperator>(s); uo && uo->getOpcode() == UO_AddrOf) {
+                    if (!TraverseStmt(uo->getSubExpr())) return false;
+                    VisitUnaryOperator(uo);
+                    check_glvalue_read_leaf(s);
+                    return true;
+                }
+            }
             const bool ok = RecursiveASTVisitor<StmtFlow>::TraverseStmt(s);
             check_glvalue_read_leaf(s);
             return ok;
@@ -3409,6 +3480,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 e = unwrap_std_move_forward(call->getArg(0));
             }
             if (!e) return;
+            if (const auto* ec = dyn_cast<ExplicitCastExpr>(e)) {
+                const QualType dst_w = ec->getTypeAsWritten().getCanonicalType();
+                if (dst_w->isReferenceType() || dst_w->isPointerType()) {
+                    record_const_alias(ec->getSubExpr(), depth + 1);
+                    return;
+                }
+            }
             if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
                 if (bo->getOpcode() == BO_Comma) {
                     record_const_alias(bo->getRHS(), depth + 1);
@@ -3947,7 +4025,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 const QualType pt = is_ptr ? uo->getType()->getPointeeType() : QualType{};
                 const bool escapes =
                     is_ptr && (!pt.isConstQualified() || type_exposes_mutable_union(pt));
-                if (diagnose && !suppress_nested && (!escapes || (is_ptr && pt.isConstQualified()))) {
+                if (diagnose && !suppress_nested &&
+                    (!escapes || (is_ptr && pt.isConstQualified())) &&
+                    pre.glvalue_read_leaves.count(strip_trivial(sub)) == 0) {
                     self.check_union_access(sub, state, true, "read", uo->getSourceRange());
                 }
                 if (escapes) {
@@ -4448,7 +4528,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (const auto* mc = dyn_cast<CXXMemberCallExpr>(call)) {
                 const CXXMethodDecl* md = mc->getMethodDecl();
                 const Expr* obj = mc->getImplicitObjectArgument();
-                if (diagnose && !suppress_nested && obj) {
+                if (diagnose && !suppress_nested && obj &&
+                    !expr_contains_glvalue_combinator(obj)) {
                     self.check_union_access(
                         obj, state, /*allow_cis=*/false,
                         (md && isa<CXXDestructorDecl>(md)) ? "destroy" : "read",
@@ -4568,7 +4649,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 const Expr* arg = call->getArg(i);
                 if (i == 0 && param_offset == 1) {
                     const auto* md = cast<CXXMethodDecl>(callee);
-                    if (diagnose && !suppress_nested) {
+                    if (diagnose && !suppress_nested && !expr_contains_glvalue_combinator(arg)) {
                         self.check_union_access(arg, state, /*allow_cis=*/false, "read",
                                                 arg->getSourceRange());
                     }

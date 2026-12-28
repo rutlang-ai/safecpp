@@ -5240,3 +5240,169 @@ int bad_comma_ptrmem_dynamic_member_base_read() {
     PtrMemStruct PtrMemUnion::* member = &PtrMemUnion::s;
     return (((void)0, u).*member).x;  // expected-warning {{[type] unproven active union member via member pointer on read}}
 }
+
+// 86. Round 44: whole-object reference escapes through same-type explicit casts
+struct CastRefWrap {
+    RawPair u;
+};
+
+union CastMutUnion {
+    int a;
+    float b;
+    void mutate() { b = 2.0f; }
+};
+
+int bad_static_cast_ref_escape() {
+    RawPair u{.a = 1};
+    RawPair& r = static_cast<RawPair&>(u);
+    r.b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_cstyle_ref_escape() {
+    RawPair u{.a = 1};
+    RawPair& r = (RawPair&)u;
+    r.b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_static_cast_member_union_ref_escape() {
+    CastRefWrap w{{.a = 1}};
+    RawPair& r = static_cast<RawPair&>(w.u);
+    r.b = 2.0f;
+    return w.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_static_cast_const_ref_then_const_cast() {
+    RawPair u{.a = 1};
+    const RawPair& cr = static_cast<const RawPair&>(u);
+    const_cast<RawPair&>(cr).b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_static_cast_member_mutate() {
+    CastMutUnion u{.a = 1};
+    static_cast<CastMutUnion&>(u).mutate();
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_static_cast_assign_target() {
+    RawPair u{.a = 1};
+    RawPair other{.b = 2.0f};
+    static_cast<RawPair&>(u) = other;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_comma_static_cast_ref_escape() {
+    RawPair u{.a = 1};
+    RawPair& r = ((void)0, static_cast<RawPair&>(u));
+    r.b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_static_cast_const_ref_no_mutation() {
+    RawPair u{.a = 1};
+    const RawPair& cr = static_cast<const RawPair&>(u);
+    (void)cr;
+    return u.a;
+}
+
+// 87. Round 44: glvalue combinator receivers on member and operator calls
+struct RecvS {
+    int x;
+    int get() const { return x; }
+    void mutate() { x = 42; }
+    int operator()() const { return x; }
+};
+
+union RecvUnion {
+    RecvS s;
+    float b;
+};
+
+struct NonTrivAssignS {
+    int x;
+    NonTrivAssignS& operator=(const NonTrivAssignS& rhs) {
+        x = rhs.x;
+        return *this;
+    }
+};
+
+union NonTrivAssignUnion {
+    NonTrivAssignS s;
+    float b;
+};
+
+int bad_comma_receiver_const_method() {
+    RecvUnion u{.b = 2.0f};
+    return ((void)0, u.s).get();  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'b')}}
+}
+
+int bad_cond_receiver_const_method(bool cond) {
+    RecvUnion u{.b = 2.0f};
+    RecvS other{3};
+    return (cond ? u.s : other).get();  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'b')}}
+}
+
+int bad_comma_base_member_receiver_method() {
+    RecvUnion u{.b = 2.0f};
+    return ((void)0, u).s.get();  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'b')}}
+}
+
+int bad_comma_arrow_member_receiver_method(RecvUnion* p) {
+    p->b = 2.0f;
+    return ((void)0, p)->s.get();  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'b')}}
+}
+
+int bad_comma_addr_arrow_receiver_method() {
+    RecvUnion u{.b = 2.0f};
+    return ((void)0, &u.s)->get();  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'b')}}
+}
+
+int bad_addr_comma_arrow_receiver_method() {
+    RecvUnion u{.b = 2.0f};
+    return (&((void)0, u.s))->get();  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'b')}}
+}
+
+void bad_comma_receiver_mutate_inactive() {
+    RecvUnion u{.b = 2.0f};
+    ((void)0, u.s).mutate();  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'b')}}
+}
+
+int bad_comma_receiver_operator_call() {
+    RecvUnion u{.b = 2.0f};
+    return ((void)0, u.s)();  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'b')}}
+}
+
+void bad_comma_receiver_explicit_dtor() {
+    RecvUnion u{.b = 2.0f};
+    ((void)0, u.s).~RecvS();  // expected-warning {{[type] union type confusion: accessing inactive member 's' (active member is 'b')}}
+}
+
+int bad_comma_receiver_ptrmem_arrow_call() {
+    RecvUnion u{.b = 2.0f};
+    int (RecvS::*mfn)() const = &RecvS::get;
+    return (((void)0, &u.s)->*mfn)();  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'b')}}
+}
+
+void bad_comma_receiver_nontriv_assign() {
+    NonTrivAssignUnion u{.b = 2.0f};
+    NonTrivAssignS rhs{5};
+    ((void)0, u.s) = rhs;  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'b')}}
+}
+
+int ok_comma_receiver_active_call() {
+    RecvUnion u{.s = {7}};
+    return ((void)0, u.s).get();
+}
+
+int ok_cond_receiver_branch_local_call(bool cond) {
+    RecvUnion u{};
+    RecvS other{9};
+    return (cond ? (u.s.x = 1, u.s) : other).get();
+}
+
+void ok_comma_receiver_active_dtor() {
+    RecvUnion u{.s = {7}};
+    ((void)0, u.s).~RecvS();
+}

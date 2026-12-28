@@ -3194,9 +3194,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             const auto op = uo->getOpcode();
             const Expr* target = strip_glvalue_comma(uo->getSubExpr());
             if ((op == UO_PreInc || op == UO_PostInc || op == UO_PreDec ||
-                 op == UO_PostDec) &&
-                (isa_and_nonnull<ConditionalOperator>(target) ||
-                 isa_and_nonnull<BinaryConditionalOperator>(target))) {
+                 op == UO_PostDec) && expr_contains_glvalue_combinator(target)) {
                 record_glvalue_read_leaves(uo->getSubExpr(), /*allow_cis=*/false);
             }
             return true;
@@ -3205,8 +3203,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         bool VisitCompoundAssignOperator(CompoundAssignOperator* cao) {
             if (!cao) return true;
             const Expr* target = strip_glvalue_comma(cao->getLHS());
-            if (isa_and_nonnull<ConditionalOperator>(target) ||
-                isa_and_nonnull<BinaryConditionalOperator>(target)) {
+            if (expr_contains_glvalue_combinator(target)) {
                 record_glvalue_read_leaves(cao->getLHS(), /*allow_cis=*/false);
             }
             return true;

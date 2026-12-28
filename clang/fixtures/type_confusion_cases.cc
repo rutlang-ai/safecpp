@@ -4771,6 +4771,32 @@ void ok_glvalue_cond_increment_active(bool cond) {
     ++(cond ? u.a : u.a);
 }
 
+struct GlvalueNestedMember { float x; };
+union GlvalueNestedUnion {
+    GlvalueNestedMember s;
+    int a;
+};
+
+void bad_glvalue_nested_cond_compound_update(bool cond) {
+    GlvalueNestedUnion u{.a = 1};
+    (cond ? u.s : u.s).x += 1.0f;  // expected-warning 2 {{[type] union type confusion: reading inactive member 's' (active member is 'a')}}
+}
+
+void bad_glvalue_nested_cond_increment(bool cond) {
+    GlvalueNestedUnion u{.a = 1};
+    ++(cond ? u.s : u.s).x;  // expected-warning 2 {{[type] union type confusion: reading inactive member 's' (active member is 'a')}}
+}
+
+void ok_glvalue_nested_cond_updates(bool cond) {
+    GlvalueNestedUnion u{.s = {1.0f}};
+    (cond ? u.s : u.s).x += 1.0f;
+}
+
+void ok_glvalue_nested_cond_increment(bool cond) {
+    GlvalueNestedUnion u{.s = {1.0f}};
+    ++(cond ? u.s : u.s).x;
+}
+
 void bad_glvalue_comma_wrapped_cond_compound_update(bool cond) {
     SameTypePair u{.a = 1};
     ((void)0, (cond ? u.b : u.a)) += 1;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}

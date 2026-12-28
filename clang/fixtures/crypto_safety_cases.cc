@@ -7062,6 +7062,36 @@ void bad_rule_c_annotated_wipe_side_effects(u8 secret SAFECPP_SENSITIVE) {
     if (leaked) use_public(4);
 }
 
+void bad_rule_c_choose_expr_unselected_assignment(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = secret;
+    u8 ignored = __builtin_choose_expr(1, 0u, (out = 0u));
+    (void)ignored;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void good_rule_c_choose_expr_selected_assignment(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = secret;
+    u8 ignored = __builtin_choose_expr(1, (out = 0u), 0u);
+    (void)ignored;
+    if (out) use_public(2);
+}
+
+void bad_rule_c_generic_unselected_assignment(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = secret;
+    u8 ignored = _Generic(0, int: 0u, default: (out = 0u));
+    (void)ignored;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(3);
+}
+
+void good_rule_c_generic_selected_assignment(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = secret;
+    u8 ignored = _Generic(0, int: (out = 0u), default: 0u);
+    (void)ignored;
+    if (out) use_public(4);
+}
+
 void bad_rule_d_annotated_wipe_dirty_and_alias() {
     // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
     SAFECPP_SENSITIVE u8 key[4]{};

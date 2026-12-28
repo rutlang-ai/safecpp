@@ -6758,6 +6758,16 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!stmt || depth > 24) return;
         if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt))
             return;
+        if (const auto* choose = dyn_cast<ChooseExpr>(stmt)) {
+            if (!choose->isConditionDependent())
+                propagate_nested_construct_effects(choose->getChosenSubExpr(), state, depth + 1);
+            return;
+        }
+        if (const auto* generic = dyn_cast<GenericSelectionExpr>(stmt)) {
+            if (!generic->isResultDependent())
+                propagate_nested_construct_effects(generic->getResultExpr(), state, depth + 1);
+            return;
+        }
         for (const Stmt* child : stmt->children()) {
             if (child) propagate_nested_construct_effects(child, state, depth + 1);
         }
@@ -8530,6 +8540,16 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!stmt || depth > 24) return;
         if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt))
             return;
+        if (const auto* choose = dyn_cast<ChooseExpr>(stmt)) {
+            if (!choose->isConditionDependent())
+                apply_nested_assignments(choose->getChosenSubExpr(), state, depth + 1);
+            return;
+        }
+        if (const auto* generic = dyn_cast<GenericSelectionExpr>(stmt)) {
+            if (!generic->isResultDependent())
+                apply_nested_assignments(generic->getResultExpr(), state, depth + 1);
+            return;
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(stmt)) {
             apply_nested_assignments(cond->getCond(), state, depth + 1);
             return;
@@ -8572,6 +8592,16 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!stmt || depth > 24) return;
         if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt))
             return;
+        if (const auto* choose = dyn_cast<ChooseExpr>(stmt)) {
+            if (!choose->isConditionDependent())
+                weaken_nested_ptr_inc_dec(choose->getChosenSubExpr(), state, depth + 1);
+            return;
+        }
+        if (const auto* generic = dyn_cast<GenericSelectionExpr>(stmt)) {
+            if (!generic->isResultDependent())
+                weaken_nested_ptr_inc_dec(generic->getResultExpr(), state, depth + 1);
+            return;
+        }
         if (const auto* uop = dyn_cast<UnaryOperator>(stmt);
             uop && uop->isIncrementDecrementOp()) {
             weaken_ptr_targets(uop->getSubExpr(), state);

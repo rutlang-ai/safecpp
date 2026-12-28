@@ -2771,6 +2771,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         const Expr* default_arg_anchor = nullptr;
         llvm::SmallPtrSet<const ParmVarDecl*, 8> active_default_args;
         llvm::SmallPtrSet<const FieldDecl*, 8> active_default_inits;
+        llvm::SmallPtrSet<const InitListExpr*, 8> array_new_covered_inits;
 
     public:
         CallCollector(
@@ -3043,6 +3044,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
 
         static void collect_static_fn_targets(const Expr* e,
+                                              ASTContext& ast_ctx,
                                               llvm::SmallVectorImpl<const FunctionDecl*>& out,
                                               llvm::SmallPtrSetImpl<const VarDecl*>& seen_vars,
                                               llvm::SmallPtrSetImpl<const FunctionDecl*>& seen_fns,
@@ -3050,13 +3052,14 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (!e || depth > 16) return;
             e = e->IgnoreParens();
             if (const auto* ewc = dyn_cast<ExprWithCleanups>(e)) {
-                collect_static_fn_targets(ewc->getSubExpr(), out, seen_vars, seen_fns, depth + 1);
+                collect_static_fn_targets(ewc->getSubExpr(), ast_ctx, out, seen_vars, seen_fns,
+                                          depth + 1);
                 return;
             }
             if (const auto* imp = dyn_cast<ImplicitCastExpr>(e)) {
                 const CastKind ck = imp->getCastKind();
                 if (ck == CK_LValueToRValue || ck == CK_FunctionToPointerDecay || ck == CK_NoOp) {
-                    collect_static_fn_targets(imp->getSubExpr(), out, seen_vars, seen_fns,
+                    collect_static_fn_targets(imp->getSubExpr(), ast_ctx, out, seen_vars, seen_fns,
                                               depth + 1);
                 }
                 return;
@@ -3064,32 +3067,47 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (const auto* ec = dyn_cast<ExplicitCastExpr>(e)) {
                 const CastKind ck = ec->getCastKind();
                 if (ck == CK_NoOp || ck == CK_FunctionToPointerDecay) {
-                    collect_static_fn_targets(ec->getSubExpr(), out, seen_vars, seen_fns,
+                    collect_static_fn_targets(ec->getSubExpr(), ast_ctx, out, seen_vars, seen_fns,
                                               depth + 1);
                 }
                 return;
             }
             if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
                 if (uo->getOpcode() == UO_Deref || uo->getOpcode() == UO_AddrOf) {
-                    collect_static_fn_targets(uo->getSubExpr(), out, seen_vars, seen_fns,
+                    collect_static_fn_targets(uo->getSubExpr(), ast_ctx, out, seen_vars, seen_fns,
                                               depth + 1);
                 }
                 return;
             }
             if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
-                collect_static_fn_targets(cond->getTrueExpr(), out, seen_vars, seen_fns, depth + 1);
-                collect_static_fn_targets(cond->getFalseExpr(), out, seen_vars, seen_fns,
+                bool cond_val = false;
+                if (eval_const_bool(cond->getCond(), ast_ctx, cond_val)) {
+                    collect_static_fn_targets(cond_val ? cond->getTrueExpr() : cond->getFalseExpr(),
+                                              ast_ctx, out, seen_vars, seen_fns, depth + 1);
+                    return;
+                }
+                collect_static_fn_targets(cond->getTrueExpr(), ast_ctx, out, seen_vars, seen_fns,
+                                          depth + 1);
+                collect_static_fn_targets(cond->getFalseExpr(), ast_ctx, out, seen_vars, seen_fns,
                                           depth + 1);
                 return;
             }
             if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(e)) {
-                collect_static_fn_targets(bcond->getCommon(), out, seen_vars, seen_fns, depth + 1);
-                collect_static_fn_targets(bcond->getFalseExpr(), out, seen_vars, seen_fns,
+                bool cond_val = false;
+                if (eval_const_bool(bcond->getCommon(), ast_ctx, cond_val)) {
+                    collect_static_fn_targets(cond_val ? bcond->getCommon() : bcond->getFalseExpr(),
+                                              ast_ctx, out, seen_vars, seen_fns, depth + 1);
+                    return;
+                }
+                collect_static_fn_targets(bcond->getCommon(), ast_ctx, out, seen_vars, seen_fns,
+                                          depth + 1);
+                collect_static_fn_targets(bcond->getFalseExpr(), ast_ctx, out, seen_vars, seen_fns,
                                           depth + 1);
                 return;
             }
             if (const auto* bo = dyn_cast<BinaryOperator>(e); bo && bo->getOpcode() == BO_Comma) {
-                collect_static_fn_targets(bo->getRHS(), out, seen_vars, seen_fns, depth + 1);
+                collect_static_fn_targets(bo->getRHS(), ast_ctx, out, seen_vars, seen_fns,
+                                          depth + 1);
                 return;
             }
             if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
@@ -3108,12 +3126,14 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     if (!is_immutable) return;
                     const auto* vcanon = cast<VarDecl>(vd->getCanonicalDecl());
                     if (!seen_vars.insert(vcanon).second) return;
-                    collect_static_fn_targets(vd->getInit(), out, seen_vars, seen_fns, depth + 1);
+                    collect_static_fn_targets(vd->getInit(), ast_ctx, out, seen_vars, seen_fns,
+                                              depth + 1);
                 }
             }
         }
 
         static void resolve_call_targets(const CallExpr* call,
+                                         ASTContext& ast_ctx,
                                          llvm::SmallVectorImpl<const FunctionDecl*>& out) {
             if (!call) return;
             if (const FunctionDecl* direct = call->getDirectCallee()) {
@@ -3129,7 +3149,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (call->getCallee()) {
                 llvm::SmallPtrSet<const VarDecl*, 8> seen_vars;
                 llvm::SmallPtrSet<const FunctionDecl*, 4> seen_fns;
-                collect_static_fn_targets(call->getCallee(), out, seen_vars, seen_fns, 0);
+                collect_static_fn_targets(call->getCallee(), ast_ctx, out, seen_vars, seen_fns, 0);
             }
         }
 
@@ -3392,32 +3412,47 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
         }
 
-        bool is_array_new_init_list(const InitListExpr* ile) const {
-            if (!ile || ile->getType().isNull()) return false;
-            const bool is_array_ile = ile->getType()->isArrayType();
-            const Expr* cur = ile;
-            for (unsigned depth = 0; depth < 8; ++depth) {
-                const auto parents = ctx.getParents(*cur);
-                if (parents.size() != 1) return false;
-                if (const auto* ne = parents[0].get<CXXNewExpr>()) {
-                    return ne->isArray() && ne->getInitializer() == cur &&
-                           array_new_partial_dtor_may_run(ctx, ne);
-                }
-                if (is_array_ile) {
-                    if (const auto* outer_ile = parents[0].get<InitListExpr>();
-                        outer_ile && !outer_ile->getType().isNull() &&
-                        outer_ile->getType()->isArrayType()) {
-                        cur = outer_ile;
-                        continue;
+        void mark_array_new_covered_inits(const Expr* e, unsigned depth = 0) {
+            if (!e || depth > 16) return;
+            e = e->IgnoreParens();
+            const auto* ile = dyn_cast<InitListExpr>(e);
+            if (!ile) return;
+            const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            const InitListExpr* syn = ile->isSemanticForm() ? ile->getSyntacticForm() : ile;
+            bool newly_added = array_new_covered_inits.insert(ile).second;
+            if (sem) newly_added = array_new_covered_inits.insert(sem).second || newly_added;
+            if (syn) newly_added = array_new_covered_inits.insert(syn).second || newly_added;
+            if (!newly_added) return;
+            if (!sem) sem = ile;
+            if (sem->getType().isNull() || !sem->getType()->isArrayType()) return;
+            auto walk_children = [&](const InitListExpr* list) {
+                for (const Expr* child : list->inits()) {
+                    if (!child) continue;
+                    const Expr* unwrapped = child->IgnoreParens();
+                    if (const auto* child_ile = dyn_cast<InitListExpr>(unwrapped);
+                        child_ile && !child_ile->getType().isNull() &&
+                        child_ile->getType()->isArrayType()) {
+                        mark_array_new_covered_inits(child_ile, depth + 1);
                     }
                 }
-                if (const auto* paren = parents[0].get<ParenExpr>()) {
-                    cur = paren;
-                    continue;
+            };
+            walk_children(sem);
+            if (syn && syn != sem) walk_children(syn);
+            if (const Expr* filler = sem->getArrayFiller()) {
+                const Expr* unwrapped = filler->IgnoreParens();
+                if (const auto* child_ile = dyn_cast<InitListExpr>(unwrapped);
+                    child_ile && !child_ile->getType().isNull() &&
+                    child_ile->getType()->isArrayType()) {
+                    mark_array_new_covered_inits(child_ile, depth + 1);
                 }
-                return false;
             }
-            return false;
+        }
+
+        bool TraverseCXXNewExpr(CXXNewExpr* ne) {
+            if (ne && ne->isArray() && array_new_partial_dtor_may_run(ctx, ne)) {
+                mark_array_new_covered_inits(ne->getInitializer());
+            }
+            return RecursiveASTVisitor<CallCollector>::TraverseCXXNewExpr(ne);
         }
 
         bool TraverseInitListExpr(InitListExpr* ile) {
@@ -3432,7 +3467,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (Expr* filler = sem->getArrayFiller()) {
                 if (!TraverseStmt(filler)) return false;
             }
-            if (!is_array_new_init_list(ile)) {
+            if (array_new_covered_inits.count(ile) == 0 &&
+                array_new_covered_inits.count(sem) == 0) {
                 emit_partial_agg_cleanups(sem->getType(), sem->inits(), sem->getArrayFiller(),
                                           ile->getSourceRange());
             }
@@ -3616,7 +3652,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     bool VisitCallExpr(CallExpr* call) {
                         if (!call) return true;
                         llvm::SmallVector<const FunctionDecl*, 4> callees;
-                        CallCollector::resolve_call_targets(call, callees);
+                        CallCollector::resolve_call_targets(call, owner.ctx, callees);
                         for (const FunctionDecl* callee : callees) {
                             auto it = owner.func_index.find(callee->getCanonicalDecl());
                             if (it != owner.func_index.end()) {
@@ -3685,7 +3721,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         bool VisitCallExpr(CallExpr* call) {
             if (!call) return true;
             llvm::SmallVector<const FunctionDecl*, 4> callees;
-            resolve_call_targets(call, callees);
+            resolve_call_targets(call, ctx, callees);
             for (const FunctionDecl* callee : callees) {
                 if (const auto* md = dyn_cast<CXXMethodDecl>(callee);
                     md && is_dynamically_dispatched_call(call, md)) {
@@ -3931,7 +3967,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 bool VisitCallExpr(CallExpr* call) {
                     if (!call) return true;
                     llvm::SmallVector<const FunctionDecl*, 4> callees;
-                    CallCollector::resolve_call_targets(call, callees);
+                    CallCollector::resolve_call_targets(call, owner.ctx, callees);
                     for (const FunctionDecl* callee : callees) {
                         if (const auto* md = dyn_cast<CXXMethodDecl>(callee);
                             md && CallCollector::is_dynamically_dispatched_call(call, md)) {
@@ -5056,12 +5092,18 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
                 const uint64_t slot_bytes = CallArgRegs::kStackSlotBytes;
                 outgoing_args.emplace_back(effective_range(arg, fallback), slot_bytes);
-                call_bytes = saturating_add_u64(call_bytes, slot_bytes);
+                call_bytes = saturating_add_u64(align_up_saturating(call_bytes, slot_bytes),
+                                                slot_bytes);
                 return;
             }
             const QualType obj_ty = !param_ty.isNull() ? param_ty : arg->getType();
             uint64_t bytes = 0;
             if (!size_and_align_for_type(obj_ty, bytes)) return;
+            const int64_t raw_align = ctx.getTypeAlignInChars(obj_ty).getQuantity();
+            const uint64_t slot_align =
+                raw_align > 0 ? std::max<uint64_t>(CallArgRegs::kStackSlotBytes,
+                                                   static_cast<uint64_t>(raw_align))
+                              : CallArgRegs::kStackSlotBytes;
             const RecordDecl* obj_rec = obj_ty->getAsRecordDecl();
             const bool is_indirect_record =
                 obj_rec && obj_rec->isCompleteDefinition() && !obj_rec->canPassInRegisters();
@@ -5079,11 +5121,6 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
                 total_arg_bytes = saturating_add_u64(bytes, ptr_stack_bytes);
             } else if (bytes <= kBaseStackAlign) {
-                const int64_t raw_align = ctx.getTypeAlignInChars(obj_ty).getQuantity();
-                const uint64_t slot_align =
-                    raw_align > 0 ? std::max<uint64_t>(CallArgRegs::kStackSlotBytes,
-                                                       static_cast<uint64_t>(raw_align))
-                                  : CallArgRegs::kStackSlotBytes;
                 const uint64_t stack_bytes = std::max<uint64_t>(
                     CallArgRegs::kStackSlotBytes, align_up_saturating(bytes, slot_align));
                 if (obj_ty->isRecordType()) {
@@ -5148,7 +5185,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
             }
             outgoing_args.emplace_back(effective_range(arg, fallback), total_arg_bytes);
-            call_bytes = saturating_add_u64(call_bytes, total_arg_bytes);
+            call_bytes = saturating_add_u64(align_up_saturating(call_bytes, slot_align),
+                                            total_arg_bytes);
         }
 
         void record_var(const VarDecl* var, bool is_param) {

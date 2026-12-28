@@ -5603,3 +5603,54 @@ void bad_partial_agg_array_new_single_elem_rec() {
     }
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// Round 55 regressions: outgoing stack-arg alignment gaps & const-cond fn-ptrs
+// ---------------------------------------------------------------------------
+#define PAIR_INT_LD_1 int, long double
+#define PAIR_INT_LD_5 PAIR_INT_LD_1, PAIR_INT_LD_1, PAIR_INT_LD_1, PAIR_INT_LD_1, PAIR_INT_LD_1
+#define PAIR_INT_LD_20 PAIR_INT_LD_5, PAIR_INT_LD_5, PAIR_INT_LD_5, PAIR_INT_LD_5
+#define PAIR_INT_LD_100 PAIR_INT_LD_20, PAIR_INT_LD_20, PAIR_INT_LD_20, PAIR_INT_LD_20, PAIR_INT_LD_20
+#define PAIR_INT_LD_600 PAIR_INT_LD_100, PAIR_INT_LD_100, PAIR_INT_LD_100, PAIR_INT_LD_100, PAIR_INT_LD_100, PAIR_INT_LD_100
+
+#define ARG_INT_LD_1 0, 0.0L
+#define ARG_INT_LD_5 ARG_INT_LD_1, ARG_INT_LD_1, ARG_INT_LD_1, ARG_INT_LD_1, ARG_INT_LD_1
+#define ARG_INT_LD_20 ARG_INT_LD_5, ARG_INT_LD_5, ARG_INT_LD_5, ARG_INT_LD_5
+#define ARG_INT_LD_100 ARG_INT_LD_20, ARG_INT_LD_20, ARG_INT_LD_20, ARG_INT_LD_20, ARG_INT_LD_20
+#define ARG_INT_LD_600 ARG_INT_LD_100, ARG_INT_LD_100, ARG_INT_LD_100, ARG_INT_LD_100, ARG_INT_LD_100, ARG_INT_LD_100
+
+void sink_600_int_ld_pairs(PAIR_INT_LD_600);
+void bad_outgoing_arg_alignment_gaps() {  // expected-warning {{stack frame size of 'bad_outgoing_arg_alignment_gaps' (19104 bytes) exceeds limit (16384 bytes)}}
+    sink_600_int_ld_pairs(ARG_INT_LD_600);
+}
+
+#undef ARG_INT_LD_600
+#undef ARG_INT_LD_100
+#undef ARG_INT_LD_20
+#undef ARG_INT_LD_5
+#undef ARG_INT_LD_1
+#undef PAIR_INT_LD_600
+#undef PAIR_INT_LD_100
+#undef PAIR_INT_LD_20
+#undef PAIR_INT_LD_5
+#undef PAIR_INT_LD_1
+
+void ok_const_cond_fn_ptr_true_noop() {
+    void (*const p)() = true ? &safe_leaf_for_fn_ptr : &ok_const_cond_fn_ptr_true_noop;
+    p();
+}
+
+void ok_const_cond_fn_ptr_false_noop() {
+    void (*const p)() = false ? &ok_const_cond_fn_ptr_false_noop : &safe_leaf_for_fn_ptr;
+    p();
+}
+
+void bad_const_cond_fn_ptr_true_rec() {
+    void (*const p)() = true ? &bad_const_cond_fn_ptr_true_rec : &safe_leaf_for_fn_ptr;
+    p();  // expected-warning {{recursive call to 'bad_const_cond_fn_ptr_true_rec' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+void ok_const_bcond_fn_ptr_noop() {
+    void (*const p)() = &safe_leaf_for_fn_ptr ?: &ok_const_bcond_fn_ptr_noop;
+    p();
+}

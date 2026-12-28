@@ -5050,3 +5050,150 @@ float g_bad_ns_init_union_assign_order =
      g_seq_u2.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
 int g_ok_ns_init_comma_glvalue_assign_read =
     ((void)0, g_seq_u.a = 1);
+
+// Codex P2 regression 84: check union reads and writes through data-member pointers
+struct PtrMemStruct {
+    int x;
+};
+union PtrMemUnion {
+    int a;
+    float b;
+    PtrMemStruct s;
+};
+struct PtrMemCisA {
+    int x;
+    int y;
+};
+struct PtrMemCisB {
+    int x;
+    float z;
+};
+union PtrMemCisUnion {
+    PtrMemCisA a;
+    PtrMemCisB b;
+};
+
+float bad_ptrmem_dynamic_union_read() {
+    PtrMemUnion u{.a = 1};
+    float PtrMemUnion::* member = &PtrMemUnion::b;
+    return u.*member;  // expected-warning {{[type] unproven active union member via member pointer on read}}
+}
+
+float bad_ptrmem_arrow_dynamic_union_read(PtrMemUnion* p) {
+    p->a = 1;
+    float PtrMemUnion::* member = &PtrMemUnion::b;
+    return p->*member;  // expected-warning {{[type] unproven active union member via member pointer on read}}
+}
+
+float bad_ptrmem_direct_inactive_read() {
+    PtrMemUnion u{.a = 1};
+    return u.*(&PtrMemUnion::b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+float bad_ptrmem_const_inactive_read() {
+    PtrMemUnion u{.a = 1};
+    float PtrMemUnion::* const member = &PtrMemUnion::b;
+    return u.*member;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int ok_ptrmem_direct_active_read() {
+    PtrMemUnion u{.a = 1};
+    return u.*(&PtrMemUnion::a);
+}
+
+int ok_ptrmem_const_active_read() {
+    PtrMemUnion u{.a = 1};
+    int PtrMemUnion::* const member = &PtrMemUnion::a;
+    return u.*member;
+}
+
+int ok_ptrmem_cis_read() {
+    PtrMemCisUnion u{.a = {1, 2}};
+    return (u.*(&PtrMemCisUnion::b)).x;
+}
+
+int bad_ptrmem_dynamic_write_invalidates_union() {
+    PtrMemUnion u{.a = 1};
+    float PtrMemUnion::* member = &PtrMemUnion::b;
+    u.*member = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_ptrmem_resolved_write_switches_member() {
+    PtrMemUnion u{.a = 1};
+    u.*(&PtrMemUnion::b) = 2.0f;
+    return u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+
+int bad_ptrmem_nested_dynamic_forbids_cis() {
+    PtrMemCisUnion u{.a = {1, 2}};
+    int PtrMemCisB::* member = &PtrMemCisB::x;
+    return u.b.*member;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+// Codex P2 regression 85: follow glvalue combinators beneath member/subscript/arrow bases
+struct BaseCombS1 {
+    int x;
+    int y;
+};
+struct BaseCombS2 {
+    int x;
+    float z;
+};
+struct BaseCombArr {
+    int arr[2];
+};
+union BaseCombUnion {
+    BaseCombS1 s1;
+    BaseCombS2 s2;
+    BaseCombArr a;
+    float b;
+};
+
+int bad_comma_base_member_read() {
+    BaseCombUnion u{.b = 2.0f};
+    return ((void)0, u.s1).x;  // expected-warning {{[type] union type confusion: reading inactive member 's1' (active member is 'b')}}
+}
+
+int bad_cond_base_member_read(bool cond) {
+    BaseCombUnion u{.b = 2.0f};
+    BaseCombS1 other{1, 2};
+    return (cond ? u.s1 : other).x;  // expected-warning {{[type] union type confusion: reading inactive member 's1' (active member is 'b')}}
+}
+
+int bad_cond_base_multi_member_read(bool cond) {
+    BaseCombUnion u1{.b = 2.0f};
+    BaseCombUnion u2{.s1 = {1, 2}};
+    return (cond ? u1 : u2).s1.x;  // expected-warning {{[type] union type confusion: reading inactive member 's1' (active member is 'b')}}
+}
+
+int bad_comma_base_multi_member_read() {
+    BaseCombUnion u{.b = 2.0f};
+    return ((void)0, u).s1.x;  // expected-warning {{[type] union type confusion: reading inactive member 's1' (active member is 'b')}}
+}
+
+int ok_comma_base_cis_member_read() {
+    BaseCombUnion u{.s2 = {1, 2.0f}};
+    return ((void)0, u.s1).x;
+}
+
+int ok_cond_base_branch_local_activation(bool cond) {
+    BaseCombUnion u{};
+    BaseCombS1 other{3, 4};
+    return (cond ? (u.s1.x = 1, u.s1) : other).x;
+}
+
+int bad_comma_base_subscript_read() {
+    BaseCombUnion u{.b = 2.0f};
+    return ((void)0, u.a.arr)[0];  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+
+int bad_comma_base_arrow_member_read(BaseCombUnion* p) {
+    p->b = 2.0f;
+    return ((void)0, p)->s1.x;  // expected-warning {{[type] union type confusion: reading inactive member 's1' (active member is 'b')}}
+}
+
+int ok_comma_base_arrow_cis_read(BaseCombUnion* p) {
+    p->s2.x = 1;
+    return ((void)0, p)->s1.x;
+}

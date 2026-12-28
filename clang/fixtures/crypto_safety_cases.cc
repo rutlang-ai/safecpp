@@ -5383,4 +5383,144 @@ struct SAFECPP_SENSITIVE SensitiveThisMemberPtrCases {
     }
 };
 
+// Round 46 Finding 1: invalidate lambda wipe proofs for pointer-bearing value/cref/receiver args.
+struct LambdaWipeWriter {
+    u8* p;
+    void restore() const noexcept { p[0] = 1; }
+    SAFECPP_CONSTANT_TIME bool operator==(int) const noexcept {
+        p[0] = 1;
+        return true;
+    }
+};
+
+struct LambdaWipeReadOnlyView {
+    const u8* p;
+};
+
+void restore_lambda_writer_val(LambdaWipeWriter w) noexcept { w.p[0] = 1; }
+void restore_lambda_writer_cref(const LambdaWipeWriter& w) noexcept { w.p[0] = 1; }
+void restore_lambda_writer_mut_ref(LambdaWipeWriter& w) noexcept { w.p[0] = 1; }
+void restore_lambda_writer_cptr(const LambdaWipeWriter* w) noexcept { w->p[0] = 1; }
+void inspect_lambda_readonly_view(LambdaWipeReadOnlyView v) noexcept;
+void inspect_lambda_len(unsigned long n) noexcept;
+
+void bad_rule_d_lambda_wipe_writer_value() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    auto wipe = [&] {
+        LambdaWipeWriter w{key};
+        safecpp::secure_zero(key, sizeof(key));
+        restore_lambda_writer_val(w);
+    };
+    wipe();
+}
+
+void bad_rule_d_lambda_wipe_writer_cref() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    auto wipe = [&] {
+        LambdaWipeWriter w{key};
+        safecpp::secure_zero(key, sizeof(key));
+        restore_lambda_writer_cref(w);
+    };
+    wipe();
+}
+
+void bad_rule_d_lambda_wipe_writer_mut_ref() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    auto wipe = [&] {
+        LambdaWipeWriter w{key};
+        safecpp::secure_zero(key, sizeof(key));
+        restore_lambda_writer_mut_ref(w);
+    };
+    wipe();
+}
+
+void bad_rule_d_lambda_wipe_writer_cptr() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    auto wipe = [&] {
+        LambdaWipeWriter w{key};
+        safecpp::secure_zero(key, sizeof(key));
+        restore_lambda_writer_cptr(&w);
+    };
+    wipe();
+}
+
+void bad_rule_d_lambda_wipe_writer_const_method() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    auto wipe = [&] {
+        LambdaWipeWriter w{key};
+        safecpp::secure_zero(key, sizeof(key));
+        w.restore();
+    };
+    wipe();
+}
+
+void bad_rule_d_lambda_wipe_writer_cmp_op() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    auto wipe = [&] {
+        LambdaWipeWriter w{key};
+        safecpp::secure_zero(key, sizeof(key));
+        (void)(w == 1);
+    };
+    wipe();
+}
+
+void good_rule_d_lambda_wipe_readonly_view() {
+    SAFECPP_SENSITIVE u8 key[16]{};
+    auto wipe = [&] {
+        safecpp::secure_zero(key, sizeof(key));
+        LambdaWipeReadOnlyView v{key};
+        inspect_lambda_readonly_view(v);
+        inspect_lambda_len(sizeof(key));
+    };
+    wipe();
+}
+
+// Round 46 Finding 2: check `BO_PtrMemI` (`->*`) receiver for secret-dependent pointer offsets.
+struct PtrMemDerefBox {
+    u8 value;
+    void touch() const;
+};
+
+u8 bad_rule_c_ptr_mem_i_read(const PtrMemDerefBox* table, u8 secret SAFECPP_SENSITIVE) {
+    const PtrMemDerefBox* p = table + secret;
+    constexpr auto field = &PtrMemDerefBox::value;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return p->*field;
+}
+
+void bad_rule_c_ptr_mem_i_write(PtrMemDerefBox* table, u8 secret SAFECPP_SENSITIVE) {
+    PtrMemDerefBox* p = table + secret;
+    constexpr auto field = &PtrMemDerefBox::value;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    p->*field = 0;
+}
+
+void bad_rule_c_ptr_mem_i_mfp_call(const PtrMemDerefBox* table, u8 secret SAFECPP_SENSITIVE) {
+    const PtrMemDerefBox* p = table + secret;
+    constexpr auto mfp = &PtrMemDerefBox::touch;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    (p->*mfp)();
+}
+
+u8 bad_rule_c_ptr_mem_d_deref_read(const PtrMemDerefBox* table, u8 secret SAFECPP_SENSITIVE) {
+    const PtrMemDerefBox* p = table + secret;
+    constexpr auto field = &PtrMemDerefBox::value;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return (*p).*field;
+}
+
+u8 good_rule_c_ptr_mem_i_public_and_sensitive_base(
+    const PtrMemDerefBox* table, unsigned pub_idx,
+    const PtrMemDerefBox* secret_box_ptr SAFECPP_SENSITIVE) {
+    constexpr auto field = &PtrMemDerefBox::value;
+    const PtrMemDerefBox* p = table + pub_idx;
+    return static_cast<u8>(p->*field + secret_box_ptr->*field);
+}
+
 }  // namespace crypto_cases

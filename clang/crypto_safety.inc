@@ -3496,6 +3496,12 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         } else if (const auto* bin = dyn_cast<BinaryOperator>(stmt)) {
             if (bin->getOpcode() == BO_Assign) {
                 check_zero_loop_assign(bin, bin->getLHS(), bin->getRHS(), state);
+            } else if (bin->getOpcode() == BO_PtrMemI) {
+                if (expr_has_tainted_pointer_offset(bin->getLHS(), state)) {
+                    report(bin->getSourceRange(),
+                           "secret-dependent pointer offset dereference "
+                           "(cache-timing side-channel)");
+                }
             } else if (bin->isComparisonOp()) {
                 if (!current_fn_is_ct && !range_for_conds.count(bin) &&
                     !is_ptr_null_comparison(bin) &&
@@ -4650,18 +4656,24 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 invalidate_ptr_target(arg, st);
             } else if (pt->isReferenceType() && !pt.getNonReferenceType().isConstQualified()) {
                 invalidate_target(arg, st);
-                if (pt.getNonReferenceType()->isPointerType()) invalidate_ptr_target(arg, st);
+                if (pt.getNonReferenceType()->isPointerType())
+                    invalidate_ptr_target(arg, st);
+                else if (type_has_mutable_indirection(pt))
+                    st.clear();
             } else if (is_const_ref_to_mut_ptr(pt)) {
                 invalidate_ptr_target(arg, st);
             } else if (pt->isReferenceType() && pt.getNonReferenceType()->isRecordType() &&
                        record_has_mutable_field(
                            pt.getNonReferenceType()->getAsCXXRecordDecl())) {
                 invalidate_target(arg, st);
+                if (type_has_mutable_indirection(pt)) st.clear();
             } else if (pt->isPointerType() && !pt->isFunctionPointerType() &&
                        pt->getPointeeType().getNonReferenceType()->isRecordType() &&
                        record_has_mutable_field(
                            pt->getPointeeType().getNonReferenceType()->getAsCXXRecordDecl())) {
                 invalidate_ptr_target(arg, st);
+            } else if (type_has_mutable_indirection(pt)) {
+                st.clear();
             }
         };
 
@@ -4712,14 +4724,23 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     method && !method->isStatic()) {
                     // Don't trust `isConst()` on a non-wipe member call: it can mutate
                     // `mutable` fields, write through pointer fields, or const_cast.
-                    invalidate_target(mcall->getImplicitObjectArgument(), st);
+                    if (type_has_mutable_indirection(
+                            mcall->getImplicitObjectArgument()->getType())) {
+                        st.clear();
+                    } else {
+                        invalidate_target(mcall->getImplicitObjectArgument(), st);
+                    }
                 }
             } else if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(call);
                        op_call && op_call->getNumArgs() >= 1) {
                 if (const auto* method = dyn_cast<CXXMethodDecl>(callee);
                     method && !method->isStatic()) {
-                    if (is_mutating_overloaded_op(op_call->getOperator()) || !method->isConst() ||
-                        record_has_mutable_field(method->getParent())) {
+                    const QualType recv_ty = op_call->getArg(0)->getType();
+                    if (type_has_mutable_indirection(recv_ty)) {
+                        st.clear();
+                    } else if (is_mutating_overloaded_op(op_call->getOperator()) ||
+                               !method->isConst() ||
+                               record_has_mutable_field(method->getParent())) {
                         invalidate_target(op_call->getArg(0), st);
                     }
                 } else if (is_mutating_overloaded_op(op_call->getOperator())) {

@@ -3818,6 +3818,15 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
             if (bin->getOpcode() == BO_Comma)
                 return expr_is_sensitive(bin->getRHS(), state, depth + 1);
+            if (bin->getOpcode() == BO_LAnd || bin->getOpcode() == BO_LOr) {
+                bool lhs_value = false;
+                const bool lhs_is_constant = !bin->getLHS()->isValueDependent() &&
+                    bin->getLHS()->EvaluateAsBooleanCondition(lhs_value, context);
+                const bool rhs_is_evaluated = !lhs_is_constant ||
+                    (bin->getOpcode() == BO_LAnd ? lhs_value : !lhs_value);
+                return expr_is_sensitive(bin->getLHS(), state, depth + 1) ||
+                       (rhs_is_evaluated && expr_is_sensitive(bin->getRHS(), state, depth + 1));
+            }
             if ((bin->getOpcode() == BO_PtrMemD || bin->getOpcode() == BO_PtrMemI) &&
                 !bin->getType()->isSpecificBuiltinType(BuiltinType::BoundMember)) {
                 const bool field_known =
@@ -3987,12 +3996,27 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 return true;
             return false;
         }
-        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr))
+        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr)) {
+            bool condition_value = false;
+            const bool is_constant = !bcond->getCond()->isValueDependent() &&
+                bcond->getCond()->EvaluateAsBooleanCondition(condition_value, context);
+            if (is_constant)
+                return condition_value
+                    ? expr_is_sensitive(bcond->getCommon(), state, depth + 1)
+                    : expr_is_sensitive(bcond->getFalseExpr(), state, depth + 1);
             return expr_is_sensitive(bcond->getCommon(), state, depth + 1) ||
                    expr_is_sensitive(bcond->getFalseExpr(), state, depth + 1);
-        if (const auto* cond = dyn_cast<ConditionalOperator>(expr))
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            bool condition_value = false;
+            const bool is_constant = !cond->getCond()->isValueDependent() &&
+                cond->getCond()->EvaluateAsBooleanCondition(condition_value, context);
+            if (is_constant)
+                return expr_is_sensitive(condition_value ? cond->getTrueExpr() : cond->getFalseExpr(),
+                                         state, depth + 1);
             return expr_is_sensitive(cond->getTrueExpr(), state, depth + 1) ||
                    expr_is_sensitive(cond->getFalseExpr(), state, depth + 1);
+        }
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
             for (const Expr* arg : ctor->arguments())
                 if (expr_is_sensitive(arg, state, depth + 1)) return true;

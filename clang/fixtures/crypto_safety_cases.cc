@@ -8063,6 +8063,37 @@ SAFECPP_CONSTANT_TIME void good_rule_c_unreachable_short_circuit_terminators(
     if (true || (false && secret)) {}
 }
 
+SAFECPP_CONSTANT_TIME void good_rule_c_unselected_conditional_sensitivity(
+    bool secret SAFECPP_SENSITIVE) {
+    u8 false_conditional = false ? static_cast<u8>(secret) : 0;
+    u8 true_conditional = true ? 0 : static_cast<u8>(secret);
+    u8 true_gnu_conditional = (true ?: static_cast<u8>(secret));
+    u8 false_and = false && secret;
+    u8 true_or = true || secret;
+    if (false_conditional || true_conditional || true_gnu_conditional || false_and || true_or) {}
+}
+
+SAFECPP_CONSTANT_TIME void bad_rule_c_runtime_conditional_sensitivity(
+    bool runtime, bool secret SAFECPP_SENSITIVE) {
+    u8 out = runtime ? static_cast<u8>(secret) : 0;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) {}
+    u8 gnu_out = (runtime ?: static_cast<u8>(secret));
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (gnu_out) {}
+    u8 false_gnu_out = (false ?: static_cast<u8>(secret));
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (false_gnu_out) {}
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    u8 and_out = runtime && secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (and_out) {}
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    u8 or_out = runtime || secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (or_out) {}
+}
+
 SAFECPP_CONSTANT_TIME void bad_rule_c_reachable_nested_short_circuit_terminator(
     bool runtime, bool secret SAFECPP_SENSITIVE) {
     // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}

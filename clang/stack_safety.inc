@@ -5545,6 +5545,22 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
         }
 
+        void record_win64_delete(const CXXDeleteExpr* del) {
+            if (!del) return;
+            const FunctionDecl* callee = del->getOperatorDelete();
+            uint64_t call_bytes = 32;  // Microsoft x64 shadow space.
+            if (callee) {
+                for (unsigned i = 0; i < callee->getNumParams(); ++i) {
+                    record_win64_arg(callee->getParamDecl(i)->getType(), i, 0, call_bytes);
+                }
+            }
+            outgoing_args.emplace_back(effective_range(del), call_bytes);
+            full_expr_outgoing_bytes = saturating_add_u64(full_expr_outgoing_bytes, call_bytes);
+            if (full_expr_outgoing_bytes > max_outgoing_bytes) {
+                max_outgoing_bytes = full_expr_outgoing_bytes;
+            }
+        }
+
         void record_var(const VarDecl* var, bool is_param) {
             if (!var || var->isInvalidDecl() || !seen.insert(var).second) return;
             const QualType t = var->getType();
@@ -5858,6 +5874,20 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (call->isPRValue() && !call->getType().isNull() && !call->getType()->isVoidType() &&
                 !is_elided_prvalue_result(call)) {
                 record_prvalue_temp(call);
+            }
+            return true;
+        }
+
+        bool VisitCXXDeleteExpr(CXXDeleteExpr* del) {
+            if (!del) return true;
+            const CallingConv call_conv = del->getOperatorDelete()
+                ? del->getOperatorDelete()->getType()->castAs<FunctionType>()->getCallConv()
+                : CC_C;
+            const auto& target = ctx.getTargetInfo().getTriple();
+            if (call_conv == CC_Win64 ||
+                (target.getArch() == llvm::Triple::x86_64 && target.isOSWindows() &&
+                 call_conv != CC_X86_64SysV)) {
+                record_win64_delete(del);
             }
             return true;
         }
@@ -7708,7 +7738,7 @@ public:
                                       : nullptr;
         const CXXMethodDecl* method = lambda_conversion_call_operator(conversion);
         if (!method) return true;
-        VisitFunctionDecl(method);
+        register_lambda_specialization(method);
         return true;
     }
 

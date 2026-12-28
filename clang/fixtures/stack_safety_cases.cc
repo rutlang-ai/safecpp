@@ -243,6 +243,19 @@ unsigned ok_generic_lambda_pointer() {
     return target();
 }
 
+unsigned bad_conversion_selected_generic_lambda_rec();
+unsigned bad_conversion_selected_generic_lambda_rec() {
+    char frame[4096]{};  // expected-warning {{local variable 'frame' (4096 bytes) in recursive function 'bad_conversion_selected_generic_lambda_rec' exceeds recursive stack frame limit (2048 bytes)}}
+    unsigned (*const target)() = []<class T = void>() {
+        return [] { return 1u + bad_conversion_selected_generic_lambda_rec(); }();  // expected-warning {{mutually recursive call to 'operator()' participates in an unbounded cycle with 'operator()'}} expected-warning {{mutually recursive call to 'bad_conversion_selected_generic_lambda_rec' participates in an unbounded cycle with 'operator()'}}
+    };
+    return target();  // expected-warning {{mutually recursive call to 'operator()' participates in an unbounded cycle with 'bad_conversion_selected_generic_lambda_rec'}}
+}
+unsigned ok_conversion_selected_generic_lambda() {
+    unsigned (*const target)() = []<class T = void>() { return [] { return 7u; }(); };
+    return target();
+}
+
 unsigned bad_generic_lambda_explicit_member_rec();
 unsigned bad_generic_lambda_explicit_member_rec() {
     auto l = []<class T>() {
@@ -416,6 +429,16 @@ void ok_win64_plain_new_at_limit() {
     char b[16352];
     stack_safety_escaped_win64 = b;
     stack_safety_allocated_win64 = new int;
+}
+void bad_win64_delete_shadow_space(int* p) {  // expected-warning {{stack frame size of 'bad_win64_delete_shadow_space' (16400 bytes) exceeds limit (16384 bytes)}}
+    char b[16360];
+    stack_safety_escaped_win64 = b;
+    delete p;
+}
+void ok_win64_delete_shadow_space_at_limit(int* p) {
+    char b[16344];
+    stack_safety_escaped_win64 = b;
+    delete p;
 }
 #endif
 

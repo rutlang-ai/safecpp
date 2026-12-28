@@ -922,20 +922,42 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         return has_field;
     }
 
-    bool record_has_wiping_dtor(const CXXRecordDecl* rec) const {
-        if (!rec) return false;
+    bool record_has_wiping_dtor(const CXXRecordDecl* rec, unsigned depth = 0) const {
+        if (!rec || depth > 16) return false;
         const auto* def = rec->getDefinition();
         if (!def) return is_safecpp_record(rec, "secret_buffer");
         if (is_safecpp_record(def, "secret_buffer")) return true;
-        if (!def->hasUserDeclaredDestructor()) return false;
         const CXXDestructorDecl* dtor = def->getDestructor();
-        if (!dtor) return false;
-        if (has_annot(dtor, "safecpp.secure_zero")) return true;
-        const FunctionDecl* dtor_def = nullptr;
-        if (!dtor->hasBody(dtor_def) || !dtor_def) return false;
-        llvm::SmallPtrSet<const FunctionDecl*, 8> seen;
-        seen.insert(dtor_def);
-        return method_unconditionally_wipes_object(def, dtor_def, seen, 0);
+        if (dtor && dtor->isDeleted()) return false;
+        if (def->hasUserDeclaredDestructor() && dtor) {
+            if (has_annot(dtor, "safecpp.secure_zero")) return true;
+            const FunctionDecl* dtor_def = nullptr;
+            if (dtor->hasBody(dtor_def) && dtor_def) {
+                llvm::SmallPtrSet<const FunctionDecl*, 8> seen;
+                seen.insert(dtor_def);
+                if (method_unconditionally_wipes_object(def, dtor_def, seen, 0)) return true;
+            }
+        }
+        if (def->isUnion()) return false;
+        bool has_subobject = false;
+        for (const auto& base : def->bases()) {
+            has_subobject = true;
+            const QualType bty = base.getType();
+            if (bty.isNull() || bty->isDependentType() || bty->isIncompleteType()) return false;
+            if (!record_has_wiping_dtor(bty->getAsCXXRecordDecl(), depth + 1)) return false;
+        }
+        for (const auto* field : def->fields()) {
+            if (field->isUnnamedBitField()) continue;
+            has_subobject = true;
+            const QualType fty = field->getType();
+            if (fty.isNull() || fty->isReferenceType() || fty->isPointerType() ||
+                fty->isDependentType() || fty->isIncompleteType())
+                return false;
+            const QualType elem_ty = context.getBaseElementType(fty);
+            if (!elem_ty->isRecordType()) return false;
+            if (!record_has_wiping_dtor(elem_ty->getAsCXXRecordDecl(), depth + 1)) return false;
+        }
+        return has_subobject;
     }
 
     bool is_rule_d_tracked_local(const VarDecl* var) const {

@@ -1496,4 +1496,86 @@ void bad_rule_d_struct_ptr_ref_redirect_pointee() {
     safecpp::secure_zero(h.p, sizeof(key));
 }
 
+// Codex round 10 (PRRT_kwDOWaTJHM7Jaf3T): recognize wiping member/base dtors in wrapper records.
+struct SAFECPP_SENSITIVE GoodSecretWrapper {
+    safecpp::secret_buffer<32> key;
+};
+
+struct SAFECPP_SENSITIVE GoodSecretWrapperDefaulted {
+    safecpp::secret_buffer<32> key;
+    ~GoodSecretWrapperDefaulted() = default;
+};
+
+struct SAFECPP_SENSITIVE GoodTwoSecretKeys {
+    safecpp::secret_buffer<32> enc;
+    safecpp::secret_buffer<32> mac;
+};
+
+struct SAFECPP_SENSITIVE GoodSecretArrayWrapper {
+    safecpp::secret_buffer<16> keys[2];
+};
+
+struct SAFECPP_SENSITIVE GoodDerivedSecretWrapper : safecpp::secret_buffer<32> {};
+
+struct SAFECPP_SENSITIVE GoodNestedSecretWrapper {
+    GoodSecretWrapper inner;
+};
+
+struct SAFECPP_SENSITIVE BadPartialSecretWrapper {
+    safecpp::secret_buffer<32> key;
+    u8 raw[16];
+};
+
+struct SAFECPP_SENSITIVE BadDerivedWithRawWrapper : safecpp::secret_buffer<32> {
+    u8 raw[16];
+};
+
+union SAFECPP_SENSITIVE BadUnionSecretWrapper {
+    safecpp::secret_buffer<32> key;
+    u8 raw[32];
+    BadUnionSecretWrapper() {}
+    ~BadUnionSecretWrapper() {}
+};
+
+struct SAFECPP_SENSITIVE BadEmptySecretWrapper {};
+
+void good_rule_d_wiping_member_wrappers(const u8* src, size_t len) {
+    GoodSecretWrapper w1;
+    (void)w1.key.try_assign(src, len);
+
+    GoodSecretWrapperDefaulted w2;
+    (void)w2.key.try_assign(src, len);
+
+    GoodTwoSecretKeys w3;
+    (void)w3.enc.try_assign(src, len);
+    (void)w3.mac.try_assign(src, len);
+
+    GoodSecretArrayWrapper w4;
+    (void)w4.keys[0].try_assign(src, len);
+
+    GoodDerivedSecretWrapper w5;
+    (void)w5.try_assign(src, len);
+
+    GoodNestedSecretWrapper w6;
+    (void)w6.inner.key.try_assign(src, len);
+}
+
+void bad_rule_d_partial_or_invalid_wrappers(const u8* src, size_t len) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('w1')}}
+    BadPartialSecretWrapper w1;
+    (void)w1.key.try_assign(src, len);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('w2')}}
+    BadDerivedWithRawWrapper w2;
+    (void)w2.try_assign(src, len);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('w3')}}
+    BadUnionSecretWrapper w3;
+    fill_bytes(w3.raw, sizeof(w3.raw));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('w4')}}
+    BadEmptySecretWrapper w4{};
+    fill_bytes(reinterpret_cast<u8*>(&w4), 1);
+}
+
 }  // namespace crypto_cases

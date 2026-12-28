@@ -5675,3 +5675,124 @@ float ok_comma_ctor_active_ref_arg() {
     RefArgCtor c(((void)0, u.b));
     return c.v;
 }
+
+// 90. Round 47: identity reference casts over glvalue combinators and aggregate/var ref inits
+float bad_static_cast_ref_cond_read(bool c) {
+    RawPair u{.a = 1};
+    return static_cast<float&>(c ? u.b : u.b);  // expected-warning 2 {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+float bad_static_cast_const_ref_comma_read() {
+    RawPair u{.a = 1};
+    return static_cast<const float&>(((void)0, u.b));  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+float bad_static_cast_rref_comma_read() {
+    RawPair u{.a = 1};
+    return static_cast<float&&>(((void)0, u.b));  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+float bad_const_cast_ref_cond_read(bool c) {
+    RawPair u{.a = 1};
+    return const_cast<float&>(c ? u.b : u.b);  // expected-warning 2 {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+float bad_cstyle_ref_cond_read(bool c) {
+    RawPair u{.a = 1};
+    return (float&)(c ? u.b : u.b);  // expected-warning 2 {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_static_cast_nonconst_ref_cond_cis_forbidden(bool c) {
+    BaseCombUnion u{.s1 = {1, 2}};
+    return static_cast<int&>(c ? u.s2.x : u.s2.x);  // expected-warning 2 {{[type] union type confusion: reading inactive member 's2' (active member is 's1')}}
+}
+
+int ok_static_cast_const_ref_cond_cis_read(bool c) {
+    BaseCombUnion u{.s1 = {1, 2}};
+    return static_cast<const int&>(c ? u.s2.x : u.s2.x);
+}
+
+float ok_static_cast_ref_cond_branch_local_activation(bool c) {
+    RawPair u{.a = 1};
+    return static_cast<float&>(c ? (u.b = 1.0f, u.b) : (u.b = 2.0f, u.b));
+}
+
+struct AggConstRefH {
+    const float& r;
+};
+
+struct AggMutRefH {
+    float& r;
+};
+
+struct AggMutIntRefH {
+    int& r;
+};
+
+float bad_agg_initlist_cond_const_ref(bool c) {
+    RawPair u{.a = 1};
+    AggConstRefH h{c ? u.b : u.b};  // expected-warning 2 {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return h.r;
+}
+
+float bad_agg_initlist_comma_const_ref() {
+    RawPair u{.a = 1};
+    AggConstRefH h{((void)0, u.b)};  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return h.r;
+}
+
+int bad_agg_initlist_comma_mut_ref_cis_forbidden() {
+    BaseCombUnion u{.s1 = {1, 2}};
+    AggMutIntRefH h{((void)0, u.s2.x)};  // expected-warning {{[type] union type confusion: reading inactive member 's2' (active member is 's1')}}
+    return h.r;
+}
+
+float bad_agg_initlist_static_cast_cond_ref(bool c) {
+    RawPair u{.a = 1};
+    AggConstRefH h{static_cast<const float&>(c ? u.b : u.b)};  // expected-warning 2 {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return h.r;
+}
+
+float ok_agg_initlist_cond_branch_local_activation(bool c) {
+    RawPair u{.a = 1};
+    AggConstRefH h{c ? (u.b = 1.0f, u.b) : (u.b = 2.0f, u.b)};
+    return h.r;
+}
+
+float ok_agg_initlist_comma_active_ref() {
+    RawPair u{.b = 2.0f};
+    AggConstRefH h{((void)0, u.b)};
+    return h.r;
+}
+
+#if __cplusplus >= 202002L
+float bad_agg_paren_init_cond_const_ref(bool c) {
+    RawPair u{.a = 1};
+    AggConstRefH h(c ? u.b : u.b);  // expected-warning 2 {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return h.r;
+}
+
+float bad_agg_paren_init_comma_mut_ref() {
+    RawPair u{.a = 1};
+    AggMutRefH h(((void)0, u.b));  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return h.r;
+}
+#endif
+
+float bad_local_ref_vardecl_cond(bool c) {
+    RawPair u{.a = 1};
+    const float& r = (c ? u.b : u.b);  // expected-warning 2 {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return r;
+}
+
+float bad_local_ref_vardecl_comma() {
+    RawPair u{.a = 1};
+    float& r = ((void)0, u.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return r;
+}
+
+struct MemberRefCtorCond {
+    RawPair u;
+    const float& r;
+    explicit MemberRefCtorCond(bool c) : u{.a = 1}, r(c ? u.b : u.b) {}  // expected-warning 2 {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+};

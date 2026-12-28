@@ -2694,10 +2694,24 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         return changed;
     }
 
+    static bool is_identity_ref_cast(const ExplicitCastExpr* ec) {
+        if (!ec) return false;
+        const QualType dst_w = ec->getTypeAsWritten().getCanonicalType();
+        if (!dst_w->isReferenceType()) return false;
+        const QualType dst_pt = dst_w->getPointeeType().getCanonicalType().getUnqualifiedType();
+        const QualType src_pt =
+            ec->getSubExpr()->getType().getNonReferenceType().getCanonicalType()
+                .getUnqualifiedType();
+        return dst_pt == src_pt;
+    }
+
     static bool expr_contains_glvalue_combinator(const Expr* e, unsigned depth = 0) {
         if (!e || depth > 16) return false;
         e = strip_trivial(e);
         if (!e) return false;
+        if (const auto* ec = dyn_cast<ExplicitCastExpr>(e); is_identity_ref_cast(ec)) {
+            return expr_contains_glvalue_combinator(ec->getSubExpr(), depth + 1);
+        }
         if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
             if (bo->getOpcode() == BO_Comma) return true;
             if (bo->getOpcode() == BO_PtrMemD || bo->getOpcode() == BO_PtrMemI) {
@@ -2788,6 +2802,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (!e || depth > 16) return;
             e = strip_trivial(e);
             if (!e) return;
+            if (const auto* ec = dyn_cast<ExplicitCastExpr>(e); is_identity_ref_cast(ec)) {
+                const bool next_allow_cis =
+                    allow_cis && is_const_ref_param(ec->getTypeAsWritten());
+                record_glvalue_read_leaves(ec->getSubExpr(), next_allow_cis, rev_suffix, wrapped,
+                                           depth + 1, verb);
+                return;
+            }
             if (const auto* call = dyn_cast<CallExpr>(e)) {
                 const FunctionDecl* callee = call->getDirectCallee();
                 if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
@@ -3117,6 +3138,65 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     if (arg && expr_contains_glvalue_combinator(arg)) {
                         record_glvalue_read_leaves(arg, is_const_ref_param(ptype));
                     }
+                }
+            }
+            return true;
+        }
+
+        void record_aggregate_ref_inits(QualType ty, llvm::ArrayRef<Expr*> inits) {
+            ty = ty.getCanonicalType().getUnqualifiedType();
+            const RecordDecl* rd = ty->getAsRecordDecl();
+            if (!rd || !rd->isCompleteDefinition() || rd->isUnion()) return;
+
+            size_t idx = 0;
+            if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+                idx = cxx->getNumBases();
+            }
+            for (const FieldDecl* fd : rd->fields()) {
+                if (fd->isBitField() && !fd->getDeclName()) continue;
+                if (idx >= inits.size()) break;
+                const Expr* field_init = inits[idx++];
+                const QualType ftype = fd->getType().getCanonicalType();
+                if (!ftype->isReferenceType() || !field_init) continue;
+                const Expr* target = field_init;
+                for (unsigned d = 0; target && d < 8; ++d) {
+                    if (const auto* die = dyn_cast<CXXDefaultInitExpr>(target)) {
+                        target = die->getExpr();
+                        continue;
+                    }
+                    break;
+                }
+                if (target && expr_contains_glvalue_combinator(target)) {
+                    record_glvalue_read_leaves(target, is_const_ref_param(ftype));
+                }
+            }
+        }
+
+        bool VisitInitListExpr(InitListExpr* ile) {
+            if (!ile) return true;
+            if (ile->isSyntacticForm() && ile->getSemanticForm()) {
+                ile = ile->getSemanticForm();
+            }
+            record_aggregate_ref_inits(ile->getType(), ile->inits());
+            return true;
+        }
+
+        bool VisitCXXParenListInitExpr(CXXParenListInitExpr* plie) {
+            if (!plie) return true;
+            record_aggregate_ref_inits(plie->getType(), plie->getInitExprs());
+            return true;
+        }
+
+        bool VisitDeclStmt(DeclStmt* ds) {
+            if (!ds) return true;
+            for (Decl* d : ds->decls()) {
+                const auto* vd = dyn_cast<VarDecl>(d);
+                if (!vd) continue;
+                const QualType vtype = vd->getType().getCanonicalType();
+                const Expr* init = vd->getInit();
+                if (!vtype->isReferenceType() || !init) continue;
+                if (expr_contains_glvalue_combinator(init)) {
+                    record_glvalue_read_leaves(init, is_const_ref_param(vtype));
                 }
             }
             return true;
@@ -4032,7 +4112,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     const bool exposes_mut = is_const && type_exposes_mutable_union(ref_ty);
                     const Expr* target =
                         vtype->isRValueReferenceType() ? unwrap_ref_cast_expr(init) : init;
-                    if (diagnose && target) {
+                    if (diagnose && target && !expr_contains_glvalue_combinator(target) &&
+                        pre.glvalue_read_leaves.count(strip_trivial(target)) == 0) {
                         self.check_union_access(target, state, is_const, "read",
                                                 init->getSourceRange());
                     }
@@ -4089,7 +4170,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 const QualType ref_ty = ftype.getNonReferenceType();
                 const bool is_const = ref_ty.isConstQualified();
                 const bool exposes_mut = is_const && type_exposes_mutable_union(ref_ty);
-                if (diagnose && !suppress_nested) {
+                if (diagnose && !suppress_nested && !expr_contains_glvalue_combinator(target) &&
+                    pre.glvalue_read_leaves.count(strip_trivial(target)) == 0) {
                     self.check_union_access(target, state, is_const, "read",
                                             field_init->getSourceRange());
                 }
@@ -4947,6 +5029,14 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             for (const CXXCtorInitializer* ci : ctor->inits()) {
                 if (ci && ci->getInit()) {
                     pre.TraverseStmt(const_cast<Expr*>(ci->getInit()));
+                    if (ci->isMemberInitializer() && ci->getMember()) {
+                        const QualType ftype = ci->getMember()->getType().getCanonicalType();
+                        if (ftype->isReferenceType() &&
+                            expr_contains_glvalue_combinator(ci->getInit())) {
+                            pre.record_glvalue_read_leaves(ci->getInit(),
+                                                           is_const_ref_param(ftype));
+                        }
+                    }
                 }
             }
         }

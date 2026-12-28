@@ -6435,3 +6435,76 @@ int bad_agg_bare_this_ptr_field() {
     s.self->v.b = 2.0f;
     return s.v.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
+
+// 94. Round 51: unwrap identity lvalue-reference casts when copying union facts
+int ok_union_copy_ctor_static_cast_const_lref() {
+    RawPair src{.a = 1};
+    RawPair dst = static_cast<const RawPair&>(src);
+    return dst.a;
+}
+
+float bad_union_copy_ctor_static_cast_const_lref_inactive() {
+    RawPair src{.a = 1};
+    RawPair dst = static_cast<const RawPair&>(src);
+    return dst.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int ok_union_copy_assign_static_cast_const_lref() {
+    RawPair src{.a = 1};
+    RawPair dst{};
+    dst = static_cast<const RawPair&>(src);
+    return dst.a;
+}
+
+float bad_union_copy_assign_static_cast_const_lref_inactive() {
+    RawPair src{.a = 1};
+    RawPair dst{};
+    dst = static_cast<const RawPair&>(src);
+    return dst.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int ok_union_copy_ctor_cstyle_const_lref() {
+    RawPair src{.a = 1};
+    RawPair dst = (const RawPair&)src;
+    return dst.a;
+}
+
+int ok_union_copy_ctor_static_cast_lref() {
+    RawPair src{.a = 1};
+    RawPair dst = static_cast<RawPair&>(src);
+    return dst.a;
+}
+
+float bad_union_copy_ctor_static_cast_lref_inactive() {
+    RawPair src{.a = 1};
+    RawPair dst = static_cast<RawPair&>(src);
+    return dst.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+struct CopyCastWrap {
+    RawPair u;
+};
+
+int ok_struct_copy_ctor_static_cast_const_lref() {
+    CopyCastWrap s1{.u = {.a = 1}};
+    CopyCastWrap s2 = static_cast<const CopyCastWrap&>(s1);
+    return s2.u.a;
+}
+
+float bad_struct_copy_assign_static_cast_const_lref_inactive() {
+    CopyCastWrap s1{.u = {.a = 1}};
+    CopyCastWrap s2{};
+    s2 = static_cast<const CopyCastWrap&>(s1);
+    return s2.u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+union OtherCopyRawPair {
+    int a;
+    float b;
+};
+
+int bad_union_copy_ctor_reinterpret_non_identity() {
+    RawPair src{.a = 1};
+    OtherCopyRawPair dst = reinterpret_cast<OtherCopyRawPair&>(src);  // expected-warning {{[type] type confusion: reinterpret_cast between unrelated record types 'RawPair&' and 'OtherCopyRawPair&'}}
+    return dst.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}

@@ -1410,6 +1410,17 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         return false;
     }
 
+    static bool is_identity_ref_cast(const ExplicitCastExpr* ec) {
+        if (!ec) return false;
+        const QualType dst_w = ec->getTypeAsWritten().getCanonicalType();
+        if (!dst_w->isReferenceType()) return false;
+        const QualType dst_pt = dst_w->getPointeeType().getCanonicalType().getUnqualifiedType();
+        const QualType src_pt =
+            ec->getSubExpr()->getType().getNonReferenceType().getCanonicalType()
+                .getUnqualifiedType();
+        return dst_pt == src_pt;
+    }
+
     static const Expr* unwrap_move_forward_cast(const Expr* e) {
         e = strip_trivial(e);
         for (unsigned d = 0; e && d < 8; ++d) {
@@ -1417,15 +1428,15 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 e = strip_trivial(bo->getRHS());
                 continue;
             }
-            if (const auto* sc = dyn_cast<CXXStaticCastExpr>(e);
-                sc && sc->getTypeAsWritten()->isRValueReferenceType()) {
-                e = strip_trivial(sc->getSubExpr());
+            if (const auto* ec = dyn_cast<ExplicitCastExpr>(e); is_identity_ref_cast(ec)) {
+                e = strip_trivial(ec->getSubExpr());
                 continue;
             }
             if (const auto* call = dyn_cast<CallExpr>(e)) {
                 const FunctionDecl* callee = call->getDirectCallee();
                 if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
-                    (callee->getName() == "move" || callee->getName() == "forward") &&
+                    (callee->getName() == "move" || callee->getName() == "forward" ||
+                     callee->getName() == "as_const") &&
                     call->getNumArgs() == 1) {
                     e = strip_trivial(call->getArg(0));
                     continue;
@@ -1710,18 +1721,18 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 copy_src = strip_trivial(bo->getRHS());
                 continue;
             }
-            if (const auto* sc = dyn_cast<CXXStaticCastExpr>(copy_src);
-                sc && sc->getTypeAsWritten()->isRValueReferenceType()) {
-                is_move = true;
-                copy_src = strip_trivial(sc->getSubExpr());
+            if (const auto* ec = dyn_cast<ExplicitCastExpr>(copy_src); is_identity_ref_cast(ec)) {
+                if (ec->getTypeAsWritten()->isRValueReferenceType()) is_move = true;
+                copy_src = strip_trivial(ec->getSubExpr());
                 continue;
             }
             if (const auto* call = dyn_cast<CallExpr>(copy_src)) {
                 const FunctionDecl* callee = call->getDirectCallee();
                 if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
-                    (callee->getName() == "move" || callee->getName() == "forward") &&
-                    call->getNumArgs() == 1) {
-                    is_move = true;
+                    call->getNumArgs() == 1 &&
+                    (callee->getName() == "move" || callee->getName() == "forward" ||
+                     callee->getName() == "as_const")) {
+                    if (callee->getName() != "as_const") is_move = true;
                     copy_src = strip_trivial(call->getArg(0));
                     continue;
                 }
@@ -2981,17 +2992,6 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                        src.const_aliased_roots.end());
         if (dst.const_aliased_roots.size() != old_const_sz) changed = true;
         return changed;
-    }
-
-    static bool is_identity_ref_cast(const ExplicitCastExpr* ec) {
-        if (!ec) return false;
-        const QualType dst_w = ec->getTypeAsWritten().getCanonicalType();
-        if (!dst_w->isReferenceType()) return false;
-        const QualType dst_pt = dst_w->getPointeeType().getCanonicalType().getUnqualifiedType();
-        const QualType src_pt =
-            ec->getSubExpr()->getType().getNonReferenceType().getCanonicalType()
-                .getUnqualifiedType();
-        return dst_pt == src_pt;
     }
 
     static bool expr_contains_glvalue_combinator(const Expr* e, unsigned depth = 0) {

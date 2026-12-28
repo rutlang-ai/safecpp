@@ -5480,10 +5480,12 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                const FunctionProtoType* indirect_proto) {
             uint64_t call_bytes = 32;  // Microsoft x64 shadow space.
             unsigned hidden_slots = 0;
-            if (callee && isa<CXXMethodDecl>(callee) &&
-                !cast<CXXMethodDecl>(callee)->isStatic() &&
-                !cast<CXXMethodDecl>(callee)->isExplicitObjectMemberFunction() &&
-                !isa<CXXOperatorCallExpr>(call)) {
+            const auto* member_call = dyn_cast<CXXMemberCallExpr>(call);
+            const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
+            const bool has_implicit_object =
+                (method && !method->isStatic() && !method->isExplicitObjectMemberFunction()) ||
+                (!callee && member_call);
+            if (has_implicit_object && !isa<CXXOperatorCallExpr>(call)) {
                 ++hidden_slots;
             }
             QualType return_ty = callee ? callee->getReturnType()
@@ -5497,9 +5499,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 uint64_t return_bytes = 0;
                 const RecordDecl* rd = return_ty->getAsRecordDecl();
                 const auto* cxx_rd = dyn_cast_or_null<CXXRecordDecl>(rd);
-                const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
-                const bool ms_implicit_object_method = method && !method->isStatic() &&
-                    !method->isExplicitObjectMemberFunction();
+                const bool ms_implicit_object_method = has_implicit_object;
                 // Microsoft C++ returns small UDTs indirectly if they have
                 // non-trivial special members, non-public data members, or a
                 // base class. Member functions also use an indirect result for

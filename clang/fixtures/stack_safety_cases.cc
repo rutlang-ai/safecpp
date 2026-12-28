@@ -5622,6 +5622,25 @@ void ok_ms_abi_outgoing_stack() {
     (void)b;
 }
 #if defined(__linux__) && defined(__x86_64__)
+struct LinuxMsAbiIndirectMember {
+    void sink(int, int, int, int) __attribute__((ms_abi));
+    void sink_three(int, int, int) __attribute__((ms_abi));
+};
+extern LinuxMsAbiIndirectMember linux_ms_abi_indirect_member;
+extern decltype(&LinuxMsAbiIndirectMember::sink) linux_ms_abi_indirect_member_ptr;
+extern decltype(&LinuxMsAbiIndirectMember::sink_three)
+    linux_ms_abi_indirect_member_three_ptr;
+extern char* stack_safety_escaped_linux_ms_abi;
+void bad_linux_ms_abi_indirect_member_outgoing_stack() {  // expected-warning {{stack frame size of 'bad_linux_ms_abi_indirect_member_outgoing_stack' (16392 bytes) exceeds limit (16384 bytes)}}
+    char b[16352];
+    stack_safety_escaped_linux_ms_abi = b;
+    (linux_ms_abi_indirect_member.*linux_ms_abi_indirect_member_ptr)(1, 2, 3, 4);
+}
+void ok_linux_ms_abi_indirect_member_three_args_control() {
+    char b[16352];
+    stack_safety_escaped_linux_ms_abi = b;
+    (linux_ms_abi_indirect_member.*linux_ms_abi_indirect_member_three_ptr)(1, 2, 3);
+}
 struct LinuxMsAbiDestructorParamControl {
     int value;
     __attribute__((ms_abi)) ~LinuxMsAbiDestructorParamControl() noexcept;

@@ -5523,4 +5523,115 @@ u8 good_rule_c_ptr_mem_i_public_and_sensitive_base(
     return static_cast<u8>(p->*field + secret_box_ptr->*field);
 }
 
+// Round 47 Finding 1: invalidate destructor wipe proofs for const operator/method pointee writes.
+struct DtorConstOpReadOnlyView {
+    const u8* p;
+    SAFECPP_CONSTANT_TIME bool operator==(int) const noexcept;
+};
+
+struct SAFECPP_SENSITIVE KeyDtorConstCmpOpRestore {
+    u8 bytes[16]{};
+    ~KeyDtorConstCmpOpRestore() {
+        LambdaWipeWriter w{bytes};
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        (void)(w == 1);
+    }
+};
+
+struct SAFECPP_SENSITIVE KeyDtorConstMethodRestore {
+    u8 bytes[16]{};
+    ~KeyDtorConstMethodRestore() {
+        LambdaWipeWriter w{bytes};
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        w.restore();
+    }
+};
+
+struct SAFECPP_SENSITIVE KeyDtorConstCmpOpReadOnly {
+    u8 bytes[16]{};
+    ~KeyDtorConstCmpOpReadOnly() {
+        DtorConstOpReadOnlyView v{bytes};
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        (void)(v == 1);
+    }
+};
+
+void bad_rule_d_dtor_const_cmp_op_and_method() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    KeyDtorConstCmpOpRestore k1{};
+    fill_bytes(k1.bytes, sizeof(k1.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    KeyDtorConstMethodRestore k2{};
+    fill_bytes(k2.bytes, sizeof(k2.bytes));
+}
+
+void good_rule_d_dtor_const_cmp_op_readonly() {
+    KeyDtorConstCmpOpReadOnly k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+}
+
+// Round 47 Finding 2: preserve possible pointer-field aliases & offsets from record-returning calls.
+struct OuterMutPtrHolder {
+    MutPtrHolder inner;
+};
+
+struct PtrFactory {
+    u8* p;
+    MutPtrHolder make() const { return {p}; }
+};
+
+struct ConstPtrFactoryHolder {
+    const u8* p;
+};
+
+MutPtrHolder make_ptr_holder(u8* p) { return {p}; }
+OuterMutPtrHolder make_outer_ptr_holder(u8* p) { return {{p}}; }
+ConstPtrFactoryHolder make_const_ptr_holder(const u8* p) { return {p}; }
+
+void bad_rule_d_record_factory_alias_after_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    MutPtrHolder h = make_ptr_holder(key);
+    safecpp::secure_zero(key, sizeof(key));
+    fill_bytes(h.p, sizeof(key));
+}
+
+void bad_rule_d_record_factory_uncertain_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    MutPtrHolder h = make_ptr_holder(key);
+    fill_bytes(h.p, sizeof(key));
+    safecpp::secure_zero(h.p, sizeof(key));
+}
+
+void bad_rule_d_record_factory_nested_and_member() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[16]{};
+    OuterMutPtrHolder o = make_outer_ptr_holder(k1);
+    safecpp::secure_zero(k1, sizeof(k1));
+    fill_bytes(o.inner.p, sizeof(k1));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[16]{};
+    PtrFactory fac{k2};
+    MutPtrHolder h = fac.make();
+    safecpp::secure_zero(k2, sizeof(k2));
+    fill_bytes(h.p, sizeof(k2));
+}
+
+u8 bad_rule_c_record_factory_offset_taint(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    ConstPtrFactoryHolder h = make_const_ptr_holder(table + secret);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *h.p;
+}
+
+void good_rule_d_record_factory_pub_and_overwrite(u8* pub_buf) {
+    SAFECPP_SENSITIVE u8 key[16]{};
+    MutPtrHolder h = make_ptr_holder(key);
+    h = make_ptr_holder(pub_buf);
+    safecpp::secure_zero(key, sizeof(key));
+    fill_bytes(h.p, 16);
+}
+
 }  // namespace crypto_cases

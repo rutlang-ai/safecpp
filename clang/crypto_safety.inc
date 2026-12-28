@@ -1072,22 +1072,34 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                         invalidate_mutating_args(call, callee, 1, st);
                         return;
                     }
-                    invalidate_expr(op_call->getArg(0), st);
+                    if (type_has_mutable_indirection(op_call->getArg(0)->getType()))
+                        st.invalidate_all();
+                    else
+                        invalidate_expr(op_call->getArg(0), st);
                     invalidate_mutating_args(call, callee, 1, st);
                     return;
                 }
                 if (is_mutating_overloaded_op(op_call->getOperator()) &&
                     op_call->getNumArgs() >= 1) {
-                    invalidate_expr(op_call->getArg(0), st);
+                    if (type_has_mutable_indirection(op_call->getArg(0)->getType()))
+                        st.invalidate_all();
+                    else
+                        invalidate_expr(op_call->getArg(0), st);
                     invalidate_mutating_args(call, callee, 1, st);
                     return;
                 }
                 if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
-                    method && !method->isStatic() && op_call->getNumArgs() >= 1 &&
-                    (!method->isConst() || record_has_mutable_field(method->getParent()))) {
-                    invalidate_expr(op_call->getArg(0), st);
-                    invalidate_mutating_args(call, callee, 1, st);
-                    return;
+                    method && !method->isStatic() && op_call->getNumArgs() >= 1) {
+                    if (type_has_mutable_indirection(op_call->getArg(0)->getType())) {
+                        st.invalidate_all();
+                        invalidate_mutating_args(call, callee, 1, st);
+                        return;
+                    }
+                    if (!method->isConst() || record_has_mutable_field(method->getParent())) {
+                        invalidate_expr(op_call->getArg(0), st);
+                        invalidate_mutating_args(call, callee, 1, st);
+                        return;
+                    }
                 }
             }
 
@@ -1133,7 +1145,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                         st.fields.insert(field);
                     return;
                 }
-                invalidate_expr(obj, st);
+                if (type_has_mutable_indirection(obj->getType()))
+                    st.invalidate_all();
+                else
+                    invalidate_expr(obj, st);
                 invalidate_mutating_args(call, callee, 0, st);
                 return;
             }
@@ -3882,6 +3897,61 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             return;
         }
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (callee && (has_annot(callee, "safecpp.redacted") || is_ct_verdict_callee(callee) ||
+                           is_secure_zero_callee(callee)))
+                return;
+            bool any_offset_or_sens_int = false;
+            if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
+                method && method->getParent() && method->getParent()->isLambda() &&
+                lambda_returns_tainted_offset.count(method->getParent()) != 0) {
+                any_offset_or_sens_int = true;
+            }
+            if (!any_offset_or_sens_int) {
+                if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                    if (const Expr* obj = mcall->getImplicitObjectArgument()) {
+                        if (expr_has_tainted_offset_subtree(obj, src_state, depth + 1))
+                            any_offset_or_sens_int = true;
+                    }
+                }
+            }
+            if (!any_offset_or_sens_int) {
+                const unsigned arg_offset =
+                    isa<CXXOperatorCallExpr>(call) && isa_and_nonnull<CXXMethodDecl>(callee) &&
+                            !cast<CXXMethodDecl>(callee)->isStatic()
+                        ? 1
+                        : 0;
+                for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                    const Expr* arg = call->getArg(i);
+                    if (!arg) continue;
+                    if (i < arg_offset) {
+                        if (expr_has_tainted_offset_subtree(arg, src_state, depth + 1)) {
+                            any_offset_or_sens_int = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (expr_has_tainted_pointer_offset(arg, src_state, depth + 1) ||
+                        expr_has_tainted_offset_subtree(arg, src_state, depth + 1)) {
+                        any_offset_or_sens_int = true;
+                        break;
+                    }
+                    const QualType arg_ty = arg->getType().getNonReferenceType();
+                    if (arg_ty->isIntegralOrEnumerationType() &&
+                        expr_is_sensitive(arg, src_state, depth + 1)) {
+                        any_offset_or_sens_int = true;
+                        break;
+                    }
+                }
+            }
+            if (any_offset_or_sens_int) {
+                const QualType dst_ty = expr->getType().getNonReferenceType();
+                if (dst_ty->isRecordType())
+                    add_record_ptr_field_offsets(dst, dst_ty, dst_state);
+            }
+            return;
+        }
         FieldPath src_path;
         if (bool crossed_array = false; member_path(expr, src_path, depth + 1, &crossed_array)) {
             copy_tainted_offset_subtree(src_path, dst, src_state, dst_state);
@@ -4288,6 +4358,64 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             CallArgTargets arg_targets;
             const llvm::ArrayRef<const Expr*> args(ctor->getArgs(), ctor->getNumArgs());
             collect_call_arg_ptr_targets(args, cd, src_state, arg_targets, depth + 1);
+            const QualType dst_ty = expr->getType().getNonReferenceType();
+            if (dst_ty->isRecordType()) {
+                add_record_ptr_field_targets(dst, dst_ty, arg_targets, dst_state);
+            }
+            return;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (callee && (has_annot(callee, "safecpp.redacted") || is_ct_verdict_callee(callee) ||
+                           is_secure_zero_callee(callee)))
+                return;
+            CallArgTargets arg_targets;
+            if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
+                method && method->getParent() && method->getParent()->isLambda()) {
+                if (auto lit = lambda_return_targets.find(method->getParent());
+                    lit != lambda_return_targets.end()) {
+                    arg_targets.all_ptr.insert(lit->second.ptr_targets.begin(),
+                                               lit->second.ptr_targets.end());
+                    arg_targets.mut_ptr.insert(lit->second.mut_ptr_targets.begin(),
+                                               lit->second.mut_ptr_targets.end());
+                    arg_targets.all_ref.insert(lit->second.ref_targets.begin(),
+                                               lit->second.ref_targets.end());
+                    arg_targets.mut_ref.insert(lit->second.mut_ref_targets.begin(),
+                                               lit->second.mut_ref_targets.end());
+                }
+            }
+            const unsigned arg_offset =
+                isa<CXXOperatorCallExpr>(call) && isa_and_nonnull<CXXMethodDecl>(callee) &&
+                        !cast<CXXMethodDecl>(callee)->isStatic()
+                    ? 1
+                    : 0;
+            const llvm::ArrayRef<const Expr*> args =
+                arg_offset <= call->getNumArgs()
+                    ? llvm::ArrayRef<const Expr*>(call->getArgs(), call->getNumArgs())
+                          .slice(arg_offset)
+                    : llvm::ArrayRef<const Expr*>{};
+            collect_call_arg_ptr_targets(args, callee, src_state, arg_targets, depth + 1);
+            const Expr* obj = nullptr;
+            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call))
+                obj = mcall->getImplicitObjectArgument();
+            else if (arg_offset == 1 && call->getNumArgs() >= 1)
+                obj = call->getArg(0);
+            if (obj) {
+                std::set<WriteTarget> recv_mut;
+                collect_receiver_mutable_targets(obj, src_state, recv_mut, depth + 1);
+                arg_targets.mut_ptr.insert(recv_mut.begin(), recv_mut.end());
+                arg_targets.all_ptr.insert(recv_mut.begin(), recv_mut.end());
+                arg_targets.mut_ref.insert(recv_mut.begin(), recv_mut.end());
+                arg_targets.all_ref.insert(recv_mut.begin(), recv_mut.end());
+                llvm::SmallVector<WriteTarget, 4> obj_wt;
+                collect_write_targets(obj, src_state, obj_wt, depth + 1);
+                arg_targets.all_ref.insert(obj_wt.begin(), obj_wt.end());
+                const QualType obj_ty = obj->getType().getNonReferenceType();
+                if (!obj_ty.isConstQualified() &&
+                    !(obj_ty->isPointerType() && obj_ty->getPointeeType().isConstQualified())) {
+                    arg_targets.mut_ref.insert(obj_wt.begin(), obj_wt.end());
+                }
+            }
             const QualType dst_ty = expr->getType().getNonReferenceType();
             if (dst_ty->isRecordType()) {
                 add_record_ptr_field_targets(dst, dst_ty, arg_targets, dst_state);

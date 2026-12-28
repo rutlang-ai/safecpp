@@ -140,7 +140,7 @@ struct tag_underlying {
 };
 template <typename T>
 struct tag_underlying<T, true> {
-    using type = typename remove_cv<__underlying_type(T)>::type;
+    using type = typename remove_cv<__underlying_type(typename remove_cv<T>::type)>::type;
 };
 
 template <typename T, bool Valid = is_tag_type<T>::value>

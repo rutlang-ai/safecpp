@@ -324,6 +324,19 @@ int main() {
             "257 alternatives overflow unsigned char");
         static_assert(!safecpp::tagged_union_detail::tag_can_represent_count<bool, 2>::value,
                       "bool rejected as tag type");
+
+        enum class ConstBoolEnum : bool { Off, On };
+        static_assert(safecpp::tagged_union_detail::is_bool_tag<const ConstBoolEnum>::value,
+                      "const bool-backed enum detected as bool tag");
+        static_assert(
+            !safecpp::tagged_union_detail::tag_can_represent_count<const ConstBoolEnum, 2>::value,
+            "const bool-backed enum rejected");
+        static_assert(
+            safecpp::tagged_union_detail::tag_can_represent_count<const NarrowSigned, 128>::value,
+            "const narrow enum accepts 128 alternatives");
+        static_assert(
+            !safecpp::tagged_union_detail::tag_can_represent_count<const NarrowSigned, 129>::value,
+            "const narrow enum rejects 129 alternatives");
     }
 
     return failures == 0 ? 0 : 1;

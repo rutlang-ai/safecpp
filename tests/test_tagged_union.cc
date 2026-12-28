@@ -337,6 +337,19 @@ int main() {
         static_assert(
             !safecpp::tagged_union_detail::tag_can_represent_count<const NarrowSigned, 129>::value,
             "const narrow enum rejects 129 alternatives");
+
+        enum UnfixedLocal { UL0, UL1 };
+        static_assert(!safecpp::tagged_union_detail::has_valid_enum_range<UnfixedLocal>::value,
+                      "unfixed unscoped enum rejected");
+        static_assert(
+            !safecpp::tagged_union_detail::has_valid_enum_range<const UnfixedLocal>::value,
+            "const unfixed unscoped enum rejected");
+#if __cplusplus >= 201703L
+        enum FixedUnscoped : unsigned char { FU0, FU1 };
+        tagged_union<FixedUnscoped, int, long, float> fu;
+        fu.emplace<2>(1.5f);
+        EXPECT(fu.tag_or_trap() == static_cast<FixedUnscoped>(2));
+#endif
     }
 
     return failures == 0 ? 0 : 1;

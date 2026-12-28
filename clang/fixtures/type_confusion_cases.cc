@@ -4215,6 +4215,57 @@ int bad_nontriv_assign_switches_outer_via_ref_arg() {
     return u.s.x;  // expected-warning {{[type] unproven active union member 's' on read}}
 }
 
+// Codex P2 regression 72: unwrap std::move / std::forward before copying union facts
+int ok_union_move_ctor_preserves_active() {
+    RawPair src{.a = 1};
+    RawPair dst = std::move(src);
+    return dst.a;
+}
+
+float bad_union_move_ctor_diagnoses_inactive() {
+    RawPair src{.a = 1};
+    RawPair dst = std::move(src);
+    return dst.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int ok_union_forward_ctor_preserves_active() {
+    RawPair src{.a = 1};
+    RawPair dst = std::forward<RawPair>(src);
+    return dst.a;
+}
+
+int ok_union_move_assign_preserves_active() {
+    RawPair src{.a = 1};
+    RawPair dst{.b = 2.0f};
+    dst = std::move(src);
+    return dst.a;
+}
+
+float bad_union_move_assign_diagnoses_inactive() {
+    RawPair src{.a = 1};
+    RawPair dst{.b = 2.0f};
+    dst = std::move(src);
+    return dst.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int ok_struct_move_ctor_preserves_nested_union() {
+    OuterUnionHolder src{{.a = 1}};
+    OuterUnionHolder dst = std::move(src);
+    return dst.u.a;
+}
+
+int ok_aggregate_brace_move_union() {
+    RawPair src{.a = 1};
+    OuterUnionHolder dst{std::move(src)};
+    return dst.u.a;
+}
+
+int ok_aggregate_paren_move_union() {
+    RawPair src{.a = 1};
+    OuterUnionHolder dst(std::move(src));
+    return dst.u.a;
+}
+
 // Codex P2 regression 70: snapshot enclosing union facts before pointer-assignment invalidation
 struct PtrFieldNonTrivS {
     int* p;

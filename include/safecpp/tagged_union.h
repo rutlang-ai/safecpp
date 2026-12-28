@@ -153,6 +153,51 @@ struct is_bool_tag<T, true> {
 };
 
 template <typename T>
+T&& declval_impl() noexcept;
+
+template <typename To>
+struct conv_probe {
+    static char test(To);
+    static int test(...);
+};
+
+template <typename From, typename To>
+struct is_convertible_to {
+    static constexpr bool value =
+        sizeof(conv_probe<To>::test(declval_impl<From>())) == 1;
+};
+
+template <typename T, typename = void>
+struct is_list_init_from_underlying {
+    static constexpr bool value = false;
+};
+template <typename T>
+struct is_list_init_from_underlying<
+    T,
+    decltype(void(
+        typename remove_cv<T>::type{static_cast<typename tag_underlying<T>::type>(0)}))> {
+    static constexpr bool value = true;
+};
+
+template <typename T, bool IsEnum = __is_enum(T)>
+struct has_valid_enum_range {
+    static constexpr bool value = true;
+};
+template <typename T>
+struct has_valid_enum_range<T, true> {
+#if __cplusplus >= 201703L
+    // Per C++17 [dcl.init.list]/3.8, direct-list-init from underlying type is valid iff
+    // the enum has a fixed underlying type, guaranteeing its valid range covers the full
+    // underlying integer range (avoiding UBSan enum-range UB on unfixed unscoped enums).
+    static constexpr bool value = is_list_init_from_underlying<typename remove_cv<T>::type>::value;
+#else
+    // In C++14, require a scoped enum (which always has a fixed underlying type).
+    static constexpr bool value =
+        !is_convertible_to<typename remove_cv<T>::type, typename tag_underlying<T>::type>::value;
+#endif
+};
+
+template <typename T>
 constexpr unsigned long long max_tag_value() noexcept {
     using U = typename tag_underlying<T>::type;
     const bool is_signed = static_cast<U>(-1) < static_cast<U>(0);
@@ -164,7 +209,8 @@ constexpr unsigned long long max_tag_value() noexcept {
 
 template <typename TagEnum,
           size_t Count,
-          bool Valid = is_tag_type<TagEnum>::value && !is_bool_tag<TagEnum>::value>
+          bool Valid = is_tag_type<TagEnum>::value && !is_bool_tag<TagEnum>::value &&
+                       has_valid_enum_range<TagEnum>::value>
 struct tag_can_represent_count {
     static constexpr bool value = false;
 };
@@ -173,9 +219,6 @@ struct tag_can_represent_count<TagEnum, Count, true> {
     static constexpr bool value =
         Count == 0 || static_cast<unsigned long long>(Count - 1) <= max_tag_value<TagEnum>();
 };
-
-template <typename T>
-T&& declval_impl() noexcept;
 
 template <size_t I, typename... Ts>
 struct nth_type;
@@ -416,6 +459,8 @@ template <typename TagEnum, typename... Ts>
 class tagged_union_storage {
     static_assert(is_tag_type<TagEnum>::value && !is_bool_tag<TagEnum>::value,
                   "tagged_union TagEnum must be an enum or non-bool integral type");
+    static_assert(has_valid_enum_range<TagEnum>::value,
+                  "tagged_union enum TagEnum must have a fixed underlying type (scoped enum in C++14)");
     static_assert(sizeof...(Ts) > 0, "tagged_union requires at least one alternative");
     static_assert(tag_can_represent_count<TagEnum, sizeof...(Ts)>::value,
                   "tagged_union TagEnum cannot represent every alternative index distinctly");

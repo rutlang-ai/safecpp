@@ -1112,6 +1112,28 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         return false;
     }
 
+    static const Expr* unwrap_move_forward_cast(const Expr* e) {
+        e = strip_trivial(e);
+        for (unsigned d = 0; e && d < 8; ++d) {
+            if (const auto* sc = dyn_cast<CXXStaticCastExpr>(e);
+                sc && sc->getTypeAsWritten()->isRValueReferenceType()) {
+                e = strip_trivial(sc->getSubExpr());
+                continue;
+            }
+            if (const auto* call = dyn_cast<CallExpr>(e)) {
+                const FunctionDecl* callee = call->getDirectCallee();
+                if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                    (callee->getName() == "move" || callee->getName() == "forward") &&
+                    call->getNumArgs() == 1) {
+                    e = strip_trivial(call->getArg(0));
+                    continue;
+                }
+            }
+            break;
+        }
+        return e;
+    }
+
     // Seed union states from an aggregate/value initializer into `prefix`.
     static void seed_union_from_init(FlowState& state,
                                      const PathKey& prefix,
@@ -1314,11 +1336,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (ce->getNumArgs() == 1 && ce->getConstructor()->isCopyOrMoveConstructor() &&
                     !ce->getConstructor()->isUserProvided()) {
                     const bool ce_is_move = ce->getConstructor()->isMoveConstructor();
-                    const Expr* copy_src = strip_trivial(ce->getArg(0));
-                    if (const auto* sc = dyn_cast_or_null<CXXStaticCastExpr>(copy_src);
-                        sc && sc->getTypeAsWritten()->isRValueReferenceType()) {
-                        copy_src = strip_trivial(sc->getSubExpr());
-                    }
+                    const Expr* copy_src = unwrap_move_forward_cast(ce->getArg(0));
                     PathKey src_key;
                     if (has_trivial_union_copy_or_move(rd, ce_is_move, is_assign) &&
                         extract_path_key(copy_src, src_key)) {
@@ -1331,7 +1349,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             PathKey src_key;
             if (has_trivial_union_copy_or_move(rd, is_move_op || (init && init->isXValue()),
                                                is_assign) &&
-                extract_path_key(init, src_key)) {
+                extract_path_key(unwrap_move_forward_cast(init), src_key)) {
                 copy_union_and_nested(state, prefix, src_key);
                 return;
             }
@@ -1367,6 +1385,16 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 is_move = true;
                 copy_src = strip_trivial(sc->getSubExpr());
                 continue;
+            }
+            if (const auto* call = dyn_cast<CallExpr>(copy_src)) {
+                const FunctionDecl* callee = call->getDirectCallee();
+                if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                    (callee->getName() == "move" || callee->getName() == "forward") &&
+                    call->getNumArgs() == 1) {
+                    is_move = true;
+                    copy_src = strip_trivial(call->getArg(0));
+                    continue;
+                }
             }
             break;
         }
@@ -3187,7 +3215,6 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             const bool is_trivial_copy_or_move = cd->isCopyOrMoveConstructor() && cd->isTrivial();
             const bool is_trivial_ctor = is_trivial_default || is_trivial_copy_or_move;
             llvm::SmallVector<const Expr*, 4> to_escape;
-            llvm::SmallVector<const Expr*, 4> non_recv_escapes;
             bool any_non_const_escape = false;
             // Pass 1: validate all reference arguments against pre-call state.
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {

@@ -102,6 +102,18 @@ void reject_overflowing_tiny_enum_tag() {
     (void)u;
 }
 
+enum UnfixedTag { UnfixedA, UnfixedB };
+
+void reject_unfixed_unscoped_enum_tag() {
+    tagged_union<UnfixedTag, int, long, float> u;  // expected-error@* {{enum TagEnum must have a fixed underlying type}}
+    (void)u;
+}
+
+void reject_const_unfixed_unscoped_enum_tag() {
+    tagged_union<const UnfixedTag, int, long, float> u;  // expected-error@* {{enum TagEnum must have a fixed underlying type}}
+    (void)u;
+}
+
 void reject_void_alternative() {
     tagged_union<Tag, void> u;  // expected-error@* {{alternatives cannot be void or reference types}}
     (void)u;

@@ -1067,3 +1067,85 @@ unsigned ok_split_scc_a(unsigned d) {
 unsigned ok_split_scc_entry_b() {
     return ok_split_scc_a(10);
 }
+
+// === Regression tests for round-7 Codex P2 review findings ===
+
+unsigned bad_transitive_const_ref_const_cast(unsigned d) {
+    if (!d) return 0;
+    const unsigned& a = d;
+    const unsigned& b = a;
+    const_cast<unsigned&>(b) = 2;
+    return 1 + bad_transitive_const_ref_const_cast(d - 1);  // expected-warning {{has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+int bad_aggregate_default_init_rec();
+struct AggDefaultInitRec {
+    int n = bad_aggregate_default_init_rec();
+};
+int bad_aggregate_default_init_rec() {
+    AggDefaultInitRec s{};  // expected-warning {{recursive call to 'bad_aggregate_default_init_rec' via default argument calling 'bad_aggregate_default_init_rec' has no bounded depth guard}}
+    return s.n;
+}
+
+int ok_unreachable_aggregate_default_init_rec();
+struct DeadAggDefaultInit {
+    int n = ok_unreachable_aggregate_default_init_rec();
+};
+int ok_unreachable_aggregate_default_init_rec() {
+    if (false) {
+        DeadAggDefaultInit s{};
+        return s.n;
+    }
+    return 0;
+}
+
+int bad_defaulted_copy_assign_rec();
+struct CopyAssignMemberRec {
+    CopyAssignMemberRec& operator=(const CopyAssignMemberRec&) {
+        bad_defaulted_copy_assign_rec();  // expected-warning {{mutually recursive call to 'bad_defaulted_copy_assign_rec' participates in an unbounded cycle with 'operator='}}
+        return *this;
+    }
+};
+struct CopyAssignWrapRec {
+    CopyAssignMemberRec m;
+};
+int bad_defaulted_copy_assign_rec() {
+    CopyAssignWrapRec a, b;
+    a = b;  // expected-warning {{mutually recursive call to 'operator=' participates in an unbounded cycle with 'bad_defaulted_copy_assign_rec' (via defaulted assignment operator 'operator=' has no bounded depth guard)}}
+    (void)a;
+    return 0;
+}
+
+int bad_defaulted_move_assign_rec();
+struct MoveAssignMemberRec {
+    MoveAssignMemberRec& operator=(MoveAssignMemberRec&&) {
+        bad_defaulted_move_assign_rec();  // expected-warning {{mutually recursive call to 'bad_defaulted_move_assign_rec' participates in an unbounded cycle with 'operator='}}
+        return *this;
+    }
+};
+struct MoveAssignWrapRec {
+    MoveAssignMemberRec m;
+};
+int bad_defaulted_move_assign_rec() {
+    MoveAssignWrapRec a, b;
+    a = static_cast<MoveAssignWrapRec&&>(b);  // expected-warning {{mutually recursive call to 'operator=' participates in an unbounded cycle with 'bad_defaulted_move_assign_rec' (via defaulted assignment operator 'operator=' has no bounded depth guard)}}
+    (void)a;
+    return 0;
+}
+
+int ok_unreachable_defaulted_assign_rec();
+struct DeadAssignMemberRec {
+    DeadAssignMemberRec& operator=(const DeadAssignMemberRec&) {
+        ok_unreachable_defaulted_assign_rec();
+        return *this;
+    }
+};
+struct DeadAssignWrapRec {
+    DeadAssignMemberRec m;
+};
+int ok_unreachable_defaulted_assign_rec() {
+    DeadAssignWrapRec a, b;
+    if (false) a = b;
+    (void)a;
+    return 0;
+}

@@ -40,6 +40,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         const Expr* call_expr = nullptr;
         bool in_ctor_init = false;
         bool is_implicit_ctor = false;
+        bool is_implicit_assign = false;
         bool is_default_arg = false;
         bool is_implicit_dtor = false;
         bool implicit_dtor_always_live = false;
@@ -1216,14 +1217,21 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             const Expr* stripped = strip_wrappers(expr);
             if (!stripped) return;
             if (const VarDecl* v = extract_local_var(stripped)) {
-                auto it = state.const_aliases.find(v);
-                if (it != state.const_aliases.end()) {
-                    const std::set<const VarDecl*> targets = it->second;
-                    for (const VarDecl* target : targets) {
-                        escape_var(state, target);
+                llvm::SmallPtrSet<const VarDecl*, 16> visited;
+                llvm::SmallVector<const VarDecl*, 8> worklist;
+                worklist.push_back(v);
+                while (!worklist.empty()) {
+                    const VarDecl* cur = worklist.pop_back_val();
+                    if (!visited.insert(cur).second) continue;
+                    auto it = state.const_aliases.find(cur);
+                    if (it != state.const_aliases.end()) {
+                        const std::set<const VarDecl*> targets = it->second;
+                        for (const VarDecl* target : targets) {
+                            worklist.push_back(target);
+                        }
                     }
+                    escape_var(state, cur);
                 }
-                escape_var(state, v);
             } else if (const VarDecl* target = extract_addrof_var(stripped)) {
                 escape_var(state, target);
             }
@@ -1298,7 +1306,12 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
                 if (var->getType()->isReferenceType()) {
                     if (const VarDecl* target = extract_budget_var(init)) {
-                        state.const_aliases[var] = {target};
+                        auto ait = state.const_aliases.find(target);
+                        if (ait != state.const_aliases.end()) {
+                            state.const_aliases[var] = ait->second;
+                        } else {
+                            state.const_aliases[var] = {target};
+                        }
                     }
                     continue;
                 }
@@ -1343,7 +1356,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
         bool VisitCXXConstCastExpr(CXXConstCastExpr* ce) {
             if (!ce) return true;
-            const QualType dst = ce->getType().getCanonicalType();
+            const QualType dst = ce->getTypeAsWritten().getCanonicalType();
             const bool to_nonconst_ptr =
                 dst->isPointerType() && !dst->getPointeeType().isConstQualified();
             if (to_nonconst_ptr || is_nonconst_ref_type(dst)) {
@@ -1354,7 +1367,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
         bool VisitCStyleCastExpr(CStyleCastExpr* ce) {
             if (!ce) return true;
-            const QualType dst = ce->getType().getCanonicalType();
+            const QualType dst = ce->getTypeAsWritten().getCanonicalType();
             const bool to_nonconst_ptr =
                 dst->isPointerType() && !dst->getPointeeType().isConstQualified();
             if (to_nonconst_ptr || is_nonconst_ref_type(dst)) {
@@ -1627,6 +1640,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         SourceRange fallback_range;
         const Expr* default_arg_anchor = nullptr;
         llvm::SmallPtrSet<const ParmVarDecl*, 8> active_default_args;
+        llvm::SmallPtrSet<const FieldDecl*, 8> active_default_inits;
 
     public:
         CallCollector(ASTContext& ctx,
@@ -1699,11 +1713,132 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return ok;
         }
 
+        bool TraverseInitListExpr(InitListExpr* ile) {
+            if (!ile) return true;
+            // RecursiveASTVisitor traverses the syntactic form, which omits
+            // synthesized CXXDefaultInitExprs; walk the semantic form instead.
+            InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            if (!sem) sem = ile;
+            for (Stmt* child : sem->inits()) {
+                if (child && !TraverseStmt(child)) return false;
+            }
+            return true;
+        }
+
+        bool TraverseCXXDefaultInitExpr(CXXDefaultInitExpr* die) {
+            if (!die || !die->getExpr()) return true;
+            const FieldDecl* field = die->getField();
+            if (field && !active_default_inits.insert(field).second) return true;
+            const SourceRange used_range =
+                !default_arg_anchor && die->getUsedLocation().isValid()
+                    ? SourceRange(die->getUsedLocation())
+                    : fallback_range;
+            llvm::SaveAndRestore<SourceRange> saved_range(fallback_range, used_range);
+            llvm::SaveAndRestore<const Expr*> saved_anchor(
+                default_arg_anchor, default_arg_anchor ? default_arg_anchor : die);
+            const bool ok = TraverseStmt(die->getExpr());
+            if (field) active_default_inits.erase(field);
+            return ok;
+        }
+
+        static const CXXMethodDecl* find_special_assign(const CXXRecordDecl* rec,
+                                                        const CXXMethodDecl* kind_assign) {
+            if (!rec || !rec->isCompleteDefinition() || !kind_assign) return nullptr;
+            const bool want_copy = kind_assign->isCopyAssignmentOperator();
+            const bool want_move = kind_assign->isMoveAssignmentOperator();
+            if (want_move) {
+                for (const CXXMethodDecl* cand : rec->methods()) {
+                    if (cand && !cand->isDeleted() && cand->isMoveAssignmentOperator()) {
+                        return cand;
+                    }
+                }
+            }
+            if (want_copy || want_move) {
+                for (const CXXMethodDecl* cand : rec->methods()) {
+                    if (cand && !cand->isDeleted() && cand->isCopyAssignmentOperator()) {
+                        return cand;
+                    }
+                }
+            }
+            return nullptr;
+        }
+
+        void emit_implicit_assign_edge(unsigned callee_idx,
+                                       const Expr* anchor_expr,
+                                       SourceRange range) {
+            CallEdge e;
+            e.u = caller_idx;
+            e.v = callee_idx;
+            e.call_expr = default_arg_anchor ? default_arg_anchor : anchor_expr;
+            e.in_ctor_init = in_ctor_init;
+            e.is_implicit_ctor = true;
+            e.is_implicit_assign = true;
+            e.is_default_arg = (default_arg_anchor != nullptr);
+            e.implicit_range = default_arg_anchor ? fallback_range : range;
+            edges.push_back(std::move(e));
+        }
+
+        void expand_defaulted_assign(const CXXMethodDecl* md,
+                                     const Expr* anchor_expr,
+                                     SourceRange range,
+                                     llvm::SmallPtrSetImpl<const CXXMethodDecl*>& visited,
+                                     unsigned depth) {
+            if (!md || depth > 16) return;
+            const auto* canon = cast<CXXMethodDecl>(md->getCanonicalDecl());
+            if (!visited.insert(canon).second) return;
+            const CXXRecordDecl* rec = md->getParent();
+            if (!rec || !rec->isCompleteDefinition()) return;
+
+            for (const auto& base : rec->bases()) {
+                const CXXRecordDecl* brec = base.getType()->getAsCXXRecordDecl();
+                if (const CXXMethodDecl* bassign = find_special_assign(brec, md)) {
+                    auto it = func_index.find(bassign->getCanonicalDecl());
+                    if (it != func_index.end()) {
+                        emit_implicit_assign_edge(it->second, anchor_expr, range);
+                    } else if (!bassign->isTrivial()) {
+                        expand_defaulted_assign(bassign, anchor_expr, range, visited, depth + 1);
+                    }
+                }
+            }
+            for (const FieldDecl* field : rec->fields()) {
+                if (field->isUnnamedBitField()) continue;
+                const QualType bt =
+                    ctx.getBaseElementType(field->getType()).getCanonicalType().getUnqualifiedType();
+                if (bt->isDependentType() || bt->isIncompleteType() || bt->isPointerType() ||
+                    bt->isReferenceType()) {
+                    continue;
+                }
+                const CXXRecordDecl* frec = bt->getAsCXXRecordDecl();
+                if (const CXXMethodDecl* fassign = find_special_assign(frec, md)) {
+                    auto it = func_index.find(fassign->getCanonicalDecl());
+                    if (it != func_index.end()) {
+                        emit_implicit_assign_edge(it->second, anchor_expr, range);
+                    } else if (!fassign->isTrivial()) {
+                        expand_defaulted_assign(fassign, anchor_expr, range, visited, depth + 1);
+                    }
+                }
+            }
+        }
+
         bool VisitCallExpr(CallExpr* call) {
             const FunctionDecl* callee = call ? call->getDirectCallee() : nullptr;
             if (!callee) return true;
             auto it = func_index.find(callee->getCanonicalDecl());
-            if (it == func_index.end()) return true;
+            if (it == func_index.end()) {
+                if (const auto* md = dyn_cast<CXXMethodDecl>(callee);
+                    md && !md->isDeleted() && !md->isTrivial() &&
+                    (md->isCopyAssignmentOperator() || md->isMoveAssignmentOperator())) {
+                    const SourceRange range =
+                        default_arg_anchor
+                            ? fallback_range
+                            : ((in_ctor_init && call->getBeginLoc().isInvalid())
+                                   ? fallback_range
+                                   : call->getSourceRange());
+                    llvm::SmallPtrSet<const CXXMethodDecl*, 16> visited;
+                    expand_defaulted_assign(md, call, range, visited, 0);
+                }
+                return true;
+            }
             CallEdge e;
             e.u = caller_idx;
             e.v = it->second;
@@ -2376,6 +2511,21 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (dae) default_args_out.insert(dae);
                 return true;
             }
+
+            bool VisitCXXDefaultInitExpr(CXXDefaultInitExpr* die) {
+                if (die) default_args_out.insert(die);
+                return true;
+            }
+
+            bool TraverseInitListExpr(InitListExpr* ile) {
+                if (!ile) return true;
+                InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+                if (!sem) sem = ile;
+                for (Stmt* child : sem->inits()) {
+                    if (child && !TraverseStmt(child)) return false;
+                }
+                return true;
+            }
         };
 
         for (const CFGBlock* block : *cfg) {
@@ -2466,8 +2616,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             } else if (seen_calls.count(e->call_expr) == 0) {
                 e->call_expr = nullptr;
             } else if (e->is_implicit_ctor) {
-                e->failure_reason = "via defaulted constructor '" + describe_func(funcs[e->v]) +
-                                    "' has no bounded depth guard";
+                e->failure_reason =
+                    (e->is_implicit_assign ? "via defaulted assignment operator '"
+                                           : "via defaulted constructor '") +
+                    describe_func(funcs[e->v]) + "' has no bounded depth guard";
             }
         }
     }

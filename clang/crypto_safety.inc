@@ -1740,8 +1740,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 invalidate_nested_constructs(arg, st, 0, invalidate_nested_constructs);
             const auto* callee = call->getDirectCallee();
 
-            if (callee && is_secure_zero_callee(callee)) {
-                // Wipe calls do not mutate unrelated local alias pointers.
+            if (callee && is_secure_zero_name(callee)) {
+                // Pure wipe calls do not mutate unrelated local alias pointers.
             } else {
                 st.ptr_fields.clear();
             }
@@ -1838,6 +1838,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     if (const FieldDecl* field = direct_this_field(obj);
                         field &&
                         member_wipe_covers_whole_object(callee, mcall, field->getType())) {
+                        if (type_has_mutable_indirection(obj->getType())) {
+                            st.invalidate_all();
+                            return;
+                        }
                         st.fields.insert(field);
                         return;
                     }
@@ -1851,6 +1855,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
 
             if (callee && is_secure_zero_callee(callee) && call->getNumArgs() >= 1) {
+                if (!is_secure_zero_name(callee)) invalidate_mutating_args(call, callee, 0, st);
                 const Expr* dst = call->getArg(0);
                 if (is_this_expr_unwrapped(dst)) {
                     if (verify_wipe_call_args(call, callee, obj_bytes, rec_type)) st.whole = true;
@@ -2748,7 +2753,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (const auto* call = dyn_cast<CallExpr>(expr); call && call->isGLValue() && depth <= 8) {
             const FunctionDecl* callee = call->getDirectCallee();
             if (!callee || (!has_annot(callee, "safecpp.redacted") &&
-                            !is_secure_zero_callee(callee) && !is_ct_verdict_callee(callee))) {
+                            !is_secure_zero_name(callee) && !is_ct_verdict_callee(callee))) {
                 CallArgTargets arg_targets;
                 if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
                     method && method->getParent() && method->getParent()->isLambda()) {
@@ -3214,7 +3219,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (ret_ty->isPointerType() && !ret_ty->isFunctionPointerType()) {
                 const FunctionDecl* callee = call->getDirectCallee();
                 if (!callee || (!has_annot(callee, "safecpp.redacted") &&
-                                !is_secure_zero_callee(callee) && !is_ct_verdict_callee(callee))) {
+                                !is_secure_zero_name(callee) && !is_ct_verdict_callee(callee))) {
                     CallArgTargets arg_targets;
                     if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
                         method && method->getParent() && method->getParent()->isLambda()) {
@@ -4030,7 +4035,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 return expr_has_tainted_pointer_offset(ctor->getArg(0), state, depth + 1);
             }
             if (cd && (has_annot(cd, "safecpp.redacted") || is_ct_verdict_callee(cd) ||
-                       is_secure_zero_callee(cd)))
+                       is_secure_zero_name(cd)))
                 return false;
             for (const Expr* arg : ctor->arguments()) {
                 if (!arg) continue;
@@ -4049,7 +4054,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 return false;
             if (const auto* callee = call->getDirectCallee()) {
                 if (has_annot(callee, "safecpp.redacted") || is_ct_verdict_callee(callee) ||
-                    is_secure_zero_callee(callee))
+                    is_secure_zero_name(callee))
                     return false;
                 if (const auto* method = dyn_cast<CXXMethodDecl>(callee);
                     method && method->getParent() && method->getParent()->isLambda()) {
@@ -4885,7 +4890,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 return;
             }
             if (cd && (has_annot(cd, "safecpp.redacted") || is_ct_verdict_callee(cd) ||
-                       is_secure_zero_callee(cd)))
+                       is_secure_zero_name(cd)))
                 return;
             bool any_offset_or_sens_int = false;
             for (const Expr* arg : ctor->arguments()) {
@@ -4911,7 +4916,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
             const FunctionDecl* callee = call->getDirectCallee();
             if (callee && (has_annot(callee, "safecpp.redacted") || is_ct_verdict_callee(callee) ||
-                           is_secure_zero_callee(callee)))
+                           is_secure_zero_name(callee)))
                 return;
             bool any_offset_or_sens_int = false;
             if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
@@ -5364,7 +5369,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 return;
             }
             if (cd && (has_annot(cd, "safecpp.redacted") || is_ct_verdict_callee(cd) ||
-                       is_secure_zero_callee(cd)))
+                       is_secure_zero_name(cd)))
                 return;
             CallArgTargets arg_targets;
             const llvm::ArrayRef<const Expr*> args(ctor->getArgs(), ctor->getNumArgs());
@@ -5378,7 +5383,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
             const FunctionDecl* callee = call->getDirectCallee();
             if (callee && (has_annot(callee, "safecpp.redacted") || is_ct_verdict_callee(callee) ||
-                           is_secure_zero_callee(callee)))
+                           is_secure_zero_name(callee)))
                 return;
             CallArgTargets arg_targets;
             if (const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);

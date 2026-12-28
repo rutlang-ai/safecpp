@@ -6829,4 +6829,70 @@ void good_pure_annotated_wipe_still_clears() {
     pure_user_wipe(key2);
 }
 
+// Sol Round 60 fixup: remaining `is_secure_zero_callee()` exemptions in record return
+// propagation and destructor wipe verification.
+struct WipeRetPtrBox {
+    const u8* p;
+};
+
+struct WipeRetOutPtr {
+    u8* p;
+};
+
+SAFECPP_SECURE_ZERO WipeRetPtrBox wipe_and_index(u8& secret, const u8* table) {
+    u8 idx = secret;
+    safecpp::secure_zero_object(secret);
+    return WipeRetPtrBox{table + idx};
+}
+
+SAFECPP_SECURE_ZERO WipeRetOutPtr wipe_and_capture(u8& src, u8& target) {
+    safecpp::secure_zero_object(src);
+    return WipeRetOutPtr{&target};
+}
+
+u8 bad_rule_c_annotated_wipe_returns_tainted_ptr(u8 secret SAFECPP_SENSITIVE, const u8* table) {
+    u8 s = secret;
+    WipeRetPtrBox box = wipe_and_index(s, table);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *box.p;
+}
+
+void bad_rule_d_annotated_wipe_returns_ptr_alias() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[4]{};
+    u8 dummy = 0;
+    WipeRetOutPtr out = wipe_and_capture(dummy, key[0]);
+    fill_bytes(out.p, sizeof(key));
+}
+
+struct SAFECPP_SENSITIVE WipeBugKey {
+    u8 a[4]{};
+    u8 b[4]{};
+    SAFECPP_SECURE_ZERO ~WipeBugKey() {
+        safecpp::secure_zero(a, sizeof(a));
+        safecpp::secure_zero(b, sizeof(b));
+        consume_and_wipe(b[0], a[0]);
+    }
+};
+
+struct SAFECPP_SENSITIVE WipeGoodUserKey {
+    u8 a[4]{};
+    u8 b[4]{};
+    SAFECPP_SECURE_ZERO ~WipeGoodUserKey() {
+        safecpp::secure_zero(a, sizeof(a));
+        pure_user_wipe(b);
+    }
+};
+
+void bad_rule_d_annotated_wipe_invalidates_dtor() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k')}}
+    WipeBugKey k{};
+    fill_bytes(k.a, sizeof(k.a));
+    fill_bytes(k.b, sizeof(k.b));
+
+    WipeGoodUserKey ok{};
+    fill_bytes(ok.a, sizeof(ok.a));
+    fill_bytes(ok.b, sizeof(ok.b));
+}
+
 }  // namespace crypto_cases

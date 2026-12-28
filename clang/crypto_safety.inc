@@ -4301,6 +4301,25 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!stmt || depth > 32) return;
         if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt)) return;
 
+        auto check_deref_ptr_offset = [&](const Expr* ptr) {
+            if (!ptr || !ptr->getType()->isPointerType()) return;
+            // Avoid duplicate diagnostics when child traversal already flags `&p[i]` / `&*p`
+            // / `&p->field`.
+            if (const Expr* addr_sub = safecpp_addr_of_operand(ptr->IgnoreParenImpCasts())) {
+                const Expr* inner = addr_sub->IgnoreParenImpCasts();
+                if (isa<ArraySubscriptExpr>(inner)) return;
+                if (const auto* u = dyn_cast<UnaryOperator>(inner);
+                    u && u->getOpcode() == UO_Deref)
+                    return;
+                if (const auto* m = dyn_cast<MemberExpr>(inner); m && m->isArrow()) return;
+            }
+            if (expr_has_tainted_pointer_offset(ptr, state)) {
+                report(ptr->getSourceRange(),
+                       "secret-dependent pointer offset dereference "
+                       "(cache-timing side-channel)");
+            }
+        };
+
         if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(stmt)) {
             if (op_call->getOperator() == OO_Subscript && op_call->getNumArgs() >= 2) {
                 if (expr_is_sensitive(op_call->getArg(1), state)) {
@@ -4348,6 +4367,75 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                            "DSE-vulnerable erasure '" + erase_name.str() +
                                "' on sensitive data (use safecpp::secure_zero or "
                                "safecpp::explicit_zero)");
+                }
+            }
+            ByteWriteOp byte_op;
+            if (match_byte_write_op(call, byte_op)) {
+                if (!byte_op.count || !is_const_zero_offset(byte_op.count, context)) {
+                    check_deref_ptr_offset(byte_op.dst);
+                    check_deref_ptr_offset(byte_op.src);
+                }
+            } else if (callee && callee->getIdentifier() && !isa<CXXMethodDecl>(callee)) {
+                const llvm::StringRef name = callee->getName();
+                const unsigned n = call->getNumArgs();
+                auto count_is_zero = [&](unsigned idx) {
+                    return idx < n && is_const_zero_offset(call->getArg(idx), context);
+                };
+                if (is_secure_zero_callee(callee)) {
+                    bool zero_len = false;
+                    if (name == "memset_explicit" || name == "__builtin_memset_explicit")
+                        zero_len = count_is_zero(2);
+                    else if (name == "memset_s")
+                        zero_len = count_is_zero(3);
+                    else if (n >= 2 && call->getArg(1)->getType()->isIntegralOrEnumerationType())
+                        zero_len = count_is_zero(1);
+                    if (!zero_len && n >= 1) check_deref_ptr_offset(call->getArg(0));
+                } else if (is_in_namespace(callee, "safecpp") && name == "constant_time_equal") {
+                    if (n >= 3 && !count_is_zero(2)) {
+                        check_deref_ptr_offset(call->getArg(0));
+                        check_deref_ptr_offset(call->getArg(1));
+                    }
+                } else if (is_in_namespace(callee, "safecpp") && name == "constant_time_is_zero") {
+                    if (n >= 2 && !count_is_zero(1)) check_deref_ptr_offset(call->getArg(0));
+                } else if (callee->getBuiltinID() != 0 || callee->isExternC() ||
+                           is_in_std_or_ranges(callee) ||
+                           callee->getEnclosingNamespaceContext()->isTranslationUnit()) {
+                    if (name == "memccpy" || name == "__builtin_memccpy" ||
+                        name == "__builtin___memccpy_chk") {
+                        if (n >= 4 && !count_is_zero(3)) {
+                            check_deref_ptr_offset(call->getArg(0));
+                            check_deref_ptr_offset(call->getArg(1));
+                        }
+                    } else if (name == "memchr" || name == "__builtin_memchr" ||
+                               name == "wmemchr" || name == "memrchr" ||
+                               name == "__builtin_memrchr") {
+                        if (n >= 3 && !count_is_zero(2)) check_deref_ptr_offset(call->getArg(0));
+                    } else if (name == "memcmp" || name == "__builtin_memcmp" ||
+                               name == "__builtin___memcmp_chk" || name == "wmemcmp" ||
+                               name == "bcmp" || name == "__builtin_bcmp" || name == "strncmp" ||
+                               name == "__builtin_strncmp" || name == "strncasecmp" ||
+                               name == "__builtin_strncasecmp" || name == "memicmp" ||
+                               name == "CRYPTO_memcmp" || name == "sodium_memcmp" ||
+                               name == "timingsafe_bcmp" || name == "timingsafe_memcmp" ||
+                               name == "mbedtls_ct_memcmp") {
+                        if (n >= 3 && !count_is_zero(2)) {
+                            check_deref_ptr_offset(call->getArg(0));
+                            check_deref_ptr_offset(call->getArg(1));
+                        }
+                    } else if (name == "strnlen" || name == "__builtin_strnlen") {
+                        if (n >= 2 && !count_is_zero(1)) check_deref_ptr_offset(call->getArg(0));
+                    } else if (name == "strcmp" || name == "__builtin_strcmp" ||
+                               name == "strcasecmp" || name == "__builtin_strcasecmp" ||
+                               name == "strstr" || name == "__builtin_strstr") {
+                        if (n >= 2) {
+                            check_deref_ptr_offset(call->getArg(0));
+                            check_deref_ptr_offset(call->getArg(1));
+                        }
+                    } else if (name == "strlen" || name == "__builtin_strlen" || name == "wcslen" ||
+                               name == "strchr" || name == "__builtin_strchr" || name == "strrchr" ||
+                               name == "__builtin_strrchr") {
+                        if (n >= 1) check_deref_ptr_offset(call->getArg(0));
+                    }
                 }
             }
         } else if (const auto* bin = dyn_cast<BinaryOperator>(stmt)) {
@@ -4419,35 +4507,17 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                        "(cache-timing side-channel)");
             }
         } else if (const auto* ae = dyn_cast<AtomicExpr>(stmt)) {
-            auto check_atomic_ptr = [&](const Expr* ptr) {
-                if (!ptr) return;
-                // Avoid duplicate diagnostics when child traversal already flags `&p[i]` / `&*p`
-                // / `&p->field`.
-                if (const Expr* addr_sub = safecpp_addr_of_operand(ptr)) {
-                    const Expr* inner = addr_sub->IgnoreParenImpCasts();
-                    if (isa<ArraySubscriptExpr>(inner)) return;
-                    if (const auto* u = dyn_cast<UnaryOperator>(inner);
-                        u && u->getOpcode() == UO_Deref)
-                        return;
-                    if (const auto* m = dyn_cast<MemberExpr>(inner); m && m->isArrow()) return;
-                }
-                if (expr_has_tainted_pointer_offset(ptr, state)) {
-                    report(ptr->getSourceRange(),
-                           "secret-dependent pointer offset dereference "
-                           "(cache-timing side-channel)");
-                }
-            };
-            check_atomic_ptr(ae->getPtr());
+            check_deref_ptr_offset(ae->getPtr());
             const StringRef op = ae->getOpAsString();
             const bool val1_is_ptr = ae->isCmpXChg() || op == "__atomic_load" ||
                                      op == "__scoped_atomic_load" || op == "__atomic_store" ||
                                      op == "__scoped_atomic_store" || op == "__atomic_exchange" ||
                                      op == "__scoped_atomic_exchange";
-            if (ae->hasVal1Operand() && val1_is_ptr) check_atomic_ptr(ae->getVal1());
+            if (ae->hasVal1Operand() && val1_is_ptr) check_deref_ptr_offset(ae->getVal1());
             const bool val2_is_ptr =
                 op == "__atomic_exchange" || op == "__scoped_atomic_exchange" ||
                 op == "__atomic_compare_exchange" || op == "__scoped_atomic_compare_exchange";
-            if (val2_is_ptr) check_atomic_ptr(ae->getVal2());
+            if (val2_is_ptr) check_deref_ptr_offset(ae->getVal2());
         } else if (const auto* cond = dyn_cast<ConditionalOperator>(stmt)) {
             check_branch_cond(cond->getCond(), state);
         } else if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(stmt)) {
@@ -6897,20 +6967,41 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             dirty_write_targets(dst_targets, state);
             weaken_ptr_targets_for_write_targets(dst_targets, state);
             if (byte_op.is_raw_copy && src_sensitive && dst_is_ptr_targets) {
-                for (const WriteTarget& dt : dst_targets) {
-                    const QualType target_ty =
-                        dt.is_field ? (dt.field.second.empty()
-                                           ? (dt.field.first ? dt.field.first->getType()
+                // Only infer pointer-offset taint from raw-copy sensitivity when the source
+                // object is non-pointer (e.g. `memcpy(&p, &addr, sizeof(p))`). When copying a
+                // pointer variable (e.g. `memcpy(&p, &q, sizeof(p))` with `q = key`), exact
+                // offset taint is already copied by `copy_src_meta` below.
+                bool src_has_non_ptr_target = src_targets.empty();
+                for (const WriteTarget& st : src_targets) {
+                    const QualType src_ty =
+                        st.is_field ? (st.field.second.empty()
+                                           ? (st.field.first ? st.field.first->getType()
                                                              : QualType())
-                                           : dt.field.second.back()->getType())
-                                    : (dt.var ? dt.var->getType() : QualType());
-                    if (target_ty.isNull()) continue;
-                    const QualType non_ref = target_ty.getNonReferenceType();
-                    const FieldPath dst_fp = dt.is_field ? dt.field : FieldPath{dt.var, {}};
-                    if (non_ref->isPointerType() || non_ref->isMemberPointerType()) {
-                        add_tainted_offset_path(dst_fp, state);
-                    } else if (non_ref->isRecordType()) {
-                        add_record_ptr_field_offsets(dst_fp, non_ref, state);
+                                           : st.field.second.back()->getType())
+                                    : (st.var ? st.var->getType() : QualType());
+                    if (src_ty.isNull() ||
+                        (!src_ty.getNonReferenceType()->isPointerType() &&
+                         !src_ty.getNonReferenceType()->isMemberPointerType())) {
+                        src_has_non_ptr_target = true;
+                        break;
+                    }
+                }
+                if (src_has_non_ptr_target) {
+                    for (const WriteTarget& dt : dst_targets) {
+                        const QualType target_ty =
+                            dt.is_field ? (dt.field.second.empty()
+                                               ? (dt.field.first ? dt.field.first->getType()
+                                                                 : QualType())
+                                               : dt.field.second.back()->getType())
+                                        : (dt.var ? dt.var->getType() : QualType());
+                        if (target_ty.isNull()) continue;
+                        const QualType non_ref = target_ty.getNonReferenceType();
+                        const FieldPath dst_fp = dt.is_field ? dt.field : FieldPath{dt.var, {}};
+                        if (non_ref->isPointerType() || non_ref->isMemberPointerType()) {
+                            add_tainted_offset_path(dst_fp, state);
+                        } else if (non_ref->isRecordType()) {
+                            add_record_ptr_field_offsets(dst_fp, non_ref, state);
+                        }
                     }
                 }
             }

@@ -1914,6 +1914,7 @@ void bad_rule_d_ctor_mut_ptr_ref_redirects(u8* other) {
     u8* p = key;
     PtrRedirector r(p, other);
     (void)r;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
     safecpp::secure_zero(p, sizeof(key));
 }
 
@@ -4927,6 +4928,7 @@ void bad_rule_d_out_param_alias_merge() {
     MutPtrHolder h5{};
     bind_holder_ref(h5, k5);
     // Uncertain out-param alias must not prove full erasure.
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
     safecpp::secure_zero(h5.p, sizeof(k5));
 }
 
@@ -6659,6 +6661,48 @@ void bad_rule_d_atomic_in_dtor() {
     // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k')}}
     AtomicWipeKey k{};
     fill_bytes(k.bytes, sizeof(k.bytes));
+}
+
+// Round 58: check addresses passed to byte-copy/memory-access APIs for secret-dependent offsets,
+// skipping zero-length operations and deduplicating `&table[secret]`.
+u8 bad_rule_c_mem_access_tainted_offsets(const u8* table, u8* table_mut, const u8* pub_buf,
+                                         u8 pub_byte, u8 pub_idx, u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    __builtin_memcpy(&out, table + secret, 1);
+
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    __builtin_memcpy(table_mut + secret, &pub_byte, 1);
+
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    __builtin_memmove(&out, table + secret, 1);
+
+    // expected-warning@+2 {{[crypto] DSE-vulnerable erasure '__builtin_memset' on sensitive data (use safecpp::secure_zero or safecpp::explicit_zero)}}
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    __builtin_memset(table_mut + secret, 0, 1);
+
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    (void)safecpp::constant_time_equal(table + secret, pub_buf, 1);
+
+    // expected-warning@+2 {{[crypto] non-constant-time comparison '__builtin_memcmp' on sensitive data (use safecpp::constant_time_equal)}}
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    (void)__builtin_memcmp(table + secret, pub_buf, 1);
+
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    safecpp::secure_zero(table_mut + secret, 1);
+
+    // Zero-length operations do not access memory.
+    __builtin_memcpy(&out, table + secret, 0);
+    // expected-warning@+1 {{[crypto] DSE-vulnerable erasure '__builtin_memset' on sensitive data (use safecpp::secure_zero or safecpp::explicit_zero)}}
+    __builtin_memset(table_mut + secret, 0, 0);
+
+    // Public offset remains clean.
+    __builtin_memcpy(&out, table + pub_idx, 1);
+
+    // Deduplication: `&table[secret]` emits a single Rule C warning on the subscript.
+    // expected-warning@+1 {{[crypto] secret-dependent array subscript (cache-timing side-channel)}}
+    __builtin_memcpy(&out, &table[secret], 1);
+    return out;
 }
 
 }  // namespace crypto_cases

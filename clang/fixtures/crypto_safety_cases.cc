@@ -1181,6 +1181,21 @@ int bad_structured_binding_copy(const SecretPair& secret_pair SAFECPP_SENSITIVE)
     return 0;
 }
 
+int bad_raw_array_structured_binding_copy(const u8 (&secret SAFECPP_SENSITIVE)[2]) {
+    auto [a, b] = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (a) return 1;
+    (void)b;
+    return 0;
+}
+
+int good_raw_array_structured_binding_copy(const u8 (&public_values)[2]) {
+    auto [a, b] = public_values;
+    if (a) return 1;
+    (void)b;
+    return 0;
+}
+
 u8 bad_structured_binding_tainted_offset(const u8* sbox, u8 secret SAFECPP_SENSITIVE) {
     OffsetHolder h{sbox + secret};
     auto [p] = h;

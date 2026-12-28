@@ -1630,6 +1630,11 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 for (unsigned i = 0; i < asm_stmt->getNumOutputs(); ++i)
                     invalidate_expr(asm_stmt->getOutputExpr(i), st,
                                     /*is_direct_write_lhs=*/true);
+                if (asm_may_write_through_input(asm_stmt))
+                    for (unsigned i = 0; i < asm_stmt->getNumInputs(); ++i)
+                        if (const Expr* input = asm_stmt->getInputExpr(i);
+                            input && input->getType()->isPointerType())
+                            st.invalidate_all();
                 return;
             }
             if (isa<AtomicExpr, CXXRewrittenBinaryOperator>(s)) {
@@ -3861,6 +3866,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 if (expr_is_sensitive(init, state, depth + 1)) return true;
             return false;
         }
+        if (const auto* literal = dyn_cast<CompoundLiteralExpr>(expr))
+            return expr_is_sensitive(literal->getInitializer(), state, depth + 1);
         return false;
     }
 
@@ -4753,6 +4760,22 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                                           norm.first->getDeclContext() != current_fn))
                 enclosing_tainted_offset_writes.insert(norm);
         }
+    }
+
+    static bool asm_has_memory_clobber(const AsmStmt* asm_stmt) {
+        if (!asm_stmt) return false;
+        for (unsigned i = 0; i < asm_stmt->getNumClobbers(); ++i)
+            if (asm_stmt->getClobber(i) == "memory") return true;
+        return false;
+    }
+
+    static bool asm_may_write_through_input(const AsmStmt* asm_stmt) {
+        if (!asm_has_memory_clobber(asm_stmt)) return false;
+        for (unsigned i = 0; i < asm_stmt->getNumInputs(); ++i) {
+            const Expr* input = asm_stmt->getInputExpr(i);
+            if (input && input->getType()->isPointerType()) return true;
+        }
+        return false;
     }
 
     void dirty_write_targets(llvm::ArrayRef<WriteTarget> targets, CryptoState& state) {
@@ -6191,7 +6214,9 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 for (unsigned i = 0; i < asm_stmt->getNumInputs(); ++i)
                     if (const Expr* input = asm_stmt->getInputExpr(i))
                         self(input, st, depth + 1, self);
-                if (asm_stmt->getNumOutputs() != 0) st.clear();
+                if (asm_stmt->getNumOutputs() != 0 ||
+                    asm_may_write_through_input(asm_stmt))
+                    st.clear();
                 return;
             }
             if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
@@ -8062,6 +8087,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             propagate_nested_construct_effects(asm_stmt, state);
             apply_nested_assignments(asm_stmt, state);
             bool inputs_sensitive = false;
+            const bool has_memory_clobber = asm_has_memory_clobber(asm_stmt);
             for (unsigned i = 0; i < asm_stmt->getNumInputs(); ++i)
                 inputs_sensitive |= expr_is_sensitive(asm_stmt->getInputExpr(i), state);
             llvm::SmallVector<WriteTarget, 4> outputs;
@@ -8073,6 +8099,15 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 llvm::SmallVector<WriteTarget, 4> targets;
                 collect_write_targets(output, state, targets);
                 outputs.append(targets.begin(), targets.end());
+            }
+            if (has_memory_clobber) {
+                for (unsigned i = 0; i < asm_stmt->getNumInputs(); ++i) {
+                    const Expr* input = asm_stmt->getInputExpr(i);
+                    if (!input || !input->getType()->isPointerType()) continue;
+                    std::set<WriteTarget> targets;
+                    collect_pointer_expr_targets(input, state, targets);
+                    outputs.append(targets.begin(), targets.end());
+                }
             }
             dirty_write_targets(outputs, state);
             if (inputs_sensitive) taint_write_targets(outputs, state);

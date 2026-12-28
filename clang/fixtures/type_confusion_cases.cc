@@ -71,6 +71,17 @@ float ok_union_switch_member() {
     return u.b;
 }
 
+constexpr int ok_union_copy_temporary() {
+    RawPair u{.a = 42};
+    return RawPair{u}.a;
+}
+static_assert(ok_union_copy_temporary() == 42);
+
+float bad_union_copy_temporary_inactive() {
+    RawPair u{.a = 42};
+    return RawPair{u}.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
 int bad_union_uninit() {
     RawPair u;
     return u.a;  // expected-warning {{[type] read from uninitialized union member 'a'}}

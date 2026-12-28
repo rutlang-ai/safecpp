@@ -2189,7 +2189,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             // no VarDecl root, but its initializer still proves the active member.
             PathKey temporary_key;
             seed_union_from_init(temporary_state, temporary_key, chain.temporary->getType(),
-                                 chain.temporary->getSubExpr());
+                                 chain.temporary->getSubExpr(), /*is_assign=*/false,
+                                 /*is_move_op=*/false, /*depth=*/0, &state);
             access_state = &temporary_state;
             has_temporary_state = true;
         }

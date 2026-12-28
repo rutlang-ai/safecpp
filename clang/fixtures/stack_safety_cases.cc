@@ -5040,6 +5040,19 @@ unsigned ok_const_ptr_defined_readonly_call(unsigned d) {
     return 1 + ok_const_ptr_defined_readonly_call(d - 1);
 }
 
+void reset_const_u32_ptr_alias(const unsigned** p) noexcept {
+    *const_cast<unsigned*>(*p) = 2;
+}
+void observe_const_u32_ptr_with_cleanup(const unsigned* p) noexcept {
+    const unsigned* alias __attribute__((cleanup(reset_const_u32_ptr_alias))) = p;
+    (void)alias;
+}
+unsigned bad_const_ptr_call_cleanup_alias(unsigned d) {
+    if (!d) return 0;
+    observe_const_u32_ptr_with_cleanup(&d);
+    return 1 + bad_const_ptr_call_cleanup_alias(d - 1);  // expected-warning {{recursive call to 'bad_const_ptr_call_cleanup_alias' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
 void sneaky_reset_via_identity(const unsigned* p) {
     *const_cast<unsigned*>(identity_const_ptr(p)) = 2;
 }

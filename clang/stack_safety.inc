@@ -1107,6 +1107,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     }
                     if (const auto* vd = parent.get<VarDecl>()) {
                         if (vd->hasLocalStorage()) {
+                            if (vd->hasAttr<CleanupAttr>()) {
+                                ok = false;
+                                return false;
+                            }
                             const QualType vt = vd->getType().getCanonicalType();
                             const bool match_alias =
                                 is_ref_var

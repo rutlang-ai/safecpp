@@ -2599,6 +2599,9 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (const auto* default_arg = dyn_cast<CXXDefaultArgExpr>(expr))
             return collect_write_targets(default_arg->getExpr(), state, out, depth + 1,
                                          all_resolved);
+        if (const auto* default_init = dyn_cast<CXXDefaultInitExpr>(expr))
+            return collect_write_targets(default_init->getExpr(), state, out, depth + 1,
+                                         all_resolved);
         if (const auto* generic = dyn_cast<GenericSelectionExpr>(expr)) {
             if (generic->isResultDependent()) {
                 if (all_resolved) *all_resolved = false;
@@ -2947,6 +2950,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!expr) return false;
         if (const auto* default_arg = dyn_cast<CXXDefaultArgExpr>(expr))
             return collect_pointer_expr_targets(default_arg->getExpr(), state, out, depth + 1);
+        if (const auto* default_init = dyn_cast<CXXDefaultInitExpr>(expr))
+            return collect_pointer_expr_targets(default_init->getExpr(), state, out, depth + 1);
         if (const auto* stmt_expr = dyn_cast<StmtExpr>(expr)) {
             const auto* body = dyn_cast<CompoundStmt>(stmt_expr->getSubStmt());
             const auto* value = body && !body->body_empty()
@@ -5585,6 +5590,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 dst_state.erase_ptr_targets_subtree(dst);
         }
         const Expr* expr = unwrap_value_wrappers(init);
+        if (const auto* default_init = dyn_cast_or_null<CXXDefaultInitExpr>(expr))
+            expr = unwrap_value_wrappers(default_init->getExpr());
         while (expr) {
             if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr);
                 cast && cast->getCastKind() == CK_NoOp) {
@@ -5784,6 +5791,36 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (cd && (has_annot(cd, "safecpp.redacted") || is_ct_verdict_callee(cd) ||
                        is_secure_zero_name(cd)))
                 return;
+            if (cd) {
+                for (const CXXCtorInitializer* ctor_init : cd->inits()) {
+                    if (!ctor_init || !ctor_init->isMemberInitializer() ||
+                        !isa<CXXDefaultInitExpr>(ctor_init->getInit()))
+                        continue;
+                    FieldPath child = dst;
+                    child.second.push_back(ctor_init->getAnyMember()->getCanonicalDecl());
+                    const Expr* field_init = ctor_init->getInit();
+                    if (ctor_init->getAnyMember()->getType()->isPointerType()) {
+                        std::set<WriteTarget> targets;
+                        const bool known = collect_pointer_expr_targets(field_init, src_state,
+                                                                        targets);
+                        if (merge_array) {
+                            auto& out_set = dst_state.ptr_targets[child];
+                            for (WriteTarget wt : targets) {
+                                wt.is_weak = true;
+                                wt.via_indirection = true;
+                                out_set.insert(std::move(wt));
+                            }
+                            (void)known;
+                            dst_state.ptr_unknown.insert(child);
+                        } else {
+                            dst_state.set_ptr_targets(child, targets, known);
+                        }
+                    } else if (ctor_init->getAnyMember()->getType()->isRecordType()) {
+                        apply_record_ptr_field_targets(field_init, child, src_state, dst_state,
+                                                       /*strong=*/false, depth + 1, merge_array);
+                    }
+                }
+            }
             CallArgTargets arg_targets;
             const llvm::ArrayRef<const Expr*> args(ctor->getArgs(), ctor->getNumArgs());
             collect_call_arg_ptr_targets(args, cd, src_state, arg_targets, depth + 1);

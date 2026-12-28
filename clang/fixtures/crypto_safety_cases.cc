@@ -4153,6 +4153,52 @@ u8 good_rule_c_dot_member_tail_clean_sibling(const u8* table, u8 secret SAFECPP_
 }
 
 // Sol r34 follow-up: apply_record_ptr_field_targets() crossed_array & weaken parity.
+static u32 default_member_ptr_out;
+static u32 explicit_member_ptr_out;
+
+struct DefaultMemberPtrHolder {
+    u32* p = &default_member_ptr_out;
+};
+
+void bad_rule_c_default_member_pointer_alias(u32 secret SAFECPP_SENSITIVE) {
+    default_member_ptr_out = 0;
+    DefaultMemberPtrHolder h{};
+    *h.p = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (default_member_ptr_out) {}
+}
+
+void bad_rule_c_default_member_pointer_alias_default_init(u32 secret SAFECPP_SENSITIVE) {
+    default_member_ptr_out = 0;
+    DefaultMemberPtrHolder h;
+    *h.p = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (default_member_ptr_out) {}
+}
+
+void good_rule_c_default_member_pointer_alias_explicit_override(u32 secret SAFECPP_SENSITIVE) {
+    default_member_ptr_out = 0;
+    explicit_member_ptr_out = 0;
+    DefaultMemberPtrHolder h{&explicit_member_ptr_out};
+    *h.p = secret;
+    if (default_member_ptr_out) {}
+}
+
+struct DefaultMemberCtorPtrHolder {
+    u32* p = &default_member_ptr_out;
+    DefaultMemberCtorPtrHolder() = default;
+    explicit DefaultMemberCtorPtrHolder(u32* value) : p(value) {}
+};
+
+void bad_rule_c_default_member_pointer_alias_array_merge(u32 secret SAFECPP_SENSITIVE) {
+    explicit_member_ptr_out = 0;
+    DefaultMemberCtorPtrHolder holders[2] = {
+        DefaultMemberCtorPtrHolder(&explicit_member_ptr_out), DefaultMemberCtorPtrHolder()};
+    *holders[0].p = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (explicit_member_ptr_out) {}
+}
+
 void bad_rule_d_record_array_elem_copy() {
     // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
     SAFECPP_SENSITIVE u8 k1[16]{};

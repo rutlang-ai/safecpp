@@ -869,6 +869,14 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         return true;
     }
 
+    static bool record_is_standard_layout_union(const RecordDecl* union_rd) {
+        if (!union_rd || !union_rd->isUnion() || !union_rd->isCompleteDefinition()) return false;
+        if (const auto* cxx = dyn_cast<CXXRecordDecl>(union_rd)) {
+            return cxx->isStandardLayout();
+        }
+        return true;
+    }
+
     // Checks C++ [class.mem.general] standard-layout common initial sequence up to `subpath`.
     bool is_valid_cis_access(const FieldDecl* active_field,
                              const FieldDecl* read_field,
@@ -882,7 +890,6 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         if (!record_is_standard_layout_struct(ra) || !record_is_standard_layout_struct(rb)) {
             return false;
         }
-        if (context.getTypeAlign(ta) != context.getTypeAlign(tb)) return false;
         llvm::SmallVector<const FieldDecl*, 8> fa, fb;
         collect_layout_fields(ra, fa);
         collect_layout_fields(rb, fb);
@@ -913,8 +920,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
     bool is_universal_cis_access(const RecordDecl* union_rd,
                                  const FieldDecl* read_field,
                                  llvm::ArrayRef<const FieldDecl*> subpath) const {
-        if (!union_rd || !union_rd->isUnion() || !union_rd->isCompleteDefinition() ||
-            subpath.empty()) {
+        if (!record_is_standard_layout_union(union_rd) || subpath.empty()) {
             return false;
         }
         unsigned count = 0;
@@ -1461,7 +1467,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (ustate.active_field == st.field->getCanonicalDecl()) {
                     continue;
                 }
-                if (allow_cis && subpath_ok &&
+                if (allow_cis && subpath_ok && record_is_standard_layout_union(union_rd) &&
                     is_valid_cis_access(ustate.active_field, st.field, subpath)) {
                     continue;
                 }
@@ -3000,7 +3006,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (non_dtor_mc) {
                 const CXXMethodDecl* md = non_dtor_mc->getMethodDecl();
                 const Expr* obj = non_dtor_mc->getImplicitObjectArgument();
-                if (md && !md->isConst() && obj) {
+                if (md && !md->isStatic() && !md->isConst() && obj) {
                     PathKey obj_key;
                     if (extract_path_key(obj, obj_key)) {
                         if (obj_key.root != nullptr && !obj_key.has_deref()) {

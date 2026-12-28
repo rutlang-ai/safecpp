@@ -2594,6 +2594,57 @@ void ok_ptr_member_dtor_active_before_invalidation(MethodBoxUnion* p) {
     p->s.~MethodBox();
 }
 
+// Codex P2 regression 42: require enclosing union to be standard-layout for CIS reads
+struct NonStdVirtAlt {
+    virtual ~NonStdVirtAlt() = default;
+};
+struct CisStdAltA {
+    int x;
+};
+struct CisStdAltB {
+    int x;
+};
+union NonStdLayoutCisUnion {
+    CisStdAltA a;
+    CisStdAltB b;
+    NonStdVirtAlt v;
+    NonStdLayoutCisUnion() noexcept : a{0} {}
+    ~NonStdLayoutCisUnion() noexcept {}
+};
+
+int bad_nonstd_union_cis_read() {
+    NonStdLayoutCisUnion u;
+    u.a = CisStdAltA{42};
+    return u.b.x;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+// Codex P2 regression 43: compare member alignment, not whole-struct alignment, for CIS
+struct alignas(16) CisAlignedStructB {
+    int x;
+};
+union CisStructAlignUnion {
+    CisStdAltA a;
+    CisAlignedStructB b;
+};
+
+int ok_cis_different_struct_align_same_member_align() {
+    CisStructAlignUnion u{.a = {42}};
+    return u.b.x;
+}
+
+struct CisAlignedFieldB {
+    alignas(16) int x;
+};
+union CisFieldAlignMismatchUnion {
+    CisStdAltA a;
+    CisAlignedFieldB b;
+};
+
+int bad_cis_field_align_mismatch_second() {
+    CisFieldAlignMismatchUnion u{.a = {42}};
+    return u.b.x;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

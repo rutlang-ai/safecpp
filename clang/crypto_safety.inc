@@ -2208,6 +2208,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 expr = bind->getSubExpr();
             else if (const auto* mat = dyn_cast<MaterializeTemporaryExpr>(expr))
                 expr = mat->getSubExpr();
+            else if (const auto* init_list = dyn_cast<CXXStdInitializerListExpr>(expr))
+                expr = init_list->getSubExpr();
             else if (const auto* constant = dyn_cast<ConstantExpr>(expr))
                 expr = constant->getSubExpr();
             else if (const auto* subst = dyn_cast<SubstNonTypeTemplateParmExpr>(expr))
@@ -2834,7 +2836,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             const bool is_val_load = op.ends_with("_load_n") || op == "__c11_atomic_load" ||
                                      op == "__opencl_atomic_load" ||
                                      op == "__hip_atomic_load";
-            if (!is_val_load) return false;
+            const bool is_val_exchange = op.ends_with("_exchange_n");
+            if (!is_val_load && !is_val_exchange) return false;
 
             std::set<WriteTarget> source_slots;
             const bool slots_known =

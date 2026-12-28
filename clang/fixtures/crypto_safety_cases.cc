@@ -2,6 +2,7 @@
 
 #include <array>
 #include <algorithm>
+#include <initializer_list>
 #include <new>
 #include <string_view>
 #include <span>
@@ -461,6 +462,19 @@ u8 bad_rule_c_std_array_sbox(u8 secret SAFECPP_SENSITIVE, const std::array<u8, 2
     return sbox[derived];
 }
 
+int bad_rule_c_initializer_list(u8 secret SAFECPP_SENSITIVE) {
+    std::initializer_list<u8> values{secret};
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (*values.begin()) return 1;
+    return 0;
+}
+
+int good_rule_c_public_initializer_list(u8 public_value) {
+    std::initializer_list<u8> values{public_value};
+    if (*values.begin()) return 1;
+    return 0;
+}
+
 // --- Rule D: Unwiped local sensitive buffers exiting scope (CWE-14 / CWE-226) ---
 
 void bad_rule_d_unwiped_array() {
@@ -492,6 +506,25 @@ void bad_rule_d_ambiguous_alias_wipe(bool pick_other) {
     u8* target = key;
     if (pick_other) target = other;
     safecpp::secure_zero(target, sizeof(key));
+}
+
+void bad_rule_d_atomic_exchange_return_is_weak_alias() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = key;
+    u8* old = __atomic_exchange_n(&p, static_cast<u8*>(nullptr), __ATOMIC_RELAXED);
+    safecpp::secure_zero(old, sizeof(key));
+}
+
+void bad_rule_d_atomic_exchange_return_tracks_late_write() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = key;
+    u8* old = __atomic_exchange_n(&p, static_cast<u8*>(nullptr), __ATOMIC_RELAXED);
+    safecpp::secure_zero(key, sizeof(key));
+    fill_bytes(old, sizeof(key));
 }
 
 void bad_rule_d_unwiped_struct() {

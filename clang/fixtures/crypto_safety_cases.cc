@@ -6790,6 +6790,19 @@ void bad_rule_c_atomic_builtins(u8 secret SAFECPP_SENSITIVE, u8 pub) {
     if (__atomic_load_n(&pub_out, __ATOMIC_RELAXED)) use_public(10);
 }
 
+void rule_c_choose_expr_selected_operand(u8 secret SAFECPP_SENSITIVE, u8 pub) {
+    u8 selected_secret = __builtin_choose_expr(true, secret, pub);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (selected_secret) use_public(1);
+
+    u8 selected_secret_rhs = __builtin_choose_expr(false, pub, secret);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (selected_secret_rhs) use_public(2);
+
+    u8 selected_public = __builtin_choose_expr(false, secret, pub);
+    if (selected_public) use_public(3);
+}
+
 void bad_rule_d_atomic_redirty(u8 secret SAFECPP_SENSITIVE) {
     // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
     SAFECPP_SENSITIVE u8 key[1]{};

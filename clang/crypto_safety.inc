@@ -2214,6 +2214,9 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 expr = constant->getSubExpr();
             else if (const auto* subst = dyn_cast<SubstNonTypeTemplateParmExpr>(expr))
                 expr = subst->getReplacement();
+            else if (const auto* choose = dyn_cast<ChooseExpr>(expr);
+                     choose && !choose->isConditionDependent())
+                expr = choose->getChosenSubExpr();
             else if (const auto* rw = dyn_cast<CXXRewrittenBinaryOperator>(expr))
                 expr = rw->getSemanticForm();
             else

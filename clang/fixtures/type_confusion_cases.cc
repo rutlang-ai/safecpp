@@ -1913,6 +1913,90 @@ void bad_user_assign_op_on_inactive_union_member(const UserAssignOpBox& src) {
     u.s = src;  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'n')}}
 }
 
+// Codex P2 regression 29: do not restore stale short-circuit guards through boolean wrappers
+bool mutate_base_ptr_ref(Base*& p);
+
+int bad_wrapped_land_eq_true_mutate(Base* p) {
+    if ((p->kind == NodeKind::Derived && mutate_base_ptr_ref(p)) == true) {
+        return static_cast<Derived*>(p)->extra;  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via static_cast without verified type-tag guard}}
+    }
+    return 0;
+}
+
+int bad_wrapped_lor_lnot_mutate(Base* p) {
+    if (!(p->kind != NodeKind::Derived || !mutate_base_ptr_ref(p))) {
+        return static_cast<Derived*>(p)->extra;  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via static_cast without verified type-tag guard}}
+    }
+    return 0;
+}
+
+int ok_wrapped_atomic_eq_true(Base* p) {
+    if ((p->kind == NodeKind::Derived) == true) {
+        return static_cast<Derived*>(p)->extra;
+    }
+    return 0;
+}
+
+int ok_wrapped_atomic_lnot_ne(Base* p) {
+    if (!(p->kind != NodeKind::Derived)) {
+        return static_cast<Derived*>(p)->extra;
+    }
+    return 0;
+}
+
+// Codex P2 regression 30: preserve target active member on compound assign and inc/dec
+int ok_ptr_union_compound_update(RawPair* p) {
+    p->a = 1;
+    p->a += 2;
+    return p->a;
+}
+
+int ok_ptr_union_inc_dec(RawPair* p) {
+    p->a = 1;
+    ++p->a;
+    p->a--;
+    return p->a;
+}
+
+union ThisCompoundUnion {
+    int a;
+    float b;
+    int ok_this_compound_update() {
+        this->a = 1;
+        this->a += 2;
+        return this->a;
+    }
+    int ok_this_inc_dec() {
+        this->a = 1;
+        ++this->a;
+        this->a--;
+        return this->a;
+    }
+};
+
+int ok_escaped_union_compound_update() {
+    RawPair u;
+    RawPair* p = &u;
+    (void)p;
+    u.a = 1;
+    u.a += 2;
+    ++u.a;
+    return u.a;
+}
+
+int bad_ptr_union_compound_update_inactive(RawPair* p) {
+    p->b = 1.0f;
+    p->a += 2;   // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+    return p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_ptr_union_compound_update_invalidates_other_alias(RawPair* p, RawPair* alias) {
+    p->a = 1;
+    alias->a = 2;
+    alias->a += 3;
+    return p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

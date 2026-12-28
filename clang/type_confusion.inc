@@ -1726,18 +1726,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
         if (const auto* bo = dyn_cast<BinaryOperator>(cond)) {
             const auto op = bo->getOpcode();
-            if (op == BO_LAnd) {
-                if (polarity) {
-                    apply_condition(state, bo->getLHS(), true);
-                    apply_condition(state, bo->getRHS(), true);
-                }
-                return;
-            }
-            if (op == BO_LOr) {
-                if (!polarity) {
-                    apply_condition(state, bo->getLHS(), false);
-                    apply_condition(state, bo->getRHS(), false);
-                }
+            if (op == BO_LAnd || op == BO_LOr) {
+                // Clang's CFG already splits short-circuit `&&` / `||` into separate
+                // predecessor blocks; never re-apply inner operands after a wrapper
+                // (e.g. `(lhs && mutate(p)) == true` or `!(lhs || !mutate(p))`), or
+                // invalidated LHS guards would be resurrected.
                 return;
             }
             if (op == BO_EQ || op == BO_NE) {
@@ -2254,6 +2247,49 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             return true;
         }
 
+        void invalidate_scalar_update_preserving_target(const Expr* lhs) {
+            PathKey k;
+            const bool has_k = extract_path_key(lhs, k);
+            if (has_k) {
+                state.invalidate_guards_prefix(k);
+            }
+            if (!has_k || state.is_aliased_key(k)) {
+                llvm::SmallVector<std::pair<PathKey, UnionState>, 4> preserved;
+                const UnionAccessChain chain = extract_union_chain(lhs);
+                if (chain.has_root) {
+                    for (size_t i = 0; i < chain.steps.size(); ++i) {
+                        const AccessStep& st = chain.steps[i];
+                        if (!st.field || !st.field->getParent() ||
+                            !st.field->getParent()->isUnion()) {
+                            continue;
+                        }
+                        PathKey ukey;
+                        ukey.root = chain.is_this_root ? nullptr : chain.root;
+                        bool key_ok = true;
+                        for (size_t j = 0; j < i; ++j) {
+                            if (chain.steps[j].is_array_elem) {
+                                key_ok = false;
+                                break;
+                            }
+                            ukey.fields.push_back(chain.steps[j].is_deref ? nullptr
+                                                                          : chain.steps[j].field);
+                        }
+                        if (!key_ok) break;
+                        const UnionState pre_st = state.lookup_union(ukey, ukey.is_local_object());
+                        if (pre_st.kind == UnionState::Kind::Active &&
+                            pre_st.active_field == st.field->getCanonicalDecl()) {
+                            preserved.push_back({ukey, pre_st});
+                        }
+                    }
+                }
+                state.invalidate_all_deref_unions();
+                state.invalidate_all_deref_guards();
+                for (const auto& entry : preserved) {
+                    state.set_union(entry.first, entry.second);
+                }
+            }
+        }
+
         bool VisitUnaryOperator(UnaryOperator* uo) {
             if (!uo) return true;
             const auto op = uo->getOpcode();
@@ -2274,15 +2310,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     self.check_union_access(uo->getSubExpr(), state, false, "read",
                                             uo->getSourceRange());
                 }
-                PathKey k;
-                const bool has_k = extract_path_key(uo->getSubExpr(), k);
-                if (has_k) {
-                    state.invalidate_guards_prefix(k);
-                }
-                if (!has_k || state.is_aliased_key(k)) {
-                    state.invalidate_all_deref_unions();
-                    state.invalidate_all_deref_guards();
-                }
+                invalidate_scalar_update_preserving_target(uo->getSubExpr());
             }
             return true;
         }
@@ -2293,15 +2321,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 self.check_union_access(cao->getLHS(), state, false, "read",
                                         cao->getSourceRange());
             }
-            PathKey k;
-            const bool has_k = extract_path_key(cao->getLHS(), k);
-            if (has_k) {
-                state.invalidate_guards_prefix(k);
-            }
-            if (!has_k || state.is_aliased_key(k)) {
-                state.invalidate_all_deref_unions();
-                state.invalidate_all_deref_guards();
-            }
+            invalidate_scalar_update_preserving_target(cao->getLHS());
             return true;
         }
 

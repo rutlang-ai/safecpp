@@ -3407,8 +3407,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     subobjs.push_back({base.getType(), may_throw});
                 }
             };
-            for (const auto& base : rec->bases()) {
-                if (base.isVirtual()) handle_base(base);
+            for (const auto& base : rec->vbases()) {
+                handle_base(base);
             }
             for (const auto& base : rec->bases()) {
                 if (!base.isVirtual()) handle_base(base);
@@ -4455,6 +4455,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
         if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s)) {
             return default_expr_may_throw(ctx, die->getExpr(), depth + 1);
+        }
+        if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(s);
+            bte && type_dtor_may_throw(ctx, bte->getType())) {
+            return true;
         }
         if (stmt_node_may_throw(ctx, s)) return true;
         if (const auto* ile = dyn_cast<InitListExpr>(s)) {
@@ -6107,8 +6111,7 @@ public:
                                 const Expr* init = nullptr;
                             };
                             llvm::SmallVector<CtorSubobj, 8> subobjs;
-                            for (const auto& base : rec->bases()) {
-                                if (!base.isVirtual()) continue;
+                            for (const auto& base : rec->vbases()) {
                                 const Expr* init = nullptr;
                                 if (const CXXRecordDecl* brec =
                                         base.getType()->getAsCXXRecordDecl()) {

@@ -4384,6 +4384,73 @@ NothrowCtorNoUnwindM::~NothrowCtorNoUnwindM() {
     ok_nothrow_ctor_no_unwind_member();
 }
 
+// Round 41 Sol follow-up: indirect virtual base cleanup in throwing ctors & throwing temp dtor in init.
+struct IndirectVBaseUnwindV {
+    IndirectVBaseUnwindV() noexcept;
+    ~IndirectVBaseUnwindV();
+};
+struct IndirectVBaseUnwindB : virtual IndirectVBaseUnwindV {
+    IndirectVBaseUnwindB() noexcept;
+    ~IndirectVBaseUnwindB();
+};
+struct IndirectVBaseUnwindD : IndirectVBaseUnwindB {
+    LaterInitThrowCtor t;
+    IndirectVBaseUnwindD() {}  // expected-warning {{mutually recursive call to '~IndirectVBaseUnwindV' participates in an unbounded cycle with 'IndirectVBaseUnwindD'}}
+};
+void bad_throwing_ctor_unwinds_indirect_vbase() {
+    try {
+        IndirectVBaseUnwindD* p = new IndirectVBaseUnwindD();  // expected-warning {{mutually recursive call to 'IndirectVBaseUnwindD' participates in an unbounded cycle with 'bad_throwing_ctor_unwinds_indirect_vbase'}}
+        (void)p;
+    } catch (...) {}
+}
+IndirectVBaseUnwindV::~IndirectVBaseUnwindV() {
+    bad_throwing_ctor_unwinds_indirect_vbase();  // expected-warning {{mutually recursive call to 'bad_throwing_ctor_unwinds_indirect_vbase' participates in an unbounded cycle with '~IndirectVBaseUnwindV'}}
+}
+
+struct DefIndirectVBaseUnwindV {
+    DefIndirectVBaseUnwindV() noexcept;
+    ~DefIndirectVBaseUnwindV();
+};
+struct DefIndirectVBaseUnwindB : virtual DefIndirectVBaseUnwindV {
+    DefIndirectVBaseUnwindB() noexcept;
+    ~DefIndirectVBaseUnwindB();
+};
+struct DefIndirectVBaseUnwindD : DefIndirectVBaseUnwindB {
+    LaterInitThrowCtor t;
+};
+void bad_throwing_defaulted_ctor_unwinds_indirect_vbase() {
+    try {
+        DefIndirectVBaseUnwindD* p = new DefIndirectVBaseUnwindD();  // expected-warning {{mutually recursive call to '~DefIndirectVBaseUnwindV' participates in an unbounded cycle with 'bad_throwing_defaulted_ctor_unwinds_indirect_vbase'}}
+        (void)p;
+    } catch (...) {}
+}
+DefIndirectVBaseUnwindV::~DefIndirectVBaseUnwindV() {
+    bad_throwing_defaulted_ctor_unwinds_indirect_vbase();  // expected-warning {{mutually recursive call to 'bad_throwing_defaulted_ctor_unwinds_indirect_vbase' participates in an unbounded cycle with '~DefIndirectVBaseUnwindV'}}
+}
+
+struct ThrowTempArgInInit {
+    ThrowTempArgInInit() noexcept;
+    ~ThrowTempArgInInit() noexcept(false);
+};
+int take_throw_temp_arg_noexcept(const ThrowTempArgInInit&) noexcept;
+struct InitTempThrowUnwindM {
+    InitTempThrowUnwindM() noexcept;
+    ~InitTempThrowUnwindM();
+};
+struct InitTempThrowUnwindS {
+    InitTempThrowUnwindM m;
+    int n;
+    InitTempThrowUnwindS() noexcept  // expected-warning {{mutually recursive call to '~InitTempThrowUnwindM' participates in an unbounded cycle with 'InitTempThrowUnwindS'}}
+        : m(), n(take_throw_temp_arg_noexcept(ThrowTempArgInInit{})) {}
+};
+void bad_ctor_init_throwing_temp_dtor_unwinds_member() {
+    InitTempThrowUnwindS* p = new InitTempThrowUnwindS();  // expected-warning {{mutually recursive call to 'InitTempThrowUnwindS' participates in an unbounded cycle with 'bad_ctor_init_throwing_temp_dtor_unwinds_member'}}
+    (void)p;
+}
+InitTempThrowUnwindM::~InitTempThrowUnwindM() {
+    bad_ctor_init_throwing_temp_dtor_unwinds_member();  // expected-warning {{mutually recursive call to 'bad_ctor_init_throwing_temp_dtor_unwinds_member' participates in an unbounded cycle with '~InitTempThrowUnwindM'}}
+}
+
 struct NothrowCatchM {
     NothrowCatchM() noexcept;
     ~NothrowCatchM() noexcept;

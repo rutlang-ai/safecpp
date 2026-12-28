@@ -6390,3 +6390,48 @@ int bad_agg_paren_def_init_mutates_earlier_union_field() {
     return s.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
 #endif
+
+// Sol Round 50 regressions: const_cast / pointer-escape default inits, post-escape
+// union fields, and escaped_roots propagation across reactivation.
+struct AggConstCastPtrEscape {
+    const RawPair u{.a = 1};
+    RawPair* p = const_cast<RawPair*>(&u);
+};
+
+int bad_agg_def_init_const_cast_ptr() {
+    AggConstCastPtrEscape s{};
+    s.p->b = 2.0f;
+    return s.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+struct AggEscThisBeforeUnion;
+static AggEscThisBeforeUnion* g_self = nullptr;
+
+struct AggEscThisBeforeUnion {
+    AggEscThisBeforeUnion* self = (g_self = this);
+    RawPair v{.a = 1};
+};
+
+int bad_agg_esc_this_before_union() {
+    AggEscThisBeforeUnion s{};
+    g_self->v.b = 2.0f;
+    return s.v.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_agg_addr_esc_reactivate() {
+    AggAddrEscSelf s{};
+    s.u.a = 1;
+    s.p->b = 2.0f;
+    return s.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+struct AggSelfPtr {
+    AggSelfPtr* self = this;
+    RawPair v{.a = 1};
+};
+
+int bad_agg_bare_this_ptr_field() {
+    AggSelfPtr s{};
+    s.self->v.b = 2.0f;
+    return s.v.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}

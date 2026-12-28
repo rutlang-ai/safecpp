@@ -6320,14 +6320,32 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 copy_var_mismatch_and_taint(dst, src, decomp, check_ptr_mismatch);
         };
 
-        auto record_binding_capture_paths = [&](const BindingDecl* bd,
+        auto record_binding_capture_paths = [&](const BindingDecl* bd, const CryptoState& src,
                                                 std::set<FieldPath>& out_paths) {
             if (!bd) return;
-            if (const auto* holding = bd->getHoldingVar()) out_paths.emplace(holding, std::vector<const FieldDecl*>{});
+            if (const auto* holding = bd->getHoldingVar()) {
+                out_paths.emplace(holding, std::vector<const FieldDecl*>{});
+                if (const auto* canonical = canonical_local_var(holding);
+                    canonical && canonical != holding) {
+                    out_paths.emplace(canonical, std::vector<const FieldDecl*>{});
+                }
+            }
             if (const Expr* binding = bd->getBinding()) {
                 FieldPath bp;
                 bool crossed_array = false;
                 if (member_path(binding, bp, 0, &crossed_array) && bp.first) {
+                    if (bp.first->getType()->isReferenceType()) {
+                        if (auto rit = src.ref_targets.find(bp.first);
+                            rit != src.ref_targets.end()) {
+                            for (const WriteTarget& t : rit->second) {
+                                FieldPath tfp = t.is_field ? t.field : FieldPath{t.var, {}};
+                                if (!tfp.first) continue;
+                                tfp.second.insert(tfp.second.end(), bp.second.begin(),
+                                                  bp.second.end());
+                                out_paths.insert(std::move(tfp));
+                            }
+                        }
+                    }
                     out_paths.insert(std::move(bp));
                     return;
                 }
@@ -6468,9 +6486,9 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (!cap.capturesVariable()) continue;
             if (const auto* bd = dyn_cast<BindingDecl>(cap.getCapturedVar())) {
                 if (cap.getCaptureKind() == LCK_ByRef)
-                    record_binding_capture_paths(bd, ref_binding_paths);
+                    record_binding_capture_paths(bd, state, ref_binding_paths);
                 else if (cap.getCaptureKind() == LCK_ByCopy)
-                    record_binding_capture_paths(bd, copy_binding_paths);
+                    record_binding_capture_paths(bd, state, copy_binding_paths);
             } else if (const auto* var = dyn_cast<VarDecl>(cap.getCapturedVar())) {
                 if (cap.getCaptureKind() == LCK_ByRef)
                     ref_caps.insert(var);
@@ -6510,7 +6528,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     return true;
             }
             for (const FieldPath& cp : copy_binding_paths) {
-                if (cp.first == fp.first && CryptoState::is_prefix(cp.second, fp.second))
+                if (cp.first == fp.first && CryptoState::is_prefix(cp.second, fp.second) &&
+                    ref_caps.count(cp.first) == 0)
                     return false;
             }
             return fp.first == nullptr ? captures_this_by_ptr : (copy_caps.count(fp.first) == 0);

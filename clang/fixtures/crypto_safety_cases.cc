@@ -5945,6 +5945,35 @@ void good_rule_c_structured_binding_sibling_isolated(u8 secret SAFECPP_SENSITIVE
     };
     check_p();
 }
+
+void good_rule_c_structured_binding_ref_decomp_copy_no_writeback(u8 secret SAFECPP_SENSITIVE) {
+    BindingPair pair{0, 0};
+    auto& [s, p] = pair;
+    (void)p;
+    auto mutate = [s, secret]() mutable { s = secret; };
+    mutate();
+    if (pair.secret_val) use_public(1);
+}
+
+void bad_rule_c_structured_binding_ref_decomp_writeback(u8 secret SAFECPP_SENSITIVE) {
+    BindingPair pair{0, 0};
+    auto& [s, p] = pair;
+    (void)p;
+    auto mutate = [&s, secret] { s = secret; };
+    mutate();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (pair.secret_val) use_public(1);
+}
+
+void bad_rule_c_structured_binding_copy_plus_ref_underlying(u8 secret SAFECPP_SENSITIVE) {
+    BindingPair pair{0, 0};
+    auto& [s, p] = pair;
+    (void)p;
+    auto mutate = [s, &pair, secret]() mutable { pair.secret_val = secret; };
+    mutate();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (pair.secret_val) use_public(1);
+}
 #endif
 
 }  // namespace crypto_cases

@@ -4088,6 +4088,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
 
     public:
+        void set_aggregate_prefix(PathKey prefix) {
+            has_aggregate_prefix = true;
+            aggregate_prefix = std::move(prefix);
+        }
+
         void process_reference_binding(const Expr* init, QualType vtype) {
             if (!init || !vtype->isReferenceType()) return;
             const QualType ref_ty = vtype.getNonReferenceType();
@@ -5824,6 +5829,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (!handled) {
                     PathKey obj_key;
                     if (extract_path_key(obj, obj_key)) {
+                        // The fallback below may broadly invalidate facts for an aliased
+                        // object. Do that before recording this object's ended lifetime,
+                        // or the invalidation will widen the fresh uninitialized state.
+                        if (md->isTrivial() && state.is_aliased_key(obj_key)) {
+                            state.invalidate_all_deref_unions();
+                            state.invalidate_all_deref_guards();
+                        }
                         if (const RecordDecl* rd =
                                 obj->getType().getCanonicalType()->getAsRecordDecl()) {
                             if (rd->isUnion()) {
@@ -5834,10 +5846,6 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                 set_nested_unions_unknown(state, obj_key, rd, 0,
                                                           UnionState::uninitialized());
                             }
-                        }
-                        if (md->isTrivial() && state.is_aliased_key(obj_key)) {
-                            state.invalidate_all_deref_unions();
-                            state.invalidate_all_deref_guards();
                         }
                     } else {
                         invalidate_escaped_expr(obj);
@@ -6570,6 +6578,12 @@ public:
             pre.record_glvalue_read_leaves(v->getInit(), is_const_ref_param(vtype));
         }
         StmtFlow flow(*this, nullptr, empty_state, /*diagnose=*/true, empty_cfg, pre, v->getInit());
+        const RecordDecl* init_rd = vtype->getAsRecordDecl();
+        if (init_rd && !init_rd->isUnion() && record_contains_union(init_rd)) {
+            PathKey prefix;
+            prefix.root = v->getCanonicalDecl();
+            flow.set_aggregate_prefix(std::move(prefix));
+        }
         flow.TraverseStmt(v->getInit());
         flow.process_reference_binding(v->getInit(), vtype);
         return true;

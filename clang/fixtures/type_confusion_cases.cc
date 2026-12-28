@@ -2625,7 +2625,7 @@ union ThisDerefUnion {
 int bad_explicit_deref_whole_union_dtor(RawPair* p) {
     (*p).a = 1;
     (*p).~RawPair();
-    return p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+    return p->a;  // expected-warning {{[type] read from uninitialized union member 'a'}}
 }
 
 int ok_explicit_deref_placement_new(PNewPair* p) {
@@ -7496,6 +7496,28 @@ int conditional_destroy_whole_union(bool cond) {
     (cond ? left : right).~WholeU();
     return left.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
+
+struct TrivialWholeA { int x; };
+struct TrivialWholeB { int x; };
+union TrivialWholeV { TrivialWholeA a; TrivialWholeB b; };
+static TrivialWholeV trivial_whole_global{.a = {1}};
+int trivial_whole_destructor_ends_global_lifetime() {
+    trivial_whole_global.a.x = 1;
+    trivial_whole_global.~TrivialWholeV();
+    return trivial_whole_global.a.x;  // expected-warning {{[type] read from uninitialized union member 'a'}}
+}
+int trivial_whole_destructor_preserves_local_control() {
+    TrivialWholeV local{.a = {1}};
+    local.~TrivialWholeV();
+    return local.a.x;  // expected-warning {{[type] read from uninitialized union member 'a'}}
+}
+
+union NamespacePrefixU { int a; float b; };
+struct NamespacePrefixH { NamespacePrefixU u; int n; };
+constexpr NamespacePrefixH namespace_prefix_ok{{.a = 42}, namespace_prefix_ok.u.a};
+static_assert(namespace_prefix_ok.n == 42);
+struct NamespacePrefixFloatH { NamespacePrefixU u; float n; };
+const NamespacePrefixFloatH namespace_prefix_bad{{.a = 42}, namespace_prefix_bad.u.b};  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
 
 struct NestedBox { V inner; };
 int conditional_destroy_record_with_union(bool cond) {

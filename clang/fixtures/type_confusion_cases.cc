@@ -2233,7 +2233,13 @@ int bad_placement_new_nested_union_default_uninit() {
 int bad_placement_new_mismatched_alloc_type() {
     PNewOuterAltU o{.u = {.a = 1}};
     new (&o.u) PNewInt{2};
-    return o.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+    return o.u.a;  // expected-warning {{[type] unproven active union member 'u' on read}}
+}
+
+int bad_placement_new_mismatched_alloc_type_read_other() {
+    PNewOuterAltU o{.u = {.a = 1}};
+    new (&o.u) PNewInt{2};
+    return o.n;  // expected-warning {{[type] unproven active union member 'n' on read}}
 }
 
 int bad_placement_new_subobject_of_inactive_alt() {
@@ -3015,4 +3021,179 @@ void* ok_reinterpret_void(Foo* f) {
 
 Foo* ok_reinterpret_same_record(const Foo* f) {
     return reinterpret_cast<Foo*>(const_cast<Foo*>(f));
+}
+
+// Codex P2 regression 49: check placement-new allocated type before activating union target
+void* operator new(size_t, void*) noexcept;
+void* operator new[](size_t, void*) noexcept;
+
+int bad_placement_new_mismatched_scalar_read_same() {
+    RawPair u{.a = 1};
+    new (&u.a) float(2.0f);
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+float bad_placement_new_mismatched_scalar_read_other() {
+    RawPair u{.a = 1};
+    new (&u.a) float(2.0f);
+    return u.b;  // expected-warning {{[type] unproven active union member 'b' on read}}
+}
+
+int bad_placement_new_mismatched_whole_union() {
+    RawPair u{.a = 1};
+    new (&u) float(2.0f);
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_placement_new_mismatched_ptr_scalar(RawPair* p) {
+    p->a = 1;
+    new (&p->a) float(2.0f);
+    return p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+union PNewArrUnion {
+    int arr[4];
+    float b;
+};
+
+int bad_placement_new_mismatched_array_elem() {
+    PNewArrUnion u{.b = 1.0f};
+    new (&u.arr) float[4];
+    return u.arr[0];  // expected-warning {{[type] unproven active union member 'arr' on read}}
+}
+
+int bad_placement_new_mismatched_array_size() {
+    PNewArrUnion u{.b = 1.0f};
+    new (&u.arr) int[2];
+    return u.arr[0];  // expected-warning {{[type] unproven active union member 'arr' on read}}
+}
+
+int bad_placement_new_scalar_as_array() {
+    RawPair u{.a = 1};
+    new (&u.a) int[1];
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_placement_new_matching_scalar() {
+    RawPair u{.b = 1.0f};
+    new (&u.a) int(2);
+    return u.a;
+}
+
+int ok_placement_new_matching_cv_scalar() {
+    RawPair u{.b = 1.0f};
+    new (&u.a) const int(2);
+    return u.a;
+}
+
+int ok_placement_new_matching_array() {
+    PNewArrUnion u{.b = 1.0f};
+    new (&u.arr) int[4];
+    return u.arr[0];
+}
+
+int ok_placement_new_matching_whole_union() {
+    RawPair u{.b = 1.0f};
+    new (&u) RawPair{.a = 7};
+    return u.a;
+}
+
+// Codex P2 regression 50: inherited data members in CIS layout-compatibility checks
+struct CisBaseInt {
+    int x;
+};
+struct CisBaseInt2 {
+    int y;
+};
+struct CisBaseFloat {
+    float x;
+};
+struct CisDerivedInt : CisBaseInt {};
+struct CisDerivedInt2 : CisBaseInt2 {};
+struct CisDerivedFloat : CisBaseFloat {};
+struct CisWrapInt {
+    CisDerivedInt n;
+};
+struct CisWrapInt2 {
+    CisDerivedInt2 n;
+};
+struct CisWrapFloat {
+    CisDerivedFloat n;
+};
+union CisInhMismatchUnion {
+    CisWrapInt a;
+    CisWrapFloat b;
+};
+union CisInhCompatUnion {
+    CisWrapInt a;
+    CisWrapInt2 b;
+};
+
+CisDerivedFloat bad_cis_inherited_int_vs_float_copy() {
+    CisInhMismatchUnion v{.a = {{1}}};
+    return v.b.n;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+float bad_cis_inherited_int_vs_float_leaf() {
+    CisInhMismatchUnion v{.a = {{1}}};
+    return v.b.n.x;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+struct CisGrandInt {
+    int x;
+};
+struct CisMidInt : CisGrandInt {};
+struct CisLeafInt : CisMidInt {};
+struct CisGrandFloat {
+    float x;
+};
+struct CisMidFloat : CisGrandFloat {};
+struct CisLeafFloat : CisMidFloat {};
+struct CisMultiWrapInt {
+    CisLeafInt n;
+};
+struct CisMultiWrapFloat {
+    CisLeafFloat n;
+};
+union CisMultiMismatchUnion {
+    CisMultiWrapInt a;
+    CisMultiWrapFloat b;
+};
+
+CisLeafFloat bad_cis_inherited_multi_level_mismatch() {
+    CisMultiMismatchUnion v{.a = {{1}}};
+    return v.b.n;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+struct CisFwdInt;
+using CisFwdIntAlias = CisFwdInt;
+struct CisFwdInt {
+    int x;
+};
+struct CisFwdDerivedInt : CisFwdIntAlias {};
+struct CisFwdFloat;
+using CisFwdFloatAlias = CisFwdFloat;
+struct CisFwdFloat {
+    float x;
+};
+struct CisFwdDerivedFloat : CisFwdFloatAlias {};
+struct CisFwdWrapInt {
+    CisFwdDerivedInt n;
+};
+struct CisFwdWrapFloat {
+    CisFwdDerivedFloat n;
+};
+union CisFwdMismatchUnion {
+    CisFwdWrapInt a;
+    CisFwdWrapFloat b;
+};
+
+CisFwdDerivedFloat bad_cis_inherited_alias_fwd_mismatch() {
+    CisFwdMismatchUnion v{.a = {{1}}};
+    return v.b.n;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+CisDerivedInt2 ok_cis_inherited_compatible() {
+    CisInhCompatUnion v{.a = {{1}}};
+    return v.b.n;
 }

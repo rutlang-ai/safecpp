@@ -808,20 +808,25 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
     }
 
     // Collect non-static data members in layout order (handles standard-layout
-    // classes with at most one base class containing data members).
-    static void collect_layout_fields(const RecordDecl* rd,
-                                      llvm::SmallVectorImpl<const FieldDecl*>& out) {
-        if (!rd || !rd->isCompleteDefinition()) return;
+    // classes with at most one base class containing data members). Returns
+    // false if any record is incomplete, has a virtual base, or exceeds depth.
+    static bool collect_layout_fields(const RecordDecl* rd,
+                                      llvm::SmallVectorImpl<const FieldDecl*>& out,
+                                      unsigned depth = 0) {
+        if (!rd || depth > 16) return false;
+        rd = rd->getDefinition();
+        if (!rd || !rd->isCompleteDefinition()) return false;
         if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
             for (const CXXBaseSpecifier& base : cxx->bases()) {
-                if (const auto* brd = base.getType()->getAsRecordDecl()) {
-                    collect_layout_fields(brd, out);
-                }
+                if (base.isVirtual()) return false;
+                const auto* brd = base.getType().getCanonicalType()->getAsRecordDecl();
+                if (!brd || !collect_layout_fields(brd, out, depth + 1)) return false;
             }
         }
         for (const FieldDecl* fd : rd->fields()) {
             out.push_back(fd->getCanonicalDecl());
         }
+        return true;
     }
 
     unsigned bit_width(const FieldDecl* fd) const {
@@ -860,8 +865,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
         if (context.getTypeAlign(ta) != context.getTypeAlign(tb)) return false;
         llvm::SmallVector<const FieldDecl*, 8> fa, fb;
-        collect_layout_fields(ra, fa);
-        collect_layout_fields(rb, fb);
+        if (!collect_layout_fields(ra, fa) || !collect_layout_fields(rb, fb)) {
+            return false;
+        }
         if (fa.size() != fb.size()) return false;
         for (size_t i = 0; i < fa.size(); ++i) {
             if (!fields_compatible_in_cis(fa[i], fb[i], depth + 1)) return false;
@@ -891,8 +897,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             return false;
         }
         llvm::SmallVector<const FieldDecl*, 8> fa, fb;
-        collect_layout_fields(ra, fa);
-        collect_layout_fields(rb, fb);
+        if (!collect_layout_fields(ra, fa) || !collect_layout_fields(rb, fb)) {
+            return false;
+        }
         const FieldDecl* target = subpath.front()->getCanonicalDecl();
         const size_t n = std::min(fa.size(), fb.size());
         for (size_t i = 0; i < n; ++i) {
@@ -2832,9 +2839,35 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             PathKey target_key;
             const bool has_target_key = extract_path_key(target, target_key);
             const UnionAccessChain chain = extract_union_chain(target);
+            auto placement_type_matches = [&]() -> bool {
+                const QualType alloc_ty =
+                    ne->getAllocatedType().getCanonicalType().getUnqualifiedType();
+                const QualType target_ty =
+                    target->getType().getCanonicalType().getUnqualifiedType();
+                if (alloc_ty->isDependentType() || target_ty->isDependentType()) return false;
+                if (!ne->isArray()) {
+                    return self.context.hasSameUnqualifiedType(alloc_ty, target_ty);
+                }
+                const auto* cat = self.context.getAsConstantArrayType(target_ty);
+                if (!cat) return false;
+                if (!self.context.hasSameUnqualifiedType(cat->getElementType(), alloc_ty)) {
+                    return false;
+                }
+                if (auto size_opt = ne->getArraySize(); size_opt && *size_opt) {
+                    if ((*size_opt)->isValueDependent()) return false;
+                    Expr::EvalResult eval;
+                    if (!(*size_opt)->EvaluateAsInt(eval, self.context)) return false;
+                    const llvm::APSInt& n = eval.Val.getInt();
+                    const llvm::APInt& cap = cat->getSize();
+                    return n.isNonNegative() && n.getActiveBits() <= 64 &&
+                           cap.getActiveBits() <= 64 && n.getZExtValue() == cap.getZExtValue();
+                }
+                return false;
+            };
+            const bool type_matches = placement_type_matches();
             if (!has_target_key || state.is_aliased_key(target_key)) {
                 llvm::SmallVector<std::pair<PathKey, UnionState>, 4> preserved_enclosing;
-                if (chain.has_root) {
+                if (type_matches && chain.has_root) {
                     for (size_t i = 0; i + 1 < chain.steps.size(); ++i) {
                         const AccessStep& st = chain.steps[i];
                         if (!st.field || !st.field->getParent() ||
@@ -2865,13 +2898,37 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     state.set_union(entry.first, entry.second);
                 }
             }
+            auto invalidate_union_chain = [&]() {
+                if (chain.has_root) {
+                    for (size_t i = 0; i < chain.steps.size(); ++i) {
+                        const AccessStep& st = chain.steps[i];
+                        if (!st.field || !st.field->getParent() ||
+                            !st.field->getParent()->isUnion()) {
+                            continue;
+                        }
+                        PathKey ukey;
+                        ukey.root = chain.is_this_root ? nullptr : chain.root;
+                        bool key_ok = true;
+                        for (size_t j = 0; j < i; ++j) {
+                            if (chain.steps[j].is_array_elem) {
+                                key_ok = false;
+                                break;
+                            }
+                            ukey.fields.push_back(chain.steps[j].as_key_decl());
+                        }
+                        if (!key_ok) break;
+                        reset_strict_nested_unions(state, ukey, UnionState::unknown());
+                        state.set_union(ukey, UnionState::unknown());
+                    }
+                }
+                if (has_target_key) {
+                    state.invalidate_guards_prefix(target_key);
+                }
+            };
             auto seed_placement_target = [&]() {
-                if (!has_target_key) return;
-                const QualType alloc_ty =
-                    ne->getAllocatedType().getCanonicalType().getUnqualifiedType();
+                if (!has_target_key || !type_matches) return;
                 const QualType target_ty =
                     target->getType().getCanonicalType().getUnqualifiedType();
-                if (alloc_ty != target_ty) return;
                 const RecordDecl* rd = target_ty->getAsRecordDecl();
                 if (!rd || !record_contains_union(rd)) return;
                 if (const Expr* pinit = ne->getInitializer()) {
@@ -2881,6 +2938,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
             };
             if (chain_has_union_member(chain)) {
+                if (!type_matches) {
+                    invalidate_union_chain();
+                    return true;
+                }
                 const bool is_subobject_target =
                     !chain.steps.empty() &&
                     (!chain.steps.back().field || !chain.steps.back().field->getParent() ||
@@ -2895,7 +2956,14 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
             } else if (has_target_key) {
                 state.invalidate_guards_prefix(target_key);
-                seed_placement_target();
+                if (type_matches) {
+                    seed_placement_target();
+                } else if (const RecordDecl* rd =
+                               target->getType().getCanonicalType()->getAsRecordDecl()) {
+                    if (record_contains_union(rd)) {
+                        set_nested_unions_unknown(state, target_key, rd);
+                    }
+                }
             }
             return true;
         }

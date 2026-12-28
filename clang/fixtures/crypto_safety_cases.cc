@@ -5783,4 +5783,68 @@ void good_rule_d_devirtualized_virtual_wipe() {
     k.clear();
 }
 
+// Round 49: preserve derived-object obligations when wiping only a base subobject.
+struct SAFECPP_SENSITIVE WipeBase {
+    u8 base_bytes[8]{};
+    SAFECPP_SECURE_ZERO void wipe() noexcept { safecpp::secure_zero_object(*this); }
+};
+
+struct SAFECPP_SENSITIVE InheritedBaseWipeKey : WipeBase {
+    u8 secret[32]{};
+};
+
+struct SAFECPP_SENSITIVE DtorInheritedBaseWipeKey : WipeBase {
+    u8 secret[32]{};
+    ~DtorInheritedBaseWipeKey() { this->wipe(); }
+};
+
+struct SAFECPP_SENSITIVE DerivedFullWipeKey : WipeBase {
+    u8 secret[32]{};
+    SAFECPP_SECURE_ZERO void wipe() noexcept { safecpp::secure_zero_object(*this); }
+};
+
+void bad_rule_d_inherited_base_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    InheritedBaseWipeKey k1{};
+    k1.secret[0] = 42;
+    k1.wipe();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    InheritedBaseWipeKey k2{};
+    k2.secret[0] = 42;
+    k2.WipeBase::wipe();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    InheritedBaseWipeKey k3{};
+    k3.secret[0] = 42;
+    WipeBase& ref = k3;
+    ref.wipe();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    InheritedBaseWipeKey k4{};
+    k4.secret[0] = 42;
+    WipeBase* ptr = &k4;
+    ptr->wipe();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k5')}}
+    InheritedBaseWipeKey k5{};
+    k5.secret[0] = 42;
+    auto do_wipe = [&] { k5.wipe(); };
+    do_wipe();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k6')}}
+    DtorInheritedBaseWipeKey k6{};
+    k6.secret[0] = 42;
+}
+
+void good_rule_d_exact_base_and_derived_wipe() {
+    WipeBase b{};
+    b.base_bytes[0] = 1;
+    b.wipe();
+
+    DerivedFullWipeKey d{};
+    d.secret[0] = 42;
+    d.wipe();
+}
+
 }  // namespace crypto_cases

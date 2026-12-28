@@ -1206,7 +1206,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 }
                 if (is_this_expr_unwrapped(obj)) {
                     if (callee && has_annot(callee, "safecpp.secure_zero") &&
-                        member_wipe_covers_whole_object(callee, mcall)) {
+                        member_wipe_covers_whole_object(callee, mcall, rec_type)) {
                         st.whole = true;
                         return;
                     }
@@ -1225,11 +1225,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     invalidate_mutating_args(call, callee, 0, st);
                     return;
                 }
-                if (callee && has_annot(callee, "safecpp.secure_zero") &&
-                    member_wipe_covers_whole_object(callee, mcall)) {
-                    if (const FieldDecl* field = direct_this_field(obj))
+                if (callee && has_annot(callee, "safecpp.secure_zero")) {
+                    if (const FieldDecl* field = direct_this_field(obj);
+                        field &&
+                        member_wipe_covers_whole_object(callee, mcall, field->getType())) {
                         st.fields.insert(field);
-                    return;
+                        return;
+                    }
                 }
                 if (type_has_mutable_indirection(obj->getType()))
                     st.invalidate_all();
@@ -4722,11 +4724,20 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     }
 
     bool member_wipe_covers_whole_object(const FunctionDecl* callee,
-                                         const CXXMemberCallExpr* mcall) const {
+                                         const CXXMemberCallExpr* mcall,
+                                         QualType target_obj_ty) const {
         if (!callee || !is_secure_zero_callee(callee)) return false;
         if (callee->getNumParams() != 0) return false;
         const auto* method = dyn_cast<CXXMethodDecl>(callee);
         if (!method || method->isStatic()) return false;
+        const CXXRecordDecl* method_rec =
+            method->getParent() ? method->getParent()->getCanonicalDecl() : nullptr;
+        const CXXRecordDecl* target_rec = nullptr;
+        if (!target_obj_ty.isNull()) {
+            if (const auto* raw_rec = target_obj_ty.getNonReferenceType()->getAsCXXRecordDecl())
+                target_rec = raw_rec->getCanonicalDecl();
+        }
+        if (!method_rec || !target_rec || method_rec != target_rec) return false;
         if (method->isVirtual()) {
             const bool is_final =
                 method->hasAttr<FinalAttr>() ||
@@ -4768,13 +4779,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!callee || !is_secure_zero_callee(callee)) return;
         // Member wipe method (e.g. `k.wipe()`).
         if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
-            if (!member_wipe_covers_whole_object(callee, mcall)) return;
             llvm::SmallVector<WriteTarget, 4> targets;
             bool all_ok = true;
             collect_write_targets(mcall->getImplicitObjectArgument(), state, targets, 0, &all_ok);
             if (all_ok && targets.size() == 1 && !targets[0].is_weak &&
                 !targets[0].via_indirection && !targets[0].is_field && targets[0].var) {
-                state.dirty_locals.erase(targets[0].var);
+                if (member_wipe_covers_whole_object(callee, mcall, targets[0].var->getType()))
+                    state.dirty_locals.erase(targets[0].var);
             }
             return;
         }
@@ -4989,8 +5000,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                         const int64_t bytes = context.getTypeSizeInChars(ty).getQuantity();
                         const bool full_wipe =
                             isa<CXXMemberCallExpr>(call)
-                                ? member_wipe_covers_whole_object(callee,
-                                                                  cast<CXXMemberCallExpr>(call))
+                                ? member_wipe_covers_whole_object(
+                                      callee, cast<CXXMemberCallExpr>(call), ty)
                                 : verify_wipe_call_args(call, callee, bytes);
                         if (full_wipe) {
                             st.insert(target);

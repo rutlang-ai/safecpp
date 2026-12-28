@@ -5167,3 +5167,68 @@ void ok_range_for_small_range(SmallIterRange& r) {
         consume_range_elem(x);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Round 50 regression: resolve final overrider with using-declaration on concrete receiver
+// ---------------------------------------------------------------------------
+void bad_using_decl_virtual_rec();
+struct UsingVirtBase {
+    virtual ~UsingVirtBase() = default;
+    virtual void run() {}
+};
+struct UsingVirtDerived : UsingVirtBase {
+    void run() override {
+        bad_using_decl_virtual_rec();  // expected-warning {{mutually recursive call to 'bad_using_decl_virtual_rec' participates in an unbounded cycle with 'run'}}
+    }
+};
+struct UsingVirtLeaf : UsingVirtDerived {
+    using UsingVirtBase::run;
+};
+void bad_using_decl_virtual_rec() {
+    UsingVirtLeaf x;
+    x.run();  // expected-warning {{mutually recursive call to 'run' participates in an unbounded cycle with 'bad_using_decl_virtual_rec'}}
+}
+
+void ok_using_decl_qualified_base_call() {
+    UsingVirtLeaf x;
+    x.UsingVirtBase::run();
+}
+
+void bad_using_decl_virtual_op_rec();
+struct UsingOpBase {
+    virtual ~UsingOpBase() = default;
+    virtual void operator()() {}
+};
+struct UsingOpDerived : UsingOpBase {
+    void operator()() override {
+        bad_using_decl_virtual_op_rec();  // expected-warning {{mutually recursive call to 'bad_using_decl_virtual_op_rec' participates in an unbounded cycle with 'operator()'}}
+    }
+};
+struct UsingOpLeaf : UsingOpDerived {
+    using UsingOpBase::operator();
+};
+void bad_using_decl_virtual_op_rec() {
+    UsingOpLeaf x;
+    x();  // expected-warning {{mutually recursive call to 'operator()' participates in an unbounded cycle with 'bad_using_decl_virtual_op_rec'}}
+}
+
+void ok_using_decl_nonrec_sibling();
+struct UsingSafeBase {
+    virtual ~UsingSafeBase() = default;
+    virtual void run() {}
+};
+struct UsingSafeDerived : UsingSafeBase {
+    void run() override {}
+};
+struct UsingRecSibling : UsingSafeBase {
+    void run() override {
+        ok_using_decl_nonrec_sibling();
+    }
+};
+struct UsingSafeLeaf : UsingSafeDerived {
+    using UsingSafeBase::run;
+};
+void ok_using_decl_nonrec_sibling() {
+    UsingSafeLeaf x;
+    x.run();
+}

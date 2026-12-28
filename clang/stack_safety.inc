@@ -2786,7 +2786,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return md;
         }
 
-        static bool receiver_has_static_dynamic_type(const Expr* obj) {
+        static const CXXRecordDecl* static_dynamic_receiver_record(const Expr* obj) {
             unsigned depth = 0;
             while (obj && depth++ < 16) {
                 obj = obj->IgnoreParens();
@@ -2797,7 +2797,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         obj = ice->getSubExpr();
                         continue;
                     }
-                    return false;
+                    return nullptr;
                 }
                 if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(obj)) {
                     obj = bte->getSubExpr();
@@ -2812,29 +2812,59 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     continue;
                 }
                 if (isa<CXXConstructExpr>(obj) || isa<CXXTemporaryObjectExpr>(obj)) {
-                    return true;
+                    return obj->getType().isNull()
+                               ? nullptr
+                               : obj->getType().getCanonicalType()->getAsCXXRecordDecl();
                 }
                 if (const auto* dre = dyn_cast<DeclRefExpr>(obj)) {
                     if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
-                        return !vd->getType().isNull() && !vd->getType()->isReferenceType() &&
-                               !vd->getType()->isPointerType();
+                        if (!vd->getType().isNull() && !vd->getType()->isReferenceType() &&
+                            !vd->getType()->isPointerType()) {
+                            return vd->getType().getCanonicalType()->getAsCXXRecordDecl();
+                        }
                     }
-                    return false;
+                    return nullptr;
                 }
                 if (const auto* me = dyn_cast<MemberExpr>(obj)) {
                     if (const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl())) {
-                        return !fd->getType().isNull() && !fd->getType()->isReferenceType() &&
-                               !fd->getType()->isPointerType();
+                        if (!fd->getType().isNull() && !fd->getType()->isReferenceType() &&
+                            !fd->getType()->isPointerType()) {
+                            return fd->getType().getCanonicalType()->getAsCXXRecordDecl();
+                        }
                     }
-                    return false;
+                    return nullptr;
                 }
                 if (obj->isPRValue() && !obj->getType().isNull() &&
                     !obj->getType()->isPointerType()) {
-                    return true;
+                    return obj->getType().getCanonicalType()->getAsCXXRecordDecl();
                 }
-                return false;
+                return nullptr;
             }
-            return false;
+            return nullptr;
+        }
+
+        static const CXXMethodDecl* resolve_static_final_overrider(const CallExpr* call,
+                                                                   const CXXMethodDecl* md) {
+            if (!call || !md || !md->isVirtual()) return nullptr;
+            if (md->hasAttr<FinalAttr>() ||
+                (md->getParent() && md->getParent()->isEffectivelyFinal())) {
+                return md;
+            }
+            const Expr* obj = nullptr;
+            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                if (const auto* me =
+                        dyn_cast_or_null<MemberExpr>(mcall->getCallee()->IgnoreParens());
+                    me && me->hasQualifier()) {
+                    return md;
+                }
+                obj = mcall->getImplicitObjectArgument();
+            } else if (isa<CXXOperatorCallExpr>(call) && !md->isStatic() &&
+                       call->getNumArgs() >= 1) {
+                obj = call->getArg(0);
+            }
+            const CXXRecordDecl* concrete_rd = static_dynamic_receiver_record(obj);
+            if (!concrete_rd || !concrete_rd->isCompleteDefinition()) return nullptr;
+            return md->getCorrespondingMethodInClass(concrete_rd, /*MayBeBase=*/true);
         }
 
         static const CXXRecordDecl* get_receiver_record(const CallExpr* call,
@@ -2866,10 +2896,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     me && me->hasQualifier()) {
                     return false;
                 }
-                return !receiver_has_static_dynamic_type(mcall->getImplicitObjectArgument());
+                return resolve_static_final_overrider(call, md) == nullptr;
             }
             if (isa<CXXOperatorCallExpr>(call) && !md->isStatic() && call->getNumArgs() >= 1) {
-                return !receiver_has_static_dynamic_type(call->getArg(0));
+                return resolve_static_final_overrider(call, md) == nullptr;
             }
             return false;
         }
@@ -3010,6 +3040,12 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                          llvm::SmallVectorImpl<const FunctionDecl*>& out) {
             if (!call) return;
             if (const FunctionDecl* direct = call->getDirectCallee()) {
+                if (const auto* md = dyn_cast<CXXMethodDecl>(direct)) {
+                    if (const CXXMethodDecl* final_ov = resolve_static_final_overrider(call, md)) {
+                        out.push_back(final_ov);
+                        return;
+                    }
+                }
                 out.push_back(direct);
                 return;
             }

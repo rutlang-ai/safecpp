@@ -7384,6 +7384,22 @@ int conditional_destroy_may_end_lifetime(bool cond) {
     return left.a.x;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
 
+union WholeU { int a; float b; };
+int conditional_destroy_whole_union(bool cond) {
+    WholeU left{.a = 1};
+    WholeU right{.a = 2};
+    (cond ? left : right).~WholeU();
+    return left.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+struct NestedBox { V inner; };
+int conditional_destroy_record_with_union(bool cond) {
+    NestedBox left{.inner = {.a = {1}}};
+    NestedBox right{.inner = {.a = {2}}};
+    (cond ? left : right).~NestedBox();
+    return left.inner.a.x;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
 struct NontrivialA { int x; ~NontrivialA() {} };
 union GlobalV { NontrivialA a; NontrivialA other; ~GlobalV() {} };
 static GlobalV global_a{.a = {1}};

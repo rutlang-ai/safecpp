@@ -5669,22 +5669,41 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     for (const Expr* branch : {conditional->getTrueExpr(),
                                                conditional->getFalseExpr()}) {
                         const UnionAccessChain branch_chain = extract_union_chain(branch);
-                        if (!chain_has_union_member(branch_chain) || !branch_chain.has_root ||
-                            !branch_chain.steps.back().field ||
-                            !branch_chain.steps.back().field->getParent()->isUnion()) {
+                        if (chain_has_union_member(branch_chain) && branch_chain.has_root &&
+                            !branch_chain.steps.empty() && branch_chain.steps.back().field &&
+                            branch_chain.steps.back().field->getParent()->isUnion()) {
+                            PathKey branch_key;
+                            branch_key.root = branch_chain.is_this_root ? nullptr : branch_chain.root;
+                            bool valid = true;
+                            for (size_t j = 0; j + 1 < branch_chain.steps.size(); ++j) {
+                                if (branch_chain.steps[j].is_array_elem) {
+                                    valid = false;
+                                    break;
+                                }
+                                branch_key.fields.push_back(branch_chain.steps[j].as_key_decl());
+                            }
+                            if (valid)
+                                state.set_union(branch_key,
+                                                UnionState::possibly_uninitialized());
                             continue;
                         }
+
+                        // A conditional can select a union object itself (or a record
+                        // containing unions), with no union-member access in either
+                        // branch. Its destructor ends the lifetime of those facts too.
                         PathKey branch_key;
-                        branch_key.root = branch_chain.is_this_root ? nullptr : branch_chain.root;
-                        bool valid = true;
-                        for (size_t j = 0; j + 1 < branch_chain.steps.size(); ++j) {
-                            if (branch_chain.steps[j].is_array_elem) {
-                                valid = false;
-                                break;
-                            }
-                            branch_key.fields.push_back(branch_chain.steps[j].as_key_decl());
+                        if (!extract_path_key(branch, branch_key)) continue;
+                        const RecordDecl* rd =
+                            branch->getType().getCanonicalType()->getAsRecordDecl();
+                        if (!rd) continue;
+                        if (rd->isUnion()) {
+                            reset_strict_nested_unions(state, branch_key,
+                                                       UnionState::possibly_uninitialized());
+                            state.set_union(branch_key, UnionState::possibly_uninitialized());
+                        } else if (record_contains_union(rd)) {
+                            set_nested_unions_unknown(state, branch_key, rd, 0,
+                                                      UnionState::possibly_uninitialized());
                         }
-                        if (valid) state.set_union(branch_key, UnionState::possibly_uninitialized());
                     }
                     return true;
                 }

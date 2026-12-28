@@ -2061,6 +2061,115 @@ int bad_subobject_assign_clears_sibling_nested_union() {
     return v.s.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
 
+// Codex P2 regression 32: check nested copy/move operations before propagating union facts
+union CustomCopyInnerU {
+    int a;
+    float b;
+    CustomCopyInnerU() = default;
+    CustomCopyInnerU(const CustomCopyInnerU&) : b(2.0f) {}
+};
+struct OuterWithCustomCopyUnion {
+    CustomCopyInnerU u;
+};
+
+int bad_outer_implicit_copy_ctor_with_custom_union_copy() {
+    OuterWithCustomCopyUnion x;
+    x.u.a = 1;
+    OuterWithCustomCopyUnion y = x;
+    return y.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+union CustomAssignInnerU {
+    int a;
+    float b;
+    CustomAssignInnerU& operator=(const CustomAssignInnerU&) {
+        b = 2.0f;
+        return *this;
+    }
+};
+struct OuterWithCustomAssignUnion {
+    CustomAssignInnerU u;
+};
+
+int bad_outer_implicit_copy_assign_with_custom_union_assign() {
+    OuterWithCustomAssignUnion x;
+    OuterWithCustomAssignUnion y;
+    x.u.a = 1;
+    y.u.a = 1;
+    y = x;
+    return y.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+union CustomMoveInnerU {
+    int a;
+    float b;
+    CustomMoveInnerU() = default;
+    CustomMoveInnerU(const CustomMoveInnerU&) = default;
+    CustomMoveInnerU(CustomMoveInnerU&&) : b(2.0f) {}
+};
+struct OuterWithCustomMoveUnion {
+    CustomMoveInnerU u;
+};
+
+int bad_outer_implicit_move_ctor_with_custom_union_move() {
+    OuterWithCustomMoveUnion x;
+    x.u.a = 1;
+    OuterWithCustomMoveUnion y = static_cast<OuterWithCustomMoveUnion&&>(x);
+    return y.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+struct CustomCopyMid {
+    RawPair u;
+    CustomCopyMid() = default;
+    CustomCopyMid(const CustomCopyMid&) { u.b = 2.0f; }
+};
+struct OuterWithCustomCopyMid {
+    CustomCopyMid m;
+};
+
+int bad_outer_implicit_copy_ctor_with_custom_mid_copy() {
+    OuterWithCustomCopyMid x;
+    x.m.u.a = 1;
+    OuterWithCustomCopyMid y = x;
+    return y.m.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+struct HasCustomCopyOnly {
+    int k = 0;
+    HasCustomCopyOnly() = default;
+    HasCustomCopyOnly(const HasCustomCopyOnly& o) : k(o.k) {}
+};
+struct OuterMixCustomAndTrivialUnion {
+    HasCustomCopyOnly c;
+    RawPair u;
+};
+
+int ok_outer_with_nontrivial_unrelated_member_and_trivial_union() {
+    OuterMixCustomAndTrivialUnion x{{}, {.a = 1}};
+    OuterMixCustomAndTrivialUnion y = x;
+    return y.u.a;
+}
+
+// Codex P2 regression 33: clear active-member facts on explicit whole-union / outer dtor
+int bad_explicit_dtor_whole_union() {
+    RawPair u{1};
+    u.~RawPair();
+    return u.a;  // expected-warning {{[type] read from uninitialized union member 'a'}}
+}
+
+int bad_explicit_dtor_struct_containing_union() {
+    OuterUnionHolder x{{.a = 1}};
+    x.~OuterUnionHolder();
+    return x.u.a;  // expected-warning {{[type] read from uninitialized union member 'a'}}
+}
+
+int ok_explicit_dtor_whole_union_then_reinit() {
+    RawPair u{1};
+    u.~RawPair();
+    u.a = 2;
+    return u.a;
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

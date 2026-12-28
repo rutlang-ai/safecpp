@@ -1707,6 +1707,60 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         return !out_paths.empty();
     }
 
+    const FieldDecl* resolve_data_member_ptr_field(const Expr* expr, unsigned depth = 0) const {
+        if (!expr || depth > 12) return nullptr;
+        expr = unwrap_value_wrappers(expr);
+        while (const auto* cast = dyn_cast_or_null<ExplicitCastExpr>(expr)) {
+            const auto ck = cast->getCastKind();
+            if (ck != CK_NoOp && ck != CK_DerivedToBaseMemberPointer &&
+                ck != CK_BaseToDerivedMemberPointer)
+                break;
+            expr = unwrap_value_wrappers(cast->getSubExpr());
+        }
+        if (!expr) return nullptr;
+        if (const auto* uop = dyn_cast<UnaryOperator>(expr); uop && uop->getOpcode() == UO_AddrOf) {
+            const Expr* sub = uop->getSubExpr()->IgnoreParenImpCasts();
+            if (const auto* ref = dyn_cast<DeclRefExpr>(sub)) {
+                if (const auto* field = dyn_cast<FieldDecl>(ref->getDecl()))
+                    return field->getCanonicalDecl();
+            }
+            return nullptr;
+        }
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
+                if (var->getType()->isReferenceType()) {
+                    if (const Expr* target = local_ref_target_expr(var, depth + 1))
+                        return resolve_data_member_ptr_field(target, depth + 1);
+                    return nullptr;
+                }
+                if ((var->getType().isConstQualified() || var->isConstexpr()) && var->hasInit())
+                    return resolve_data_member_ptr_field(var->getInit(), depth + 1);
+            }
+        }
+        return nullptr;
+    }
+
+    void collect_compatible_ptr_fields(QualType rec_ty, QualType member_ptr_ty,
+                                       llvm::SmallVectorImpl<const FieldDecl*>& out,
+                                       unsigned depth = 0) const {
+        if (depth > 8 || rec_ty.isNull() || member_ptr_ty.isNull()) return;
+        const auto* rec = rec_ty->getAsCXXRecordDecl();
+        const auto* def = rec ? rec->getDefinition() : nullptr;
+        if (!def) return;
+        const bool member_const_pointee = member_ptr_ty->isPointerType() &&
+                                          member_ptr_ty->getPointeeType().isConstQualified();
+        for (const auto& base : def->bases())
+            collect_compatible_ptr_fields(base.getType(), member_ptr_ty, out, depth + 1);
+        for (const auto* f : def->fields()) {
+            if (f->isUnnamedBitField() || f->getType()->isReferenceType()) continue;
+            const QualType fty = f->getType().getNonReferenceType();
+            if (fty->isPointerType() && !fty->isFunctionPointerType() &&
+                (member_const_pointee || !fty->getPointeeType().isConstQualified())) {
+                out.push_back(f->getCanonicalDecl());
+            }
+        }
+    }
+
     bool collect_write_targets(const Expr* expr, const CryptoState& state,
                                llvm::SmallVectorImpl<WriteTarget>& out, unsigned depth = 0,
                                bool* all_resolved = nullptr) const {
@@ -1736,6 +1790,55 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (const auto* bin = dyn_cast<BinaryOperator>(expr);
             bin && bin->getOpcode() == BO_Comma) {
             return collect_write_targets(bin->getRHS(), state, out, depth + 1, all_resolved);
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+            bin && (bin->getOpcode() == BO_PtrMemD || bin->getOpcode() == BO_PtrMemI) &&
+            !bin->getType()->isSpecificBuiltinType(BuiltinType::BoundMember)) {
+            const FieldDecl* field = resolve_data_member_ptr_field(bin->getRHS(), depth + 1);
+            const size_t before = out.size();
+            if (bin->getOpcode() == BO_PtrMemD) {
+                if (const auto* uop = dyn_cast<UnaryOperator>(bin->getLHS()->IgnoreParenImpCasts());
+                    uop && uop->getOpcode() == UO_Deref &&
+                    isa<CXXThisExpr>(uop->getSubExpr()->IgnoreParenImpCasts())) {
+                    out.push_back({{nullptr, {}}, nullptr, true, false, false});
+                } else {
+                    bool base_all = true;
+                    collect_write_targets(bin->getLHS(), state, out, depth + 1, &base_all);
+                    if (!base_all && all_resolved) *all_resolved = false;
+                }
+            } else {
+                if (isa<CXXThisExpr>(bin->getLHS()->IgnoreParenImpCasts())) {
+                    out.push_back({{nullptr, {}}, nullptr, true, false, false});
+                } else {
+                    std::set<WriteTarget> ptr_targets;
+                    const bool ptr_ok =
+                        collect_pointer_expr_targets(bin->getLHS(), state, ptr_targets, depth + 1);
+                    if (!ptr_ok && all_resolved) *all_resolved = false;
+                    for (WriteTarget t : ptr_targets) {
+                        t.is_weak = true;
+                        t.via_indirection = true;
+                        out.push_back(std::move(t));
+                    }
+                }
+            }
+            if (field) {
+                for (size_t i = before; i < out.size(); ++i) {
+                    if (out[i].is_field) {
+                        out[i].field.second.push_back(field);
+                    } else if (out[i].var) {
+                        out[i].field = {out[i].var, {field}};
+                        out[i].var = nullptr;
+                        out[i].is_field = true;
+                    }
+                }
+            } else {
+                if (all_resolved) *all_resolved = false;
+                for (size_t i = before; i < out.size(); ++i) {
+                    out[i].is_weak = true;
+                    out[i].via_indirection = true;
+                }
+            }
+            return out.size() > before;
         }
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
             if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl())) {
@@ -1969,6 +2072,52 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
             if (bin->getOpcode() == BO_Comma || bin->getOpcode() == BO_Assign)
                 return collect_pointer_expr_targets(bin->getRHS(), state, out, depth + 1);
+            if ((bin->getOpcode() == BO_PtrMemD || bin->getOpcode() == BO_PtrMemI) &&
+                bin->getType()->isPointerType()) {
+                llvm::SmallVector<WriteTarget, 4> targets;
+                bool all_resolved = true;
+                if (!collect_write_targets(bin, state, targets, depth + 1, &all_resolved) ||
+                    targets.empty())
+                    return false;
+                const bool field_known =
+                    resolve_data_member_ptr_field(bin->getRHS(), depth + 1) != nullptr;
+                bool all_ok = all_resolved && field_known && targets.size() == 1;
+                for (const WriteTarget& t : targets) {
+                    const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                    if (!fp.first && fp.second.empty()) {
+                        all_ok = false;
+                        continue;
+                    }
+                    if (field_known) {
+                        if (t.is_weak || t.via_indirection) all_ok = false;
+                        if (auto it = state.ptr_targets.find(fp);
+                            it != state.ptr_targets.end() && !it->second.empty()) {
+                            for (WriteTarget wt : it->second) {
+                                if (!all_ok) {
+                                    wt.is_weak = true;
+                                    wt.via_indirection = true;
+                                }
+                                out.insert(std::move(wt));
+                            }
+                            if (state.ptr_unknown.count(fp) != 0) all_ok = false;
+                        } else {
+                            all_ok = false;
+                        }
+                    } else {
+                        all_ok = false;
+                        for (auto it = state.ptr_targets.lower_bound({fp.first, {}});
+                             it != state.ptr_targets.end() && it->first.first == fp.first; ++it) {
+                            if (!CryptoState::is_prefix(fp.second, it->first.second)) continue;
+                            for (WriteTarget wt : it->second) {
+                                wt.is_weak = true;
+                                wt.via_indirection = true;
+                                out.insert(std::move(wt));
+                            }
+                        }
+                    }
+                }
+                return all_ok && !out.empty();
+            }
             if (bin->getOpcode() == BO_AddAssign || bin->getOpcode() == BO_SubAssign) {
                 const Expr* lhs = bin->getLHS();
                 if (!lhs->getType()->isPointerType()) return false;
@@ -2629,6 +2778,20 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
             if (bin->getOpcode() == BO_Comma)
                 return expr_is_sensitive(bin->getRHS(), state, depth + 1);
+            if ((bin->getOpcode() == BO_PtrMemD || bin->getOpcode() == BO_PtrMemI) &&
+                !bin->getType()->isSpecificBuiltinType(BuiltinType::BoundMember)) {
+                const bool field_known =
+                    resolve_data_member_ptr_field(bin->getRHS(), depth + 1) != nullptr;
+                llvm::SmallVector<WriteTarget, 4> targets;
+                const bool has_targets = collect_write_targets(bin, state, targets, depth + 1);
+                if (has_targets) {
+                    for (const WriteTarget& t : targets)
+                        if (target_is_tainted(t, state)) return true;
+                    if (field_known) return false;
+                }
+                return expr_is_sensitive(bin->getLHS(), state, depth + 1) ||
+                       expr_is_sensitive(bin->getRHS(), state, depth + 1);
+            }
             if (is_ptr_null_comparison(bin)) return false;
             return expr_is_sensitive(bin->getLHS(), state, depth + 1) ||
                    expr_is_sensitive(bin->getRHS(), state, depth + 1);
@@ -2795,6 +2958,26 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
             if (bin->getOpcode() == BO_Comma || bin->getOpcode() == BO_Assign)
                 return expr_has_tainted_pointer_offset(bin->getRHS(), state, depth + 1);
+            if ((bin->getOpcode() == BO_PtrMemD || bin->getOpcode() == BO_PtrMemI) &&
+                bin->getType()->isPointerType()) {
+                const bool field_known =
+                    resolve_data_member_ptr_field(bin->getRHS(), depth + 1) != nullptr;
+                llvm::SmallVector<WriteTarget, 4> targets;
+                if (collect_write_targets(bin, state, targets, depth + 1)) {
+                    for (const WriteTarget& t : targets) {
+                        if (target_has_tainted_offset(t, state)) return true;
+                        if (!field_known) {
+                            const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                            for (auto it = state.tainted_offset_fields.lower_bound({fp.first, {}});
+                                 it != state.tainted_offset_fields.end() && it->first == fp.first;
+                                 ++it) {
+                                if (CryptoState::is_prefix(fp.second, it->second)) return true;
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
             if (bin->getOpcode() == BO_Add || bin->getOpcode() == BO_Sub ||
                 bin->getOpcode() == BO_AddAssign || bin->getOpcode() == BO_SubAssign) {
                 const Expr* ptr = bin->getLHS()->getType()->isPointerType()
@@ -4214,6 +4397,45 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                                 : (arrow_field && t.var ? FieldPath{t.var, {arrow_field}}
                                                         : FieldPath{t.var, {}});
                         add_tainted_offset_path(key, state);
+                    }
+                }
+                if (const auto* pmb = dyn_cast<BinaryOperator>(lhs_expr->IgnoreParenImpCasts());
+                    pmb && (pmb->getOpcode() == BO_PtrMemD || pmb->getOpcode() == BO_PtrMemI) &&
+                    !resolve_data_member_ptr_field(pmb->getRHS())) {
+                    QualType rec_ty = pmb->getLHS()->getType().getNonReferenceType();
+                    if (pmb->getOpcode() == BO_PtrMemI && rec_ty->isPointerType())
+                        rec_ty = rec_ty->getPointeeType().getNonReferenceType();
+                    llvm::SmallVector<const FieldDecl*, 4> ptr_fields;
+                    collect_compatible_ptr_fields(rec_ty, lhs_type, ptr_fields);
+                    if (!ptr_fields.empty()) {
+                        std::set<WriteTarget> rhs_ptr_targets;
+                        std::set<WriteTarget> weakened_rhs;
+                        if (is_plain_assign) {
+                            collect_pointer_expr_targets(rhs_expr, state, rhs_ptr_targets);
+                            for (WriteTarget wt : rhs_ptr_targets) {
+                                wt.is_weak = true;
+                                wt.via_indirection = true;
+                                weakened_rhs.insert(std::move(wt));
+                            }
+                        }
+                        for (const WriteTarget& t : targets) {
+                            const FieldPath base_fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                            if (!base_fp.first && base_fp.second.empty()) continue;
+                            for (const FieldDecl* f : ptr_fields) {
+                                FieldPath fk = base_fp;
+                                fk.second.push_back(f);
+                                if (is_plain_assign) {
+                                    weaken_ptr_targets_subtree(fk, state);
+                                    if (!weakened_rhs.empty()) {
+                                        auto& dst = state.ptr_targets[fk];
+                                        dst.insert(weakened_rhs.begin(), weakened_rhs.end());
+                                        record_enclosing_ptr_targets(fk, rhs_ptr_targets);
+                                    }
+                                    state.ptr_unknown.insert(fk);
+                                }
+                                if (rhs_has_offset_taint) add_tainted_offset_path(fk, state);
+                            }
+                        }
                     }
                 }
             }

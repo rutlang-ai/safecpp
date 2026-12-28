@@ -5196,4 +5196,126 @@ void good_rule_d_cmp_op_readonly() {
     (void)(r == 1);
 }
 
+// Round 45: resolve writes/reads through data-member pointers (BO_PtrMemD / BO_PtrMemI).
+struct MemberPtrBox {
+    u8 value = 0;
+    u8 pub = 0;
+    void set_via_this_pm(u8 MemberPtrBox::* pm, u8 s SAFECPP_SENSITIVE) {
+        this->*pm = s;
+        // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+        if (value) use_public(1);
+    }
+};
+
+struct SAFECPP_SENSITIVE SensitiveMemberPtrBox {
+    u8 value = 0;
+    u8 pub = 0;
+};
+
+void write_u8_ref(u8& out, u8 val);
+
+void bad_rule_c_ptr_to_member_assign_local(u8 secret SAFECPP_SENSITIVE) {
+    MemberPtrBox box{};
+    auto member = &MemberPtrBox::value;
+    box.*member = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (box.value) use_public(1);
+}
+
+void bad_rule_c_ptr_to_member_reassigned_local(u8 secret SAFECPP_SENSITIVE) {
+    MemberPtrBox box{};
+    auto member = &MemberPtrBox::pub;
+    member = &MemberPtrBox::value;
+    box.*member = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (box.value) use_public(1);
+}
+
+void bad_rule_c_ptr_to_member_arrow(u8 MemberPtrBox::* pm, u8 secret SAFECPP_SENSITIVE) {
+    MemberPtrBox box{};
+    MemberPtrBox* ptr = &box;
+    ptr->*pm = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (box.value) use_public(1);
+}
+
+void bad_rule_c_ptr_to_member_param_no_strong_clear(u8 MemberPtrBox::* pm,
+                                                    u8 secret SAFECPP_SENSITIVE) {
+    MemberPtrBox box{};
+    box.value = secret;
+    box.*pm = 0;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (box.value) use_public(1);
+}
+
+void bad_rule_c_ptr_to_member_read(u8 MemberPtrBox::* pm, u8 secret SAFECPP_SENSITIVE) {
+    MemberPtrBox box{};
+    box.value = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (box.*(&MemberPtrBox::value)) use_public(1);
+    if (box.*(&MemberPtrBox::pub)) use_public(2);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (box.*pm) use_public(3);
+}
+
+void bad_rule_c_ptr_to_member_compound_and_ref(u8 MemberPtrBox::* pm,
+                                               u8 secret SAFECPP_SENSITIVE) {
+    MemberPtrBox b1{};
+    b1.*pm ^= secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (b1.value) use_public(1);
+
+    MemberPtrBox b2{};
+    write_u8_ref(b2.*pm, secret);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (b2.value) use_public(2);
+}
+
+void bad_rule_d_ptr_to_member_write_sensitive_record(u8 SensitiveMemberPtrBox::* pm, u8 pub) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SensitiveMemberPtrBox key{};
+    key.*pm = pub;
+}
+
+void bad_rule_d_ptr_to_ptr_member(u8* MutPtrHolder::* mp) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    MutPtrHolder h{};
+    h.*mp = key;
+    safecpp::secure_zero(key, sizeof(key));
+    fill_bytes(h.p, sizeof(key));
+}
+
+struct ConstPtrMemberHolder {
+    const u8* p;
+};
+
+u8 bad_rule_c_ptr_to_ptr_member_offset(const u8* table, const u8* ConstPtrMemberHolder::* mp,
+                                       u8 secret SAFECPP_SENSITIVE) {
+    ConstPtrMemberHolder h{table};
+    h.*mp = table + secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *h.p;
+}
+
+void good_rule_c_ptr_to_member_known_field_isolated_and_cleared(u8 secret SAFECPP_SENSITIVE) {
+    MemberPtrBox box{};
+    box.*(&MemberPtrBox::value) = secret;
+    if (box.pub) use_public(1);
+    box.*(&MemberPtrBox::value) = 0;
+    if (box.value) use_public(2);
+    u8 MemberPtrBox::* const cv = &MemberPtrBox::value;
+    box.*cv = secret;
+    if (box.pub) use_public(3);
+}
+
+void good_rule_c_ptr_to_member_public_write(u8 MemberPtrBox::* pm, u8 pub) {
+    MemberPtrBox box{};
+    auto member = &MemberPtrBox::value;
+    box.*member = pub;
+    if (box.value) use_public(1);
+    box.*pm = pub;
+    if (box.value) use_public(2);
+}
+
 }  // namespace crypto_cases

@@ -2223,4 +2223,93 @@ void good_rule_d_indirect_ptr_assign_wiped_directly() {
     safecpp::secure_zero(key, sizeof(key));
 }
 
+// Codex round 19 (PRRT_kwDOWaTJHM7JbShM): derive mutable-ref effects from indirect call protos.
+void bad_rule_d_indirect_fn_ptr_mut_ref(void (*fill)(RawKey&)) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    RawKey key{};
+    fill(key);
+}
+
+void bad_rule_d_indirect_fn_ref_mut_rv(void (&fill)(RawKey&&)) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    RawKey key{};
+    fill(static_cast<RawKey&&>(key));
+}
+
+void bad_rule_d_indirect_fn_ptr_redirect_ref(void (*redir)(u8*&, u8*), u8* other) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = key;
+    redir(p, other);
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+void bad_rule_c_indirect_fn_ptr_out_taints(void (*extract)(u8, u8&), u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    extract(secret, out);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void bad_rule_d_pmf_call_mutates_receiver(void (RawKey::*pmf)()) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    RawKey key{};
+    (key.*pmf)();
+}
+
+void bad_rule_d_pmf_call_mut_ref_arg(void (RawKey::*pmf)(RawKey&) const) {
+    RawKey reader{};
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    RawKey key{};
+    (reader.*pmf)(key);
+}
+
+void good_rule_d_indirect_fn_ptr_const_ref(void (*observe)(const RawKey&)) {
+    RawKey key{};
+    observe(key);
+}
+
+// Codex round 19 (PRRT_kwDOWaTJHM7JbShP): track pointee writes through const refs to pointers.
+void fill_via_cref_ptr(u8* const& p);
+void redirect_via_cref_pp(u8** const& pp, u8* other);
+void observe_via_cref_const_ptr(const u8* const& p);
+
+void bad_rule_d_const_ref_to_mut_ptr_fill() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8* p = key;
+    fill_via_cref_ptr(p);
+}
+
+void bad_rule_d_indirect_const_ref_to_mut_ptr_fill(void (*fill)(u8* const&)) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8* p = key;
+    fill(p);
+}
+
+void bad_rule_d_const_ref_to_pp_redirect(u8* other) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = key;
+    u8** pp = &p;
+    redirect_via_cref_pp(pp, other);
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+void good_rule_d_const_ref_to_mut_ptr_still_wipes_via_p() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8* p = key;
+    fill_via_cref_ptr(p);
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+void good_rule_d_const_ref_to_const_ptr_does_not_dirty() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    const u8* p = key;
+    observe_via_cref_const_ptr(p);
+}
+
 }  // namespace crypto_cases

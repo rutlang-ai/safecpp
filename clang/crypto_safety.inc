@@ -2953,37 +2953,88 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         }
     }
 
-    void propagate_mutable_args(const FunctionDecl* callee,
+    static const FunctionProtoType* extract_callee_proto(
+        const CallExpr* call, const FunctionDecl* callee,
+        const BinaryOperator** out_pmf_bin = nullptr) {
+        if (out_pmf_bin) *out_pmf_bin = nullptr;
+        if (callee) return callee->getType()->getAs<FunctionProtoType>();
+        if (!call || !call->getCallee()) return nullptr;
+        const Expr* ce = unwrap_value_wrappers(call->getCallee());
+        while (const auto* cast = dyn_cast_or_null<ExplicitCastExpr>(ce)) {
+            if (cast->getCastKind() != CK_NoOp) break;
+            ce = unwrap_value_wrappers(cast->getSubExpr());
+        }
+        if (!ce) return nullptr;
+        if (const auto* bin = dyn_cast<BinaryOperator>(ce);
+            bin && (bin->getOpcode() == BO_PtrMemD || bin->getOpcode() == BO_PtrMemI)) {
+            if (const auto* mpt = bin->getRHS()->getType()->getAs<MemberPointerType>();
+                mpt && mpt->isMemberFunctionPointer()) {
+                if (out_pmf_bin) *out_pmf_bin = bin;
+                return mpt->getPointeeType()->getAs<FunctionProtoType>();
+            }
+            return nullptr;
+        }
+        QualType cty = ce->getType().getNonReferenceType();
+        if (cty->isPointerType()) cty = cty->getPointeeType().getNonReferenceType();
+        return cty->getAs<FunctionProtoType>();
+    }
+
+    static bool is_const_ref_to_mut_ptr(QualType pt) {
+        if (!pt->isReferenceType()) return false;
+        const QualType non_ref = pt.getNonReferenceType();
+        return non_ref.isConstQualified() && non_ref->isPointerType() &&
+               !non_ref->getPointeeType().isConstQualified() && !non_ref->isFunctionPointerType();
+    }
+
+    void propagate_mutable_args(const FunctionDecl* callee, const FunctionProtoType* proto,
                                 llvm::ArrayRef<const Expr*> args, unsigned arg_offset,
                                 CryptoState& state) {
-        const unsigned num_params = callee ? callee->getNumParams() : 0;
+        const unsigned num_params =
+            callee ? callee->getNumParams() : (proto ? proto->getNumParams() : 0);
         for (unsigned i = arg_offset; i < args.size(); ++i) {
             const unsigned p_idx = i - arg_offset;
             const Expr* arg = args[i];
             if (!arg) continue;
             bool may_write = false;
             bool is_ref_param = false;
-            if (callee && p_idx < num_params) {
-                const QualType pt = callee->getParamDecl(p_idx)->getType();
+            bool pointee_only = false;
+            bool ref_pointee_mutable = true;
+            if (p_idx < num_params && (callee || proto)) {
+                const QualType pt =
+                    callee ? callee->getParamDecl(p_idx)->getType() : proto->getParamType(p_idx);
+                const QualType non_ref = pt.getNonReferenceType();
                 if (pt->isPointerType() && !pt->getPointeeType().isConstQualified() &&
                     !pt->isFunctionPointerType()) {
                     may_write = true;
-                } else if (pt->isReferenceType() &&
-                           !pt.getNonReferenceType().isConstQualified()) {
+                } else if (pt->isReferenceType() && !non_ref.isConstQualified()) {
                     may_write = true;
                     is_ref_param = true;
+                    ref_pointee_mutable = !non_ref->isPointerType() ||
+                                          !non_ref->getPointeeType().isConstQualified();
+                } else if (is_const_ref_to_mut_ptr(pt)) {
+                    may_write = true;
+                    pointee_only = true;
                 }
-            } else if (!callee && arg->getType()->isPointerType() &&
-                       !arg->getType()->getPointeeType().isConstQualified()) {
-                may_write = true;
+            } else if ((!callee && !proto) || p_idx >= num_params) {
+                if (arg->getType()->isPointerType() &&
+                    !arg->getType()->getPointeeType().isConstQualified() &&
+                    !arg->getType()->isFunctionPointerType()) {
+                    may_write = true;
+                }
             }
             if (!may_write) continue;
             llvm::SmallVector<WriteTarget, 4> targets;
-            if (is_ref_param) {
+            if (pointee_only) {
+                std::set<WriteTarget> ptr_targets;
+                collect_pointer_expr_targets(arg, state, ptr_targets);
+                for (const WriteTarget& wt : ptr_targets) targets.push_back(wt);
+                dirty_write_targets(targets, state);
+                weaken_ptr_targets_for_write_targets(targets, state);
+            } else if (is_ref_param) {
                 collect_write_targets(arg, state, targets);
                 dirty_write_targets(targets, state);
                 weaken_ptr_targets_for_write_targets(targets, state);
-                if (arg->getType()->isPointerType()) {
+                if (arg->getType()->isPointerType() && ref_pointee_mutable) {
                     llvm::SmallVector<WriteTarget, 4> pointees;
                     std::set<WriteTarget> ptr_targets;
                     collect_pointer_expr_targets(arg, state, ptr_targets);
@@ -3006,23 +3057,27 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         }
     }
 
-    void taint_mutable_out_params(const FunctionDecl* callee, llvm::ArrayRef<const Expr*> args,
-                                  unsigned arg_offset, CryptoState& state) {
-        if (!callee || has_annot(callee, "safecpp.redacted") || is_ct_verdict_callee(callee))
+    void taint_mutable_out_params(const FunctionDecl* callee, const FunctionProtoType* proto,
+                                  llvm::ArrayRef<const Expr*> args, unsigned arg_offset,
+                                  CryptoState& state) {
+        if (callee && (has_annot(callee, "safecpp.redacted") || is_ct_verdict_callee(callee)))
             return;
-        const unsigned num_params = callee->getNumParams();
+        if (!callee && !proto) return;
+        const unsigned num_params = callee ? callee->getNumParams() : proto->getNumParams();
         for (unsigned i = arg_offset; i < args.size(); ++i) {
             const unsigned p_idx = i - arg_offset;
             if (p_idx >= num_params) break;
             const Expr* arg = args[i];
             if (!arg) continue;
-            const QualType pt = callee->getParamDecl(p_idx)->getType();
+            const QualType pt =
+                callee ? callee->getParamDecl(p_idx)->getType() : proto->getParamType(p_idx);
             const bool is_mut_ptr = pt->isPointerType() &&
                                     !pt->getPointeeType().isConstQualified() &&
                                     !pt->isFunctionPointerType();
             const bool is_mut_ref = pt->isReferenceType() &&
                                     !pt.getNonReferenceType().isConstQualified();
-            if (!is_mut_ptr && !is_mut_ref) continue;
+            const bool is_cref_mut_ptr = is_const_ref_to_mut_ptr(pt);
+            if (!is_mut_ptr && !is_mut_ref && !is_cref_mut_ptr) continue;
             bool other_sensitive = false;
             for (unsigned j = arg_offset; j < args.size(); ++j) {
                 if (j != i && args[j] && expr_is_sensitive(args[j], state)) {
@@ -3034,6 +3089,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             llvm::SmallVector<WriteTarget, 4> targets;
             if (is_mut_ref) {
                 collect_write_targets(arg, state, targets);
+            } else if (is_cref_mut_ptr) {
+                std::set<WriteTarget> ptr_targets;
+                collect_pointer_expr_targets(arg, state, ptr_targets);
+                for (const WriteTarget& wt : ptr_targets) targets.push_back(wt);
             } else {
                 std::set<WriteTarget> ptr_targets;
                 const bool ok = collect_pointer_expr_targets(arg, state, ptr_targets);
@@ -3056,9 +3115,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!ctor) return;
         const auto* cd = ctor->getConstructor();
         if (!cd || cd->isCopyOrMoveConstructor()) return;
+        const FunctionProtoType* proto = cd->getType()->getAs<FunctionProtoType>();
         const llvm::ArrayRef<const Expr*> args(ctor->getArgs(), ctor->getNumArgs());
-        propagate_mutable_args(cd, args, 0, state);
-        taint_mutable_out_params(cd, args, 0, state);
+        propagate_mutable_args(cd, proto, args, 0, state);
+        taint_mutable_out_params(cd, proto, args, 0, state);
     }
 
     void propagate_call_effects(const CallExpr* call, const FunctionDecl* callee,
@@ -3204,16 +3264,32 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
         // Non-const pointer/reference args may mutate a tracked local sensitive buffer
         // or rebind a pointer / pointer-bearing record alias.
+        const BinaryOperator* pmf_bin = nullptr;
+        const FunctionProtoType* proto = extract_callee_proto(call, callee, &pmf_bin);
+        if (pmf_bin && proto && !proto->isConst()) {
+            llvm::SmallVector<WriteTarget, 4> targets;
+            if (pmf_bin->getOpcode() == BO_PtrMemD) {
+                collect_write_targets(pmf_bin->getLHS(), state, targets);
+            } else {
+                std::set<WriteTarget> ptr_targets;
+                const bool ok =
+                    collect_pointer_expr_targets(pmf_bin->getLHS(), state, ptr_targets);
+                for (const WriteTarget& wt : ptr_targets) targets.push_back(wt);
+                if (!ok) collect_write_targets(pmf_bin->getLHS(), state, targets);
+            }
+            dirty_write_targets(targets, state);
+            weaken_ptr_targets_for_write_targets(targets, state);
+        }
         const unsigned arg_offset =
             isa<CXXOperatorCallExpr>(call) && isa_and_nonnull<CXXMethodDecl>(callee) &&
                     !cast<CXXMethodDecl>(callee)->isStatic()
                 ? 1
                 : 0;
         const llvm::ArrayRef<const Expr*> call_args(call->getArgs(), call->getNumArgs());
-        propagate_mutable_args(callee, call_args, arg_offset, state);
+        propagate_mutable_args(callee, proto, call_args, arg_offset, state);
         if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call);
             !mcall || !is_metadata_method_call(mcall)) {
-            taint_mutable_out_params(callee, call_args, arg_offset, state);
+            taint_mutable_out_params(callee, proto, call_args, arg_offset, state);
         }
     }
 

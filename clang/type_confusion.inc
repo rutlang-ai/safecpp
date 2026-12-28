@@ -158,15 +158,23 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             unions[key] = st;
         }
 
+        static UnionState invalidated_union_state(const UnionState& st) {
+            if (st.kind == UnionState::Kind::Uninitialized ||
+                st.kind == UnionState::Kind::PossiblyUninitialized) {
+                return UnionState::possibly_uninitialized();
+            }
+            return UnionState::unknown();
+        }
+
         void invalidate_union_prefix(const PathKey& prefix) {
             for (auto& kv : unions) {
                 if (kv.first.has_prefix(prefix)) {
-                    kv.second = UnionState::unknown();
+                    kv.second = invalidated_union_state(kv.second);
                 }
             }
             for (const PathKey& k : local_union_keys) {
                 if (k.has_prefix(prefix)) {
-                    unions[k] = UnionState::unknown();
+                    unions[k] = invalidated_union_state(unions[k]);
                 }
             }
         }
@@ -181,7 +189,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             ++deref_union_inval_epoch;
             for (auto& kv : unions) {
                 if (is_aliased_key(kv.first)) {
-                    kv.second = UnionState::unknown();
+                    kv.second = invalidated_union_state(kv.second);
                 }
             }
         }

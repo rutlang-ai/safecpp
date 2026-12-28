@@ -7574,6 +7574,27 @@ int conditional_nontrivial_global_destroy(bool cond) {
     return global_a.a.x;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
 
+// Generic calls must not erase an ended global union lifetime; a later write
+// starts the member lifetime again and should remain readable.
+struct CallAfterDestroyA { int x; };
+struct CallAfterDestroyB { int x; };
+union CallAfterDestroyU { CallAfterDestroyA a; CallAfterDestroyB b; };
+static CallAfterDestroyU call_after_destroy_union;
+void call_after_destroy_ping() {}
+int bad_global_cis_read_after_destroy_and_call() {
+    call_after_destroy_union.a.x = 1;
+    call_after_destroy_union.~CallAfterDestroyU();
+    call_after_destroy_ping();
+    return call_after_destroy_union.a.x;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+int ok_global_cis_reactivated_after_destroy_and_call() {
+    call_after_destroy_union.a.x = 1;
+    call_after_destroy_union.~CallAfterDestroyU();
+    call_after_destroy_ping();
+    ::new (&call_after_destroy_union) CallAfterDestroyU{.a = {2}};
+    return call_after_destroy_union.a.x;
+}
+
 // Codex P2 regression 22: end the replaced member lifetime before its initializer.
 float bad_placement_new_initializer_reads_replaced_member() {
     PNewPair u{.a = {1}};

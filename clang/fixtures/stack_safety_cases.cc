@@ -5704,6 +5704,13 @@ void ok_two_sse_vectors_fit_after_eight_doubles() {
     retain_sse_bytes(bytes);
     sink_eight_doubles_two_vectors(0, 0, 0, 0, 0, 0, 0, 0, StackVec128{}, StackVec128{});
 }
+void sink_eight_doubles_complexes(double, double, double, double, double, double, double, double,
+                                  __complex__ double, __complex__ double, __complex__ double);
+void bad_sse_complex_spill_after_eight_doubles() {  // expected-warning {{stack frame size of 'bad_sse_complex_spill_after_eight_doubles' (16400 bytes) exceeds limit (16384 bytes)}}
+    char bytes[16352];
+    retain_sse_bytes(bytes);
+    sink_eight_doubles_complexes(0, 0, 0, 0, 0, 0, 0, 0, {}, {}, {});
+}
 
 void ok_virtual_delete_ignores_unselected_sized_overload();
 struct VirtDelSizedBase {

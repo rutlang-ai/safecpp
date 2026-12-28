@@ -2761,6 +2761,25 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
     };
 
+    static const CXXMethodDecl* lambda_conversion_call_operator(
+        const CXXConversionDecl* conversion) {
+        const CXXRecordDecl* record = conversion ? conversion->getParent() : nullptr;
+        if (!record || !record->isLambda()) return nullptr;
+        const CXXMethodDecl* method = record->getLambdaCallOperator();
+        if (!method) return nullptr;
+        FunctionTemplateDecl* call_template = method->getPrimaryTemplate();
+        if (!call_template) call_template = method->getDescribedFunctionTemplate();
+        const TemplateArgumentList* args = conversion->getTemplateSpecializationArgs();
+        if (call_template && args) {
+            void* insert_pos = nullptr;
+            if (const FunctionDecl* specialization =
+                    call_template->findSpecialization(args->asArray(), insert_pos)) {
+                method = cast<CXXMethodDecl>(specialization);
+            }
+        }
+        return method;
+    }
+
     class CallCollector : public RecursiveASTVisitor<CallCollector> {
         ASTContext& ctx;
         const std::vector<const FunctionDecl*>& funcs;
@@ -3068,32 +3087,10 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                             imp->getSubExpr()->IgnoreParens())) {
                         if (const auto* conversion =
                                 dyn_cast_or_null<CXXConversionDecl>(call->getMethodDecl())) {
-                            const CXXRecordDecl* record = conversion->getParent();
-                            if (record && record->isLambda()) {
-                                const CXXMethodDecl* method = record->getLambdaCallOperator();
-                                // A generic lambda's conversion function is a
-                                // specialization of the conversion template. Its
-                                // arguments identify the call-operator
-                                // specialization invoked by the conversion.
-                                if (method) {
-                                    FunctionTemplateDecl* call_template =
-                                        method->getPrimaryTemplate();
-                                    if (!call_template)
-                                        call_template = method->getDescribedFunctionTemplate();
-                                    const TemplateArgumentList* args =
-                                        conversion->getTemplateSpecializationArgs();
-                                    if (call_template && args) {
-                                        void* insert_pos = nullptr;
-                                        if (const FunctionDecl* specialization =
-                                                call_template->findSpecialization(args->asArray(),
-                                                                                  insert_pos)) {
-                                            method = cast<CXXMethodDecl>(specialization);
-                                        }
-                                    }
-                                }
-                                if (method && seen_fns.insert(method->getCanonicalDecl()).second) {
-                                    out.push_back(method);
-                                }
+                            const CXXMethodDecl* method =
+                                lambda_conversion_call_operator(conversion);
+                            if (method && seen_fns.insert(method->getCanonicalDecl()).second) {
+                                out.push_back(method);
                             }
                         }
                     }
@@ -5301,6 +5298,28 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         }
                     }
                     total_arg_bytes = stack_bytes;
+                } else if (const auto* complex_ty = obj_ty->getAs<ComplexType>()) {
+                    const QualType element_ty = complex_ty->getElementType();
+                    if (element_ty->isRealFloatingType() && bytes <= kBaseStackAlign) {
+                        // SysV complex float occupies one SSE eightbyte and
+                        // complex double occupies two. Reserve both atomically.
+                        const unsigned need_sse = static_cast<unsigned>(
+                            align_up_saturating(bytes, CallArgRegs::kStackSlotBytes) /
+                            CallArgRegs::kStackSlotBytes);
+                        if (regs.fp_used + need_sse <= CallArgRegs::kMaxFpArgs) {
+                            regs.fp_used += need_sse;
+                            return;
+                        }
+                    } else if (!element_ty->isRealFloatingType() && bytes <= kBaseStackAlign) {
+                        const unsigned need_gpr = static_cast<unsigned>(
+                            align_up_saturating(bytes, CallArgRegs::kStackSlotBytes) /
+                            CallArgRegs::kStackSlotBytes);
+                        if (regs.gpr_used + need_gpr <= CallArgRegs::kMaxGprArgs) {
+                            regs.gpr_used += need_gpr;
+                            return;
+                        }
+                    }
+                    total_arg_bytes = stack_bytes;
                 } else if (obj_ty->isVectorType()) {
                     if (bytes <= kBaseStackAlign && regs.fp_used < CallArgRegs::kMaxFpArgs) {
                         ++regs.fp_used;
@@ -7486,13 +7505,19 @@ public:
         if (lam && lam->getCallOperator()) {
             const CXXMethodDecl* call_operator = lam->getCallOperator();
             VisitFunctionDecl(call_operator);
-            if (FunctionTemplateDecl* call_template =
-                    call_operator->getDescribedFunctionTemplate()) {
-                for (FunctionDecl* specialization : call_template->specializations()) {
-                    VisitFunctionDecl(specialization);
-                }
-            }
         }
+        return true;
+    }
+
+    bool VisitImplicitCastExpr(const ImplicitCastExpr* implicit_cast) {
+        if (!implicit_cast || implicit_cast->getCastKind() != CK_UserDefinedConversion) return true;
+        const auto* call =
+            dyn_cast<CXXMemberCallExpr>(implicit_cast->getSubExpr()->IgnoreParens());
+        const auto* conversion = call ? dyn_cast_or_null<CXXConversionDecl>(call->getMethodDecl())
+                                      : nullptr;
+        const CXXMethodDecl* method = lambda_conversion_call_operator(conversion);
+        if (!method) return true;
+        VisitFunctionDecl(method);
         return true;
     }
 

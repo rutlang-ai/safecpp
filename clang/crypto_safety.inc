@@ -2518,14 +2518,27 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 // Weak or multi-target pointer write: weaken alias precision and
                 // conservatively propagate RHS offset taint to all possible targets.
                 if (is_plain_assign) {
+                    std::set<WriteTarget> rhs_ptr_targets;
+                    collect_pointer_expr_targets(rhs_expr, state, rhs_ptr_targets);
+                    std::set<WriteTarget> weakened_rhs;
+                    for (WriteTarget wt : rhs_ptr_targets) {
+                        wt.is_weak = true;
+                        wt.via_indirection = true;
+                        weakened_rhs.insert(std::move(wt));
+                    }
                     for (const WriteTarget& t : targets) {
                         const FieldPath key =
                             t.is_field
                                 ? t.field
                                 : (arrow_field && t.var ? FieldPath{t.var, {arrow_field}}
                                                         : FieldPath{t.var, {}});
-                        if (key.first || !key.second.empty())
-                            weaken_ptr_targets_subtree(key, state);
+                        if (!key.first && key.second.empty()) continue;
+                        weaken_ptr_targets_subtree(key, state);
+                        if (!weakened_rhs.empty()) {
+                            auto& dst = state.ptr_targets[key];
+                            dst.insert(weakened_rhs.begin(), weakened_rhs.end());
+                        }
+                        state.ptr_unknown.insert(key);
                     }
                 } else {
                     weaken_ptr_targets(lhs_expr, state);

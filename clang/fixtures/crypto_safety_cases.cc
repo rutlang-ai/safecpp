@@ -2156,4 +2156,71 @@ void good_rule_d_ptr_array_fill_and_wipe_direct() {
     safecpp::secure_zero(key, sizeof(key));
 }
 
+// Codex round 18 (PRRT_kwDOWaTJHM7JbNnJ): merge pointee aliases on indirect pointer writes.
+void bad_rule_d_indirect_ptr_assign_fill() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8* p = nullptr;
+    u8** pp = &p;
+    *pp = key;
+    fill_bytes(p, sizeof(key));
+}
+
+void bad_rule_d_ptr_array_elem_assign_fill() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8* ptrs[1] = {nullptr};
+    ptrs[0] = key;
+    fill_bytes(ptrs[0], sizeof(key));
+}
+
+void bad_rule_d_ptr_array_multi_elem_assign_fill_and_no_false_wipe() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8* ptrs[2]{};
+    ptrs[0] = key;
+    fill_bytes(ptrs[0], sizeof(key));
+    safecpp::secure_zero(ptrs[0], sizeof(key));
+}
+
+void bad_rule_d_arrow_holder_ptr_assign_fill() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    MutPtrHolder h{nullptr};
+    MutPtrHolder* hp = &h;
+    hp->p = key;
+    fill_bytes(h.p, sizeof(key));
+}
+
+void bad_rule_d_multi_target_indirect_assign_no_false_wipe(bool cond, u8* other) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8* p1 = other;
+    u8* p2 = other;
+    u8** pp = cond ? &p1 : &p2;
+    *pp = key;
+    fill_bytes(p1, sizeof(key));
+    safecpp::secure_zero(p1, sizeof(key));
+}
+
+u8 bad_rule_c_indirect_assign_key_plus_secret(u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = nullptr;
+    u8** pp = &p;
+    *pp = key + secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *p;
+}
+
+void good_rule_d_indirect_ptr_assign_wiped_directly() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8* p = nullptr;
+    u8** pp = &p;
+    *pp = key;
+    fill_bytes(p, sizeof(key));
+    safecpp::secure_zero(key, sizeof(key));
+}
+
 }  // namespace crypto_cases

@@ -4669,3 +4669,53 @@ int ok_const_cast_unrelated_bool_and_void() {
     bool ok = bool(p);
     return ok ? u.a : 0;
 }
+
+int bad_cstyle_void_ptr_collapse_const_pp() {
+    RawPair u{.a = 1};
+    const RawPair& r = u;
+    const RawPair* p = &r;
+    const RawPair** pp = &p;
+    void* vp = (void*)pp;
+    (*static_cast<RawPair**>(vp))->b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_cstyle_record_ptr_collapse_const_pp() {
+    RawPair u{.a = 1};
+    const RawPair& r = u;
+    const RawPair* p = &r;
+    const RawPair** pp = &p;
+    RawPair* qp = (RawPair*)pp;
+    qp->b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_static_cast_void_ptr_collapse_const_pp() {
+    RawPair u{.a = 1};
+    const RawPair& r = u;
+    const RawPair* p = &r;
+    const RawPair** pp = &p;
+    void* vp = static_cast<void*>(pp);
+    (*static_cast<RawPair**>(vp))->b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_implicit_void_ptr_collapse_const_pp() {
+    RawPair u{.a = 1};
+    const RawPair& r = u;
+    const RawPair* p = &r;
+    const RawPair** pp = &p;
+    void* vp = pp;
+    (*static_cast<RawPair**>(vp))->b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_cstyle_const_void_ptr_from_const_pp() {
+    RawPair u{.a = 1};
+    const RawPair& r = u;
+    const RawPair* p = &r;
+    const RawPair** pp = &p;
+    const void* vp = (const void*)pp;
+    (void)vp;
+    return u.a;
+}

@@ -2820,12 +2820,16 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     if (src_ty.isConstQualified() && !dst_ty.isConstQualified()) return true;
                     continue;
                 }
-                // Catch depth-collapsing casts (e.g., `(void*)const_u_pp` or `(uintptr_t)pp`)
-                // while ignoring `(void)p` and `(bool)p`.
-                if (!dst_ty->isVoidType() &&
-                    (dst_is_ptr || dst_is_mptr ||
-                     (dst_ty->isIntegralOrEnumerationType() && !dst_ty->isBooleanType())) &&
-                    !dst_ty.isConstQualified() && has_const_indirection(src_ty, depth)) {
+                // Catch depth-collapsing casts (e.g., `(void*)const_u_pp`,
+                // `(RawPair*)const_u_pp`, or `(uintptr_t)pp`) while ignoring
+                // `(void)p`, `(bool)p`, and `(const void*)const_u_pp`.
+                const bool dst_can_drop_const =
+                    depth > 0
+                        ? true
+                        : (dst_is_ptr || dst_is_mptr ||
+                           (dst_ty->isIntegralOrEnumerationType() && !dst_ty->isBooleanType()));
+                if (dst_can_drop_const && !dst_ty.isConstQualified() &&
+                    has_const_indirection(src_ty, depth)) {
                     return true;
                 }
                 break;
@@ -2857,7 +2861,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (diagnose && !suppress_nested) {
                 self.check_explicit_cast(cast, state, fn);
             }
-            if (cast && (isa<CStyleCastExpr>(cast) || isa<CXXFunctionalCastExpr>(cast)) &&
+            if (cast && !isa<CXXDynamicCastExpr>(cast) && !isa<CXXConstCastExpr>(cast) &&
                 cast_removes_const(cast->getTypeAsWritten(), cast->getSubExpr())) {
                 invalidate_const_removal(cast->getSubExpr());
             }
@@ -3170,7 +3174,15 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
 
         bool VisitImplicitCastExpr(ImplicitCastExpr* ice) {
-            if (!ice || ice->getCastKind() != CK_LValueToRValue) return true;
+            if (!ice) return true;
+            if (ice->getCastKind() == CK_BitCast && ice->getType()->isPointerType() &&
+                ice->getType()->getPointeeType()->isVoidType() &&
+                !ice->getType()->getPointeeType().isConstQualified() &&
+                cast_removes_const(ice->getType(), ice->getSubExpr())) {
+                invalidate_const_removal(ice->getSubExpr());
+                return true;
+            }
+            if (ice->getCastKind() != CK_LValueToRValue) return true;
             if (!diagnose || suppress_nested) return true;
             const Expr* sub = ice->getSubExpr();
             if (!sub || pre.non_read_union_exprs.count(sub->IgnoreParens()) != 0) return true;

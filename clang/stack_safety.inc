@@ -5071,6 +5071,16 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             unsigned fp_used = 0;
         };
 
+        void record_conservative_hidden_args(const Expr* call,
+                                             unsigned count,
+                                             uint64_t& call_bytes) {
+            if (count == 0) return;
+            const uint64_t bytes =
+                static_cast<uint64_t>(count) * CallArgRegs::kStackSlotBytes;
+            outgoing_args.emplace_back(effective_range(call), bytes);
+            call_bytes = saturating_add_u64(call_bytes, bytes);
+        }
+
         enum class AbiClass : unsigned char {
             NoClass = 0,
             Sse = 1,
@@ -5776,16 +5786,45 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 return true;
             }
             CallArgRegs regs;
-            if (!call->isTypeDependent() && returns_indirectly(call->getCallReturnType(ctx))) {
-                regs.gpr_used = 1;  // Hidden System V x86-64 `sret` return pointer.
+            const bool is_unsupported_abi = target.getArch() != llvm::Triple::x86_64;
+            uint64_t call_bytes = 0;
+            unsigned hidden_stack_args = 0;
+            const QualType return_ty = call->getCallReturnType(ctx);
+            const bool has_indirect_result = !call->isTypeDependent() &&
+                (is_unsupported_abi
+                    ? (!return_ty.isNull() && return_ty->isRecordType())
+                    : returns_indirectly(return_ty));
+            if (has_indirect_result) {
+                regs.gpr_used = 1;  // Hidden indirect-result pointer.
+                if (is_unsupported_abi) ++hidden_stack_args;
             }
             if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
                 const CXXMethodDecl* md = mcall->getMethodDecl();
                 if (!md || !md->isStatic()) {
                     ++regs.gpr_used;
+                    if (is_unsupported_abi) ++hidden_stack_args;
                 }
             }
-            uint64_t call_bytes = 0;
+            if (is_unsupported_abi) {
+                if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(call)) {
+                    const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
+                    unsigned object_param_idx = 0;
+                    if (method && !method->isStatic() &&
+                        !method->isExplicitObjectMemberFunction() &&
+                        op_call->getNumArgs() > 0 &&
+                        !operator_call_param_index(op_call, callee, 0, object_param_idx)) {
+                        ++hidden_stack_args;
+                    }
+                }
+            }
+            if (is_unsupported_abi) {
+                // The register estimator below models the System V x86-64 ABI.
+                // For other targets, conservatively place every argument on the
+                // outgoing stack rather than assuming x86-64 register budgets.
+                regs.gpr_used = CallArgRegs::kMaxGprArgs;
+                regs.fp_used = CallArgRegs::kMaxFpArgs;
+                record_conservative_hidden_args(call, hidden_stack_args, call_bytes);
+            }
             for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                 const Expr* arg = call->getArg(i);
                 QualType param_ty;
@@ -5824,7 +5863,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
 
         bool VisitCXXNewExpr(CXXNewExpr* ne) {
-            if (!ne || ne->getNumPlacementArgs() == 0) return true;
+            if (!ne) return true;
             const FunctionDecl* op_new = ne->getOperatorNew();
             const unsigned first_placement_param = 1 + (ne->passAlignment() ? 1 : 0);
             const CallingConv call_conv = op_new
@@ -5850,9 +5889,21 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
                 return true;
             }
+            const bool is_unsupported_abi =
+                ctx.getTargetInfo().getTriple().getArch() != llvm::Triple::x86_64;
+            if (ne->getNumPlacementArgs() == 0 && !is_unsupported_abi) return true;
             CallArgRegs regs;
-            regs.gpr_used = first_placement_param;
+            regs.gpr_used = !is_unsupported_abi
+                ? first_placement_param : CallArgRegs::kMaxGprArgs;
+            if (is_unsupported_abi) {
+                regs.fp_used = CallArgRegs::kMaxFpArgs;
+            }
             uint64_t call_bytes = 0;
+            if (is_unsupported_abi) {
+                // Allocation calls always pass size, and over-aligned calls also
+                // pass alignment, before any placement arguments.
+                record_conservative_hidden_args(ne, first_placement_param, call_bytes);
+            }
             for (unsigned i = 0; i < ne->getNumPlacementArgs(); ++i) {
                 const Expr* arg = ne->getPlacementArg(i);
                 const unsigned pidx = first_placement_param + i;
@@ -5898,13 +5949,20 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
                 return true;
             }
-            if (ctor->isCopyOrMoveConstructor() && !ctor->isVariadic() &&
+            const bool is_unsupported_abi =
+                ctx.getTargetInfo().getTriple().getArch() != llvm::Triple::x86_64;
+            if (!is_unsupported_abi && ctor->isCopyOrMoveConstructor() && !ctor->isVariadic() &&
                 ctor->getNumParams() <= 1 && ce->getNumArgs() <= 1) {
                 return true;
             }
             CallArgRegs regs;
             regs.gpr_used = 1;  // Implicit `this` pointer.
             uint64_t call_bytes = 0;
+            if (is_unsupported_abi) {
+                regs.gpr_used = CallArgRegs::kMaxGprArgs;
+                regs.fp_used = CallArgRegs::kMaxFpArgs;
+                record_conservative_hidden_args(ce, 1, call_bytes);
+            }
             for (unsigned i = 0; i < ce->getNumArgs(); ++i) {
                 const Expr* arg = ce->getArg(i);
                 const QualType param_ty =
@@ -7574,7 +7632,15 @@ public:
             !method->getTemplateSpecializationArgs()) {
             return;
         }
+        const FunctionDecl* canon = method->getCanonicalDecl();
+        if (func_index.count(canon) != 0) return;
         VisitFunctionDecl(method);
+        // Traverse this instantiated body once to find nested callables. The
+        // canonical function index above is the recursion guard: traversal may
+        // encounter the same specialization through calls or lambda nodes.
+        if (func_index.count(canon) != 0) {
+            TraverseStmt(const_cast<Stmt*>(method->getBody()));
+        }
     }
 
     // Rule A1: Reject banned alloca-family calls.

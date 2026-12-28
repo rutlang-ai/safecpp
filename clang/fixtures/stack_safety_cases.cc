@@ -301,6 +301,124 @@ void bad_direct_generic_lambda_rec() {
     (void)frame;
 }
 
+unsigned bad_nested_instantiated_generic_lambda_rec();
+unsigned bad_nested_instantiated_generic_lambda_rec() {
+    return []<class T = void>() {  // expected-warning {{mutually recursive call to 'operator()' participates in an unbounded cycle with 'bad_nested_instantiated_generic_lambda_rec' (has no bounded depth guard or safecpp::recursion_budget descent)}}
+        return [] { return 1u + bad_nested_instantiated_generic_lambda_rec(); }();  // expected-warning {{mutually recursive call to 'operator()' participates in an unbounded cycle with 'operator()' (has no bounded depth guard or safecpp::recursion_budget descent)}} expected-warning {{mutually recursive call to 'bad_nested_instantiated_generic_lambda_rec' participates in an unbounded cycle with 'operator()' (has no bounded depth guard or safecpp::recursion_budget descent)}}
+    }();
+}
+unsigned ok_nested_instantiated_generic_lambda() {
+    return []<class T = void>() { return [] { return 7u; }(); }();
+}
+
+#if defined(__i386__)
+extern char* stack_safety_escaped_i386;
+void stack_safety_sink(int, int, int, int, int, int);
+void bad_i386_stack_arguments() {  // expected-warning {{stack frame size of 'bad_i386_stack_arguments' (16416 bytes) exceeds limit (16384 bytes)}}
+    char b[16368];
+    stack_safety_escaped_i386 = b;
+    stack_safety_sink(1, 2, 3, 4, 5, 6);
+}
+void ok_i386_stack_arguments_at_limit() {
+    char b[16336];
+    stack_safety_escaped_i386 = b;
+    stack_safety_sink(1, 2, 3, 4, 5, 6);
+}
+struct I386MemberCall { void call(); };
+extern I386MemberCall* stack_safety_i386_member;
+void bad_i386_member_this_argument() {  // expected-warning {{stack frame size of 'bad_i386_member_this_argument' (16388 bytes) exceeds limit (16384 bytes)}}
+    char b[16380];
+    stack_safety_escaped_i386 = b;
+    stack_safety_i386_member->call();
+}
+void ok_i386_member_this_at_limit() {
+    char b[16376];
+    stack_safety_escaped_i386 = b;
+    stack_safety_i386_member->call();
+}
+struct I386Functor { void operator()(); };
+extern I386Functor* stack_safety_i386_functor;
+void bad_i386_operator_this_argument() {  // expected-warning {{stack frame size of 'bad_i386_operator_this_argument' (16388 bytes) exceeds limit (16384 bytes)}}
+    char b[16380];
+    stack_safety_escaped_i386 = b;
+    (*stack_safety_i386_functor)();
+}
+void ok_i386_operator_this_at_limit() {
+    char b[16376];
+    stack_safety_escaped_i386 = b;
+    (*stack_safety_i386_functor)();
+}
+struct I386Constructor { explicit I386Constructor(int) {} };
+void bad_i386_constructor_hidden_this() {  // expected-warning {{stack frame size of 'bad_i386_constructor_hidden_this' (16385 bytes) exceeds limit (16384 bytes)}}
+    char b[16368];
+    stack_safety_escaped_i386 = b;
+    I386Constructor object(1);
+    (void)object;
+}
+void ok_i386_constructor_hidden_this_at_limit() {
+    char b[16364];
+    stack_safety_escaped_i386 = b;
+    I386Constructor object(1);
+    (void)object;
+}
+struct I386LargeReturn { char bytes[24]; };
+extern I386LargeReturn stack_safety_i386_make_large_return();
+void bad_i386_sret_argument() {  // expected-warning {{stack frame size of 'bad_i386_sret_argument' (16392 bytes) exceeds limit (16384 bytes)}}
+    char b[16360];
+    stack_safety_escaped_i386 = b;
+    (void)stack_safety_i386_make_large_return();
+}
+struct I386SmallReturn { int value; };
+extern I386SmallReturn stack_safety_i386_make_small_return();
+void bad_i386_small_sret_argument() {  // expected-warning {{stack frame size of 'bad_i386_small_sret_argument' (16388 bytes) exceeds limit (16384 bytes)}}
+    char b[16376];
+    stack_safety_escaped_i386 = b;
+    (void)stack_safety_i386_make_small_return();
+}
+void ok_i386_small_sret_at_limit() {
+    char b[16372];
+    stack_safety_escaped_i386 = b;
+    (void)stack_safety_i386_make_small_return();
+}
+extern void* stack_safety_i386_allocated;
+void bad_i386_new_size_argument() {  // expected-warning {{stack frame size of 'bad_i386_new_size_argument' (16388 bytes) exceeds limit (16384 bytes)}}
+    char b[16380];
+    stack_safety_escaped_i386 = b;
+    stack_safety_i386_allocated = new int;
+}
+void ok_i386_new_size_at_limit() {
+    char b[16376];
+    stack_safety_escaped_i386 = b;
+    stack_safety_i386_allocated = new int;
+}
+struct alignas(64) I386AlignedType { int value; };
+void bad_i386_new_alignment_argument() {  // expected-warning {{stack frame size of 'bad_i386_new_alignment_argument' (16388 bytes) exceeds limit (16384 bytes)}}
+    char b[16364];
+    stack_safety_escaped_i386 = b;
+    stack_safety_i386_allocated = new I386AlignedType;
+}
+void ok_i386_new_alignment_at_limit() {
+    char b[16360];
+    stack_safety_escaped_i386 = b;
+    stack_safety_i386_allocated = new I386AlignedType;
+}
+#endif
+
+#if defined(_WIN64)
+extern char* stack_safety_escaped_win64;
+extern int* stack_safety_allocated_win64;
+void bad_win64_plain_new_shadow_space() {  // expected-warning {{stack frame size of 'bad_win64_plain_new_shadow_space' (16392 bytes) exceeds limit (16384 bytes)}}
+    char b[16360];
+    stack_safety_escaped_win64 = b;
+    stack_safety_allocated_win64 = new int;
+}
+void ok_win64_plain_new_at_limit() {
+    char b[16352];
+    stack_safety_escaped_win64 = b;
+    stack_safety_allocated_win64 = new int;
+}
+#endif
+
 // An inherited constructor's generated forwarding path calls its base target.
 void bad_inherited_ctor_rec();
 struct InheritedCtorRecBase {

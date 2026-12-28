@@ -4277,6 +4277,113 @@ int bad_try_catch_nothrow_new_throwing_ctor() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Round 41 regressions: throwing constructor subobject cleanup
+// ---------------------------------------------------------------------------
+struct CtorBodyUnwindM {
+    CtorBodyUnwindM() noexcept;
+    ~CtorBodyUnwindM();
+};
+struct CtorBodyUnwindS {
+    CtorBodyUnwindM m;
+    CtorBodyUnwindS() { throw 1; }  // expected-warning {{mutually recursive call to '~CtorBodyUnwindM' participates in an unbounded cycle with 'CtorBodyUnwindS'}}
+};
+void bad_throwing_ctor_body_unwinds_member() {
+    try {
+        CtorBodyUnwindS* p = new CtorBodyUnwindS();  // expected-warning {{mutually recursive call to 'CtorBodyUnwindS' participates in an unbounded cycle with 'bad_throwing_ctor_body_unwinds_member'}}
+        (void)p;
+    } catch (...) {}
+}
+CtorBodyUnwindM::~CtorBodyUnwindM() {
+    bad_throwing_ctor_body_unwinds_member();  // expected-warning {{mutually recursive call to 'bad_throwing_ctor_body_unwinds_member' participates in an unbounded cycle with '~CtorBodyUnwindM'}}
+}
+
+struct LaterInitThrowCtor {
+    LaterInitThrowCtor() noexcept(false);
+};
+struct LaterInitUnwindM {
+    LaterInitUnwindM() noexcept;
+    ~LaterInitUnwindM();
+};
+struct LaterInitUnwindS {
+    LaterInitUnwindM m;
+    LaterInitThrowCtor t;
+    LaterInitUnwindS() noexcept : m(), t() {}  // expected-warning {{mutually recursive call to '~LaterInitUnwindM' participates in an unbounded cycle with 'LaterInitUnwindS'}}
+};
+void bad_throwing_ctor_later_init_unwinds_earlier_member() {
+    LaterInitUnwindS* p = new LaterInitUnwindS();  // expected-warning {{mutually recursive call to 'LaterInitUnwindS' participates in an unbounded cycle with 'bad_throwing_ctor_later_init_unwinds_earlier_member'}}
+    (void)p;
+}
+LaterInitUnwindM::~LaterInitUnwindM() {
+    bad_throwing_ctor_later_init_unwinds_earlier_member();  // expected-warning {{mutually recursive call to 'bad_throwing_ctor_later_init_unwinds_earlier_member' participates in an unbounded cycle with '~LaterInitUnwindM'}}
+}
+
+struct CtorBaseUnwindB {
+    CtorBaseUnwindB() noexcept;
+    ~CtorBaseUnwindB();
+};
+struct CtorBaseUnwindD : CtorBaseUnwindB {
+    CtorBaseUnwindD() { throw 1; }  // expected-warning {{mutually recursive call to '~CtorBaseUnwindB' participates in an unbounded cycle with 'CtorBaseUnwindD'}}
+};
+void bad_throwing_ctor_unwinds_base() {
+    try {
+        CtorBaseUnwindD* p = new CtorBaseUnwindD();  // expected-warning {{mutually recursive call to 'CtorBaseUnwindD' participates in an unbounded cycle with 'bad_throwing_ctor_unwinds_base'}}
+        (void)p;
+    } catch (...) {}
+}
+CtorBaseUnwindB::~CtorBaseUnwindB() {
+    bad_throwing_ctor_unwinds_base();  // expected-warning {{mutually recursive call to 'bad_throwing_ctor_unwinds_base' participates in an unbounded cycle with '~CtorBaseUnwindB'}}
+}
+
+struct DelCtorUnwindS {
+    DelCtorUnwindS(int) noexcept;
+    DelCtorUnwindS() : DelCtorUnwindS(0) { throw 1; }  // expected-warning {{mutually recursive call to '~DelCtorUnwindS' participates in an unbounded cycle with 'DelCtorUnwindS'}}
+    ~DelCtorUnwindS();
+};
+void bad_throwing_delegating_ctor_unwinds_self_dtor() {
+    try {
+        DelCtorUnwindS* p = new DelCtorUnwindS();  // expected-warning {{mutually recursive call to 'DelCtorUnwindS' participates in an unbounded cycle with 'bad_throwing_delegating_ctor_unwinds_self_dtor'}}
+        (void)p;
+    } catch (...) {}
+}
+DelCtorUnwindS::~DelCtorUnwindS() {
+    bad_throwing_delegating_ctor_unwinds_self_dtor();  // expected-warning {{mutually recursive call to 'bad_throwing_delegating_ctor_unwinds_self_dtor' participates in an unbounded cycle with '~DelCtorUnwindS'}}
+}
+
+struct DefCtorUnwindM {
+    DefCtorUnwindM() noexcept;
+    ~DefCtorUnwindM();
+};
+struct DefCtorUnwindS {
+    DefCtorUnwindM m;
+    LaterInitThrowCtor t;
+};
+void bad_throwing_defaulted_ctor_unwinds_member() {
+    try {
+        DefCtorUnwindS* p = new DefCtorUnwindS();  // expected-warning {{mutually recursive call to '~DefCtorUnwindM' participates in an unbounded cycle with 'bad_throwing_defaulted_ctor_unwinds_member'}}
+        (void)p;
+    } catch (...) {}
+}
+DefCtorUnwindM::~DefCtorUnwindM() {
+    bad_throwing_defaulted_ctor_unwinds_member();  // expected-warning {{mutually recursive call to 'bad_throwing_defaulted_ctor_unwinds_member' participates in an unbounded cycle with '~DefCtorUnwindM'}}
+}
+
+struct NothrowCtorNoUnwindM {
+    NothrowCtorNoUnwindM() noexcept;
+    ~NothrowCtorNoUnwindM();
+};
+struct NothrowCtorNoUnwindS {
+    NothrowCtorNoUnwindM m;
+    NothrowCtorNoUnwindS() noexcept : m() {}
+};
+void ok_nothrow_ctor_no_unwind_member() {
+    NothrowCtorNoUnwindS* p = new NothrowCtorNoUnwindS();
+    (void)p;
+}
+NothrowCtorNoUnwindM::~NothrowCtorNoUnwindM() {
+    ok_nothrow_ctor_no_unwind_member();
+}
+
 struct NothrowCatchM {
     NothrowCatchM() noexcept;
     ~NothrowCatchM() noexcept;
@@ -4329,3 +4436,28 @@ void bad_many_small_indirect_record_lvalue_args() {  // expected-warning {{stack
 #undef SC_I1100
 #undef SC_I100
 #undef SC_I10
+
+// Round 41 regression: hidden argument pointers for large indirect records.
+struct LargeIndirectArg {
+    char x[40];
+    LargeIndirectArg();
+    ~LargeIndirectArg();
+};
+#define SC_L10(x) x, x, x, x, x, x, x, x, x, x
+#define SC_L100(x) \
+    SC_L10(x), SC_L10(x), SC_L10(x), SC_L10(x), SC_L10(x), SC_L10(x), SC_L10(x), SC_L10(x), \
+        SC_L10(x), SC_L10(x)
+#define SC_L400(x) SC_L100(x), SC_L100(x), SC_L100(x), SC_L100(x)
+void sink_large_indirect_4(LargeIndirectArg, LargeIndirectArg, LargeIndirectArg, LargeIndirectArg);
+void sink_large_indirect_400(SC_L400(LargeIndirectArg));
+
+void ok_few_large_indirect_record_args() {
+    sink_large_indirect_4(LargeIndirectArg{}, LargeIndirectArg{}, LargeIndirectArg{},
+                          LargeIndirectArg{});
+}
+void bad_many_large_indirect_record_args() {  // expected-warning {{stack frame size of 'bad_many_large_indirect_record_args' (19152 bytes) exceeds limit (16384 bytes)}}
+    sink_large_indirect_400(SC_L400(LargeIndirectArg{}));
+}
+#undef SC_L400
+#undef SC_L100
+#undef SC_L10

@@ -62,6 +62,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         bool is_default_arg = false;
         bool is_implicit_dtor = false;
         bool is_implicit_alloc = false;
+        bool is_ctor_unwind_dtor = false;
         bool implicit_dtor_always_live = false;
         bool implicit_dtor_dead = false;
         const VarDecl* implicit_dtor_var = nullptr;
@@ -3290,6 +3291,47 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             scanner.TraverseStmt(init);
         }
 
+        static bool ctor_decl_may_throw(const CXXConstructorDecl* c) {
+            if (!c) return false;
+            if (const auto* fpt = c->getType()->getAs<FunctionProtoType>()) {
+                return !fpt->isNothrow();
+            }
+            return true;
+        }
+
+        void emit_defaulted_ctor_unwind_dtor(
+            QualType type,
+            const Expr* anchor_expr,
+            SourceRange range,
+            llvm::SmallPtrSetImpl<const CXXRecordDecl*>& seen_recs,
+            unsigned dtor_depth) {
+            if (type.isNull() || dtor_depth > 16) return;
+            type = ctx.getBaseElementType(type).getCanonicalType().getUnqualifiedType();
+            if (type->isDependentType() || type->isIncompleteType() || type->isPointerType() ||
+                type->isReferenceType()) {
+                return;
+            }
+            const CXXRecordDecl* rec = type->getAsCXXRecordDecl();
+            if (!rec || !rec->isCompleteDefinition() || rec->hasTrivialDestructor()) return;
+            if (const CXXDestructorDecl* dtor = rec->getDestructor()) {
+                auto it = func_index.find(dtor->getCanonicalDecl());
+                if (it != func_index.end()) {
+                    emit_implicit_ctor_edge(it->second, anchor_expr, range);
+                    return;
+                }
+            }
+            if (rec->isUnion() || !seen_recs.insert(rec).second) return;
+            for (const auto& base : rec->bases()) {
+                emit_defaulted_ctor_unwind_dtor(base.getType(), anchor_expr, range, seen_recs,
+                                                dtor_depth + 1);
+            }
+            for (const FieldDecl* field : rec->fields()) {
+                if (field->isUnnamedBitField()) continue;
+                emit_defaulted_ctor_unwind_dtor(field->getType(), anchor_expr, range, seen_recs,
+                                                dtor_depth + 1);
+            }
+        }
+
         void expand_defaulted_ctor(const CXXConstructorDecl* ctor,
                                    const Expr* anchor_expr,
                                    SourceRange range,
@@ -3303,10 +3345,39 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 ctor_rec ? cast<CXXRecordDecl>(ctor_rec->getCanonicalDecl()) : nullptr;
 
             if (ctor->getNumCtorInitializers() > 0) {
+                struct CtorInitEntry {
+                    QualType sub_ty;
+                    bool may_throw = false;
+                };
+                llvm::SmallVector<CtorInitEntry, 8> entries;
                 for (const CXXCtorInitializer* init : ctor->inits()) {
-                    if (init && init->getInit()) {
-                        expand_in_class_init(init->getInit(), anchor_expr, range, ctor_canon,
-                                             visited, depth + 1);
+                    if (!init || !init->getInit()) continue;
+                    expand_in_class_init(init->getInit(), anchor_expr, range, ctor_canon, visited,
+                                         depth + 1);
+                    if (ctx.getLangOpts().CXXExceptions && ctor_rec && !ctor_rec->isUnion()) {
+                        QualType sub_ty;
+                        if (init->isBaseInitializer()) {
+                            sub_ty = QualType(init->getBaseClass(), 0);
+                        } else if (init->isMemberInitializer() && init->getMember() &&
+                                   !init->getMember()->isUnnamedBitField()) {
+                            sub_ty = init->getMember()->getType();
+                        }
+                        if (!sub_ty.isNull()) {
+                            entries.push_back(
+                                {sub_ty, default_expr_may_throw(ctx, init->getInit(), 0)});
+                        }
+                    }
+                }
+                if (ctx.getLangOpts().CXXExceptions) {
+                    bool any_later_throws = false;
+                    for (size_t i = entries.size(); i > 0; --i) {
+                        const auto& ent = entries[i - 1];
+                        if (any_later_throws) {
+                            llvm::SmallPtrSet<const CXXRecordDecl*, 16> seen_recs;
+                            emit_defaulted_ctor_unwind_dtor(ent.sub_ty, anchor_expr, range,
+                                                            seen_recs, 0);
+                        }
+                        if (ent.may_throw) any_later_throws = true;
                     }
                 }
                 return;
@@ -3315,9 +3386,16 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             const CXXRecordDecl* rec = ctor->getParent();
             if (!rec || !rec->isCompleteDefinition()) return;
 
-            for (const auto& base : rec->bases()) {
+            struct SubobjEntry {
+                QualType sub_ty;
+                bool may_throw = false;
+            };
+            llvm::SmallVector<SubobjEntry, 8> subobjs;
+            auto handle_base = [&](const CXXBaseSpecifier& base) {
                 const CXXRecordDecl* brec = base.getType()->getAsCXXRecordDecl();
+                bool may_throw = false;
                 if (const CXXConstructorDecl* bctor = find_special_ctor(brec, ctor)) {
+                    may_throw = ctor_decl_may_throw(bctor);
                     auto it = func_index.find(bctor->getCanonicalDecl());
                     if (it != func_index.end()) {
                         emit_implicit_ctor_edge(it->second, anchor_expr, range);
@@ -3325,29 +3403,57 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         expand_defaulted_ctor(bctor, anchor_expr, range, visited, depth + 1);
                     }
                 }
+                if (ctx.getLangOpts().CXXExceptions && !rec->isUnion()) {
+                    subobjs.push_back({base.getType(), may_throw});
+                }
+            };
+            for (const auto& base : rec->bases()) {
+                if (base.isVirtual()) handle_base(base);
+            }
+            for (const auto& base : rec->bases()) {
+                if (!base.isVirtual()) handle_base(base);
             }
             for (const FieldDecl* field : rec->fields()) {
                 if (field->isUnnamedBitField()) continue;
+                bool may_throw = false;
                 if (ctor->isDefaultConstructor() && field->hasInClassInitializer() &&
                     field->getInClassInitializer()) {
+                    may_throw = default_expr_may_throw(ctx, field->getInClassInitializer(), 0);
                     expand_in_class_init(field->getInClassInitializer(), anchor_expr, range,
                                          ctor_canon, visited, depth + 1);
-                    continue;
-                }
-                const QualType bt =
-                    ctx.getBaseElementType(field->getType()).getCanonicalType().getUnqualifiedType();
-                if (bt->isDependentType() || bt->isIncompleteType() || bt->isPointerType() ||
-                    bt->isReferenceType()) {
-                    continue;
-                }
-                const CXXRecordDecl* frec = bt->getAsCXXRecordDecl();
-                if (const CXXConstructorDecl* fctor = find_special_ctor(frec, ctor)) {
-                    auto it = func_index.find(fctor->getCanonicalDecl());
-                    if (it != func_index.end()) {
-                        emit_implicit_ctor_edge(it->second, anchor_expr, range);
-                    } else if (fctor->isDefaulted() && !fctor->isTrivial()) {
-                        expand_defaulted_ctor(fctor, anchor_expr, range, visited, depth + 1);
+                } else {
+                    const QualType bt = ctx.getBaseElementType(field->getType())
+                                            .getCanonicalType()
+                                            .getUnqualifiedType();
+                    if (!bt->isDependentType() && !bt->isIncompleteType() &&
+                        !bt->isPointerType() && !bt->isReferenceType()) {
+                        const CXXRecordDecl* frec = bt->getAsCXXRecordDecl();
+                        if (const CXXConstructorDecl* fctor = find_special_ctor(frec, ctor)) {
+                            may_throw = ctor_decl_may_throw(fctor);
+                            auto it = func_index.find(fctor->getCanonicalDecl());
+                            if (it != func_index.end()) {
+                                emit_implicit_ctor_edge(it->second, anchor_expr, range);
+                            } else if (fctor->isDefaulted() && !fctor->isTrivial()) {
+                                expand_defaulted_ctor(fctor, anchor_expr, range, visited,
+                                                      depth + 1);
+                            }
+                        }
                     }
+                }
+                if (ctx.getLangOpts().CXXExceptions && !rec->isUnion()) {
+                    subobjs.push_back({field->getType(), may_throw});
+                }
+            }
+            if (ctx.getLangOpts().CXXExceptions && !rec->isUnion()) {
+                bool any_later_throws = false;
+                for (size_t i = subobjs.size(); i > 0; --i) {
+                    const auto& sub = subobjs[i - 1];
+                    if (any_later_throws) {
+                        llvm::SmallPtrSet<const CXXRecordDecl*, 16> seen_recs;
+                        emit_defaulted_ctor_unwind_dtor(sub.sub_ty, anchor_expr, range, seen_recs,
+                                                        0);
+                    }
+                    if (sub.may_throw) any_later_throws = true;
                 }
             }
         }
@@ -3394,10 +3500,24 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                   const Stmt* anchor_stmt = nullptr,
                                   const FieldDecl* anchor_field = nullptr,
                                   const CXXRecordDecl* anchor_base_rec = nullptr,
-                                  bool dynamic_dispatch = false) {
+                                  bool dynamic_dispatch = false,
+                                  bool is_ctor_unwind = false) {
             llvm::SmallPtrSet<const CXXRecordDecl*, 16> visited;
             record_implicit_dtor_impl(type, range, always_live, anchor_var, anchor_stmt,
-                                      anchor_field, anchor_base_rec, dynamic_dispatch, visited, 0);
+                                      anchor_field, anchor_base_rec, dynamic_dispatch,
+                                      is_ctor_unwind, visited, 0);
+        }
+
+        void record_record_dtor(const CXXRecordDecl* rec,
+                                SourceRange range,
+                                bool always_live,
+                                bool is_ctor_unwind = false) {
+            if (!rec || !rec->isCompleteDefinition() || rec->hasTrivialDestructor()) return;
+            llvm::SmallPtrSet<const CXXRecordDecl*, 16> visited;
+            record_cxx_record_dtor_impl(rec, range, always_live, /*anchor_var=*/nullptr,
+                                        /*anchor_stmt=*/nullptr, /*anchor_field=*/nullptr,
+                                        /*anchor_base_rec=*/nullptr, /*dynamic_dispatch=*/false,
+                                        is_ctor_unwind, visited, 0);
         }
 
         void record_defaulted_dtor_members(const CXXRecordDecl* rec,
@@ -3408,7 +3528,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                            const FieldDecl* anchor_field,
                                            const CXXRecordDecl* anchor_base_rec,
                                            llvm::SmallPtrSetImpl<const CXXRecordDecl*>& visited,
-                                           unsigned depth) {
+                                           unsigned depth,
+                                           bool is_ctor_unwind = false) {
             // Implicitly defaulted/synthesized destructors are not in func_index;
             // walk their direct bases and fields to expose nested user destructors.
             // Unions never implicitly destroy members.
@@ -3416,13 +3537,15 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             for (const auto& base : rec->bases()) {
                 record_implicit_dtor_impl(base.getType(), range, always_live, anchor_var,
                                           anchor_stmt, anchor_field, anchor_base_rec,
-                                          /*dynamic_dispatch=*/false, visited, depth + 1);
+                                          /*dynamic_dispatch=*/false, is_ctor_unwind, visited,
+                                          depth + 1);
             }
             for (const FieldDecl* field : rec->fields()) {
                 if (field->isUnnamedBitField()) continue;
                 record_implicit_dtor_impl(field->getType(), range, always_live, anchor_var,
                                           anchor_stmt, anchor_field, anchor_base_rec,
-                                          /*dynamic_dispatch=*/false, visited, depth + 1);
+                                          /*dynamic_dispatch=*/false, is_ctor_unwind, visited,
+                                          depth + 1);
             }
         }
 
@@ -3432,7 +3555,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                      const VarDecl* anchor_var,
                                      const Stmt* anchor_stmt,
                                      const FieldDecl* anchor_field,
-                                     const CXXRecordDecl* anchor_base_rec) {
+                                     const CXXRecordDecl* anchor_base_rec,
+                                     bool is_ctor_unwind = false) {
             CallEdge e;
             e.u = caller_idx;
             e.v = callee_idx;
@@ -3443,6 +3567,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 e.implicit_range = fallback_range;
             } else {
                 e.is_implicit_dtor = true;
+                e.is_ctor_unwind_dtor = is_ctor_unwind;
                 e.implicit_dtor_always_live = always_live;
                 e.implicit_dtor_var = anchor_var;
                 e.implicit_dtor_stmt = anchor_stmt;
@@ -3453,35 +3578,29 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             edges.push_back(std::move(e));
         }
 
-        void record_implicit_dtor_impl(QualType type,
-                                       SourceRange range,
-                                       bool always_live,
-                                       const VarDecl* anchor_var,
-                                       const Stmt* anchor_stmt,
-                                       const FieldDecl* anchor_field,
-                                       const CXXRecordDecl* anchor_base_rec,
-                                       bool dynamic_dispatch,
-                                       llvm::SmallPtrSetImpl<const CXXRecordDecl*>& visited,
-                                       unsigned depth) {
-            if (type.isNull() || depth > 16) return;
-            type = ctx.getBaseElementType(type).getCanonicalType().getUnqualifiedType();
-            if (type->isDependentType() || type->isIncompleteType() || type->isPointerType() ||
-                type->isReferenceType()) {
-                return;
-            }
-            const CXXRecordDecl* rec = type->getAsCXXRecordDecl();
+        void record_cxx_record_dtor_impl(const CXXRecordDecl* rec,
+                                         SourceRange range,
+                                         bool always_live,
+                                         const VarDecl* anchor_var,
+                                         const Stmt* anchor_stmt,
+                                         const FieldDecl* anchor_field,
+                                         const CXXRecordDecl* anchor_base_rec,
+                                         bool dynamic_dispatch,
+                                         bool is_ctor_unwind,
+                                         llvm::SmallPtrSetImpl<const CXXRecordDecl*>& visited,
+                                         unsigned depth) {
             if (!rec || !rec->isCompleteDefinition() || rec->hasTrivialDestructor()) return;
             const CXXDestructorDecl* dtor = rec->getDestructor();
             if (dtor) {
                 auto it = func_index.find(dtor->getCanonicalDecl());
                 if (it != func_index.end()) {
                     emit_implicit_dtor_edge(it->second, range, always_live, anchor_var, anchor_stmt,
-                                            anchor_field, anchor_base_rec);
+                                            anchor_field, anchor_base_rec, is_ctor_unwind);
                 }
                 if (dynamic_dispatch && dtor->isVirtual() && !rec->isEffectivelyFinal()) {
                     emit_virtual_overrides(dtor, rec, [&](unsigned ov_idx) {
                         emit_implicit_dtor_edge(ov_idx, range, always_live, anchor_var, anchor_stmt,
-                                                anchor_field, anchor_base_rec);
+                                                anchor_field, anchor_base_rec, is_ctor_unwind);
                     });
                     const auto* rec_canon = cast<CXXRecordDecl>(rec->getCanonicalDecl());
                     if (auto dit = virtual_dtor_overrides.find(rec_canon);
@@ -3491,7 +3610,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                             dvisited.insert(rec);
                             record_defaulted_dtor_members(drec, range, always_live, anchor_var,
                                                           anchor_stmt, anchor_field,
-                                                          anchor_base_rec, dvisited, depth + 1);
+                                                          anchor_base_rec, dvisited, depth + 1,
+                                                          is_ctor_unwind);
                         }
                     }
                 }
@@ -3500,7 +3620,30 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
             }
             record_defaulted_dtor_members(rec, range, always_live, anchor_var, anchor_stmt,
-                                          anchor_field, anchor_base_rec, visited, depth);
+                                          anchor_field, anchor_base_rec, visited, depth,
+                                          is_ctor_unwind);
+        }
+
+        void record_implicit_dtor_impl(QualType type,
+                                       SourceRange range,
+                                       bool always_live,
+                                       const VarDecl* anchor_var,
+                                       const Stmt* anchor_stmt,
+                                       const FieldDecl* anchor_field,
+                                       const CXXRecordDecl* anchor_base_rec,
+                                       bool dynamic_dispatch,
+                                       bool is_ctor_unwind,
+                                       llvm::SmallPtrSetImpl<const CXXRecordDecl*>& visited,
+                                       unsigned depth) {
+            if (type.isNull() || depth > 16) return;
+            type = ctx.getBaseElementType(type).getCanonicalType().getUnqualifiedType();
+            if (type->isDependentType() || type->isIncompleteType() || type->isPointerType() ||
+                type->isReferenceType()) {
+                return;
+            }
+            record_cxx_record_dtor_impl(type->getAsCXXRecordDecl(), range, always_live, anchor_var,
+                                        anchor_stmt, anchor_field, anchor_base_rec,
+                                        dynamic_dispatch, is_ctor_unwind, visited, depth);
         }
 
         bool VisitVarDecl(VarDecl* var) {
@@ -3766,8 +3909,23 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             const QualType obj_ty = !param_ty.isNull() ? param_ty : arg->getType();
             uint64_t bytes = 0;
             if (!size_and_align_for_type(obj_ty, bytes)) return;
+            const RecordDecl* obj_rec = obj_ty->getAsRecordDecl();
+            const bool is_indirect_record =
+                obj_rec && obj_rec->isCompleteDefinition() && !obj_rec->canPassInRegisters();
             uint64_t total_arg_bytes = bytes;
-            if (bytes <= kBaseStackAlign) {
+            if (is_indirect_record) {
+                // On System V x86-64, any non-trivial record (!canPassInRegisters())
+                // regardless of size is passed indirectly via a hidden pointer in a GPR
+                // (or an 8-byte outgoing stack slot once GPRs are exhausted), while the
+                // caller still owns its argument-object stack slot (`bytes`).
+                uint64_t ptr_stack_bytes = 0;
+                if (regs.gpr_used < CallArgRegs::kMaxGprArgs) {
+                    ++regs.gpr_used;
+                } else {
+                    ptr_stack_bytes = CallArgRegs::kStackSlotBytes;
+                }
+                total_arg_bytes = saturating_add_u64(bytes, ptr_stack_bytes);
+            } else if (bytes <= kBaseStackAlign) {
                 if (!obj_ty->isRecordType() && !obj_ty->isArrayType() &&
                     obj_ty->isRealFloatingType()) {
                     if (bytes <= CallArgRegs::kStackSlotBytes) {
@@ -3781,33 +3939,15 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         total_arg_bytes = align_up_saturating(bytes, CallArgRegs::kStackSlotBytes);
                     }
                 } else {
-                    const bool is_indirect_record =
-                        obj_ty->isRecordType() && [&]() {
-                            const RecordDecl* rec = obj_ty->getAsRecordDecl();
-                            return rec && rec->isCompleteDefinition() && !rec->canPassInRegisters();
-                        }();
-                    if (is_indirect_record) {
-                        // On SysV x86-64, a small non-trivial record is passed indirectly
-                        // by hidden pointer, while the caller still owns its argument object
-                        // stack slot (not counted by record_prvalue_temp when elided).
-                        uint64_t ptr_stack_bytes = 0;
-                        if (regs.gpr_used < CallArgRegs::kMaxGprArgs) {
-                            ++regs.gpr_used;
-                        } else {
-                            ptr_stack_bytes = CallArgRegs::kStackSlotBytes;
-                        }
-                        total_arg_bytes = saturating_add_u64(bytes, ptr_stack_bytes);
-                    } else {
-                        const unsigned regs_needed =
-                            bytes <= CallArgRegs::kStackSlotBytes ? 1 : 2;
-                        if (regs.gpr_used + regs_needed <= CallArgRegs::kMaxGprArgs) {
-                            regs.gpr_used += regs_needed;
-                            return;
-                        }
-                        total_arg_bytes = std::max<uint64_t>(
-                            CallArgRegs::kStackSlotBytes,
-                            align_up_saturating(bytes, CallArgRegs::kStackSlotBytes));
+                    const unsigned regs_needed =
+                        bytes <= CallArgRegs::kStackSlotBytes ? 1 : 2;
+                    if (regs.gpr_used + regs_needed <= CallArgRegs::kMaxGprArgs) {
+                        regs.gpr_used += regs_needed;
+                        return;
                     }
+                    total_arg_bytes = std::max<uint64_t>(
+                        CallArgRegs::kStackSlotBytes,
+                        align_up_saturating(bytes, CallArgRegs::kStackSlotBytes));
                 }
             } else {
                 // On System V / Itanium ABIs, a large record that canPassInRegisters()
@@ -3818,11 +3958,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 const bool already_local_value =
                     arg_var && arg_var->hasLocalStorage() && !arg_var->getType().isNull() &&
                     !arg_var->getType()->isReferenceType();
-                if (!already_local_value) {
-                    if (const RecordDecl* rec = obj_ty->getAsRecordDecl();
-                        rec && rec->isCompleteDefinition() && rec->canPassInRegisters()) {
-                        total_arg_bytes = saturating_add_u64(bytes, bytes);
-                    }
+                if (!already_local_value && obj_rec && obj_rec->isCompleteDefinition() &&
+                    obj_rec->canPassInRegisters()) {
+                    total_arg_bytes = saturating_add_u64(bytes, bytes);
                 }
             }
             outgoing_args.emplace_back(effective_range(arg, fallback), total_arg_bytes);
@@ -4839,6 +4977,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         const unsigned exit_id = cfg->getExit().getBlockID();
         bool normal_return_reachable = false;
         bool fn_may_unwind = false;
+        bool ctor_body_may_unwind = false;
         llvm::DenseSet<const CXXBindTemporaryExpr*> seen_constructed_temps;
         llvm::DenseSet<const CXXBindTemporaryExpr*> seen_temp_dtors;
         llvm::DenseSet<const Expr*> seen_default_args;
@@ -5028,6 +5167,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         del && context.getLangOpts().CXXExceptions &&
                         delete_expr_may_throw(context, del)) {
                         fn_may_unwind = true;
+                        ctor_body_may_unwind = true;
                     }
                     continue;
                 }
@@ -5041,6 +5181,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                     : var->getType();
                             if (type_dtor_may_throw(context, destroyed_ty)) {
                                 fn_may_unwind = true;
+                                ctor_body_may_unwind = true;
                             }
                         }
                     }
@@ -5052,6 +5193,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         if (context.getLangOpts().CXXExceptions &&
                             type_dtor_may_throw(context, field->getType())) {
                             fn_may_unwind = true;
+                            ctor_body_may_unwind = true;
                         }
                     }
                     continue;
@@ -5064,6 +5206,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         if (context.getLangOpts().CXXExceptions &&
                             type_dtor_may_throw(context, bs->getType())) {
                             fn_may_unwind = true;
+                            ctor_body_may_unwind = true;
                         }
                     }
                     continue;
@@ -5080,6 +5223,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (!s) continue;
                 if (context.getLangOpts().CXXExceptions && stmt_may_throw(context, s)) {
                     fn_may_unwind = true;
+                    ctor_body_may_unwind = true;
                 }
                 ReachableTempCollector temp_collector(cfg_stmts, s, seen_dtor_stmts,
                                                       seen_constructed_temps, seen_default_args);
@@ -5144,6 +5288,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (context.getLangOpts().CXXExceptions &&
                     type_dtor_may_throw(context, temp->getType())) {
                     fn_may_unwind = true;
+                    ctor_body_may_unwind = true;
                 }
             }
         }
@@ -5324,6 +5469,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     describe_func(funcs[e->v]) + "' has no bounded depth guard";
                 if (!e->implicit_dtor_always_live) {
                     const bool reachable =
+                        (e->is_ctor_unwind_dtor && ctor_body_may_unwind) ||
                         (e->implicit_dtor_var &&
                          (isa<ParmVarDecl>(e->implicit_dtor_var)
                               ? (normal_return_reachable || fn_may_unwind ||
@@ -5932,6 +6078,80 @@ public:
                 for (const CXXCtorInitializer* init : ctor->inits()) {
                     if (init && init->getInit()) {
                         ctor_collector.TraverseStmt(init->getInit());
+                    }
+                }
+                if (context.getLangOpts().CXXExceptions) {
+                    if (const CXXRecordDecl* rec = ctor->getParent(); rec && !rec->isUnion()) {
+                        if (ctor->isDelegatingConstructor()) {
+                            ctor_collector.record_record_dtor(rec, ctor->getLocation(),
+                                                              /*always_live=*/false,
+                                                              /*is_ctor_unwind=*/true);
+                        } else {
+                            llvm::DenseMap<const CXXRecordDecl*, const Expr*> base_inits;
+                            llvm::DenseMap<const FieldDecl*, const Expr*> field_inits;
+                            for (const CXXCtorInitializer* init : ctor->inits()) {
+                                if (!init || !init->getInit()) continue;
+                                if (init->isBaseInitializer()) {
+                                    if (const CXXRecordDecl* brec =
+                                            init->getBaseClass()->getAsCXXRecordDecl()) {
+                                        base_inits[cast<CXXRecordDecl>(brec->getCanonicalDecl())] =
+                                            init->getInit();
+                                    }
+                                } else if (init->isMemberInitializer() && init->getMember()) {
+                                    field_inits[cast<FieldDecl>(
+                                        init->getMember()->getCanonicalDecl())] = init->getInit();
+                                }
+                            }
+                            struct CtorSubobj {
+                                QualType ty;
+                                const Expr* init = nullptr;
+                            };
+                            llvm::SmallVector<CtorSubobj, 8> subobjs;
+                            for (const auto& base : rec->bases()) {
+                                if (!base.isVirtual()) continue;
+                                const Expr* init = nullptr;
+                                if (const CXXRecordDecl* brec =
+                                        base.getType()->getAsCXXRecordDecl()) {
+                                    auto it =
+                                        base_inits.find(cast<CXXRecordDecl>(brec->getCanonicalDecl()));
+                                    if (it != base_inits.end()) init = it->second;
+                                }
+                                subobjs.push_back({base.getType(), init});
+                            }
+                            for (const auto& base : rec->bases()) {
+                                if (base.isVirtual()) continue;
+                                const Expr* init = nullptr;
+                                if (const CXXRecordDecl* brec =
+                                        base.getType()->getAsCXXRecordDecl()) {
+                                    auto it =
+                                        base_inits.find(cast<CXXRecordDecl>(brec->getCanonicalDecl()));
+                                    if (it != base_inits.end()) init = it->second;
+                                }
+                                subobjs.push_back({base.getType(), init});
+                            }
+                            for (const FieldDecl* field : rec->fields()) {
+                                if (field->isUnnamedBitField()) continue;
+                                const Expr* init = nullptr;
+                                auto it = field_inits.find(
+                                    cast<FieldDecl>(field->getCanonicalDecl()));
+                                if (it != field_inits.end()) init = it->second;
+                                subobjs.push_back({field->getType(), init});
+                            }
+                            bool any_init_after_throws = false;
+                            for (size_t i = subobjs.size(); i > 0; --i) {
+                                const auto& sub = subobjs[i - 1];
+                                ctor_collector.record_implicit_dtor(
+                                    sub.ty, ctor->getLocation(),
+                                    /*always_live=*/any_init_after_throws,
+                                    /*anchor_var=*/nullptr, /*anchor_stmt=*/nullptr,
+                                    /*anchor_field=*/nullptr, /*anchor_base_rec=*/nullptr,
+                                    /*dynamic_dispatch=*/false,
+                                    /*is_ctor_unwind=*/!any_init_after_throws);
+                                if (sub.init && default_expr_may_throw(context, sub.init, 0)) {
+                                    any_init_after_throws = true;
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -1060,6 +1060,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!expr || depth > 12) return false;
         expr = unwrap_value_wrappers(expr);
         if (!expr) return false;
+        if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(expr))
+            return is_zero_or_empty_init(def_init->getExpr(), depth + 1);
+        if (const auto* def_arg = dyn_cast<CXXDefaultArgExpr>(expr))
+            return is_zero_or_empty_init(def_arg->getExpr(), depth + 1);
         if (isa<ImplicitValueInitExpr, CXXNullPtrLiteralExpr, GNUNullExpr>(expr)) return true;
         if (is_zero_constant_expr(expr)) return true;
         if (const auto* list = dyn_cast<InitListExpr>(expr)) {
@@ -2815,6 +2819,106 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         }
     }
 
+    void propagate_mutable_args(const FunctionDecl* callee,
+                                llvm::ArrayRef<const Expr*> args, unsigned arg_offset,
+                                CryptoState& state) {
+        const unsigned num_params = callee ? callee->getNumParams() : 0;
+        for (unsigned i = arg_offset; i < args.size(); ++i) {
+            const unsigned p_idx = i - arg_offset;
+            const Expr* arg = args[i];
+            if (!arg) continue;
+            bool may_write = false;
+            bool is_ref_param = false;
+            if (callee && p_idx < num_params) {
+                const QualType pt = callee->getParamDecl(p_idx)->getType();
+                if (pt->isPointerType() && !pt->getPointeeType().isConstQualified() &&
+                    !pt->isFunctionPointerType()) {
+                    may_write = true;
+                } else if (pt->isLValueReferenceType() &&
+                           !pt.getNonReferenceType().isConstQualified()) {
+                    may_write = true;
+                    is_ref_param = true;
+                }
+            } else if (!callee && arg->getType()->isPointerType() &&
+                       !arg->getType()->getPointeeType().isConstQualified()) {
+                may_write = true;
+            }
+            if (!may_write) continue;
+            llvm::SmallVector<WriteTarget, 4> targets;
+            if (is_ref_param) {
+                collect_write_targets(arg, state, targets);
+                dirty_write_targets(targets, state);
+                weaken_ptr_targets_for_write_targets(targets, state);
+                if (arg->getType()->isPointerType()) {
+                    llvm::SmallVector<WriteTarget, 4> pointees;
+                    std::set<WriteTarget> ptr_targets;
+                    collect_pointer_expr_targets(arg, state, ptr_targets);
+                    for (const WriteTarget& wt : ptr_targets) pointees.push_back(wt);
+                    dirty_write_targets(pointees, state);
+                    weaken_ptr_targets_for_write_targets(pointees, state);
+                }
+            } else if (arg->getType()->isPointerType()) {
+                std::set<WriteTarget> ptr_targets;
+                const bool ok = collect_pointer_expr_targets(arg, state, ptr_targets);
+                for (const WriteTarget& wt : ptr_targets) targets.push_back(wt);
+                if (!ok) collect_write_targets(arg, state, targets);
+                dirty_write_targets(targets, state);
+                weaken_ptr_targets_for_write_targets(targets, state);
+            } else {
+                collect_write_targets(arg, state, targets);
+                dirty_write_targets(targets, state);
+                weaken_ptr_targets_for_write_targets(targets, state);
+            }
+        }
+    }
+
+    void propagate_nested_construct_effects(const Stmt* stmt, CryptoState& state,
+                                            unsigned depth = 0) {
+        if (!stmt || depth > 24) return;
+        if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt))
+            return;
+        for (const Stmt* child : stmt->children()) {
+            if (child) propagate_nested_construct_effects(child, state, depth + 1);
+        }
+        const auto* ctor = dyn_cast<CXXConstructExpr>(stmt);
+        if (!ctor) return;
+        const auto* cd = ctor->getConstructor();
+        if (!cd || cd->isCopyOrMoveConstructor()) return;
+        const llvm::ArrayRef<const Expr*> args(ctor->getArgs(), ctor->getNumArgs());
+        propagate_mutable_args(cd, args, 0, state);
+        if (has_annot(cd, "safecpp.redacted") || is_ct_verdict_callee(cd)) return;
+        const unsigned num_params = cd->getNumParams();
+        for (unsigned i = 0; i < args.size() && i < num_params; ++i) {
+            const Expr* arg = args[i];
+            if (!arg) continue;
+            const QualType pt = cd->getParamDecl(i)->getType();
+            const bool is_mut_ptr = pt->isPointerType() &&
+                                    !pt->getPointeeType().isConstQualified() &&
+                                    !pt->isFunctionPointerType();
+            const bool is_mut_ref = pt->isLValueReferenceType() &&
+                                    !pt.getNonReferenceType().isConstQualified();
+            if (!is_mut_ptr && !is_mut_ref) continue;
+            bool other_sensitive = false;
+            for (unsigned j = 0; j < args.size(); ++j) {
+                if (j != i && args[j] && expr_is_sensitive(args[j], state)) {
+                    other_sensitive = true;
+                    break;
+                }
+            }
+            if (!other_sensitive) continue;
+            llvm::SmallVector<WriteTarget, 4> targets;
+            if (is_mut_ref) {
+                collect_write_targets(arg, state, targets);
+            } else {
+                std::set<WriteTarget> ptr_targets;
+                const bool ok = collect_pointer_expr_targets(arg, state, ptr_targets);
+                for (const WriteTarget& wt : ptr_targets) targets.push_back(wt);
+                if (!ok) collect_write_targets(arg, state, targets);
+            }
+            taint_write_targets(targets, state);
+        }
+    }
+
     void propagate_call_effects(const CallExpr* call, const FunctionDecl* callee,
                                 CryptoState& state, bool allow_lambda_refresh) {
         if (!call) return;
@@ -2936,59 +3040,14 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
         // Non-const pointer/reference args may mutate a tracked local sensitive buffer
         // or rebind a pointer / pointer-bearing record alias.
-        const unsigned num_params = callee ? callee->getNumParams() : 0;
         const unsigned arg_offset =
             isa<CXXOperatorCallExpr>(call) && isa_and_nonnull<CXXMethodDecl>(callee) &&
                     !cast<CXXMethodDecl>(callee)->isStatic()
                 ? 1
                 : 0;
-        for (unsigned i = 0; i < call->getNumArgs(); ++i) {
-            if (i < arg_offset) continue;
-            const unsigned p_idx = i - arg_offset;
-            const Expr* arg = call->getArg(i);
-            bool may_write = false;
-            bool is_ref_param = false;
-            if (callee && p_idx < num_params) {
-                const QualType pt = callee->getParamDecl(p_idx)->getType();
-                if (pt->isPointerType() && !pt->getPointeeType().isConstQualified() &&
-                    !pt->isFunctionPointerType()) {
-                    may_write = true;
-                } else if (pt->isLValueReferenceType() &&
-                           !pt.getNonReferenceType().isConstQualified()) {
-                    may_write = true;
-                    is_ref_param = true;
-                }
-            } else if (!callee && arg->getType()->isPointerType() &&
-                       !arg->getType()->getPointeeType().isConstQualified()) {
-                may_write = true;
-            }
-            if (!may_write) continue;
-            llvm::SmallVector<WriteTarget, 4> targets;
-            if (is_ref_param) {
-                collect_write_targets(arg, state, targets);
-                dirty_write_targets(targets, state);
-                weaken_ptr_targets_for_write_targets(targets, state);
-                if (arg->getType()->isPointerType()) {
-                    llvm::SmallVector<WriteTarget, 4> pointees;
-                    std::set<WriteTarget> ptr_targets;
-                    collect_pointer_expr_targets(arg, state, ptr_targets);
-                    for (const WriteTarget& wt : ptr_targets) pointees.push_back(wt);
-                    dirty_write_targets(pointees, state);
-                    weaken_ptr_targets_for_write_targets(pointees, state);
-                }
-            } else if (arg->getType()->isPointerType()) {
-                std::set<WriteTarget> ptr_targets;
-                const bool ok = collect_pointer_expr_targets(arg, state, ptr_targets);
-                for (const WriteTarget& wt : ptr_targets) targets.push_back(wt);
-                if (!ok) collect_write_targets(arg, state, targets);
-                dirty_write_targets(targets, state);
-                weaken_ptr_targets_for_write_targets(targets, state);
-            } else {
-                collect_write_targets(arg, state, targets);
-                dirty_write_targets(targets, state);
-                weaken_ptr_targets_for_write_targets(targets, state);
-            }
-        }
+        propagate_mutable_args(callee,
+                               llvm::ArrayRef<const Expr*>(call->getArgs(), call->getNumArgs()),
+                               arg_offset, state);
     }
 
     void process_lambda(const LambdaExpr* lambda, const CryptoState& state,
@@ -3080,12 +3139,18 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         enclosing_tainted_writes.clear();
         enclosing_tainted_offset_writes.clear();
         std::set<const VarDecl*> ref_caps;
+        std::set<const VarDecl*> copy_caps;
         bool captures_this_by_ptr = false;
         for (const auto& cap : lambda->captures()) {
             if (cap.capturesThis() && cap.getCaptureKind() == LCK_This)
                 captures_this_by_ptr = true;
-            if (!cap.capturesVariable() || cap.getCaptureKind() != LCK_ByRef) continue;
-            if (const auto* var = dyn_cast<VarDecl>(cap.getCapturedVar())) ref_caps.insert(var);
+            if (!cap.capturesVariable()) continue;
+            if (const auto* var = dyn_cast<VarDecl>(cap.getCapturedVar())) {
+                if (cap.getCaptureKind() == LCK_ByRef)
+                    ref_caps.insert(var);
+                else if (cap.getCaptureKind() == LCK_ByCopy)
+                    copy_caps.insert(var);
+            }
         }
         if (const auto* tmpl = call_op->getDescribedFunctionTemplate()) {
             for (const auto* spec : tmpl->specializations()) {
@@ -3110,20 +3175,20 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         enclosing_ptr_mutations = std::move(saved_ext_ptr_mut);
         enclosing_tainted_writes = std::move(saved_ext_tainted);
         enclosing_tainted_offset_writes = std::move(saved_ext_tainted_off);
-        for (const VarDecl* var : ref_caps) {
-            if (lambda_mutated.count(var)) lambda_dirty_caps[closure].insert(var);
+        auto should_propagate = [&](const VarDecl* v) {
+            return v == nullptr ? captures_this_by_ptr : (copy_caps.count(v) == 0);
+        };
+        for (const VarDecl* var : lambda_mutated) {
+            if (should_propagate(var)) lambda_dirty_caps[closure].insert(var);
         }
         for (const FieldPath& fp : lambda_ptr_mutated) {
-            if (fp.first == nullptr ? captures_this_by_ptr : (ref_caps.count(fp.first) != 0))
-                lambda_mutated_ptr_caps[closure].insert(fp);
+            if (should_propagate(fp.first)) lambda_mutated_ptr_caps[closure].insert(fp);
         }
         for (const FieldPath& fp : lambda_tainted) {
-            if (fp.first == nullptr ? captures_this_by_ptr : (ref_caps.count(fp.first) != 0))
-                lambda_tainted_caps[closure].insert(fp);
+            if (should_propagate(fp.first)) lambda_tainted_caps[closure].insert(fp);
         }
         for (const FieldPath& fp : lambda_tainted_off) {
-            if (fp.first == nullptr ? captures_this_by_ptr : (ref_caps.count(fp.first) != 0))
-                lambda_tainted_offset_caps[closure].insert(fp);
+            if (should_propagate(fp.first)) lambda_tainted_offset_caps[closure].insert(fp);
         }
         current_fn = saved_fn;
         current_fn_is_ct = saved_ct;
@@ -3285,6 +3350,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
                     if (is_rule_d_tracked_local(var) && !is_zero_or_empty_init(init))
                         state.dirty_locals.insert(var);
+                    propagate_nested_construct_effects(init, state);
                     weaken_nested_ptr_inc_dec(init, state);
                 } else {
                     if (is_intrinsically_sensitive_decl(var)) state.vars.insert(var);
@@ -3326,11 +3392,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
         if (const auto* call = dyn_cast<CallExpr>(stmt)) {
             if (!diagnose) process_lambdas_in_stmt(call, state);
+            propagate_nested_construct_effects(call, state);
             propagate_call_effects(call, call->getDirectCallee(), state,
                                    /*allow_lambda_refresh=*/!diagnose);
             weaken_nested_ptr_inc_dec(call, state);
             return;
         }
+        propagate_nested_construct_effects(stmt, state);
         weaken_nested_ptr_inc_dec(stmt, state);
         if (!diagnose) process_lambdas_in_stmt(stmt, state);
     }

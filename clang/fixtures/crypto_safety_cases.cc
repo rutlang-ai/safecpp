@@ -1833,4 +1833,101 @@ void good_rule_d_derived_trivial_zero_init() {
     (void)k;
 }
 
+// Codex round 14 (PRRT_kwDOWaTJHM7Ja10q): propagate writes through by-value pointer captures.
+void bad_rule_d_lambda_byval_ptr_fill() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8* p = key;
+    auto fill = [p] { fill_bytes(p, 32); };
+    fill();
+}
+
+void bad_rule_c_lambda_byval_ptr_taints_scalar(u8 secret SAFECPP_SENSITIVE) {
+    u8 value = 0;
+    u8* p = &value;
+    auto set = [p, secret] { *p = secret; };
+    set();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (value) use_public(1);
+}
+
+void bad_rule_d_lambda_byval_ptr_to_ptr_redirects(u8* other) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = key;
+    u8** pp = &p;
+    auto r = [pp, other] { *pp = other; };
+    r();
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+void good_rule_d_lambda_byval_ptr_reassign_local_copy(u8* other) {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = key;
+    auto r = [p, other]() mutable { p = other; };
+    r();
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+// Codex round 14 (PRRT_kwDOWaTJHM7Ja10s): apply mutable argument effects to constructor exprs.
+struct KeyLoader {
+    explicit KeyLoader(RawKey& k) { fill_bytes(k.bytes, sizeof(k.bytes)); }
+};
+
+struct KeyPtrLoader {
+    explicit KeyPtrLoader(RawKey* k) { fill_bytes(k->bytes, sizeof(k->bytes)); }
+};
+
+struct PtrRedirector {
+    PtrRedirector(u8*& p, u8* other) { p = other; }
+};
+
+struct SecretCopier {
+    SecretCopier(u8 secret, u8& out) { out = secret; }
+};
+
+struct KeyReader {
+    explicit KeyReader(const RawKey& k) { (void)k.bytes[0]; }
+};
+
+void bad_rule_d_ctor_mut_ref_fills_key() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    RawKey key{};
+    KeyLoader loader(key);
+    (void)loader;
+}
+
+void bad_rule_d_ctor_mut_ptr_fills_key() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    RawKey key{};
+    KeyPtrLoader loader(&key);
+    (void)loader;
+}
+
+void bad_rule_d_ctor_mut_ptr_ref_redirects(u8* other) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = key;
+    PtrRedirector r(p, other);
+    (void)r;
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+void bad_rule_c_ctor_taints_mut_out_param(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    SecretCopier c(secret, out);
+    (void)c;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void good_rule_d_ctor_const_ref_does_not_dirty() {
+    RawKey key{};
+    KeyReader reader(key);
+    (void)reader;
+}
+
 }  // namespace crypto_cases

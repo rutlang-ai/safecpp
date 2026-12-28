@@ -3179,8 +3179,22 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         llvm::DenseSet<const Expr*> visited_default_exprs;
         llvm::DenseMap<const Expr*, GlvalueReadInfo> glvalue_read_leaves;
         unsigned default_expr_depth = 0;
+        bool reference_return = false;
+        bool reference_return_const = false;
 
-        explicit PreScan(ASTContext& ctx) : ctx(ctx) {}
+        explicit PreScan(ASTContext& ctx,
+                         bool reference_return = false,
+                         bool reference_return_const = false)
+            : ctx(ctx), reference_return(reference_return),
+              reference_return_const(reference_return_const) {}
+
+        bool VisitReturnStmt(ReturnStmt* stmt) {
+            if (reference_return && stmt && stmt->getRetValue() &&
+                expr_contains_glvalue_combinator(stmt->getRetValue())) {
+                record_glvalue_read_leaves(stmt->getRetValue(), reference_return_const);
+            }
+            return true;
+        }
 
         static const Expr* strip_glvalue_comma(const Expr* e) {
             for (unsigned depth = 0; e && depth < 16; ++depth) {
@@ -4086,6 +4100,15 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 return true;
             }
             if (skip_cfg_child(s)) return true;
+            if (const auto* ret = dyn_cast<ReturnStmt>(s);
+                ret && fn->getReturnType()->isReferenceType() && ret->getRetValue() &&
+                expr_contains_glvalue_combinator(ret->getRetValue())) {
+                llvm::DenseSet<const Stmt*> no_cfg_stmts;
+                StmtFlow return_flow(self, fn, state, diagnose, no_cfg_stmts, pre,
+                                     ret->getRetValue());
+                return_flow.suppress_nested = suppress_nested;
+                return return_flow.TraverseStmt(const_cast<Expr*>(ret->getRetValue()));
+            }
             // In linear-AST mode (namespace-scope and static-local initializers),
             // fork and join branch states instead of executing both arms sequentially,
             // and sequence assignment operands (RHS before LHS, matching C++17)
@@ -5300,6 +5323,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (!ne) return true;
             const Expr* target = nullptr;
             if (!match_placement_new_target(ne, target)) {
+                if (const FunctionDecl* op_new = ne->getOperatorNew(); op_new &&
+                    !op_new->isImplicit()) {
+                    state.invalidate_all_deref_unions();
+                    state.invalidate_all_deref_guards();
+                }
                 if (ne->getNumPlacementArgs() > 0) {
                     const FunctionDecl* op_new = ne->getOperatorNew();
                     for (unsigned i = 0; i < ne->getNumPlacementArgs(); ++i) {
@@ -5461,6 +5489,19 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         set_nested_unions_unknown(state, target_key, rd);
                     }
                 }
+            }
+            return true;
+        }
+
+        bool VisitReturnStmt(ReturnStmt* stmt) {
+            if (!stmt || !stmt->getRetValue() || !fn->getReturnType()->isReferenceType()) {
+                return true;
+            }
+            const Expr* target = stmt->getRetValue();
+            if (diagnose && !suppress_nested && !expr_contains_glvalue_combinator(target) &&
+                pre.glvalue_read_leaves.count(strip_trivial(target)) == 0) {
+                self.check_union_access(target, state, is_const_ref_param(fn->getReturnType()),
+                                        "read", target->getSourceRange());
             }
             return true;
         }
@@ -5841,7 +5882,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         llvm::SaveAndRestore<const CXXMethodDecl*> method_scope(
             current_method, dyn_cast<CXXMethodDecl>(fn));
 
-        PreScan pre(context);
+        PreScan pre(context, fn->getReturnType()->isReferenceType(),
+                    fn->getReturnType()->isReferenceType() &&
+                        is_const_ref_param(fn->getReturnType()));
         pre.TraverseStmt(fn->getBody());
         if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
             for (const CXXCtorInitializer* ci : ctor->inits()) {

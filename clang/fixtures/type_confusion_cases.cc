@@ -34,6 +34,13 @@ constexpr const T& as_const(T& t) noexcept {
 
 using size_t = __SIZE_TYPE__;
 
+void global_new_effect();
+alignas(16) static unsigned char global_new_effect_storage[1024];
+void* operator new(size_t) {
+    global_new_effect();
+    return global_new_effect_storage;
+}
+
 struct PlacementTarget {
     int v;
     explicit PlacementTarget(int x) noexcept : v(x) {}
@@ -7153,4 +7160,85 @@ M* bad_direct_non_std_virtual(NonStdVirtual* p) {
 M* bad_direct_array_first_member(WithArray* p) {
     return reinterpret_cast<M*>(p);  // expected-warning {{[type] type confusion: reinterpret_cast between unrelated record types 'WithArray*' and 'M*'}}
 }
+
+// Codex review regressions: allocation and reference-return effects participate in union flow.
+static RawPair g_new_effect_union;
+static RawPair g_ref_return_union;
+union RefFloatPair {
+    float a;
+    float b;
+};
+static RefFloatPair g_conditional_ref_return_union;
+static CisUnion g_cis_ref_return_union;
+struct NewMutatesGlobalUnion {
+    static void* operator new(size_t);
+};
+alignas(NewMutatesGlobalUnion) static unsigned char new_effect_storage[sizeof(NewMutatesGlobalUnion)];
+void* NewMutatesGlobalUnion::operator new(size_t) {
+    g_new_effect_union.b = 2.0f;
+    return new_effect_storage;
+}
+
+int bad_class_new_invalidates_global_union() {
+    g_new_effect_union.a = 1;
+    (void)new NewMutatesGlobalUnion;
+    return g_new_effect_union.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_class_new_preserves_unescaped_local_union() {
+    RawPair local{};
+    local.a = 1;
+    (void)new NewMutatesGlobalUnion;
+    return local.a;
+}
+
+static RawPair g_global_new_effect_union;
+
+int bad_global_new_invalidates_global_union() {
+    g_global_new_effect_union.a = 1;
+    (void)new int;
+    return g_global_new_effect_union.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_global_new_preserves_unescaped_local_union() {
+    RawPair local{};
+    local.a = 1;
+    (void)new int;
+    return local.a;
+}
+
+const float& bad_reference_return_inactive_union_member() {
+    g_ref_return_union.a = 1;
+    return g_ref_return_union.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+const int& ok_reference_return_active_union_member() {
+    g_ref_return_union.a = 1;
+    return g_ref_return_union.a;
+}
+
+const int& ok_const_cis_reference_return_direct() {
+    g_cis_ref_return_union.a = CisMsgA{1, 99};
+    return g_cis_ref_return_union.b.kind;
+}
+
+const int& ok_const_cis_reference_return_conditional(bool c) {
+    g_cis_ref_return_union.a = CisMsgA{1, 99};
+    return c ? g_cis_ref_return_union.a.kind : g_cis_ref_return_union.b.kind;
+}
+
+const float& bad_conditional_reference_return_inactive_union_member(bool c) {
+    g_conditional_ref_return_union.a = 1.0f;
+    return c ? g_conditional_ref_return_union.a
+             : g_conditional_ref_return_union.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+const float& ok_conditional_reference_return_branch_sensitive(bool c) {
+    return c ? (g_conditional_ref_return_union.a = 1.0f)
+             : (g_conditional_ref_return_union.b = 2.0f);
+}
 }  // namespace pic_void_rt
+
+void global_new_effect() {
+    pic_void_rt::g_global_new_effect_union.b = 2.0f;
+}

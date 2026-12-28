@@ -5563,4 +5563,43 @@ void ok_partial_agg_init_noexcept_noreturn() {
     } catch (...) {
     }
 }
+
+struct PartialLamM {
+    PartialLamM() noexcept;
+    ~PartialLamM();
+};
+struct PartialLamS {
+    PartialLamM m;
+    int x;
+};
+void bad_partial_agg_lambda_comma_rec();
+inline PartialLamM::~PartialLamM() {
+    bad_partial_agg_lambda_comma_rec();  // expected-warning {{mutually recursive call to 'bad_partial_agg_lambda_comma_rec' participates in an unbounded cycle with '~PartialLamM'}}
+}
+void bad_partial_agg_lambda_comma_rec() {
+    try {
+        PartialLamS s{.x = ((void)[]() { partial_agg_fail(); }, partial_agg_fail())};  // expected-warning {{mutually recursive call to '~PartialLamM' participates in an unbounded cycle with 'bad_partial_agg_lambda_comma_rec' (via implicit destructor '~PartialLamM' has no bounded depth guard)}}
+        (void)s;
+    } catch (...) {
+    }
+}
+
+struct PartialSingleNewM {
+    PartialSingleNewM() noexcept;
+    ~PartialSingleNewM();
+};
+struct PartialSingleNewS {
+    PartialSingleNewM m;
+    int x;
+};
+void bad_partial_agg_array_new_single_elem_rec();
+inline PartialSingleNewM::~PartialSingleNewM() {
+    bad_partial_agg_array_new_single_elem_rec();  // expected-warning {{mutually recursive call to 'bad_partial_agg_array_new_single_elem_rec' participates in an unbounded cycle with '~PartialSingleNewM'}}
+}
+void bad_partial_agg_array_new_single_elem_rec() {
+    try {
+        (void)new PartialSingleNewS[1]{{PartialSingleNewM{}, partial_agg_fail()}};  // expected-warning {{mutually recursive call to '~PartialSingleNewM' participates in an unbounded cycle with 'bad_partial_agg_array_new_single_elem_rec' (via implicit destructor '~PartialSingleNewM' has no bounded depth guard)}}
+    } catch (...) {
+    }
+}
 #endif

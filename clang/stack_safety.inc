@@ -3270,8 +3270,20 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                                 const Stmt* s,
                                                 unsigned depth = 0) {
             if (!s || depth > 16 || is_unevaluated_expr(s)) return nullptr;
-            if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s)) return die;
-            if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(s)) return dae;
+            if (const auto* lam = dyn_cast<LambdaExpr>(s)) {
+                for (const Expr* init : lam->capture_inits()) {
+                    if (const Stmt* found = find_throwing_anchor(ctx, init, depth + 1)) {
+                        return found;
+                    }
+                }
+                return nullptr;
+            }
+            if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s)) {
+                return default_expr_may_throw(ctx, die->getExpr(), depth + 1) ? die : nullptr;
+            }
+            if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(s)) {
+                return default_expr_may_throw(ctx, dae->getExpr(), depth + 1) ? dae : nullptr;
+            }
             if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(s);
                 bte && type_dtor_may_throw(ctx, bte->getType())) {
                 return bte;
@@ -3381,16 +3393,23 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         }
 
         bool is_array_new_init_list(const InitListExpr* ile) const {
+            if (!ile || ile->getType().isNull()) return false;
+            const bool is_array_ile = ile->getType()->isArrayType();
             const Expr* cur = ile;
             for (unsigned depth = 0; depth < 8; ++depth) {
                 const auto parents = ctx.getParents(*cur);
                 if (parents.size() != 1) return false;
                 if (const auto* ne = parents[0].get<CXXNewExpr>()) {
-                    return ne->isArray();
+                    return ne->isArray() && ne->getInitializer() == cur &&
+                           array_new_partial_dtor_may_run(ctx, ne);
                 }
-                if (const auto* outer_ile = parents[0].get<InitListExpr>()) {
-                    cur = outer_ile;
-                    continue;
+                if (is_array_ile) {
+                    if (const auto* outer_ile = parents[0].get<InitListExpr>();
+                        outer_ile && !outer_ile->getType().isNull() &&
+                        outer_ile->getType()->isArrayType()) {
+                        cur = outer_ile;
+                        continue;
+                    }
                 }
                 if (const auto* paren = parents[0].get<ParenExpr>()) {
                     cur = paren;

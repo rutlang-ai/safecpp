@@ -7488,6 +7488,20 @@ int conditional_destroy_may_end_lifetime(bool cond) {
     (cond ? left.a : right.a).~A();
     return left.a.x;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
+int nested_conditional_destroy_may_end_lifetime(bool c, bool d) {
+    V left{.a = {1}};
+    V middle{.a = {2}};
+    V right{.a = {3}};
+    (c ? left.a : (d ? middle.a : right.a)).~A();
+    return middle.a.x;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+int nested_conditional_destroy_control(bool c, bool d) {
+    V left{.a = {1}};
+    V middle{.a = {2}};
+    V right{.a = {3}};
+    (c ? left.a : (d ? middle.a : right.a)).~A();
+    return 0;
+}
 
 union WholeU { int a; float b; };
 int conditional_destroy_whole_union(bool cond) {
@@ -7495,6 +7509,13 @@ int conditional_destroy_whole_union(bool cond) {
     WholeU right{.a = 2};
     (cond ? left : right).~WholeU();
     return left.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+int nested_conditional_destroy_whole_union(bool c, bool d) {
+    WholeU left{.a = 1};
+    WholeU middle{.a = 2};
+    WholeU right{.a = 3};
+    (c ? left : (d ? middle : right)).~WholeU();
+    return middle.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
 
 struct TrivialWholeA { int x; };
@@ -7516,6 +7537,23 @@ union NamespacePrefixU { int a; float b; };
 struct NamespacePrefixH { NamespacePrefixU u; int n; };
 constexpr NamespacePrefixH namespace_prefix_ok{{.a = 42}, namespace_prefix_ok.u.a};
 static_assert(namespace_prefix_ok.n == 42);
+struct EmptyAggregateBase {};
+struct AggregateWithBase : EmptyAggregateBase { NamespacePrefixU u; int n; };
+constexpr AggregateWithBase namespace_base_prefix_ok{{}, {.a = 42}, namespace_base_prefix_ok.u.a};
+static_assert(namespace_base_prefix_ok.n == 42);
+int local_base_prefix_ok() {
+    AggregateWithBase h{{}, {.a = 42}, h.u.a};
+    return h.n;
+}
+struct AggregateBaseWithUnion { NamespacePrefixU u; };
+struct AggregateWithPopulatedBase : AggregateBaseWithUnion { int n; };
+constexpr AggregateWithPopulatedBase namespace_populated_base_prefix_ok{
+    {{.a = 42}}, namespace_populated_base_prefix_ok.u.a};
+static_assert(namespace_populated_base_prefix_ok.n == 42);
+int local_populated_base_prefix_ok() {
+    AggregateWithPopulatedBase h{{{.a = 42}}, h.u.a};
+    return h.n;
+}
 struct NamespacePrefixFloatH { NamespacePrefixU u; float n; };
 const NamespacePrefixFloatH namespace_prefix_bad{{.a = 42}, namespace_prefix_bad.u.b};  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
 

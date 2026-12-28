@@ -4314,14 +4314,39 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
             }
             if (!has_def_init) {
-                if (!has_aggregate_prefix || !rd || rd->isUnion() ||
-                    (cxx && cxx->getNumBases() != 0)) {
+                if (!has_aggregate_prefix || !rd || rd->isUnion()) {
                     for (Expr* fi : inits) {
                         if (fi && !TraverseStmt(fi)) return false;
                     }
                     return walk_done();
                 }
                 size_t idx = cxx ? cxx->getNumBases() : 0;
+                if (cxx) {
+                    size_t base_idx = 0;
+                    for (const CXXBaseSpecifier& base : cxx->bases()) {
+                        if (base_idx >= inits.size()) break;
+                        Expr* bi = inits[base_idx++];
+                        if (!bi) continue;
+                        const bool had_prefix = has_aggregate_prefix;
+                        const PathKey saved_prefix = aggregate_prefix;
+                        const RecordDecl* base_rd =
+                            base.getType().getCanonicalType()->getAsRecordDecl();
+                        if (had_prefix && base_rd) {
+                            aggregate_prefix.fields.push_back(base_rd->getCanonicalDecl());
+                        }
+                        if (!TraverseStmt(bi)) {
+                            has_aggregate_prefix = had_prefix;
+                            aggregate_prefix = saved_prefix;
+                            return false;
+                        }
+                        if (had_prefix && base_rd && record_contains_union(base_rd)) {
+                            self.seed_union_from_init(state, aggregate_prefix, base.getType(), bi,
+                                                      false, false, 0);
+                        }
+                        has_aggregate_prefix = had_prefix;
+                        aggregate_prefix = saved_prefix;
+                    }
+                }
                 if (rd) {
                     for (const FieldDecl* fd : rd->fields()) {
                         if (fd->isBitField() && !fd->getDeclName()) continue;
@@ -5762,11 +5787,26 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     if (!opaque || !opaque->getSourceExpr()) break;
                     receiver = strip_trivial(opaque->getSourceExpr());
                 }
-                const ConditionalOperator* conditional =
-                    dyn_cast_or_null<ConditionalOperator>(receiver);
-                if (conditional) {
-                    for (const Expr* branch : {conditional->getTrueExpr(),
-                                               conditional->getFalseExpr()}) {
+                if (isa_and_nonnull<ConditionalOperator>(receiver) ||
+                    isa_and_nonnull<BinaryConditionalOperator>(receiver)) {
+                    llvm::SmallVector<const Expr*, 8> branches;
+                    auto collect_branches = [&](auto&& collect, const Expr* expr) -> void {
+                        expr = strip_trivial(expr);
+                        if (!expr) return;
+                        if (const auto* nested = dyn_cast<ConditionalOperator>(expr)) {
+                            collect(collect, nested->getTrueExpr());
+                            collect(collect, nested->getFalseExpr());
+                            return;
+                        }
+                        if (const auto* nested = dyn_cast<BinaryConditionalOperator>(expr)) {
+                            collect(collect, nested->getCommon());
+                            collect(collect, nested->getFalseExpr());
+                            return;
+                        }
+                        branches.push_back(expr);
+                    };
+                    collect_branches(collect_branches, receiver);
+                    for (const Expr* branch : branches) {
                         const UnionAccessChain branch_chain = extract_union_chain(branch);
                         if (chain_has_union_member(branch_chain) && branch_chain.has_root &&
                             !branch_chain.steps.empty() && branch_chain.steps.back().field &&

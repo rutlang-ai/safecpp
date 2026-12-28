@@ -4431,11 +4431,22 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         const unsigned num_blocks = cfg->getNumBlockIDs();
         std::vector<const CFGBlock*> blocks_by_id(num_blocks, nullptr);
         llvm::DenseMap<const CXXTryStmt*, const CFGBlock*> try_dispatch_blocks;
+        llvm::DenseMap<const CXXBindTemporaryExpr*, llvm::SmallVector<const CFGBlock*, 1>>
+            temp_dtor_blocks;
         for (const CFGBlock* block : *cfg) {
             if (!block) continue;
             blocks_by_id[block->getBlockID()] = block;
             if (const auto* ts = dyn_cast_or_null<CXXTryStmt>(block->getTerminator().getStmt())) {
                 try_dispatch_blocks[ts] = block;
+            }
+            if (context.getLangOpts().CXXExceptions) {
+                for (const CFGElement& elem : *block) {
+                    if (auto tdtor = elem.getAs<CFGTemporaryDtor>()) {
+                        if (const CXXBindTemporaryExpr* temp = tdtor->getBindTemporaryExpr()) {
+                            temp_dtor_blocks[temp].push_back(block);
+                        }
+                    }
+                }
             }
         }
         llvm::DenseMap<const Stmt*, llvm::SmallVector<const CXXTryStmt*, 2>> stmt_enclosing_tries;
@@ -4613,7 +4624,21 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     const Stmt* s = cs->getStmt();
                     if (!s) continue;
                     if (const auto* temp = dyn_cast<CXXBindTemporaryExpr>(s)) {
-                        wl_constructed_temps.insert(temp);
+                        if (wl_constructed_temps.insert(temp).second &&
+                            context.getLangOpts().CXXExceptions &&
+                            !stmt_enclosing_tries.empty() &&
+                            stmt_enclosing_tries.count(temp) != 0 &&
+                            type_dtor_may_throw(context, temp->getType())) {
+                            auto tdit = temp_dtor_blocks.find(temp);
+                            if (tdit != temp_dtor_blocks.end()) {
+                                for (const CFGBlock* td_block : tdit->second) {
+                                    if (td_block && td_block != block &&
+                                        visited[td_block->getBlockID()]) {
+                                        worklist.push_back(td_block);
+                                    }
+                                }
+                            }
+                        }
                     }
                     const bool may_dispatch_eh =
                         eh_targets && context.getLangOpts().CXXExceptions &&

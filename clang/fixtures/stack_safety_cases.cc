@@ -4178,6 +4178,29 @@ int bad_try_catch_throwing_temp_dtor() {
     return 0;
 }
 
+struct ThrowCatchOkM {
+    ThrowCatchOkM() noexcept;
+    bool ok() const noexcept;
+    ~ThrowCatchOkM() noexcept(false);
+};
+int bad_short_circuit_temp_dtor(bool c, bool f1, bool f2) {
+    try {
+        (void)(c ? 0 : (f1 && f2 && ThrowCatchOkM{}.ok()));
+    } catch (...) {
+        return 1 + bad_short_circuit_temp_dtor(false, false, false);  // expected-warning {{recursive call to 'bad_short_circuit_temp_dtor' has no bounded depth guard or safecpp::recursion_budget descent}}
+    }
+    return 0;
+}
+
+int ok_dead_short_circuit_temp_dtor() {
+    try {
+        (void)(false && ThrowCatchOkM{}.ok());
+    } catch (...) {
+        return 1 + ok_dead_short_circuit_temp_dtor();
+    }
+    return 0;
+}
+
 struct NothrowCatchM {
     NothrowCatchM() noexcept;
     ~NothrowCatchM() noexcept;

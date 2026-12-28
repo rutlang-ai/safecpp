@@ -1495,6 +1495,113 @@ int ok_unescaped_union_direct_write_after_call() {
     return v.a;
 }
 
+// Codex P2 regression 21: clear nested union facts when assignment source is unknown
+OuterUnionHolder make_outer_holder();
+
+int bad_assign_outer_from_factory() {
+    OuterUnionHolder x{{.a = 1}};
+    x = make_outer_holder();
+    return x.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_assign_outer_from_ternary(bool cond) {
+    OuterUnionHolder x{{.a = 1}};
+    x = cond ? OuterUnionHolder{{.a = 1}} : make_outer_holder();
+    return x.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_assign_outer_self() {
+    OuterUnionHolder x{{.a = 1}};
+    x = x;
+    return x.u.a;
+}
+
+float bad_assign_outer_empty_brace_clears_old() {
+    OuterUnionHolder x{{.b = 2.0f}};
+    x = {};
+    return x.u.b;  // expected-warning {{[type] unproven active union member 'b' on read}}
+}
+
+// Codex P2 regression 22: account for base initializers before matching aggregate fields
+struct EmptyAggBase {};
+struct DerivedEmptyAgg : EmptyAggBase {
+    RawPair u;
+};
+
+int bad_derived_empty_base_init_wrong_member() {
+    DerivedEmptyAgg d{{}, {.b = 2.0f}};
+    return d.u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+
+float ok_derived_empty_base_init_right_member() {
+    DerivedEmptyAgg d{{}, {.b = 2.0f}};
+    return d.u.b;
+}
+
+struct UnionAggBase {
+    RawPair bu;
+};
+struct DerivedUnionAgg : UnionAggBase {
+    RawPair u;
+};
+
+float ok_derived_union_base_init() {
+    DerivedUnionAgg d{{{.b = 2.0f}}, {.a = 1}};
+    return d.bu.b + static_cast<float>(d.u.a);
+}
+
+int bad_derived_union_base_init_wrong_base_member() {
+    DerivedUnionAgg d{{{.b = 2.0f}}, {.a = 1}};
+    return d.bu.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+
+float bad_derived_union_base_init_wrong_derived_member() {
+    DerivedUnionAgg d{{{.b = 2.0f}}, {.a = 1}};
+    return d.u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_derived_union_base_copy_wrong_member() {
+    DerivedUnionAgg d1{{{.b = 2.0f}}, {.a = 1}};
+    DerivedUnionAgg d2 = d1;
+    return d2.bu.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+
+float ok_derived_union_base_copy_right_member() {
+    DerivedUnionAgg d1{{{.b = 2.0f}}, {.a = 1}};
+    DerivedUnionAgg d2 = d1;
+    return d2.bu.b;
+}
+
+struct OnlyBaseUnionAgg : UnionAggBase {};
+OnlyBaseUnionAgg make_only_base_union();
+
+float bad_assign_only_base_union_from_factory() {
+    OnlyBaseUnionAgg d{{{.b = 2.0f}}};
+    d = make_only_base_union();
+    return d.bu.b;  // expected-warning {{[type] unproven active union member 'b' on read}}
+}
+
+// Optional polish: nested union with deleted default ctor inside a struct member
+union InnerDeletedDefaultU {
+    DeletedDefaultS s;
+    int a;
+};
+struct WrapInnerDeletedU {
+    InnerDeletedDefaultU u;
+};
+union OuterWrapInnerDeletedU {
+    WrapInnerDeletedU w;
+    int a;
+    OuterWrapInnerDeletedU() noexcept : a(1) {}
+};
+
+int bad_assign_inactive_struct_wrapping_deleted_union(const WrapInnerDeletedU& src) {
+    OuterWrapInnerDeletedU outer;
+    outer.a = 1;
+    outer.w = src;     // expected-warning {{[type] union type confusion: assigning to inactive non-trivial member 'w' does not begin its lifetime; use placement new or safecpp::tagged_union}}
+    return outer.w.u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'w' (active member is 'a')}}
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

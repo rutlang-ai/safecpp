@@ -4086,6 +4086,25 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
 
     public:
+        void process_reference_binding(const Expr* init, QualType vtype) {
+            if (!init || !vtype->isReferenceType()) return;
+            const QualType ref_ty = vtype.getNonReferenceType();
+            const bool is_const = ref_ty.isConstQualified();
+            const bool exposes_mut = is_const && type_exposes_mutable_union(ref_ty);
+            const Expr* target = vtype->isRValueReferenceType()
+                                     ? unwrap_ref_cast_expr(init)
+                                     : init;
+            if (diagnose && target && !expr_contains_glvalue_combinator(target) &&
+                pre.glvalue_read_leaves.count(strip_trivial(target)) == 0) {
+                self.check_union_access(target, state, is_const, "read", init->getSourceRange());
+            }
+            if ((!is_const || exposes_mut) && target) {
+                invalidate_escaped_expr(target);
+            } else if (is_const && target) {
+                record_const_alias(target);
+            }
+        }
+
         StmtFlow(TypeConfusionVisitor& self,
                  const FunctionDecl* fn,
                  FlowState& state,
@@ -4391,6 +4410,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                 ok = false;
                                 break;
                             }
+                            if (fd->getType()->isReferenceType()) {
+                                inner_flow.process_reference_binding(
+                                    inner, fd->getType().getCanonicalType());
+                            }
                             if (expr_may_have_call(inner)) saw_call = true;
                             extract_this(state.unions, agg_unions);
                             extract_this(state.proven_derived, agg_derived);
@@ -4441,6 +4464,17 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             }
 
             self.skip_this_root = prev_skip_this;
+            if (ok) {
+                if (!saw_call && state.deref_union_inval_epoch == pre_union_epoch) {
+                    restore_this(state.unions, saved_outer_unions);
+                }
+                if (!saw_call && state.deref_guard_inval_epoch == pre_guard_epoch) {
+                    restore_this(state.proven_derived, saved_outer_derived);
+                    restore_this(state.proven_tags, saved_outer_tags);
+                    restore_this(state.proven_guard_names, saved_outer_guards);
+                }
+                if (!walk_done()) ok = false;
+            }
             restore_this(state.unions, std::map<PathKey, UnionState>{});
             restore_this(state.proven_derived,
                          std::map<PathKey, std::set<const CXXRecordDecl*>>{});
@@ -4458,7 +4492,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                                 saved_outer_guards.end());
             }
             if (!ok) return false;
-            return walk_done();
+            return true;
         }
 
         bool TraverseInitListExpr(InitListExpr* ile) {
@@ -4985,6 +5019,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 const Expr* field_init = inits[idx++];
                 const QualType ftype = fd->getType().getCanonicalType();
                 if (!ftype->isReferenceType() || !field_init) continue;
+                if (const auto* die = dyn_cast<CXXDefaultInitExpr>(field_init);
+                    die && pre.own_ctor_default_inits.count(die) == 0) {
+                    continue;
+                }
                 const Expr* target = field_init;
                 for (unsigned d = 0; target && d < 8; ++d) {
                     if (const auto* die = dyn_cast<CXXDefaultInitExpr>(target)) {
@@ -6474,8 +6512,13 @@ public:
         llvm::DenseSet<const Stmt*> empty_cfg;
         PreScan pre(context);
         pre.TraverseStmt(v->getInit());
+        const QualType vtype = v->getType().getCanonicalType();
+        if (vtype->isReferenceType() && expr_contains_glvalue_combinator(v->getInit())) {
+            pre.record_glvalue_read_leaves(v->getInit(), is_const_ref_param(vtype));
+        }
         StmtFlow flow(*this, nullptr, empty_state, /*diagnose=*/true, empty_cfg, pre, v->getInit());
         flow.TraverseStmt(v->getInit());
+        flow.process_reference_binding(v->getInit(), vtype);
         return true;
     }
 

@@ -6373,12 +6373,12 @@ float bad_ctor_default_arg_then_read() {
 
 struct AggRefOrderAfterDefInit {
     int a = (g_def_u.b = 2.0f, 0);
-    const int& r = g_def_u.a;
+    const int& r = g_def_u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
 };
 
 int bad_agg_initlist_ref_after_def_init_mut() {
     g_def_u.a = 1;
-    AggRefOrderAfterDefInit s{};  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+    AggRefOrderAfterDefInit s{};
     return s.r;
 }
 
@@ -7362,6 +7362,51 @@ const float& ok_conditional_reference_return_branch_sensitive(bool c) {
 // Review regressions: explicit union temporaries, comma/conditional destruction,
 // and zero-offset bases in a data-bearing standard-layout derived class.
 namespace review22_regressions {
+union DefaultRefUnion { int a; float b; };
+struct DefaultRefAggregate {
+    DefaultRefUnion u{.a = 1};
+    const int& r = u.a;
+};
+int ok_default_ref_aggregate_uses_prior_union_state() {
+    DefaultRefAggregate h{};
+    return h.r;
+}
+constexpr int constexpr_default_ref_aggregate_uses_prior_union_state() {
+    DefaultRefAggregate h{};
+    return h.r;
+}
+static_assert(constexpr_default_ref_aggregate_uses_prior_union_state() == 1);
+
+struct ExplicitRefAggregate {
+    DefaultRefUnion u{.a = 1};
+    const float& r = u.b;
+    int ok_explicit_binding_uses_enclosing_state() {
+        u.b = 2.0f;
+        ExplicitRefAggregate h{.r = this->u.b};
+        return 0;
+    }
+    int bad_explicit_binding_uses_enclosing_state() {
+        u.a = 1;
+        ExplicitRefAggregate h{.r = this->u.b};  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+        return 0;
+    }
+};
+
+struct BadDefaultRefAggregate {
+    DefaultRefUnion u{.a = 1};
+    const float& r = u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+};
+float bad_default_ref_aggregate_inactive_member() {
+    BadDefaultRefAggregate h{};
+    return 0;
+}
+
+static DefaultRefUnion namespace_ref_union{.a = 1};
+const float& bad_namespace_ref_binding = (namespace_ref_union.a = 1, namespace_ref_union.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+const int& ok_namespace_ref_binding = (namespace_ref_union.a = 1, namespace_ref_union.a);
+float read_bad_namespace_ref_binding() { return bad_namespace_ref_binding; }
+int read_ok_namespace_ref_binding() { return ok_namespace_ref_binding; }
+
 union TempUnion { int a; float b; };
 constexpr int initialized_temporary_read() { return TempUnion{.a = 42}.a; }
 static_assert(initialized_temporary_read() == 42);

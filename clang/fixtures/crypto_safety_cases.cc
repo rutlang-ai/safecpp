@@ -5976,4 +5976,65 @@ void bad_rule_c_structured_binding_copy_plus_ref_underlying(u8 secret SAFECPP_SE
 }
 #endif
 
+// Round 51: verify full coverage for SAFECPP_SECURE_ZERO destructors with visible bodies.
+struct SAFECPP_SENSITIVE AnnotatedPartialDtorKey {
+    u8 bytes[32]{};
+    SAFECPP_SECURE_ZERO ~AnnotatedPartialDtorKey() { safecpp::secure_zero(bytes, 1); }
+};
+
+struct SAFECPP_SENSITIVE AnnotatedEmptyDtorKey {
+    u8 bytes[32]{};
+    SAFECPP_SECURE_ZERO ~AnnotatedEmptyDtorKey() {}
+};
+
+struct SAFECPP_SENSITIVE AnnotatedCondDtorKey {
+    u8 bytes[32]{};
+    bool should_wipe = false;
+    SAFECPP_SECURE_ZERO ~AnnotatedCondDtorKey() {
+        // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+        if (should_wipe) safecpp::secure_zero(bytes, sizeof(bytes));
+    }
+};
+
+struct SAFECPP_SENSITIVE AnnotatedDefaultedDtorKey {
+    u8 bytes[32]{};
+    SAFECPP_SECURE_ZERO ~AnnotatedDefaultedDtorKey() = default;
+};
+
+struct SAFECPP_SENSITIVE AnnotatedFullDtorKey {
+    u8 bytes[32]{};
+    SAFECPP_SECURE_ZERO ~AnnotatedFullDtorKey() { safecpp::secure_zero(bytes, sizeof(bytes)); }
+};
+
+struct SAFECPP_SENSITIVE AnnotatedDeclOnlyDtorKey {
+    u8 bytes[32]{};
+    SAFECPP_SECURE_ZERO ~AnnotatedDeclOnlyDtorKey();
+};
+
+void bad_rule_d_annotated_incomplete_dtor() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    AnnotatedPartialDtorKey k1{};
+    fill_bytes(k1.bytes, sizeof(k1.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    AnnotatedEmptyDtorKey k2{};
+    fill_bytes(k2.bytes, sizeof(k2.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    AnnotatedCondDtorKey k3{};
+    fill_bytes(k3.bytes, sizeof(k3.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    AnnotatedDefaultedDtorKey k4{};
+    fill_bytes(k4.bytes, sizeof(k4.bytes));
+}
+
+void good_rule_d_annotated_full_and_decl_only_dtor() {
+    AnnotatedFullDtorKey k1{};
+    fill_bytes(k1.bytes, sizeof(k1.bytes));
+
+    AnnotatedDeclOnlyDtorKey k2{};
+    fill_bytes(k2.bytes, sizeof(k2.bytes));
+}
+
 }  // namespace crypto_cases

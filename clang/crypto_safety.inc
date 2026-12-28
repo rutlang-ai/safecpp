@@ -1383,12 +1383,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         const CXXDestructorDecl* dtor = def->getDestructor();
         if (dtor && dtor->isDeleted()) return false;
         if (def->hasUserDeclaredDestructor() && dtor) {
-            if (has_annot(dtor, "safecpp.secure_zero")) return true;
             const FunctionDecl* dtor_def = nullptr;
             if (dtor->hasBody(dtor_def) && dtor_def) {
                 llvm::SmallPtrSet<const FunctionDecl*, 8> seen;
                 seen.insert(dtor_def);
                 if (method_unconditionally_wipes_object(def, dtor_def, seen, 0)) return true;
+            } else if (!dtor->isDefaulted() && has_annot(dtor, "safecpp.secure_zero")) {
+                return true;
             }
         }
         if (def->isUnion()) return false;

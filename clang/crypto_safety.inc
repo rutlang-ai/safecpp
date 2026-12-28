@@ -1620,6 +1620,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 return;
             }
             if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(s)) return;
+            if (const auto* typeid_expr = dyn_cast<CXXTypeidExpr>(s);
+                typeid_expr && !typeid_expr->isTypeOperand() &&
+                !typeid_expr->isPotentiallyEvaluated())
+                return;
             if (const auto* ds = dyn_cast<DeclStmt>(s)) {
                 for (const Decl* d : ds->decls()) {
                     if (const auto* vd = dyn_cast<VarDecl>(d); vd && vd->hasInit())
@@ -2627,6 +2631,14 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             // the operand's storage, so an assignment to the expression writes it.
             return collect_write_targets(uop->getSubExpr(), state, out, depth + 1,
                                          all_resolved);
+        }
+        if (const auto* uop = dyn_cast<UnaryOperator>(expr);
+            uop && (uop->getOpcode() == UO_Real || uop->getOpcode() == UO_Imag)) {
+            const size_t before = out.size();
+            collect_write_targets(uop->getSubExpr(), state, out, depth + 1, all_resolved);
+            // A GNU complex component write changes only part of the object.
+            for (size_t i = before; i < out.size(); ++i) out[i].is_weak = true;
+            return out.size() > before;
         }
         if (const auto* bin = dyn_cast<BinaryOperator>(expr);
             bin && (bin->getOpcode() == BO_PtrMemD || bin->getOpcode() == BO_PtrMemI) &&
@@ -6758,6 +6770,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!stmt || depth > 24) return;
         if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt))
             return;
+        if (const auto* typeid_expr = dyn_cast<CXXTypeidExpr>(stmt);
+            typeid_expr && !typeid_expr->isTypeOperand() &&
+            !typeid_expr->isPotentiallyEvaluated())
+            return;
         if (const auto* choose = dyn_cast<ChooseExpr>(stmt)) {
             if (!choose->isConditionDependent())
                 propagate_nested_construct_effects(choose->getChosenSubExpr(), state, depth + 1);
@@ -7907,6 +7923,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             return;
         }
         if (isa<UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt)) return;
+        if (const auto* typeid_expr = dyn_cast<CXXTypeidExpr>(stmt);
+            typeid_expr && !typeid_expr->isTypeOperand() &&
+            !typeid_expr->isPotentiallyEvaluated())
+            return;
         for (const Stmt* child : stmt->children()) {
             if (child) process_lambdas_in_stmt(child, state, depth + 1);
         }
@@ -8540,6 +8560,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!stmt || depth > 24) return;
         if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt))
             return;
+        if (const auto* typeid_expr = dyn_cast<CXXTypeidExpr>(stmt);
+            typeid_expr && !typeid_expr->isTypeOperand() &&
+            !typeid_expr->isPotentiallyEvaluated())
+            return;
         if (const auto* choose = dyn_cast<ChooseExpr>(stmt)) {
             if (!choose->isConditionDependent())
                 apply_nested_assignments(choose->getChosenSubExpr(), state, depth + 1);
@@ -8591,6 +8615,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                                    unsigned depth = 0) const {
         if (!stmt || depth > 24) return;
         if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt))
+            return;
+        if (const auto* typeid_expr = dyn_cast<CXXTypeidExpr>(stmt);
+            typeid_expr && !typeid_expr->isTypeOperand() &&
+            !typeid_expr->isPotentiallyEvaluated())
             return;
         if (const auto* choose = dyn_cast<ChooseExpr>(stmt)) {
             if (!choose->isConditionDependent())

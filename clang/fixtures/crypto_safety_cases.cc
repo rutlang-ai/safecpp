@@ -7620,6 +7620,52 @@ void good_rule_c_gnu_conditional_pointer_opaque_true_public_input(u8 input) {
     if (out) use_public(7);
 }
 
+void bad_rule_c_typeid_nonpolymorphic_assignment_is_unevaluated(
+    u8 secret SAFECPP_SENSITIVE) {
+    u8 out = secret;
+    // expected-warning@+1 {{expression with side effects has no effect in an unevaluated context}}
+    const auto& info = typeid(out = 0);
+    (void)info;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(7);
+}
+
+struct PolyTypeidControl {
+    virtual ~PolyTypeidControl() = default;
+};
+
+void bad_rule_c_typeid_polymorphic_assignment_is_evaluated(
+    u8 secret SAFECPP_SENSITIVE, PolyTypeidControl& poly) {
+    u8 out = 0;
+    // expected-warning@+1 {{expression with side effects will be evaluated despite being used as an operand to 'typeid'}}
+    (void)typeid((out = secret, poly));
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(8);
+}
+
+void bad_rule_c_gnu_complex_real_write_is_sensitive(u8 secret SAFECPP_SENSITIVE) {
+    __complex__ unsigned char out = {};
+    __real__ out = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (__real__ out) use_public(9);
+}
+
+void bad_rule_c_gnu_complex_imag_write_is_sensitive(u8 secret SAFECPP_SENSITIVE) {
+    __complex__ unsigned char out = {};
+    __imag__ out = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (__imag__ out) use_public(10);
+}
+
+void bad_rule_c_gnu_complex_partial_write_keeps_existing_taint(
+    u8 secret SAFECPP_SENSITIVE) {
+    __complex__ unsigned char out = {};
+    __real__ out = secret;
+    __imag__ out = 0;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (__real__ out) use_public(11);
+}
+
 u8 bad_rule_c_gnu_conditional_preserves_tainted_pointer_offset(
     u8 secret SAFECPP_SENSITIVE) {
     u8 values[4]{};

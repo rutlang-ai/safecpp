@@ -1569,7 +1569,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         bool is_placement_new = false,
         bool* activated_out = nullptr,
         const llvm::SmallVectorImpl<std::pair<size_t, UnionState>>* pre_write_states = nullptr,
-        bool* ok_out = nullptr) {
+        bool* ok_out = nullptr,
+        bool skip_last_reset = false) {
         if (activated_out) *activated_out = false;
         if (ok_out) *ok_out = false;
         const UnionAccessChain chain = extract_union_chain(lhs);
@@ -1652,9 +1653,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             }
 
             // Clear stale nested unions when activating a different member or overwriting
-            // the final union member directly; preserve nested unions when merely passing
-            // through an already-active enclosing member.
-            if (!already_active || is_last_step) {
+            // the final union member directly (unless self-assigning an already-active
+            // alternative, where `seed_union_from_init` needs the pre-write nested state);
+            // preserve nested unions when merely passing through an already-active enclosing member.
+            if (!already_active || (is_last_step && !skip_last_reset)) {
                 PathKey member_key = ukey;
                 member_key.fields.push_back(st.field->getCanonicalDecl());
                 if (const auto* frd = st.field->getType().getCanonicalType()->getAsRecordDecl()) {
@@ -2667,11 +2669,20 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 state.invalidate_all_deref_guards();
             }
 
+            bool is_self_assign = false;
+            if (has_lhs_key && !is_aliased_write) {
+                PathKey rhs_key;
+                const Expr* rhs_unwrapped = is_move_assign ? unwrap_ref_cast_expr(rhs) : rhs;
+                if (extract_path_key(rhs_unwrapped, rhs_key) && rhs_key == lhs_key) {
+                    is_self_assign = true;
+                }
+            }
+
             bool activated = false;
             bool write_ok = false;
             if (self.handle_direct_union_write(lhs, state, diagnose, range,
                                                /*is_placement_new=*/false, &activated,
-                                               &pre_union_states, &write_ok)) {
+                                               &pre_union_states, &write_ok, is_self_assign)) {
                 if (!activated) {
                     if (write_ok && is_subobject_union_write && has_lhs_key && !is_aliased_write) {
                         if (const RecordDecl* rd =
@@ -3173,6 +3184,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         CFG::BuildOptions opts;
         opts.AddImplicitDtors = true;
         opts.AddTemporaryDtors = true;
+        opts.AddEHEdges = true;
         std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, fn->getBody(), &context, opts);
         if (!cfg) {
             report(fn->getLocation(),
@@ -3267,6 +3279,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                             apply_condition(edge_state, peeled, false);
                         }
                     }
+                }
+                if (const Stmt* lbl = succ->getLabel();
+                    lbl && (isa<CXXTryStmt>(lbl) || isa<CXXCatchStmt>(lbl))) {
+                    edge_state.invalidate_all_deref_unions();
+                    edge_state.invalidate_all_deref_guards();
                 }
                 const unsigned sid = succ->getBlockID();
                 const bool first = !visited[sid];

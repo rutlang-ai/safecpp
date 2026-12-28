@@ -2736,6 +2736,106 @@ int ok_agg_const_ref_does_not_escape_union() {
     return x.a;
 }
 
+// Codex P2 regression 45: preserve source facts when self-assigning an active alternative
+int ok_self_assign_active_alt_with_nested_union() {
+    OuterSubUnion v{.s = {{.a = 1}}};
+    v.s = v.s;
+    return v.s.u.a;
+}
+
+float bad_self_assign_active_alt_wrong_nested_read() {
+    OuterSubUnion v{.s = {{.a = 1}}};
+    v.s = v.s;
+    return v.s.u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int ok_self_assign_nested_union_directly() {
+    OuterSubUnion v{.s = {{.a = 1}}};
+    v.s.u = v.s.u;
+    return v.s.u.a;
+}
+
+int ok_self_move_assign_active_alt_with_nested_union() {
+    OuterSubUnion v{.s = {{.a = 1}}};
+    v.s = static_cast<SubUnionWrapper&&>(v.s);
+    return v.s.u.a;
+}
+
+void bad_self_assign_inactive_alt_warns() {
+    OuterSubUnion v{.n = 0};
+    v.s = v.s;  // expected-warning {{[type] union type confusion: reading inactive member 's' (active member is 'n')}}
+}
+
+struct CustomAssignSubS {
+    CustomAssignInnerU u;
+    static void* operator new(size_t, void* p) noexcept { return p; }
+    static void operator delete(void*, void*) noexcept {}
+};
+union OuterCustomAssignSub {
+    CustomAssignSubS s;
+    int n;
+};
+
+int bad_self_assign_custom_assign_alt_unknown() {
+    OuterCustomAssignSub v{.s = {{.a = 1}}};
+    v.s = v.s;
+    return v.s.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+// Codex P2 regression 46: analyze catch handlers via exceptional CFG edges
+void may_throw_fn();
+static RawPair g_eh_u;
+
+float bad_catch_inactive_union_read() {
+    try {
+        may_throw_fn();
+    } catch (...) {
+        RawPair u{.a = 1};
+        return u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    }
+    return 0.0f;
+}
+
+Derived* bad_catch_unsafe_downcast(Base* b) {
+    try {
+        may_throw_fn();
+    } catch (...) {
+        return static_cast<Derived*>(b);  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via static_cast without verified type-tag guard}}
+    }
+    return nullptr;
+}
+
+int bad_catch_global_union_invalidated() {
+    g_eh_u.a = 1;
+    try {
+        may_throw_fn();
+    } catch (...) {
+        return g_eh_u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+    }
+    return 0;
+}
+
+Derived* bad_catch_guard_invalidated(Base* b) {
+    if (b->kind == NodeKind::Derived) {
+        try {
+            may_throw_fn();
+        } catch (...) {
+            return static_cast<Derived*>(b);  // expected-warning {{[type] type confusion: unsafe downcast from 'Base*' to 'Derived*' via static_cast without verified type-tag guard}}
+        }
+    }
+    return nullptr;
+}
+
+int ok_catch_unescaped_local_union() {
+    RawPair u{.a = 1};
+    try {
+        may_throw_fn();
+    } catch (...) {
+        return u.a;
+    }
+    return u.a;
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

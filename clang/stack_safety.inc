@@ -992,6 +992,15 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 return RecursiveASTVisitor<Checker>::TraverseLambdaExpr(lam);
             }
 
+            bool value_type_is_safe_read(QualType ty) const {
+                if (ty.isNull() || ty->isPointerType() || ty->isReferenceType()) return false;
+                if (ty->isRecordType() || ty->isArrayType()) {
+                    llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited_ty;
+                    return !record_contains_ptr_or_ref(ctx, ty, visited_ty);
+                }
+                return true;
+            }
+
             bool VisitDeclRefExpr(DeclRefExpr* ref) {
                 if (!ok || !ref) return ok;
                 const auto* var = dyn_cast_or_null<VarDecl>(ref->getDecl());
@@ -1042,8 +1051,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                             const auto dparents = ctx.getParents(*uo);
                             if (dparents.size() == 1) {
                                 if (const auto* dimp = dparents[0].get<ImplicitCastExpr>();
-                                    dimp && (dimp->getCastKind() == CK_LValueToRValue ||
-                                             dimp->getCastKind() == CK_ToVoid)) {
+                                    dimp && (dimp->getCastKind() == CK_ToVoid ||
+                                             (dimp->getCastKind() == CK_LValueToRValue &&
+                                              value_type_is_safe_read(uo->getType())))) {
                                     return true;
                                 }
                                 if (const auto* dec = dparents[0].get<ExplicitCastExpr>();
@@ -1064,10 +1074,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                 return true;
                             }
                             if (const auto* mimp = mparents[0].get<ImplicitCastExpr>();
-                                mimp && (mimp->getCastKind() == CK_LValueToRValue ||
-                                         mimp->getCastKind() == CK_ToVoid) &&
-                                !me->getType().isNull() && !me->getType()->isPointerType() &&
-                                !me->getType()->isReferenceType()) {
+                                mimp && (mimp->getCastKind() == CK_ToVoid ||
+                                         (mimp->getCastKind() == CK_LValueToRValue &&
+                                          value_type_is_safe_read(me->getType())))) {
                                 return true;
                             }
                         }
@@ -4244,10 +4253,12 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         return false;
                     }
                 }
-            } else if (const auto* ile = dyn_cast_or_null<InitListExpr>(ne->getInitializer())) {
-                const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
-                if (sem && sem->getNumInits() <= 1 && !sem->getArrayFiller()) {
-                    return false;
+            } else if (!ne->getAllocatedType()->isConstantArrayType()) {
+                if (const auto* ile = dyn_cast_or_null<InitListExpr>(ne->getInitializer())) {
+                    const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+                    if (sem && sem->getNumInits() <= 1 && !sem->getArrayFiller()) {
+                        return false;
+                    }
                 }
             }
             if (const CXXConstructExpr* ce = ne->getConstructExpr()) {

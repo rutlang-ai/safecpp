@@ -5064,4 +5064,46 @@ inline ArrayNewSingleElem::~ArrayNewSingleElem() {
 ArrayNewSingleElem* ok_array_new_single_elem() {
     return new ArrayNewSingleElem[1];
 }
+
+#if __cplusplus >= 202002L
+struct ArrayNewDeducedElem;
+ArrayNewDeducedElem (*bad_array_new_deduced_multidim_dtor_rec())[2];
+struct ArrayNewDeducedElem {
+    ArrayNewDeducedElem();
+    ~ArrayNewDeducedElem();
+};
+inline ArrayNewDeducedElem::~ArrayNewDeducedElem() {
+    (void)bad_array_new_deduced_multidim_dtor_rec();  // expected-warning {{mutually recursive call to 'bad_array_new_deduced_multidim_dtor_rec' participates in an unbounded cycle with '~ArrayNewDeducedElem'}}
+}
+ArrayNewDeducedElem (*bad_array_new_deduced_multidim_dtor_rec())[2] {
+    return new ArrayNewDeducedElem[][2]{{}};  // expected-warning {{mutually recursive call to '~ArrayNewDeducedElem' participates in an unbounded cycle with 'bad_array_new_deduced_multidim_dtor_rec' (via implicit destructor '~ArrayNewDeducedElem' has no bounded depth guard)}}
+}
 #endif
+#endif
+
+void sneaky_dbl_ptr(const unsigned* const* pp) {
+    *const_cast<unsigned*>(*pp) = 2;
+}
+unsigned bad_dbl_ptr_const_cast(unsigned d) {
+    if (!d) return 0;
+    const unsigned* const p = &d;
+    sneaky_dbl_ptr(&p);
+    return 1 + bad_dbl_ptr_const_cast(d - 1);  // expected-warning {{recursive call to 'bad_dbl_ptr_const_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+struct PtrBearingInner {
+    const unsigned* p;
+};
+struct PtrBearingOuter {
+    PtrBearingInner inner;
+};
+void sneaky_ptr_bearing_member(const PtrBearingOuter* o) {
+    PtrBearingInner c = o->inner;
+    *const_cast<unsigned*>(c.p) = 2;
+}
+unsigned bad_ptr_bearing_member_const_cast(unsigned d) {
+    if (!d) return 0;
+    const PtrBearingOuter o{{&d}};
+    sneaky_ptr_bearing_member(&o);
+    return 1 + bad_ptr_bearing_member_const_cast(d - 1);  // expected-warning {{recursive call to 'bad_ptr_bearing_member_const_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}

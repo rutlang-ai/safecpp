@@ -3197,3 +3197,112 @@ CisDerivedInt2 ok_cis_inherited_compatible() {
     CisInhCompatUnion v{.a = {{1}}};
     return v.b.n;
 }
+
+// Codex P2 regression 51: invalidate pointee union facts on pointer updates
+int bad_ptr_preinc_invalidates_union(RawPair* p) {
+    p->a = 1;
+    ++p;
+    return p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_ptr_postinc_invalidates_union(RawPair* p) {
+    p->a = 1;
+    p++;
+    return p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_ptr_predec_invalidates_union(RawPair* p) {
+    p->a = 1;
+    --p;
+    return p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_ptr_postdec_invalidates_union(RawPair* p) {
+    p->a = 1;
+    p--;
+    return p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_ptr_add_assign_invalidates_union(RawPair* p) {
+    p->a = 1;
+    p += 1;
+    return p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_ptr_sub_assign_invalidates_union(RawPair* p) {
+    p->a = 1;
+    p -= 1;
+    return p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+struct PtrUpdateHolder {
+    RawPair* p;
+};
+
+int bad_member_ptr_inc_invalidates_union(RawPair* q) {
+    PtrUpdateHolder s{q};
+    s.p->a = 1;
+    ++s.p;
+    return s.p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_member_ptr_add_assign_invalidates_union(RawPair* q) {
+    PtrUpdateHolder s{q};
+    s.p->a = 1;
+    s.p += 1;
+    return s.p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_ref_to_ptr_inc_invalidates_union(RawPair* p) {
+    RawPair*& r = p;
+    p->a = 1;
+    ++r;
+    return p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_deref_ptr_inc_invalidates_union(RawPair** pp) {
+    (*pp)->a = 1;
+    ++(*pp);
+    return (*pp)->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+union PtrActiveUnion {
+    RawPair* p;
+    int n;
+};
+
+int bad_union_ptr_member_inc_invalidates_pointee(RawPair* q) {
+    PtrActiveUnion u{.p = q};
+    u.p->a = 1;
+    ++u.p;
+    return u.p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+RawPair* ok_union_ptr_member_inc_preserves_union_member(RawPair* q) {
+    PtrActiveUnion u{.p = q};
+    u.p->a = 1;
+    ++u.p;
+    return u.p;
+}
+
+int ok_ptr_inc_then_write_reads_active(RawPair* p) {
+    p->a = 1;
+    ++p;
+    p->a = 2;
+    return p->a;
+}
+
+int ok_scalar_inc_and_compound_preserve_active() {
+    RawPair u{};
+    u.a = 1;
+    ++u.a;
+    u.a += 2;
+    return u.a;
+}
+
+int ok_unrelated_scalar_inc_preserves_ptr_union(RawPair* p) {
+    p->a = 1;
+    int x = 0;
+    ++x;
+    return p->a + x;
+}

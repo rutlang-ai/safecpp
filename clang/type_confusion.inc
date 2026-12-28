@@ -2569,8 +2569,17 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         void invalidate_scalar_update_preserving_target(const Expr* lhs) {
             PathKey k;
             const bool has_k = extract_path_key(lhs, k);
+            const bool is_ptr_update = lhs && lhs->getType()->isPointerType();
             if (has_k) {
+                if (is_ptr_update && k.fields.empty() && k.root) {
+                    state.invalidate_var_aliases(k.root);
+                }
                 state.invalidate_guards_prefix(k);
+            }
+            if (is_ptr_update) {
+                state.invalidate_all_deref_unions();
+                state.invalidate_all_deref_guards();
+                return;
             }
             if (!has_k || state.is_aliased_key(k)) {
                 llvm::SmallVector<std::pair<PathKey, UnionState>, 4> preserved;

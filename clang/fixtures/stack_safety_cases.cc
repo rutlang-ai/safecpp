@@ -5631,6 +5631,56 @@ extern decltype(&LinuxMsAbiIndirectMember::sink) linux_ms_abi_indirect_member_pt
 extern decltype(&LinuxMsAbiIndirectMember::sink_three)
     linux_ms_abi_indirect_member_three_ptr;
 extern char* stack_safety_escaped_linux_ms_abi;
+struct LinuxMsAbiMemberPointerOwner {};
+struct LinuxMsAbiDataMemberPointerOwner { int value; };
+using LinuxMsAbiMemberPointer = void (LinuxMsAbiMemberPointerOwner::*)();
+using LinuxMsAbiDataMemberPointer = int LinuxMsAbiDataMemberPointerOwner::*;
+extern LinuxMsAbiMemberPointer linux_ms_abi_member_pointer;
+extern LinuxMsAbiDataMemberPointer linux_ms_abi_data_member_pointer;
+extern void linux_ms_abi_take_member_pointer(LinuxMsAbiMemberPointer)
+    __attribute__((ms_abi));
+extern void linux_ms_abi_take_data_member_pointer(LinuxMsAbiDataMemberPointer)
+    __attribute__((ms_abi));
+extern LinuxMsAbiMemberPointer linux_ms_abi_make_member_pointer(int, int, int, int)
+    __attribute__((ms_abi));
+extern LinuxMsAbiMemberPointer linux_ms_abi_make_member_pointer_three(int, int, int)
+    __attribute__((ms_abi));
+extern LinuxMsAbiDataMemberPointer linux_ms_abi_make_data_member_pointer(int, int, int, int)
+    __attribute__((ms_abi));
+void bad_linux_ms_abi_member_pointer_copy() {  // expected-warning {{stack frame size of 'bad_linux_ms_abi_member_pointer_copy' (16400 bytes) exceeds limit (16384 bytes)}}
+    char b[16352];
+    stack_safety_escaped_linux_ms_abi = b;
+    linux_ms_abi_take_member_pointer(linux_ms_abi_member_pointer);
+}
+void ok_linux_ms_abi_member_pointer_copy_control() {
+    char b[16336];
+    stack_safety_escaped_linux_ms_abi = b;
+    linux_ms_abi_take_member_pointer(linux_ms_abi_member_pointer);
+}
+void bad_linux_ms_abi_member_pointer_return_sret() {  // expected-warning {{stack frame size of 'bad_linux_ms_abi_member_pointer_return_sret' (16392 bytes) exceeds limit (16384 bytes)}}
+    char b[16336];
+    stack_safety_escaped_linux_ms_abi = b;
+    LinuxMsAbiMemberPointer value = linux_ms_abi_make_member_pointer(1, 2, 3, 4);
+    (void)value;
+}
+void ok_linux_ms_abi_member_pointer_return_three_args_control() {
+    char b[16336];
+    stack_safety_escaped_linux_ms_abi = b;
+    LinuxMsAbiMemberPointer value = linux_ms_abi_make_member_pointer_three(1, 2, 3);
+    (void)value;
+}
+void ok_linux_ms_abi_data_member_pointer_argument_control() {
+    char b[16352];
+    stack_safety_escaped_linux_ms_abi = b;
+    linux_ms_abi_take_data_member_pointer(linux_ms_abi_data_member_pointer);
+}
+void ok_linux_ms_abi_data_member_pointer_return_boundary_control() {
+    char b[16336];
+    stack_safety_escaped_linux_ms_abi = b;
+    LinuxMsAbiDataMemberPointer value =
+        linux_ms_abi_make_data_member_pointer(1, 2, 3, 4);
+    (void)value;
+}
 void bad_linux_ms_abi_indirect_member_outgoing_stack() {  // expected-warning {{stack frame size of 'bad_linux_ms_abi_indirect_member_outgoing_stack' (16392 bytes) exceeds limit (16384 bytes)}}
     char b[16352];
     stack_safety_escaped_linux_ms_abi = b;

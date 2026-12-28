@@ -5444,6 +5444,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             bool indirect_record = false;
             bool indirect_vector = false;
             bool indirect_scalar = false;
+            bool indirect_member_pointer = false;
             if (has_size) {
                 const RecordDecl* rd = arg_ty->getAsRecordDecl();
                 indirect_record = rd &&
@@ -5458,7 +5459,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 indirect_scalar =
                     arg_ty->isArithmeticType() && bytes > 8 &&
                     !arg_ty->isVectorType();
-                if (indirect_record || indirect_vector || indirect_scalar) {
+                // On Win64, member pointers wider than one slot are passed
+                // through a caller-owned temporary just like wide scalars.
+                indirect_member_pointer = arg_ty->isMemberPointerType() && bytes > 8;
+                if (indirect_record || indirect_vector || indirect_scalar ||
+                    indirect_member_pointer) {
                     // Microsoft x64 passes large records, vectors, and arithmetic
                     // values through a caller-owned temporary and puts only its
                     // pointer in the ABI slot. The temporary remains necessary
@@ -5468,7 +5473,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             if (hidden_slots + slot_index >= 4) {
                 const bool indirect =
-                    indirect_record || indirect_vector || indirect_scalar || !has_size;
+                    indirect_record || indirect_vector || indirect_scalar ||
+                    indirect_member_pointer || !has_size;
                 const uint64_t slot_bytes =
                     indirect ? 8 : std::max<uint64_t>(8, align_up_saturating(bytes, 8));
                 call_bytes = saturating_add_u64(call_bytes, slot_bytes);
@@ -5515,6 +5521,14 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     ((return_bytes != 1 && return_bytes != 2 && return_bytes != 4 &&
                       return_bytes != 8) ||
                      (rd && !rd->canPassInRegisters()) || ms_nontrivial_return)) {
+                    ++hidden_slots;
+                }
+            } else if (!return_ty.isNull() && return_ty->isMemberPointerType()) {
+                // Only wide member pointers use a hidden result slot. Clang
+                // returns data-member pointers and single-inheritance member
+                // function pointers directly on the supported Win64 targets.
+                uint64_t return_bytes = 0;
+                if (!size_and_align_for_type(return_ty, return_bytes) || return_bytes > 8) {
                     ++hidden_slots;
                 }
             } else if (!return_ty.isNull() && return_ty->isAnyComplexType()) {

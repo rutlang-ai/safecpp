@@ -3187,6 +3187,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             const bool is_trivial_copy_or_move = cd->isCopyOrMoveConstructor() && cd->isTrivial();
             const bool is_trivial_ctor = is_trivial_default || is_trivial_copy_or_move;
             llvm::SmallVector<const Expr*, 4> to_escape;
+            llvm::SmallVector<const Expr*, 4> non_recv_escapes;
             bool any_non_const_escape = false;
             // Pass 1: validate all reference arguments against pre-call state.
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
@@ -3598,6 +3599,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 (callee->getName() == "bit_cast" || callee->getName() == "move" ||
                  callee->getName() == "forward");
             llvm::SmallVector<const Expr*, 4> to_escape;
+            llvm::SmallVector<const Expr*, 4> non_recv_escapes;
             bool any_non_const_escape = false;
             // Pass 1: validate all arguments against pre-call state before any invalidation.
             for (unsigned i = 0; i < call->getNumArgs(); ++i) {
@@ -3632,6 +3634,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     }
                     if (!is_pure_std_cast && (!is_const || type_exposes_mutable_union(ptype))) {
                         to_escape.push_back(arg);
+                        non_recv_escapes.push_back(arg);
                         any_non_const_escape = true;
                     } else if (!is_pure_std_cast && is_const) {
                         record_const_alias(arg);
@@ -3640,6 +3643,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     if (!is_const_ptr_param(ptype) ||
                         type_exposes_mutable_union(ptype->getPointeeType())) {
                         to_escape.push_back(arg);
+                        non_recv_escapes.push_back(arg);
                         any_non_const_escape = true;
                     } else {
                         record_const_alias(arg);
@@ -3648,11 +3652,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                            (!arg->getType()->getPointeeType().isConstQualified() ||
                             type_exposes_mutable_union(arg->getType()->getPointeeType()))) {
                     to_escape.push_back(arg);
+                    non_recv_escapes.push_back(arg);
                     any_non_const_escape = true;
                 } else if (!callee && !proto && arg->isLValue() &&
                            (!arg->getType().isConstQualified() ||
                             type_exposes_mutable_union(arg->getType()))) {
                     to_escape.push_back(arg);
+                    non_recv_escapes.push_back(arg);
                     any_non_const_escape = true;
                 }
             }
@@ -3684,7 +3690,28 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 state.invalidate_all_deref_guards();
             }
             for (const auto& entry : preserved_nontriv_assign) {
-                state.set_union(entry.first, entry.second);
+                bool invalidated_by_arg = false;
+                for (const Expr* arg : non_recv_escapes) {
+                    const Expr* unwrapped = unwrap_std_move_forward(arg);
+                    if (const auto* uo = dyn_cast_or_null<UnaryOperator>(unwrapped);
+                        uo && uo->getOpcode() == UO_AddrOf) {
+                        unwrapped = unwrap_std_move_forward(uo->getSubExpr());
+                    } else if (const auto* bcall = dyn_cast_or_null<CallExpr>(unwrapped);
+                               bcall &&
+                               bcall->getBuiltinCallee() == Builtin::BI__builtin_addressof &&
+                               bcall->getNumArgs() == 1) {
+                        unwrapped = unwrap_std_move_forward(bcall->getArg(0));
+                    }
+                    PathKey ak;
+                    if (!extract_path_key(unwrapped, ak) || ak.has_deref() || ak.root == nullptr ||
+                        ak.root->getType()->isReferenceType() || ak.root == entry.first.root) {
+                        invalidated_by_arg = true;
+                        break;
+                    }
+                }
+                if (!invalidated_by_arg) {
+                    state.set_union(entry.first, entry.second);
+                }
             }
             return true;
         }

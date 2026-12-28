@@ -4177,6 +4177,44 @@ int ok_triv_assign_activates_inactive() {
     return u.s.x;
 }
 
+union EvilAssignU;
+struct EvilAssignLeaf {
+    int x;
+    EvilAssignLeaf& operator=(EvilAssignU& outer);
+    EvilAssignLeaf& operator=(EvilAssignU* outer);
+};
+union EvilAssignU {
+    EvilAssignLeaf s;
+    int n;
+};
+EvilAssignLeaf& EvilAssignLeaf::operator=(EvilAssignU& outer) {
+    outer.n = 1;
+    return *this;
+}
+EvilAssignLeaf& EvilAssignLeaf::operator=(EvilAssignU* outer) {
+    outer->n = 1;
+    return *this;
+}
+
+int bad_nontriv_assign_switches_outer_via_arg() {
+    EvilAssignU u{.s = {0}};
+    u.s = u;
+    return u.s.x;  // expected-warning {{[type] unproven active union member 's' on read}}
+}
+
+int bad_nontriv_assign_switches_outer_via_ptr_arg() {
+    EvilAssignU u{.s = {0}};
+    u.s = &u;
+    return u.s.x;  // expected-warning {{[type] unproven active union member 's' on read}}
+}
+
+int bad_nontriv_assign_switches_outer_via_ref_arg() {
+    EvilAssignU u{.s = {0}};
+    EvilAssignU& r = u;
+    u.s = r;       // expected-warning {{[type] unproven active union member 's' on read}}
+    return u.s.x;  // expected-warning {{[type] unproven active union member 's' on read}}
+}
+
 // Codex P2 regression 70: snapshot enclosing union facts before pointer-assignment invalidation
 struct PtrFieldNonTrivS {
     int* p;

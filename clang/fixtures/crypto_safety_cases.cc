@@ -6160,4 +6160,79 @@ void good_rule_d_annotated_free_fn_full() {
     free_wipe_decl_only_2arg(k7, sizeof(k7));
 }
 
+// Sol r52 follow-up: len_param escapes/mutations, pointer target_param mutation, MI base casts.
+void shrink_len_ref(size_t& n) noexcept { n = 1; }
+
+SAFECPP_SECURE_ZERO void free_wipe_mut_ref_len(u8* p, size_t n) noexcept {
+    shrink_len_ref(n);
+    safecpp::secure_zero(p, n);
+}
+
+SAFECPP_SECURE_ZERO void free_wipe_ptr_assign_len(u8* p, size_t n) noexcept {
+    size_t* pn = nullptr;
+    pn = &n;
+    *pn = 1;
+    safecpp::secure_zero(p, n);
+}
+
+SAFECPP_SECURE_ZERO void free_wipe_lambda_len(u8* p, size_t n) noexcept {
+    auto f = [&]() { n = 1; };
+    f();
+    safecpp::secure_zero(p, n);
+}
+
+SAFECPP_SECURE_ZERO void free_wipe_reassign_param(u8* p, size_t n) noexcept {
+    u8 other[32]{};
+    p = other;
+    safecpp::secure_zero(p, n);
+}
+
+SAFECPP_SECURE_ZERO void free_wipe_inc_param(u8* p, size_t n) noexcept {
+    ++p;
+    safecpp::secure_zero(p, n);
+}
+
+struct MiFirst {
+    u8 pad[8]{};
+};
+
+struct MiBase {
+    u8 base[8]{};
+};
+
+struct SAFECPP_SENSITIVE MiDerived : MiFirst, MiBase {
+    u8 tail[16]{};
+};
+
+SAFECPP_SECURE_ZERO void free_wipe_mi_base_cast(MiDerived& d) noexcept {
+    safecpp::secure_zero(&static_cast<MiBase&>(d), sizeof(MiDerived));
+}
+
+void bad_rule_d_sol_r52_free_wipe_soundness() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[32]{1, 2};
+    free_wipe_mut_ref_len(k1, sizeof(k1));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[32]{1, 2};
+    free_wipe_ptr_assign_len(k2, sizeof(k2));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    SAFECPP_SENSITIVE u8 k3[32]{1, 2};
+    free_wipe_lambda_len(k3, sizeof(k3));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    SAFECPP_SENSITIVE u8 k4[32]{1, 2};
+    free_wipe_reassign_param(k4, sizeof(k4));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k5')}}
+    SAFECPP_SENSITIVE u8 k5[32]{1, 2};
+    free_wipe_inc_param(k5, sizeof(k5));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k6')}}
+    MiDerived k6{};
+    k6.tail[0] = 42;
+    free_wipe_mi_base_cast(k6);
+}
+
 }  // namespace crypto_cases

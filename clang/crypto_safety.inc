@@ -639,7 +639,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                                              QualType target_type,
                                              llvm::SmallPtrSetImpl<const FunctionDecl*>& seen,
                                              unsigned depth) const {
-        if (!fn_def || !fn_def->getBody() || target_bytes < 0 || depth > 3) return false;
+        if (!fn_def || !fn_def->getBody() || fn_def->isVariadic() || target_bytes < 0 || depth > 3)
+            return false;
         const unsigned nparams = fn_def->getNumParams();
         if (nparams != 1 && nparams != 2) return false;
         const ParmVarDecl* target_param = fn_def->getParamDecl(0);
@@ -648,7 +649,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (p0_ty->isReferenceType()) {
             if (p0_ty.getNonReferenceType().isConstQualified()) return false;
         } else if (p0_ty->isPointerType() && !p0_ty->isFunctionPointerType()) {
-            if (p0_ty->getPointeeType().isConstQualified()) return false;
+            if (p0_ty.isVolatileQualified() || p0_ty->getPointeeType().isConstQualified())
+                return false;
         } else {
             return false;
         }
@@ -674,6 +676,178 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
         }
 
+        auto expr_may_reference_var = [&](const Expr* root, const VarDecl* target) -> bool {
+            if (!root || !target) return false;
+            struct RefFinder : RecursiveASTVisitor<RefFinder> {
+                const VarDecl* target;
+                bool found = false;
+                explicit RefFinder(const VarDecl* t) : target(t) {}
+                bool VisitDeclRefExpr(DeclRefExpr* ref) {
+                    if (ref->getDecl() == target) {
+                        found = true;
+                        return false;
+                    }
+                    return true;
+                }
+            } finder(target);
+            finder.TraverseStmt(const_cast<Expr*>(root));
+            return finder.found;
+        };
+
+        auto is_len_param_immutable = [&](const Stmt* body, const VarDecl* target) -> bool {
+            if (!body || !target) return false;
+            struct LenImmutChecker : RecursiveASTVisitor<LenImmutChecker> {
+                const VarDecl* target;
+                const decltype(expr_may_reference_var)& may_ref;
+                bool ok = true;
+                LenImmutChecker(const VarDecl* t, const decltype(expr_may_reference_var)& mr)
+                    : target(t), may_ref(mr) {}
+                bool VisitAsmStmt(AsmStmt*) {
+                    ok = false;
+                    return false;
+                }
+                bool VisitLambdaExpr(LambdaExpr* lam) {
+                    for (const auto& cap : lam->captures()) {
+                        if (cap.capturesVariable() && cap.getCapturedVar() == target &&
+                            cap.getCaptureKind() == LCK_ByRef) {
+                            ok = false;
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                bool VisitBinaryOperator(BinaryOperator* bo) {
+                    if (bo->isAssignmentOp() && may_ref(bo->getLHS(), target)) {
+                        ok = false;
+                        return false;
+                    }
+                    return true;
+                }
+                bool VisitUnaryOperator(UnaryOperator* uo) {
+                    if ((uo->isIncrementDecrementOp() || uo->getOpcode() == UO_AddrOf) &&
+                        may_ref(uo->getSubExpr(), target)) {
+                        ok = false;
+                        return false;
+                    }
+                    return true;
+                }
+                bool VisitCastExpr(CastExpr* ce) {
+                    if (ce->getType()->isReferenceType() &&
+                        !ce->getType().getNonReferenceType().isConstQualified() &&
+                        may_ref(ce->getSubExpr(), target)) {
+                        ok = false;
+                        return false;
+                    }
+                    return true;
+                }
+                bool VisitVarDecl(VarDecl* vd) {
+                    if (vd->hasInit() && vd->getType()->isReferenceType() &&
+                        !vd->getType().getNonReferenceType().isConstQualified() &&
+                        may_ref(vd->getInit(), target)) {
+                        ok = false;
+                        return false;
+                    }
+                    return true;
+                }
+                bool check_arg(const QualType pt, const Expr* arg) {
+                    if (!arg || !may_ref(arg, target)) return true;
+                    if (pt->isPointerType() ||
+                        (pt->isReferenceType() && !pt.getNonReferenceType().isConstQualified())) {
+                        ok = false;
+                        return false;
+                    }
+                    return true;
+                }
+                bool VisitCallExpr(CallExpr* call) {
+                    const FunctionDecl* callee = call->getDirectCallee();
+                    const unsigned arg_offset =
+                        isa<CXXOperatorCallExpr>(call) && isa_and_nonnull<CXXMethodDecl>(callee) &&
+                                !cast<CXXMethodDecl>(callee)->isStatic()
+                            ? 1
+                            : 0;
+                    for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                        const Expr* arg = call->getArg(i);
+                        if (!arg || !may_ref(arg, target)) continue;
+                        if (!callee || callee->isVariadic() || i < arg_offset) {
+                            ok = false;
+                            return false;
+                        }
+                        const unsigned p_idx = i - arg_offset;
+                        if (p_idx >= callee->getNumParams()) {
+                            ok = false;
+                            return false;
+                        }
+                        if (!check_arg(callee->getParamDecl(p_idx)->getType(), arg)) return false;
+                    }
+                    return true;
+                }
+                bool VisitCXXConstructExpr(CXXConstructExpr* ctor) {
+                    const auto* cd = ctor->getConstructor();
+                    for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                        const Expr* arg = ctor->getArg(i);
+                        if (!arg || !may_ref(arg, target)) continue;
+                        if (!cd || cd->isVariadic() || i >= cd->getNumParams()) {
+                            ok = false;
+                            return false;
+                        }
+                        if (!check_arg(cd->getParamDecl(i)->getType(), arg)) return false;
+                    }
+                    return true;
+                }
+                bool check_record_inits(const QualType rec_ty, llvm::ArrayRef<Expr*> inits) {
+                    const auto* rec = rec_ty.isNull() ? nullptr : rec_ty->getAsCXXRecordDecl();
+                    const auto* def = rec ? rec->getDefinition() : nullptr;
+                    if (!def) {
+                        for (const Expr* init : inits) {
+                            if (may_ref(init, target)) {
+                                ok = false;
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+                    unsigned idx = 0;
+                    for (const auto& base : def->bases()) {
+                        if (idx >= inits.size()) break;
+                        const Expr* init = inits[idx++];
+                        if (may_ref(init, target) &&
+                            base.getType()->isRecordType()) {
+                            const auto* brec = base.getType()->getAsCXXRecordDecl();
+                            if (const auto* bdef = brec ? brec->getDefinition() : nullptr) {
+                                for (const auto* bf : bdef->fields()) {
+                                    if (bf->getType()->isReferenceType() &&
+                                        !bf->getType().getNonReferenceType().isConstQualified()) {
+                                        ok = false;
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (const auto* field : def->fields()) {
+                        if (field->isUnnamedBitField()) continue;
+                        if (idx >= inits.size()) break;
+                        const Expr* init = inits[idx++];
+                        if (!check_arg(field->getType(), init)) return false;
+                    }
+                    return true;
+                }
+                bool VisitInitListExpr(InitListExpr* list) {
+                    if (!list->isSemanticForm() || !list->getType()->isRecordType()) return true;
+                    return check_record_inits(list->getType(), list->inits());
+                }
+                bool VisitCXXParenListInitExpr(CXXParenListInitExpr* list) {
+                    if (!list->getType()->isRecordType()) return true;
+                    return check_record_inits(list->getType(), list->getInitExprs());
+                }
+            } checker(target, expr_may_reference_var);
+            checker.TraverseStmt(const_cast<Stmt*>(body));
+            return checker.ok;
+        };
+
+        const bool len_param_immutable =
+            len_param != nullptr && is_len_param_immutable(fn_def->getBody(), len_param);
+
         CFG::BuildOptions opts;
         opts.AddImplicitDtors = true;
         opts.AddTemporaryDtors = true;
@@ -689,6 +863,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
             void invalidate_all() {
                 wiped = false;
+                len_valid = false;
                 alias_ptrs.clear();
             }
 
@@ -714,21 +889,41 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
         };
 
-        auto is_alias_or_param = [&](const Expr* expr, const ParamWipeState& st) -> bool {
-            const Expr* cur = unwrap_value_wrappers(expr);
-            while (cur) {
-                cur = unwrap_value_wrappers(cur);
-                if (!cur) return false;
-                if (const auto* cast = dyn_cast<ExplicitCastExpr>(cur)) {
-                    cur = cast->getSubExpr();
-                    continue;
+        auto peel_non_shifting_casts = [&](const Expr* expr) -> const Expr* {
+            while (expr) {
+                if (const auto* parens = dyn_cast<ParenExpr>(expr)) {
+                    expr = parens->getSubExpr();
+                } else if (const auto* ce = dyn_cast<CastExpr>(expr)) {
+                    const auto ck = ce->getCastKind();
+                    if (ck == CK_NoOp || ck == CK_BitCast || ck == CK_LValueBitCast ||
+                        ck == CK_LValueToRValue || ck == CK_ArrayToPointerDecay ||
+                        ck == CK_FunctionToPointerDecay) {
+                        expr = ce->getSubExpr();
+                    } else {
+                        break;
+                    }
+                } else if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(expr)) {
+                    expr = bte->getSubExpr();
+                } else if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(expr)) {
+                    expr = mte->getSubExpr();
+                } else {
+                    break;
                 }
+            }
+            return expr;
+        };
+
+        auto is_alias_or_param = [&](const Expr* expr, const ParamWipeState& st) -> bool {
+            const Expr* cur = peel_non_shifting_casts(expr);
+            while (cur) {
+                cur = peel_non_shifting_casts(cur);
+                if (!cur) return false;
                 if (const Expr* addr = safecpp_addr_of_operand(cur)) {
                     cur = addr;
                     continue;
                 }
                 if (const auto* sub = dyn_cast<ArraySubscriptExpr>(cur)) {
-                    const Expr* base = unwrap_value_wrappers(sub->getBase());
+                    const Expr* base = peel_non_shifting_casts(sub->getBase());
                     if (base && base->getType()->isArrayType() &&
                         is_const_zero_offset(sub->getIdx(), context)) {
                         cur = base;
@@ -738,15 +933,33 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 }
                 if (const auto* ref = dyn_cast<DeclRefExpr>(cur)) {
                     const auto* var = dyn_cast<VarDecl>(ref->getDecl());
-                    return var && (var == target_param || st.alias_ptrs.count(var) != 0);
+                    if (!var) return false;
+                    if (var == target_param && p0_ty->isReferenceType()) return true;
+                    return st.alias_ptrs.count(var) != 0;
                 }
                 return false;
             }
             return false;
         };
 
-        auto erase_alias_or_len = [&](const Expr* expr, ParamWipeState& st) {
-            if (const auto* ref = dyn_cast_or_null<DeclRefExpr>(unwrap_value_wrappers(expr))) {
+        auto erase_alias_or_len = [&](const Expr* expr, ParamWipeState& st, auto&& self) -> void {
+            if (!expr) return;
+            const Expr* cur = expr->IgnoreParenImpCasts();
+            if (const auto* cast = dyn_cast<ExplicitCastExpr>(cur)) {
+                self(cast->getSubExpr(), st, self);
+                return;
+            }
+            if (const auto* cond = dyn_cast<AbstractConditionalOperator>(cur)) {
+                self(cond->getTrueExpr(), st, self);
+                self(cond->getFalseExpr(), st, self);
+                return;
+            }
+            if (const auto* bin = dyn_cast<BinaryOperator>(cur);
+                bin && bin->getOpcode() == BO_Comma) {
+                self(bin->getRHS(), st, self);
+                return;
+            }
+            if (const auto* ref = dyn_cast<DeclRefExpr>(cur)) {
                 if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
                     st.alias_ptrs.erase(var);
                     if (len_param && var == len_param) st.len_valid = false;
@@ -758,7 +971,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             const auto* ref = dyn_cast_or_null<DeclRefExpr>(unwrap_value_wrappers(expr));
             if (!ref) return false;
             const auto* var = dyn_cast<VarDecl>(ref->getDecl());
-            if (!var || var == target_param || !var->hasLocalStorage() ||
+            if (!var || var == target_param || var == len_param || !var->hasLocalStorage() ||
                 var->getType()->isReferenceType() || var->getType()->isPointerType() ||
                 var->getType()->isRecordType() || var->getType()->isArrayType())
                 return false;
@@ -853,14 +1066,18 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     }
                     if (const Expr* addr =
                             safecpp_addr_of_operand(unwrap_value_wrappers(var->getInit())))
-                        erase_alias_or_len(addr, st);
+                        erase_alias_or_len(addr, st, erase_alias_or_len);
                     if (ty->isReferenceType() && !ty.getNonReferenceType().isConstQualified())
-                        erase_alias_or_len(var->getInit(), st);
+                        erase_alias_or_len(var->getInit(), st, erase_alias_or_len);
+                    if (len_param && expr_may_reference_var(var->getInit(), len_param) &&
+                        (ty->isPointerType() ||
+                         (ty->isReferenceType() && !ty.getNonReferenceType().isConstQualified())))
+                        st.len_valid = false;
                 }
                 return;
             }
             if (const auto* bin = dyn_cast<BinaryOperator>(stmt); bin && bin->isAssignmentOp()) {
-                erase_alias_or_len(bin->getLHS(), st);
+                erase_alias_or_len(bin->getLHS(), st, erase_alias_or_len);
                 if (is_safe_local_scalar(bin->getLHS())) return;
                 bool preserve_aliases = false;
                 if (bin->getOpcode() == BO_Assign) {
@@ -893,10 +1110,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             if (const auto* uo = dyn_cast<UnaryOperator>(stmt)) {
                 if (uo->isIncrementDecrementOp()) {
-                    erase_alias_or_len(uo->getSubExpr(), st);
+                    erase_alias_or_len(uo->getSubExpr(), st, erase_alias_or_len);
                     if (!is_safe_local_scalar(uo->getSubExpr())) st.invalidate_all();
                 } else if (uo->getOpcode() == UO_AddrOf) {
-                    erase_alias_or_len(uo->getSubExpr(), st);
+                    erase_alias_or_len(uo->getSubExpr(), st, erase_alias_or_len);
                 }
                 return;
             }
@@ -907,12 +1124,6 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     st.wiped = true;
                     return;
                 }
-                for (const Expr* arg : call->arguments()) {
-                    if (arg && len_param && is_var_ref(arg, len_param)) continue;
-                    if (const Expr* addr = safecpp_addr_of_operand(unwrap_value_wrappers(arg))) {
-                        if (len_param && is_var_ref(addr, len_param)) st.len_valid = false;
-                    }
-                }
                 st.invalidate_all();
                 return;
             }
@@ -922,7 +1133,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         };
 
         ParamWipeState entry_state;
-        entry_state.len_valid = (len_param != nullptr);
+        entry_state.len_valid = len_param_immutable;
+        if (p0_ty->isPointerType()) entry_state.alias_ptrs.insert(target_param);
         std::map<const CFGBlock*, ParamWipeState> incoming;
         incoming.emplace(&graph->getEntry(), entry_state);
         std::deque<const CFGBlock*> work{&graph->getEntry()};
@@ -1028,7 +1240,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                    call->getArg(1)->getType()->isIntegralOrEnumerationType() &&
                    is_proven_const_at_least(call->getArg(1), target_bytes);
         }
-        if (!has_annot(callee, "safecpp.secure_zero")) return false;
+        if (!has_annot(callee, "safecpp.secure_zero") || callee->isVariadic()) return false;
         const FunctionDecl* def = nullptr;
         if (callee->hasBody(def) && def) {
             if (callee->getNumParams() == 2) {

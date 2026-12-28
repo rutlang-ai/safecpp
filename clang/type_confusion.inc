@@ -5578,6 +5578,19 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             return true;
         }
 
+        bool VisitCXXDeleteExpr(CXXDeleteExpr* de) {
+            if (!de) return true;
+            const FunctionDecl* op_delete = de->getOperatorDelete();
+            if (op_delete && !op_delete->isImplicit()) {
+                // A user-defined deallocation function is an arbitrary call and may
+                // mutate externally reachable union facts, regardless of whether the
+                // object's destructor is trivial. Keep direct, unescaped locals intact.
+                state.invalidate_all_deref_unions();
+                state.invalidate_all_deref_guards();
+            }
+            return true;
+        }
+
         bool VisitCXXMemberCallExpr(CXXMemberCallExpr* mc) {
             if (!mc) return true;
             const CXXMethodDecl* md = mc->getMethodDecl();

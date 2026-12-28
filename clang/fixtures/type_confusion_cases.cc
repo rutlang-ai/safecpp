@@ -7207,6 +7207,24 @@ int ok_global_new_preserves_unescaped_local_union() {
     return local.a;
 }
 
+static RawPair g_delete_effect_union;
+struct DeleteMutatesGlobalUnion {
+    static void operator delete(void*) noexcept { g_delete_effect_union.b = 2.0f; }
+};
+
+int bad_class_delete_invalidates_global_union(DeleteMutatesGlobalUnion* p) {
+    g_delete_effect_union.a = 1;
+    delete p;
+    return g_delete_effect_union.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_class_delete_preserves_unescaped_local_union(DeleteMutatesGlobalUnion* p) {
+    RawPair local{};
+    local.a = 1;
+    delete p;
+    return local.a;
+}
+
 const float& bad_reference_return_inactive_union_member() {
     g_ref_return_union.a = 1;
     return g_ref_return_union.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}

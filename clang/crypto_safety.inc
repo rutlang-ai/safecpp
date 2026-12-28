@@ -1127,7 +1127,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 st.invalidate_all();
                 return;
             }
-            if (isa<CXXConstructExpr, CXXNewExpr>(stmt)) {
+            if (isa<CXXConstructExpr, CXXNewExpr, AtomicExpr>(stmt)) {
                 st.invalidate_all();
             }
         };
@@ -1623,6 +1623,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             for (const Stmt* child : s->children())
                 if (child) self(child, st, depth + 1, self);
+            if (isa<AtomicExpr>(s)) {
+                st.invalidate_all();
+                return;
+            }
             if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
                 const auto* cd = ctor->getConstructor();
                 if (!cd) {
@@ -3612,6 +3616,35 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 if (target_is_tainted(t, state)) return true;
         }
 
+        if (const auto* ae = dyn_cast<AtomicExpr>(expr)) {
+            const StringRef op = ae->getOpAsString();
+            const bool is_void_op = op == "__atomic_store" || op == "__scoped_atomic_store" ||
+                                    op.ends_with("_store_n") || op == "__c11_atomic_store" ||
+                                    op == "__opencl_atomic_store" || op == "__hip_atomic_store" ||
+                                    op == "__c11_atomic_init" || op == "__opencl_atomic_init" ||
+                                    op == "__atomic_load" || op == "__scoped_atomic_load" ||
+                                    op == "__atomic_exchange" ||
+                                    op == "__scoped_atomic_exchange" || op == "__atomic_clear";
+            if (is_void_op) return false;
+            std::set<WriteTarget> ptr_targets;
+            collect_pointer_expr_targets(ae->getPtr(), state, ptr_targets, depth + 1);
+            for (const WriteTarget& t : ptr_targets)
+                if (target_is_tainted(t, state)) return true;
+            if (ptr_targets.empty() && expr_is_sensitive(ae->getPtr(), state, depth + 1))
+                return true;
+            if (ae->isCmpXChg() && ae->hasVal1Operand()) {
+                std::set<WriteTarget> exp_targets;
+                collect_pointer_expr_targets(ae->getVal1(), state, exp_targets, depth + 1);
+                for (const WriteTarget& t : exp_targets)
+                    if (target_is_tainted(t, state)) return true;
+                if (exp_targets.empty() && expr_is_sensitive(ae->getVal1(), state, depth + 1))
+                    return true;
+            }
+            if (op.ends_with("_fetch") && ae->hasVal1Operand() &&
+                expr_is_sensitive(ae->getVal1(), state, depth + 1))
+                return true;
+            return false;
+        }
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
             if (has_annot(ref->getDecl(), "safecpp.sensitive")) return true;
             if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl())) {
@@ -3822,6 +3855,26 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (const auto* mem = dyn_cast<MemberExpr>(inner); mem && mem->isArrow()) {
                 return expr_has_tainted_pointer_offset(mem->getBase(), state, depth + 1);
             }
+            return false;
+        }
+        if (const auto* ae = dyn_cast<AtomicExpr>(expr)) {
+            if (!ae->getType()->isPointerType() && !ae->getType()->isMemberPointerType())
+                return false;
+            const StringRef op = ae->getOpAsString();
+            const bool returns_ptr =
+                op.ends_with("_load_n") || op == "__c11_atomic_load" ||
+                op == "__opencl_atomic_load" || op == "__hip_atomic_load" ||
+                op.ends_with("_exchange_n") || op == "__c11_atomic_exchange" ||
+                op == "__opencl_atomic_exchange" || op == "__hip_atomic_exchange" ||
+                op.contains("_fetch_") || op.ends_with("_fetch");
+            if (!returns_ptr) return false;
+            std::set<WriteTarget> ptr_targets;
+            collect_pointer_expr_targets(ae->getPtr(), state, ptr_targets, depth + 1);
+            for (const WriteTarget& t : ptr_targets)
+                if (target_has_tainted_offset(t, state)) return true;
+            if (op.ends_with("_fetch") && ae->hasVal1Operand() &&
+                expr_is_sensitive(ae->getVal1(), state, depth + 1))
+                return true;
             return false;
         }
         if (const auto* cond = dyn_cast<AbstractConditionalOperator>(expr)) {
@@ -4365,6 +4418,36 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                        "secret-dependent pointer offset dereference "
                        "(cache-timing side-channel)");
             }
+        } else if (const auto* ae = dyn_cast<AtomicExpr>(stmt)) {
+            auto check_atomic_ptr = [&](const Expr* ptr) {
+                if (!ptr) return;
+                // Avoid duplicate diagnostics when child traversal already flags `&p[i]` / `&*p`
+                // / `&p->field`.
+                if (const Expr* addr_sub = safecpp_addr_of_operand(ptr)) {
+                    const Expr* inner = addr_sub->IgnoreParenImpCasts();
+                    if (isa<ArraySubscriptExpr>(inner)) return;
+                    if (const auto* u = dyn_cast<UnaryOperator>(inner);
+                        u && u->getOpcode() == UO_Deref)
+                        return;
+                    if (const auto* m = dyn_cast<MemberExpr>(inner); m && m->isArrow()) return;
+                }
+                if (expr_has_tainted_pointer_offset(ptr, state)) {
+                    report(ptr->getSourceRange(),
+                           "secret-dependent pointer offset dereference "
+                           "(cache-timing side-channel)");
+                }
+            };
+            check_atomic_ptr(ae->getPtr());
+            const StringRef op = ae->getOpAsString();
+            const bool val1_is_ptr = ae->isCmpXChg() || op == "__atomic_load" ||
+                                     op == "__scoped_atomic_load" || op == "__atomic_store" ||
+                                     op == "__scoped_atomic_store" || op == "__atomic_exchange" ||
+                                     op == "__scoped_atomic_exchange";
+            if (ae->hasVal1Operand() && val1_is_ptr) check_atomic_ptr(ae->getVal1());
+            const bool val2_is_ptr =
+                op == "__atomic_exchange" || op == "__scoped_atomic_exchange" ||
+                op == "__atomic_compare_exchange" || op == "__scoped_atomic_compare_exchange";
+            if (val2_is_ptr) check_atomic_ptr(ae->getVal2());
         } else if (const auto* cond = dyn_cast<ConditionalOperator>(stmt)) {
             check_branch_cond(cond->getCond(), state);
         } else if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(stmt)) {
@@ -5878,6 +5961,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 return;
             }
             if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(s)) return;
+            if (isa<AtomicExpr>(s)) {
+                st.clear();
+                return;
+            }
             if (const auto* call = dyn_cast<CallExpr>(s)) {
                 transfer_call_like(call, st, self, depth);
                 return;
@@ -7703,10 +7790,139 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             weaken_nested_ptr_inc_dec(call, state);
             return;
         }
+        if (const auto* ae = dyn_cast<AtomicExpr>(stmt)) {
+            apply_nested_assignments(ae, state);
+            apply_atomic_expr(ae, state);
+            weaken_nested_ptr_inc_dec(ae, state);
+            return;
+        }
         propagate_nested_construct_effects(stmt, state);
         apply_nested_assignments(stmt, state);
         weaken_nested_ptr_inc_dec(stmt, state);
         if (!diagnose) process_lambdas_in_stmt(stmt, state);
+    }
+
+    void apply_atomic_expr(const AtomicExpr* ae, CryptoState& state) {
+        if (!ae) return;
+        const StringRef op = ae->getOpAsString();
+        const bool is_out_load = op == "__atomic_load" || op == "__scoped_atomic_load";
+        const bool is_val_load = op.ends_with("_load_n") || op == "__c11_atomic_load" ||
+                                 op == "__opencl_atomic_load" || op == "__hip_atomic_load";
+        const bool is_out_exchange = op == "__atomic_exchange" || op == "__scoped_atomic_exchange";
+        const bool is_ptr_store = op == "__atomic_store" || op == "__scoped_atomic_store";
+        const bool is_ptr_cmpxchg =
+            op == "__atomic_compare_exchange" || op == "__scoped_atomic_compare_exchange";
+        const bool is_cmpxchg = ae->isCmpXChg();
+        const bool is_ptr_val_op = is_ptr_store || is_out_exchange || is_ptr_cmpxchg;
+        const bool is_clear = op == "__atomic_clear";
+        const bool is_tas = op == "__atomic_test_and_set";
+
+        std::set<WriteTarget> ptr_target_set;
+        collect_pointer_expr_targets(ae->getPtr(), state, ptr_target_set);
+        llvm::SmallVector<WriteTarget, 4> ptr_targets(ptr_target_set.begin(), ptr_target_set.end());
+
+        bool ptr_has_tainted_target = false;
+        bool ptr_has_offset_taint = false;
+        for (const WriteTarget& t : ptr_targets) {
+            if (target_is_tainted(t, state)) ptr_has_tainted_target = true;
+            if (target_has_tainted_offset(t, state)) ptr_has_offset_taint = true;
+        }
+
+        auto propagate_offset_to_targets = [&](llvm::ArrayRef<WriteTarget> targets) {
+            for (const WriteTarget& dt : targets) {
+                const QualType target_ty =
+                    dt.is_field ? (dt.field.second.empty()
+                                       ? (dt.field.first ? dt.field.first->getType() : QualType())
+                                       : dt.field.second.back()->getType())
+                                : (dt.var ? dt.var->getType() : QualType());
+                if (target_ty.isNull()) continue;
+                const QualType non_ref = target_ty.getNonReferenceType();
+                const FieldPath fp = dt.is_field ? dt.field : FieldPath{dt.var, {}};
+                if (non_ref->isPointerType() || non_ref->isMemberPointerType()) {
+                    add_tainted_offset_path(fp, state);
+                } else if (non_ref->isRecordType()) {
+                    add_record_ptr_field_offsets(fp, non_ref, state);
+                }
+            }
+        };
+
+        auto merge_weak_ptr_targets = [&](llvm::ArrayRef<WriteTarget> dsts,
+                                          const std::set<WriteTarget>& rhs_ptrs) {
+            if (rhs_ptrs.empty()) return;
+            std::set<WriteTarget> weakened;
+            for (WriteTarget wt : rhs_ptrs) {
+                wt.is_weak = true;
+                wt.via_indirection = true;
+                weakened.insert(std::move(wt));
+            }
+            for (const WriteTarget& dt : dsts) {
+                const FieldPath key = dt.is_field ? dt.field : FieldPath{dt.var, {}};
+                if (!key.first && key.second.empty()) continue;
+                auto& dst = state.ptr_targets[key];
+                dst.insert(weakened.begin(), weakened.end());
+                state.ptr_unknown.insert(key);
+                record_enclosing_ptr_targets(key, rhs_ptrs);
+            }
+        };
+
+        // 1. Out-pointer writes: `__atomic_load`, `__atomic_exchange`, `*_compare_exchange*`.
+        if ((is_out_load || is_out_exchange || is_cmpxchg) && ae->hasVal1Operand()) {
+            const Expr* out_expr = is_out_exchange ? ae->getVal2() : ae->getVal1();
+            std::set<WriteTarget> out_set;
+            collect_pointer_expr_targets(out_expr, state, out_set);
+            llvm::SmallVector<WriteTarget, 4> out_targets(out_set.begin(), out_set.end());
+            dirty_write_targets(out_targets, state);
+            weaken_ptr_targets_for_write_targets(out_targets, state);
+            if (ptr_has_tainted_target) taint_write_targets(out_targets, state);
+            if (ptr_has_offset_taint) propagate_offset_to_targets(out_targets);
+            for (const WriteTarget& st : ptr_targets) {
+                const FieldPath src_fp = st.is_field ? st.field : FieldPath{st.var, {}};
+                if (auto pit = state.ptr_targets.find(src_fp);
+                    pit != state.ptr_targets.end() && !pit->second.empty()) {
+                    merge_weak_ptr_targets(out_targets, pit->second);
+                }
+            }
+        }
+
+        // 2. Destination writes through `ae->getPtr()` (never treated as a DSE-safe wipe).
+        if (!is_val_load && !is_out_load) {
+            const Expr* val_expr = nullptr;
+            if (is_cmpxchg)
+                val_expr = ae->getVal2();
+            else if (!is_clear && !is_tas && ae->hasVal1Operand())
+                val_expr = ae->getVal1();
+
+            bool src_sensitive = false;
+            bool src_has_offset_taint = false;
+            std::set<WriteTarget> val_ptr_targets;
+            if (val_expr) {
+                if (is_ptr_val_op) {
+                    std::set<WriteTarget> src_set;
+                    collect_pointer_expr_targets(val_expr, state, src_set);
+                    for (const WriteTarget& st : src_set) {
+                        if (target_is_tainted(st, state)) src_sensitive = true;
+                        if (target_has_tainted_offset(st, state)) src_has_offset_taint = true;
+                        const FieldPath src_fp = st.is_field ? st.field : FieldPath{st.var, {}};
+                        if (auto pit = state.ptr_targets.find(src_fp);
+                            pit != state.ptr_targets.end() && !pit->second.empty()) {
+                            val_ptr_targets.insert(pit->second.begin(), pit->second.end());
+                        }
+                    }
+                    if (src_set.empty() && expr_is_sensitive(val_expr, state)) src_sensitive = true;
+                } else {
+                    src_sensitive = expr_is_sensitive(val_expr, state);
+                    src_has_offset_taint = expr_has_tainted_pointer_offset(val_expr, state);
+                    if (val_expr->getType()->isPointerType())
+                        collect_pointer_expr_targets(val_expr, state, val_ptr_targets);
+                }
+            }
+
+            dirty_write_targets(ptr_targets, state);
+            weaken_ptr_targets_for_write_targets(ptr_targets, state);
+            if (!val_ptr_targets.empty()) merge_weak_ptr_targets(ptr_targets, val_ptr_targets);
+            if (src_sensitive) taint_write_targets(ptr_targets, state);
+            if (src_has_offset_taint || src_sensitive) propagate_offset_to_targets(ptr_targets);
+        }
     }
 
     void apply_nested_assignments(const Stmt* stmt, CryptoState& state, unsigned depth = 0) {
@@ -7731,6 +7947,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         }
         if (const auto* bin = dyn_cast<BinaryOperator>(stmt); bin && bin->isAssignmentOp()) {
             apply_assignment(bin->getLHS(), bin->getRHS(), bin->getOpcode() == BO_Assign, state);
+        } else if (const auto* ae = dyn_cast<AtomicExpr>(stmt)) {
+            apply_atomic_expr(ae, state);
         }
     }
 

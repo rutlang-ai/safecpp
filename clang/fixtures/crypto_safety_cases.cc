@@ -6574,4 +6574,91 @@ void good_rule_c_char_bitcast_param_write(u8* key, u8 secret SAFECPP_SENSITIVE) 
     use_public(key[0]);
 }
 
+// Round 57: propagate taint, dirty-storage obligations, pointer aliases, and offset checks
+// through atomic builtins (`AtomicExpr`).
+void bad_rule_c_atomic_builtins(u8 secret SAFECPP_SENSITIVE, u8 pub) {
+    u8 out1 = 0;
+    __atomic_store_n(&out1, secret, __ATOMIC_RELAXED);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out1) use_public(1);
+
+    u8 secret_var = secret;
+    u8 out2 = 0;
+    __atomic_store(&out2, &secret_var, __ATOMIC_RELAXED);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out2) use_public(2);
+
+    u8 out3 = 0;
+    __atomic_exchange_n(&out3, secret, __ATOMIC_RELAXED);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out3) use_public(3);
+
+    u8 out4 = 0;
+    __atomic_fetch_or(&out4, secret, __ATOMIC_RELAXED);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out4) use_public(4);
+
+    u8 out5 = 0;
+    u8 exp5 = 0;
+    __atomic_compare_exchange_n(&out5, &exp5, secret, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out5) use_public(5);
+
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (__atomic_load_n(&secret_var, __ATOMIC_RELAXED)) use_public(6);
+
+    u8 out6 = 0;
+    __atomic_load(&secret_var, &out6, __ATOMIC_RELAXED);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out6) use_public(7);
+
+    u8 exp7 = 0;
+    bool eq =
+        __atomic_compare_exchange_n(&secret_var, &exp7, 0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (exp7) use_public(8);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (eq) use_public(9);
+
+    u8 pub_out = 0;
+    __atomic_store_n(&pub_out, pub, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&pub_out, __ATOMIC_RELAXED)) use_public(10);
+}
+
+void bad_rule_d_atomic_redirty(u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[1]{};
+    safecpp::secure_zero(key, sizeof(key));
+    __atomic_store_n(&key[0], secret, __ATOMIC_RELAXED);
+
+    // Atomic store of 0 is not a DSE-safe wipe.
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key2')}}
+    SAFECPP_SENSITIVE u8 key2[1]{};
+    fill_bytes(key2, sizeof(key2));
+    __atomic_store_n(&key2[0], static_cast<u8>(0), __ATOMIC_RELAXED);
+}
+
+u8 bad_rule_c_atomic_ptr_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = table + secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    u8 v = __atomic_load_n(&p[0], __ATOMIC_RELAXED);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    v += __atomic_load_n(p, __ATOMIC_RELAXED);
+    return v;
+}
+
+struct SAFECPP_SENSITIVE AtomicWipeKey {
+    u8 bytes[1]{};
+    ~AtomicWipeKey() {
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        __atomic_store_n(&bytes[0], static_cast<u8>(1), __ATOMIC_RELAXED);
+    }
+};
+
+void bad_rule_d_atomic_in_dtor() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k')}}
+    AtomicWipeKey k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+}
+
 }  // namespace crypto_cases

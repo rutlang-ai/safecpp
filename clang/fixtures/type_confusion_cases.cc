@@ -2860,6 +2860,110 @@ int bad_catch_midblock_throw_reverted_local_union() {
     return u.a;
 }
 
+// Codex P2 regression 47: track const aliases exposing mutable union fields
+struct MutUnionHolder {
+    mutable RawPair u;
+    void mutate_const() const { u.b = 2.0f; }
+};
+struct NestedMutInner {
+    RawPair u;
+};
+struct NestedMutHolder {
+    mutable NestedMutInner in;
+};
+void touch_const_mut_holder(const MutUnionHolder&);
+
+int bad_const_ref_exposes_mutable_union() {
+    MutUnionHolder h{{.a = 1}};
+    const MutUnionHolder& r = h;
+    r.u.b = 2.0f;
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_const_ptr_exposes_mutable_union() {
+    MutUnionHolder h{{.a = 1}};
+    const MutUnionHolder* p = &h;
+    p->u.b = 2.0f;
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_const_agg_ref_exposes_mutable_union() {
+    struct ConstMutRef {
+        const MutUnionHolder& h;
+    };
+    MutUnionHolder h{{.a = 1}};
+    ConstMutRef cr{h};
+    cr.h.u.b = 2.0f;
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_const_nested_ref_exposes_mutable_union() {
+    NestedMutHolder h{{{.a = 1}}};
+    const NestedMutHolder& r = h;
+    r.in.u.b = 2.0f;
+    return h.in.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_const_call_exposes_mutable_union() {
+    MutUnionHolder h{{.a = 1}};
+    touch_const_mut_holder(h);
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_const_method_mutates_mutable_union() {
+    MutUnionHolder h{{.a = 1}};
+    h.mutate_const();
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_const_ref_plain_union_holder_no_mutable() {
+    OuterUnionHolder h{{.a = 1}};
+    const OuterUnionHolder& r = h;
+    (void)r;
+    return h.u.a;
+}
+
+// Codex P2 regression 48: validate all reference args before applying escape invalidations
+void inspect_union_and_active_member(RawPair&, const int&) {}
+void inspect_union_and_active_float(RawPair&, const float&) {}
+
+void ok_call_ref_then_const_ref_active_member() {
+    RawPair u{.a = 1};
+    inspect_union_and_active_member(u, u.a);
+}
+
+int bad_call_ref_then_use_after_escape() {
+    RawPair u{.a = 1};
+    inspect_union_and_active_member(u, u.a);
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+void bad_call_ref_then_const_ref_inactive_member() {
+    RawPair u{.a = 1};
+    inspect_union_and_active_float(u, u.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+struct PairRefCtor {
+    PairRefCtor(RawPair&, const int&);
+};
+
+void ok_ctor_ref_then_const_ref_active_member() {
+    RawPair u{.a = 1};
+    PairRefCtor p(u, u.a);
+    (void)p;
+}
+
+struct AggPairRef {
+    RawPair& r;
+    const int& a;
+};
+
+void ok_agg_ref_then_const_ref_active_member() {
+    RawPair u{.a = 1};
+    AggPairRef p{u, u.a};
+    (void)p;
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

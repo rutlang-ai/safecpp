@@ -1168,6 +1168,33 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         set_nested_unions_unknown(state, prefix, rd, depth);
     }
 
+    static bool type_exposes_mutable_union(QualType ty,
+                                           bool under_mutable = false,
+                                           unsigned depth = 0) {
+        if (depth > 8) return false;
+        ty = ty.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        while (const auto* at = dyn_cast<ArrayType>(ty.getTypePtr())) {
+            ty = at->getElementType().getCanonicalType().getUnqualifiedType();
+        }
+        const RecordDecl* rd = ty->getAsRecordDecl();
+        if (!rd || !rd->isCompleteDefinition()) return false;
+        if (under_mutable && rd->isUnion()) return true;
+        if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+            for (const CXXBaseSpecifier& base : cxx->bases()) {
+                if (type_exposes_mutable_union(base.getType(), under_mutable, depth + 1)) {
+                    return true;
+                }
+            }
+        }
+        for (const FieldDecl* fd : rd->fields()) {
+            const bool field_mut = under_mutable || fd->isMutable();
+            if (under_mutable && !fd->isMutable() && fd->getType().isConstQualified()) continue;
+            if (field_mut && fd->getType()->isPointerType()) continue;
+            if (type_exposes_mutable_union(fd->getType(), field_mut, depth + 1)) return true;
+        }
+        return false;
+    }
+
     static bool record_contains_union(const RecordDecl* rd, unsigned depth = 0) {
         if (!rd || !rd->isCompleteDefinition() || depth > 8) return false;
         if (rd->isUnion()) return true;
@@ -2444,16 +2471,19 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
 
                 // Reference binding (lvalue or rvalue) to a union member observes/reads it,
-                // and non-const reference binding escapes the referenced union/object.
+                // and non-const reference binding (or const exposing mutable unions) escapes
+                // the referenced union/object.
                 if (vtype->isReferenceType() && init) {
-                    const bool is_const = vtype.getNonReferenceType().isConstQualified();
+                    const QualType ref_ty = vtype.getNonReferenceType();
+                    const bool is_const = ref_ty.isConstQualified();
+                    const bool exposes_mut = is_const && type_exposes_mutable_union(ref_ty);
                     const Expr* target =
                         vtype->isRValueReferenceType() ? unwrap_ref_cast_expr(init) : init;
                     if (diagnose && target) {
                         self.check_union_access(target, state, is_const, "read",
                                                 init->getSourceRange());
                     }
-                    if (!is_const && target) {
+                    if ((!is_const || exposes_mut) && target) {
                         invalidate_escaped_expr(target);
                     }
                     continue;
@@ -2485,6 +2515,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
                 idx = cxx->getNumBases();
             }
+            llvm::SmallVector<const Expr*, 4> to_escape;
             for (const FieldDecl* fd : rd->fields()) {
                 if (fd->isBitField() && !fd->getDeclName()) continue;
                 if (idx >= ile->getNumInits()) break;
@@ -2501,14 +2532,19 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
                 if (!target) continue;
                 if (ftype->isRValueReferenceType()) target = unwrap_ref_cast_expr(target);
-                const bool is_const = ftype.getNonReferenceType().isConstQualified();
+                const QualType ref_ty = ftype.getNonReferenceType();
+                const bool is_const = ref_ty.isConstQualified();
+                const bool exposes_mut = is_const && type_exposes_mutable_union(ref_ty);
                 if (diagnose && !suppress_nested) {
                     self.check_union_access(target, state, is_const, "read",
                                             field_init->getSourceRange());
                 }
-                if (!is_const) {
-                    invalidate_escaped_expr(target);
+                if (!is_const || exposes_mut) {
+                    to_escape.push_back(target);
                 }
+            }
+            for (const Expr* target : to_escape) {
+                invalidate_escaped_expr(target);
             }
             return true;
         }
@@ -2572,11 +2608,15 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 const Expr* stripped = strip_trivial(uo);
                 if (pre.placement_new_addrs.count(stripped) != 0) return true;
                 const Expr* sub = uo->getSubExpr();
-                if (uo->getType()->isPointerType() &&
-                    !uo->getType()->getPointeeType().isConstQualified()) {
-                    invalidate_escaped_expr(sub);
-                } else if (diagnose && !suppress_nested) {
+                const bool is_ptr = uo->getType()->isPointerType();
+                const QualType pt = is_ptr ? uo->getType()->getPointeeType() : QualType{};
+                const bool escapes =
+                    is_ptr && (!pt.isConstQualified() || type_exposes_mutable_union(pt));
+                if (diagnose && !suppress_nested && (!escapes || (is_ptr && pt.isConstQualified()))) {
                     self.check_union_access(sub, state, true, "read", uo->getSourceRange());
+                }
+                if (escapes) {
+                    invalidate_escaped_expr(sub);
                 }
                 return true;
             }
@@ -2740,14 +2780,14 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             const CXXConstructorDecl* cd = ctor->getConstructor();
             if (!cd) return true;
             const bool is_trivial_copy_or_move = cd->isCopyOrMoveConstructor() && cd->isTrivial();
+            llvm::SmallVector<const Expr*, 4> to_escape;
             bool any_non_const_escape = false;
+            // Pass 1: validate all reference arguments against pre-call state.
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                 const Expr* arg = ctor->getArg(i);
                 if (i >= cd->getNumParams()) break;
                 const QualType ptype = cd->getParamDecl(i)->getType();
-                const bool is_ref_param = ptype->isReferenceType();
-                const bool is_ptr_param = ptype->isPointerType();
-                if (is_ref_param) {
+                if (ptype->isReferenceType()) {
                     const bool is_const = is_const_ref_param(ptype);
                     if (diagnose && !suppress_nested) {
                         const UnionAccessChain chain = extract_union_chain(arg);
@@ -2756,14 +2796,21 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                                     arg->getSourceRange());
                         }
                     }
-                    if (!is_const && !is_trivial_copy_or_move) {
-                        invalidate_escaped_expr(arg);
+                    const bool exposes_mut = is_const && type_exposes_mutable_union(ptype);
+                    if ((!is_const || exposes_mut) && !is_trivial_copy_or_move) {
+                        to_escape.push_back(arg);
                         any_non_const_escape = true;
                     }
-                } else if (is_ptr_param && !is_const_ptr_param(ptype)) {
-                    invalidate_escaped_expr(arg);
+                } else if (ptype->isPointerType() &&
+                           (!is_const_ptr_param(ptype) ||
+                            type_exposes_mutable_union(ptype->getPointeeType()))) {
+                    to_escape.push_back(arg);
                     any_non_const_escape = true;
                 }
+            }
+            // Pass 2: apply escape and call-effect invalidations.
+            for (const Expr* arg : to_escape) {
+                invalidate_escaped_expr(arg);
             }
             if (any_non_const_escape || !is_trivial_copy_or_move) {
                 state.invalidate_all_deref_unions();
@@ -2984,12 +3031,16 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             if (call->getBuiltinCallee() == Builtin::BI__builtin_addressof &&
                 call->getNumArgs() == 1) {
                 if (pre.placement_new_addrs.count(strip_trivial(call)) != 0) return true;
-                if (call->getType()->isPointerType() &&
-                    !call->getType()->getPointeeType().isConstQualified()) {
-                    invalidate_escaped_expr(call->getArg(0));
-                } else if (diagnose && !suppress_nested) {
+                const bool is_ptr = call->getType()->isPointerType();
+                const QualType pt = is_ptr ? call->getType()->getPointeeType() : QualType{};
+                const bool escapes =
+                    is_ptr && (!pt.isConstQualified() || type_exposes_mutable_union(pt));
+                if (diagnose && !suppress_nested && (!escapes || (is_ptr && pt.isConstQualified()))) {
                     self.check_union_access(call->getArg(0), state, true, "read",
                                             call->getSourceRange());
+                }
+                if (escapes) {
+                    invalidate_escaped_expr(call->getArg(0));
                 }
                 return true;
             }
@@ -3009,7 +3060,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     param_offset = 1;
                 }
             }
+            llvm::SmallVector<const Expr*, 4> to_escape;
             bool any_non_const_escape = false;
+            // Pass 1: validate all arguments against pre-call state before any invalidation.
             for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                 const Expr* arg = call->getArg(i);
                 if (i == 0 && param_offset == 1) {
@@ -3018,8 +3071,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         self.check_union_access(arg, state, /*allow_cis=*/false, "read",
                                                 arg->getSourceRange());
                     }
-                    if (!md->isConst()) {
-                        invalidate_escaped_expr(arg);
+                    if (!md->isConst() || type_exposes_mutable_union(arg->getType())) {
+                        to_escape.push_back(arg);
                         any_non_const_escape = true;
                     }
                     continue;
@@ -3038,27 +3091,37 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         self.check_union_access(arg, state, is_const, "read",
                                                 arg->getSourceRange());
                     }
-                    if (!is_const) {
-                        invalidate_escaped_expr(arg);
+                    if (!is_const || type_exposes_mutable_union(ptype)) {
+                        to_escape.push_back(arg);
                         any_non_const_escape = true;
                     }
-                } else if (is_ptr_param && !is_const_ptr_param(ptype)) {
-                    invalidate_escaped_expr(arg);
+                } else if (is_ptr_param &&
+                           (!is_const_ptr_param(ptype) ||
+                            type_exposes_mutable_union(ptype->getPointeeType()))) {
+                    to_escape.push_back(arg);
                     any_non_const_escape = true;
                 } else if (ptype.isNull() && arg->getType()->isPointerType() &&
-                           !arg->getType()->getPointeeType().isConstQualified()) {
-                    invalidate_escaped_expr(arg);
+                           (!arg->getType()->getPointeeType().isConstQualified() ||
+                            type_exposes_mutable_union(arg->getType()->getPointeeType()))) {
+                    to_escape.push_back(arg);
                     any_non_const_escape = true;
                 } else if (!callee && !proto && arg->isLValue() &&
-                           !arg->getType().isConstQualified()) {
-                    invalidate_escaped_expr(arg);
+                           (!arg->getType().isConstQualified() ||
+                            type_exposes_mutable_union(arg->getType()))) {
+                    to_escape.push_back(arg);
                     any_non_const_escape = true;
                 }
+            }
+            // Pass 2: apply all argument, receiver, and call-effect invalidations.
+            for (const Expr* arg : to_escape) {
+                invalidate_escaped_expr(arg);
             }
             if (non_dtor_mc) {
                 const CXXMethodDecl* md = non_dtor_mc->getMethodDecl();
                 const Expr* obj = non_dtor_mc->getImplicitObjectArgument();
-                if (md && !md->isStatic() && !md->isConst() && obj) {
+                const bool obj_exposes_mut =
+                    obj && type_exposes_mutable_union(obj->getType());
+                if (md && !md->isStatic() && (!md->isConst() || obj_exposes_mut) && obj) {
                     PathKey obj_key;
                     if (extract_path_key(obj, obj_key)) {
                         if (obj_key.root != nullptr && !obj_key.has_deref()) {

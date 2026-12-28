@@ -4885,4 +4885,149 @@ void good_rule_d_ptr_inc_write_wiped() {
     safecpp::secure_zero(key, sizeof(key));
 }
 
+// Codex round 43 (PRRT_kwDOWaTJHM7Je3OB): merge pointees assigned through mutable out-params.
+void bind_holder_ref(MutPtrHolder& h, u8* q) { h.p = q; }
+void bind_holder_ptr(MutPtrHolder* h, u8* q) { h->p = q; }
+void bind_out_ptr_ptr(u8** p, u8* q) { *p = q; }
+void bind_out_ptr_ref(u8*& p, u8* q) { p = q; }
+void bind_dst_with_const_src(const u8* src, MutPtrHolder& h, u8* dst);
+
+void bad_rule_d_out_param_alias_merge() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[16]{};
+    MutPtrHolder h1{};
+    bind_holder_ref(h1, k1);
+    safecpp::secure_zero(k1, sizeof(k1));
+    fill_bytes(h1.p, sizeof(k1));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[16]{};
+    MutPtrHolder h2{};
+    bind_holder_ptr(&h2, k2);
+    safecpp::secure_zero(k2, sizeof(k2));
+    fill_bytes(h2.p, sizeof(k2));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    SAFECPP_SENSITIVE u8 k3[16]{};
+    u8* p3 = nullptr;
+    bind_out_ptr_ptr(&p3, k3);
+    safecpp::secure_zero(k3, sizeof(k3));
+    fill_bytes(p3, sizeof(k3));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    SAFECPP_SENSITIVE u8 k4[16]{};
+    u8* p4 = nullptr;
+    bind_out_ptr_ref(p4, k4);
+    safecpp::secure_zero(k4, sizeof(k4));
+    fill_bytes(p4, sizeof(k4));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k5')}}
+    SAFECPP_SENSITIVE u8 k5[16]{};
+    MutPtrHolder h5{};
+    bind_holder_ref(h5, k5);
+    // Uncertain out-param alias must not prove full erasure.
+    safecpp::secure_zero(h5.p, sizeof(k5));
+}
+
+void bad_rule_c_out_param_alias_merge(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    MutPtrHolder h{};
+    bind_holder_ref(h, &out);
+    *h.p = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void good_rule_d_bind_dst_const_src_no_fp() {
+    SAFECPP_SENSITIVE u8 const_key[16]{};
+    u8 out_buf[16]{};
+    MutPtrHolder h{};
+    bind_dst_with_const_src(const_key, h, out_buf);
+    safecpp::secure_zero(const_key, sizeof(const_key));
+    fill_bytes(h.p, sizeof(out_buf));
+}
+
+// Codex round 43 (PRRT_kwDOWaTJHM7Je3OL): invalidate dtor wipe proofs for ptr-bearing value args.
+struct DtorWriter {
+    u8* p;
+    void restore() { p[0] = 1; }
+};
+
+struct DtorReadView {
+    const u8* p;
+};
+
+void restore_by_val(DtorWriter w) { w.p[0] = 1; }
+void restore_by_cref(const DtorWriter& w) { w.p[0] = 1; }
+void restore_by_cptr(const DtorWriter* w) { w->p[0] = 1; }
+void inspect_readonly(DtorReadView v);
+
+struct SAFECPP_SENSITIVE KeyRestoreByVal {
+    u8 bytes[16]{};
+    ~KeyRestoreByVal() {
+        DtorWriter w{bytes};
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        restore_by_val(w);
+    }
+};
+
+struct SAFECPP_SENSITIVE KeyRestoreByConstRef {
+    u8 bytes[16]{};
+    ~KeyRestoreByConstRef() {
+        DtorWriter w{bytes};
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        restore_by_cref(w);
+    }
+};
+
+struct SAFECPP_SENSITIVE KeyRestoreByConstPtr {
+    u8 bytes[16]{};
+    ~KeyRestoreByConstPtr() {
+        DtorWriter w{bytes};
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        restore_by_cptr(&w);
+    }
+};
+
+struct SAFECPP_SENSITIVE KeyRestoreByMethod {
+    u8 bytes[16]{};
+    ~KeyRestoreByMethod() {
+        DtorWriter w{bytes};
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        w.restore();
+    }
+};
+
+struct SAFECPP_SENSITIVE KeyReadOnlyAfterWipe {
+    u8 bytes[16]{};
+    ~KeyReadOnlyAfterWipe() {
+        DtorReadView v{bytes};
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        inspect_readonly(v);
+    }
+};
+
+void bad_rule_d_dtor_ptr_bearing_value_args() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    KeyRestoreByVal k1{};
+    fill_bytes(k1.bytes, sizeof(k1.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    KeyRestoreByConstRef k2{};
+    fill_bytes(k2.bytes, sizeof(k2.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    KeyRestoreByConstPtr k3{};
+    fill_bytes(k3.bytes, sizeof(k3.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    KeyRestoreByMethod k4{};
+    fill_bytes(k4.bytes, sizeof(k4.bytes));
+}
+
+void good_rule_d_dtor_readonly_view_after_wipe() {
+    KeyReadOnlyAfterWipe k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+}
+
 }  // namespace crypto_cases

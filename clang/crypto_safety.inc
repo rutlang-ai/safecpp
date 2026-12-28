@@ -767,6 +767,36 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                op == OO_GreaterGreaterEqual || op == OO_PlusPlus || op == OO_MinusMinus;
     }
 
+    bool type_has_mutable_indirection(QualType ty, unsigned depth = 0) const {
+        if (depth > 8 || ty.isNull()) return false;
+        ty = ty.getNonReferenceType();
+        if (ty->isArrayType()) ty = context.getBaseElementType(ty);
+        if (ty->isPointerType() && !ty->isFunctionPointerType()) {
+            const QualType pointee = ty->getPointeeType().getNonReferenceType();
+            if (!pointee.isConstQualified()) return true;
+            return pointee->isRecordType() && type_has_mutable_indirection(pointee, depth + 1);
+        }
+        if (!ty->isRecordType()) return false;
+        const auto* rec = ty->getAsCXXRecordDecl();
+        const auto* def = rec ? rec->getDefinition() : nullptr;
+        if (!def) return false;
+        for (const auto& base : def->bases()) {
+            if (type_has_mutable_indirection(base.getType(), depth + 1)) return true;
+        }
+        for (const auto* field : def->fields()) {
+            if (field->isUnnamedBitField()) continue;
+            const QualType raw_fty = field->getType();
+            if (raw_fty->isReferenceType()) {
+                const QualType ref_non_ref = raw_fty.getNonReferenceType();
+                if (!ref_non_ref.isConstQualified()) return true;
+                if (type_has_mutable_indirection(ref_non_ref, depth + 1)) return true;
+                continue;
+            }
+            if (type_has_mutable_indirection(raw_fty, depth + 1)) return true;
+        }
+        return false;
+    }
+
     static bool record_has_mutable_field(const CXXRecordDecl* rec, unsigned depth = 0) {
         if (!rec || depth > 16) return false;
         const auto* def = rec->getDefinition();
@@ -933,6 +963,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 if (pt.getNonReferenceType()->isPointerType()) invalidate_ptr_expr(arg, st);
             } else if (has_mutable_field && (pt->isPointerType() || pt->isReferenceType())) {
                 invalidate_expr(arg, st);
+            } else if (type_has_mutable_indirection(pt)) {
+                st.invalidate_all();
             }
         };
 
@@ -950,6 +982,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     if (at->isPointerType() && !at->getPointeeType().isConstQualified() &&
                         !at->isFunctionPointerType())
                         invalidate_ptr_expr(arg, st);
+                    else if (type_has_mutable_indirection(at))
+                        st.invalidate_all();
                 }
             }
         };
@@ -3726,14 +3760,20 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
     void collect_call_arg_ptr_targets(llvm::ArrayRef<const Expr*> args,
                                       const FunctionDecl* callee, const CryptoState& src_state,
-                                      CallArgTargets& out, unsigned depth = 0) const {
+                                      CallArgTargets& out, unsigned depth = 0,
+                                      unsigned skip_idx = ~0u,
+                                      const FunctionProtoType* proto = nullptr) const {
         if (depth > 8) return;
-        const unsigned num_params = callee ? callee->getNumParams() : 0;
+        const unsigned num_params =
+            callee ? callee->getNumParams() : (proto ? proto->getNumParams() : 0);
         for (unsigned i = 0; i < args.size(); ++i) {
+            if (i == skip_idx) continue;
             const Expr* arg = args[i];
             if (!arg) continue;
             const QualType pt =
-                (callee && i < num_params) ? callee->getParamDecl(i)->getType() : arg->getType();
+                (i < num_params && (callee || proto))
+                    ? (callee ? callee->getParamDecl(i)->getType() : proto->getParamType(i))
+                    : arg->getType();
             const QualType non_ref = pt.getNonReferenceType();
             const bool is_mut_ptr = pt->isPointerType() &&
                                     !pt->getPointeeType().isConstQualified() &&
@@ -4643,6 +4683,12 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     void propagate_mutable_args(const FunctionDecl* callee, const FunctionProtoType* proto,
                                 llvm::ArrayRef<const Expr*> args, unsigned arg_offset,
                                 CryptoState& state) {
+        const bool can_merge_aliases =
+            !callee ||
+            (!has_annot(callee, "safecpp.redacted") && !is_secure_zero_callee(callee));
+        const CryptoState pre_state = can_merge_aliases ? state : CryptoState{};
+        const llvm::ArrayRef<const Expr*> eff_args =
+            arg_offset <= args.size() ? args.slice(arg_offset) : llvm::ArrayRef<const Expr*>{};
         const unsigned num_params =
             callee ? callee->getNumParams() : (proto ? proto->getNumParams() : 0);
         for (unsigned i = arg_offset; i < args.size(); ++i) {
@@ -4653,9 +4699,9 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             bool is_ref_param = false;
             bool pointee_only = false;
             bool ref_pointee_mutable = true;
+            QualType pt;
             if (p_idx < num_params && (callee || proto)) {
-                const QualType pt =
-                    callee ? callee->getParamDecl(p_idx)->getType() : proto->getParamType(p_idx);
+                pt = callee ? callee->getParamDecl(p_idx)->getType() : proto->getParamType(p_idx);
                 const QualType non_ref = pt.getNonReferenceType();
                 if (pt->isPointerType() && !pt->getPointeeType().isConstQualified() &&
                     !pt->isFunctionPointerType()) {
@@ -4716,6 +4762,44 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 collect_write_targets(arg, state, targets);
                 dirty_write_targets(targets, state);
                 weaken_ptr_targets_for_write_targets(targets, state);
+            }
+            if (can_merge_aliases && !pointee_only && !pt.isNull() && !targets.empty()) {
+                const QualType non_ref = pt.getNonReferenceType();
+                const QualType dst_ty =
+                    pt->isReferenceType()
+                        ? non_ref
+                        : (pt->isPointerType() && !pt->isFunctionPointerType()
+                               ? pt->getPointeeType().getNonReferenceType()
+                               : QualType());
+                if (!dst_ty.isNull() &&
+                    (dst_ty->isRecordType() ||
+                     (dst_ty->isPointerType() && !dst_ty->isFunctionPointerType()))) {
+                    CallArgTargets other_targets;
+                    collect_call_arg_ptr_targets(eff_args, callee, pre_state, other_targets, 0,
+                                                 /*skip_idx=*/p_idx, proto);
+                    if (!other_targets.empty()) {
+                        for (const WriteTarget& t : targets) {
+                            const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                            if (!fp.first && fp.second.empty()) continue;
+                            if (dst_ty->isRecordType()) {
+                                add_record_ptr_field_targets(fp, dst_ty, other_targets, state);
+                            } else {
+                                const auto& chosen = dst_ty->getPointeeType().isConstQualified()
+                                                         ? other_targets.all_ptr
+                                                         : other_targets.mut_ptr;
+                                if (chosen.empty()) continue;
+                                auto& out_set = state.ptr_targets[fp];
+                                for (WriteTarget wt : chosen) {
+                                    wt.is_weak = true;
+                                    wt.via_indirection = true;
+                                    out_set.insert(std::move(wt));
+                                }
+                                state.ptr_unknown.insert(fp);
+                                record_enclosing_ptr_targets(fp, chosen);
+                            }
+                        }
+                    }
+                }
             }
         }
     }

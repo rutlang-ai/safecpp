@@ -219,6 +219,17 @@ unsigned ok_const_lambda_pointer() {
     return target();
 }
 
+unsigned bad_unary_plus_const_lambda_pointer_rec();
+unsigned bad_unary_plus_const_lambda_pointer_rec() {
+    char frame[4096]{};  // expected-warning {{local variable 'frame' (4096 bytes) in recursive function 'bad_unary_plus_const_lambda_pointer_rec' exceeds recursive stack frame limit (2048 bytes)}}
+    unsigned (*const target)() = +[] { return 1u + bad_unary_plus_const_lambda_pointer_rec(); };  // expected-warning {{mutually recursive call to 'bad_unary_plus_const_lambda_pointer_rec' participates in an unbounded cycle with 'operator()'}}
+    return target();  // expected-warning {{mutually recursive call to 'operator()' participates in an unbounded cycle with 'bad_unary_plus_const_lambda_pointer_rec'}}
+}
+unsigned ok_unary_plus_const_lambda_pointer() {
+    unsigned (*const target)() = +[] { return 7u; };
+    return target();
+}
+
 unsigned bad_generic_lambda_pointer_rec();
 unsigned bad_generic_lambda_pointer_rec() {
     char frame[4096]{};  // expected-warning {{local variable 'frame' (4096 bytes) in recursive function 'bad_generic_lambda_pointer_rec' exceeds recursive stack frame limit (2048 bytes)}}
@@ -5348,6 +5359,18 @@ void ok_ms_abi_static_subscript_slots() {
     StaticMsAbiSubscript obj;
     (void)obj[1, 2, 3, 4, 5];
     (void)b;
+}
+struct SysvStaticSubscriptReceiver {
+    char bytes[32768];
+    static void operator[]();
+};
+extern SysvStaticSubscriptReceiver sysv_static_subscript_receiver;
+void ok_sysv_static_subscript_receiver() {
+    sysv_static_subscript_receiver[];
+}
+extern void sysv_take_large_record(SysvStaticSubscriptReceiver);
+void bad_sysv_large_record_copy() {
+    sysv_take_large_record(sysv_static_subscript_receiver);  // expected-warning {{outgoing argument (65536 bytes) exceeds stack frame limit (16384 bytes)}}
 }
 struct Win64LargeRecord { char bytes[32768]; };
 extern Win64LargeRecord win64_large_record;

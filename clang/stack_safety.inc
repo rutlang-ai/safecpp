@@ -3111,7 +3111,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 return;
             }
             if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
-                if (uo->getOpcode() == UO_Deref || uo->getOpcode() == UO_AddrOf) {
+                if (uo->getOpcode() == UO_Deref || uo->getOpcode() == UO_AddrOf ||
+                    (uo->getOpcode() == UO_Plus && uo->getType()->isFunctionPointerType())) {
                     collect_static_fn_targets(uo->getSubExpr(), ast_ctx, out, seen_vars, seen_fns,
                                               depth + 1);
                 }
@@ -5717,8 +5718,14 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 QualType param_ty;
                 if (callee) {
                     unsigned pidx = i;
-                    if (isa<CXXOperatorCallExpr>(call) && isa<CXXMethodDecl>(callee) &&
-                        !cast<CXXMethodDecl>(callee)->isStatic()) {
+                    const auto* op_call = dyn_cast<CXXOperatorCallExpr>(call);
+                    const auto* method = dyn_cast<CXXMethodDecl>(callee);
+                    const bool is_static_subscript = op_call && method && method->isStatic() &&
+                        op_call->getOperator() == OO_Subscript;
+                    if (is_static_subscript) {
+                        if (i == 0) continue;
+                        pidx = i - 1;
+                    } else if (op_call && method && !method->isStatic()) {
                         if (i == 0) {
                             if (regs.gpr_used < CallArgRegs::kMaxGprArgs) ++regs.gpr_used;
                             continue;

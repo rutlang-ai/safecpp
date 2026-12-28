@@ -984,6 +984,21 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         ta = ta.getCanonicalType().getUnqualifiedType();
         tb = tb.getCanonicalType().getUnqualifiedType();
         if (context.hasSameUnqualifiedType(ta, tb)) return true;
+        if (const auto* ea = ta->getAs<EnumType>()) {
+            if (const auto* eb = tb->getAs<EnumType>()) {
+                const EnumDecl* da = ea->getDecl();
+                const EnumDecl* db = eb->getDecl();
+                if (!da || !db) return false;
+                if ((!da->isComplete() && !da->isFixed()) ||
+                    (!db->isComplete() && !db->isFixed())) {
+                    return false;
+                }
+                const QualType ua = da->getIntegerType();
+                const QualType ub = db->getIntegerType();
+                return !ua.isNull() && !ub.isNull() && context.hasSameUnqualifiedType(ua, ub);
+            }
+            return false;
+        }
         const RecordDecl* ra = ta->getAsRecordDecl();
         const RecordDecl* rb = tb->getAsRecordDecl();
         if (!ra || !rb) return false;
@@ -2933,12 +2948,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
                 state.invalidate_guards_prefix(k);
             }
-            if (is_ptr_update) {
-                state.invalidate_all_deref_unions();
-                state.invalidate_all_deref_guards();
-                return;
-            }
-            if (!has_k || state.is_aliased_key(k)) {
+            if (is_ptr_update || !has_k || state.is_aliased_key(k)) {
                 llvm::SmallVector<std::pair<PathKey, UnionState>, 4> preserved;
                 const UnionAccessChain chain = extract_union_chain(lhs);
                 if (chain.has_root) {

@@ -3907,3 +3907,144 @@ int ok_ctor_const_ref_without_const_cast() {
     (void)h;
     return u.a;
 }
+
+// Codex P2 regression 65: preserve enclosing union facts when updating a pointer member
+union PtrElemUnion {
+    int* p;
+    int n;
+};
+union RawPairPtrUnion {
+    RawPair* p;
+    int n;
+};
+struct NestedPtrElemBox {
+    PtrElemUnion inner;
+};
+union OuterNestedPtrElemUnion {
+    NestedPtrElemBox box;
+    int n;
+};
+
+int* ok_ptr_union_member_preinc(PtrElemUnion* u, int* q) {
+    u->p = q;
+    ++u->p;
+    return u->p;
+}
+
+int* ok_ptr_union_member_postinc(PtrElemUnion* u, int* q) {
+    u->p = q;
+    u->p++;
+    return u->p;
+}
+
+int* ok_ptr_union_member_predec(PtrElemUnion* u, int* q) {
+    u->p = q;
+    --u->p;
+    return u->p;
+}
+
+int* ok_ptr_union_member_add_assign(PtrElemUnion* u, int* q) {
+    u->p = q;
+    u->p += 1;
+    return u->p;
+}
+
+int* ok_ptr_union_member_sub_assign(PtrElemUnion* u, int* q) {
+    u->p = q;
+    u->p -= 1;
+    return u->p;
+}
+
+int* ok_nested_ptr_union_member_inc(OuterNestedPtrElemUnion* o, int* q) {
+    o->box.inner.p = q;
+    ++o->box.inner.p;
+    return o->box.inner.p;
+}
+
+int* bad_ptr_union_member_inc_inactive(PtrElemUnion* u) {
+    u->n = 1;
+    ++u->p;       // expected-warning {{[type] union type confusion: reading inactive member 'p' (active member is 'n')}}
+    return u->p;  // expected-warning {{[type] unproven active union member 'p' on read}}
+}
+
+int bad_ptr_union_member_inc_invalidates_pointee(RawPairPtrUnion* u, RawPair* q) {
+    u->p = q;
+    u->p->a = 1;
+    ++u->p;
+    return u->p->a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+RawPair* ok_rawpair_ptr_union_member_inc_preserves_outer(RawPairPtrUnion* u, RawPair* q) {
+    u->p = q;
+    u->p->a = 1;
+    ++u->p;
+    return u->p;
+}
+
+// Codex P2 regression 66: layout-compatible enum types in CIS checks
+enum CisEnumInt1 : int { CisE1_A = 0 };
+enum CisEnumInt2 : int { CisE2_B = 1 };
+enum CisEnumUint : unsigned int { CisEU_C = 2 };
+enum class CisScopedInt1 : int { A = 0 };
+enum class CisScopedInt2 : int { B = 1 };
+
+struct CisEnumS1 {
+    CisEnumInt1 kind;
+    int x;
+};
+struct CisEnumS2 {
+    CisEnumInt2 kind;
+    float y;
+};
+struct CisEnumSInt {
+    int kind;
+    float y;
+};
+struct CisEnumSUint {
+    CisEnumUint kind;
+    float y;
+};
+struct CisScopedS1 {
+    CisScopedInt1 kind;
+    int x;
+};
+struct CisScopedS2 {
+    CisScopedInt2 kind;
+    float y;
+};
+union CisEnumCompatU {
+    CisEnumS1 a;
+    CisEnumS2 b;
+};
+union CisEnumVsIntU {
+    CisEnumS1 a;
+    CisEnumSInt b;
+};
+union CisEnumDiffUnderU {
+    CisEnumS1 a;
+    CisEnumSUint b;
+};
+union CisScopedCompatU {
+    CisScopedS1 a;
+    CisScopedS2 b;
+};
+
+CisEnumInt2 ok_cis_compatible_enums() {
+    CisEnumCompatU u{.a = {CisE1_A, 1}};
+    return u.b.kind;
+}
+
+CisScopedInt2 ok_cis_compatible_scoped_enums() {
+    CisScopedCompatU u{.a = {CisScopedInt1::A, 1}};
+    return u.b.kind;
+}
+
+int bad_cis_enum_vs_int() {
+    CisEnumVsIntU u{.a = {CisE1_A, 1}};
+    return u.b.kind;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+CisEnumUint bad_cis_enum_diff_underlying() {
+    CisEnumDiffUnderU u{.a = {CisE1_A, 1}};
+    return u.b.kind;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}

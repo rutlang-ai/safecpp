@@ -3598,4 +3598,92 @@ void good_rule_d_const_reader_pointer_receiver() {
     rp->inspect();
 }
 
+// Codex round 32 (PRRT_kwDOWaTJHM7Jc2ct): track writes to mutable storage through const calls.
+struct SAFECPP_SENSITIVE MutStorageKey {
+    mutable u8 bytes[32]{};
+    void fill(u8 x) const { bytes[0] = x; }
+    void operator+=(u8 x) const { bytes[0] = x; }
+};
+
+struct MutStorageScalar {
+    mutable u8 val = 0;
+    void store(u8 x) const { val = x; }
+};
+
+static void fill_mut_const_ref(const MutStorageKey& k, u8 x) { k.bytes[0] = x; }
+static void fill_mut_const_ptr(const MutStorageKey* k, u8 x) { k->bytes[0] = x; }
+
+void bad_rule_d_mutable_storage_const_calls(u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    MutStorageKey k1{};
+    k1.fill(secret);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    MutStorageKey k2{};
+    k2 += secret;
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    MutStorageKey k3{};
+    fill_mut_const_ref(k3, secret);
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    MutStorageKey k4{};
+    fill_mut_const_ptr(&k4, secret);
+}
+
+void bad_rule_c_mutable_scalar_const_call(u8 secret SAFECPP_SENSITIVE) {
+    MutStorageScalar s{};
+    s.store(secret);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (s.val) use_public(1);
+}
+
+void good_rule_d_mutable_storage_wiped_and_plain_const(u8 secret SAFECPP_SENSITIVE) {
+    MutStorageKey k{};
+    k.fill(secret);
+    safecpp::secure_zero(k.bytes, sizeof(k.bytes));
+}
+
+// Codex round 32 (PRRT_kwDOWaTJHM7Jc2cy): propagate receiver-pointee effects for PMF calls.
+void bad_rule_d_pmf_receiver_pointee_effects(u8 secret SAFECPP_SENSITIVE) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[32]{};
+    PtrWriter w1{k1};
+    void (PtrWriter::*fn)() = &PtrWriter::fill;
+    (w1.*fn)();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[32]{};
+    PtrWriter w2{k2};
+    PtrWriter* wp2 = &w2;
+    (wp2->*fn)();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    SAFECPP_SENSITIVE u8 k3[32]{};
+    PtrWriter w3{k3};
+    void (PtrWriter::*cfn)() const = &PtrWriter::fill_const;
+    (w3.*cfn)();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    MutStorageKey k4{};
+    void (MutStorageKey::*mfn)(u8) const = &MutStorageKey::fill;
+    (k4.*mfn)(secret);
+
+    // Sol r31 minor: (*op).inner.fill()
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k5')}}
+    SAFECPP_SENSITIVE u8 k5[32]{};
+    OuterPtrWriter o5{{k5}};
+    OuterPtrWriter* op5 = &o5;
+    (*op5).inner.fill();
+}
+
+void bad_rule_c_pmf_receiver_flush(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    RestoreWriter w{&out, secret};
+    void (RestoreWriter::*rfn)() = &RestoreWriter::flush;
+    (w.*rfn)();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
 }  // namespace crypto_cases

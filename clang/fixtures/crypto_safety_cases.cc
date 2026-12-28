@@ -7882,6 +7882,83 @@ SAFECPP_CONSTANT_TIME void good_rule_c_overridden_default_assignment() {
     if (default_assignment_out) {}
 }
 
+unsigned default_conditional_out;
+unsigned default_conditional_secret SAFECPP_SENSITIVE;
+bool default_conditional_selector;
+void assign_from_constant_true_default(unsigned value =
+                                           (true ? (default_conditional_out =
+                                                        default_conditional_secret) : 0u)) {
+    (void)value;
+}
+void assign_from_constant_false_default(unsigned value =
+                                            (false ? (default_conditional_out =
+                                                          default_conditional_secret) : 0u)) {
+    (void)value;
+}
+void assign_from_dynamic_default(unsigned value =
+                                     (default_conditional_selector
+                                          ? (default_conditional_out = default_conditional_secret)
+                                          : 0u)) {
+    (void)value;
+}
+void assign_from_short_circuit_default(unsigned value =
+                                           (default_conditional_selector &&
+                                            (default_conditional_out = default_conditional_secret))) {
+    (void)value;
+}
+// expected-warning@+2 {{[crypto] secret-dependent branch condition on sensitive data}}
+void assign_from_gnu_conditional_default(unsigned value =
+                                             ((default_conditional_out =
+                                                   default_conditional_secret) ?: 0u)) {
+    (void)value;
+}
+void clear_from_both_default_arms(unsigned value =
+                                      (default_conditional_selector
+                                           ? (default_conditional_out = 0u)
+                                           : (default_conditional_out = 0u))) {
+    (void)value;
+}
+
+SAFECPP_CONSTANT_TIME void bad_rule_c_constant_true_default_conditional_assignment() {
+    default_conditional_out = 0;
+    assign_from_constant_true_default();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (default_conditional_out) {}
+}
+
+SAFECPP_CONSTANT_TIME void good_rule_c_constant_false_default_conditional_assignment() {
+    default_conditional_out = 0;
+    assign_from_constant_false_default();
+    if (default_conditional_out) {}
+}
+
+SAFECPP_CONSTANT_TIME void bad_rule_c_dynamic_default_conditional_assignment() {
+    default_conditional_out = 0;
+    assign_from_dynamic_default();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (default_conditional_out) {}
+}
+
+SAFECPP_CONSTANT_TIME void bad_rule_c_default_short_circuit_assignment() {
+    default_conditional_out = 0;
+    assign_from_short_circuit_default();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (default_conditional_out) {}
+}
+
+SAFECPP_CONSTANT_TIME void bad_rule_c_gnu_conditional_default_assignment() {
+    default_conditional_out = 0;
+    assign_from_gnu_conditional_default();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (default_conditional_out) {}
+}
+
+SAFECPP_CONSTANT_TIME void good_rule_c_default_both_conditional_arms_clear() {
+    default_conditional_out = default_conditional_secret;
+    clear_from_both_default_arms();
+    if (default_conditional_out) {}
+}
+
 SAFECPP_CONSTANT_TIME void good_rule_c_unreachable_short_circuit_terminators(
     bool secret SAFECPP_SENSITIVE) {
     if (false && secret) {}

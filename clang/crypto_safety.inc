@@ -8748,14 +8748,15 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         }
     }
 
-    void apply_nested_assignments(const Stmt* stmt, CryptoState& state, unsigned depth = 0) {
+    void apply_nested_assignments(const Stmt* stmt, CryptoState& state, unsigned depth = 0,
+                                  bool evaluate_control_flow = false) {
         if (!stmt || depth > 24) return;
         if (const auto* def_arg = dyn_cast<CXXDefaultArgExpr>(stmt)) {
-            apply_nested_assignments(def_arg->getExpr(), state, depth + 1);
+            apply_nested_assignments(def_arg->getExpr(), state, depth + 1, true);
             return;
         }
         if (const auto* def_init = dyn_cast<CXXDefaultInitExpr>(stmt)) {
-            apply_nested_assignments(def_init->getExpr(), state, depth + 1);
+            apply_nested_assignments(def_init->getExpr(), state, depth + 1, true);
             return;
         }
         if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt))
@@ -8766,29 +8767,76 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             return;
         if (const auto* choose = dyn_cast<ChooseExpr>(stmt)) {
             if (!choose->isConditionDependent())
-                apply_nested_assignments(choose->getChosenSubExpr(), state, depth + 1);
+                apply_nested_assignments(choose->getChosenSubExpr(), state, depth + 1,
+                                         evaluate_control_flow);
             return;
         }
         if (const auto* generic = dyn_cast<GenericSelectionExpr>(stmt)) {
             if (!generic->isResultDependent())
-                apply_nested_assignments(generic->getResultExpr(), state, depth + 1);
+                apply_nested_assignments(generic->getResultExpr(), state, depth + 1,
+                                         evaluate_control_flow);
             return;
         }
         if (const auto* cond = dyn_cast<ConditionalOperator>(stmt)) {
-            apply_nested_assignments(cond->getCond(), state, depth + 1);
+            apply_nested_assignments(cond->getCond(), state, depth + 1, evaluate_control_flow);
+            if (!evaluate_control_flow) return;
+            bool value = false;
+            const bool constant = !cond->getCond()->isValueDependent() &&
+                cond->getCond()->EvaluateAsBooleanCondition(value, context);
+            if (constant) {
+                apply_nested_assignments(value ? cond->getTrueExpr() : cond->getFalseExpr(),
+                                         state, depth + 1, true);
+            } else {
+                CryptoState yes = state;
+                CryptoState no = state;
+                apply_nested_assignments(cond->getTrueExpr(), yes, depth + 1, true);
+                apply_nested_assignments(cond->getFalseExpr(), no, depth + 1, true);
+                state = yes;
+                state.merge_all_from(no);
+            }
             return;
         }
         if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(stmt)) {
-            apply_nested_assignments(bcond->getCond(), state, depth + 1);
+            apply_nested_assignments(evaluate_control_flow ? bcond->getCommon()
+                                                            : bcond->getCond(),
+                                     state, depth + 1, evaluate_control_flow);
+            if (!evaluate_control_flow) return;
+            bool value = false;
+            const bool constant = !bcond->getCond()->isValueDependent() &&
+                bcond->getCond()->EvaluateAsBooleanCondition(value, context);
+            if (constant) {
+                if (!value)
+                    apply_nested_assignments(bcond->getFalseExpr(), state, depth + 1, true);
+            } else {
+                CryptoState no = state;
+                apply_nested_assignments(bcond->getFalseExpr(), no, depth + 1, true);
+                state.merge_all_from(no);
+            }
             return;
         }
         if (const auto* bin = dyn_cast<BinaryOperator>(stmt);
             bin && (bin->getOpcode() == BO_LAnd || bin->getOpcode() == BO_LOr)) {
-            apply_nested_assignments(bin->getLHS(), state, depth + 1);
+            apply_nested_assignments(bin->getLHS(), state, depth + 1, evaluate_control_flow);
+            if (!evaluate_control_flow) return;
+            bool value = false;
+            const bool constant = !bin->getLHS()->isValueDependent() &&
+                bin->getLHS()->EvaluateAsBooleanCondition(value, context);
+            const bool rhs_runs = !constant ||
+                (bin->getOpcode() == BO_LAnd ? value : !value);
+            if (!rhs_runs) return;
+            if (constant) {
+                apply_nested_assignments(bin->getRHS(), state, depth + 1, true);
+            } else {
+                const CryptoState skipped = state;
+                CryptoState executed = state;
+                apply_nested_assignments(bin->getRHS(), executed, depth + 1, true);
+                state = executed;
+                state.merge_all_from(skipped);
+            }
             return;
         }
         for (const Stmt* child : stmt->children()) {
-            if (child) apply_nested_assignments(child, state, depth + 1);
+            if (child) apply_nested_assignments(child, state, depth + 1, evaluate_control_flow);
         }
         if (const auto* bin = dyn_cast<BinaryOperator>(stmt); bin && bin->isAssignmentOp()) {
             apply_assignment(bin->getLHS(), bin->getRHS(), bin->getOpcode() == BO_Assign, state);

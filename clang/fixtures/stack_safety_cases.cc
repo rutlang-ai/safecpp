@@ -3350,6 +3350,19 @@ int ok_try_catch_noexcept_unreachable() {
     }
     return 0;
 }
+
+void save_ref_and_throw(int& r);
+void bump_saved_ref();
+int bad_try_catch_save_and_throw(int d) {
+    try {
+        save_ref_and_throw(d);
+    } catch (...) {
+        if (d <= 0) return 0;
+        bump_saved_ref();
+        return 1 + bad_try_catch_save_and_throw(d - 1);  // expected-warning {{recursive call to 'bad_try_catch_save_and_throw' has no bounded depth guard or safecpp::recursion_budget descent}}
+    }
+    return 0;
+}
 #endif
 
 struct HugeCondCtorDtor {

@@ -3976,30 +3976,49 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (auto cs = elem.getAs<CFGStmt>()) {
                     const Stmt* s = cs->getStmt();
                     if (!s) continue;
-                    if (eh_targets && context.getLangOpts().CXXExceptions &&
-                        !stmt_enclosing_tries.empty() && stmt_may_throw(s)) {
-                        auto tit = stmt_enclosing_tries.find(s);
+                    const bool may_dispatch_eh =
+                        eh_targets && context.getLangOpts().CXXExceptions &&
+                        !stmt_enclosing_tries.empty() && stmt_may_throw(s);
+                    decltype(stmt_enclosing_tries.end()) tit = stmt_enclosing_tries.end();
+                    FlowState eh_state;
+                    if (may_dispatch_eh) {
+                        tit = stmt_enclosing_tries.find(s);
                         if (tit != stmt_enclosing_tries.end()) {
-                            FlowState eh_state;
                             eh_state.const_aliases = state.const_aliases;
                             eh_state.escaped_vars = state.escaped_vars;
-                            for (const CXXTryStmt* ts : tit->second) {
-                                auto dit = try_dispatch_blocks.find(ts);
-                                if (dit == try_dispatch_blocks.end() || !dit->second) continue;
-                                const CFGBlock* dispatch = dit->second;
-                                const unsigned did = dispatch->getBlockID();
-                                eh_targets->push_back(did);
-                                const bool first = !visited[did];
-                                if (merge_state_into(in_states[did], eh_state, first)) {
-                                    visited[did] = true;
-                                    worklist.push_back(dispatch);
-                                }
-                            }
                         }
                     }
                     StmtFlow flow(context, state, cfg_stmts, s, try_calls, post_ops,
                                   exempted_addrof_exprs);
                     flow.TraverseStmt(const_cast<Stmt*>(s));
+                    if (tit != stmt_enclosing_tries.end()) {
+                        // Union pre- and post-statement alias/escape state so escapes
+                        // created by the throwing statement itself reach catch handlers.
+                        for (const auto& [v, targets] : state.const_aliases) {
+                            eh_state.const_aliases[v].insert(targets.begin(), targets.end());
+                        }
+                        eh_state.escaped_vars.insert(state.escaped_vars.begin(),
+                                                     state.escaped_vars.end());
+                        for (const CXXTryStmt* ts : tit->second) {
+                            auto dit = try_dispatch_blocks.find(ts);
+                            if (dit == try_dispatch_blocks.end() || !dit->second) continue;
+                            const CFGBlock* dispatch = dit->second;
+                            const unsigned did = dispatch->getBlockID();
+                            bool seen_did = false;
+                            for (unsigned existing : *eh_targets) {
+                                if (existing == did) {
+                                    seen_did = true;
+                                    break;
+                                }
+                            }
+                            if (!seen_did) eh_targets->push_back(did);
+                            const bool first = !visited[did];
+                            if (merge_state_into(in_states[did], eh_state, first)) {
+                                visited[did] = true;
+                                worklist.push_back(dispatch);
+                            }
+                        }
+                    }
                 }
             }
         };

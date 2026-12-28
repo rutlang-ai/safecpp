@@ -3051,4 +3051,124 @@ u8 good_rule_c_getter_clean_and_session_pub(const u8* table, const SessionWithPu
     return static_cast<u8>(*h.get() ^ *s.get_pub() ^ a);
 }
 
+// Codex round 27 (PRRT_kwDOWaTJHM7JcPmD): invalidate dtor wipe proofs on captured lambda/functor calls.
+struct SAFECPP_SENSITIVE DtorLambdaRestoreKey {
+    u8 bytes[32]{};
+    ~DtorLambdaRestoreKey() {
+        auto restore = [this] { bytes[0] = 1; };
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        restore();
+    }
+};
+
+struct SAFECPP_SENSITIVE DtorIIFELambdaRestoreKey {
+    u8 bytes[32]{};
+    ~DtorIIFELambdaRestoreKey() {
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        [this] { bytes[0] = 1; }();
+    }
+};
+
+struct SAFECPP_SENSITIVE DtorCapturedPtrLambdaKey {
+    u8 bytes[32]{};
+    ~DtorCapturedPtrLambdaKey() {
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        [p = bytes] { p[0] = 1; }();
+    }
+};
+
+struct DtorRestorerFunctor {
+    u8* p;
+    void operator()() const { p[0] = 1; }
+};
+
+struct SAFECPP_SENSITIVE DtorFunctorRestoreKey {
+    u8 bytes[32]{};
+    ~DtorFunctorRestoreKey() {
+        DtorRestorerFunctor r{bytes};
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        r();
+    }
+};
+
+struct SAFECPP_SENSITIVE DtorCapturelessLambdaKey {
+    u8 bytes[32]{};
+    ~DtorCapturelessLambdaKey() {
+        auto noop = [] { return 0; };
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        (void)noop();
+    }
+};
+
+void bad_rule_d_dtor_lambda_and_functor_restore() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    DtorLambdaRestoreKey k1{};
+    fill_bytes(k1.bytes, sizeof(k1.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    DtorIIFELambdaRestoreKey k2{};
+    fill_bytes(k2.bytes, sizeof(k2.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    DtorCapturedPtrLambdaKey k3{};
+    fill_bytes(k3.bytes, sizeof(k3.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    DtorFunctorRestoreKey k4{};
+    fill_bytes(k4.bytes, sizeof(k4.bytes));
+}
+
+void good_rule_d_dtor_captureless_lambda() {
+    DtorCapturelessLambdaKey k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+}
+
+// Codex round 27 (PRRT_kwDOWaTJHM7JcPmJ): merge new pointee targets from ref-capturing lambdas.
+void bad_rule_d_lambda_binds_ptr_to_key() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8* p = nullptr;
+    auto bind = [&] { p = key; };
+    bind();
+    fill_bytes(p, sizeof(key));
+}
+
+void bad_rule_d_lambda_init_ref_binds_ptr_to_key() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8* p = nullptr;
+    [&rp = p, &key] { rp = key; }();
+    fill_bytes(p, sizeof(key));
+}
+
+void bad_rule_d_lambda_binds_struct_ptr_field_to_key() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    MutPtrHolder h{nullptr};
+    auto bind = [&] { h.p = key; };
+    bind();
+    fill_bytes(h.p, sizeof(key));
+}
+
+void bad_rule_d_lambda_conditional_bind_no_false_wipe(bool cond) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = nullptr;
+    auto bind = [&] {
+        if (cond) p = key;
+    };
+    bind();
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+void good_rule_d_lambda_binds_ptr_and_key_wiped() {
+    SAFECPP_SENSITIVE u8 key[32]{};
+    u8* p = nullptr;
+    auto bind = [&] { p = key; };
+    bind();
+    fill_bytes(p, sizeof(key));
+    safecpp::secure_zero(key, sizeof(key));
+}
+
 }  // namespace crypto_cases

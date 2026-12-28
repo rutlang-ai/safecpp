@@ -6791,3 +6791,27 @@ SysVIndirectDtorBoundaryDerived::~SysVIndirectDtorBoundaryDerived() {
     char bytes[16352];
     stack_safety_escaped_indirect_vbase_dtor_boundary = bytes;
 }
+
+// Round 56: Itanium VTT slot on an ms_abi base-constructor call.
+struct MsAbiVttVirtual {};
+struct MsAbiVttBase : virtual MsAbiVttVirtual {
+    __attribute__((ms_abi)) MsAbiVttBase(int, int, int);
+};
+extern char* stack_safety_escaped_ms_abi_vtt;
+struct MsAbiVttDerived : MsAbiVttBase {
+    MsAbiVttDerived() : MsAbiVttBase(1, 2, 3) {  // expected-warning {{stack frame size of 'MsAbiVttDerived' (16392 bytes) exceeds limit (16384 bytes)}}
+        char bytes[16352];
+        stack_safety_escaped_ms_abi_vtt = bytes;
+    }
+};
+
+struct MsAbiNoVttBase {
+    __attribute__((ms_abi)) MsAbiNoVttBase(int, int, int);
+};
+extern char* stack_safety_escaped_ms_abi_no_vtt;
+struct MsAbiNoVttDerived : MsAbiNoVttBase {
+    MsAbiNoVttDerived() : MsAbiNoVttBase(1, 2, 3) {
+        char bytes[16352];
+        stack_safety_escaped_ms_abi_no_vtt = bytes;
+    }
+};

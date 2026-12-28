@@ -6060,6 +6060,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (ce->isPRValue() && !is_elided_prvalue_result(ce)) {
                 record_prvalue_temp(ce);
             }
+            // Itanium base-subobject constructors for classes with virtual
+            // bases receive a hidden VTT pointer after `this`.
+            const CXXConstructionKind construction_kind = ce->getConstructionKind();
+            const bool has_vtt = ctx.getTargetInfo().getCXXABI().isItaniumFamily() &&
+                (construction_kind == CXXConstructionKind::NonVirtualBase ||
+                 construction_kind == CXXConstructionKind::VirtualBase) &&
+                ctor->getParent()->getNumVBases() != 0;
             if (ctor->getType()->castAs<FunctionType>()->getCallConv() == CC_Win64 ||
                 (ctx.getTargetInfo().getTriple().getArch() == llvm::Triple::x86_64 &&
                  ctx.getTargetInfo().getTriple().isOSWindows() &&
@@ -6069,7 +6076,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 for (unsigned i = 0; i < ce->getNumArgs(); ++i) {
                     const QualType param_ty = i < ctor->getNumParams()
                         ? ctor->getParamDecl(i)->getType() : ce->getArg(i)->getType();
-                    record_win64_arg(param_ty, i, 1, call_bytes);
+                    record_win64_arg(param_ty, i, 1 + static_cast<unsigned>(has_vtt), call_bytes);
                 }
                 // Microsoft x64 adds a hidden most-derived flag after the
                 // explicit arguments of constructors for classes with virtual
@@ -6094,13 +6101,6 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
             CallArgRegs regs;
             regs.gpr_used = 1;  // Implicit `this` pointer.
-            // Itanium base-subobject constructors for classes with virtual
-            // bases receive a hidden VTT pointer after `this`.
-            const CXXConstructionKind construction_kind = ce->getConstructionKind();
-            const bool has_vtt = ctx.getTargetInfo().getCXXABI().isItaniumFamily() &&
-                (construction_kind == CXXConstructionKind::NonVirtualBase ||
-                 construction_kind == CXXConstructionKind::VirtualBase) &&
-                ctor->getParent()->getNumVBases() != 0;
             if (has_vtt) ++regs.gpr_used;
             uint64_t call_bytes = 0;
             if (is_unsupported_abi) {

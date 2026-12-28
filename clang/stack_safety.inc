@@ -441,6 +441,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 return;
             }
         }
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(e)) {
+            if (cast_expr->getTypeAsWritten()->isReferenceType() || cast_expr->isGLValue() ||
+                cast_expr->getType().getCanonicalType()->isPointerType()) {
+                collect_lvalue_targets(cast_expr->getSubExpr(), out, depth + 1);
+            }
+            return;
+        }
         if (const auto* ref = dyn_cast<DeclRefExpr>(e)) {
             if (const auto* var = dyn_cast<VarDecl>(ref->getDecl())) {
                 out.push_back(var);
@@ -1845,6 +1852,55 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         bool TraverseTypeLoc(TypeLoc, bool = true) { return true; }
         bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
 
+        static bool eval_const_bool(const Expr* e, ASTContext& ast_ctx, bool& val) {
+            return e && !e->isValueDependent() && !e->isTypeDependent() &&
+                   e->EvaluateAsBooleanCondition(val, ast_ctx);
+        }
+
+        bool TraverseConditionalOperator(ConditionalOperator* cond) {
+            if (!cond) return true;
+            if (!default_arg_anchor) {
+                return RecursiveASTVisitor<CallCollector>::TraverseConditionalOperator(cond);
+            }
+            if (cond->getCond() && !TraverseStmt(cond->getCond())) return false;
+            bool cond_val = false;
+            if (eval_const_bool(cond->getCond(), ctx, cond_val)) {
+                Expr* taken = cond_val ? cond->getTrueExpr() : cond->getFalseExpr();
+                return !taken || TraverseStmt(taken);
+            }
+            if (cond->getTrueExpr() && !TraverseStmt(cond->getTrueExpr())) return false;
+            return !cond->getFalseExpr() || TraverseStmt(cond->getFalseExpr());
+        }
+
+        bool TraverseBinaryConditionalOperator(BinaryConditionalOperator* bcond) {
+            if (!bcond) return true;
+            if (!default_arg_anchor) {
+                return RecursiveASTVisitor<CallCollector>::TraverseBinaryConditionalOperator(bcond);
+            }
+            if (bcond->getCommon() && !TraverseStmt(bcond->getCommon())) return false;
+            bool cond_val = false;
+            if (eval_const_bool(bcond->getCommon(), ctx, cond_val) && cond_val) {
+                return true;
+            }
+            return !bcond->getFalseExpr() || TraverseStmt(bcond->getFalseExpr());
+        }
+
+        bool TraverseBinaryOperator(BinaryOperator* bo) {
+            if (!bo) return true;
+            if (!default_arg_anchor ||
+                (bo->getOpcode() != BO_LAnd && bo->getOpcode() != BO_LOr)) {
+                return RecursiveASTVisitor<CallCollector>::TraverseBinaryOperator(bo);
+            }
+            if (bo->getLHS() && !TraverseStmt(bo->getLHS())) return false;
+            bool lhs_val = false;
+            if (eval_const_bool(bo->getLHS(), ctx, lhs_val) &&
+                ((bo->getOpcode() == BO_LAnd && !lhs_val) ||
+                 (bo->getOpcode() == BO_LOr && lhs_val))) {
+                return true;
+            }
+            return !bo->getRHS() || TraverseStmt(bo->getRHS());
+        }
+
         bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr* e) {
             if (!e) return true;
             if (e->getKind() == UETT_SizeOf || e->getKind() == UETT_AlignOf ||
@@ -2123,6 +2179,41 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     const bool ok = TraverseStmt(die->getExpr());
                     if (field) owner.active_default_inits.erase(field);
                     return ok;
+                }
+                bool TraverseConditionalOperator(ConditionalOperator* cond) {
+                    if (!cond) return true;
+                    if (cond->getCond() && !TraverseStmt(cond->getCond())) return false;
+                    bool cond_val = false;
+                    if (CallCollector::eval_const_bool(cond->getCond(), owner.ctx, cond_val)) {
+                        Expr* taken = cond_val ? cond->getTrueExpr() : cond->getFalseExpr();
+                        return !taken || TraverseStmt(taken);
+                    }
+                    if (cond->getTrueExpr() && !TraverseStmt(cond->getTrueExpr())) return false;
+                    return !cond->getFalseExpr() || TraverseStmt(cond->getFalseExpr());
+                }
+                bool TraverseBinaryConditionalOperator(BinaryConditionalOperator* bcond) {
+                    if (!bcond) return true;
+                    if (bcond->getCommon() && !TraverseStmt(bcond->getCommon())) return false;
+                    bool cond_val = false;
+                    if (CallCollector::eval_const_bool(bcond->getCommon(), owner.ctx, cond_val) &&
+                        cond_val) {
+                        return true;
+                    }
+                    return !bcond->getFalseExpr() || TraverseStmt(bcond->getFalseExpr());
+                }
+                bool TraverseBinaryOperator(BinaryOperator* bo) {
+                    if (!bo) return true;
+                    if (bo->getOpcode() != BO_LAnd && bo->getOpcode() != BO_LOr) {
+                        return RecursiveASTVisitor<InitScanner>::TraverseBinaryOperator(bo);
+                    }
+                    if (bo->getLHS() && !TraverseStmt(bo->getLHS())) return false;
+                    bool lhs_val = false;
+                    if (CallCollector::eval_const_bool(bo->getLHS(), owner.ctx, lhs_val) &&
+                        ((bo->getOpcode() == BO_LAnd && !lhs_val) ||
+                         (bo->getOpcode() == BO_LOr && lhs_val))) {
+                        return true;
+                    }
+                    return !bo->getRHS() || TraverseStmt(bo->getRHS());
                 }
 
                 bool VisitCallExpr(CallExpr* call) {

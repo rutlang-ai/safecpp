@@ -1490,3 +1490,110 @@ int ok_unreachable_default_ctor_member_init_rec() {
     }
     return 0;
 }
+
+unsigned bad_static_cast_ref_alias(unsigned d) {
+    if (!d) return 0;
+    unsigned& a = static_cast<unsigned&>(d);
+    a = 2;
+    return 1 + bad_static_cast_ref_alias(d - 1);  // expected-warning {{recursive call to 'bad_static_cast_ref_alias' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_reinterpret_cast_ref_alias(unsigned d) {
+    if (!d) return 0;
+    unsigned& a = reinterpret_cast<unsigned&>(d);
+    a = 2;
+    return 1 + bad_reinterpret_cast_ref_alias(d - 1);  // expected-warning {{recursive call to 'bad_reinterpret_cast_ref_alias' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_cstyle_cast_ref_alias(unsigned d) {
+    if (!d) return 0;
+    unsigned& a = (unsigned&)d;
+    a = 2;
+    return 1 + bad_cstyle_cast_ref_alias(d - 1);  // expected-warning {{recursive call to 'bad_cstyle_cast_ref_alias' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_static_cast_ptr_alias(unsigned d) {
+    if (!d) return 0;
+    unsigned* p = static_cast<unsigned*>(&d);
+    *p = 2;
+    return 1 + bad_static_cast_ptr_alias(d - 1);  // expected-warning {{recursive call to 'bad_static_cast_ptr_alias' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_static_cast_const_ref_then_const_cast(unsigned d) {
+    if (!d) return 0;
+    const unsigned& r = static_cast<const unsigned&>(d);
+    const_cast<unsigned&>(r) = 2;
+    return 1 + bad_static_cast_const_ref_then_const_cast(d - 1);  // expected-warning {{recursive call to 'bad_static_cast_const_ref_then_const_cast' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned ok_static_cast_value_copy(unsigned d) {
+    if (!d) return 0;
+    unsigned x = static_cast<unsigned>(d);
+    x = 2;
+    (void)x;
+    return 1 + ok_static_cast_value_copy(d - 1);
+}
+
+int ok_default_ctor_member_init_unreachable_ternary();
+struct UnreachableTernaryInit {
+    int n = false ? ok_default_ctor_member_init_unreachable_ternary() : 0;
+};
+int ok_default_ctor_member_init_unreachable_ternary() {
+    UnreachableTernaryInit s;
+    return s.n;
+}
+
+int ok_default_ctor_member_init_unreachable_land();
+struct UnreachableLandInit {
+    int n = false && ok_default_ctor_member_init_unreachable_land();
+};
+int ok_default_ctor_member_init_unreachable_land() {
+    UnreachableLandInit s;
+    return s.n;
+}
+
+int ok_default_ctor_member_init_unreachable_lor();
+struct UnreachableLorInit {
+    int n = true || ok_default_ctor_member_init_unreachable_lor();
+};
+int ok_default_ctor_member_init_unreachable_lor() {
+    UnreachableLorInit s;
+    return s.n;
+}
+
+int ok_agg_default_init_unreachable_ternary();
+struct UnreachableAggTernaryInit {
+    int n = false ? ok_agg_default_init_unreachable_ternary() : 0;
+};
+int ok_agg_default_init_unreachable_ternary() {
+    UnreachableAggTernaryInit s{};
+    return s.n;
+}
+
+int bad_default_ctor_member_init_reachable_ternary();
+struct ReachableTernaryInit {
+    int n = true ? bad_default_ctor_member_init_reachable_ternary() : 0;
+};
+int bad_default_ctor_member_init_reachable_ternary() {
+    ReachableTernaryInit s;  // expected-warning {{recursive call to 'bad_default_ctor_member_init_reachable_ternary' via defaulted constructor 'bad_default_ctor_member_init_reachable_ternary' has no bounded depth guard}}
+    return s.n;
+}
+
+extern bool g_stack_safety_runtime_cond;
+int bad_default_ctor_member_init_runtime_ternary();
+struct RuntimeTernaryInit {
+    int n = g_stack_safety_runtime_cond ? bad_default_ctor_member_init_runtime_ternary() : 0;
+};
+int bad_default_ctor_member_init_runtime_ternary() {
+    RuntimeTernaryInit s;  // expected-warning {{recursive call to 'bad_default_ctor_member_init_runtime_ternary' via defaulted constructor 'bad_default_ctor_member_init_runtime_ternary' has no bounded depth guard}}
+    return s.n;
+}
+
+int bad_default_ctor_member_init_cond_side_effect();
+struct CondSideEffectTernaryInit {
+    int n = (bad_default_ctor_member_init_cond_side_effect(), false) ? 1 : 0;
+};
+int bad_default_ctor_member_init_cond_side_effect() {
+    CondSideEffectTernaryInit s;  // expected-warning {{recursive call to 'bad_default_ctor_member_init_cond_side_effect' via defaulted constructor 'bad_default_ctor_member_init_cond_side_effect' has no bounded depth guard}}
+    return s.n;
+}

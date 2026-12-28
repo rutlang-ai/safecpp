@@ -2103,6 +2103,27 @@ unsigned bad_int_assign_invalidates_const_ref_alias(unsigned d) {
     return 1 + bad_int_assign_invalidates_const_ref_alias(r - 1);  // expected-warning {{recursive call to 'bad_int_assign_invalidates_const_ref_alias' has no bounded depth guard or safecpp::recursion_budget descent}}
 }
 
+struct ExplicitObjectMutator {
+    void operator()(this const ExplicitObjectMutator&, unsigned& value) {
+        value = 2;
+    }
+};
+unsigned bad_explicit_object_operator_mutation(unsigned d) {
+    if (!d) return 0;
+    ExplicitObjectMutator{}(d);
+    return 1 + bad_explicit_object_operator_mutation(d - 1);  // expected-warning {{recursive call to 'bad_explicit_object_operator_mutation' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+struct ExplicitObjectReader {
+    unsigned operator()(this const ExplicitObjectReader&, const unsigned& value) {
+        return value;
+    }
+};
+unsigned ok_explicit_object_operator_readonly(unsigned d) {
+    if (!d) return 0;
+    return ExplicitObjectReader{}(d) + ok_explicit_object_operator_readonly(d - 1);
+}
+
 int ok_budget_const_ptr_no_reassign(safecpp::recursion_budget<16> b) {
     const safecpp::recursion_budget<16>* p = &b;
     safecpp::recursion_budget<16> next;

@@ -550,7 +550,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     if (callee) {
                         unsigned pidx = i;
                         if (isa<CXXOperatorCallExpr>(call) && isa<CXXMethodDecl>(callee) &&
-                            !cast<CXXMethodDecl>(callee)->isStatic()) {
+                            !cast<CXXMethodDecl>(callee)->isStatic() &&
+                            !cast<CXXMethodDecl>(callee)->isExplicitObjectMemberFunction()) {
                             if (i == 0) {
                                 collect_lvalue_targets(arg, out, depth + 1);
                                 continue;
@@ -2587,11 +2588,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                 const Expr* a = call->getArg(i);
                 unsigned pidx = i;
+                const auto* op_call = dyn_cast<CXXOperatorCallExpr>(call);
+                const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
                 const bool is_member_op_this =
-                    callee && isa<CXXOperatorCallExpr>(call) && isa<CXXMethodDecl>(callee) &&
-                    !cast<CXXMethodDecl>(callee)->isStatic() && i == 0;
-                if (callee && isa<CXXOperatorCallExpr>(call) && isa<CXXMethodDecl>(callee) &&
-                    !cast<CXXMethodDecl>(callee)->isStatic() && i > 0) {
+                    op_call && method && !method->isStatic() &&
+                    !method->isExplicitObjectMemberFunction() && i == 0;
+                if (op_call && method && !method->isStatic() &&
+                    !method->isExplicitObjectMemberFunction() && i > 0) {
                     pidx = i - 1;
                 }
                 const bool ptr_is_readonly =

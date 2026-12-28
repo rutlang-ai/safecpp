@@ -2228,6 +2228,9 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             else if (const auto* choose = dyn_cast<ChooseExpr>(expr);
                      choose && !choose->isConditionDependent())
                 expr = choose->getChosenSubExpr();
+            else if (const auto* generic = dyn_cast<GenericSelectionExpr>(expr);
+                     generic && !generic->isResultDependent())
+                expr = generic->getResultExpr();
             else if (const auto* rw = dyn_cast<CXXRewrittenBinaryOperator>(expr))
                 expr = rw->getSemanticForm();
             else
@@ -2880,9 +2883,12 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         if (!expr || depth > 16) return false;
         expr = unwrap_value_wrappers(expr);
         if (!expr) return false;
-        if (const auto* generic = dyn_cast<GenericSelectionExpr>(expr)) {
-            if (generic->isResultDependent()) return false;
-            return collect_pointer_expr_targets(generic->getResultExpr(), state, out, depth + 1);
+        if (const auto* stmt_expr = dyn_cast<StmtExpr>(expr)) {
+            const auto* body = dyn_cast<CompoundStmt>(stmt_expr->getSubStmt());
+            const auto* value = body && !body->body_empty()
+                                    ? dyn_cast<Expr>(body->body_back())
+                                    : nullptr;
+            return collect_pointer_expr_targets(value, state, out, depth + 1);
         }
         if (const auto* choose = dyn_cast<ChooseExpr>(expr)) {
             if (choose->isConditionDependent()) return false;

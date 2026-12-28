@@ -3218,8 +3218,15 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         visited[entry->getBlockID()] = true;
         worklist.push_back(entry);
 
+        auto is_eh_target = [](const CFGBlock* b) {
+            const Stmt* lbl = b ? b->getLabel() : nullptr;
+            return lbl && (isa<CXXTryStmt>(lbl) || isa<CXXCatchStmt>(lbl));
+        };
+
         bool hit_cap = false;
-        auto propagate_edges = [&](const CFGBlock* block, const FlowState& state) {
+        auto propagate_edges = [&](const CFGBlock* block,
+                                   const FlowState& state,
+                                   const FlowState* eh_state_ptr) {
             const Stmt* term = block->getTerminatorStmt();
             unsigned succ_idx = 0;
             for (const CFGBlock::AdjacentBlock& adj : block->succs()) {
@@ -3280,8 +3287,16 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         }
                     }
                 }
-                if (const Stmt* lbl = succ->getLabel();
-                    lbl && (isa<CXXTryStmt>(lbl) || isa<CXXCatchStmt>(lbl))) {
+                if (is_eh_target(succ)) {
+                    // An exception can unwind from block entry, any intermediate statement,
+                    // or block exit; join all reachable intra-block states and clear
+                    // externally reachable facts.
+                    if (eh_state_ptr) {
+                        merge_state_into(edge_state, *eh_state_ptr, /*first=*/false);
+                    } else {
+                        merge_state_into(edge_state, in_states[block->getBlockID()],
+                                         /*first=*/false);
+                    }
                     edge_state.invalidate_all_deref_unions();
                     edge_state.invalidate_all_deref_guards();
                 }
@@ -3305,22 +3320,33 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             ++steps;
             const CFGBlock* block = worklist.front();
             worklist.pop_front();
+            bool has_eh_succ = false;
+            for (const CFGBlock::AdjacentBlock& adj : block->succs()) {
+                if (is_eh_target(adj.getReachableBlock())) {
+                    has_eh_succ = true;
+                    break;
+                }
+            }
             FlowState state = in_states[block->getBlockID()];
+            FlowState eh_state;
+            if (has_eh_succ) eh_state = state;
             for (const CFGElement& elem : *block) {
                 if (auto cs = elem.getAs<CFGStmt>()) {
                     const Stmt* s = cs->getStmt();
                     if (!s || pre.unevaluated.count(s) != 0) continue;
                     StmtFlow flow(*this, fn, state, /*diagnose=*/false, cfg_stmts, pre, s);
                     flow.TraverseStmt(const_cast<Stmt*>(s));
+                    if (has_eh_succ) merge_state_into(eh_state, state, /*first=*/false);
                 } else if (auto dtor_elem = elem.getAs<CFGImplicitDtor>()) {
                     const CXXDestructorDecl* dtor = dtor_elem->getDestructorDecl(context);
                     if (dtor && !dtor->isTrivial()) {
                         state.invalidate_all_deref_unions();
                         state.invalidate_all_deref_guards();
+                        if (has_eh_succ) merge_state_into(eh_state, state, /*first=*/false);
                     }
                 }
             }
-            propagate_edges(block, state);
+            propagate_edges(block, state, has_eh_succ ? &eh_state : nullptr);
         }
         if (!worklist.empty()) {
             hit_cap = true;

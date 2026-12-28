@@ -2836,6 +2836,30 @@ int ok_catch_unescaped_local_union() {
     return u.a;
 }
 
+float make_float_may_throw();
+
+float bad_catch_throwing_assign_local_union() {
+    RawPair u{.a = 1};
+    try {
+        u.b = make_float_may_throw();
+    } catch (...) {
+        return u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    }
+    return u.b;
+}
+
+int bad_catch_midblock_throw_reverted_local_union() {
+    RawPair u{.a = 1};
+    try {
+        u.b = 2.0f;
+        may_throw_fn();
+        u.a = 3;
+    } catch (...) {
+        return u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+    }
+    return u.a;
+}
+
 Foo* ok_opaque_void_callback(void* ctx) {
     return static_cast<Foo*>(ctx);
 }

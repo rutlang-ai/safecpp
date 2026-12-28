@@ -7235,4 +7235,36 @@ void good_rule_c_public_vector_shuffle(ShuffleVec input) {
     if (out[0]) use_public(1);
 }
 
+void bad_rule_c_statement_expression_result(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = ({ secret; });
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void good_rule_c_public_statement_expression_result(u8 input) {
+    u8 out = ({ input; });
+    if (out) use_public(1);
+}
+
+void bad_rule_c_inline_asm_output(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    asm("" : "=r"(out) : "0"(secret));
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void good_rule_c_inline_asm_output_public(u8 input) {
+    u8 out = 0;
+    asm("" : "=r"(out) : "0"(input));
+    if (out) use_public(1);
+}
+
+void bad_rule_c_inline_asm_does_not_clear_prior_taint(u8 secret SAFECPP_SENSITIVE,
+                                                       u8 input) {
+    u8 out = secret;
+    asm("" : "=r"(out) : "r"(input));
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
 }  // namespace crypto_cases

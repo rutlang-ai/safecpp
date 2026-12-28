@@ -3598,6 +3598,13 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             return expr_is_sensitive(def_init->getExpr(), state, depth + 1);
         if (const auto* opaque = dyn_cast<OpaqueValueExpr>(expr))
             return expr_is_sensitive(opaque->getSourceExpr(), state, depth + 1);
+        if (const auto* stmt_expr = dyn_cast<StmtExpr>(expr)) {
+            const auto* body = dyn_cast<CompoundStmt>(stmt_expr->getSubStmt());
+            if (body && !body->body_empty())
+                if (const auto* result = dyn_cast<Expr>(body->body_back()))
+                    return expr_is_sensitive(result, state, depth + 1);
+            return false;
+        }
 
         if (const auto* shuffle = dyn_cast<ShuffleVectorExpr>(expr)) {
             return expr_is_sensitive(shuffle->getExpr(0), state, depth + 1) ||
@@ -8022,6 +8029,28 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (const Expr* init = ne->getInitializer()) apply_nested_assignments(init, state);
             apply_placement_new(ne, state);
             weaken_nested_ptr_inc_dec(ne, state);
+            return;
+        }
+        if (const auto* asm_stmt = dyn_cast<AsmStmt>(stmt)) {
+            if (!diagnose) process_lambdas_in_stmt(asm_stmt, state);
+            propagate_nested_construct_effects(asm_stmt, state);
+            apply_nested_assignments(asm_stmt, state);
+            bool inputs_sensitive = false;
+            for (unsigned i = 0; i < asm_stmt->getNumInputs(); ++i)
+                inputs_sensitive |= expr_is_sensitive(asm_stmt->getInputExpr(i), state);
+            llvm::SmallVector<WriteTarget, 4> outputs;
+            for (unsigned i = 0; i < asm_stmt->getNumOutputs(); ++i) {
+                const Expr* output = asm_stmt->getOutputExpr(i);
+                // Read/write constraints consume the old output value too.
+                if (asm_stmt->getOutputConstraint(i).find('+') != std::string::npos)
+                    inputs_sensitive |= expr_is_sensitive(output, state);
+                llvm::SmallVector<WriteTarget, 4> targets;
+                collect_write_targets(output, state, targets);
+                outputs.append(targets.begin(), targets.end());
+            }
+            dirty_write_targets(outputs, state);
+            if (inputs_sensitive) taint_write_targets(outputs, state);
+            weaken_nested_ptr_inc_dec(asm_stmt, state);
             return;
         }
         propagate_nested_construct_effects(stmt, state);

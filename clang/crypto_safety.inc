@@ -316,6 +316,17 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                  it != source.ptr_unknown.end() && it->first == from_var; ++it) {
                 if (ptr_unknown.emplace(to_var, it->second).second) changed = true;
             }
+            for (auto it = source.ref_field_targets.lower_bound({from_var, {}});
+                 it != source.ref_field_targets.end() && it->first.first == from_var; ++it) {
+                auto& dst = ref_field_targets[{to_var, it->first.second}];
+                const size_t before = dst.size();
+                dst.insert(it->second.begin(), it->second.end());
+                if (dst.size() != before) changed = true;
+            }
+            for (auto it = source.ref_field_unknown.lower_bound({from_var, {}});
+                 it != source.ref_field_unknown.end() && it->first == from_var; ++it) {
+                if (ref_field_unknown.emplace(to_var, it->second).second) changed = true;
+            }
             if (auto it = source.ref_targets.find(from_var);
                 it != source.ref_targets.end() && !it->second.empty()) {
                 auto& dst = ref_targets[to_var];
@@ -1545,9 +1556,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
     bool resolve_ref_field_targets(const FieldPath& path, const CryptoState& state,
                                    std::set<WriteTarget>& out, bool& out_uncertain,
-                                   bool* out_matched_intermediate = nullptr,
                                    unsigned depth = 0) const {
-        if (out_matched_intermediate) *out_matched_intermediate = false;
         if (depth > 8 || path.second.empty()) return false;
         for (size_t k = 1; k <= path.second.size(); ++k) {
             if (!path.second[k - 1]->getType()->isReferenceType()) continue;
@@ -1561,7 +1570,6 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 out.insert(rit->second.begin(), rit->second.end());
                 return true;
             }
-            if (out_matched_intermediate) *out_matched_intermediate = true;
             for (const WriteTarget& base : rit->second) {
                 if (base.is_weak || base.via_indirection) out_uncertain = true;
                 FieldPath combined = base.is_field ? base.field : FieldPath{base.var, {}};
@@ -1571,9 +1579,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 }
                 combined.second.insert(combined.second.end(), path.second.begin() + k,
                                        path.second.end());
-                bool sub_inter = false;
-                if (!resolve_ref_field_targets(combined, state, out, out_uncertain, &sub_inter,
-                                               depth + 1)) {
+                if (!resolve_ref_field_targets(combined, state, out, out_uncertain, depth + 1)) {
                     WriteTarget wt;
                     wt.field = std::move(combined);
                     wt.var = nullptr;
@@ -1942,9 +1948,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (member_path(mem, path, depth + 1, &crossed_array)) {
                 std::set<WriteTarget> resolved;
                 bool ref_uncertain = crossed_array;
-                bool matched_inter = false;
-                if (resolve_ref_field_targets(path, state, resolved, ref_uncertain,
-                                              &matched_inter)) {
+                if (resolve_ref_field_targets(path, state, resolved, ref_uncertain)) {
                     const QualType leaf_ty = mem->getType().getNonReferenceType();
                     const bool is_ptr_arr =
                         leaf_ty->isArrayType() &&
@@ -1983,7 +1987,6 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                         }
                         return all_ok && !out.empty();
                     }
-                    (void)matched_inter;
                 }
                 if (mem->getType()->isArrayType() &&
                     context.getBaseElementType(mem->getType())->isPointerType()) {
@@ -2109,6 +2112,11 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     bool base_has_tainted_ptr_target(const VarDecl* base, const CryptoState& state) const {
         for (auto it = state.ptr_targets.lower_bound({base, {}});
              it != state.ptr_targets.end() && it->first.first == base; ++it) {
+            for (const WriteTarget& t : it->second)
+                if (target_is_tainted(t, state)) return true;
+        }
+        for (auto it = state.ref_field_targets.lower_bound({base, {}});
+             it != state.ref_field_targets.end() && it->first.first == base; ++it) {
             for (const WriteTarget& t : it->second)
                 if (target_is_tainted(t, state)) return true;
         }
@@ -4414,6 +4422,43 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         taint_mutable_out_params(cd, proto, args, 0, state);
     }
 
+    void collect_root_mutable_targets(const FieldPath& root, const CryptoState& state,
+                                      std::set<WriteTarget>& out, unsigned depth = 0) const {
+        if (depth > 8) return;
+        if (root.second.empty() && root.first) {
+            if (auto it = state.dtor_captured_targets.find(root.first);
+                it != state.dtor_captured_targets.end()) {
+                out.insert(it->second.begin(), it->second.end());
+            }
+        }
+        for (auto it = state.ptr_targets.lower_bound({root.first, {}});
+             it != state.ptr_targets.end() && it->first.first == root.first; ++it) {
+            if (!CryptoState::is_prefix(root.second, it->first.second)) continue;
+            if (!it->first.second.empty()) {
+                const QualType fty = context.getBaseElementType(
+                    it->first.second.back()->getType().getNonReferenceType());
+                if (fty->isPointerType() && fty->getPointeeType().isConstQualified()) continue;
+            }
+            out.insert(it->second.begin(), it->second.end());
+        }
+        for (auto it = state.ref_field_targets.lower_bound({root.first, {}});
+             it != state.ref_field_targets.end() && it->first.first == root.first; ++it) {
+            if (!CryptoState::is_prefix(root.second, it->first.second)) continue;
+            if (it->first.second.empty()) continue;
+            const QualType ref_non_ref = it->first.second.back()->getType().getNonReferenceType();
+            if (!ref_non_ref.isConstQualified()) {
+                out.insert(it->second.begin(), it->second.end());
+            }
+            if (ref_non_ref->isRecordType()) {
+                for (const WriteTarget& t : it->second) {
+                    const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                    if (fp.first || !fp.second.empty())
+                        collect_root_mutable_targets(fp, state, out, depth + 1);
+                }
+            }
+        }
+    }
+
     void collect_receiver_mutable_targets(const Expr* obj, const CryptoState& state,
                                           std::set<WriteTarget>& out, unsigned depth = 0) const {
         if (!obj || depth > 12) return;
@@ -4439,22 +4484,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             return;
         }
         auto add_root_targets = [&](const FieldPath& root) {
-            if (root.second.empty() && root.first) {
-                if (auto it = state.dtor_captured_targets.find(root.first);
-                    it != state.dtor_captured_targets.end()) {
-                    out.insert(it->second.begin(), it->second.end());
-                }
-            }
-            for (auto it = state.ptr_targets.lower_bound({root.first, {}});
-                 it != state.ptr_targets.end() && it->first.first == root.first; ++it) {
-                if (!CryptoState::is_prefix(root.second, it->first.second)) continue;
-                if (!it->first.second.empty()) {
-                    const QualType fty = context.getBaseElementType(
-                        it->first.second.back()->getType().getNonReferenceType());
-                    if (fty->isPointerType() && fty->getPointeeType().isConstQualified()) continue;
-                }
-                out.insert(it->second.begin(), it->second.end());
-            }
+            collect_root_mutable_targets(root, state, out, depth + 1);
         };
         if (isa<CXXThisExpr>(obj)) {
             add_root_targets({nullptr, {}});
@@ -4955,6 +4985,31 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                  it != src.ptr_unknown.end() && it->first == nullptr; ++it) {
                 dst.ptr_unknown.insert(*it);
             }
+            if (check_ptr_mismatch) {
+                for (auto it = dst.ref_field_targets.lower_bound({nullptr, {}});
+                     it != dst.ref_field_targets.end() && it->first.first == nullptr; ++it) {
+                    if (it->second.empty()) continue;
+                    auto oit = src.ref_field_targets.find(it->first);
+                    if (oit == src.ref_field_targets.end() || oit->second.empty())
+                        dst.ref_field_unknown.insert(it->first);
+                }
+                for (auto it = src.ref_field_targets.lower_bound({nullptr, {}});
+                     it != src.ref_field_targets.end() && it->first.first == nullptr; ++it) {
+                    if (it->second.empty()) continue;
+                    auto dit = dst.ref_field_targets.find(it->first);
+                    if (dit == dst.ref_field_targets.end() || dit->second.empty())
+                        dst.ref_field_unknown.insert(it->first);
+                }
+            }
+            for (auto it = src.ref_field_targets.lower_bound({nullptr, {}});
+                 it != src.ref_field_targets.end() && it->first.first == nullptr; ++it) {
+                auto& target_set = dst.ref_field_targets[it->first];
+                target_set.insert(it->second.begin(), it->second.end());
+            }
+            for (auto it = src.ref_field_unknown.lower_bound({nullptr, {}});
+                 it != src.ref_field_unknown.end() && it->first == nullptr; ++it) {
+                dst.ref_field_unknown.insert(*it);
+            }
         };
 
         if (ref_captures_only) {
@@ -4984,6 +5039,20 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     auto dit = captured.ptr_targets.find(it->first);
                     if (dit == captured.ptr_targets.end() || dit->second.empty())
                         captured.ptr_unknown.insert(it->first);
+                }
+                for (auto it = captured.ref_field_targets.lower_bound({var, {}});
+                     it != captured.ref_field_targets.end() && it->first.first == var; ++it) {
+                    if (it->second.empty()) continue;
+                    auto oit = state.ref_field_targets.find(it->first);
+                    if (oit == state.ref_field_targets.end() || oit->second.empty())
+                        captured.ref_field_unknown.insert(it->first);
+                }
+                for (auto it = state.ref_field_targets.lower_bound({var, {}});
+                     it != state.ref_field_targets.end() && it->first.first == var; ++it) {
+                    if (it->second.empty()) continue;
+                    auto dit = captured.ref_field_targets.find(it->first);
+                    if (dit == captured.ref_field_targets.end() || dit->second.empty())
+                        captured.ref_field_unknown.insert(it->first);
                 }
                 captured.copy_var_taint_from(state, var, var);
             }
@@ -5982,19 +6051,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     break;
                 }
             }
-            if (auto it = state.dtor_captured_targets.find(var);
-                it != state.dtor_captured_targets.end()) {
-                targets.insert(it->second.begin(), it->second.end());
-            }
-            for (auto it = state.ptr_targets.lower_bound({var, {}});
-                 it != state.ptr_targets.end() && it->first.first == var; ++it) {
-                if (!it->first.second.empty()) {
-                    const QualType fty = context.getBaseElementType(
-                        it->first.second.back()->getType().getNonReferenceType());
-                    if (fty->isPointerType() && fty->getPointeeType().isConstQualified()) continue;
-                }
-                targets.insert(it->second.begin(), it->second.end());
-            }
+            collect_root_mutable_targets({var, {}}, state, targets);
         } else if (auto temp_dtor = dtor_item.getAs<CFGTemporaryDtor>()) {
             const CXXBindTemporaryExpr* bte = temp_dtor->getBindTemporaryExpr();
             if (!bte) return;

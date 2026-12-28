@@ -4517,4 +4517,86 @@ void good_rule_c_rec_ref_member_clean(const u8* table, u8 pub) {
     if (in.x) use_public(1);
 }
 
+// Codex round 39 (PRRT_kwDOWaTJHM7JeMXc): include ref-field bindings in receiver/arg effects.
+struct OuterRefWriter {
+    RefWriter w;
+};
+
+struct RefWriterExt {
+    u8& dst;
+    void fill() { dst = 1; }
+    void fill_const() const { dst = 1; }
+    void write(u8 x) { dst = x; }
+};
+
+struct OuterRefWriterExt {
+    RefWriterExt w;
+};
+
+struct ConstRefHolder {
+    const u8& v;
+    void poke();
+};
+
+struct OuterConstRefHolder {
+    ConstRefHolder h;
+};
+
+void fill_via_outer_ref(OuterRefWriter& o);
+void write_via_outer_ref(OuterRefWriterExt& o, u8 x);
+
+void bad_rule_d_nested_ref_writer_fill() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[16]{};
+    OuterRefWriter o1{{k1[0]}};
+    o1.w.fill();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[16]{};
+    OuterRefWriterExt o2{{k2[0]}};
+    o2.w.fill_const();
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    SAFECPP_SENSITIVE u8 k3[16]{};
+    OuterRefWriter o3{{k3[0]}};
+    fill_via_outer_ref(o3);
+}
+
+void bad_rule_c_nested_ref_writer_out_taint(u8 secret SAFECPP_SENSITIVE) {
+    u8 out1 = 0;
+    OuterRefWriterExt o1{{out1}};
+    o1.w.write(secret);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out1) use_public(1);
+
+    u8 out2 = 0;
+    OuterRefWriterExt o2{{out2}};
+    write_via_outer_ref(o2, secret);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out2) use_public(1);
+}
+
+void bad_rule_d_ref_to_ptr_holder_fill() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    PtrWriter pw{key};
+    struct RefToPtrWriter {
+        PtrWriter& r;
+        void run() { r.fill(); }
+    };
+    RefToPtrWriter holder{pw};
+    safecpp::secure_zero(key, sizeof(key));
+    holder.run();
+}
+
+void good_rule_c_and_d_const_ref_member_no_fp(u8 secret SAFECPP_SENSITIVE) {
+    SAFECPP_SENSITIVE u8 key[16]{};
+    OuterConstRefHolder o{{key[0]}};
+    safecpp::secure_zero(key, sizeof(key));
+    o.h.poke();
+
+    ConstRefHolder c{secret};
+    c.poke();
+}
+
 }  // namespace crypto_cases

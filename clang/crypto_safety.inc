@@ -692,8 +692,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         const int64_t obj_bytes = context.getTypeSizeInChars(rec_type).getQuantity();
 
         CFG::BuildOptions opts;
-        opts.AddImplicitDtors = false;
-        opts.AddTemporaryDtors = false;
+        opts.AddImplicitDtors = true;
+        opts.AddTemporaryDtors = true;
         opts.AddInitializers = false;
         opts.AddEHEdges = true;
         auto graph = CFG::buildCFG(method_def, method_def->getBody(), &context, opts);
@@ -803,7 +803,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                     st.invalidate_all();
                     return;
                 }
-                if (cd->isCopyOrMoveConstructor()) return;
+                if (cd->isCopyOrMoveConstructor() && cd->isTrivial()) return;
                 const unsigned num_params = cd->getNumParams();
                 for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                     if (i >= num_params) {
@@ -942,6 +942,14 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 if (is_tail) eh_state = out;
                 if (auto item = (*block)[i].getAs<CFGStmt>())
                     apply_wipe_stmt(item->getStmt(), out);
+                else if (auto dtor_item = (*block)[i].getAs<CFGImplicitDtor>()) {
+                    const CXXDestructorDecl* d = dtor_item->getDestructorDecl(context);
+                    const bool is_subobj_dtor = dtor_item->getKind() == CFGElement::MemberDtor ||
+                                                dtor_item->getKind() == CFGElement::BaseDtor;
+                    const bool is_safe_secret_buf =
+                        is_subobj_dtor && d && is_safecpp_record(d->getParent(), "secret_buffer");
+                    if (!is_safe_secret_buf && (!d || !d->isTrivial())) out.invalidate_all();
+                }
                 // Intersect pre- and post-call states on throwing tail calls so neither an
                 // unwiped pre-call state nor a post-call invalidation is lost on catch edges.
                 if (is_tail) eh_state.intersect_from(out);
@@ -2738,8 +2746,8 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         const FunctionDecl* fn, const std::set<const VarDecl*>& candidates) const {
         if (!fn || !fn->getBody() || candidates.empty()) return {};
         CFG::BuildOptions opts;
-        opts.AddImplicitDtors = false;
-        opts.AddTemporaryDtors = false;
+        opts.AddImplicitDtors = true;
+        opts.AddTemporaryDtors = true;
         opts.AddInitializers = false;
         opts.AddEHEdges = true;
         auto graph = CFG::buildCFG(fn, fn->getBody(), &context, opts);
@@ -2943,6 +2951,10 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 if (is_tail) eh_state = out;
                 if (auto item = (*block)[i].getAs<CFGStmt>())
                     transfer(item->getStmt(), out, 0, transfer);
+                else if (auto dtor_item = (*block)[i].getAs<CFGImplicitDtor>()) {
+                    const CXXDestructorDecl* d = dtor_item->getDestructorDecl(context);
+                    if (!d || !d->isTrivial()) out.clear();
+                }
                 if (is_tail) intersect_from(eh_state, out);
             }
             if (!has_eh_edges) eh_state = out;
@@ -3320,6 +3332,27 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 collect_write_targets(mcall->getImplicitObjectArgument(), state, targets);
                 dirty_write_targets(targets, state);
                 weaken_ptr_targets_for_write_targets(targets, state);
+                if (!is_metadata_method_call(mcall) && !has_annot(method, "safecpp.redacted") &&
+                    !is_ct_verdict_callee(method) && !is_secure_zero_callee(method)) {
+                    bool any_arg_sens = false;
+                    for (unsigned i = 0; i < mcall->getNumArgs(); ++i) {
+                        if (mcall->getArg(i) && expr_is_sensitive(mcall->getArg(i), state)) {
+                            any_arg_sens = true;
+                            break;
+                        }
+                    }
+                    if (any_arg_sens) {
+                        taint_write_targets(targets, state);
+                        const QualType recv_ty = mcall->getObjectType().getNonReferenceType();
+                        if (recv_ty->isRecordType()) {
+                            for (const WriteTarget& t : targets) {
+                                const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                                if (!fp.first && fp.second.empty()) continue;
+                                add_record_ptr_field_offsets(fp, recv_ty, state);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -3332,15 +3365,26 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 collect_write_targets(oce->getArg(0), state, targets);
                 dirty_write_targets(targets, state);
                 weaken_ptr_targets_for_write_targets(targets, state);
-                if (!has_annot(method, "safecpp.redacted") && !is_ct_verdict_callee(method)) {
+                if (!has_annot(method, "safecpp.redacted") && !is_ct_verdict_callee(method) &&
+                    !is_secure_zero_callee(method)) {
                     bool any_rhs_sens = false;
                     for (unsigned i = 1; i < oce->getNumArgs(); ++i) {
-                        if (expr_is_sensitive(oce->getArg(i), state)) {
+                        if (oce->getArg(i) && expr_is_sensitive(oce->getArg(i), state)) {
                             any_rhs_sens = true;
                             break;
                         }
                     }
-                    if (any_rhs_sens) taint_write_targets(targets, state);
+                    if (any_rhs_sens) {
+                        taint_write_targets(targets, state);
+                        const QualType recv_ty = oce->getArg(0)->getType().getNonReferenceType();
+                        if (recv_ty->isRecordType()) {
+                            for (const WriteTarget& t : targets) {
+                                const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                                if (!fp.first && fp.second.empty()) continue;
+                                add_record_ptr_field_offsets(fp, recv_ty, state);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3367,9 +3411,12 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         const FunctionProtoType* proto = extract_callee_proto(call, callee, &pmf_bin);
         if (pmf_bin && proto && !proto->isConst()) {
             llvm::SmallVector<WriteTarget, 4> targets;
+            QualType recv_ty = pmf_bin->getLHS()->getType().getNonReferenceType();
             if (pmf_bin->getOpcode() == BO_PtrMemD) {
                 collect_write_targets(pmf_bin->getLHS(), state, targets);
             } else {
+                if (recv_ty->isPointerType())
+                    recv_ty = recv_ty->getPointeeType().getNonReferenceType();
                 std::set<WriteTarget> ptr_targets;
                 const bool ok =
                     collect_pointer_expr_targets(pmf_bin->getLHS(), state, ptr_targets);
@@ -3378,6 +3425,26 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             }
             dirty_write_targets(targets, state);
             weaken_ptr_targets_for_write_targets(targets, state);
+            if (!callee || (!has_annot(callee, "safecpp.redacted") &&
+                            !is_ct_verdict_callee(callee) && !is_secure_zero_callee(callee))) {
+                bool any_arg_sens = false;
+                for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                    if (call->getArg(i) && expr_is_sensitive(call->getArg(i), state)) {
+                        any_arg_sens = true;
+                        break;
+                    }
+                }
+                if (any_arg_sens) {
+                    taint_write_targets(targets, state);
+                    if (recv_ty->isRecordType()) {
+                        for (const WriteTarget& t : targets) {
+                            const FieldPath fp = t.is_field ? t.field : FieldPath{t.var, {}};
+                            if (!fp.first && fp.second.empty()) continue;
+                            add_record_ptr_field_offsets(fp, recv_ty, state);
+                        }
+                    }
+                }
+            }
         }
         const unsigned arg_offset =
             isa<CXXOperatorCallExpr>(call) && isa_and_nonnull<CXXMethodDecl>(callee) &&

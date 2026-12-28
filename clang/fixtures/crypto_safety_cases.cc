@@ -2400,4 +2400,106 @@ u8 good_rule_c_out_param_byte_buf_not_offset_tainted(u8 secret SAFECPP_SENSITIVE
     return buf[0];
 }
 
+// Codex round 21 (PRRT_kwDOWaTJHM7Jbeia): include implicit/temporary dtors in MUST-wipe proofs.
+struct RestoreGuard {
+    u8* dst;
+    ~RestoreGuard() { dst[0] = 1; }
+};
+
+struct SAFECPP_SENSITIVE DtorImplicitRestoreKey {
+    u8 bytes[32]{};
+    ~DtorImplicitRestoreKey() {
+        RestoreGuard guard{bytes};
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        (void)guard;
+    }
+};
+
+struct SAFECPP_SENSITIVE DtorTempRestoreKey {
+    u8 bytes[32]{};
+    ~DtorTempRestoreKey() {
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        (void)RestoreGuard{bytes};
+    }
+};
+
+struct TrivialGuard {
+    u8* dst;
+};
+
+struct SAFECPP_SENSITIVE DtorTrivialGuardKey {
+    u8 bytes[32]{};
+    ~DtorTrivialGuardKey() {
+        TrivialGuard guard{bytes};
+        safecpp::secure_zero(bytes, sizeof(bytes));
+        (void)guard;
+    }
+};
+
+void bad_rule_d_dtor_implicit_restore_guard() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    DtorImplicitRestoreKey k1{};
+    fill_bytes(k1.bytes, sizeof(k1.bytes));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    DtorTempRestoreKey k2{};
+    fill_bytes(k2.bytes, sizeof(k2.bytes));
+}
+
+void bad_rule_d_lambda_implicit_restore_guard() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    auto wipe = [&] {
+        RestoreGuard guard{key};
+        safecpp::secure_zero(key, sizeof(key));
+        (void)guard;
+    };
+    wipe();
+}
+
+void good_rule_d_dtor_trivial_guard() {
+    DtorTrivialGuardKey k{};
+    fill_bytes(k.bytes, sizeof(k.bytes));
+}
+
+// Codex round 21 (PRRT_kwDOWaTJHM7Jbeic): propagate sensitive args into mutable member receivers.
+struct SetterHolder {
+    u8 value = 0;
+    void set(u8 x) { value = x; }
+};
+
+struct PtrAdvancerHolder {
+    const u8* p = nullptr;
+    void advance(u8 off) { p += off; }
+};
+
+void bad_rule_c_member_setter_taints_receiver(u8 secret SAFECPP_SENSITIVE) {
+    SetterHolder h{};
+    h.set(secret);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (h.value) use_public(1);
+}
+
+u8 bad_rule_c_member_advances_ptr_field(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    PtrAdvancerHolder h{table};
+    h.advance(secret);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *h.p;
+}
+
+void bad_rule_c_pmf_setter_taints_receiver(void (SetterHolder::*pmf)(u8),
+                                           u8 secret SAFECPP_SENSITIVE) {
+    SetterHolder h{};
+    (h.*pmf)(secret);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (h.value) use_public(1);
+}
+
+void good_rule_c_member_setter_public_arg() {
+    SetterHolder h{};
+    h.set(1);
+    if (h.value) use_public(1);
+}
+
 }  // namespace crypto_cases

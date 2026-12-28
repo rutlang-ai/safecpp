@@ -4599,4 +4599,108 @@ void good_rule_c_and_d_const_ref_member_no_fp(u8 secret SAFECPP_SENSITIVE) {
     c.poke();
 }
 
+// Codex round 40 (PRRT_kwDOWaTJHM7JeVro): resolve ref fields after arrow/deref receivers.
+u8 bad_rule_c_arrow_ref_member_writes(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    u8 out1 = 0;
+    ScalarRefField h1{out1};
+    ScalarRefField* p1 = &h1;
+    p1->value = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out1) use_public(1);
+
+    u8 out2 = 0;
+    ScalarRefField h2{out2};
+    ScalarRefField* p2 = &h2;
+    (*p2).value = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out2) use_public(1);
+
+    InnerRefTarget in{0, table};
+    RecRef h3{in};
+    RecRef* p3 = &h3;
+    p3->r.x = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (in.x) use_public(1);
+
+    u8 late = 0;
+    ScalarRefField h4{late};
+    ScalarRefField* p4 = &h4;
+    late = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (p4->value) use_public(1);
+
+    const u8* ptr = table;
+    PtrRefField hp{ptr};
+    PtrRefField* pp = &hp;
+    pp->p = table + secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *ptr;
+}
+
+void bad_rule_d_arrow_ref_member_write() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[16]{};
+    ScalarRefField h{key[0]};
+    ScalarRefField* p = &h;
+    p->value = 1;
+}
+
+// Codex round 40 (PRRT_kwDOWaTJHM7JeVru): preserve possible aliases through ptr/ref-returning calls.
+u8* identity_mut_ptr(u8* p) { return p; }
+u8& identity_mut_ref(u8& r) { return r; }
+u8* return_dst_ptr(const u8* src, u8* dst);
+
+struct MutPtrGetter {
+    u8* p;
+    u8* get() { return p; }
+};
+
+void bad_rule_d_identity_ptr_alias() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[16]{};
+    u8* p1 = identity_mut_ptr(k1);
+    safecpp::secure_zero(k1, sizeof(k1));
+    fill_bytes(p1, sizeof(k1));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[16]{};
+    u8* p2 = identity_mut_ptr(k2);
+    fill_bytes(k2, sizeof(k2));
+    // Uncertain call-returned alias must not prove full erasure.
+    safecpp::secure_zero(p2, sizeof(k2));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k3')}}
+    SAFECPP_SENSITIVE u8 k3[16]{};
+    MutPtrGetter h{k3};
+    u8* p3 = h.get();
+    safecpp::secure_zero(k3, sizeof(k3));
+    fill_bytes(p3, sizeof(k3));
+
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k4')}}
+    SAFECPP_SENSITIVE u8 k4[16]{};
+    safecpp::secure_zero(k4, sizeof(k4));
+    identity_mut_ref(k4[0]) = 1;
+}
+
+void bad_rule_c_identity_ptr_and_ref_write(u8 secret SAFECPP_SENSITIVE) {
+    u8 out1 = 0;
+    u8* p = identity_mut_ptr(&out1);
+    *p = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out1) use_public(1);
+
+    u8 out2 = 0;
+    identity_mut_ref(out2) = secret;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out2) use_public(1);
+}
+
+void good_rule_d_return_dst_const_src_no_fp() {
+    SAFECPP_SENSITIVE u8 const_key[16]{};
+    u8 out[16]{};
+    u8* p = return_dst_ptr(const_key, out);
+    safecpp::secure_zero(const_key, sizeof(const_key));
+    *p = 1;
+}
+
 }  // namespace crypto_cases

@@ -2371,6 +2371,57 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             state.const_aliases.clear();
             return true;
         }
+
+        bool VisitCXXNewExpr(CXXNewExpr* ne) {
+            if (!ne) return true;
+            const FunctionDecl* op_new = ne->getOperatorNew();
+            const unsigned first_placement_param = 1 + (ne->passAlignment() ? 1 : 0);
+            for (unsigned i = 0; i < ne->getNumPlacementArgs(); ++i) {
+                const Expr* arg = ne->getPlacementArg(i);
+                if (!arg) continue;
+                bool escape_arg = false;
+                QualType mut_ty = arg->getType();
+                if (op_new) {
+                    const unsigned pidx = first_placement_param + i;
+                    if (pidx < op_new->getNumParams()) {
+                        const QualType pt = op_new->getParamDecl(pidx)->getType();
+                        mut_ty = pt;
+                        if (!pt.isNull()) {
+                            if (is_nonconst_ref_type(pt) || pt->isPointerType()) {
+                                escape_arg = true;
+                            } else if (pt->isReferenceType() || pt->isRecordType() ||
+                                       pt->isArrayType()) {
+                                llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited_rec;
+                                escape_arg = record_contains_ptr_or_ref(
+                                    ctx, pt.getNonReferenceType(), visited_rec);
+                            }
+                        }
+                    } else if (!arg->getType().isNull()) {
+                        const QualType at = arg->getType();
+                        if (at->isPointerType() || at->isReferenceType()) {
+                            escape_arg = true;
+                        } else if (at->isRecordType() || at->isArrayType()) {
+                            llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited_rec;
+                            escape_arg = record_contains_ptr_or_ref(ctx, at, visited_rec);
+                        }
+                    }
+                } else {
+                    escape_arg = true;
+                }
+                if (escape_arg) {
+                    escape_lvalue_targets(arg);
+                    invalidate_aliasing_if_nonlocal(arg, mut_ty);
+                }
+            }
+            invalidate_escaped();
+            return true;
+        }
+
+        bool VisitCXXDeleteExpr(CXXDeleteExpr* de) {
+            if (!de) return true;
+            invalidate_escaped();
+            return true;
+        }
     };
 
     class CallCollector : public RecursiveASTVisitor<CallCollector> {

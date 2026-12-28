@@ -5,6 +5,9 @@
 #if defined(__cpp_exceptions) && __has_include(<typeinfo>)
 #include <typeinfo>
 #endif
+#if __has_include(<new>)
+#include <new>
+#endif
 
 extern "C" void* alloca(unsigned long);
 extern "C" void* _alloca(unsigned long);
@@ -4835,3 +4838,68 @@ unsigned ok_asm_output_unrelated_var(unsigned d) {
     (void)tmp;
     return 1 + ok_asm_output_unrelated_var(d - 1);
 }
+
+// ---------------------------------------------------------------------------
+// Round 46 regressions: placement-new argument mutation & alias escapes
+// ---------------------------------------------------------------------------
+struct PlacementTagByValue {};
+struct PlacementTagVariadic {};
+void* operator new(__SIZE_TYPE__, unsigned&) noexcept;
+void* operator new(__SIZE_TYPE__, const unsigned*) noexcept;
+void* operator new(__SIZE_TYPE__, PlacementTagVariadic, ...) noexcept;
+void* operator new(__SIZE_TYPE__, PlacementTagByValue, unsigned) noexcept;
+
+unsigned bad_placement_new_mut_ref_depth(unsigned d) {
+    if (!d) return 0;
+    (void)new (d) int;
+    return 1 + bad_placement_new_mut_ref_depth(d - 1);  // expected-warning {{recursive call to 'bad_placement_new_mut_ref_depth' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_placement_new_const_ptr_alias(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    (void)new (p) int;
+    return 1 + bad_placement_new_const_ptr_alias(d - 1);  // expected-warning {{recursive call to 'bad_placement_new_const_ptr_alias' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_placement_new_variadic_ptr_alias(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p = &d;
+    (void)new (PlacementTagVariadic{}, p) int;
+    return 1 + bad_placement_new_variadic_ptr_alias(d - 1);  // expected-warning {{recursive call to 'bad_placement_new_variadic_ptr_alias' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+#if __cplusplus >= 201703L && __has_include(<new>)
+struct alignas(64) OverAlignedPlacementInt {
+    int x;
+};
+void* operator new(__SIZE_TYPE__, std::align_val_t, unsigned&) noexcept;
+
+unsigned bad_placement_new_overaligned_mut_ref_depth(unsigned d) {
+    if (!d) return 0;
+    (void)new (d) OverAlignedPlacementInt;
+    return 1 + bad_placement_new_overaligned_mut_ref_depth(d - 1);  // expected-warning {{recursive call to 'bad_placement_new_overaligned_mut_ref_depth' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+#endif
+
+unsigned bad_new_mutates_escaped_depth(unsigned d) {
+    if (!d) return 0;
+    g_saved_const_ptr = &d;
+    (void)new int;
+    return 1 + bad_new_mutates_escaped_depth(d - 1);  // expected-warning {{recursive call to 'bad_new_mutates_escaped_depth' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned ok_placement_new_by_value_depth(unsigned d) {
+    if (!d) return 0;
+    (void)new (PlacementTagByValue{}, d) int;
+    return 1 + ok_placement_new_by_value_depth(d - 1);
+}
+
+#if __has_include(<new>)
+unsigned ok_std_placement_new_unrelated_buf(unsigned d) {
+    if (!d) return 0;
+    alignas(int) unsigned char buf[sizeof(int)];
+    (void)new (buf) int(static_cast<int>(d));
+    return 1 + ok_std_placement_new_unrelated_buf(d - 1);
+}
+#endif

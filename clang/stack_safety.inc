@@ -3786,18 +3786,28 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                             const RecordDecl* rec = obj_ty->getAsRecordDecl();
                             return rec && rec->isCompleteDefinition() && !rec->canPassInRegisters();
                         }();
-                    const unsigned regs_needed =
-                        (is_indirect_record || bytes <= CallArgRegs::kStackSlotBytes) ? 1 : 2;
-                    if (regs.gpr_used + regs_needed <= CallArgRegs::kMaxGprArgs) {
-                        regs.gpr_used += regs_needed;
-                        return;
+                    if (is_indirect_record) {
+                        // On SysV x86-64, a small non-trivial record is passed indirectly
+                        // by hidden pointer, while the caller still owns its argument object
+                        // stack slot (not counted by record_prvalue_temp when elided).
+                        uint64_t ptr_stack_bytes = 0;
+                        if (regs.gpr_used < CallArgRegs::kMaxGprArgs) {
+                            ++regs.gpr_used;
+                        } else {
+                            ptr_stack_bytes = CallArgRegs::kStackSlotBytes;
+                        }
+                        total_arg_bytes = saturating_add_u64(bytes, ptr_stack_bytes);
+                    } else {
+                        const unsigned regs_needed =
+                            bytes <= CallArgRegs::kStackSlotBytes ? 1 : 2;
+                        if (regs.gpr_used + regs_needed <= CallArgRegs::kMaxGprArgs) {
+                            regs.gpr_used += regs_needed;
+                            return;
+                        }
+                        total_arg_bytes = std::max<uint64_t>(
+                            CallArgRegs::kStackSlotBytes,
+                            align_up_saturating(bytes, CallArgRegs::kStackSlotBytes));
                     }
-                    total_arg_bytes =
-                        is_indirect_record
-                            ? CallArgRegs::kStackSlotBytes
-                            : std::max<uint64_t>(
-                                  CallArgRegs::kStackSlotBytes,
-                                  align_up_saturating(bytes, CallArgRegs::kStackSlotBytes));
                 }
             } else {
                 // On System V / Itanium ABIs, a large record that canPassInRegisters()
@@ -4367,6 +4377,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         opts.setAlwaysAdd(Stmt::CXXMemberCallExprClass);
         opts.setAlwaysAdd(Stmt::CXXOperatorCallExprClass);
         opts.setAlwaysAdd(Stmt::CXXConstructExprClass);
+        opts.setAlwaysAdd(Stmt::CXXBindTemporaryExprClass);
         opts.setAlwaysAdd(Stmt::CXXDynamicCastExprClass);
         opts.setAlwaysAdd(Stmt::CXXTypeidExprClass);
         std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, body, &context, opts);
@@ -4428,14 +4439,18 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             }
         }
         llvm::DenseMap<const Stmt*, llvm::SmallVector<const CXXTryStmt*, 2>> stmt_enclosing_tries;
+        llvm::DenseMap<const VarDecl*, llvm::SmallVector<const CXXTryStmt*, 2>> var_enclosing_tries;
         if (context.getLangOpts().CXXExceptions && !try_dispatch_blocks.empty()) {
             struct TryScopeCollector : public RecursiveASTVisitor<TryScopeCollector> {
                 llvm::DenseMap<const Stmt*, llvm::SmallVector<const CXXTryStmt*, 2>>& out;
+                llvm::DenseMap<const VarDecl*, llvm::SmallVector<const CXXTryStmt*, 2>>& var_out;
                 llvm::SmallVector<const CXXTryStmt*, 4> active_tries;
 
-                explicit TryScopeCollector(
-                    llvm::DenseMap<const Stmt*, llvm::SmallVector<const CXXTryStmt*, 2>>& out)
-                    : out(out) {}
+                TryScopeCollector(
+                    llvm::DenseMap<const Stmt*, llvm::SmallVector<const CXXTryStmt*, 2>>& out,
+                    llvm::DenseMap<const VarDecl*, llvm::SmallVector<const CXXTryStmt*, 2>>&
+                        var_out)
+                    : out(out), var_out(var_out) {}
 
                 bool TraverseFunctionDecl(FunctionDecl*) { return true; }
                 bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
@@ -4473,6 +4488,16 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     }
                     return true;
                 }
+                bool VisitDeclStmt(DeclStmt* ds) {
+                    if (!ds || active_tries.empty()) return true;
+                    for (const Decl* d : ds->decls()) {
+                        if (const auto* var = dyn_cast<VarDecl>(d)) {
+                            auto& vec = var_out[cast<VarDecl>(var->getCanonicalDecl())];
+                            vec.assign(active_tries.begin(), active_tries.end());
+                        }
+                    }
+                    return true;
+                }
                 bool TraverseStmt(Stmt* s) {
                     if (!s) return true;
                     if (!active_tries.empty() && !is_unevaluated_expr(s)) {
@@ -4482,12 +4507,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     return RecursiveASTVisitor<TryScopeCollector>::TraverseStmt(s);
                 }
             };
-            TryScopeCollector try_collector(stmt_enclosing_tries);
+            TryScopeCollector try_collector(stmt_enclosing_tries, var_enclosing_tries);
             try_collector.TraverseStmt(body);
         }
         std::vector<std::vector<unsigned>> feasible_succs(num_blocks);
         std::vector<FlowState> in_states(num_blocks);
         std::vector<bool> visited(num_blocks, false);
+        llvm::DenseSet<const CXXBindTemporaryExpr*> wl_constructed_temps;
         std::deque<const CFGBlock*> worklist;
 
         const CFGBlock& entry = cfg->getEntry();
@@ -4499,15 +4525,96 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         size_t steps = 0;
         bool overflowed = false;
 
+        auto dispatch_eh_to_tries = [&](const llvm::SmallVector<const CXXTryStmt*, 2>& tries,
+                                        const FlowState& eh_state,
+                                        std::vector<unsigned>* eh_targets) {
+            for (const CXXTryStmt* ts : tries) {
+                auto dit = try_dispatch_blocks.find(ts);
+                if (dit == try_dispatch_blocks.end() || !dit->second) continue;
+                const CFGBlock* dispatch = dit->second;
+                const unsigned did = dispatch->getBlockID();
+                bool seen_did = false;
+                for (unsigned existing : *eh_targets) {
+                    if (existing == did) {
+                        seen_did = true;
+                        break;
+                    }
+                }
+                if (!seen_did) eh_targets->push_back(did);
+                const bool first = !visited[did];
+                if (merge_state_into(in_states[did], eh_state, first)) {
+                    visited[did] = true;
+                    worklist.push_back(dispatch);
+                }
+            }
+        };
+
         auto run_block = [&](const CFGBlock* block,
                              FlowState& state,
                              llvm::DenseMap<const CallExpr*, PendingTryDescend>& try_calls,
                              llvm::DenseMap<const UnaryOperator*, LocalIntFact>& post_ops,
                              std::vector<unsigned>* eh_targets) {
             for (const CFGElement& elem : *block) {
+                if (auto ci = elem.getAs<CFGInitializer>()) {
+                    if (eh_targets && context.getLangOpts().CXXExceptions && body &&
+                        isa<CXXTryStmt>(body)) {
+                        if (const CXXCtorInitializer* init = ci->getInitializer();
+                            init && init->getInit() && default_expr_may_throw(init->getInit(), 0)) {
+                            FlowState eh_state;
+                            eh_state.const_aliases = state.const_aliases;
+                            eh_state.escaped_vars = state.escaped_vars;
+                            llvm::SmallVector<const CXXTryStmt*, 2> tries;
+                            tries.push_back(cast<CXXTryStmt>(body));
+                            dispatch_eh_to_tries(tries, eh_state, eh_targets);
+                        }
+                    }
+                    continue;
+                }
+                if (auto dtor = elem.getAs<CFGAutomaticObjDtor>()) {
+                    if (eh_targets && context.getLangOpts().CXXExceptions &&
+                        !var_enclosing_tries.empty()) {
+                        if (const VarDecl* var = dtor->getVarDecl()) {
+                            const QualType destroyed_ty =
+                                var->getType()->isReferenceType()
+                                    ? var->getType()->getPointeeType()
+                                    : var->getType();
+                            if (type_dtor_may_throw(context, destroyed_ty)) {
+                                auto tit = var_enclosing_tries.find(
+                                    cast<VarDecl>(var->getCanonicalDecl()));
+                                if (tit != var_enclosing_tries.end()) {
+                                    FlowState eh_state;
+                                    eh_state.const_aliases = state.const_aliases;
+                                    eh_state.escaped_vars = state.escaped_vars;
+                                    dispatch_eh_to_tries(tit->second, eh_state, eh_targets);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (auto tdtor = elem.getAs<CFGTemporaryDtor>()) {
+                    if (eh_targets && context.getLangOpts().CXXExceptions &&
+                        !stmt_enclosing_tries.empty()) {
+                        if (const CXXBindTemporaryExpr* temp = tdtor->getBindTemporaryExpr();
+                            temp && wl_constructed_temps.count(temp) != 0 &&
+                            type_dtor_may_throw(context, temp->getType())) {
+                            auto tit = stmt_enclosing_tries.find(temp);
+                            if (tit != stmt_enclosing_tries.end()) {
+                                FlowState eh_state;
+                                eh_state.const_aliases = state.const_aliases;
+                                eh_state.escaped_vars = state.escaped_vars;
+                                dispatch_eh_to_tries(tit->second, eh_state, eh_targets);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if (auto cs = elem.getAs<CFGStmt>()) {
                     const Stmt* s = cs->getStmt();
                     if (!s) continue;
+                    if (const auto* temp = dyn_cast<CXXBindTemporaryExpr>(s)) {
+                        wl_constructed_temps.insert(temp);
+                    }
                     const bool may_dispatch_eh =
                         eh_targets && context.getLangOpts().CXXExceptions &&
                         !stmt_enclosing_tries.empty() && stmt_may_throw(s);
@@ -4531,25 +4638,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         }
                         eh_state.escaped_vars.insert(state.escaped_vars.begin(),
                                                      state.escaped_vars.end());
-                        for (const CXXTryStmt* ts : tit->second) {
-                            auto dit = try_dispatch_blocks.find(ts);
-                            if (dit == try_dispatch_blocks.end() || !dit->second) continue;
-                            const CFGBlock* dispatch = dit->second;
-                            const unsigned did = dispatch->getBlockID();
-                            bool seen_did = false;
-                            for (unsigned existing : *eh_targets) {
-                                if (existing == did) {
-                                    seen_did = true;
-                                    break;
-                                }
-                            }
-                            if (!seen_did) eh_targets->push_back(did);
-                            const bool first = !visited[did];
-                            if (merge_state_into(in_states[did], eh_state, first)) {
-                                visited[did] = true;
-                                worklist.push_back(dispatch);
-                            }
-                        }
+                        dispatch_eh_to_tries(tit->second, eh_state, eh_targets);
                     }
                 }
             }
@@ -4977,16 +5066,43 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 llvm::SmallPtrSet<const VarDecl*, 8> cur_live = live_in[bid];
                 llvm::SmallPtrSet<const CXXBindTemporaryExpr*, 8> cur_live_temps =
                     live_temp_in[bid];
+                auto unwind_live_cleanups = [&]() {
+                    for (const VarDecl* var : cur_live) {
+                        seen_dtor_vars.insert(var);
+                        auto rtit = ref_var_extended_temps.find(var);
+                        if (rtit != ref_var_extended_temps.end()) {
+                            for (const CXXBindTemporaryExpr* temp : rtit->second) {
+                                seen_dtor_stmts.insert(temp);
+                            }
+                        }
+                    }
+                    for (const CXXBindTemporaryExpr* temp : cur_live_temps) {
+                        seen_dtor_stmts.insert(temp);
+                    }
+                };
                 for (const CFGElement& elem : *block) {
                     if (auto dtor = elem.getAs<CFGAutomaticObjDtor>()) {
                         if (const VarDecl* var = dtor->getVarDecl()) {
                             cur_live.erase(var);
+                            const QualType destroyed_ty =
+                                var->getType()->isReferenceType()
+                                    ? var->getType()->getPointeeType()
+                                    : var->getType();
+                            if ((!cur_live.empty() || !cur_live_temps.empty()) &&
+                                type_dtor_may_throw(context, destroyed_ty)) {
+                                unwind_live_cleanups();
+                            }
                         }
                         continue;
                     }
                     if (auto tdtor = elem.getAs<CFGTemporaryDtor>()) {
                         if (const CXXBindTemporaryExpr* temp = tdtor->getBindTemporaryExpr()) {
                             cur_live_temps.erase(temp);
+                            if ((!cur_live.empty() || !cur_live_temps.empty()) &&
+                                seen_constructed_temps.count(temp) != 0 &&
+                                type_dtor_may_throw(context, temp->getType())) {
+                                unwind_live_cleanups();
+                            }
                         }
                         continue;
                     }
@@ -4995,18 +5111,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     const Stmt* s = cs->getStmt();
                     if (!s) continue;
                     if ((!cur_live.empty() || !cur_live_temps.empty()) && stmt_may_throw(s)) {
-                        for (const VarDecl* var : cur_live) {
-                            seen_dtor_vars.insert(var);
-                            auto rtit = ref_var_extended_temps.find(var);
-                            if (rtit != ref_var_extended_temps.end()) {
-                                for (const CXXBindTemporaryExpr* temp : rtit->second) {
-                                    seen_dtor_stmts.insert(temp);
-                                }
-                            }
-                        }
-                        for (const CXXBindTemporaryExpr* temp : cur_live_temps) {
-                            seen_dtor_stmts.insert(temp);
-                        }
+                        unwind_live_cleanups();
                     }
                     if (const auto* temp = dyn_cast<CXXBindTemporaryExpr>(s)) {
                         cur_live_temps.insert(temp);

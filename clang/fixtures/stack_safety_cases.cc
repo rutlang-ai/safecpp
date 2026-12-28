@@ -4103,7 +4103,7 @@ CondRetParamMem::~CondRetParamMem() {
 struct NoexceptNoRetParamMem {
     ~NoexceptNoRetParamMem();
 };
-[[noreturn]] void ok_noexcept_noreturn_param_dtor(NoexceptNoRetParamMem m) {
+[[noreturn]] void ok_noexcept_noreturn_param_dtor(NoexceptNoRetParamMem m) noexcept {
     (void)m;
     stop_noreturn_noexcept_test();
 }
@@ -4120,7 +4120,7 @@ struct ThrowParamMem {
     stop_noreturn_noexcept_test();
 }
 ThrowParamMem::~ThrowParamMem() {
-    bad_throwing_noreturn_param_dtor(ThrowParamMem{});  // expected-warning {{mutually recursive call to 'bad_throwing_noreturn_param_dtor' participates in an unbounded cycle with '~ThrowParamMem'}}
+    bad_throwing_noreturn_param_dtor(ThrowParamMem{});  // expected-warning {{mutually recursive call to 'bad_throwing_noreturn_param_dtor' participates in an unbounded cycle with '~ThrowParamMem'}} expected-warning {{mutually recursive call to '~ThrowParamMem' participates in an unbounded cycle with '~ThrowParamMem'}}
 }
 
 struct ThrowLocalDtorParamMem {
@@ -4132,7 +4132,7 @@ struct ThrowLocalDtorParamMem {
     stop_noreturn_noexcept_test();
 }
 ThrowLocalDtorParamMem::~ThrowLocalDtorParamMem() {
-    bad_throwing_local_dtor_param_dtor(ThrowLocalDtorParamMem{});  // expected-warning {{mutually recursive call to 'bad_throwing_local_dtor_param_dtor' participates in an unbounded cycle with '~ThrowLocalDtorParamMem'}}
+    bad_throwing_local_dtor_param_dtor(ThrowLocalDtorParamMem{});  // expected-warning {{mutually recursive call to 'bad_throwing_local_dtor_param_dtor' participates in an unbounded cycle with '~ThrowLocalDtorParamMem'}} expected-warning {{mutually recursive call to '~ThrowLocalDtorParamMem' participates in an unbounded cycle with '~ThrowLocalDtorParamMem'}}
 }
 
 struct ThrowCtorInitParamMem {
@@ -4151,3 +4151,82 @@ ThrowCtorInitParamMem::~ThrowCtorInitParamMem() {
     (void)b;
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// Round 39 regressions
+// ---------------------------------------------------------------------------
+#if defined(__cpp_exceptions)
+struct ThrowCatchM {
+    ThrowCatchM() noexcept;
+    ~ThrowCatchM() noexcept(false);
+};
+int bad_try_catch_throwing_local_dtor() {
+    try {
+        ThrowCatchM m;
+    } catch (...) {
+        return 1 + bad_try_catch_throwing_local_dtor();  // expected-warning {{recursive call to 'bad_try_catch_throwing_local_dtor' has no bounded depth guard or safecpp::recursion_budget descent}}
+    }
+    return 0;
+}
+
+int bad_try_catch_throwing_temp_dtor() {
+    try {
+        (void)ThrowCatchM{};
+    } catch (...) {
+        return 1 + bad_try_catch_throwing_temp_dtor();  // expected-warning {{recursive call to 'bad_try_catch_throwing_temp_dtor' has no bounded depth guard or safecpp::recursion_budget descent}}
+    }
+    return 0;
+}
+
+struct NothrowCatchM {
+    NothrowCatchM() noexcept;
+    ~NothrowCatchM() noexcept;
+};
+int ok_try_catch_nothrow_local_dtor() {
+    try {
+        NothrowCatchM m;
+    } catch (...) {
+        return 1 + ok_try_catch_nothrow_local_dtor();
+    }
+    return 0;
+}
+
+int ok_try_catch_outer_throwing_local_dtor() {
+    ThrowCatchM outer;
+    try {
+        return 0;
+    } catch (...) {
+        return 1 + ok_try_catch_outer_throwing_local_dtor();
+    }
+}
+#endif
+
+struct SmallIndirectArg {
+    char x[16];
+    SmallIndirectArg();
+    ~SmallIndirectArg();
+};
+#define SC_I10(x) x, x, x, x, x, x, x, x, x, x
+#define SC_I100(x) \
+    SC_I10(x), SC_I10(x), SC_I10(x), SC_I10(x), SC_I10(x), SC_I10(x), SC_I10(x), SC_I10(x), \
+        SC_I10(x), SC_I10(x)
+#define SC_I1100(x) \
+    SC_I100(x), SC_I100(x), SC_I100(x), SC_I100(x), SC_I100(x), SC_I100(x), SC_I100(x), \
+        SC_I100(x), SC_I100(x), SC_I100(x), SC_I100(x)
+void sink_small_indirect_4(SmallIndirectArg, SmallIndirectArg, SmallIndirectArg, SmallIndirectArg);
+void sink_small_indirect_1100(SC_I1100(SmallIndirectArg));
+
+void ok_few_small_indirect_record_args() {
+    sink_small_indirect_4(SmallIndirectArg{}, SmallIndirectArg{}, SmallIndirectArg{},
+                          SmallIndirectArg{});
+}
+void bad_many_small_indirect_record_args() {  // expected-warning {{stack frame size of 'bad_many_small_indirect_record_args' (26352 bytes) exceeds limit (16384 bytes)}}
+    sink_small_indirect_1100(SC_I1100(SmallIndirectArg{}));
+}
+void bad_many_small_indirect_record_lvalue_args() {  // expected-warning {{stack frame size of 'bad_many_small_indirect_record_lvalue_args' (26368 bytes) exceeds limit (16384 bytes)}}
+    SmallIndirectArg s;
+    sink_small_indirect_1100(SC_I1100(s));
+}
+#undef SC_I1100
+#undef SC_I100
+#undef SC_I10

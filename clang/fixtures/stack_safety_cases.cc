@@ -1149,3 +1149,30 @@ int ok_unreachable_defaulted_assign_rec() {
     (void)a;
     return 0;
 }
+
+int ok_out_of_line_user_assign_not_expanded();
+struct OutOfLineAssignMember {
+    OutOfLineAssignMember& operator=(const OutOfLineAssignMember&) {
+        ok_out_of_line_user_assign_not_expanded();
+        return *this;
+    }
+};
+struct OutOfLineAssignWrap {
+    OutOfLineAssignMember m;
+    OutOfLineAssignWrap& operator=(const OutOfLineAssignWrap&);
+};
+int ok_out_of_line_user_assign_not_expanded() {
+    OutOfLineAssignWrap a, b;
+    a = b;
+    (void)a;
+    return 0;
+}
+
+int bad_array_filler_default_init_rec();
+struct ArrayFillerAgg {
+    int n = bad_array_filler_default_init_rec();
+};
+int bad_array_filler_default_init_rec() {
+    ArrayFillerAgg arr[2] = {ArrayFillerAgg{1}};  // expected-warning {{recursive call to 'bad_array_filler_default_init_rec' via default argument calling 'bad_array_filler_default_init_rec' has no bounded depth guard}}
+    return arr[1].n;
+}

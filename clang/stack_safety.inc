@@ -1722,6 +1722,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             for (Stmt* child : sem->inits()) {
                 if (child && !TraverseStmt(child)) return false;
             }
+            if (Expr* filler = sem->getArrayFiller()) {
+                if (!TraverseStmt(filler)) return false;
+            }
             return true;
         }
 
@@ -1795,7 +1798,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     auto it = func_index.find(bassign->getCanonicalDecl());
                     if (it != func_index.end()) {
                         emit_implicit_assign_edge(it->second, anchor_expr, range);
-                    } else if (!bassign->isTrivial()) {
+                    } else if (bassign->isDefaulted() && !bassign->isTrivial()) {
                         expand_defaulted_assign(bassign, anchor_expr, range, visited, depth + 1);
                     }
                 }
@@ -1813,7 +1816,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     auto it = func_index.find(fassign->getCanonicalDecl());
                     if (it != func_index.end()) {
                         emit_implicit_assign_edge(it->second, anchor_expr, range);
-                    } else if (!fassign->isTrivial()) {
+                    } else if (fassign->isDefaulted() && !fassign->isTrivial()) {
                         expand_defaulted_assign(fassign, anchor_expr, range, visited, depth + 1);
                     }
                 }
@@ -1826,7 +1829,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             auto it = func_index.find(callee->getCanonicalDecl());
             if (it == func_index.end()) {
                 if (const auto* md = dyn_cast<CXXMethodDecl>(callee);
-                    md && !md->isDeleted() && !md->isTrivial() &&
+                    md && md->isDefaulted() && !md->isDeleted() && !md->isTrivial() &&
                     (md->isCopyAssignmentOperator() || md->isMoveAssignmentOperator())) {
                     const SourceRange range =
                         default_arg_anchor
@@ -2523,6 +2526,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 if (!sem) sem = ile;
                 for (Stmt* child : sem->inits()) {
                     if (child && !TraverseStmt(child)) return false;
+                }
+                if (Expr* filler = sem->getArrayFiller()) {
+                    if (!TraverseStmt(filler)) return false;
                 }
                 return true;
             }

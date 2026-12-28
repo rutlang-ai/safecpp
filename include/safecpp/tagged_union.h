@@ -329,6 +329,27 @@ struct all_move_constructible<Head, Tail...> {
         move_constructible_one<Head>::value && all_move_constructible<Tail...>::value;
 };
 
+template <typename T>
+struct move_or_copy_constructible_one {
+    static constexpr bool value =
+        move_constructible_one<T>::value || copy_constructible_one<T>::value;
+};
+
+template <typename... Ts>
+struct all_move_or_copy_constructible;
+
+template <>
+struct all_move_or_copy_constructible<> {
+    static constexpr bool value = true;
+};
+
+template <typename Head, typename... Tail>
+struct all_move_or_copy_constructible<Head, Tail...> {
+    static constexpr bool value =
+        move_or_copy_constructible_one<Head>::value &&
+        all_move_or_copy_constructible<Tail...>::value;
+};
+
 template <typename... Ts>
 struct all_valid_alternatives;
 
@@ -363,6 +384,48 @@ struct nothrow_move_one<T, true> {
     static constexpr bool value = noexcept(T(declval_impl<T&&>()));
 };
 
+template <typename T,
+          bool HasMove = move_constructible_one<T>::value,
+          bool HasCopy = copy_constructible_one<T>::value>
+struct nothrow_move_or_copy_one {
+    static constexpr bool value = false;
+};
+
+template <typename T, bool HasCopy>
+struct nothrow_move_or_copy_one<T, true, HasCopy> {
+    static constexpr bool value = noexcept(T(declval_impl<T&&>()));
+};
+
+template <typename T>
+struct nothrow_move_or_copy_one<T, false, true> {
+    static constexpr bool value = noexcept(T(declval_impl<const T&>()));
+};
+
+template <typename T,
+          bool HasMove = move_constructible_one<T>::value,
+          bool HasCopy = copy_constructible_one<T>::value>
+struct move_or_copy_one_helper {
+    static void construct(u8*, u8*) noexcept {
+        SAFECPP_TRAP("safecpp::tagged_union::move_construct unreachable");
+    }
+};
+
+template <typename T, bool HasCopy>
+struct move_or_copy_one_helper<T, true, HasCopy> {
+    static void construct(u8* dst, u8* src) noexcept(nothrow_move_or_copy_one<T>::value) {
+        holder<T>* src_h = __builtin_launder(reinterpret_cast<holder<T>*>(src));
+        new (static_cast<void*>(dst)) holder<T>(static_cast<T&&>(src_h->value));
+    }
+};
+
+template <typename T>
+struct move_or_copy_one_helper<T, false, true> {
+    static void construct(u8* dst, u8* src) noexcept(nothrow_move_or_copy_one<T>::value) {
+        const holder<T>* src_h = __builtin_launder(reinterpret_cast<const holder<T>*>(src));
+        new (static_cast<void*>(dst)) holder<T>(src_h->value);
+    }
+};
+
 template <size_t I, typename... Ts>
 struct lifecycle_ops;
 
@@ -380,7 +443,7 @@ struct lifecycle_ops<I, Head, Tail...> {
     static constexpr bool nothrow_copy =
         nothrow_copy_one<Head>::value && lifecycle_ops<I + 1, Tail...>::nothrow_copy;
     static constexpr bool nothrow_move =
-        nothrow_move_one<Head>::value && lifecycle_ops<I + 1, Tail...>::nothrow_move;
+        nothrow_move_or_copy_one<Head>::value && lifecycle_ops<I + 1, Tail...>::nothrow_move;
 
     static void destroy(size_t idx, u8* storage) noexcept {
         if (idx == I) {
@@ -402,8 +465,7 @@ struct lifecycle_ops<I, Head, Tail...> {
 
     static void move_construct(size_t idx, u8* dst, u8* src) noexcept(nothrow_move) {
         if (idx == I) {
-            holder<Head>* src_h = __builtin_launder(reinterpret_cast<holder<Head>*>(src));
-            new (static_cast<void*>(dst)) holder<Head>(static_cast<Head&&>(src_h->value));
+            move_or_copy_one_helper<Head>::construct(dst, src);
             return;
         }
         lifecycle_ops<I + 1, Tail...>::move_construct(idx, dst, src);
@@ -571,24 +633,6 @@ struct tagged_union_ctrl<Storage, false, true> : Storage {
 };
 
 template <typename Storage>
-struct tagged_union_ctrl<Storage, true, false> : Storage {
-    tagged_union_ctrl() noexcept = default;
-    tagged_union_ctrl(const tagged_union_ctrl& other) noexcept(Storage::nothrow_copy)
-        : Storage() {
-        this->copy_from(other);
-    }
-    tagged_union_ctrl& operator=(const tagged_union_ctrl& other) noexcept(Storage::nothrow_copy) {
-        if (this != __builtin_addressof(other)) {
-            this->reset_impl();
-            this->copy_from(other);
-        }
-        return *this;
-    }
-    tagged_union_ctrl(tagged_union_ctrl&&) = delete;
-    tagged_union_ctrl& operator=(tagged_union_ctrl&&) = delete;
-};
-
-template <typename Storage>
 struct tagged_union_ctrl<Storage, false, false> : Storage {
     tagged_union_ctrl() noexcept = default;
     tagged_union_ctrl(const tagged_union_ctrl&) = delete;
@@ -613,7 +657,7 @@ class tagged_union
     : public tagged_union_detail::tagged_union_ctrl<
           tagged_union_detail::tagged_union_storage<TagEnum, Ts...>,
           tagged_union_detail::all_copy_constructible<Ts...>::value,
-          tagged_union_detail::all_move_constructible<Ts...>::value> {
+          tagged_union_detail::all_move_or_copy_constructible<Ts...>::value> {
 public:
     using tag_type = TagEnum;
     static constexpr size_t count = sizeof...(Ts);

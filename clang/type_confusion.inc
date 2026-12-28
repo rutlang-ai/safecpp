@@ -2721,8 +2721,35 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             return e;
         }
 
-        void invalidate_escaped_expr(const Expr* e) {
+        void invalidate_escaped_expr(const Expr* e, unsigned depth = 0) {
+            if (!e || depth > 16) return;
             e = unwrap_std_move_forward(e);
+            if (!e) return;
+            if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+                if (bo->getOpcode() == BO_Comma) {
+                    invalidate_escaped_expr(bo->getRHS(), depth + 1);
+                    return;
+                }
+                if (bo->isAssignmentOp()) {
+                    invalidate_escaped_expr(bo->getLHS(), depth + 1);
+                    return;
+                }
+            }
+            if (const auto* oce = dyn_cast<CXXOperatorCallExpr>(e);
+                oce && oce->getOperator() == OO_Equal && oce->getNumArgs() == 2) {
+                invalidate_escaped_expr(oce->getArg(0), depth + 1);
+                return;
+            }
+            if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+                invalidate_escaped_expr(co->getTrueExpr(), depth + 1);
+                invalidate_escaped_expr(co->getFalseExpr(), depth + 1);
+                return;
+            }
+            if (const auto* bco = dyn_cast<BinaryConditionalOperator>(e)) {
+                invalidate_escaped_expr(bco->getCommon(), depth + 1);
+                invalidate_escaped_expr(bco->getFalseExpr(), depth + 1);
+                return;
+            }
             PathKey key;
             if (extract_path_key(e, key)) {
                 if (key.root != nullptr) {
@@ -2901,9 +2928,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             return true;
         }
 
-        void record_const_alias(const Expr* e) {
-            if (!e) return;
+        void record_const_alias(const Expr* e, unsigned depth = 0) {
+            if (!e || depth > 16) return;
             e = unwrap_std_move_forward(e);
+            if (!e) return;
             if (const auto* uo = dyn_cast_or_null<UnaryOperator>(e);
                 uo && uo->getOpcode() == UO_AddrOf) {
                 e = unwrap_std_move_forward(uo->getSubExpr());
@@ -2911,6 +2939,32 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                        call && call->getBuiltinCallee() == Builtin::BI__builtin_addressof &&
                        call->getNumArgs() == 1) {
                 e = unwrap_std_move_forward(call->getArg(0));
+            }
+            if (!e) return;
+            if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+                if (bo->getOpcode() == BO_Comma) {
+                    record_const_alias(bo->getRHS(), depth + 1);
+                    return;
+                }
+                if (bo->isAssignmentOp()) {
+                    record_const_alias(bo->getLHS(), depth + 1);
+                    return;
+                }
+            }
+            if (const auto* oce = dyn_cast<CXXOperatorCallExpr>(e);
+                oce && oce->getOperator() == OO_Equal && oce->getNumArgs() == 2) {
+                record_const_alias(oce->getArg(0), depth + 1);
+                return;
+            }
+            if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+                record_const_alias(co->getTrueExpr(), depth + 1);
+                record_const_alias(co->getFalseExpr(), depth + 1);
+                return;
+            }
+            if (const auto* bco = dyn_cast<BinaryConditionalOperator>(e)) {
+                record_const_alias(bco->getCommon(), depth + 1);
+                record_const_alias(bco->getFalseExpr(), depth + 1);
+                return;
             }
             PathKey key;
             if (extract_path_key(e, key) && key.root != nullptr) {

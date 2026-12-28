@@ -4840,3 +4840,63 @@ CisUnionDiffCount bad_cis_incompatible_union_count_copy() {
     CisUnionDiffCount copy = o.b.v;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
     return copy;
 }
+
+// Codex P2 regression 80: propagate escapes and const-aliases through glvalue combinators
+void mutate_raw_pair_ref(RawPair& u);
+
+int bad_escape_comma_ref_bind() {
+    RawPair u{.a = 1};
+    RawPair& r = ((void)0, u);
+    r.b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_escape_cond_ref_bind(bool cond) {
+    RawPair u{.a = 1};
+    RawPair u2{.a = 1};
+    RawPair& r = cond ? u : u2;
+    r.b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_escape_comma_mut_call_arg() {
+    RawPair u{.a = 1};
+    mutate_raw_pair_ref(((void)0, u));
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_escape_cond_mut_call_arg(bool cond) {
+    RawPair u{.a = 1};
+    RawPair u2{.a = 1};
+    mutate_raw_pair_ref(cond ? u : u2);
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_escape_comma_addr_of() {
+    RawPair u{.a = 1};
+    RawPair* p = &((void)0, u);
+    p->b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_const_alias_comma_ref_const_cast() {
+    RawPair u{.a = 1};
+    const RawPair& cr = ((void)0, u);
+    const_cast<RawPair&>(cr).b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int bad_escape_assign_expr_ref_bind() {
+    RawPair u{.a = 1};
+    RawPair u2{.a = 1};
+    RawPair& r = (u = u2);
+    r.b = 2.0f;
+    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+int ok_const_alias_comma_without_const_cast() {
+    RawPair u{.a = 1};
+    const RawPair& cr = ((void)0, u);
+    (void)cr;
+    return u.a;
+}

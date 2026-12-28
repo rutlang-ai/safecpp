@@ -66,6 +66,30 @@ struct Pinned {
     }
 };
 
+struct CopyOnly {
+    int value;
+    int* copies;
+    int* dtors;
+
+    explicit CopyOnly(int v, int* c, int* d) noexcept : value(v), copies(c), dtors(d) {}
+    CopyOnly(const CopyOnly& o) noexcept : value(o.value), copies(o.copies), dtors(o.dtors) {
+        if (copies) ++(*copies);
+    }
+    CopyOnly& operator=(const CopyOnly&) = delete;
+    CopyOnly(CopyOnly&&) = delete;
+    CopyOnly& operator=(CopyOnly&&) = delete;
+    ~CopyOnly() noexcept {
+        if (dtors) ++(*dtors);
+    }
+};
+
+struct ThrowingCopyOnly {
+    int v = 0;
+    ThrowingCopyOnly() noexcept = default;
+    ThrowingCopyOnly(const ThrowingCopyOnly& o) noexcept(false) : v(o.v) {}
+    ThrowingCopyOnly(ThrowingCopyOnly&&) = delete;
+};
+
 struct alignas(64) OverAligned {
     unsigned long long words[8];
     explicit OverAligned(unsigned long long seed) noexcept {
@@ -118,6 +142,23 @@ static_assert(!__is_constructible(safecpp::tagged_union<MoveTag, int, Pinned>,
 static_assert(!__is_constructible(safecpp::tagged_union<MoveTag, int, Pinned>,
                                   safecpp::tagged_union<MoveTag, int, Pinned>&&),
               "pinned tagged_union must not be move-constructible");
+static_assert(__is_constructible(safecpp::tagged_union<MoveTag, int, CopyOnly>,
+                                 const safecpp::tagged_union<MoveTag, int, CopyOnly>&),
+              "copy-only tagged_union must be copy-constructible");
+static_assert(__is_constructible(safecpp::tagged_union<MoveTag, int, CopyOnly>,
+                                 safecpp::tagged_union<MoveTag, int, CopyOnly>&&),
+              "copy-only tagged_union must be move-constructible via copy-and-reset");
+static_assert(!__is_constructible(safecpp::tagged_union<MoveTag, MoveOnly, CopyOnly>,
+                                  const safecpp::tagged_union<MoveTag, MoveOnly, CopyOnly>&),
+              "move-only + copy-only tagged_union must not be copy-constructible");
+static_assert(__is_constructible(safecpp::tagged_union<MoveTag, MoveOnly, CopyOnly>,
+                                 safecpp::tagged_union<MoveTag, MoveOnly, CopyOnly>&&),
+              "move-only + copy-only tagged_union must be move-constructible");
+static_assert(
+    !noexcept(safecpp::tagged_union<MoveTag, int, ThrowingCopyOnly>(
+        safecpp::tagged_union_detail::declval_impl<
+            safecpp::tagged_union<MoveTag, int, ThrowingCopyOnly>&&>())),
+    "move of throwing copy-only tagged_union must not be noexcept");
 
 struct ThrowingCopyMove {
     int v = 0;
@@ -278,6 +319,45 @@ int main() {
             EXPECT(!p.has_value() && dtors == 1);
         }
         EXPECT(dtors == 1);
+    }
+
+    // 4b. Copy-only alternative (deleted move ctor/assign): move copies and empties source
+    {
+        int copies = 0;
+        int dtors = 0;
+        {
+            using CU = tagged_union<MoveTag, int, CopyOnly>;
+            auto i1 = CU::make<0>(7);
+            CU i2(static_cast<CU&&>(i1));
+            EXPECT(!i1.has_value() && i2.is<0>() && i2.get_or_trap<0>() == 7);
+            CU i3;
+            i3 = static_cast<CU&&>(i2);
+            EXPECT(!i2.has_value() && i3.is<0>() && i3.get_or_trap<0>() == 7);
+
+            auto c1 = CU::make<1>(55, &copies, &dtors);
+            CU c2(static_cast<CU&&>(c1));
+            EXPECT(!c1.has_value() && c2.is<1>() && c2.get_or_trap<1>().value == 55);
+            EXPECT(copies == 1 && dtors == 1);
+            CU c3;
+            c3 = static_cast<CU&&>(c2);
+            EXPECT(!c2.has_value() && c3.is<1>() && c3.get_or_trap<1>().value == 55);
+            EXPECT(copies == 2 && dtors == 2);
+        }
+        EXPECT(copies == 2 && dtors == 3);
+
+        int mc_copies = 0;
+        int mc_dtors = 0;
+        {
+            using MCU = tagged_union<MoveTag, MoveOnly, CopyOnly>;
+            auto m1 = MCU::make<0>(12, &mc_dtors);
+            MCU m2(static_cast<MCU&&>(m1));
+            EXPECT(!m1.has_value() && m2.is<0>() && m2.get_or_trap<0>().value == 12);
+            auto co1 = MCU::make<1>(34, &mc_copies, &mc_dtors);
+            m2 = static_cast<MCU&&>(co1);
+            EXPECT(!co1.has_value() && m2.is<1>() && m2.get_or_trap<1>().value == 34);
+            EXPECT(mc_copies == 1);
+        }
+        EXPECT(mc_dtors == 4);
     }
 
     // 5. Duplicate alternative types + overloaded operator&

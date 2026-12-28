@@ -5443,6 +5443,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             const bool has_size = !arg_ty.isNull() && size_and_align_for_type(arg_ty, bytes);
             bool indirect_record = false;
             bool indirect_vector = false;
+            bool indirect_scalar = false;
             if (has_size) {
                 const RecordDecl* rd = arg_ty->getAsRecordDecl();
                 indirect_record = rd &&
@@ -5451,17 +5452,25 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 // Microsoft x64 passes vectors wider than one eightbyte by
                 // pointer, with a caller-owned temporary even in a register slot.
                 indirect_vector = arg_ty->isVectorType() && bytes > 8;
-                if (indirect_record || indirect_vector) {
-                    // Microsoft x64 passes large records and vectors through a
-                    // caller-owned temporary and puts only its pointer in the ABI
-                    // slot. The temporary remains necessary even when the pointer
-                    // itself fits in one of the four register slots.
+                // Clang also passes wide arithmetic scalars by pointer for
+                // Win64 calls (for example __int128, _Float128, _Complex
+                // double, and x87 long double on non-Windows x86-64 targets).
+                indirect_scalar =
+                    arg_ty->isArithmeticType() && bytes > 8 &&
+                    !arg_ty->isVectorType();
+                if (indirect_record || indirect_vector || indirect_scalar) {
+                    // Microsoft x64 passes large records, vectors, and arithmetic
+                    // values through a caller-owned temporary and puts only its
+                    // pointer in the ABI slot. The temporary remains necessary
+                    // even when the pointer itself fits in one of the four slots.
                     call_bytes = saturating_add_u64(call_bytes, bytes);
                 }
             }
             if (hidden_slots + slot_index >= 4) {
-                const uint64_t slot_bytes = indirect_record || indirect_vector || !has_size
-                    ? 8 : std::max<uint64_t>(8, align_up_saturating(bytes, 8));
+                const bool indirect =
+                    indirect_record || indirect_vector || indirect_scalar || !has_size;
+                const uint64_t slot_bytes =
+                    indirect ? 8 : std::max<uint64_t>(8, align_up_saturating(bytes, 8));
                 call_bytes = saturating_add_u64(call_bytes, slot_bytes);
             }
         }

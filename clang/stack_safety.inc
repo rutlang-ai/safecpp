@@ -6170,6 +6170,13 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     continue;
                 }
                 if (auto cf = elem.getAs<CFGCleanupFunction>()) {
+                    // A cleanup callback receives the address of its local,
+                    // and may also mutate anything reachable through aliases
+                    // stored in that local. Treat the cleanup local as an
+                    // escape before later CFG elements use value proofs.
+                    if (const VarDecl* var = cf->getVarDecl()) {
+                        escape_var(state, var);
+                    }
                     if (eh_targets && context.getLangOpts().CXXExceptions &&
                         !var_enclosing_tries.empty()) {
                         if (const VarDecl* var = cf->getVarDecl();
@@ -6594,6 +6601,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 }
                 if (auto cf = elem.getAs<CFGCleanupFunction>()) {
                     if (const VarDecl* var = cf->getVarDecl()) {
+                        escape_var(state, var);
                         seen_dtor_vars.insert(var);
                         if (context.getLangOpts().CXXExceptions &&
                             func_decl_may_throw(cf->getFunctionDecl())) {

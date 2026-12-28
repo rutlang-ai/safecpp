@@ -5762,6 +5762,29 @@ void ok_cleanup_attr_dead_branch() {
     }
 }
 
+void cleanup_mutates_const_depth_alias(const unsigned** p) noexcept {
+    *const_cast<unsigned*>(*p) = 2;
+}
+unsigned bad_cleanup_mutates_const_depth_alias(unsigned d) {
+    if (!d) return 0;
+    {
+        const unsigned* p __attribute__((cleanup(cleanup_mutates_const_depth_alias))) = &d;
+    }
+    return 1 + bad_cleanup_mutates_const_depth_alias(d - 1);  // expected-warning {{recursive call to 'bad_cleanup_mutates_const_depth_alias' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+unsigned ok_function_scope_cleanup_after_recursive_argument(unsigned d) {
+    if (!d) return 0;
+    const unsigned* p __attribute__((cleanup(cleanup_mutates_const_depth_alias))) = &d;
+    return 1 + ok_function_scope_cleanup_after_recursive_argument(d - 1);
+}
+
+void cleanup_unrelated_local(int*) noexcept {}
+unsigned ok_cleanup_unrelated_local_depth(unsigned d) {
+    if (!d) return 0;
+    int local __attribute__((cleanup(cleanup_unrelated_local))) = 0;
+    return 1 + ok_cleanup_unrelated_local_depth(d - 1);
+}
+
 [[noreturn]] void cleanup_stop() noexcept;
 void ok_cleanup_attr_noreturn();
 void cleanup_noreturn_cb(int*) { ok_cleanup_attr_noreturn(); }

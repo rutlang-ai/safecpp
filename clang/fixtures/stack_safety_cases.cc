@@ -5261,6 +5261,50 @@ void ok_range_for_small_range(SmallIterRange& r) {
     }
 }
 
+struct DestructorCycleIter {
+    ~DestructorCycleIter();
+    int operator*() const;
+    DestructorCycleIter& operator++();
+    bool operator!=(const DestructorCycleIter&) const;
+};
+struct DestructorCycleRange {
+    DestructorCycleIter begin();
+    DestructorCycleIter end();
+};
+void bad_range_for_iterator_destructor_cycle();
+DestructorCycleIter::~DestructorCycleIter() { bad_range_for_iterator_destructor_cycle(); }  // expected-warning {{mutually recursive call to 'bad_range_for_iterator_destructor_cycle' participates in an unbounded cycle with '~DestructorCycleIter' (has no bounded depth guard or safecpp::recursion_budget descent)}}
+void bad_range_for_iterator_destructor_cycle() {
+    DestructorCycleRange r;
+    for (int x : r) { consume_range_elem(x); }  // expected-warning {{mutually recursive call to '~DestructorCycleIter' participates in an unbounded cycle with 'bad_range_for_iterator_destructor_cycle' (via implicit destructor '~DestructorCycleIter' has no bounded depth guard)}}
+}
+
+extern void win64_six_ints(int, int, int, int, int, int) __attribute__((ms_abi));
+void bad_ms_abi_outgoing_stack() {  // expected-warning {{stack frame size of 'bad_ms_abi_outgoing_stack' (16400 bytes) exceeds limit (16384 bytes)}}
+    char b[16340];
+    win64_six_ints(1, 2, 3, 4, 5, 6);
+    (void)b;
+}
+void ok_ms_abi_outgoing_stack() {
+    char b[16000];
+    win64_six_ints(1, 2, 3, 4, 5, 6);
+    (void)b;
+}
+struct StaticMsAbiSubscript {
+    static int operator[](int, int, int, int, int) __attribute__((ms_abi));
+};
+void bad_ms_abi_static_subscript_slots() {  // expected-warning {{stack frame size of 'bad_ms_abi_static_subscript_slots' (16393 bytes) exceeds limit (16384 bytes)}}
+    char b[16344];
+    StaticMsAbiSubscript obj;
+    (void)obj[1, 2, 3, 4, 5];
+    (void)b;
+}
+void ok_ms_abi_static_subscript_slots() {
+    char b[16312];
+    StaticMsAbiSubscript obj;
+    (void)obj[1, 2, 3, 4, 5];
+    (void)b;
+}
+
 // ---------------------------------------------------------------------------
 // Round 50 regression: resolve final overrider with using-declaration on concrete receiver
 // ---------------------------------------------------------------------------

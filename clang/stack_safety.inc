@@ -3291,8 +3291,8 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             if (!st) return true;
             if (auto* ds = dyn_cast<DeclStmt>(st)) {
                 for (Decl* d : ds->decls()) {
-                    if (auto* var = dyn_cast<VarDecl>(d)) {
-                        if (var->getInit() && !TraverseStmt(var->getInit())) return false;
+                    if (auto* var = dyn_cast<VarDecl>(d); var && !TraverseVarDecl(var)) {
+                        return false;
                     }
                 }
                 return true;
@@ -5266,6 +5266,81 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                             total_arg_bytes);
         }
 
+        void record_win64_call(const CallExpr* call,
+                               const FunctionDecl* callee,
+                               const FunctionProtoType* indirect_proto) {
+            uint64_t call_bytes = 32;  // Microsoft x64 shadow space.
+            unsigned hidden_slots = 0;
+            if (callee && isa<CXXMethodDecl>(callee) &&
+                !cast<CXXMethodDecl>(callee)->isStatic() && !isa<CXXOperatorCallExpr>(call)) {
+                ++hidden_slots;
+            }
+            QualType return_ty = callee ? callee->getReturnType()
+                                        : (indirect_proto ? indirect_proto->getReturnType()
+                                                          : QualType());
+            if (!return_ty.isNull() && !return_ty->isVoidType() &&
+                (return_ty->isDependentType() || return_ty->isIncompleteType())) {
+                ++hidden_slots;
+            } else if (!return_ty.isNull() && !return_ty->isVoidType() &&
+                       return_ty->isRecordType()) {
+                uint64_t return_bytes = 0;
+                const RecordDecl* rd = return_ty->getAsRecordDecl();
+                if (!size_and_align_for_type(return_ty, return_bytes) ||
+                    ((return_bytes != 1 && return_bytes != 2 && return_bytes != 4 &&
+                      return_bytes != 8) ||
+                     (rd && !rd->canPassInRegisters()))) {
+                    ++hidden_slots;
+                }
+            }
+            for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                QualType arg_ty = call->getArg(i)->getType();
+                unsigned pidx = i;
+                const auto* op_call = dyn_cast<CXXOperatorCallExpr>(call);
+                const auto* method = dyn_cast_or_null<CXXMethodDecl>(callee);
+                const bool is_member_operator = op_call && method && !method->isStatic();
+                const bool is_static_subscript = op_call && method && method->isStatic() &&
+                    op_call->getOperator() == OO_Subscript;
+                if (is_static_subscript && i == 0) {
+                    // C++23 keeps the syntactic object in the AST, but a static
+                    // operator[] has no implicit object parameter in the ABI.
+                    continue;
+                }
+                if (is_static_subscript) pidx = i - 1;
+                if (is_member_operator) {
+                    if (i == 0) {
+                        // The explicit object argument occupies the first Win64 slot.
+                        if (hidden_slots + i >= 4) call_bytes = saturating_add_u64(call_bytes, 8);
+                        continue;
+                    }
+                    pidx = i - 1;
+                }
+                if (callee && pidx < callee->getNumParams()) {
+                    arg_ty = callee->getParamDecl(pidx)->getType();
+                } else if (indirect_proto && pidx < indirect_proto->getNumParams()) {
+                    arg_ty = indirect_proto->getParamType(pidx);
+                }
+                uint64_t bytes = 0;
+                if (!size_and_align_for_type(arg_ty, bytes)) bytes = 8;
+                const RecordDecl* rd = arg_ty->getAsRecordDecl();
+                const bool indirect_record = rd &&
+                    ((bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8) ||
+                     !rd->canPassInRegisters());
+                const uint64_t slot_bytes = indirect_record
+                                            ? 8
+                                            : std::max<uint64_t>(
+                                                  8, align_up_saturating(bytes, 8));
+                const unsigned slot_index = is_static_subscript ? pidx : i;
+                if (hidden_slots + slot_index >= 4) {
+                    call_bytes = saturating_add_u64(call_bytes, slot_bytes);
+                }
+            }
+            outgoing_args.emplace_back(effective_range(call), call_bytes);
+            full_expr_outgoing_bytes = saturating_add_u64(full_expr_outgoing_bytes, call_bytes);
+            if (full_expr_outgoing_bytes > max_outgoing_bytes) {
+                max_outgoing_bytes = full_expr_outgoing_bytes;
+            }
+        }
+
         void record_var(const VarDecl* var, bool is_param) {
             if (!var || var->isInvalidDecl() || !seen.insert(var).second) return;
             const QualType t = var->getType();
@@ -5491,6 +5566,21 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             const FunctionDecl* callee = call->getDirectCallee();
             const FunctionProtoType* indirect_proto =
                 callee ? nullptr : resolve_indirect_proto(call->getCallee());
+            const CallingConv call_conv =
+                callee ? callee->getType()->castAs<FunctionType>()->getCallConv()
+                       : (indirect_proto ? indirect_proto->getCallConv() : CC_C);
+            const auto& target = ctx.getTargetInfo().getTriple();
+            const bool is_win64_abi = call_conv == CC_Win64 ||
+                (target.getArch() == llvm::Triple::x86_64 && target.isOSWindows() &&
+                 call_conv != CC_X86_64SysV);
+            if (is_win64_abi) {
+                record_win64_call(call, callee, indirect_proto);
+                if (call->isPRValue() && !call->getType().isNull() &&
+                    !call->getType()->isVoidType() && !is_elided_prvalue_result(call)) {
+                    record_prvalue_temp(call);
+                }
+                return true;
+            }
             CallArgRegs regs;
             if (!call->isTypeDependent() && returns_indirectly(call->getCallReturnType(ctx))) {
                 regs.gpr_used = 1;  // Hidden System V x86-64 `sret` return pointer.

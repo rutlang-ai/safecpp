@@ -3818,4 +3818,175 @@ void good_rule_d_lambda_unconditional_wipe_only() {
     w();
 }
 
+// Codex round 34 (PRRT_kwDOWaTJHM7JdH3h): preserve offset taint through pointer inc/dec & assigns.
+u8 bad_rule_c_ptr_inc_dec_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = table + secret;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 a = *++p;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 b = *p++;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 c = *--p;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 d = *p--;
+    return static_cast<u8>(a ^ b ^ c ^ d);
+}
+
+u8 bad_rule_c_ptr_assign_compound_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    const u8* p = table;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 a = *(p = table + secret);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 b = *(p += 1);
+    const u8* q = table;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 c = *(q += secret);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 d = *(use_public(1), p);
+    return static_cast<u8>(a ^ b ^ c ^ d);
+}
+
+u8 good_rule_c_clean_ptr_inc(const u8* table) {
+    const u8* p = table;
+    const u8 a = *++p;
+    const u8 b = *p++;
+    const u8 c = *(p += 1);
+    return static_cast<u8>(a ^ b ^ c);
+}
+
+// Codex round 34 (PRRT_kwDOWaTJHM7JdH3l): retain pointer-field offset taint in arrays of records.
+struct OuterArrayHolder {
+    PtrGetterHolder arr[2];
+};
+
+u8 bad_rule_c_record_array_offset(const u8* table, u8 secret SAFECPP_SENSITIVE, size_t idx) {
+    PtrGetterHolder h1[1]{{table + secret}};
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 a = *h1[0].p;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 b = *(*h1).p;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 c = *h1->p;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 d = *h1[0].get();
+
+    PtrGetterHolder h2[2]{{table}, {table + secret}};
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 e = *h2[idx].p;
+    // Weak overwrite of h2[0].p must not clear h2[1].p's taint.
+    h2[0].p = table;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 f = *h2[1].p;
+
+    PtrGetterHolder h3[1][1]{{{table + secret}}};
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 g = *h3[0][0].p;
+
+    OuterArrayHolder o{{{table}, {table + secret}}};
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 h = *o.arr[0].p;
+
+    return static_cast<u8>(a ^ b ^ c ^ d ^ e ^ f ^ g ^ h);
+}
+
+u8 good_rule_c_record_array_clean(const u8* table) {
+    PtrGetterHolder h[2]{{table}, {table + 1}};
+    return static_cast<u8>(*h[0].p ^ *h[1].p);
+}
+
+// Sol r34 follow-up: dot-member tail resolution in expr_has_tainted_pointer_offset().
+struct PtrHolderWithClean {
+    const u8* p;
+    const u8* clean;
+};
+
+struct OuterNestedPtrHolder {
+    PtrHolderWithClean h;
+};
+
+struct OuterArrayWithClean {
+    PtrHolderWithClean arr[2];
+};
+
+u8 bad_rule_c_dot_member_tail_deref(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    OuterNestedPtrHolder o{{table + secret, table}};
+    PtrHolderWithClean* p = &o.h;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 a = *(*p).p;
+    OuterNestedPtrHolder* op = &o;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 b = *(*op).h.p;
+
+    OuterArrayWithClean oa{{{table, table}, {table + secret, table}}};
+    PtrHolderWithClean* ptr = oa.arr;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 c = *ptr[0].p;
+    OuterArrayWithClean* oap = &oa;
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    const u8 d = *(*oap).arr[0].p;
+
+    return static_cast<u8>(a ^ b ^ c ^ d);
+}
+
+u8 good_rule_c_dot_member_tail_clean_sibling(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    OuterNestedPtrHolder o{{table + secret, table}};
+    PtrHolderWithClean* p = &o.h;
+    const u8 a = *(*p).clean;
+    OuterNestedPtrHolder* op = &o;
+    const u8 b = *(*op).h.clean;
+
+    OuterArrayWithClean oa{{{table, table}, {table + secret, table}}};
+    PtrHolderWithClean* ptr = oa.arr;
+    const u8 c = *ptr[0].clean;
+
+    return static_cast<u8>(a ^ b ^ c);
+}
+
+// Sol r34 follow-up: apply_record_ptr_field_targets() crossed_array & weaken parity.
+void bad_rule_d_record_array_elem_copy() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[16]{};
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[16]{};
+    MutPtrHolder h2[2]{{k1}, {k2}};
+    MutPtrHolder copy = h2[0];
+    fill_bytes(copy.p, sizeof(k1));
+}
+
+void bad_rule_d_record_array_copy_weakens() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k1')}}
+    SAFECPP_SENSITIVE u8 k1[16]{};
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('k2')}}
+    SAFECPP_SENSITIVE u8 k2[16]{};
+    MutPtrHolder a{k1};
+    MutPtrHolder b{k2};
+    MutPtrHolder h[2]{a, b};
+    fill_bytes(h[0].p, sizeof(k1));
+    // Weakened array-merged target must not prove erasure of k1 or k2.
+    safecpp::secure_zero(h[0].p, sizeof(k1));
+}
+
+u8 bad_rule_c_record_array_elem_copy(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    PtrGetterHolder h2[2]{{table}, {table + secret}};
+    PtrGetterHolder copy = h2[0];
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *copy.p;
+}
+
+// Sol r34 parity: ctor member-initializer array of records & C++20 paren-list array init.
+struct CtorArrayHolder {
+    PtrGetterHolder arr[2];
+    u8 read_val;
+    CtorArrayHolder(const u8* table, u8 secret SAFECPP_SENSITIVE)
+        : arr{{table}, {table + secret}},
+          // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+          read_val(*arr[0].p) {}
+};
+
+u8 bad_rule_c_paren_list_record_array(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    PtrGetterHolder paren_arr[2]({table}, {table + secret});
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    return *paren_arr[0].p;
+}
+
 }  // namespace crypto_cases

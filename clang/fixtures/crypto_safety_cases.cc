@@ -1930,4 +1930,73 @@ void good_rule_d_ctor_const_ref_does_not_dirty() {
     (void)reader;
 }
 
+// Codex round 15 (PRRT_kwDOWaTJHM7Ja8ng): resolve pointer aliases from lambda init-captures.
+void bad_rule_d_lambda_init_capture_ptr() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    auto fill = [p = key] { fill_bytes(p, 32); };
+    fill();
+}
+
+u8 bad_rule_c_lambda_init_capture_ptr_offset(const u8* table, u8 secret SAFECPP_SENSITIVE) {
+    auto read = [p = table + secret] {
+        // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+        return *p;
+    };
+    return read();
+}
+
+void bad_rule_d_lambda_init_capture_ref() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    auto fill = [&r = key] { fill_bytes(r, 32); };
+    fill();
+}
+
+void bad_rule_d_lambda_init_capture_holder() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    auto fill = [h = MutPtrHolder{key}] { fill_bytes(h.p, 32); };
+    fill();
+}
+
+void good_rule_d_lambda_init_capture_copy_array_unrelated() {
+    u8 pub[32]{};
+    auto f = [p = pub] { fill_bytes(p, 32); };
+    f();
+}
+
+// Codex round 15 (PRRT_kwDOWaTJHM7Ja8nk): track mutations through non-const rvalue-ref params.
+void fill_key_rv(RawKey&& k);
+void redirect_rv(u8*&& p, u8* other);
+void extract_rv(u8 secret, u8&& out);
+void observe_rv(const RawKey&& k);
+
+void bad_rule_d_rvalue_ref_param_fills_key() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    RawKey key{};
+    fill_key_rv(static_cast<RawKey&&>(key));
+}
+
+void bad_rule_d_rvalue_ref_ptr_redirects(u8* other) {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE u8 key[32]{};
+    fill_bytes(key, sizeof(key));
+    u8* p = key;
+    redirect_rv(static_cast<u8*&&>(p), other);
+    safecpp::secure_zero(p, sizeof(key));
+}
+
+void bad_rule_c_rvalue_ref_out_taints(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = 0;
+    extract_rv(secret, static_cast<u8&&>(out));
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(1);
+}
+
+void good_rule_d_const_rvalue_ref_does_not_dirty() {
+    RawKey key{};
+    observe_rv(static_cast<const RawKey&&>(key));
+}
+
 }  // namespace crypto_cases

@@ -365,45 +365,125 @@ bool is_container_record_type(QualType qt) {
            !is_iterator_like_type(canon);
 }
 
-bool is_container_mutating_method(const CXXMethodDecl* md) {
-    if (!md) return false;
-    if (decl_has_annotation_any_redecl(md, "safecpp.invalidates")) return true;
-    const OverloadedOperatorKind ook = md->getOverloadedOperator();
-    if (ook == OO_PlusEqual || ook == OO_Equal) return true;
-    if (!md->getIdentifier()) return false;
-    const llvm::StringRef name = md->getName();
+enum class ContainerFamily : uint8_t {
+    Other = 0,
+    UnorderedNode = 1,
+    OrderedNode = 2,
+    FlatAssoc = 3,
+};
+
+ContainerFamily classify_container_family(const CXXRecordDecl* parent) {
+    if (!parent || !parent->getIdentifier()) return ContainerFamily::Other;
+    const llvm::StringRef name = parent->getName();
+    if (parent->isInStdNamespace()) {
+        if (name == "unordered_map" || name == "unordered_multimap" ||
+            name == "unordered_set" || name == "unordered_multiset") {
+            return ContainerFamily::UnorderedNode;
+        }
+        if (name == "map" || name == "multimap" || name == "set" || name == "multiset") {
+            return ContainerFamily::OrderedNode;
+        }
+        if (name == "flat_map" || name == "flat_set" ||
+            name == "flat_multimap" || name == "flat_multiset") {
+            return ContainerFamily::FlatAssoc;
+        }
+    } else {
+        if (name == "node_hash_map" || name == "node_hash_set" ||
+            name == "unordered_node_map" || name == "unordered_node_set") {
+            return ContainerFamily::UnorderedNode;
+        }
+        if (name == "flat_map" || name == "flat_set" || name == "flat_multimap" ||
+            name == "flat_multiset" || name == "flat_hash_map" || name == "flat_hash_set" ||
+            name == "unordered_flat_map" || name == "unordered_flat_set" ||
+            name == "DenseMap" || name == "DenseSet") {
+            return ContainerFamily::FlatAssoc;
+        }
+    }
+    return ContainerFamily::Other;
+}
+
+bool is_assoc_inserting_or_rehashing_method_name(llvm::StringRef name) {
+    return name == "insert" || name == "insert_range" || name == "emplace" ||
+           name == "emplace_hint" || name == "try_emplace" || name == "insert_or_assign" ||
+           name == "rehash" || name == "reserve" || name == "merge";
+}
+
+bool is_assoc_destructive_method_name(llvm::StringRef name) {
+    return name == "clear" || name == "erase" || name == "extract" || name == "swap";
+}
+
+bool is_general_container_mutating_method_name(llvm::StringRef name) {
     return name == "push_back" || name == "emplace_back" || name == "pop_back" ||
            name == "push_front" || name == "emplace_front" || name == "pop_front" ||
-           name == "insert" || name == "emplace" || name == "erase" || name == "clear" ||
-           name == "resize" || name == "reserve" || name == "shrink_to_fit" ||
-           name == "append" || name == "assign" || name == "rehash" || name == "swap";
+           name == "append_range" || name == "prepend_range" || name == "insert_range" ||
+           name == "assign_range" || name == "insert" || name == "emplace" ||
+           name == "emplace_hint" || name == "try_emplace" || name == "insert_or_assign" ||
+           name == "erase" || name == "extract" || name == "clear" || name == "resize" ||
+           name == "resize_and_overwrite" || name == "reserve" || name == "shrink_to_fit" ||
+           name == "append" || name == "assign" || name == "replace" ||
+           name == "replace_with_range" || name == "rehash" || name == "merge" ||
+           name == "swap";
 }
 
 InvalidationKind container_invalidation_kind(const CXXMethodDecl* md) {
     if (!md) return InvalidationKind::None;
-    if (is_container_mutating_method(md)) return InvalidationKind::All;
-    if (md->getOverloadedOperator() == OO_Subscript && !md->isConst()) {
-        if (const CXXRecordDecl* parent = md->getParent()) {
-            if (parent->getIdentifier()) {
-                const llvm::StringRef name = parent->getName();
-                if (parent->isInStdNamespace()) {
-                    if (name == "unordered_map" || name == "unordered_multimap") {
-                        return InvalidationKind::IteratorsOnly;
-                    }
-                    if (name == "flat_map") {
-                        return InvalidationKind::All;
-                    }
-                } else {
-                    if (name == "flat_hash_map" || name == "unordered_flat_map" ||
-                        name == "DenseMap") {
-                        return InvalidationKind::All;
-                    }
-                    if (name == "node_hash_map") {
-                        return InvalidationKind::IteratorsOnly;
-                    }
-                }
+    if (decl_has_annotation_any_redecl(md, "safecpp.invalidates")) {
+        return InvalidationKind::All;
+    }
+    if (md->isConst()) return InvalidationKind::None;
+
+    const OverloadedOperatorKind ook = md->getOverloadedOperator();
+    if (ook == OO_Equal || ook == OO_PlusEqual) return InvalidationKind::All;
+
+    const ContainerFamily family = classify_container_family(md->getParent());
+    if (ook == OO_Subscript) {
+        if (family == ContainerFamily::UnorderedNode) return InvalidationKind::IteratorsOnly;
+        if (family == ContainerFamily::FlatAssoc) return InvalidationKind::All;
+        return InvalidationKind::None;
+    }
+
+    if (!md->getIdentifier()) return InvalidationKind::None;
+    const llvm::StringRef name = md->getName();
+
+    switch (family) {
+        case ContainerFamily::UnorderedNode:
+            if (is_assoc_destructive_method_name(name)) return InvalidationKind::All;
+            if (is_assoc_inserting_or_rehashing_method_name(name)) {
+                return InvalidationKind::IteratorsOnly;
             }
-        }
+            return InvalidationKind::None;
+
+        case ContainerFamily::OrderedNode:
+            if (is_assoc_destructive_method_name(name)) return InvalidationKind::All;
+            return InvalidationKind::None;
+
+        case ContainerFamily::FlatAssoc:
+            if (is_assoc_destructive_method_name(name) ||
+                is_assoc_inserting_or_rehashing_method_name(name) || name == "replace" ||
+                name == "shrink_to_fit" || name == "shrink_and_clear") {
+                return InvalidationKind::All;
+            }
+            return InvalidationKind::None;
+
+        case ContainerFamily::Other:
+            return is_general_container_mutating_method_name(name) ? InvalidationKind::All
+                                                                   : InvalidationKind::None;
+    }
+    return InvalidationKind::None;
+}
+
+InvalidationKind merge_source_invalidation_kind(const CXXMethodDecl* md, const Expr* arg) {
+    if (!md || md->isConst() || !arg) return InvalidationKind::None;
+    const ContainerFamily parent_family = classify_container_family(md->getParent());
+    if (parent_family == ContainerFamily::Other) return InvalidationKind::None;
+    const QualType arg_ty = arg->getType().getNonReferenceType().getCanonicalType();
+    const ContainerFamily arg_family = classify_container_family(arg_ty->getAsCXXRecordDecl());
+    if (arg_family == ContainerFamily::UnorderedNode ||
+        arg_family == ContainerFamily::OrderedNode) {
+        return InvalidationKind::IteratorsOnly;
+    }
+    if (arg_family == ContainerFamily::FlatAssoc) {
+        return InvalidationKind::All;
     }
     return InvalidationKind::None;
 }
@@ -413,7 +493,13 @@ bool is_possible_iterator_type(QualType qt) {
     if (qt->isReferenceType()) return false;
     const QualType canon = qt.getCanonicalType();
     if (canon->isPointerType() && !canon->isFunctionPointerType()) return true;
-    if (canon->isRecordType()) return true;
+    if (const CXXRecordDecl* rd = canon->getAsCXXRecordDecl()) {
+        if (rd->isInStdNamespace() && rd->getIdentifier()) {
+            const llvm::StringRef name = rd->getName();
+            if (name == "pair" || name == "tuple") return false;
+        }
+        return true;
+    }
     return false;
 }
 
@@ -423,8 +509,9 @@ bool is_iterator_returning_method(const CXXMethodDecl* md) {
     const llvm::StringRef name = md->getName();
     return name == "begin" || name == "cbegin" || name == "end" || name == "cend" ||
            name == "rbegin" || name == "crbegin" || name == "rend" || name == "crend" ||
-           name == "insert" || name == "emplace" || name == "erase" || name == "find" ||
-           name == "lower_bound" || name == "upper_bound";
+           name == "insert" || name == "insert_range" || name == "emplace" ||
+           name == "emplace_hint" || name == "try_emplace" || name == "insert_or_assign" ||
+           name == "erase" || name == "find" || name == "lower_bound" || name == "upper_bound";
 }
 
 bool is_container_alias_method(const CXXMethodDecl* md) {
@@ -454,7 +541,8 @@ bool is_container_alias_method(const CXXMethodDecl* md) {
 }
 
 bool is_resetting_method_name(llvm::StringRef name) {
-    return name == "clear" || name == "reset" || name == "assign" || name == "emplace";
+    return name == "clear" || name == "reset" || name == "assign" || name == "assign_range" ||
+           name == "emplace";
 }
 
 bool is_noreturn_call(const CallExpr* call) {
@@ -1651,10 +1739,38 @@ private:
             return;
         }
 
-        if (allow_direct_container_var) {
-            if (const auto* me = dyn_cast<MemberExpr>(e)) {
-                if (is_container_record_type(me->getType())) {
-                    extract_container_keys(me, st, out);
+        if (const auto* me = dyn_cast<MemberExpr>(e)) {
+            if (allow_direct_container_var && is_container_record_type(me->getType())) {
+                extract_container_keys(me, st, out);
+                return;
+            }
+            if (const auto* fd = dyn_cast_or_null<FieldDecl>(me->getMemberDecl())) {
+                if (fd->getIdentifier()) {
+                    const llvm::StringRef fname = fd->getName();
+                    const auto* parent = dyn_cast_or_null<CXXRecordDecl>(fd->getParent());
+                    if (parent && parent->isInStdNamespace() && parent->getIdentifier() &&
+                        parent->getName() == "pair" &&
+                        (fname == "first" || fname == "second") &&
+                        is_iterator_like_type(me->getType())) {
+                        if (const auto* base_mcall = dyn_cast_or_null<CXXMemberCallExpr>(
+                                strip_transparent(me->getBase()))) {
+                            const CXXMethodDecl* bmd = base_mcall->getMethodDecl();
+                            if (bmd && bmd->getIdentifier()) {
+                                const llvm::StringRef bname = bmd->getName();
+                                const bool matches =
+                                    (fname == "first" &&
+                                     (bname == "insert" || bname == "emplace" ||
+                                      bname == "try_emplace" || bname == "insert_or_assign" ||
+                                      bname == "equal_range")) ||
+                                    (fname == "second" && bname == "equal_range");
+                                if (matches) {
+                                    if (const Expr* obj = base_mcall->getImplicitObjectArgument()) {
+                                        extract_container_receiver_origins(obj, st, out);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3318,7 +3434,8 @@ private:
             }
 
             // Check (b): container mutation invalidates derived aliases.
-            // Member `swap(other)` mutates both the receiver and the argument container.
+            // Member `swap(other)` mutates both the receiver and the argument container;
+            // associative `merge(source)` extracts elements from `source`.
             if (md && obj) {
                 const InvalidationKind inv_kind = container_invalidation_kind(md);
                 if (inv_kind != InvalidationKind::None) {
@@ -3330,6 +3447,16 @@ private:
                         ContainerKeyList arg_cks;
                         extract_container_keys(mcall->getArg(0), st, arg_cks);
                         st.invalidate_containers(arg_cks, inv_kind);
+                    }
+                }
+                if (md->getIdentifier() && md->getName() == "merge" &&
+                    mcall->getNumArgs() == 1) {
+                    const InvalidationKind src_kind =
+                        merge_source_invalidation_kind(md, mcall->getArg(0));
+                    if (src_kind != InvalidationKind::None) {
+                        ContainerKeyList arg_cks;
+                        extract_container_keys(mcall->getArg(0), st, arg_cks);
+                        st.invalidate_containers(arg_cks, src_kind);
                     }
                 }
             }
@@ -3496,6 +3623,15 @@ private:
                     extract_container_keys(call->getArg(i), st, cks);
                     st.invalidate_containers(cks);
                 }
+            }
+
+            // C++20 `std::erase(c, val)` / `std::erase_if(c, pred)` mutate container `c`.
+            if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                (callee->getName() == "erase" || callee->getName() == "erase_if") &&
+                call->getNumArgs() >= 2) {
+                ContainerKeyList cks;
+                extract_container_keys(call->getArg(0), st, cks);
+                st.invalidate_containers(cks);
             }
 
             if (is_noreturn_call(call)) st.terminated = true;

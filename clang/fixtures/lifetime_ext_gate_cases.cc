@@ -126,6 +126,12 @@ struct [[clang::annotate("safecpp.allow_view_field")]] TestIterator {
     bool operator!=(const TestIterator& o) const { return p != o.p; }
 };
 
+template <typename T1, typename T2>
+struct [[clang::annotate("safecpp.allow_view_field")]] pair {
+    T1 first;
+    T2 second;
+};
+
 template <typename T>
 class [[clang::annotate("safecpp.allow_view_field")]] vector {
     T* buf_ = nullptr;
@@ -194,6 +200,19 @@ public:
     void reserve(size_t) {}
     void shrink_to_fit() {}
     void assign(size_t n, const T&) { sz_ = n; }
+    template <typename R>
+    void append_range(R&&) {
+        ++sz_;
+    }
+    template <typename R>
+    iterator insert_range(iterator pos, R&&) {
+        ++sz_;
+        return pos;
+    }
+    template <typename R>
+    void assign_range(R&&) {
+        sz_ = 1;
+    }
     void swap(vector& o) noexcept {
         auto* b = buf_;
         buf_ = o.buf_;
@@ -247,6 +266,19 @@ public:
     void clear() { sz_ = 0; }
     void reserve(size_t) {}
     void resize(size_t n) { sz_ = n; }
+    template <typename Op>
+    void resize_and_overwrite(size_t n, Op) {
+        sz_ = n;
+    }
+    string& replace(size_t, size_t, const char*) { return *this; }
+    template <typename R>
+    string& replace_with_range(iterator, iterator, R&&) {
+        return *this;
+    }
+    template <typename R>
+    void append_range(R&&) {
+        ++sz_;
+    }
     void swap(string& o) noexcept {
         auto* b = buf_;
         buf_ = o.buf_;
@@ -258,21 +290,113 @@ public:
     }
 };
 
+template <typename T>
+class [[clang::annotate("safecpp.allow_view_field")]] deque {
+    T* buf_ = nullptr;
+    size_t sz_ = 0;
+
+public:
+    using iterator = TestIterator<T>;
+    iterator begin() { return iterator{buf_}; }
+    iterator end() { return iterator{buf_ + sz_}; }
+    T& front() { return buf_[0]; }
+    void push_front(const T&) { ++sz_; }
+    template <typename... Args>
+    void emplace_front(Args&&...) {
+        ++sz_;
+    }
+    template <typename R>
+    void prepend_range(R&&) {
+        ++sz_;
+    }
+    template <typename R>
+    void append_range(R&&) {
+        ++sz_;
+    }
+};
+
 template <typename K, typename V>
 class [[clang::annotate("safecpp.allow_view_field")]] unordered_map {
     V* val_ = nullptr;
 
 public:
     using iterator = TestIterator<V>;
+    struct node_type {};
     iterator begin() { return iterator{val_}; }
     iterator end() { return iterator{val_}; }
     iterator find(const K&) { return iterator{val_}; }
+    pair<iterator, iterator> equal_range(const K&) { return {iterator{val_}, iterator{val_}}; }
     V& operator[](const K&) { return *val_; }
     V& operator[](K&&) { return *val_; }
     V& at(const K&) { return *val_; }
+    pair<iterator, bool> insert(const pair<K, V>&) { return {iterator{val_}, true}; }
+    iterator insert(iterator pos, const pair<K, V>&) { return pos; }
+    template <typename R>
+    void insert_range(R&&) {}
+    template <typename... Args>
+    pair<iterator, bool> emplace(Args&&...) {
+        return {iterator{val_}, true};
+    }
+    template <typename... Args>
+    iterator emplace_hint(iterator pos, Args&&...) {
+        return pos;
+    }
+    template <typename... Args>
+    pair<iterator, bool> try_emplace(const K&, Args&&...) {
+        return {iterator{val_}, true};
+    }
+    template <typename... Args>
+    iterator try_emplace(iterator pos, const K&, Args&&...) {
+        return pos;
+    }
+    template <typename M>
+    pair<iterator, bool> insert_or_assign(const K&, M&&) {
+        return {iterator{val_}, true};
+    }
+    template <typename M>
+    iterator insert_or_assign(iterator pos, const K&, M&&) {
+        return pos;
+    }
     size_t erase(const K&) { return 0; }
     iterator erase(iterator pos) { return pos; }
+    node_type extract(const K&) { return {}; }
     void rehash(size_t) {}
+    void reserve(size_t) {}
+    void merge(unordered_map&) {}
+    void swap(unordered_map& o) noexcept {
+        V* p = val_;
+        val_ = o.val_;
+        o.val_ = p;
+    }
+    void clear() {}
+};
+
+template <typename K>
+class [[clang::annotate("safecpp.allow_view_field")]] unordered_set {
+    K* val_ = nullptr;
+
+public:
+    using iterator = TestIterator<K>;
+    struct node_type {};
+    iterator begin() { return iterator{val_}; }
+    iterator end() { return iterator{val_}; }
+    iterator find(const K&) { return iterator{val_}; }
+    pair<iterator, bool> insert(const K&) { return {iterator{val_}, true}; }
+    template <typename R>
+    void insert_range(R&&) {}
+    template <typename... Args>
+    pair<iterator, bool> emplace(Args&&...) {
+        return {iterator{val_}, true};
+    }
+    template <typename... Args>
+    iterator emplace_hint(iterator pos, Args&&...) {
+        return pos;
+    }
+    void rehash(size_t) {}
+    void reserve(size_t) {}
+    void merge(unordered_set&) {}
+    size_t erase(const K&) { return 0; }
+    node_type extract(const K&) { return {}; }
     void clear() {}
 };
 
@@ -282,14 +406,49 @@ class [[clang::annotate("safecpp.allow_view_field")]] map {
 
 public:
     using iterator = TestIterator<V>;
+    struct node_type {};
     iterator begin() { return iterator{val_}; }
     iterator end() { return iterator{val_}; }
     iterator find(const K&) { return iterator{val_}; }
     V& operator[](const K&) { return *val_; }
     V& operator[](K&&) { return *val_; }
     V& at(const K&) { return *val_; }
+    pair<iterator, bool> insert(const pair<K, V>&) { return {iterator{val_}, true}; }
+    template <typename R>
+    void insert_range(R&&) {}
+    template <typename... Args>
+    pair<iterator, bool> emplace(Args&&...) {
+        return {iterator{val_}, true};
+    }
+    template <typename... Args>
+    iterator emplace_hint(iterator pos, Args&&...) {
+        return pos;
+    }
+    template <typename... Args>
+    pair<iterator, bool> try_emplace(const K&, Args&&...) {
+        return {iterator{val_}, true};
+    }
+    template <typename... Args>
+    iterator try_emplace(iterator pos, const K&, Args&&...) {
+        return pos;
+    }
+    template <typename M>
+    pair<iterator, bool> insert_or_assign(const K&, M&&) {
+        return {iterator{val_}, true};
+    }
+    template <typename M>
+    iterator insert_or_assign(iterator pos, const K&, M&&) {
+        return pos;
+    }
+    void merge(map&) {}
+    node_type extract(const K&) { return {}; }
     size_t erase(const K&) { return 0; }
     iterator erase(iterator pos) { return pos; }
+    void swap(map& o) noexcept {
+        V* p = val_;
+        val_ = o.val_;
+        o.val_ = p;
+    }
     void clear() {}
 };
 
@@ -305,8 +464,42 @@ public:
     V& operator[](const K&) { return *val_; }
     V& operator[](K&&) { return *val_; }
     V& at(const K&) { return *val_; }
+    pair<iterator, bool> insert(const pair<K, V>&) { return {iterator{val_}, true}; }
+    template <typename R>
+    void insert_range(R&&) {}
+    template <typename... Args>
+    pair<iterator, bool> emplace(Args&&...) {
+        return {iterator{val_}, true};
+    }
+    template <typename... Args>
+    iterator emplace_hint(iterator pos, Args&&...) {
+        return pos;
+    }
+    template <typename... Args>
+    pair<iterator, bool> try_emplace(const K&, Args&&...) {
+        return {iterator{val_}, true};
+    }
+    template <typename M>
+    pair<iterator, bool> insert_or_assign(const K&, M&&) {
+        return {iterator{val_}, true};
+    }
+    void reserve(size_t) {}
+    template <typename KC, typename VC>
+    void replace(KC&&, VC&&) {}
+    int extract() { return 0; }
+    size_t erase(const K&) { return 0; }
     void clear() {}
 };
+
+template <typename C, typename T>
+size_t erase(C&, const T&) {
+    return 0;
+}
+
+template <typename C, typename Pred>
+size_t erase_if(C&, Pred) {
+    return 0;
+}
 
 template <typename T>
 class [[clang::annotate("safecpp.allow_view_field")]] unique_ptr {
@@ -3998,6 +4191,392 @@ void ok_string_subscript_does_not_invalidate_iter_or_view(std::string& s) {
     s[0] = 'H';
     use_sv(sv);
     use_int(*it);
+}
+
+// ============================================================================
+// Round 10 regressions (PRRT_kwDOWaTJHM7KJqOC):
+//   Complete C++17/20/23 container invalidation method classification across
+//   unordered node-based, ordered node-based, flat associative, and sequence
+//   containers.
+// ============================================================================
+
+namespace custom_assoc {
+
+template <typename K, typename V>
+class [[clang::annotate("safecpp.allow_view_field")]] node_hash_map {
+    V* val_ = nullptr;
+
+public:
+    using iterator = std::TestIterator<V>;
+    iterator begin() { return iterator{val_}; }
+    iterator end() { return iterator{val_}; }
+    V& operator[](const K&) { return *val_; }
+    template <typename... Args>
+    std::pair<iterator, bool> try_emplace(const K&, Args&&...) {
+        return {iterator{val_}, true};
+    }
+    template <typename M>
+    std::pair<iterator, bool> insert_or_assign(const K&, M&&) {
+        return {iterator{val_}, true};
+    }
+    void reserve(std::size_t) {}
+    void rehash(std::size_t) {}
+    void clear() {}
+};
+
+template <typename K, typename V>
+class [[clang::annotate("safecpp.allow_view_field")]] flat_hash_map {
+    V* val_ = nullptr;
+
+public:
+    using iterator = std::TestIterator<V>;
+    iterator begin() { return iterator{val_}; }
+    iterator end() { return iterator{val_}; }
+    V& operator[](const K&) { return *val_; }
+    template <typename... Args>
+    std::pair<iterator, bool> try_emplace(const K&, Args&&...) {
+        return {iterator{val_}, true};
+    }
+    template <typename M>
+    std::pair<iterator, bool> insert_or_assign(const K&, M&&) {
+        return {iterator{val_}, true};
+    }
+    void reserve(std::size_t) {}
+    void rehash(std::size_t) {}
+    void merge(flat_hash_map&) {}
+    void clear() {}
+};
+
+}  // namespace custom_assoc
+
+void bad_unordered_map_try_emplace_invalidates_iter(std::unordered_map<int, int>& m) {
+    auto it = m.begin();
+    m.try_emplace(2, 42);
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_unordered_map_insert_or_assign_invalidates_iter(std::unordered_map<int, int>& m) {
+    auto it = m.begin();
+    m.insert_or_assign(2, 42);
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_unordered_map_emplace_hint_invalidates_iter(std::unordered_map<int, int>& m) {
+    auto it = m.begin();
+    (void)m.emplace_hint(m.end(), 2, 42);
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_unordered_map_insert_range_invalidates_iter(std::unordered_map<int, int>& m,
+                                                     const std::vector<std::pair<int, int>>& rg) {
+    auto it = m.begin();
+    m.insert_range(rg);
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_unordered_map_insert_emplace_reserve_rehash_invalidate_iter(
+    std::unordered_map<int, int>& m) {
+    auto it1 = m.begin();
+    m.insert(std::pair<int, int>{2, 42});
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it2 = m.begin();
+    m.emplace(3, 43);
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it3 = m.begin();
+    m.reserve(64);
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it4 = m.begin();
+    m.rehash(128);
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_unordered_map_merge_invalidates_receiver_and_source_iter(
+    std::unordered_map<int, int>& dst, std::unordered_map<int, int>& src) {
+    auto it_dst = dst.begin();
+    auto it_src = src.begin();
+    dst.merge(src);
+    use_int(*it_dst); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_src); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_unordered_map_extract_invalidates_iter_and_ref(std::unordered_map<int, int>& m) {
+    auto it = m.begin();
+    int& r = m[1];
+    (void)m.extract(1);
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_unordered_map_returned_iter_from_try_emplace_and_hint(std::unordered_map<int, int>& m) {
+    auto it1 = m.try_emplace(1, 10).first;
+    m.try_emplace(2, 20);
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it2 = m.try_emplace(m.begin(), 3, 30);
+    m.insert_or_assign(4, 40);
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it3 = m.insert_or_assign(m.begin(), 5, 50);
+    m.rehash(64);
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it4 = m.emplace_hint(m.begin(), 6, 60);
+    m.reserve(128);
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_unordered_set_inserting_methods_invalidate_iter(std::unordered_set<int>& s,
+                                                         std::unordered_set<int>& other,
+                                                         const std::vector<int>& rg) {
+    auto it1 = s.begin();
+    s.insert(1);
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it2 = s.begin();
+    s.insert_range(rg);
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it3 = s.begin();
+    (void)s.emplace_hint(s.end(), 2);
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it4 = s.begin();
+    s.reserve(32);
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it5 = s.begin();
+    s.merge(other);
+    use_int(*it5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_node_hash_map_try_emplace_invalidates_iter(
+    custom_assoc::node_hash_map<int, int>& m) {
+    auto it1 = m.begin();
+    m.try_emplace(1, 2);
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it2 = m.begin();
+    m.insert_or_assign(2, 3);
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_flat_map_inserting_methods_invalidate_iter_and_ref(
+    std::flat_map<int, int>& fm, const std::vector<std::pair<int, int>>& rg,
+    std::vector<int>& keys, std::vector<int>& vals) {
+    auto it1 = fm.begin();
+    int& r1 = fm[1];
+    fm.try_emplace(2, 42);
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it2 = fm.begin();
+    int& r2 = fm[1];
+    fm.insert_or_assign(3, 43);
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it3 = fm.begin();
+    int& r3 = fm[1];
+    (void)fm.emplace_hint(fm.end(), 4, 44);
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it4 = fm.begin();
+    int& r4 = fm[1];
+    fm.insert_range(rg);
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it5 = fm.begin();
+    int& r5 = fm[1];
+    fm.replace(std::move(keys), std::move(vals));
+    use_int(*it5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it6 = fm.begin();
+    int& r6 = fm[1];
+    (void)fm.extract();
+    use_int(*it6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_flat_hash_map_inserting_methods_invalidate_iter_and_ref(
+    custom_assoc::flat_hash_map<int, int>& m, custom_assoc::flat_hash_map<int, int>& other) {
+    auto it1 = m.begin();
+    int& r1 = m[1];
+    m.try_emplace(2, 42);
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it2 = m.begin();
+    int& r2 = m[1];
+    m.insert_or_assign(3, 43);
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it_src = other.begin();
+    int& r_src = other[1];
+    m.merge(other);
+    use_int(*it_src); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r_src); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_ordered_map_destructive_methods_invalidate(std::map<int, int>& om,
+                                                    std::map<int, int>& other) {
+    auto it1 = om.begin();
+    int& r1 = om[1];
+    om.clear();
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it2 = om.begin();
+    om.erase(1);
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it3 = om.begin();
+    (void)om.extract(1);
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it4 = om.begin();
+    om = other;
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it_src = other.begin();
+    om.merge(other);
+    use_int(*it_src); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_sequence_cpp23_mutators_invalidate(std::vector<int>& v, std::deque<int>& d,
+                                            std::string& s, const std::vector<int>& rg) {
+    auto it1 = v.begin();
+    v.append_range(rg);
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it2 = v.begin();
+    (void)v.insert_range(v.end(), rg);
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it3 = v.begin();
+    v.assign_range(rg);
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it4 = d.begin();
+    d.prepend_range(rg);
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::string_view sv1 = s;
+    s.replace(0, 1, "abc");
+    use_sv(sv1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::string_view sv2 = s;
+    s.replace_with_range(s.begin(), s.end(), rg);
+    use_sv(sv2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::string_view sv3 = s;
+    s.resize_and_overwrite(10, [](char*, std::size_t n) { return n; });
+    use_sv(sv3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_std_erase_and_erase_if_invalidate(std::vector<int>& v,
+                                           std::unordered_map<int, int>& m) {
+    auto it1 = v.begin();
+    std::erase(v, 42);
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it2 = m.begin();
+    std::erase_if(m, [](const int&) { return true; });
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void ok_unordered_map_inserting_methods_preserve_elem_ref_and_ptr(
+    std::unordered_map<int, int>& m, std::unordered_map<int, int>& other,
+    const std::vector<std::pair<int, int>>& rg) {
+    int& r = m[1];
+    int* p = &m[1];
+    int& r_other = other[1];
+    m.try_emplace(2, 42);
+    m.insert_or_assign(3, 43);
+    (void)m.emplace_hint(m.end(), 4, 44);
+    m.insert_range(rg);
+    m.insert(std::pair<int, int>{5, 45});
+    m.emplace(6, 46);
+    m.rehash(64);
+    m.reserve(128);
+    m.merge(other);
+    use_int(r);
+    use_int(*p);
+    use_int(r_other);
+}
+
+void ok_unordered_map_try_emplace_pair_bool_not_invalidated(std::unordered_map<int, int>& m) {
+    auto res1 = m.try_emplace(1, 10);
+    auto res2 = m.insert_or_assign(2, 20);
+    m.try_emplace(3, 30);
+    m.rehash(64);
+    use_int(res1.second ? 1 : 0);
+    use_int(res2.second ? 1 : 0);
+}
+
+void ok_unordered_map_rebind_iter_from_inserting_methods(std::unordered_map<int, int>& m) {
+    auto it = m.begin();
+    it = m.emplace_hint(it, 2, 42);
+    use_int(*it);
+    it = m.try_emplace(it, 3, 43);
+    use_int(*it);
+    it = m.insert_or_assign(it, 4, 44);
+    use_int(*it);
+}
+
+void ok_unordered_map_nested_vec_iter_survives_try_emplace(
+    std::unordered_map<int, std::vector<int>>& m) {
+    auto inner_it = m[0].begin();
+    m.try_emplace(1, std::vector<int>{});
+    m.insert_or_assign(2, std::vector<int>{});
+    m.rehash(64);
+    m.reserve(128);
+    use_int(*inner_it);
+}
+
+void ok_node_hash_map_try_emplace_preserves_elem_ref_and_ptr(
+    custom_assoc::node_hash_map<int, int>& m) {
+    int& r = m[1];
+    int* p = &m[1];
+    m.try_emplace(2, 42);
+    m.insert_or_assign(3, 43);
+    m.reserve(64);
+    m.rehash(128);
+    use_int(r);
+    use_int(*p);
+}
+
+void ok_ordered_map_inserting_methods_preserve_iter_and_ref(
+    std::map<int, int>& om, std::map<int, int>& other,
+    const std::vector<std::pair<int, int>>& rg) {
+    auto it = om.begin();
+    int& r = om[1];
+    int* p = &om[1];
+    om.insert(std::pair<int, int>{2, 42});
+    om.insert_range(rg);
+    om.emplace(3, 43);
+    (void)om.emplace_hint(om.end(), 4, 44);
+    om.try_emplace(5, 45);
+    om.insert_or_assign(6, 46);
+    om[7] = 47;
+    om.merge(other);
+    use_int(*it);
+    use_int(r);
+    use_int(*p);
+}
+
+void ok_uam_assign_range_restores_moved_vector(const std::vector<int>& rg) {
+    std::vector<int> v;
+    auto moved = std::move(v);
+    (void)moved;
+    v.assign_range(rg);
+    use_int(static_cast<int>(v.size()));
 }
 
 }  // namespace lifetime_ext_tests

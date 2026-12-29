@@ -138,6 +138,11 @@ int ok_constexpr_variable_initializer_large_argument() {
     return value;
 }
 
+int ok_static_assert_large_argument() {
+    static_assert(ordinary_constexpr_read(ImmediateInvocationLargeArgument{}) == 0, "");
+    return 0;
+}
+
 int bad_constexpr_large_local_storage() {
     constexpr ImmediateInvocationLargeArgument value{};  // expected-warning {{local variable 'value' (32768 bytes) exceeds stack frame limit (16384 bytes)}}
     return value.bytes[0];

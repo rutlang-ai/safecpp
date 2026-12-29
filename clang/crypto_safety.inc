@@ -7061,6 +7061,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     void propagate_nested_construct_effects(const Stmt* stmt, CryptoState& state,
                                             unsigned depth = 0) {
         if (!stmt || depth > 24 || is_unevaluated_builtin_node(stmt)) return;
+        if (isa<CXXDefaultArgExpr, CXXDefaultInitExpr>(stmt)) return;
         if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt))
             return;
         if (const auto* typeid_expr = dyn_cast<CXXTypeidExpr>(stmt);
@@ -7077,10 +7078,65 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                 propagate_nested_construct_effects(generic->getResultExpr(), state, depth + 1);
             return;
         }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(stmt)) {
+            propagate_nested_construct_effects(cond->getCond(), state, depth + 1);
+            bool value = false;
+            const bool constant = constant_boolean_condition(cond->getCond(), value);
+            if (constant) {
+                propagate_nested_construct_effects(value ? cond->getTrueExpr()
+                                                         : cond->getFalseExpr(),
+                                                   state, depth + 1);
+            } else {
+                CryptoState yes = state;
+                CryptoState no = state;
+                propagate_nested_construct_effects(cond->getTrueExpr(), yes, depth + 1);
+                propagate_nested_construct_effects(cond->getFalseExpr(), no, depth + 1);
+                state = yes;
+                state.merge_all_from(no);
+            }
+            return;
+        }
+        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(stmt)) {
+            propagate_nested_construct_effects(bcond->getCommon(), state, depth + 1);
+            bool value = false;
+            const bool constant = constant_boolean_condition(bcond->getCond(), value);
+            if (constant) {
+                if (!value)
+                    propagate_nested_construct_effects(bcond->getFalseExpr(), state, depth + 1);
+            } else {
+                CryptoState no = state;
+                propagate_nested_construct_effects(bcond->getFalseExpr(), no, depth + 1);
+                state.merge_all_from(no);
+            }
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(stmt);
+            bin && (bin->getOpcode() == BO_LAnd || bin->getOpcode() == BO_LOr)) {
+            propagate_nested_construct_effects(bin->getLHS(), state, depth + 1);
+            bool value = false;
+            const bool constant = constant_boolean_condition(bin->getLHS(), value);
+            const bool rhs_runs = !constant ||
+                (bin->getOpcode() == BO_LAnd ? value : !value);
+            if (!rhs_runs) return;
+            if (constant) {
+                propagate_nested_construct_effects(bin->getRHS(), state, depth + 1);
+            } else {
+                CryptoState skipped = state;
+                CryptoState executed = state;
+                propagate_nested_construct_effects(bin->getRHS(), executed, depth + 1);
+                state = executed;
+                state.merge_all_from(skipped);
+            }
+            return;
+        }
         for (const Stmt* child : stmt->children()) {
             if (child) propagate_nested_construct_effects(child, state, depth + 1);
         }
-        const auto* ctor = dyn_cast<CXXConstructExpr>(stmt);
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(stmt))
+            propagate_construct_effects(ctor, state);
+    }
+
+    void propagate_construct_effects(const CXXConstructExpr* ctor, CryptoState& state) {
         if (!ctor) return;
         const auto* cd = ctor->getConstructor();
         if (!cd || cd->isCopyOrMoveConstructor()) return;
@@ -8886,8 +8942,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             apply_nested_assignments(cond->getCond(), state, depth + 1, evaluate_control_flow);
             if (!evaluate_control_flow) return;
             bool value = false;
-            const bool constant = !cond->getCond()->isValueDependent() &&
-                cond->getCond()->EvaluateAsBooleanCondition(value, context);
+            const bool constant = constant_boolean_condition(cond->getCond(), value);
             if (constant) {
                 apply_nested_assignments(value ? cond->getTrueExpr() : cond->getFalseExpr(),
                                          state, depth + 1, true);
@@ -8907,8 +8962,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                                      state, depth + 1, evaluate_control_flow);
             if (!evaluate_control_flow) return;
             bool value = false;
-            const bool constant = !bcond->getCond()->isValueDependent() &&
-                bcond->getCond()->EvaluateAsBooleanCondition(value, context);
+            const bool constant = constant_boolean_condition(bcond->getCond(), value);
             if (constant) {
                 if (!value)
                     apply_nested_assignments(bcond->getFalseExpr(), state, depth + 1, true);
@@ -8924,8 +8978,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             apply_nested_assignments(bin->getLHS(), state, depth + 1, evaluate_control_flow);
             if (!evaluate_control_flow) return;
             bool value = false;
-            const bool constant = !bin->getLHS()->isValueDependent() &&
-                bin->getLHS()->EvaluateAsBooleanCondition(value, context);
+            const bool constant = constant_boolean_condition(bin->getLHS(), value);
             const bool rhs_runs = !constant ||
                 (bin->getOpcode() == BO_LAnd ? value : !value);
             if (!rhs_runs) return;
@@ -8941,9 +8994,14 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             return;
         }
         for (const Stmt* child : stmt->children()) {
-            if (child) apply_nested_assignments(child, state, depth + 1, evaluate_control_flow);
+            if (child)
+                apply_nested_assignments(child, state, depth + 1, evaluate_control_flow);
         }
         if (evaluate_control_flow) {
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(stmt)) {
+                propagate_construct_effects(ctor, state);
+                return;
+            }
             if (const auto* call = dyn_cast<CallExpr>(stmt)) {
                 propagate_call_effects(call, call->getDirectCallee(), state,
                                        /*allow_lambda_refresh=*/false);

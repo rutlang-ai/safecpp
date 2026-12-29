@@ -8234,4 +8234,73 @@ u8 bad_rule_c_false_gnu_conditional_pointer_offset() {
     return *p;
 }
 
+unsigned nested_constructor_out;
+unsigned nested_constructor_secret SAFECPP_SENSITIVE;
+
+struct NestedOutCopy {
+    NestedOutCopy(unsigned value, unsigned* dst) { *dst = value; }
+    operator bool() const { return true; }
+};
+
+void consume_nested_default(unsigned =
+                                (nested_constructor_out = 0u,
+                                 NestedOutCopy(nested_constructor_secret,
+                                               &nested_constructor_out),
+                                 0u)) {}
+void consume_nested_default_after(unsigned =
+                                      (NestedOutCopy(nested_constructor_secret,
+                                                     &nested_constructor_out),
+                                       nested_constructor_out = 0u, 0u)) {}
+
+SAFECPP_CONSTANT_TIME void good_rule_c_unreachable_nested_constructor_effects() {
+    nested_constructor_out = 0;
+    NestedOutCopy ignored = false
+                               ? NestedOutCopy(nested_constructor_secret,
+                                               &nested_constructor_out)
+                               : NestedOutCopy(0u, &nested_constructor_out);
+    (void)ignored;
+    nested_constructor_out = 0;
+    (void)(false && NestedOutCopy(nested_constructor_secret, &nested_constructor_out));
+    nested_constructor_out = 0;
+    (void)(true || NestedOutCopy(nested_constructor_secret, &nested_constructor_out));
+    if (nested_constructor_out) {}
+}
+
+SAFECPP_CONSTANT_TIME void bad_rule_c_reachable_nested_constructor_effects(bool runtime) {
+    nested_constructor_out = 0;
+    NestedOutCopy selected = runtime
+                                 ? NestedOutCopy(nested_constructor_secret,
+                                                 &nested_constructor_out)
+                                 : NestedOutCopy(0u, &nested_constructor_out);
+    (void)selected;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (nested_constructor_out) {}
+}
+
+SAFECPP_CONSTANT_TIME void bad_rule_c_evaluated_default_nested_constructor_effect() {
+    nested_constructor_out = 0;
+    consume_nested_default();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (nested_constructor_out) {}
+}
+
+SAFECPP_CONSTANT_TIME void good_rule_c_overridden_default_nested_constructor_effect() {
+    nested_constructor_out = 0;
+    consume_nested_default(0u);
+    if (nested_constructor_out) {}
+}
+
+SAFECPP_CONSTANT_TIME void bad_rule_c_default_assignment_before_constructor() {
+    nested_constructor_out = 1;
+    consume_nested_default();
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (nested_constructor_out) {}
+}
+
+SAFECPP_CONSTANT_TIME void good_rule_c_default_assignment_after_constructor() {
+    nested_constructor_out = 1;
+    consume_nested_default_after();
+    if (nested_constructor_out) {}
+}
+
 }  // namespace crypto_cases

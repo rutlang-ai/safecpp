@@ -6202,6 +6202,495 @@ int good_r16_try_global_rechecked_in_catch() {
 }
 
 // ============================================================================
+// 8s. Round-17: Aliased ref/ptr parameter invalidation & ref-bearing captures
+// ============================================================================
+
+static std::optional<int> g_r17_opt;
+static std::optional<int> g_r17_opt2;
+
+struct R17OptPair {
+    std::optional<int> opt;
+    std::optional<int> opt2;
+    void clear();
+
+    // Positive cases (must warn): `this->opt` vs aliased ref/ptr/struct param
+    int bad_r17_ref_param_resets_this_opt(std::optional<int>& a) {
+        if (opt.has_value()) {
+            a.reset();
+            return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+        return 0;
+    }
+
+    int bad_r17_ref_param_resets_const_this_opt(std::optional<int>& a) const {
+        if (opt.has_value()) {
+            a.reset();
+            return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+        return 0;
+    }
+
+    int bad_r17_this_opt_resets_ref_param(std::optional<int>& a) {
+        if (a.has_value()) {
+            opt.reset();
+            return *a;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+        return 0;
+    }
+
+    int bad_r17_other_struct_resets_this_opt(R17OptPair& other) {
+        if (opt.has_value()) {
+            other.opt.reset();
+            return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+        return 0;
+    }
+
+    int bad_r17_other_struct_clear_resets_this_opt(R17OptPair& other) {
+        if (opt.has_value()) {
+            other.clear();
+            return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+        return 0;
+    }
+
+    // Negative cases (must NOT warn): distinct sibling members of same `this`
+    int good_r17_sibling_member_reset_preserves_this_opt() {
+        if (opt.has_value()) {
+            opt2.reset();
+            return *opt;
+        }
+        return 0;
+    }
+};
+
+// Positive cases (must warn): possibly aliased ref/ptr/global/struct mutations
+int bad_r17_two_ref_params_reset(std::optional<int>& a, std::optional<int>& b) {
+    if (a.has_value()) {
+        b.reset();
+        return *a;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r17_const_ref_and_mut_ref_reset(const std::optional<int>& a, std::optional<int>& b) {
+    if (a.has_value()) {
+        b.reset();
+        return *a;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r17_two_ptr_params_reset(std::optional<int>* a, std::optional<int>* b) {
+    if (*a) {
+        b->reset();
+        return **a;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r17_const_ptr_and_mut_ptr_reset(const std::optional<int>* a, std::optional<int>* b) {
+    if (*a) {
+        b->reset();
+        return **a;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r17_ref_param_cached_bool_invalidated(std::optional<int>& a, std::optional<int>& b) {
+    bool ok = a.has_value();
+    b.reset();
+    if (ok) {
+        return *a;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r17_const_ref_cached_bool_invalidated(const std::optional<int>& a,
+                                              std::optional<int>& b) {
+    bool ok = a.has_value();
+    b = std::nullopt;
+    if (ok) {
+        return *a;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r17_ref_param_assign_unknown_invalidates(std::optional<int>& a,
+                                                 std::optional<int>& b,
+                                                 std::optional<int> other) {
+    if (a.has_value()) {
+        b = other;
+        return *a;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r17_ref_param_swap_invalidates(std::optional<int>& a,
+                                       std::optional<int>& b,
+                                       std::optional<int> other) {
+    if (a.has_value()) {
+        b.swap(other);
+        return *a;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r17_ref_param_resets_global(std::optional<int>& a) {
+    if (g_r17_opt.has_value()) {
+        a.reset();
+        return *g_r17_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r17_global_resets_ref_param(std::optional<int>& a) {
+    if (a.has_value()) {
+        g_r17_opt.reset();
+        return *a;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r17_two_struct_ref_params_field_reset(R17OptPair& s1, R17OptPair& s2) {
+    if (s1.opt.has_value()) {
+        s2.opt.reset();
+        return *s1.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r17_two_struct_ref_params_method_clear(R17OptPair& s1, R17OptPair& s2) {
+    if (s1.opt.has_value()) {
+        s2.clear();
+        return *s1.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r17_const_struct_ref_and_mut_struct_ref(const R17OptPair& s1, R17OptPair& s2) {
+    bool ok = s1.opt.has_value();
+    s2.clear();
+    if (ok) {
+        return *s1.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r17_two_struct_ptr_params_field_reset(R17OptPair* s1, R17OptPair* s2) {
+    if (s1->opt.has_value()) {
+        s2->opt.reset();
+        return *s1->opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r17_expected_ref_params_alias(std::expected<int, int>& a, std::expected<int, int>& b) {
+    if (a.has_value()) {
+        b = std::unexpected(1);
+        return *a;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r17_empty_then_alias_emplace_not_pruned(std::optional<int>& a, std::optional<int>& b) {
+    if (!a.has_value()) {
+        b.emplace(2);
+        if (a.has_value()) {
+            std::optional<int> empty;
+            return *empty;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    return 0;
+}
+
+// Negative cases (must NOT warn): non-aliasing locals, value params, direct emplace, distinct fields/types
+int good_r17_distinct_locals_reset() {
+    std::optional<int> a = 1;
+    std::optional<int> b = 2;
+    if (a.has_value()) {
+        b.reset();
+        return *a;
+    }
+    return 0;
+}
+
+int good_r17_unescaped_local_vs_ref_param(std::optional<int>& p) {
+    std::optional<int> loc(1);
+    p.reset();
+    return *loc;
+}
+
+int good_r17_two_value_params(std::optional<int> a, std::optional<int> b) {
+    if (a.has_value()) {
+        b.reset();
+        return *a;
+    }
+    return 0;
+}
+
+int good_r17_direct_emplace_on_ref_param(std::optional<int>& a) {
+    a.emplace(1);
+    return *a;
+}
+
+int good_r17_two_ref_params_both_emplaced(std::optional<int>& a, std::optional<int>& b) {
+    a.emplace(1);
+    b.emplace(2);
+    return *a + *b;
+}
+
+int good_r17_distinct_struct_fields_same_param(R17OptPair& s) {
+    if (s.opt.has_value()) {
+        s.opt2.reset();
+        return *s.opt;
+    }
+    return 0;
+}
+
+int good_r17_distinct_struct_fields_two_params(R17OptPair& s1, R17OptPair& s2) {
+    if (s1.opt.has_value()) {
+        s2.opt2.reset();
+        return *s1.opt;
+    }
+    return 0;
+}
+
+int good_r17_distinct_optional_value_types(std::optional<int>& a, std::optional<double>& b) {
+    if (a.has_value()) {
+        b.reset();
+        return *a;
+    }
+    return 0;
+}
+
+int good_r17_ref_param_and_unrelated_vector_push(std::optional<int>& a, std::vector<int>& v) {
+    if (a.has_value()) {
+        v.push_back(*a);
+        return *a;
+    }
+    return 0;
+}
+
+int good_r17_distinct_globals_reset() {
+    g_r17_opt.emplace(1);
+    g_r17_opt2.reset();
+    return *g_r17_opt;
+}
+
+// Reference-bearing records captured or copied by value
+struct R17RefHolder {
+    std::optional<int>& ref;
+    void clear() { ref.reset(); }
+    void const_clear() const { ref.reset(); }
+
+    int bad_r17_star_this_capture_ref_field() {
+        auto clear_fn = [*this] { ref.reset(); };
+        ref.emplace(1);
+        clear_fn();
+        return *ref;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+};
+
+struct R17PtrHolder {
+    std::optional<int>* p;
+    void clear() { p->reset(); }
+};
+
+struct R17OuterRefHolder {
+    R17RefHolder inner;
+};
+
+struct R17DerivedRefHolder : R17RefHolder {};
+
+struct R17RefToStructHolder {
+    OptHolder& href;
+};
+
+struct R17ValHolder {
+    std::optional<int> opt;
+    void clear() { opt.reset(); }
+};
+
+struct R17MixedHolder {
+    std::optional<int> val;
+    std::optional<int>& ref;
+};
+
+struct R17DeepRefHolder {
+    struct L1 {
+        struct L2 {
+            std::optional<int>& ref;
+        } l2;
+    } l1;
+};
+
+struct R17DeepValHolder {
+    struct L1 {
+        struct L2 {
+            std::optional<int> opt;
+        } l2;
+    } l1;
+};
+
+void store_r17_ref_holder(R17RefHolder h);
+void run_r17_stored_holders();
+
+// Positive cases (must warn): ref/ptr-bearing records captured or copied by value
+int bad_r17_ref_holder_param_by_value_capture(R17RefHolder h) {
+    auto clear = [h] { h.ref.reset(); };
+    h.ref.emplace(1);
+    clear();
+    return *h.ref;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r17_ref_holder_param_default_copy_capture(R17RefHolder h) {
+    auto clear = [=] { h.ref.reset(); };
+    h.ref.emplace(1);
+    clear();
+    return *h.ref;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r17_ref_holder_param_init_capture(R17RefHolder h) {
+    auto clear = [h2 = h] { h2.ref.reset(); };
+    h.ref.emplace(1);
+    clear();
+    return *h.ref;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r17_ref_holder_cached_bool_by_value_capture(R17RefHolder h) {
+    bool ok = h.ref.has_value();
+    auto clear = [h] { h.ref.reset(); };
+    clear();
+    if (ok) {
+        return *h.ref;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r17_local_ref_holder_by_value_capture() {
+    std::optional<int> opt;
+    R17RefHolder h{opt};
+    auto clear = [h] { h.ref.reset(); };
+    opt.emplace(1);
+    clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r17_ptr_holder_param_by_value_capture(R17PtrHolder h) {
+    auto clear = [h] { h.p->reset(); };
+    h.p->emplace(1);
+    clear();
+    return **h.p;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r17_nested_ref_holder_by_value_capture(R17OuterRefHolder oh) {
+    auto clear = [oh] { oh.inner.ref.reset(); };
+    oh.inner.ref.emplace(1);
+    clear();
+    return *oh.inner.ref;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r17_derived_ref_holder_by_value_capture(R17DerivedRefHolder dh) {
+    auto clear = [dh] { dh.ref.reset(); };
+    dh.ref.emplace(1);
+    clear();
+    return *dh.ref;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r17_ref_to_struct_holder_by_value_capture(R17RefToStructHolder h) {
+    auto clear = [h] { h.href.opt.reset(); };
+    h.href.opt.emplace(1);
+    clear();
+    return *h.href.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r17_ref_holder_local_copy_clear(R17RefHolder h) {
+    auto copy = h;
+    h.ref.emplace(1);
+    copy.clear();
+    return *h.ref;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r17_ref_holder_local_copy_const_clear(R17RefHolder h) {
+    auto copy = h;
+    h.ref.emplace(1);
+    copy.const_clear();
+    return *h.ref;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r17_ref_holder_passed_by_value_then_opaque_call(R17RefHolder h) {
+    store_r17_ref_holder(h);
+    h.ref.emplace(1);
+    run_r17_stored_holders();
+    return *h.ref;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r17_mixed_holder_ref_field_captured(R17MixedHolder m) {
+    auto clear = [m] { m.ref.reset(); };
+    m.ref.emplace(1);
+    clear();
+    return *m.ref;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r17_deep_nested_ref_holder_by_value_capture(R17DeepRefHolder d, std::optional<int>& a) {
+    auto clear = [d] { d.l1.l2.ref.reset(); };
+    if (a.has_value()) {
+        clear();
+        return *a;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+// Negative cases (must NOT warn): value-only structs captured/copied by value
+int good_r17_val_holder_by_value_capture(R17ValHolder v) {
+    auto fn = [v]() mutable { v.opt.reset(); };
+    v.opt.emplace(1);
+    fn();
+    return *v.opt;
+}
+
+int good_r17_val_holder_default_copy_capture(R17ValHolder v) {
+    auto fn = [=]() mutable { v.opt.reset(); };
+    v.opt.emplace(1);
+    fn();
+    return *v.opt;
+}
+
+int good_r17_val_holder_init_capture(R17ValHolder v) {
+    auto fn = [v2 = v]() mutable { v2.opt.reset(); };
+    v.opt.emplace(1);
+    fn();
+    return *v.opt;
+}
+
+int good_r17_mixed_holder_value_field_preserved_on_copy_capture(R17MixedHolder m) {
+    auto fn = [m]() mutable {
+        m.ref.reset();
+        m.val.reset();
+    };
+    m.val.emplace(1);
+    fn();
+    return *m.val;
+}
+
+int good_r17_ref_holder_copy_without_later_call(R17RefHolder h) {
+    auto copy = h;
+    (void)copy;
+    h.ref.emplace(1);
+    return *h.ref;
+}
+
+int good_r17_deep_nested_val_holder_by_value_capture(R17DeepValHolder d, std::optional<int>& a) {
+    auto fn = [d]() mutable { d.l1.l2.opt.reset(); };
+    if (a.has_value()) {
+        fn();
+        return *a;
+    }
+    return 0;
+}
+
+// ============================================================================
 // 9a. SAFECPP_OUT_PARAM definite-write check via CFG
 // ============================================================================
 

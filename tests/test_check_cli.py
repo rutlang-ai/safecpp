@@ -1399,6 +1399,125 @@ SAFECPP_SIGNAL_HANDLER void sig_r6_eval_bad(int) {
         self.assertIn('concurrency=1', out_r6_sig)
         self.assertIn('call to non-async-signal-safe operation inside signal handler', out_r6_sig)
 
+        # 9) Real <atomic>/<chrono>/<csignal>/<cstdio>/<mutex>/<thread>/<typeinfo>:
+        #    round-7 regressions for unique_lock swap, try_to_lock/timed ctors,
+        #    unary-+ signal-handler lambdas, and unevaluated atomic/mutex/thread operands.
+        r7_src = self.root / 'round7_real.cc'
+        r7_src.write_text('''#include "safecpp/concurrency.h"
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <mutex>
+#include <thread>
+#include <typeinfo>
+#include <utility>
+
+struct PolyR7 { virtual ~PolyR7() = default; };
+struct NonPolyR7 { int x = 0; };
+PolyR7 g_poly_r7;
+NonPolyR7 g_non_poly_r7;
+volatile std::sig_atomic_t g_r7_flag = 0;
+
+void test_r7_ok(std::atomic<int>& a, std::mutex& m, std::timed_mutex& tm) noexcept(
+    noexcept(a.load(std::memory_order_release))) {
+    // 1. unique_lock swap (member, std::swap, ADL swap, ref alias)
+    {
+        std::unique_lock<std::mutex> lk(m);
+        {
+            std::unique_lock<std::mutex> tmp;
+            lk.swap(tmp);
+        }
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> lk(m);
+        auto& ref = lk;
+        {
+            std::unique_lock<std::mutex> tmp;
+            swap(ref, tmp);
+        }
+        m.lock();
+        m.unlock();
+    }
+    // 2. try_to_lock and timed unique_lock constructors
+    {
+        std::unique_lock<std::mutex> g(m, std::try_to_lock);
+        (void)g;
+    }
+    {
+        std::unique_lock<std::mutex> g(m, std::try_to_lock);
+        if (g.owns_lock()) {
+            auto* p = g.release();
+            p->unlock();
+        }
+    }
+    {
+        std::unique_lock<std::mutex> g(m, std::try_to_lock);
+        if (!g) {
+            g.lock();
+        }
+    }
+    {
+        std::unique_lock<std::timed_mutex> g(tm, std::chrono::milliseconds(5));
+        if (!g.owns_lock()) {
+            g.lock();
+        }
+    }
+    // 3. Safe unary-plus signal handler lambda
+    std::signal(SIGINT, +[](int) { g_r7_flag = 1; });
+    // 4. Unevaluated atomic/mutex/thread expressions
+    (void)noexcept(a.load(std::memory_order_release));
+    (void)sizeof(a.load(std::memory_order_release));
+    (void)typeid(*(a.load(std::memory_order_release), &g_non_poly_r7));
+    decltype(a.load(std::memory_order_release)) v = 0;
+    bool req = requires { a.load(std::memory_order_release); m.lock(); };
+    int local = 0;
+    std::thread t([&local] { ++local; });
+    (void)noexcept(t.detach());
+    t.join();
+    (void)v;
+    (void)req;
+}
+
+#ifdef TEST_BAD_R7_TRY_RELEASE
+void test_r7_try_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m, std::try_to_lock);
+    (void)g.release();
+}
+void test_r7_timed_release_bad(std::timed_mutex& tm) {
+    std::unique_lock<std::timed_mutex> g(tm, std::chrono::milliseconds(5));
+    (void)g.release();
+}
+#endif
+
+#ifdef TEST_BAD_R7_SIG_PLUS
+void test_r7_sig_plus_bad() {
+    std::signal(SIGINT, +[](int) { std::puts("unsafe"); });
+}
+#endif
+
+#ifdef TEST_BAD_R7_EVAL_TYPEID
+void test_r7_eval_typeid_bad(std::atomic<int>& a) {
+    (void)typeid(*(a.load(std::memory_order_release), &g_poly_r7));
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r7_src)
+        out_r7_try = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                  r7_src, '--', '-DTEST_BAD_R7_TRY_RELEASE')
+        self.assertIn('concurrency=2', out_r7_try)
+        self.assertIn('mutex locked without matching unlock on exit path', out_r7_try)
+        out_r7_sig = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                  r7_src, '--', '-DTEST_BAD_R7_SIG_PLUS')
+        self.assertIn('concurrency=1', out_r7_sig)
+        self.assertIn('call to non-async-signal-safe operation inside signal handler', out_r7_sig)
+        out_r7_tid = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                  r7_src, '--', '-DTEST_BAD_R7_EVAL_TYPEID')
+        self.assertIn('concurrency=1', out_r7_tid)
+        self.assertIn('invalid memory_order for atomic load', out_r7_tid)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

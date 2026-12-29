@@ -768,6 +768,21 @@ public:
     bool TraverseLambdaExpr(LambdaExpr*) { return true; }
     bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
 
+    // Skip unevaluated operands (sizeof, alignof, noexcept, decltype, typeof,
+    // requires-expressions, static_assert, and non-polymorphic typeid).
+    bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
+    bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+    bool TraverseCXXTypeidExpr(CXXTypeidExpr* te) {
+        if (!te || !te->isPotentiallyEvaluated() || te->isTypeOperand()) return true;
+        return TraverseStmt(te->getExprOperand());
+    }
+    bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+    bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
+    bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc, bool = true) { return true; }
+    bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
+    bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
+    bool TraverseStaticAssertDecl(StaticAssertDecl*) { return true; }
+
     bool VisitCXXMemberCallExpr(const CXXMemberCallExpr* call) {
         const CXXMethodDecl* md = call->getMethodDecl();
         if (!md || !md->getIdentifier() || md->getName() != "detach") return true;
@@ -816,6 +831,19 @@ public:
 
     bool TraverseLambdaExpr(LambdaExpr*) { return true; }
     bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
+
+    bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
+    bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+    bool TraverseCXXTypeidExpr(CXXTypeidExpr* te) {
+        if (!te || !te->isPotentiallyEvaluated() || te->isTypeOperand()) return true;
+        return TraverseStmt(te->getExprOperand());
+    }
+    bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+    bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
+    bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc, bool = true) { return true; }
+    bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
+    bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
+    bool TraverseStaticAssertDecl(StaticAssertDecl*) { return true; }
 
     bool VisitVarDecl(const VarDecl* vd) {
         if (!vd || !vd->hasInit()) return true;
@@ -989,13 +1017,20 @@ bool is_non_async_signal_safe_fn(llvm::StringRef name) {
 }
 
 const FunctionDecl* extract_handler_function(const Expr* e) {
-    if (!e) return nullptr;
-    e = strip_wrappers(e);
-    if (!e) return nullptr;
-    if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
-        if (uo->getOpcode() == UO_AddrOf) {
-            e = strip_wrappers(uo->getSubExpr());
+    while (e) {
+        e = strip_wrappers(e);
+        if (!e) return nullptr;
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Plus) {
+                e = uo->getSubExpr();
+                continue;
+            }
         }
+        if (const auto* ece = dyn_cast<ExplicitCastExpr>(e)) {
+            e = ece->getSubExpr();
+            continue;
+        }
+        break;
     }
     if (!e) return nullptr;
     if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
@@ -1003,13 +1038,16 @@ const FunctionDecl* extract_handler_function(const Expr* e) {
             return fn->getDefinition() ? fn->getDefinition() : fn->getCanonicalDecl();
         }
     }
-    // Non-capturing lambda implicitly converted to function pointer.
+    // Non-capturing lambda implicitly or explicitly converted to function pointer.
     if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
         if (const auto* conv = dyn_cast_or_null<CXXConversionDecl>(mce->getMethodDecl())) {
             if (const CXXRecordDecl* rd = conv->getParent(); rd && rd->isLambda()) {
                 return rd->getLambdaCallOperator();
             }
         }
+    }
+    if (const auto* le = dyn_cast<LambdaExpr>(e)) {
+        return le->getCallOperator();
     }
     return nullptr;
 }
@@ -1192,11 +1230,17 @@ struct TryLockGuard {
     bool true_means_locked = true;
     LockVal on_success;
     LockVal on_failure;
+    const VarDecl* guard_var = nullptr;
+    uint8_t guard_bits_on_success = 0;
+    uint8_t guard_bits_on_failure = 0;
 
     bool operator==(const TryLockGuard& o) const {
         return key == o.key && is_recursive == o.is_recursive &&
                true_means_locked == o.true_means_locked &&
-               on_success == o.on_success && on_failure == o.on_failure;
+               on_success == o.on_success && on_failure == o.on_failure &&
+               guard_var == o.guard_var &&
+               guard_bits_on_success == o.guard_bits_on_success &&
+               guard_bits_on_failure == o.guard_bits_on_failure;
     }
     bool operator!=(const TryLockGuard& o) const { return !(*this == o); }
 };
@@ -1218,9 +1262,14 @@ struct AdoptedGuard {
 
     llvm::SmallVector<AdoptedMutex, 2> mutexes;
     uint8_t bits = Owns;
+    bool has_branch_vals = false;
+    LockVal on_owns;
+    LockVal on_not_owns;
 
     bool operator==(const AdoptedGuard& o) const {
-        return bits == o.bits && mutexes == o.mutexes;
+        return bits == o.bits && mutexes == o.mutexes &&
+               has_branch_vals == o.has_branch_vals &&
+               (!has_branch_vals || (on_owns == o.on_owns && on_not_owns == o.on_not_owns));
     }
     bool operator!=(const AdoptedGuard& o) const { return !(*this == o); }
 };
@@ -1230,6 +1279,7 @@ struct MutexCfgState {
     std::map<MutexKey, LockVal> locks;
     llvm::DenseMap<const VarDecl*, TryLockGuard> bool_guards;
     llvm::DenseMap<const VarDecl*, AdoptedGuard> adopted_guards;
+    llvm::DenseMap<const VarDecl*, AdoptedMutex> ptr_aliases;
 
     bool join_from(const MutexCfgState& other) {
         if (!other.initialized) return false;
@@ -1260,7 +1310,10 @@ struct MutexCfgState {
             auto it = other.bool_guards.find(vd);
             if (it == other.bool_guards.end() || it->second.key != g.key ||
                 it->second.is_recursive != g.is_recursive ||
-                it->second.true_means_locked != g.true_means_locked) {
+                it->second.true_means_locked != g.true_means_locked ||
+                it->second.guard_var != g.guard_var ||
+                it->second.guard_bits_on_success != g.guard_bits_on_success ||
+                it->second.guard_bits_on_failure != g.guard_bits_on_failure) {
                 drop_guards.push_back(vd);
             } else {
                 changed |= g.on_success.join_from(it->second.on_success);
@@ -1271,12 +1324,25 @@ struct MutexCfgState {
             bool_guards.erase(vd);
             changed = true;
         }
+        // Keep only released-mutex pointer aliases matching on both incoming paths.
+        llvm::SmallVector<const VarDecl*, 4> drop_ptrs;
+        for (const auto& [vd, am] : ptr_aliases) {
+            auto it = other.ptr_aliases.find(vd);
+            if (it == other.ptr_aliases.end() || it->second != am) {
+                drop_ptrs.push_back(vd);
+            }
+        }
+        for (const VarDecl* vd : drop_ptrs) {
+            ptr_aliases.erase(vd);
+            changed = true;
+        }
         // Join adopted RAII guards across incoming paths.
         for (const auto& [vd, og] : other.adopted_guards) {
             auto it = adopted_guards.find(vd);
             if (it == adopted_guards.end()) {
                 AdoptedGuard merged = og;
                 merged.bits |= AdoptedGuard::Released;
+                merged.has_branch_vals = false;
                 adopted_guards.try_emplace(vd, std::move(merged));
                 changed = true;
             } else if (it->second.mutexes == og.mutexes) {
@@ -1285,10 +1351,21 @@ struct MutexCfgState {
                     it->second.bits = merged_bits;
                     changed = true;
                 }
+                if (it->second.has_branch_vals && og.has_branch_vals) {
+                    changed |= it->second.on_owns.join_from(og.on_owns);
+                    changed |= it->second.on_not_owns.join_from(og.on_not_owns);
+                } else if (it->second.has_branch_vals) {
+                    it->second.has_branch_vals = false;
+                    changed = true;
+                }
             } else {
                 const uint8_t merged_bits = it->second.bits | AdoptedGuard::Released;
                 if (merged_bits != it->second.bits) {
                     it->second.bits = merged_bits;
+                    changed = true;
+                }
+                if (it->second.has_branch_vals) {
+                    it->second.has_branch_vals = false;
                     changed = true;
                 }
             }
@@ -1298,6 +1375,10 @@ struct MutexCfgState {
                 const uint8_t merged_bits = g.bits | AdoptedGuard::Released;
                 if (merged_bits != g.bits) {
                     g.bits = merged_bits;
+                    changed = true;
+                }
+                if (g.has_branch_vals) {
+                    g.has_branch_vals = false;
                     changed = true;
                 }
             }
@@ -1311,6 +1392,12 @@ bool is_unique_or_shared_lock_record(const CXXRecordDecl* rd) {
     if (!is_in_std_namespace(rd->getDeclContext())) return false;
     const llvm::StringRef name = rd->getName();
     return name == "unique_lock" || name == "shared_lock";
+}
+
+bool is_unique_or_shared_lock_type(QualType ty) {
+    if (ty.isNull()) return false;
+    const CXXRecordDecl* rd = ty.getNonReferenceType()->getAsCXXRecordDecl();
+    return is_unique_or_shared_lock_record(rd);
 }
 
 enum class GuardCtorKind {
@@ -1368,26 +1455,49 @@ GuardCtorKind classify_lock_guard_ctor(
     return GuardCtorKind::Acquire;
 }
 
-const VarDecl* extract_guard_var(const Expr* e, unsigned depth = 0) {
+const VarDecl* extract_guard_var(const Expr* e,
+                                 const llvm::DenseSet<const VarDecl*>* mutated_ptrs = nullptr,
+                                 unsigned depth = 0) {
     if (!e || depth > 16) return nullptr;
-    e = strip_wrappers(e);
-    if (!e) return nullptr;
+    while (e) {
+        e = strip_wrappers(e);
+        if (!e) return nullptr;
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref) {
+                e = uo->getSubExpr();
+                continue;
+            }
+        }
+        break;
+    }
     if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
         if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
-            if (!isa<ParmVarDecl>(vd) && vd->getType()->isReferenceType()) {
+            const VarDecl* canon = vd->getCanonicalDecl();
+            if (!isa<ParmVarDecl>(vd)) {
                 if (const Expr* init = vd->getAnyInitializer()) {
-                    if (const VarDecl* resolved = extract_guard_var(init, depth + 1)) {
-                        return resolved;
+                    const bool is_ref_alias = vd->getType()->isReferenceType();
+                    const bool is_ptr_alias =
+                        vd->getType()->isPointerType() &&
+                        (vd->getType().isConstQualified() ||
+                         (mutated_ptrs && vd->hasLocalStorage() && !mutated_ptrs->count(canon)));
+                    if (is_ref_alias || is_ptr_alias) {
+                        if (const VarDecl* resolved =
+                                extract_guard_var(init, mutated_ptrs, depth + 1)) {
+                            return resolved;
+                        }
                     }
                 }
             }
-            return vd->getCanonicalDecl();
+            if (vd->getType()->isPointerType()) return nullptr;
+            return canon;
         }
     }
     return nullptr;
 }
 
-const VarDecl* extract_moved_guard_var(const Expr* e) {
+const VarDecl* extract_moved_guard_var(
+    const Expr* e,
+    const llvm::DenseSet<const VarDecl*>* mutated_ptrs = nullptr) {
     while (e) {
         e = strip_wrappers(e);
         if (!e) return nullptr;
@@ -1403,7 +1513,7 @@ const VarDecl* extract_moved_guard_var(const Expr* e) {
                 continue;
             }
         }
-        if (const VarDecl* vd = extract_guard_var(e)) {
+        if (const VarDecl* vd = extract_guard_var(e, mutated_ptrs)) {
             return vd;
         }
         break;
@@ -1471,6 +1581,21 @@ public:
     }
     bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
 
+    // Skip unevaluated operands (sizeof, alignof, noexcept, decltype, typeof,
+    // requires-expressions, static_assert, and non-polymorphic typeid).
+    bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
+    bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+    bool TraverseCXXTypeidExpr(CXXTypeidExpr* te) {
+        if (!te || !te->isPotentiallyEvaluated() || te->isTypeOperand()) return true;
+        return TraverseStmt(te->getExprOperand());
+    }
+    bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+    bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
+    bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc, bool = true) { return true; }
+    bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
+    bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
+    bool TraverseStaticAssertDecl(StaticAssertDecl*) { return true; }
+
     bool VisitVarDecl(const VarDecl* vd) {
         if (!vd || !vd->hasInit()) return true;
         if (vd->getType()->isLValueReferenceType() &&
@@ -1528,7 +1653,10 @@ public:
         const CXXMethodDecl* md = call->getMethodDecl();
         if (!md || !md->getIdentifier()) return true;
         const llvm::StringRef name = md->getName();
-        if (name != "lock" && name != "try_lock") return true;
+        if (name != "lock" && name != "try_lock" && name != "try_lock_for" &&
+            name != "try_lock_until") {
+            return true;
+        }
         bool is_rec = false;
         if (is_std_mutex_record(md->getParent(), is_rec)) {
             found = true;
@@ -1540,17 +1668,66 @@ public:
     const llvm::DenseSet<const VarDecl*>& get_mutated_ptrs() const { return mutated_ptrs; }
 };
 
-bool is_mutex_member_call(const CXXMemberCallExpr* call,
-                          const llvm::DenseSet<const VarDecl*>* mutated_ptrs,
-                          llvm::StringRef& method_name,
-                          MutexKey& key,
-                          bool& is_recursive) {
+bool extract_mutex_ptr(
+    const Expr* expr,
+    const MutexCfgState& state,
+    const llvm::DenseMap<const CXXMemberCallExpr*, AdoptedMutex>& expr_mutex_ptrs,
+    AdoptedMutex& out) {
+    while (expr) {
+        expr = strip_wrappers(expr);
+        if (!expr) return false;
+        if (const auto* uo = dyn_cast<UnaryOperator>(expr)) {
+            if (uo->getOpcode() == UO_Deref || uo->getOpcode() == UO_AddrOf) {
+                expr = uo->getSubExpr();
+                continue;
+            }
+        }
+        break;
+    }
+    if (!expr) return false;
+    if (const auto* call = dyn_cast<CXXMemberCallExpr>(expr)) {
+        if (auto it = expr_mutex_ptrs.find(call); it != expr_mutex_ptrs.end()) {
+            out = it->second;
+            return true;
+        }
+        return false;
+    }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(expr)) {
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+            if (auto it = state.ptr_aliases.find(vd->getCanonicalDecl());
+                it != state.ptr_aliases.end()) {
+                out = it->second;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool is_mutex_member_call(
+    const CXXMemberCallExpr* call,
+    const MutexCfgState& state,
+    const llvm::DenseMap<const CXXMemberCallExpr*, AdoptedMutex>& expr_mutex_ptrs,
+    const llvm::DenseSet<const VarDecl*>* mutated_ptrs,
+    llvm::StringRef& method_name,
+    MutexKey& key,
+    bool& is_recursive) {
     if (!call) return false;
     const CXXMethodDecl* md = call->getMethodDecl();
     if (!md || !md->getIdentifier()) return false;
     if (!is_std_mutex_record(md->getParent(), is_recursive)) return false;
     const llvm::StringRef name = md->getName();
-    if (name != "lock" && name != "unlock" && name != "try_lock") return false;
+    if (name != "lock" && name != "unlock" && name != "try_lock" &&
+        name != "try_lock_for" && name != "try_lock_until") {
+        return false;
+    }
+    AdoptedMutex resolved;
+    if (extract_mutex_ptr(call->getImplicitObjectArgument(), state, expr_mutex_ptrs, resolved)) {
+        key = std::move(resolved.key);
+        is_recursive = is_recursive || resolved.is_recursive;
+        method_name = name;
+        return true;
+    }
     key = extract_mutex_key(call->getImplicitObjectArgument(), mutated_ptrs);
     if (!key.is_valid()) return false;
     method_name = name;
@@ -1564,6 +1741,11 @@ bool extract_try_lock_guard(
     TryLockGuard& out) {
     cond = strip_wrappers(cond);
     if (!cond) return false;
+    if (const auto* ece = dyn_cast<ExplicitCastExpr>(cond)) {
+        if (ece->getType()->isBooleanType()) {
+            return extract_try_lock_guard(ece->getSubExpr(), state, expr_guards, out);
+        }
+    }
     if (const auto* uo = dyn_cast<UnaryOperator>(cond)) {
         if (uo->getOpcode() == UO_LNot) {
             if (extract_try_lock_guard(uo->getSubExpr(), state, expr_guards, out)) {
@@ -1571,6 +1753,22 @@ bool extract_try_lock_guard(
                 return true;
             }
             return false;
+        }
+    }
+    if (const auto* bo = dyn_cast<BinaryOperator>(cond);
+        bo && (bo->getOpcode() == BO_EQ || bo->getOpcode() == BO_NE)) {
+        const Expr* lhs = strip_wrappers(bo->getLHS());
+        const Expr* rhs = strip_wrappers(bo->getRHS());
+        const CXXBoolLiteralExpr* bl = dyn_cast_or_null<CXXBoolLiteralExpr>(rhs);
+        const Expr* sub = lhs;
+        if (!bl) {
+            bl = dyn_cast_or_null<CXXBoolLiteralExpr>(lhs);
+            sub = rhs;
+        }
+        if (bl && extract_try_lock_guard(sub, state, expr_guards, out)) {
+            const bool invert = (bo->getOpcode() == BO_EQ) ? !bl->getValue() : bl->getValue();
+            if (invert) out.true_means_locked = !out.true_means_locked;
+            return true;
         }
     }
     if (const auto* call = dyn_cast<CXXMemberCallExpr>(cond)) {
@@ -2683,6 +2881,64 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         for (const CXXMemberCallExpr* mce : drop_exprs) {
             expr_guards.erase(mce);
         }
+        for (auto& [vd, ag] : state.adopted_guards) {
+            if (!ag.has_branch_vals) continue;
+            for (const AdoptedMutex& am : ag.mutexes) {
+                if (am.key == key) {
+                    ag.has_branch_vals = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    static bool is_local_auto_guard(const VarDecl* vd) {
+        return vd && vd->hasLocalStorage() && !isa<ParmVarDecl>(vd) &&
+               !vd->getType()->isReferenceType();
+    }
+
+    static void swap_guard_vars_in_try_guards(
+        MutexCfgState& state,
+        llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard>& expr_guards,
+        const VarDecl* g1,
+        const VarDecl* g2) {
+        auto remap = [g1, g2](TryLockGuard& g) {
+            if (!g.guard_var) return;
+            if (g.guard_var == g1) {
+                g.guard_var = g2;
+            } else if (g.guard_var == g2) {
+                g.guard_var = g1;
+            }
+        };
+        for (auto& [vd, g] : state.bool_guards) remap(g);
+        for (auto& [mce, g] : expr_guards) remap(g);
+    }
+
+    static void detach_guard_var_from_try_guards(
+        MutexCfgState& state,
+        llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard>& expr_guards,
+        const VarDecl* target) {
+        if (!target) return;
+        for (auto& [vd, g] : state.bool_guards) {
+            if (g.guard_var == target) g.guard_var = nullptr;
+        }
+        for (auto& [mce, g] : expr_guards) {
+            if (g.guard_var == target) g.guard_var = nullptr;
+        }
+    }
+
+    static void remap_guard_var_in_try_guards(
+        MutexCfgState& state,
+        llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard>& expr_guards,
+        const VarDecl* from,
+        const VarDecl* to) {
+        if (!from || from == to) return;
+        for (auto& [vd, g] : state.bool_guards) {
+            if (g.guard_var == from) g.guard_var = to;
+        }
+        for (auto& [mce, g] : expr_guards) {
+            if (g.guard_var == from) g.guard_var = to;
+        }
     }
 
     static void apply_guard_unlock(
@@ -2710,9 +2966,80 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (am.key == key) {
                     g.bits = static_cast<uint8_t>((g.bits & ~AdoptedGuard::UnlockedByGuard) |
                                                   AdoptedGuard::Released);
+                    g.has_branch_vals = false;
                     break;
                 }
             }
+        }
+    }
+
+    static void apply_try_to_lock_guard_ctor(
+        MutexCfgState& state,
+        llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard>& expr_guards,
+        const VarDecl* guard_var,
+        llvm::SmallVector<AdoptedMutex, 2> mutexes) {
+        uint8_t bits = static_cast<uint8_t>(AdoptedGuard::Owns | AdoptedGuard::UnlockedByGuard);
+        bool has_branch_vals = false;
+        LockVal on_owns;
+        LockVal on_not_owns;
+        for (const AdoptedMutex& am : mutexes) {
+            const LockVal prev = get_lock_val(state, am.key, am.is_recursive);
+            if (!am.is_recursive && prev.may_be_locked()) {
+                bits = static_cast<uint8_t>(AdoptedGuard::Owns | AdoptedGuard::Released);
+            }
+            if (mutexes.size() == 1) {
+                has_branch_vals = true;
+                on_owns = prev.on_lock();
+                on_not_owns = prev;
+            }
+            mark_unlocked_guards_released(state, am.key);
+            invalidate_guards_for_mutex(state, expr_guards, am.key);
+            state.locks[am.key] = prev.on_try_lock();
+        }
+        AdoptedGuard g{std::move(mutexes), bits};
+        g.has_branch_vals = has_branch_vals;
+        g.on_owns = on_owns;
+        g.on_not_owns = on_not_owns;
+        state.adopted_guards[guard_var] = std::move(g);
+    }
+
+    static void swap_guard_vars(
+        MutexCfgState& state,
+        llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard>& expr_guards,
+        const VarDecl* g1,
+        const VarDecl* g2) {
+        if (g1 && g2 && g1 == g2) return;
+        const bool local1 = is_local_auto_guard(g1);
+        const bool local2 = is_local_auto_guard(g2);
+        if (local1 && local2) {
+            auto it1 = state.adopted_guards.find(g1);
+            auto it2 = state.adopted_guards.find(g2);
+            const bool has1 = (it1 != state.adopted_guards.end());
+            const bool has2 = (it2 != state.adopted_guards.end());
+            if (has1 && has2) {
+                std::swap(it1->second, it2->second);
+            } else if (has1) {
+                AdoptedGuard moved = std::move(it1->second);
+                state.adopted_guards.erase(it1);
+                state.adopted_guards[g2] = std::move(moved);
+            } else if (has2) {
+                AdoptedGuard moved = std::move(it2->second);
+                state.adopted_guards.erase(it2);
+                state.adopted_guards[g1] = std::move(moved);
+            }
+            swap_guard_vars_in_try_guards(state, expr_guards, g1, g2);
+        } else if (local1) {
+            if (auto it = state.adopted_guards.find(g1); it != state.adopted_guards.end()) {
+                apply_guard_unlock(state, expr_guards, it->second);
+                state.adopted_guards.erase(it);
+            }
+            detach_guard_var_from_try_guards(state, expr_guards, g1);
+        } else if (local2) {
+            if (auto it = state.adopted_guards.find(g2); it != state.adopted_guards.end()) {
+                apply_guard_unlock(state, expr_guards, it->second);
+                state.adopted_guards.erase(it);
+            }
+            detach_guard_var_from_try_guards(state, expr_guards, g2);
         }
     }
 
@@ -2721,36 +3048,46 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         MutexCfgState& state,
         llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard>& expr_guards) {
         if (!vd) return;
-        auto it = state.adopted_guards.find(vd->getCanonicalDecl());
+        const VarDecl* canon = vd->getCanonicalDecl();
+        detach_guard_var_from_try_guards(state, expr_guards, canon);
+        auto it = state.adopted_guards.find(canon);
         if (it == state.adopted_guards.end()) return;
         apply_guard_unlock(state, expr_guards, it->second);
         state.adopted_guards.erase(it);
     }
 
-    void eval_mutex_stmt(const Stmt* s,
-                         MutexCfgState& state,
-                         llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard>& expr_guards,
-                         const llvm::DenseSet<const CXXConstructExpr*>& var_init_ctors,
-                         const llvm::DenseSet<const VarDecl*>& mutated_ptrs,
-                         bool diagnose,
-                         const llvm::DenseSet<const Stmt*>& cfg_stmts,
-                         bool is_top) {
+    void eval_mutex_stmt(
+        const Stmt* s,
+        MutexCfgState& state,
+        llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard>& expr_guards,
+        llvm::DenseMap<const CXXMemberCallExpr*, AdoptedMutex>& expr_mutex_ptrs,
+        const llvm::DenseSet<const CXXConstructExpr*>& var_init_ctors,
+        const llvm::DenseSet<const VarDecl*>& mutated_ptrs,
+        bool diagnose,
+        const llvm::DenseSet<const Stmt*>& cfg_stmts,
+        bool is_top) {
         if (!s) return;
         if (!is_top && cfg_stmts.count(s)) return;
         if (isa<LambdaExpr>(s) || isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) ||
-            isa<CXXTypeidExpr>(s)) {
+            isa<RequiresExpr>(s)) {
+            return;
+        }
+        if (const auto* te = dyn_cast<CXXTypeidExpr>(s)) {
+            if (!te->isPotentiallyEvaluated() || te->isTypeOperand()) return;
+            eval_mutex_stmt(te->getExprOperand(), state, expr_guards, expr_mutex_ptrs,
+                            var_init_ctors, mutated_ptrs, diagnose, cfg_stmts, false);
             return;
         }
 
-        // Handle DeclStmt for `bool ok = m.try_lock();` and RAII lock guards.
+        // Handle DeclStmt for `bool ok = m.try_lock();`, released mutex pointers, and RAII guards.
         if (const auto* ds = dyn_cast<DeclStmt>(s)) {
             for (const Decl* d : ds->decls()) {
                 const auto* vd = dyn_cast<VarDecl>(d);
                 if (!vd) continue;
                 const Expr* init = vd->getInit();
                 if (!init) continue;
-                eval_mutex_stmt(init, state, expr_guards, var_init_ctors, mutated_ptrs, diagnose,
-                                cfg_stmts, false);
+                eval_mutex_stmt(init, state, expr_guards, expr_mutex_ptrs, var_init_ctors,
+                                mutated_ptrs, diagnose, cfg_stmts, false);
                 const VarDecl* canon = vd->getCanonicalDecl();
                 TryLockGuard guard;
                 if (extract_try_lock_guard(init, state, expr_guards, guard)) {
@@ -2758,9 +3095,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 } else {
                     state.bool_guards.erase(canon);
                 }
+                AdoptedMutex ptr_target;
+                if (vd->getType()->isPointerType() &&
+                    extract_mutex_ptr(init, state, expr_mutex_ptrs, ptr_target)) {
+                    state.ptr_aliases[canon] = std::move(ptr_target);
+                } else {
+                    state.ptr_aliases.erase(canon);
+                }
 
-                // Track RAII lock guards (acquiring, adopting, deferred, or moved).
-                if (vd->hasLocalStorage()) {
+                // Track RAII lock guards (acquiring, adopting, deferred, try-lock, or moved).
+                if (is_local_auto_guard(vd)) {
                     if (const CXXConstructExpr* ctor = unwrap_lock_guard_init_ctor(init)) {
                         llvm::SmallVector<AdoptedMutex, 2> mutexes;
                         const GuardCtorKind kind =
@@ -2771,6 +3115,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         } else if (kind == GuardCtorKind::Defer) {
                             state.adopted_guards[canon] =
                                 AdoptedGuard{std::move(mutexes), AdoptedGuard::UnlockedByGuard};
+                        } else if (kind == GuardCtorKind::TryToLock) {
+                            apply_try_to_lock_guard_ctor(state, expr_guards, canon,
+                                                         std::move(mutexes));
                         } else if (kind == GuardCtorKind::Acquire) {
                             for (const AdoptedMutex& am : mutexes) {
                                 const LockVal prev = get_lock_val(state, am.key, am.is_recursive);
@@ -2788,12 +3135,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                    cd && cd->isMoveConstructor() &&
                                    is_unique_or_shared_lock_record(cd->getParent()) &&
                                    ctor->getNumArgs() == 1) {
-                            if (const VarDecl* src = extract_moved_guard_var(ctor->getArg(0))) {
+                            if (const VarDecl* src =
+                                    extract_moved_guard_var(ctor->getArg(0), &mutated_ptrs)) {
                                 if (auto it = state.adopted_guards.find(src);
                                     it != state.adopted_guards.end()) {
                                     AdoptedGuard moved = std::move(it->second);
                                     state.adopted_guards.erase(it);
                                     state.adopted_guards[canon] = std::move(moved);
+                                    remap_guard_var_in_try_guards(state, expr_guards, src, canon);
                                 }
                             }
                         }
@@ -2803,20 +3152,28 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             return;
         }
 
-        // Handle assignment `ok = m.try_lock();` or `ok = ...;`
+        // Handle assignment `ok = m.try_lock();` or `p = g.release();` or `ok = ...;`
         if (const auto* bo = dyn_cast<BinaryOperator>(s);
             bo && bo->getOpcode() == BO_Assign) {
-            eval_mutex_stmt(bo->getRHS(), state, expr_guards, var_init_ctors, mutated_ptrs,
-                            diagnose, cfg_stmts, false);
-            eval_mutex_stmt(bo->getLHS(), state, expr_guards, var_init_ctors, mutated_ptrs,
-                            diagnose, cfg_stmts, false);
+            eval_mutex_stmt(bo->getRHS(), state, expr_guards, expr_mutex_ptrs, var_init_ctors,
+                            mutated_ptrs, diagnose, cfg_stmts, false);
+            eval_mutex_stmt(bo->getLHS(), state, expr_guards, expr_mutex_ptrs, var_init_ctors,
+                            mutated_ptrs, diagnose, cfg_stmts, false);
             if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(strip_wrappers(bo->getLHS()))) {
                 if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                    const VarDecl* canon = vd->getCanonicalDecl();
                     TryLockGuard guard;
                     if (extract_try_lock_guard(bo->getRHS(), state, expr_guards, guard)) {
-                        state.bool_guards[vd->getCanonicalDecl()] = std::move(guard);
+                        state.bool_guards[canon] = std::move(guard);
                     } else {
-                        state.bool_guards.erase(vd->getCanonicalDecl());
+                        state.bool_guards.erase(canon);
+                    }
+                    AdoptedMutex ptr_target;
+                    if (vd->getType()->isPointerType() &&
+                        extract_mutex_ptr(bo->getRHS(), state, expr_mutex_ptrs, ptr_target)) {
+                        state.ptr_aliases[canon] = std::move(ptr_target);
+                    } else {
+                        state.ptr_aliases.erase(canon);
                     }
                 }
             }
@@ -2829,24 +3186,27 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             const CXXRecordDecl* lhs_rd =
                 op->getArg(0)->getType().getNonReferenceType()->getAsCXXRecordDecl();
             if (is_std_record_named(lhs_rd, "unique_lock")) {
-                eval_mutex_stmt(op->getArg(1), state, expr_guards, var_init_ctors, mutated_ptrs,
-                                diagnose, cfg_stmts, false);
-                eval_mutex_stmt(op->getArg(0), state, expr_guards, var_init_ctors, mutated_ptrs,
-                                diagnose, cfg_stmts, false);
-                if (const VarDecl* lhs = extract_guard_var(op->getArg(0))) {
-                    const VarDecl* src = extract_moved_guard_var(op->getArg(1));
-                    if (src && src == lhs) return;
+                eval_mutex_stmt(op->getArg(1), state, expr_guards, expr_mutex_ptrs, var_init_ctors,
+                                mutated_ptrs, diagnose, cfg_stmts, false);
+                eval_mutex_stmt(op->getArg(0), state, expr_guards, expr_mutex_ptrs, var_init_ctors,
+                                mutated_ptrs, diagnose, cfg_stmts, false);
+                const VarDecl* lhs = extract_guard_var(op->getArg(0), &mutated_ptrs);
+                const VarDecl* src = extract_moved_guard_var(op->getArg(1), &mutated_ptrs);
+                if (lhs && src && src == lhs) return;
+                if (lhs && is_local_auto_guard(lhs)) {
                     if (auto it = state.adopted_guards.find(lhs);
                         it != state.adopted_guards.end()) {
                         apply_guard_unlock(state, expr_guards, it->second);
                         state.adopted_guards.erase(it);
                     }
+                    detach_guard_var_from_try_guards(state, expr_guards, lhs);
                     if (src) {
                         if (auto it = state.adopted_guards.find(src);
                             it != state.adopted_guards.end()) {
                             AdoptedGuard moved = std::move(it->second);
                             state.adopted_guards.erase(it);
                             state.adopted_guards[lhs] = std::move(moved);
+                            remap_guard_var_in_try_guards(state, expr_guards, src, lhs);
                         }
                     } else if (const CXXConstructExpr* rhs_ctor =
                                    unwrap_lock_guard_init_ctor(op->getArg(1))) {
@@ -2859,6 +3219,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         } else if (kind == GuardCtorKind::Defer) {
                             state.adopted_guards[lhs] =
                                 AdoptedGuard{std::move(mutexes), AdoptedGuard::UnlockedByGuard};
+                        } else if (kind == GuardCtorKind::TryToLock) {
+                            apply_try_to_lock_guard_ctor(state, expr_guards, lhs,
+                                                         std::move(mutexes));
                         } else if (kind == GuardCtorKind::Acquire) {
                             for (const AdoptedMutex& am : mutexes) {
                                 const LockVal prev = get_lock_val(state, am.key, am.is_recursive);
@@ -2874,6 +3237,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 AdoptedGuard{std::move(mutexes), AdoptedGuard::Owns};
                         }
                     }
+                } else if (src) {
+                    if (auto it = state.adopted_guards.find(src);
+                        it != state.adopted_guards.end()) {
+                        apply_guard_unlock(state, expr_guards, it->second);
+                        state.adopted_guards.erase(it);
+                    }
+                    detach_guard_var_from_try_guards(state, expr_guards, src);
                 }
                 return;
             }
@@ -2883,8 +3253,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         // and moving a tracked unique_lock out of a local variable.
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
             for (const Expr* a : ctor->arguments()) {
-                eval_mutex_stmt(a, state, expr_guards, var_init_ctors, mutated_ptrs, diagnose,
-                                cfg_stmts, false);
+                eval_mutex_stmt(a, state, expr_guards, expr_mutex_ptrs, var_init_ctors,
+                                mutated_ptrs, diagnose, cfg_stmts, false);
             }
             if (var_init_ctors.count(ctor)) return;
             llvm::SmallVector<AdoptedMutex, 2> mutexes;
@@ -2915,12 +3285,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                        cd && cd->isMoveConstructor() &&
                        is_unique_or_shared_lock_record(cd->getParent()) &&
                        ctor->getNumArgs() == 1) {
-                if (const VarDecl* src = extract_moved_guard_var(ctor->getArg(0))) {
+                if (const VarDecl* src = extract_moved_guard_var(ctor->getArg(0), &mutated_ptrs)) {
                     if (auto it = state.adopted_guards.find(src);
                         it != state.adopted_guards.end()) {
                         apply_guard_unlock(state, expr_guards, it->second);
                         state.adopted_guards.erase(it);
                     }
+                    detach_guard_var_from_try_guards(state, expr_guards, src);
                 }
             }
             return;
@@ -2928,16 +3299,17 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
         // Handle `m.lock()` / `m.unlock()` / `m.try_lock()` and tracked unique_lock methods.
         if (const auto* mce = dyn_cast<CXXMemberCallExpr>(s)) {
-            eval_mutex_stmt(mce->getImplicitObjectArgument(), state, expr_guards, var_init_ctors,
-                            mutated_ptrs, diagnose, cfg_stmts, false);
+            eval_mutex_stmt(mce->getImplicitObjectArgument(), state, expr_guards, expr_mutex_ptrs,
+                            var_init_ctors, mutated_ptrs, diagnose, cfg_stmts, false);
             for (const Expr* a : mce->arguments()) {
-                eval_mutex_stmt(a, state, expr_guards, var_init_ctors, mutated_ptrs, diagnose,
-                                cfg_stmts, false);
+                eval_mutex_stmt(a, state, expr_guards, expr_mutex_ptrs, var_init_ctors,
+                                mutated_ptrs, diagnose, cfg_stmts, false);
             }
             llvm::StringRef mname;
             MutexKey key;
             bool is_rec = false;
-            if (is_mutex_member_call(mce, &mutated_ptrs, mname, key, is_rec)) {
+            if (is_mutex_member_call(mce, state, expr_mutex_ptrs, &mutated_ptrs, mname, key,
+                                     is_rec)) {
                 const LockVal prev = get_lock_val(state, key, is_rec);
                 if (mname == "lock") {
                     if (diagnose && !is_rec && prev.may_be_locked()) {
@@ -2949,8 +3321,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     state.locks[key] = prev.on_lock();
                 } else if (mname == "unlock") {
                     invalidate_guards_for_mutex(state, expr_guards, key);
-                    state.locks[key] = prev.on_unlock();
-                } else if (mname == "try_lock") {
+                    const LockVal next = prev.on_unlock();
+                    state.locks[key] = next;
+                    if (!next.may_be_locked()) {
+                        for (auto& [vd, g] : state.adopted_guards) {
+                            if (g.bits == AdoptedGuard::Released && g.mutexes.size() == 1 &&
+                                g.mutexes[0].key == key) {
+                                g.bits = AdoptedGuard::UnlockedByGuard;
+                            }
+                        }
+                    }
+                } else if (mname == "try_lock" || mname == "try_lock_for" ||
+                           mname == "try_lock_until") {
                     const LockVal on_success = prev.on_lock();
                     const LockVal on_failure = prev;
                     mark_unlocked_guards_released(state, key);
@@ -2964,20 +3346,77 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
 
             const CXXMethodDecl* md = mce->getMethodDecl();
-            if (md && md->getIdentifier() && is_unique_or_shared_lock_record(md->getParent())) {
-                if (const VarDecl* vd = extract_guard_var(mce->getImplicitObjectArgument())) {
+            if (md && is_unique_or_shared_lock_record(md->getParent())) {
+                const auto* conv = dyn_cast<CXXConversionDecl>(md);
+                const bool is_bool_conv =
+                    conv && conv->getConversionType().getCanonicalType()->isBooleanType();
+                const llvm::StringRef gname =
+                    (!is_bool_conv && md->getIdentifier()) ? md->getName() : llvm::StringRef();
+
+                if (gname == "swap" && mce->getNumArgs() == 1) {
+                    const VarDecl* lhs =
+                        extract_guard_var(mce->getImplicitObjectArgument(), &mutated_ptrs);
+                    const VarDecl* rhs = extract_guard_var(mce->getArg(0), &mutated_ptrs);
+                    swap_guard_vars(state, expr_guards, lhs, rhs);
+                    return;
+                }
+
+                if (const VarDecl* vd =
+                        extract_guard_var(mce->getImplicitObjectArgument(), &mutated_ptrs)) {
                     auto it = state.adopted_guards.find(vd);
                     if (it != state.adopted_guards.end()) {
-                        const llvm::StringRef gname = md->getName();
-                        if (gname == "unlock") {
+                        if (is_bool_conv || gname == "owns_lock") {
+                            if (it->second.mutexes.size() == 1) {
+                                const AdoptedMutex& am = it->second.mutexes[0];
+                                const uint8_t bits = it->second.bits;
+                                const bool may_own = (bits & AdoptedGuard::Owns) != 0;
+                                const bool may_not_own = (bits & ~AdoptedGuard::Owns) != 0;
+                                if (may_own && may_not_own) {
+                                    const LockVal cur =
+                                        get_lock_val(state, am.key, am.is_recursive);
+                                    LockVal on_success = cur;
+                                    LockVal on_failure = cur;
+                                    if (it->second.has_branch_vals) {
+                                        on_success = it->second.on_owns;
+                                        on_failure = it->second.on_not_owns;
+                                    } else if (!am.is_recursive &&
+                                               bits == (AdoptedGuard::Owns |
+                                                        AdoptedGuard::UnlockedByGuard)) {
+                                        on_success = LockVal::locked(false);
+                                        on_failure = LockVal::unlocked(false);
+                                    } else if ((cur.bits & LockVal::BitLockedMask) != 0) {
+                                        on_success.bits =
+                                            static_cast<uint8_t>(cur.bits & LockVal::BitLockedMask);
+                                    }
+                                    const uint8_t not_own_bits =
+                                        static_cast<uint8_t>(bits & ~AdoptedGuard::Owns);
+                                    expr_guards[mce] = TryLockGuard{
+                                        am.key, am.is_recursive, /*true_means_locked=*/true,
+                                        on_success, on_failure, vd, AdoptedGuard::Owns,
+                                        not_own_bits};
+                                }
+                            }
+                        } else if (gname == "mutex") {
+                            if (it->second.mutexes.size() == 1) {
+                                expr_mutex_ptrs[mce] = it->second.mutexes[0];
+                            }
+                        } else if (gname == "unlock") {
                             if (it->second.bits & AdoptedGuard::Owns) {
                                 apply_guard_unlock(state, expr_guards, it->second);
                             }
                             it->second.bits = (it->second.bits & AdoptedGuard::Released)
                                                   ? AdoptedGuard::Released
                                                   : AdoptedGuard::UnlockedByGuard;
+                            it->second.has_branch_vals = false;
                         } else if (gname == "release") {
-                            it->second.bits = AdoptedGuard::Released;
+                            if (it->second.mutexes.size() == 1) {
+                                expr_mutex_ptrs[mce] = it->second.mutexes[0];
+                            }
+                            detach_guard_var_from_try_guards(state, expr_guards, vd);
+                            if (it->second.bits != AdoptedGuard::UnlockedByGuard) {
+                                it->second.bits = AdoptedGuard::Released;
+                            }
+                            it->second.has_branch_vals = false;
                         } else if (gname == "lock") {
                             for (const AdoptedMutex& am : it->second.mutexes) {
                                 const LockVal prev =
@@ -2990,22 +3429,30 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 state.locks[am.key] = prev.on_lock();
                             }
                             it->second.bits = AdoptedGuard::Owns;
-                        } else if (gname == "try_lock" && it->second.mutexes.size() == 1) {
+                            it->second.has_branch_vals = false;
+                        } else if ((gname == "try_lock" || gname == "try_lock_for" ||
+                                    gname == "try_lock_until") &&
+                                   it->second.mutexes.size() == 1) {
                             const AdoptedMutex& am = it->second.mutexes[0];
                             const LockVal prev = get_lock_val(state, am.key, am.is_recursive);
                             const LockVal on_success = prev.on_lock();
                             const LockVal on_failure = prev;
+                            const bool already_released =
+                                (it->second.bits & AdoptedGuard::Released) != 0 ||
+                                (!am.is_recursive && prev.may_be_locked());
+                            const uint8_t not_own_bits = already_released
+                                                             ? AdoptedGuard::Released
+                                                             : AdoptedGuard::UnlockedByGuard;
                             invalidate_guards_for_mutex(state, expr_guards, am.key);
                             state.locks[am.key] = prev.on_try_lock();
-                            expr_guards[mce] = TryLockGuard{am.key, am.is_recursive,
-                                                            /*true_means_locked=*/true,
-                                                            on_success, on_failure};
+                            expr_guards[mce] = TryLockGuard{
+                                am.key, am.is_recursive, /*true_means_locked=*/true, on_success,
+                                on_failure, vd, AdoptedGuard::Owns, not_own_bits};
                             it->second.bits =
-                                (it->second.bits & AdoptedGuard::Released)
-                                    ? static_cast<uint8_t>(AdoptedGuard::Owns |
-                                                           AdoptedGuard::Released)
-                                    : static_cast<uint8_t>(AdoptedGuard::Owns |
-                                                           AdoptedGuard::UnlockedByGuard);
+                                static_cast<uint8_t>(AdoptedGuard::Owns | not_own_bits);
+                            it->second.has_branch_vals = true;
+                            it->second.on_owns = on_success;
+                            it->second.on_not_owns = on_failure;
                         }
                     }
                 }
@@ -3013,11 +3460,31 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             return;
         }
 
+        // Handle free `std::swap(a, b)` / ADL `swap(a, b)` on tracked unique_lock / shared_lock.
+        if (const auto* call = dyn_cast<CallExpr>(s)) {
+            eval_mutex_stmt(call->getCallee(), state, expr_guards, expr_mutex_ptrs, var_init_ctors,
+                            mutated_ptrs, diagnose, cfg_stmts, false);
+            for (const Expr* a : call->arguments()) {
+                eval_mutex_stmt(a, state, expr_guards, expr_mutex_ptrs, var_init_ctors,
+                                mutated_ptrs, diagnose, cfg_stmts, false);
+            }
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (callee && callee->getIdentifier() && callee->getName() == "swap" &&
+                is_in_std_namespace(callee->getDeclContext()) && call->getNumArgs() == 2 &&
+                is_unique_or_shared_lock_type(call->getArg(0)->getType()) &&
+                is_unique_or_shared_lock_type(call->getArg(1)->getType())) {
+                const VarDecl* lhs = extract_guard_var(call->getArg(0), &mutated_ptrs);
+                const VarDecl* rhs = extract_guard_var(call->getArg(1), &mutated_ptrs);
+                swap_guard_vars(state, expr_guards, lhs, rhs);
+            }
+            return;
+        }
+
         // Handle ReturnStmt: evaluate return value; leak checks run after block dtors.
         if (const auto* ret = dyn_cast<ReturnStmt>(s)) {
             if (const Expr* rv = ret->getRetValue()) {
-                eval_mutex_stmt(rv, state, expr_guards, var_init_ctors, mutated_ptrs, diagnose,
-                                cfg_stmts, false);
+                eval_mutex_stmt(rv, state, expr_guards, expr_mutex_ptrs, var_init_ctors,
+                                mutated_ptrs, diagnose, cfg_stmts, false);
             }
             return;
         }
@@ -3025,8 +3492,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         // Generic recursion into child statements not emitted separately in CFG.
         for (const Stmt* child : s->children()) {
             if (child) {
-                eval_mutex_stmt(child, state, expr_guards, var_init_ctors, mutated_ptrs, diagnose,
-                                cfg_stmts, false);
+                eval_mutex_stmt(child, state, expr_guards, expr_mutex_ptrs, var_init_ctors,
+                                mutated_ptrs, diagnose, cfg_stmts, false);
             }
         }
     }
@@ -3051,6 +3518,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         const bool branch_is_true = (succ_idx == 0);
         const bool locked_on_branch = (branch_is_true == guard.true_means_locked);
         edge_state.locks[guard.key] = locked_on_branch ? guard.on_success : guard.on_failure;
+        if (guard.guard_var) {
+            if (auto it = edge_state.adopted_guards.find(guard.guard_var);
+                it != edge_state.adopted_guards.end()) {
+                it->second.bits =
+                    locked_on_branch ? guard.guard_bits_on_success : guard.guard_bits_on_failure;
+                it->second.has_branch_vals = false;
+            }
+        }
     }
 
     static const ReturnStmt* find_return_stmt(const CFGBlock* b) {
@@ -3154,18 +3629,20 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
             MutexCfgState cur = in_states[bid];
             llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard> expr_guards;
+            llvm::DenseMap<const CXXMemberCallExpr*, AdoptedMutex> expr_mutex_ptrs;
             for (const CFGElement& elem : *b) {
                 if (const auto cs = elem.getAs<CFGStmt>()) {
-                    eval_mutex_stmt(cs->getStmt(), cur, expr_guards, var_init_ctors, mutated_ptrs,
-                                    /*diagnose=*/false, cfg_stmts, true);
+                    eval_mutex_stmt(cs->getStmt(), cur, expr_guards, expr_mutex_ptrs,
+                                    var_init_ctors, mutated_ptrs, /*diagnose=*/false, cfg_stmts,
+                                    true);
                 } else if (const auto dtor = elem.getAs<CFGAutomaticObjDtor>()) {
                     eval_mutex_dtor(dtor->getVarDecl(), cur, expr_guards);
                 }
             }
             if (const Stmt* tc = b->getTerminatorCondition()) {
                 if (!cfg_stmts.count(tc)) {
-                    eval_mutex_stmt(tc, cur, expr_guards, var_init_ctors, mutated_ptrs,
-                                    /*diagnose=*/false, cfg_stmts, true);
+                    eval_mutex_stmt(tc, cur, expr_guards, expr_mutex_ptrs, var_init_ctors,
+                                    mutated_ptrs, /*diagnose=*/false, cfg_stmts, true);
                 }
             }
 
@@ -3197,18 +3674,20 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
             MutexCfgState cur = in_states[b->getBlockID()];
             llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard> expr_guards;
+            llvm::DenseMap<const CXXMemberCallExpr*, AdoptedMutex> expr_mutex_ptrs;
             for (const CFGElement& elem : *b) {
                 if (const auto cs = elem.getAs<CFGStmt>()) {
-                    eval_mutex_stmt(cs->getStmt(), cur, expr_guards, var_init_ctors, mutated_ptrs,
-                                    /*diagnose=*/true, cfg_stmts, true);
+                    eval_mutex_stmt(cs->getStmt(), cur, expr_guards, expr_mutex_ptrs,
+                                    var_init_ctors, mutated_ptrs, /*diagnose=*/true, cfg_stmts,
+                                    true);
                 } else if (const auto dtor = elem.getAs<CFGAutomaticObjDtor>()) {
                     eval_mutex_dtor(dtor->getVarDecl(), cur, expr_guards);
                 }
             }
             if (const Stmt* tc = b->getTerminatorCondition()) {
                 if (!cfg_stmts.count(tc)) {
-                    eval_mutex_stmt(tc, cur, expr_guards, var_init_ctors, mutated_ptrs,
-                                    /*diagnose=*/true, cfg_stmts, true);
+                    eval_mutex_stmt(tc, cur, expr_guards, expr_mutex_ptrs, var_init_ctors,
+                                    mutated_ptrs, /*diagnose=*/true, cfg_stmts, true);
                 }
             }
 
@@ -3253,7 +3732,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (!s) return;
         if (!is_top && cfg_stmts.count(s)) return;
         if (isa<LambdaExpr>(s) || isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) ||
-            isa<CXXTypeidExpr>(s)) {
+            isa<RequiresExpr>(s)) {
+            return;
+        }
+        if (const auto* te = dyn_cast<CXXTypeidExpr>(s)) {
+            if (!te->isPotentiallyEvaluated() || te->isTypeOperand()) return;
+            eval_thread_stmt(te->getExprOperand(), state, handled_ctors, collect, cfg_stmts, false);
             return;
         }
 
@@ -3640,6 +4124,21 @@ public:
         : context(context), checkout(std::move(checkout)) {}
 
     bool shouldVisitTemplateInstantiations() const { return true; }
+
+    // Skip unevaluated operands (sizeof, alignof, noexcept, decltype, typeof,
+    // requires-expressions, static_assert, and non-polymorphic typeid).
+    bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
+    bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+    bool TraverseCXXTypeidExpr(CXXTypeidExpr* te) {
+        if (!te || !te->isPotentiallyEvaluated() || te->isTypeOperand()) return true;
+        return TraverseStmt(te->getExprOperand());
+    }
+    bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+    bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
+    bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc, bool = true) { return true; }
+    bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
+    bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
+    bool TraverseStaticAssertDecl(StaticAssertDecl*) { return true; }
 
     bool VisitFunctionDecl(const FunctionDecl* fn) {
         if (!fn) return true;

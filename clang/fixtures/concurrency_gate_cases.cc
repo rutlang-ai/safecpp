@@ -227,6 +227,10 @@ struct recursive_timed_mutex {
 struct timed_mutex {
     void lock() {}
     bool try_lock() { return true; }
+    template <typename D>
+    bool try_lock_for(const D&) { return true; }
+    template <typename TP>
+    bool try_lock_until(const TP&) { return true; }
     void unlock() {}
 };
 
@@ -257,6 +261,8 @@ struct unique_lock {
     unique_lock(Mutex& mtx, defer_lock_t) noexcept : m(&mtx), owns(false) {}
     unique_lock(Mutex& mtx, adopt_lock_t) noexcept : m(&mtx), owns(true) {}
     unique_lock(Mutex& mtx, try_to_lock_t) : m(&mtx), owns(m->try_lock()) {}
+    template <typename Timeout>
+    unique_lock(Mutex& mtx, const Timeout& t) : m(&mtx), owns(m->try_lock_for(t)) {}
     unique_lock(unique_lock&& o) noexcept : m(o.m), owns(o.owns) {
         o.m = nullptr;
         o.owns = false;
@@ -279,9 +285,22 @@ struct unique_lock {
         owns = m->try_lock();
         return owns;
     }
+    template <typename D>
+    bool try_lock_for(const D& d) {
+        owns = m->try_lock_for(d);
+        return owns;
+    }
     void unlock() {
         m->unlock();
         owns = false;
+    }
+    void swap(unique_lock& o) noexcept {
+        Mutex* tm = m;
+        bool to = owns;
+        m = o.m;
+        owns = o.owns;
+        o.m = tm;
+        o.owns = to;
     }
     Mutex* release() noexcept {
         Mutex* ret = m;
@@ -289,12 +308,19 @@ struct unique_lock {
         owns = false;
         return ret;
     }
+    Mutex* mutex() const noexcept { return m; }
+    bool owns_lock() const noexcept { return owns; }
+    explicit operator bool() const noexcept { return owns; }
     ~unique_lock() {
         if (m && owns) m->unlock();
     }
 };
 template <typename Mutex>
 unique_lock(Mutex&) -> unique_lock<Mutex>;
+template <typename Mutex>
+void swap(unique_lock<Mutex>& a, unique_lock<Mutex>& b) noexcept {
+    a.swap(b);
+}
 
 template <typename... Mutexes>
 struct scoped_lock {
@@ -2261,5 +2287,388 @@ SAFECPP_SIGNAL_HANDLER void signal_handler_evaluated_typeid_and_decltype_bad(int
     helper_poly_typeid_unsafe(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
     (void)z; (void)uc;
 }
+
+// ===========================================================================
+// Round 7 regressions:
+// 1. Transfer tracked guard ownership on unique_lock::swap / std::swap / ADL swap
+// 2. Track possible ownership from try_to_lock / timed unique_lock constructors
+// 3. Unwrap unary plus (and casts) when resolving signal-handler lambdas
+// 4. Exclude unevaluated operands in outer ConcurrencyGateVisitor & detectors
+// ===========================================================================
+
+void cfg_unique_lock_swap_ok(std::mutex& m,
+                             std::mutex& m2,
+                             std::unique_lock<std::mutex>& out_param) {
+    // Member a.swap(b) transfers ownership into inner-scope guard b, which unlocks m.
+    {
+        std::unique_lock<std::mutex> a(m);
+        {
+            std::unique_lock<std::mutex> b;
+            a.swap(b);
+        }
+        m.lock();
+        m.unlock();
+    }
+    // Reverse receiver order: empty b.swap(a).
+    {
+        std::unique_lock<std::mutex> a(m);
+        {
+            std::unique_lock<std::mutex> b;
+            b.swap(a);
+        }
+        m.lock();
+        m.unlock();
+    }
+    // Free std::swap(a, b) and unqualified ADL swap(a, b).
+    {
+        std::unique_lock<std::mutex> a(m);
+        {
+            std::unique_lock<std::mutex> b;
+            std::swap(a, b);
+        }
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> a(m);
+        {
+            std::unique_lock<std::mutex> b;
+            swap(a, b);
+        }
+        m.lock();
+        m.unlock();
+    }
+    // Local guard reference aliases.
+    {
+        std::unique_lock<std::mutex> a(m);
+        auto& ra = a;
+        {
+            std::unique_lock<std::mutex> b;
+            auto& rb = b;
+            ra.swap(rb);
+        }
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> a(m);
+        auto& ra = a;
+        {
+            std::unique_lock<std::mutex> b;
+            auto& rb = b;
+            swap(ra, rb);
+        }
+        m.lock();
+        m.unlock();
+    }
+    // Swapping two owning guards exchanges their tracked mutexes.
+    {
+        std::unique_lock<std::mutex> a(m);
+        std::unique_lock<std::mutex> b(m2);
+        a.swap(b);
+        a.unlock();  // unlocks m2
+        m2.lock();
+        m2.unlock();
+    }
+    // Swapping out to a non-local reference parameter transfers ownership out.
+    {
+        std::unique_lock<std::mutex> a(m);
+        a.swap(out_param);
+    }
+}
+
+void cfg_unique_lock_swap_into_outer_double_lock_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> out;
+    {
+        std::unique_lock<std::mutex> in(m);
+        in.swap(out);
+    }
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+}
+
+void cfg_unique_lock_std_swap_into_outer_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> out;
+    {
+        std::unique_lock<std::mutex> in(m);
+        std::swap(in, out);
+    }
+    (void)out.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_unique_lock_adl_swap_two_guards_bad(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> a(m1);
+    std::unique_lock<std::mutex> b(m2);
+    swap(a, b);
+    a.unlock();  // unlocks m2; b still owns m1
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+}
+
+void cfg_unique_lock_self_swap_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    auto& ref = a;
+    a.swap(a);
+    a.swap(ref);
+    std::swap(a, ref);
+    swap(ref, a);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+}
+
+void cfg_unique_lock_try_to_lock_ok(std::mutex& m,
+                                    std::timed_mutex& tm,
+                                    std::recursive_mutex& rm) {
+    // Normal destructor cleanup unlocks any possibly-acquired mutex cleanly.
+    {
+        std::unique_lock<std::mutex> g(m, std::try_to_lock);
+        (void)g;
+    }
+    // Timed try-lock constructor normal destructor cleanup.
+    {
+        std::unique_lock<std::timed_mutex> g(tm, 10);
+        (void)g;
+    }
+    // Checked release + unlock via returned pointer or original mutex.
+    {
+        std::unique_lock<std::mutex> g(m, std::try_to_lock);
+        if (g.owns_lock()) {
+            auto* p = g.release();
+            p->unlock();
+        }
+    }
+    {
+        std::unique_lock<std::mutex> g(m, std::try_to_lock);
+        if (g) {
+            (void)g.release();
+            m.unlock();
+        }
+    }
+    {
+        std::unique_lock<std::mutex> g(m, std::try_to_lock);
+        if (g.owns_lock()) {
+            g.release()->unlock();
+        }
+    }
+    // Calling g.lock() inside if (!g.owns_lock()) / if (!g) does not double-lock.
+    {
+        std::unique_lock<std::mutex> g(m, std::try_to_lock);
+        if (!g.owns_lock()) {
+            g.lock();
+        }
+    }
+    {
+        std::unique_lock<std::mutex> g(m, std::try_to_lock);
+        if (!g) {
+            g.lock();
+        }
+    }
+    {
+        std::unique_lock<std::timed_mutex> g(tm, 10);
+        if (!g.owns_lock()) {
+            g.lock();
+        }
+    }
+    // Conditional raw lock/unlock on the non-owning branch.
+    {
+        std::unique_lock<std::mutex> g(m, std::try_to_lock);
+        if (!g) {
+            m.lock();
+            m.unlock();
+        }
+    }
+    // Releasing only when not owning is clean.
+    {
+        std::unique_lock<std::mutex> g(m, std::try_to_lock);
+        if (!g.owns_lock()) {
+            (void)g.release();
+        }
+    }
+    // Saved owns_lock() bool before release().
+    {
+        std::unique_lock<std::mutex> g(m, std::try_to_lock);
+        bool ok = g.owns_lock();
+        (void)g.release();
+        if (ok) {
+            m.unlock();
+        }
+    }
+    // Swapping a try_to_lock guard preserves branch refinement.
+    {
+        std::unique_lock<std::mutex> a(m, std::try_to_lock);
+        std::unique_lock<std::mutex> b;
+        a.swap(b);
+        if (!b.owns_lock()) {
+            b.lock();
+        }
+    }
+    // Recursive mutex try_to_lock nested under an existing lock.
+    {
+        rm.lock();
+        {
+            std::unique_lock<std::recursive_mutex> g(rm, std::try_to_lock);
+            if (g.owns_lock()) {
+                (void)g.release();
+                rm.unlock();
+            }
+        }
+        rm.unlock();
+    }
+}
+
+void cfg_unique_lock_try_to_lock_early_return_ok(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m, std::try_to_lock);
+    if (!g.owns_lock()) {
+        return;
+    }
+    auto* p = g.release();
+    p->unlock();
+}
+
+void cfg_unique_lock_try_to_lock_release_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m, std::try_to_lock);
+    (void)g.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_unique_lock_timed_release_leak_bad(std::timed_mutex& tm) {
+    std::unique_lock<std::timed_mutex> g(tm, 10);
+    (void)g.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_unique_lock_try_to_lock_move_assign_release_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g;
+    g = std::unique_lock<std::mutex>(m, std::try_to_lock);
+    (void)g.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_unique_lock_try_to_lock_owns_lock_double_lock_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m, std::try_to_lock);
+    if (g.owns_lock()) {
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    }
+}
+
+void cfg_unique_lock_try_to_lock_bool_double_lock_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m, std::try_to_lock);
+    if (g) {
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    }
+}
+
+void cfg_unique_lock_try_to_lock_unchecked_lock_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m, std::try_to_lock);
+    g.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+}
+
+void cfg_unique_lock_try_to_lock_checked_release_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m, std::try_to_lock);
+    if (g.owns_lock()) {
+        (void)g.release();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_unique_lock_try_to_lock_swapped_release_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m, std::try_to_lock);
+    std::unique_lock<std::mutex> b;
+    a.swap(b);
+    (void)b.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void signal_unary_plus_lambda_bad() {
+    signal(2, +[](int) {
+        puts("unsafe unary plus"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    });
+    signal(2, (+[](int) {
+        puts("unsafe paren unary plus"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    }));
+    signal(2, static_cast<sighandler_t>(+[](int) {
+        puts("unsafe cast unary plus"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    }));
+    auto named_lam = [](int) {
+        puts("unsafe named unary plus"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    };
+    signal(2, +named_lam);
+
+    struct sigaction sa{};
+    sa.sa_handler = +[](int) {
+        puts("unsafe sigaction unary plus"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    };
+    sa.sa_sigaction = +[](int, siginfo_t*, void*) {
+        puts("unsafe sa_sigaction unary plus"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    };
+    struct sigaction sa_init = {
+        .sa_handler = +[](int) {
+            puts("unsafe init unary plus"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        },
+    };
+    (void)sa;
+    (void)sa_init;
+}
+
+void signal_unary_plus_lambda_ok() {
+    signal(2, +[](int) { g_sig_flag = 1; });
+    auto safe_lam = [](int) { g_sig_flag = 2; };
+    signal(2, +safe_lam);
+    struct sigaction sa{};
+    sa.sa_handler = +[](int) { g_sig_flag = 3; };
+    struct sigaction sa_init = { .sa_handler = +[](int) { g_sig_flag = 4; } };
+    (void)sa;
+    (void)sa_init;
+}
+
+void uneval_signal_not_registered(int) {
+    puts("never registered as a signal handler");
+}
+
+void test_unevaluated_outer_visitor_ok(std::atomic<int>& a, std::mutex& m) noexcept(
+    noexcept(a.load(std::memory_order_release))) {
+    // Atomic memory_order checks in unevaluated operands must not fire.
+    (void)noexcept(a.load(std::memory_order_release));
+    (void)noexcept(a.store(1, std::memory_order_acquire));
+    (void)noexcept(std::atomic_thread_fence(std::memory_order_relaxed));
+    (void)sizeof(a.load(std::memory_order_release));
+    (void)sizeof(a.load(std::memory_order::acq_rel));
+    (void)alignof(decltype(a.load(std::memory_order_release)));
+    (void)typeid(a.load(std::memory_order_release));
+    (void)typeid(*(a.load(std::memory_order_release), &g_non_poly));
+    decltype(a.load(std::memory_order_release)) v = 0;
+    __typeof__(a.load(std::memory_order_release)) tv = 0;
+    bool req = requires {
+        a.load(std::memory_order_release);
+        a.store(1, std::memory_order_acquire);
+        std::atomic_thread_fence(std::memory_order_relaxed);
+        std::lock_guard<std::mutex>{m};
+        m.lock();
+    };
+    static_assert(noexcept(a.load(std::memory_order_release)));
+    static_assert(sizeof(a.load(std::memory_order_release)) > 0);
+
+    // Unevaluated thread spawn / detach / signal registration / mutex ops must not fire.
+    ThreadLocalHandle h{};
+    (void)noexcept(std::thread(h));
+    (void)sizeof(std::thread(h));
+    (void)sizeof(signal(2, uneval_signal_not_registered));
+    (void)noexcept(signal(2, uneval_signal_not_registered));
+    (void)noexcept(m.lock());
+    (void)sizeof((m.lock(), 0));
+    (void)typeid((m.lock(), 0));
+
+    int local = 0;
+    std::thread joined([&local] { ++local; });
+    (void)noexcept(joined.detach());
+    (void)sizeof((joined.detach(), 0));
+    bool req_detach = requires { joined.detach(); };
+    joined.join();
+
+    (void)v;
+    (void)tv;
+    (void)req;
+    (void)req_detach;
+}
+
+void test_evaluated_typeid_and_decltype_init_bad(std::atomic<int>& a, std::mutex& m) {
+    (void)typeid(*(a.load(std::memory_order_release), &g_poly)); // expected-warning {{invalid memory_order for atomic load}}
+    decltype(a.load(std::memory_order_release)) v =
+        a.load(std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    (void)typeid(*(m.lock(), &g_poly));
+    (void)v;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
 
 #pragma clang diagnostic pop

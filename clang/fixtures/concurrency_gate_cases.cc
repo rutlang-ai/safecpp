@@ -95,6 +95,14 @@ struct shared_ptr {
 template <typename T>
 void swap(T&, T&) noexcept {}
 
+template <typename F, typename... Args>
+void invoke(F&&, Args&&...) {}
+
+template <typename R, typename F, typename... Args>
+R invoke_r(F&&, Args&&...) {
+    return R{};
+}
+
 struct thread {
     thread() noexcept = default;
     thread(const thread&) = delete;
@@ -3379,6 +3387,308 @@ void test_r9_dependent_constexpr_fallback(std::atomic<int>& a) {
     if constexpr (Cond) {
         (void)a.load(std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
     }
+}
+
+// ===========================================================================
+// Round-10 regressions:
+// 1. Check shared non-Sync members & lambda fields in [*this] / [this] / [self = *this]
+// 2. Resolve constant function-pointer callees (and std::invoke) in signal handlers
+// ===========================================================================
+
+struct R10TaskPtrNotSync {
+    UnsafeCell* cell = nullptr;
+
+    void spawn_star_this_bad() {
+        std::thread([*this] { ++cell->value; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+    }
+
+    void spawn_default_star_this_bad() {
+        std::thread([=, *this] { ++cell->value; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+    }
+
+    void spawn_init_capture_star_this_bad() {
+        std::thread([self = *this] { ++self.cell->value; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+    }
+
+    void spawn_this_bad() {
+        std::thread([this] { ++cell->value; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+    }
+
+    void spawn_stored_star_this_bad() {
+        auto task = [*this] { ++cell->value; };
+        std::thread(task).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+        std::thread([task] { task(); }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+    }
+
+    void spawn_nested_star_this_bad() {
+        auto outer_copy = [*this] {
+            std::thread([*this] { ++cell->value; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+        };
+        outer_copy();
+        auto outer_ptr = [this] {
+            std::thread([*this] { ++cell->value; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+        };
+        outer_ptr();
+        auto outer_init = [*this] {
+            std::thread([self = *this] { ++self.cell->value; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+        };
+        outer_init();
+    }
+};
+
+struct R10TaskRefNotSync {
+    UnsafeCell& cell;
+    void run_bad() {
+        std::thread([*this] { ++cell.value; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+    }
+};
+
+struct R10TaskRefWrapperNotSync {
+    std::reference_wrapper<UnsafeCell> cell;
+    void run_bad() {
+        std::thread([*this] { ++cell.get().value; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+    }
+};
+
+struct R10TaskSharedPtrNotSync {
+    std::shared_ptr<UnsafeCell> cell;
+    void run_bad() {
+        std::thread([*this] { (void)cell; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+    }
+};
+
+struct R10TaskPtrArrayNotSync {
+    UnsafeCell* cells[2]{};
+    void run_bad() {
+        std::thread([*this] { ++cells[0]->value; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+    }
+};
+
+struct R10TaskDerivedNotSync : R10TaskPtrNotSync {
+    void run_derived_bad() {
+        std::thread([*this] { ++cell->value; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+    }
+};
+
+struct R10TaskNestedNotSync {
+    R10TaskPtrNotSync inner;
+    void run_nested_bad() {
+        std::thread([*this] { ++inner.cell->value; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+    }
+};
+
+struct R10TaskNotSendAndNotSync {
+    ThreadLocalHandle h{};
+    UnsafeCell* cell = nullptr;
+    void run_both_bad() {
+        std::thread([*this] { (void)h; ++cell->value; }).join(); // expected-warning {{non-Send type transferred across thread boundary}} expected-warning {{non-Sync type shared across thread boundary}}
+    }
+};
+
+void test_r10_star_this_lambda_fields_bad() {
+    int local_x = 0;
+    auto stack_lam = [&local_x] { ++local_x; };
+    struct LocalStackTask {
+        decltype(stack_lam) fn;
+        void run_detached_bad() {
+            std::thread([*this] { fn(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+            std::thread([self = *this] { self.fn(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+    };
+    LocalStackTask{stack_lam}.run_detached_bad();
+
+    struct LocalSharedPtrStackTask {
+        std::shared_ptr<decltype(stack_lam)> sp_fn;
+        void run_detached_bad() {
+            std::thread([*this] { (*sp_fn.ptr)(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+    };
+    LocalSharedPtrStackTask{std::shared_ptr<decltype(stack_lam)>(new decltype(stack_lam)(stack_lam))}
+        .run_detached_bad();
+
+    UnsafeCell cell{};
+    auto nsync_lam = [&cell] { ++cell.value; };
+    struct LocalNotSyncLamTask {
+        decltype(nsync_lam) fn;
+        void run_bad() {
+            std::thread([*this] { fn(); }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+        }
+    };
+    LocalNotSyncLamTask{nsync_lam}.run_bad();
+
+    ThreadLocalHandle h{};
+    auto nsend_lam = [h] { (void)h; };
+    struct LocalNotSendLamTask {
+        decltype(nsend_lam) fn;
+        void run_bad() {
+            std::thread([*this] { fn(); }).join(); // expected-warning {{non-Send type transferred across thread boundary}}
+        }
+    };
+    LocalNotSendLamTask{nsend_lam}.run_bad();
+}
+
+struct R10SafeTask {
+    SafeData* ptr = nullptr;
+    int& ref;
+    std::reference_wrapper<SafeData> rw;
+    std::shared_ptr<SafeData> sp;
+
+    void run_ok() {
+        std::thread([*this] { (void)ptr; (void)ref; (void)rw; (void)sp; }).join();
+        std::thread([self = *this] { (void)self.ptr; }).join();
+        std::thread([this] { (void)ptr; }).join();
+        auto outer = [*this] {
+            std::thread([*this] { (void)ptr; }).join();
+        };
+        outer();
+    }
+
+    void run_this_with_other_bad_ptr(UnsafeCell* bad_cell) {
+        // Only bad_cell should be diagnosed, not `this`.
+        std::thread([this, bad_cell] { (void)ptr; ++bad_cell->value; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+    }
+};
+
+struct SAFECPP_NOT_SYNC R10NonSyncValueOnlyTask {
+    int v = 0;
+    void run_star_this_ok() {
+        std::thread([*this] { (void)v; }).join();
+        std::thread([self = *this] { (void)self.v; }).join();
+    }
+};
+
+struct R10TaskWithOwnedNotSyncValue {
+    UnsafeCell cell{};
+    void run_star_this_ok() {
+        std::thread([*this] { (void)cell.value; }).join();
+        std::thread([self = *this] { (void)self.cell.value; }).join();
+    }
+};
+
+void test_r10_star_this_lambda_fields_ok() {
+    int local_x = 0;
+    auto stack_lam = [&local_x] { ++local_x; };
+    struct LocalJoinedStackTask {
+        decltype(stack_lam) fn;
+        void run_joined_ok() {
+            std::thread([*this] { fn(); }).join();
+            std::jthread jt([*this] { fn(); });
+        }
+    };
+    LocalJoinedStackTask{stack_lam}.run_joined_ok();
+}
+
+std::mutex g_r10_mutex;
+bool g_r10_cond = false;
+
+int sig_r10_safe_puts(const char*) {
+    g_sig_flag = 1;
+    return 0;
+}
+
+void sig_r10_helper_calling_puts() {
+    puts("unsafe via helper");
+}
+
+constexpr auto kR10UnsafePuts = &puts;
+constexpr auto kR10UnsafePutsChain = kR10UnsafePuts;
+constexpr auto kR10UnsafeHelper = &sig_r10_helper_calling_puts;
+constexpr auto kR10SafePuts = &sig_r10_safe_puts;
+constexpr auto kR10MutexLock = &std::mutex::lock;
+
+struct R10SigOps {
+    static constexpr int (*kStaticUnsafe)(const char*) = &puts;
+    static constexpr int (*kStaticSafe)(const char*) = &sig_r10_safe_puts;
+    int (*log)(const char*);
+};
+
+constexpr R10SigOps kR10ConstOps{&puts};
+constexpr R10SigOps kR10ConstSafeOps{&sig_r10_safe_puts};
+
+void sig_r10_helper_calls_const_fptr() {
+    kR10UnsafePuts("unsafe in transitive helper");
+}
+
+void sig_r10_helper_calls_invoke() {
+    std::invoke(kR10UnsafePuts, "unsafe via transitive invoke");
+}
+
+void sig_r10_helper_const_param_ok(int (*const fn)(const char*) = &puts) {
+    fn("safe when called with safe_fn");
+}
+
+SAFECPP_SIGNAL_HANDLER void sig_r10_const_fptr_bad(int) {
+    constexpr auto local_unsafe = &puts;
+    local_unsafe("unsafe"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    int (*const const_fn)(const char*) = puts;
+    const_fn("unsafe"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    (*local_unsafe)("unsafe"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (**local_unsafe)("unsafe"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    int (&fn_ref)(const char*) = puts;
+    fn_ref("unsafe"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    kR10UnsafePutsChain("unsafe"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    kR10UnsafeHelper(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    sig_r10_helper_calls_const_fptr(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    (+[](const char* s) { puts(s); })("x"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    constexpr auto lam_fp = +[](const char* s) { puts(s); };
+    lam_fp("x"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    (g_r10_cond ? kR10SafePuts : kR10UnsafePuts)("x"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (g_r10_cond ? kR10UnsafePuts : kR10SafePuts)("x"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    R10SigOps::kStaticUnsafe("x"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    kR10ConstOps.log("x"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (g_r10_mutex.*kR10MutexLock)(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    std::invoke(local_unsafe, "unsafe"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::invoke(*local_unsafe, "unsafe"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::invoke(kR10UnsafeHelper); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::invoke(kR10MutexLock, g_r10_mutex); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::invoke_r<int>(local_unsafe, "unsafe"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    sig_r10_helper_calls_invoke(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+SAFECPP_SIGNAL_HANDLER void sig_r10_const_fptr_ok(int) {
+    constexpr auto safe_fn = sig_r10_safe_puts;
+    safe_fn("ok");
+    (*safe_fn)("ok");
+
+    int (*const safe_const_fn)(const char*) = &sig_r10_safe_puts;
+    safe_const_fn("ok");
+
+    (+[](const char*) { g_sig_flag = 2; })("ok");
+
+    constexpr bool kUseSafe = true;
+    (kUseSafe ? kR10SafePuts : kR10UnsafePuts)("ok");
+
+    R10SigOps::kStaticSafe("ok");
+    kR10ConstSafeOps.log("ok");
+
+    // Mutable function pointers (and const references to them) must not false-positive.
+    int (*mut_fn)(const char*) = &puts;
+    int (*const& mut_ref)(const char*) = mut_fn;
+    mut_fn = &sig_r10_safe_puts;
+    mut_fn("ok");
+    mut_ref("ok");
+
+    R10SigOps mut_ops{&puts};
+    mut_ops.log = &sig_r10_safe_puts;
+    mut_ops.log("ok");
+
+    constexpr int (*null_fn)(const char*) = nullptr;
+    if (null_fn) {
+        null_fn("ok");
+    }
+
+    std::invoke(safe_fn, "ok");
+    std::invoke(mut_fn, "ok");
+    sig_r10_helper_const_param_ok(safe_fn);
 }
 
 #pragma clang diagnostic pop

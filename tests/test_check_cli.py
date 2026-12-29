@@ -1773,6 +1773,137 @@ void test_r9_constexpr_bad(std::atomic<int>& a) {
         self.assertIn('call to non-async-signal-safe operation inside signal handler', out_r9_ce)
         self.assertIn('invalid memory_order for atomic load', out_r9_ce)
 
+        # 12) Real <thread>/<memory>/<functional>/<cstdio>/<csignal>/<mutex>:
+        #     round-10 regressions for [*this] sharing non-Sync members/lambdas
+        #     and constant function-pointer callees in signal handlers.
+        r10_src = self.root / 'round10_real.cc'
+        r10_src.write_text('''#include "safecpp/concurrency.h"
+#include <csignal>
+#include <cstdio>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
+
+struct SAFECPP_NOT_SYNC R10Cell {
+    int value = 0;
+};
+
+struct R10SafeObj {
+    int value = 0;
+};
+
+struct R10SafeTask {
+    R10SafeObj* obj = nullptr;
+    std::shared_ptr<R10SafeObj> sp;
+    void run_ok() {
+        std::thread([*this] { (void)obj; (void)sp; }).join();
+        std::thread([self = *this] { (void)self.obj; }).join();
+    }
+};
+
+struct SAFECPP_NOT_SYNC R10ValueOnlyNonSync {
+    int v = 0;
+    void run_ok() {
+        std::thread([*this] { (void)v; }).join();
+    }
+};
+
+volatile std::sig_atomic_t g_r10_flag = 0;
+
+int r10_safe_puts(const char*) {
+    g_r10_flag = 1;
+    return 0;
+}
+
+void r10_sig_ok(int) {
+    constexpr auto safe_fn = &r10_safe_puts;
+    safe_fn("ok");
+    (*safe_fn)("ok");
+    (+[](const char*) { g_r10_flag = 2; })("ok");
+    std::invoke(safe_fn, "ok");
+
+    int (*mut_fn)(const char*) = &std::puts;
+    mut_fn = &r10_safe_puts;
+    mut_fn("ok");
+    std::invoke(mut_fn, "ok");
+}
+
+void test_r10_ok() {
+    R10SafeObj obj{};
+    R10SafeTask{&obj, std::make_shared<R10SafeObj>()}.run_ok();
+    R10ValueOnlyNonSync{}.run_ok();
+    std::signal(SIGINT, r10_sig_ok);
+}
+
+#ifdef TEST_BAD_R10_STAR_THIS
+struct R10BadTask {
+    R10Cell* cell = nullptr;
+    void run_bad() {
+        std::thread([*this] { ++cell->value; }).join();
+        std::thread([self = *this] { ++self.cell->value; }).join();
+        auto outer = [*this] {
+            std::thread([*this] { ++cell->value; }).join();
+        };
+        outer();
+    }
+};
+
+struct R10BadSharedPtrTask {
+    std::shared_ptr<R10Cell> cell;
+    void run_bad() {
+        std::thread([*this] { (void)cell; }).join();
+    }
+};
+
+void test_r10_star_this_bad() {
+    R10Cell c{};
+    R10BadTask{&c}.run_bad();
+    R10BadSharedPtrTask{std::make_shared<R10Cell>()}.run_bad();
+}
+#endif
+
+#ifdef TEST_BAD_R10_SIG_FPTR
+bool g_r10_cond = false;
+std::mutex g_r10_mtx;
+
+void r10_helper_puts() {
+    std::puts("via helper");
+}
+
+constexpr auto kR10UnsafePuts = &std::puts;
+constexpr auto kR10UnsafeHelper = &r10_helper_puts;
+
+void r10_transitive_const_fptr() {
+    kR10UnsafePuts("transitive");
+}
+
+void r10_sig_bad(int) {
+    kR10UnsafePuts("direct");
+    (*kR10UnsafePuts)("deref");
+    kR10UnsafeHelper();
+    r10_transitive_const_fptr();
+    (+[](const char* s) { std::puts(s); })("lambda");
+    (g_r10_cond ? &r10_safe_puts : kR10UnsafePuts)("ternary");
+    std::invoke(kR10UnsafePuts, "invoke");
+    std::invoke(&std::mutex::lock, g_r10_mtx);
+}
+
+void test_r10_sig_bad() {
+    std::signal(SIGINT, r10_sig_bad);
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r10_src)
+        out_r10_st = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                  r10_src, '--', '-DTEST_BAD_R10_STAR_THIS')
+        self.assertIn('concurrency=4', out_r10_st)
+        self.assertIn('non-Sync type shared across thread boundary', out_r10_st)
+        out_r10_sig = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                   r10_src, '--', '-DTEST_BAD_R10_SIG_FPTR')
+        self.assertIn('concurrency=8', out_r10_sig)
+        self.assertIn('call to non-async-signal-safe operation inside signal handler', out_r10_sig)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

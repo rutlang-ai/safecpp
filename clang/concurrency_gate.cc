@@ -491,7 +491,7 @@ bool record_shares_not_sync_impl(const ASTContext& ctx,
         if (record_shares_not_sync_impl(ctx, base.getType(), visited)) return true;
     }
     for (const FieldDecl* field : def->fields()) {
-        QualType fty = field->getType();
+        QualType fty = unwrap_array_type(ctx, field->getType());
         if (fty->isPointerType()) {
             if (type_is_not_sync(ctx, fty->getPointeeType()) ||
                 record_shares_not_sync_impl(ctx, fty->getPointeeType(), visited)) {
@@ -1122,7 +1122,8 @@ void extract_handler_functions_impl(
             continue;
         }
         if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
-            if (bo->getOpcode() == BO_Comma) {
+            if (bo->getOpcode() == BO_Comma || bo->getOpcode() == BO_PtrMemD ||
+                bo->getOpcode() == BO_PtrMemI) {
                 e = bo->getRHS();
                 continue;
             }
@@ -1199,13 +1200,19 @@ void extract_handler_functions_impl(
     }
 
     // Fallback: evaluate constant expressions (e.g. constexpr helpers or tables)
-    // that resolve to a function pointer.
+    // that resolve to a function pointer or member function pointer.
     if (!e->isTypeDependent() && !e->isValueDependent()) {
         Expr::EvalResult eval;
-        if (e->EvaluateAsRValue(eval, ctx) && !eval.HasSideEffects && eval.Val.isLValue() &&
-            eval.Val.getLValueOffset().isZero()) {
-            if (const auto* base = eval.Val.getLValueBase().dyn_cast<const ValueDecl*>()) {
-                if (const auto* fn = dyn_cast<FunctionDecl>(base)) {
+        if (e->EvaluateAsRValue(eval, ctx) && !eval.HasSideEffects) {
+            if (eval.Val.isLValue() && eval.Val.getLValueOffset().isZero()) {
+                if (const auto* base = eval.Val.getLValueBase().dyn_cast<const ValueDecl*>()) {
+                    if (const auto* fn = dyn_cast<FunctionDecl>(base)) {
+                        add_fn(fn);
+                    }
+                }
+            } else if (eval.Val.isMemberPointer()) {
+                if (const auto* fn = dyn_cast_or_null<FunctionDecl>(
+                        eval.Val.getMemberPointerDecl())) {
                     add_fn(fn);
                 }
             }
@@ -2314,6 +2321,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                        visited_records);
             return;
         }
+        if (auto inner = get_std_template_first_type_arg(ty, "shared_ptr")) {
+            check_record_lambda_fields(*inner, loc, range, check_stack, visited_lambdas,
+                                       visited_records);
+            return;
+        }
         const RecordDecl* rd = ty->getAsRecordDecl();
         if (!rd) return;
         const RecordDecl* def = rd->getDefinition();
@@ -2433,26 +2445,64 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                 }
             } else if (kind == LCK_This) {
-                // Find the captured `this` pointer field on the lambda closure.
-                for (const FieldDecl* f : rd->fields()) {
-                    if (f->getType()->isPointerType()) {
-                        if (type_is_not_sync(context, f->getType()->getPointeeType())) {
-                            report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                QualType pointee_ty;
+                llvm::DenseMap<const ValueDecl*, FieldDecl*> capture_fields;
+                FieldDecl* this_capture = nullptr;
+                rd->getCaptureFields(capture_fields, this_capture);
+                if (this_capture && this_capture->getType()->isPointerType()) {
+                    pointee_ty = this_capture->getType()->getPointeeType();
+                } else {
+                    for (const DeclContext* dc = rd->getDeclContext(); dc; dc = dc->getParent()) {
+                        if (const auto* method = dyn_cast<CXXMethodDecl>(dc)) {
+                            const CXXRecordDecl* enclosing = method->getParent();
+                            if (enclosing && !enclosing->isLambda()) {
+                                pointee_ty = context.getCanonicalTagType(enclosing);
+                                break;
+                            }
+                        } else if (const auto* parent_rd = dyn_cast<CXXRecordDecl>(dc);
+                                   parent_rd && !parent_rd->isLambda()) {
+                            pointee_ty = context.getCanonicalTagType(parent_rd);
                             break;
                         }
                     }
                 }
+                if (!pointee_ty.isNull() &&
+                    (type_is_not_sync(context, pointee_ty) ||
+                     record_shares_not_sync(context, pointee_ty))) {
+                    report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                }
             } else if (kind == LCK_StarThis) {
-                for (const DeclContext* dc = rd->getDeclContext(); dc; dc = dc->getParent()) {
-                    if (const auto* method = dyn_cast<CXXMethodDecl>(dc)) {
-                        const CXXRecordDecl* enclosing = method->getParent();
-                        if (enclosing && !enclosing->isLambda()) {
-                            if (type_is_not_send(context, context.getCanonicalTagType(enclosing))) {
-                                report(loc, range, DiagKind::NotSend, kDiagNotSend);
+                QualType enclosing_ty;
+                llvm::DenseMap<const ValueDecl*, FieldDecl*> capture_fields;
+                FieldDecl* this_capture = nullptr;
+                rd->getCaptureFields(capture_fields, this_capture);
+                if (this_capture) {
+                    enclosing_ty = this_capture->getType().getNonReferenceType();
+                } else {
+                    for (const DeclContext* dc = rd->getDeclContext(); dc; dc = dc->getParent()) {
+                        if (const auto* method = dyn_cast<CXXMethodDecl>(dc)) {
+                            const CXXRecordDecl* enclosing = method->getParent();
+                            if (enclosing && !enclosing->isLambda()) {
+                                enclosing_ty = context.getCanonicalTagType(enclosing);
+                                break;
                             }
+                        } else if (const auto* parent_rd = dyn_cast<CXXRecordDecl>(dc);
+                                   parent_rd && !parent_rd->isLambda()) {
+                            enclosing_ty = context.getCanonicalTagType(parent_rd);
                             break;
                         }
                     }
+                }
+                if (!enclosing_ty.isNull()) {
+                    if (type_is_not_send(context, enclosing_ty)) {
+                        report(loc, range, DiagKind::NotSend, kDiagNotSend);
+                    }
+                    if (record_shares_not_sync(context, enclosing_ty)) {
+                        report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                    }
+                    llvm::SmallPtrSet<const RecordDecl*, 8> visited_records;
+                    check_record_lambda_fields(enclosing_ty, loc, range, check_stack, visited,
+                                               visited_records);
                 }
             }
         }
@@ -3031,14 +3081,19 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 return true;
             }
 
-            bool VisitCallExpr(const CallExpr* call) {
-                const FunctionDecl* callee = call->getDirectCallee();
+            bool check_callee(const FunctionDecl* callee,
+                              SourceLocation call_loc,
+                              SourceRange call_range,
+                              bool& flagged_this_call) {
                 if (!callee) return true;
 
                 // Explicit destructor call (e.g. `p->~T()`): inspect both body and subobjects.
                 if (const auto* dtor = dyn_cast<CXXDestructorDecl>(callee)) {
-                    return check_dtor_for_type(owner.context.getCanonicalTagType(dtor->getParent()),
-                                               call->getExprLoc(), call->getSourceRange());
+                    const bool prev_found = found_unsafe;
+                    const bool cont = check_dtor_for_type(
+                        owner.context.getCanonicalTagType(dtor->getParent()), call_loc, call_range);
+                    if (found_unsafe && !prev_found) flagged_this_call = true;
+                    return cont;
                 }
 
                 // Check std::mutex::lock (and other std mutex lock/unlock methods).
@@ -3047,25 +3102,84 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     if (is_std_mutex_record(md->getParent(), is_rec) && md->getIdentifier() &&
                         (md->getName() == "lock" || md->getName() == "try_lock" ||
                          md->getName() == "lock_shared")) {
-                        return report_unsafe(call->getExprLoc(), call->getSourceRange());
+                        flagged_this_call = true;
+                        return report_unsafe(call_loc, call_range);
                     }
                 } else if (callee->getIdentifier() &&
                            is_global_or_std_context(callee->getDeclContext())) {
                     if (is_non_async_signal_safe_fn(callee->getName())) {
-                        return report_unsafe(call->getExprLoc(), call->getSourceRange());
+                        flagged_this_call = true;
+                        return report_unsafe(call_loc, call_range);
                     }
                 }
 
-                // Recurse into direct callees in the same TU up to depth 4.
+                // Recurse into callees in the same TU up to depth 4.
                 if (depth < 4) {
-                    const SourceLocation rloc = use_root_loc ? root_loc : call->getExprLoc();
-                    const SourceRange rrange = use_root_loc ? root_range : call->getSourceRange();
+                    const SourceLocation rloc = use_root_loc ? root_loc : call_loc;
+                    const SourceRange rrange = use_root_loc ? root_range : call_range;
                     if (owner.scan_signal_callee(callee, depth + 1, rloc, rrange, active)) {
                         found_unsafe = true;
+                        flagged_this_call = true;
                         if (use_root_loc) return false;
                     }
                 }
                 return true;
+            }
+
+            bool VisitCallExpr(const CallExpr* call) {
+                const SourceLocation call_loc = call->getExprLoc();
+                const SourceRange call_range = call->getSourceRange();
+                const FunctionDecl* callee = call->getDirectCallee();
+                if (!callee) {
+                    for (const FunctionDecl* target :
+                         extract_handler_functions(owner.context, call->getCallee())) {
+                        bool flagged = false;
+                        if (!check_callee(target, call_loc, call_range, flagged)) {
+                            return false;
+                        }
+                        if (flagged) break;
+                    }
+                    return true;
+                }
+
+                // Unwrap std::invoke / std::invoke_r so constant function-pointer,
+                // member-function-pointer, and lambda callees are checked directly
+                // rather than being hidden behind template parameters.
+                if (callee->getIdentifier() &&
+                    (callee->getName() == "invoke" || callee->getName() == "invoke_r") &&
+                    is_in_std_namespace(callee->getDeclContext()) && call->getNumArgs() >= 1) {
+                    const Expr* fn_arg = call->getArg(0);
+                    const Expr* ref_inner = nullptr;
+                    if (is_std_ref_or_cref_call(fn_arg, ref_inner) && ref_inner) {
+                        fn_arg = ref_inner;
+                    }
+                    llvm::SmallVector<const FunctionDecl*, 2> targets =
+                        extract_handler_functions(owner.context, fn_arg);
+                    if (targets.empty()) {
+                        if (const Expr* stripped = strip_wrappers(fn_arg)) {
+                            const QualType arg_ty = stripped->getType().getNonReferenceType();
+                            if (const CXXRecordDecl* rd = arg_ty->getAsCXXRecordDecl();
+                                rd && rd->isLambda() && !rd->isGenericLambda()) {
+                                if (const CXXMethodDecl* call_op = rd->getLambdaCallOperator();
+                                    call_op && !call_op->isDependentContext()) {
+                                    targets.push_back(call_op->getDefinition()
+                                                          ? call_op->getDefinition()
+                                                          : call_op->getCanonicalDecl());
+                                }
+                            }
+                        }
+                    }
+                    for (const FunctionDecl* target : targets) {
+                        bool flagged = false;
+                        if (!check_callee(target, call_loc, call_range, flagged)) {
+                            return false;
+                        }
+                        if (flagged) return true;
+                    }
+                }
+
+                bool flagged = false;
+                return check_callee(callee, call_loc, call_range, flagged);
             }
         };
 

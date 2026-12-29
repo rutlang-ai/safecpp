@@ -474,10 +474,7 @@ bool is_std_move_or_forward_call(const CallExpr* call) {
     return name == "move" || name == "forward";
 }
 
-bool is_iterator_like_type(QualType qt) {
-    if (qt.isNull()) return false;
-    qt = qt.getNonReferenceType().getCanonicalType();
-    const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
+bool is_iterator_like_record(const CXXRecordDecl* rd) {
     if (!rd) return false;
     if (rd->getIdentifier() && rd->getName().contains_insensitive("iter")) return true;
     const CXXRecordDecl* def = rd->getDefinition();
@@ -500,6 +497,12 @@ bool is_iterator_like_type(QualType qt) {
         }
     }
     return false;
+}
+
+bool is_iterator_like_type(QualType qt) {
+    if (qt.isNull()) return false;
+    qt = qt.getNonReferenceType().getCanonicalType();
+    return is_iterator_like_record(qt->getAsCXXRecordDecl());
 }
 
 bool can_hold_container_alias(QualType qt) {
@@ -717,6 +720,14 @@ bool is_iterator_returning_method(const CXXMethodDecl* md) {
            name == "lower_bound" || name == "upper_bound";
 }
 
+bool is_iterator_adapter_base_method(const CXXMethodDecl* md) {
+    if (!md || !md->getIdentifier() || md->getName() != "base") return false;
+    const unsigned expected_params = md->isExplicitObjectMemberFunction() ? 1u : 0u;
+    if (md->getNumParams() != expected_params) return false;
+    if (!is_iterator_like_record(md->getParent())) return false;
+    return is_possible_iterator_type(md->getReturnType().getNonReferenceType());
+}
+
 bool is_container_alias_method(const CXXMethodDecl* md) {
     if (!md) return false;
     if (decl_has_annotation_any_redecl(md, "safecpp.view")) return true;
@@ -915,6 +926,45 @@ bool is_std_iter_n_copy_algo_name(llvm::StringRef name) {
 bool is_std_two_range_out_algo_name(llvm::StringRef name) {
     return name == "merge" || name == "set_union" || name == "set_intersection" ||
            name == "set_difference" || name == "set_symmetric_difference";
+}
+
+// If `call` is a standard iterator adapter factory (e.g. `std::make_reverse_iterator(it)`,
+// `std::make_move_iterator(it)`, `std::make_const_iterator(it)`, `std::make_const_sentinel(s)`,
+// `std::make_counted_iterator(it, n)`, `std::inserter(c, it)`), returns the raw argument index
+// of the wrapped iterator argument.
+// Intentionally excludes `std::back_inserter(c)` and `std::front_inserter(c)` because
+// `back_insert_iterator`/`front_insert_iterator` hold only a pointer to `c` and are NOT
+// invalidated by container mutations like `push_back`/`push_front`/`clear`.
+std::optional<unsigned> std_iterator_adapter_source_arg(const CallExpr* call,
+                                                        const StdAlgorithmCall& alg) {
+    if (!call || alg.num_args == 0) return std::nullopt;
+    const llvm::StringRef name = alg.name;
+    if (name == "make_reverse_iterator" || name == "make_move_iterator" ||
+        name == "make_const_iterator" || name == "make_const_sentinel") {
+        if (alg.num_args == 1) return alg.first_arg;
+        return std::nullopt;
+    }
+    if (name == "make_counted_iterator") {
+        if (alg.num_args == 2) return alg.first_arg;
+        return std::nullopt;
+    }
+    if (name == "inserter") {
+        if (alg.num_args == 2) return alg.first_arg + 1;
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+bool is_std_insert_iterator_ctor(const CXXConstructExpr* ctor) {
+    if (!ctor || ctor->getNumArgs() < 2) return false;
+    const CXXConstructorDecl* cd = ctor->getConstructor();
+    const CXXRecordDecl* parent = cd ? cd->getParent() : nullptr;
+    return parent && parent->isInStdNamespace() && parent->getIdentifier() &&
+           parent->getName() == "insert_iterator";
+}
+
+unsigned ctor_alias_source_arg_index(const CXXConstructExpr* ctor) {
+    return is_std_insert_iterator_ctor(ctor) ? 1u : 0u;
 }
 
 // Returns the raw argument index in `call` whose container origin flows into the single
@@ -2694,6 +2744,27 @@ private:
                 if (out.size() > before) return;
             }
             const CXXMethodDecl* md = mcall->getMethodDecl();
+            if (md && is_iterator_adapter_base_method(md)) {
+                if (const Expr* obj = mcall->getImplicitObjectArgument()) {
+                    const auto* me =
+                        dyn_cast_or_null<MemberExpr>(strip_transparent(mcall->getCallee()));
+                    if (me && me->isArrow()) {
+                        const AliasVarTargets ptr_targets = resolve_alias_var_ptr_targets(obj, st);
+                        if (!ptr_targets.targets.empty()) {
+                            for (const AliasTarget& target : ptr_targets.targets) {
+                                if (const AliasInfo* info = lookup_alias_target(target, st)) {
+                                    for (const ContainerKey& ck : info->origins) {
+                                        add_unique_container_key(out, ck);
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    extract_alias_origins(obj, st, out, false, false);
+                }
+                return;
+            }
             if (md && is_container_alias_method(md)) {
                 const QualType ret_ty = md->getReturnType();
                 if (!lvalue_address && ret_ty->isReferenceType()) {
@@ -2742,7 +2813,7 @@ private:
                     extract_container_keys(ocall, st, out);
                     if (out.size() > before) return;
                 }
-                if (ook == OO_Star && !lvalue_address && ocall->isLValue()) {
+                if (ook == OO_Star && !lvalue_address && ocall->isGLValue()) {
                     const QualType elem_ty =
                         ocall->getType().getNonReferenceType().getCanonicalType();
                     if (elem_ty->isPointerType() || is_non_owning_view_type(elem_ty)) {
@@ -2818,12 +2889,22 @@ private:
                                           allow_direct_container_var, false);
                     return;
                 }
+                if (const std::optional<unsigned> adapter_arg =
+                        std_iterator_adapter_source_arg(call, *alg)) {
+                    const size_t before = out.size();
+                    extract_alias_origins(call->getArg(*adapter_arg), st, out, false, false);
+                    if (out.size() == before && name == "inserter" && alg->num_args >= 2) {
+                        extract_container_receiver_origins(call->getArg(alg->first_arg), st, out);
+                    }
+                    return;
+                }
                 const bool is_std_iter =
                     (name == "begin" || name == "cbegin" || name == "end" || name == "cend" ||
                      name == "rbegin" || name == "crbegin" || name == "rend" || name == "crend") &&
                     alg->num_args == 1 && is_possible_iterator_type(call->getType());
                 const bool is_std_data =
-                    name == "data" && alg->num_args == 1 && !call->getType().isNull() &&
+                    (name == "data" || name == "cdata") && alg->num_args == 1 &&
+                    !call->getType().isNull() &&
                     call->getType().getCanonicalType()->isPointerType() &&
                     !call->getType().getCanonicalType()->isFunctionPointerType();
                 if (is_std_iter || is_std_data) {
@@ -2842,7 +2923,12 @@ private:
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
             if (ctor->getNumArgs() >= 1) {
                 const bool building_view = is_non_owning_view_type(ctor->getType());
-                extract_alias_origins(ctor->getArg(0), st, out, building_view, false);
+                const unsigned arg_idx = ctor_alias_source_arg_index(ctor);
+                const size_t before = out.size();
+                extract_alias_origins(ctor->getArg(arg_idx), st, out, building_view, false);
+                if (out.size() == before && is_std_insert_iterator_ctor(ctor)) {
+                    extract_container_receiver_origins(ctor->getArg(0), st, out);
+                }
             }
             return;
         }
@@ -2958,7 +3044,7 @@ private:
             if (!origins.empty()) {
                 AliasInfo info;
                 info.origins = std::move(origins);
-                info.invalidated = expr_has_invalidated_exchange_alias(e, st);
+                info.invalidated = expr_has_invalidated_alias(e, st);
                 info.is_iterator = true;
                 add_tuple_elem_alias(out, 0u, info);
                 add_tuple_elem_alias(out, 1u, info);
@@ -3201,7 +3287,7 @@ private:
                                 if (!origins.empty()) {
                                     AliasInfo info;
                                     info.origins = std::move(origins);
-                                    info.invalidated = expr_has_invalidated_exchange_alias(arg, st);
+                                    info.invalidated = expr_has_invalidated_alias(arg, st);
                                     info.is_iterator =
                                         !elem_is_ref &&
                                         (is_iterator_like_type(arg_ty) ||
@@ -3254,7 +3340,7 @@ private:
                         if (!origins.empty()) {
                             AliasInfo info;
                             info.origins = std::move(origins);
-                            info.invalidated = expr_has_invalidated_exchange_alias(arg, st);
+                            info.invalidated = expr_has_invalidated_alias(arg, st);
                             info.is_iterator =
                                 !elem_ty->isReferenceType() &&
                                 (is_iterator_like_type(elem_ty) ||
@@ -3290,7 +3376,7 @@ private:
                     if (!origins.empty()) {
                         AliasInfo info;
                         info.origins = std::move(origins);
-                        info.invalidated = expr_has_invalidated_exchange_alias(elem, st);
+                        info.invalidated = expr_has_invalidated_alias(elem, st);
                         info.is_iterator =
                             !elem_ty->isReferenceType() &&
                             (is_iterator_like_type(elem_ty) ||
@@ -3325,6 +3411,9 @@ private:
         if (expr_returns_iterator(e)) return true;
         if (const auto* cast = dyn_cast<CastExpr>(e)) {
             return expr_produces_iterator(cast->getSubExpr(), st);
+        }
+        if (const auto* fcast = dyn_cast<CXXFunctionalCastExpr>(e)) {
+            return expr_produces_iterator(fcast->getSubExpr(), st);
         }
         if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
             return expr_produces_iterator(cond->getTrueExpr(), st) ||
@@ -3417,12 +3506,19 @@ private:
                 if ((alg->name == "next" || alg->name == "prev") && alg->num_args >= 1) {
                     return expr_produces_iterator(call->getArg(alg->first_arg), st);
                 }
+                if (const std::optional<unsigned> adapter_arg =
+                        std_iterator_adapter_source_arg(call, *alg)) {
+                    if (alg->name == "make_const_sentinel") {
+                        return expr_produces_iterator(call->getArg(*adapter_arg), st);
+                    }
+                    return true;
+                }
             }
             return false;
         }
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
             if (ctor->getNumArgs() >= 1) {
-                return expr_produces_iterator(ctor->getArg(0), st);
+                return expr_produces_iterator(ctor->getArg(ctor_alias_source_arg_index(ctor)), st);
             }
             return false;
         }
@@ -3530,6 +3626,26 @@ private:
             }
             if (ook != OO_Call) return false;
         }
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
+            const CXXMethodDecl* md = mcall->getMethodDecl();
+            if (md && is_iterator_adapter_base_method(md)) {
+                if (const Expr* obj = mcall->getImplicitObjectArgument()) {
+                    const auto* me =
+                        dyn_cast_or_null<MemberExpr>(strip_transparent(mcall->getCallee()));
+                    if (me && me->isArrow()) {
+                        const AliasVarTargets ptr_targets = resolve_alias_var_ptr_targets(obj, st);
+                        for (const AliasTarget& target : ptr_targets.targets) {
+                            if (const AliasInfo* info = lookup_alias_target(target, st)) {
+                                if (info->invalidated) return true;
+                            }
+                        }
+                        return false;
+                    }
+                    return expr_has_invalidated_alias(obj, st);
+                }
+            }
+            return false;
+        }
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             const auto exit = st.exchange_aliases.find(call);
             if (exit != st.exchange_aliases.end()) {
@@ -3547,7 +3663,18 @@ private:
                 return false;
             }
             if (const std::optional<StdAlgorithmCall> alg = decode_std_algorithm_call(call)) {
-                if ((alg->name == "next" || alg->name == "prev") && alg->num_args >= 1) {
+                const llvm::StringRef name = alg->name;
+                if ((name == "next" || name == "prev") && alg->num_args >= 1) {
+                    return expr_has_invalidated_alias(call->getArg(alg->first_arg), st);
+                }
+                if (const std::optional<unsigned> adapter_arg =
+                        std_iterator_adapter_source_arg(call, *alg)) {
+                    return expr_has_invalidated_alias(call->getArg(*adapter_arg), st);
+                }
+                if (alg->num_args == 1 &&
+                    (name == "begin" || name == "cbegin" || name == "end" || name == "cend" ||
+                     name == "rbegin" || name == "crbegin" || name == "rend" || name == "crend" ||
+                     name == "data" || name == "cdata")) {
                     return expr_has_invalidated_alias(call->getArg(alg->first_arg), st);
                 }
             }
@@ -3555,7 +3682,8 @@ private:
         }
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
             if (ctor->getNumArgs() >= 1) {
-                return expr_has_invalidated_alias(ctor->getArg(0), st);
+                return expr_has_invalidated_alias(ctor->getArg(ctor_alias_source_arg_index(ctor)),
+                                                  st);
             }
             return false;
         }
@@ -3675,6 +3803,21 @@ private:
             }
             if (ook != OO_Call) return false;
         }
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
+            if (!unwarned_only) {
+                const CXXMethodDecl* md = mcall->getMethodDecl();
+                if (md && is_iterator_adapter_base_method(md)) {
+                    if (const Expr* obj = mcall->getImplicitObjectArgument()) {
+                        const auto* me =
+                            dyn_cast_or_null<MemberExpr>(strip_transparent(mcall->getCallee()));
+                        if (!me || !me->isArrow()) {
+                            return expr_has_invalidated_exchange_alias(obj, st, unwarned_only);
+                        }
+                    }
+                }
+            }
+            return false;
+        }
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             const auto exit = st.exchange_aliases.find(call);
             if (exit != st.exchange_aliases.end()) {
@@ -3690,7 +3833,20 @@ private:
                 }
             }
             if (const std::optional<StdAlgorithmCall> alg = decode_std_algorithm_call(call)) {
-                if ((alg->name == "next" || alg->name == "prev") && alg->num_args >= 1) {
+                const llvm::StringRef name = alg->name;
+                if ((name == "next" || name == "prev") && alg->num_args >= 1) {
+                    return expr_has_invalidated_exchange_alias(call->getArg(alg->first_arg), st,
+                                                               unwarned_only);
+                }
+                if (const std::optional<unsigned> adapter_arg =
+                        std_iterator_adapter_source_arg(call, *alg)) {
+                    return expr_has_invalidated_exchange_alias(call->getArg(*adapter_arg), st,
+                                                               unwarned_only);
+                }
+                if (alg->num_args == 1 &&
+                    (name == "begin" || name == "cbegin" || name == "end" || name == "cend" ||
+                     name == "rbegin" || name == "crbegin" || name == "rend" || name == "crend" ||
+                     name == "data" || name == "cdata")) {
                     return expr_has_invalidated_exchange_alias(call->getArg(alg->first_arg), st,
                                                                unwarned_only);
                 }
@@ -3699,7 +3855,8 @@ private:
         }
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
             if (ctor->getNumArgs() >= 1) {
-                return expr_has_invalidated_exchange_alias(ctor->getArg(0), st, unwarned_only);
+                return expr_has_invalidated_exchange_alias(
+                    ctor->getArg(ctor_alias_source_arg_index(ctor)), st, unwarned_only);
             }
             return false;
         }
@@ -3713,7 +3870,9 @@ private:
         const bool ret_is_subrange = is_std_ranges_subrange_type(e->getType());
         if (!ret_is_iter && !ret_is_subrange) return false;
         if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
-            return ret_is_iter && is_iterator_returning_method(mcall->getMethodDecl());
+            const CXXMethodDecl* md = mcall->getMethodDecl();
+            return ret_is_iter &&
+                   (is_iterator_returning_method(md) || is_iterator_adapter_base_method(md));
         }
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (const std::optional<StdAlgorithmCall> alg = decode_std_algorithm_call(call)) {
@@ -3721,6 +3880,10 @@ private:
                 if (ret_is_iter && alg->num_args == 1 &&
                     (n == "begin" || n == "cbegin" || n == "end" || n == "cend" ||
                      n == "rbegin" || n == "crbegin" || n == "rend" || n == "crend")) {
+                    return true;
+                }
+                if (ret_is_iter && n != "make_const_sentinel" &&
+                    std_iterator_adapter_source_arg(call, *alg).has_value()) {
                     return true;
                 }
                 if (std_algorithm_single_iter_source_arg(call, *alg).has_value()) {
@@ -4110,7 +4273,8 @@ private:
                     const bool is_ref_or_addr =
                         (callee->isInStdNamespace() && callee->getIdentifier() &&
                          (callee->getName() == "addressof" || callee->getName() == "ref" ||
-                          callee->getName() == "cref")) ||
+                          callee->getName() == "cref" || callee->getName() == "back_inserter" ||
+                          callee->getName() == "front_inserter")) ||
                         callee->getBuiltinID() == Builtin::BI__builtin_addressof;
                     if (is_ref_or_addr) {
                         if (expr_refers_to_local_storage(call->getArg(0), st, depth + 1)) {
@@ -4141,7 +4305,15 @@ private:
         }
 
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
-            if (is_std_reference_wrapper_type(ty) && ctor->getNumArgs() == 1 &&
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            const CXXRecordDecl* rd = ty->getAsCXXRecordDecl();
+            const bool is_std_container_inserter =
+                rd && rd->isInStdNamespace() && rd->getIdentifier() &&
+                (rd->getName() == "back_insert_iterator" ||
+                 rd->getName() == "front_insert_iterator");
+            if ((!cd || !cd->isCopyOrMoveConstructor()) &&
+                (is_std_reference_wrapper_type(ty) || is_std_container_inserter) &&
+                ctor->getNumArgs() == 1 &&
                 expr_refers_to_local_storage(ctor->getArg(0), st, depth + 1)) {
                 return true;
             }
@@ -5012,7 +5184,7 @@ private:
             if (!origins.empty()) {
                 AliasInfo info;
                 info.origins = std::move(origins);
-                info.invalidated = expr_has_invalidated_exchange_alias(rhs, st);
+                info.invalidated = expr_has_invalidated_alias(rhs, st);
                 info.is_iterator = false;
                 if (const std::optional<TupleElemAccess> tea = extract_tuple_elem_access(rhs, st)) {
                     for (const ValueDecl* tvd : tea->targets.vars) {
@@ -5128,7 +5300,7 @@ private:
         if (!origins.empty()) {
             AliasInfo info;
             info.origins = std::move(origins);
-            info.invalidated = expr_has_invalidated_exchange_alias(rhs, st);
+            info.invalidated = expr_has_invalidated_alias(rhs, st);
             info.is_iterator = is_iterator_like_type(vty) || expr_produces_iterator(rhs, st);
             st.aliases[cvd] = std::move(info);
         } else {
@@ -5274,7 +5446,7 @@ private:
         if (!origins.empty()) {
             AliasInfo info;
             info.origins = std::move(origins);
-            info.invalidated = expr_has_invalidated_exchange_alias(rhs, st);
+            info.invalidated = expr_has_invalidated_alias(rhs, st);
             info.is_iterator = is_iterator_like_type(vty) || expr_produces_iterator(rhs, st);
             auto it = st.aliases.find(cvd);
             if (it == st.aliases.end()) {
@@ -5587,7 +5759,7 @@ private:
             if (!origins.empty()) {
                 AliasInfo info;
                 info.origins = std::move(origins);
-                info.invalidated = expr_has_invalidated_exchange_alias(rhs, st);
+                info.invalidated = expr_has_invalidated_alias(rhs, st);
                 info.is_iterator =
                     is_iterator_like_type(elem_ty) || expr_produces_iterator(rhs, st);
                 new_info = std::move(info);

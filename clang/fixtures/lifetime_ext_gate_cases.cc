@@ -121,7 +121,17 @@ struct [[clang::annotate("safecpp.allow_view_field")]] TestIterator {
         ++p;
         return old;
     }
+    TestIterator& operator--() {
+        --p;
+        return *this;
+    }
+    TestIterator operator--(int) {
+        TestIterator old = *this;
+        --p;
+        return old;
+    }
     TestIterator operator+(size_t n) const { return TestIterator{p + n}; }
+    TestIterator operator-(size_t n) const { return TestIterator{p - n}; }
     bool operator==(const TestIterator& o) const { return p == o.p; }
     bool operator!=(const TestIterator& o) const { return p != o.p; }
 };
@@ -258,7 +268,9 @@ public:
     const_iterator end() const { return const_iterator{buf_ + sz_}; }
     const_iterator cend() const { return const_iterator{buf_ + sz_}; }
     iterator rbegin() { return iterator{buf_}; }
+    const_iterator crbegin() const { return const_iterator{buf_}; }
     iterator rend() { return iterator{buf_}; }
+    const_iterator crend() const { return const_iterator{buf_}; }
 
     T* data() { return buf_; }
     const T* data() const { return buf_; }
@@ -969,12 +981,213 @@ auto begin(C& c) {
     return c.begin();
 }
 template <typename C>
+auto cbegin(const C& c) {
+    return c.cbegin();
+}
+template <typename C>
 auto end(C& c) {
     return c.end();
 }
 template <typename C>
+auto cend(const C& c) {
+    return c.cend();
+}
+template <typename C>
+auto rbegin(C& c) {
+    return c.rbegin();
+}
+template <typename C>
+auto crbegin(const C& c) {
+    return c.crbegin();
+}
+template <typename C>
+auto rend(C& c) {
+    return c.rend();
+}
+template <typename C>
+auto crend(const C& c) {
+    return c.crend();
+}
+template <typename C>
 auto data(C& c) {
     return c.data();
+}
+
+template <typename It>
+class [[clang::annotate("safecpp.allow_view_field")]] reverse_iterator {
+    It current_{};
+
+public:
+    reverse_iterator() = default;
+    explicit reverse_iterator(It x) : current_(x) {}
+    It base() const { return current_; }
+    decltype(auto) operator*() const {
+        It tmp = current_;
+        --tmp;
+        return *tmp;
+    }
+    auto operator->() const {
+        It tmp = current_;
+        --tmp;
+        return tmp;
+    }
+    reverse_iterator& operator++() {
+        --current_;
+        return *this;
+    }
+    reverse_iterator& operator--() {
+        ++current_;
+        return *this;
+    }
+    reverse_iterator operator+(size_t n) const { return reverse_iterator(current_ - n); }
+    decltype(auto) operator[](size_t n) const { return *(*this + n); }
+};
+
+template <typename It>
+reverse_iterator<It> make_reverse_iterator(It i) {
+    return reverse_iterator<It>(i);
+}
+
+template <typename It>
+class [[clang::annotate("safecpp.allow_view_field")]] move_iterator {
+    It current_{};
+
+public:
+    move_iterator() = default;
+    explicit move_iterator(It x) : current_(x) {}
+    const It& base() const& noexcept { return current_; }
+    It base() && { return std::move(current_); }
+    auto operator*() const -> typename remove_reference<decltype(*current_)>::type&& {
+        return std::move(*current_);
+    }
+    It operator->() const { return current_; }
+    move_iterator& operator++() {
+        ++current_;
+        return *this;
+    }
+    move_iterator& operator--() {
+        --current_;
+        return *this;
+    }
+    move_iterator operator+(size_t n) const { return move_iterator(current_ + n); }
+};
+
+template <typename It>
+move_iterator<It> make_move_iterator(It i) {
+    return move_iterator<It>(std::move(i));
+}
+
+template <typename It>
+class [[clang::annotate("safecpp.allow_view_field")]] basic_const_iterator {
+    It current_{};
+
+public:
+    basic_const_iterator() = default;
+    explicit basic_const_iterator(It x) : current_(x) {}
+    const It& base() const& noexcept { return current_; }
+    It base() && { return std::move(current_); }
+    const typename remove_reference<decltype(*current_)>::type& operator*() const {
+        return *current_;
+    }
+    auto operator->() const { return current_; }
+    basic_const_iterator& operator++() {
+        ++current_;
+        return *this;
+    }
+};
+
+template <typename It>
+basic_const_iterator<It> make_const_iterator(It i) {
+    return basic_const_iterator<It>(std::move(i));
+}
+
+template <typename It>
+class [[clang::annotate("safecpp.allow_view_field")]] counted_iterator {
+    It current_{};
+    size_t length_ = 0;
+
+public:
+    counted_iterator() = default;
+    counted_iterator(It x, size_t n) : current_(x), length_(n) {}
+    const It& base() const& noexcept { return current_; }
+    It base() && { return std::move(current_); }
+    decltype(auto) operator*() const { return *current_; }
+    auto operator->() const { return current_; }
+    counted_iterator& operator++() {
+        ++current_;
+        --length_;
+        return *this;
+    }
+};
+
+template <typename It>
+counted_iterator<It> make_counted_iterator(It i, size_t n) {
+    return counted_iterator<It>(std::move(i), n);
+}
+
+template <typename Container>
+class [[clang::annotate("safecpp.allow_view_field")]] back_insert_iterator {
+    Container* container_ = nullptr;
+
+public:
+    explicit back_insert_iterator(Container& c) : container_(&c) {}
+    template <typename T>
+    back_insert_iterator& operator=(const T& v) {
+        container_->push_back(v);
+        return *this;
+    }
+    back_insert_iterator& operator*() { return *this; }
+    back_insert_iterator& operator++() { return *this; }
+    back_insert_iterator& operator++(int) { return *this; }
+};
+
+template <typename Container>
+back_insert_iterator<Container> back_inserter(Container& c) {
+    return back_insert_iterator<Container>(c);
+}
+
+template <typename Container>
+class [[clang::annotate("safecpp.allow_view_field")]] front_insert_iterator {
+    Container* container_ = nullptr;
+
+public:
+    explicit front_insert_iterator(Container& c) : container_(&c) {}
+    template <typename T>
+    front_insert_iterator& operator=(const T& v) {
+        container_->push_front(v);
+        return *this;
+    }
+    front_insert_iterator& operator*() { return *this; }
+    front_insert_iterator& operator++() { return *this; }
+    front_insert_iterator& operator++(int) { return *this; }
+};
+
+template <typename Container>
+front_insert_iterator<Container> front_inserter(Container& c) {
+    return front_insert_iterator<Container>(c);
+}
+
+template <typename Container>
+class [[clang::annotate("safecpp.allow_view_field")]] insert_iterator {
+    Container* container_ = nullptr;
+    typename Container::iterator iter_{};
+
+public:
+    insert_iterator(Container& c, typename Container::iterator i) : container_(&c), iter_(i) {}
+    template <typename T>
+    insert_iterator& operator=(const T& v) {
+        iter_ = container_->insert(iter_, v);
+        ++iter_;
+        return *this;
+    }
+    insert_iterator& operator*() { return *this; }
+    insert_iterator& operator++() { return *this; }
+    insert_iterator& operator++(int) { return *this; }
+};
+
+template <typename Container>
+insert_iterator<Container> inserter(Container& c, typename Container::iterator i) {
+    return insert_iterator<Container>(c, i);
 }
 
 namespace execution {
@@ -1465,6 +1678,38 @@ template <typename R, typename T>
 auto remove(R&& r, const T&) {
     return subrange<decltype(r.begin())>{r.begin(), r.end()};
 }
+
+struct __cbegin_fn {
+    template <typename R>
+    auto operator()(const R& r) const {
+        return r.cbegin();
+    }
+};
+inline constexpr __cbegin_fn cbegin{};
+
+struct __rbegin_fn {
+    template <typename R>
+    auto operator()(R&& r) const {
+        return r.rbegin();
+    }
+};
+inline constexpr __rbegin_fn rbegin{};
+
+struct __crbegin_fn {
+    template <typename R>
+    auto operator()(const R& r) const {
+        return r.crbegin();
+    }
+};
+inline constexpr __crbegin_fn crbegin{};
+
+struct __cdata_fn {
+    template <typename R>
+    auto operator()(const R& r) const {
+        return r.data();
+    }
+};
+inline constexpr __cdata_fn cdata{};
 
 }  // namespace ranges
 
@@ -9211,6 +9456,265 @@ auto bad_capture_iter_after_vec_ptr_param_reassigned_to_local(std::vector<int>* 
     v = &local_v;
     auto it = v->begin();
     return [it] { return *it; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// ============================================================================
+// Round-20 regressions (PRRT_kwDOWaTJHM7KN_KL):
+//   Preserve iterator origins, `is_iterator`, and invalidated state through
+//   standard iterator adapter factories (`make_reverse_iterator`,
+//   `make_move_iterator`, `make_const_iterator`, `make_counted_iterator`,
+//   `inserter`), `.base()`, and `std::ranges::cdata`.
+// ============================================================================
+
+// --- Positive (must warn) ---
+
+int bad_make_reverse_iterator_clear(std::vector<int>& v) {
+    auto it = std::make_reverse_iterator(v.end());
+    v.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_make_move_iterator_clear(std::vector<int>& v) {
+    auto it = std::make_move_iterator(v.begin());
+    v.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_make_reverse_iterator_base_clear(std::vector<int>& v) {
+    auto it = std::make_reverse_iterator(v.end());
+    auto b = it.base();
+    v.clear();
+    return *b; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_make_reverse_iterator_inline_base_clear(std::vector<int>& v) {
+    auto b = std::make_reverse_iterator(v.end()).base();
+    v.clear();
+    return *b; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_make_move_iterator_base_ref_clear(std::vector<int>& v) {
+    auto it = std::make_move_iterator(v.begin());
+    auto b = it.base();
+    v.clear();
+    return *b; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_make_reverse_iterator_raw_ptr_base_clear(std::vector<int>& v) {
+    auto it = std::make_reverse_iterator(v.data() + v.size());
+    auto b = it.base();
+    v.clear();
+    return *b; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_make_const_iterator_clear(std::vector<int>& v) {
+    auto it = std::make_const_iterator(v.begin());
+    v.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_make_const_iterator_base_clear(std::vector<int>& v) {
+    auto it = std::make_const_iterator(v.begin());
+    auto b = it.base();
+    v.clear();
+    return *b; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_make_counted_iterator_clear(std::vector<int>& v) {
+    auto it = std::make_counted_iterator(v.begin(), 2);
+    v.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_make_counted_iterator_base_clear(std::vector<int>& v) {
+    auto it = std::make_counted_iterator(v.begin(), 2);
+    auto b = it.base();
+    v.clear();
+    return *b; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_make_move_iterator_unordered_map_rehash_arrow(
+    std::unordered_map<int, std::pair<int, int>>& m) {
+    auto it = std::make_move_iterator(m.begin());
+    m.rehash(100);
+    return it->second; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_make_move_iterator_unordered_map_rehash_deref(std::unordered_map<int, int>& m) {
+    auto it = std::make_move_iterator(m.begin());
+    m.rehash(100);
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_make_const_iterator_unordered_map_rehash(std::unordered_map<int, int>& m) {
+    auto it = std::make_const_iterator(m.begin());
+    m.rehash(100);
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_make_move_iterator_direct_deref_ref(std::vector<int>& v) {
+    auto&& r = *std::make_move_iterator(v.begin());
+    v.clear();
+    return r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_make_reverse_iterator_direct_deref_ref(std::vector<int>& v) {
+    int& r = *std::make_reverse_iterator(v.end());
+    v.clear();
+    return r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_make_move_iterator_arrow_field_ptr_clear(std::unordered_map<int, std::pair<int, int>>& m) {
+    int* p = &std::make_move_iterator(m.begin())->second;
+    m.clear();
+    return *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_inserter_clear(std::vector<int>& v) {
+    auto ins = std::inserter(v, v.end());
+    v.clear();
+    *ins = 1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_copy_inserter_clear(std::vector<int>& src, std::vector<int>& dst) {
+    auto out = std::copy(src.begin(), src.end(), std::inserter(dst, dst.end()));
+    dst.clear();
+    *out = 1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_make_reverse_iterator_preserves_already_invalidated(std::vector<int>& v) {
+    auto orig = v.end();
+    v.clear();
+    auto it = std::make_reverse_iterator(orig); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_reverse_iterator_base_preserves_already_invalidated(std::vector<int>& v) {
+    auto it = std::make_reverse_iterator(v.end());
+    v.clear();
+    auto b = it.base(); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return *b; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_make_reverse_iterator_exchange_invalidated_in_arg1_direct_deref(std::vector<int>& a,
+                                                                        std::vector<int>& b) {
+    auto orig = a.end();
+    return *std::make_reverse_iterator(std::exchange(orig, (a.clear(), b.end()))); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_reverse_iterator_exchange_base_direct_deref(std::vector<int>& a, std::vector<int>& b) {
+    auto it = std::make_reverse_iterator(a.end());
+    return *std::exchange(it, (a.clear(), std::make_reverse_iterator(b.end()))).base(); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_ranges_cdata_clear(std::vector<int>& v) {
+    const int* p = std::ranges::cdata(v);
+    v.clear();
+    return *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_ranges_rbegin_and_crbegin_clear(std::vector<int>& v) {
+    auto it1 = std::ranges::rbegin(v);
+    auto it2 = std::ranges::crbegin(v);
+    v.clear();
+    return *it1 + *it2; // expected-warning 2 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_std_rbegin_and_cbegin_clear(std::vector<int>& v) {
+    auto it1 = std::rbegin(v);
+    auto it2 = std::cbegin(v);
+    v.clear();
+    return *it1 + *it2; // expected-warning 2 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_make_pair_adapted_iterators_clear(std::vector<int>& v) {
+    auto pr = std::make_pair(std::make_reverse_iterator(v.end()),
+                             std::make_move_iterator(v.begin()));
+    v.clear();
+    return *pr.first + *pr.second; // expected-warning 2 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+auto bad_escape_lambda_make_reverse_iterator_local() {
+    std::vector<int> local;
+    auto it = std::make_reverse_iterator(local.end());
+    return [it] { return *it; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_escape_lambda_back_inserter_local() {
+    std::vector<int> local;
+    auto bi = std::back_inserter(local);
+    return [bi]() mutable { *bi = 1; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// --- Negative (must NOT warn) ---
+
+int ok_make_reverse_iterator_no_mutation(std::vector<int>& v) {
+    auto it = std::make_reverse_iterator(v.end());
+    return *it;
+}
+
+int ok_make_move_iterator_no_mutation(std::vector<int>& v) {
+    auto it = std::make_move_iterator(v.begin());
+    return *it;
+}
+
+int ok_make_reverse_iterator_base_no_mutation(std::vector<int>& v) {
+    auto it = std::make_reverse_iterator(v.end());
+    auto b = it.base();
+    return *b;
+}
+
+int ok_make_const_iterator_no_mutation(std::vector<int>& v) {
+    auto it = std::make_const_iterator(v.begin());
+    return *it;
+}
+
+int ok_make_counted_iterator_no_mutation(std::vector<int>& v) {
+    auto it = std::make_counted_iterator(v.begin(), 1);
+    return *it;
+}
+
+int ok_make_move_iterator_arrow_field_ptr_survives_rehash(
+    std::unordered_map<int, std::pair<int, int>>& m) {
+    int* p = &std::make_move_iterator(m.begin())->second;
+    m.rehash(100);
+    return *p;
+}
+
+void ok_copy_back_inserter_not_invalidated_by_push_back(std::vector<int>& src,
+                                                        std::vector<int>& dst) {
+    auto out = std::copy(src.begin(), src.end(), std::back_inserter(dst));
+    dst.push_back(1);
+    *out = 2;
+}
+
+void ok_copy_front_inserter_not_invalidated_by_push_front(std::vector<int>& src,
+                                                          std::deque<int>& dst) {
+    auto out = std::copy(src.begin(), src.end(), std::front_inserter(dst));
+    dst.push_front(1);
+    *out = 2;
+}
+
+void ok_inserter_writes_without_external_mutation(std::vector<int>& v) {
+    auto ins = std::inserter(v, v.end());
+    *ins = 1;
+    *ins = 2;
+}
+
+int ok_make_move_iterator_pointer_element_copied(std::vector<int*>& vp) {
+    int* p = *std::make_move_iterator(vp.begin());
+    vp.clear();
+    return *p;
+}
+
+auto ok_escape_lambda_make_reverse_iterator_ref_param(std::vector<int>& v) {
+    auto it = std::make_reverse_iterator(v.end());
+    return [it] { return *it; };
+}
+
+auto ok_escape_lambda_back_inserter_ref_param(std::vector<int>& v) {
+    auto bi = std::back_inserter(v);
+    return [bi]() mutable { *bi = 1; };
 }
 
 }  // namespace lifetime_ext_tests

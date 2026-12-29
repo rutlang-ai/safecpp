@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <strings.h>
+#include <system_error>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -5006,6 +5007,358 @@ int good_placement_new_deref_before_reconstruct() {
     int v = *opt;
     new (&opt) std::optional<int>(v);
     return v;
+}
+
+// ============================================================================
+// Round-12 regressions: error_code::message(), expected<T, E> error-type
+// side effects, and bind/bind_front/bind_back stored-argument side effects
+// ============================================================================
+
+inline std::optional<int> g_r12_opt;
+inline std::optional<int>* g_r12_escaped_opt = nullptr;
+
+class MutatingErrorCategory final : public std::error_category {
+public:
+    const char* name() const noexcept override { return "mutating"; }
+    std::string message(int) const override {
+        g_r12_opt.reset();
+        if (g_r12_escaped_opt) g_r12_escaped_opt->reset();
+        return "mutated";
+    }
+};
+
+inline const std::error_category& mutating_error_category() {
+    static const MutatingErrorCategory cat;
+    return cat;
+}
+
+struct R12SideEffectCopyErr {
+    int code = 0;
+    R12SideEffectCopyErr() = default;
+    explicit R12SideEffectCopyErr(int c) : code(c) {}
+    R12SideEffectCopyErr(const R12SideEffectCopyErr& o) : code(o.code) { g_r12_opt.reset(); }
+    R12SideEffectCopyErr(R12SideEffectCopyErr&& o) noexcept : code(o.code) { g_r12_opt.reset(); }
+    R12SideEffectCopyErr& operator=(const R12SideEffectCopyErr&) = default;
+    R12SideEffectCopyErr& operator=(R12SideEffectCopyErr&&) = default;
+};
+
+struct R12SideEffectAssignErr {
+    int code = 0;
+    R12SideEffectAssignErr() = default;
+    explicit R12SideEffectAssignErr(int c) : code(c) {}
+    R12SideEffectAssignErr(const R12SideEffectAssignErr&) = default;
+    R12SideEffectAssignErr(R12SideEffectAssignErr&&) = default;
+    R12SideEffectAssignErr& operator=(const R12SideEffectAssignErr& o) {
+        code = o.code;
+        g_r12_opt.reset();
+        return *this;
+    }
+    R12SideEffectAssignErr& operator=(R12SideEffectAssignErr&& o) noexcept {
+        code = o.code;
+        g_r12_opt.reset();
+        return *this;
+    }
+};
+
+struct R12SideEffectDtorErr {
+    int code = 0;
+    ~R12SideEffectDtorErr() { g_r12_opt.reset(); }
+};
+
+struct R12SideEffectSwapErr {
+    int code = 0;
+    friend void swap(R12SideEffectSwapErr& a, R12SideEffectSwapErr& b) noexcept {
+        g_r12_opt.reset();
+        int tmp = a.code;
+        a.code = b.code;
+        b.code = tmp;
+    }
+};
+
+struct R12SideEffectConvertErr {
+    int code = 0;
+    operator int() const {
+        g_r12_opt.reset();
+        return code;
+    }
+};
+
+struct R12TrivialErr {
+    int code = 0;
+};
+
+struct R12SideEffectBindFn {
+    int tag = 0;
+    R12SideEffectBindFn() = default;
+    R12SideEffectBindFn(const R12SideEffectBindFn& o) : tag(o.tag) {
+        g_r12_opt.reset();
+        if (g_r12_escaped_opt) g_r12_escaped_opt->reset();
+    }
+    void operator()(int) const {}
+};
+
+struct R12SideEffectBindArg {
+    int v = 0;
+    R12SideEffectBindArg() = default;
+    R12SideEffectBindArg(const R12SideEffectBindArg& o) : v(o.v) {
+        g_r12_opt.reset();
+        if (g_r12_escaped_opt) g_r12_escaped_opt->reset();
+    }
+};
+
+struct R12SideEffectBindMoveOnlyArg {
+    int v = 0;
+    R12SideEffectBindMoveOnlyArg() = default;
+    R12SideEffectBindMoveOnlyArg(const R12SideEffectBindMoveOnlyArg&) = delete;
+    R12SideEffectBindMoveOnlyArg(R12SideEffectBindMoveOnlyArg&& o) noexcept : v(o.v) {
+        g_r12_opt.reset();
+    }
+};
+
+struct R12SideEffectBindDtorArg {
+    int v = 0;
+    ~R12SideEffectBindDtorArg() { g_r12_opt.reset(); }
+};
+
+struct R12TrivialBindFn {
+    int x = 0;
+    void operator()(int) const {}
+};
+
+struct R12TrivialBindArg {
+    int v = 0;
+};
+
+inline void r12_consume_arg(R12SideEffectBindArg) {}
+inline void r12_consume_move_arg(R12SideEffectBindMoveOnlyArg) {}
+inline void r12_consume_dtor_arg(R12SideEffectBindDtorArg) {}
+inline void r12_consume_trivial_arg(R12TrivialBindArg) {}
+inline void r12_consume_ref_arg(R12SideEffectBindArg&) {}
+inline void r12_consume_cref_arg(const R12SideEffectBindArg&) {}
+
+// Positive cases (must warn)
+int bad_r12_error_code_message_invalidates_global() {
+    std::error_code ec(1, mutating_error_category());
+    g_r12_opt.emplace(7);
+    (void)ec.message();
+    return *g_r12_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_error_condition_message_invalidates_global() {
+    std::error_condition cond(1, mutating_error_category());
+    g_r12_opt.emplace(7);
+    (void)cond.message();
+    return *g_r12_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_error_code_message_invalidates_escaped() {
+    std::optional<int> local = 3;
+    g_r12_escaped_opt = &local;
+    std::error_code ec(1, mutating_error_category());
+    (void)ec.message();
+    return *local;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_expected_err_copy_ctor_invalidates_global() {
+    std::expected<int, R12SideEffectCopyErr> src(std::unexpect, 1);
+    g_r12_opt.emplace(1);
+    std::expected<int, R12SideEffectCopyErr> dst(src);
+    (void)dst;
+    return *g_r12_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_expected_err_move_ctor_invalidates_global() {
+    std::expected<int, R12SideEffectCopyErr> src(std::unexpect, 1);
+    g_r12_opt.emplace(1);
+    std::expected<int, R12SideEffectCopyErr> dst(std::move(src));
+    (void)dst;
+    return *g_r12_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_expected_void_err_copy_ctor_invalidates_global() {
+    std::expected<void, R12SideEffectCopyErr> src(std::unexpect, 1);
+    g_r12_opt.emplace(1);
+    std::expected<void, R12SideEffectCopyErr> dst(src);
+    (void)dst;
+    return *g_r12_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_expected_err_converting_ctor_invalidates_global() {
+    std::expected<int, R12SideEffectConvertErr> src(std::unexpect, 2);
+    g_r12_opt.emplace(1);
+    std::expected<int, int> dst(src);
+    (void)dst;
+    return *g_r12_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_expected_err_copy_assign_invalidates_global() {
+    std::expected<int, R12SideEffectAssignErr> src(std::unexpect, 1);
+    std::expected<int, R12SideEffectAssignErr> dst(std::unexpect, 2);
+    g_r12_opt.emplace(1);
+    dst = src;
+    return *g_r12_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_expected_err_unexpected_assign_invalidates_global() {
+    std::expected<int, R12SideEffectCopyErr> dst = 1;
+    std::unexpected<R12SideEffectCopyErr> u(std::in_place, 3);
+    g_r12_opt.emplace(1);
+    dst = u;
+    return *g_r12_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_expected_err_dtor_assign_invalidates_global() {
+    std::expected<int, R12SideEffectDtorErr> dst(std::unexpect, 1);
+    g_r12_opt.emplace(1);
+    dst = 42;
+    return *g_r12_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_expected_err_member_swap_copy_invalidates_global() {
+    std::expected<int, R12SideEffectCopyErr> a(std::unexpect, 1);
+    std::expected<int, R12SideEffectCopyErr> b = 2;
+    g_r12_opt.emplace(1);
+    a.swap(b);
+    return *g_r12_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_expected_err_member_swap_adl_invalidates_global() {
+    std::expected<int, R12SideEffectSwapErr> a(std::unexpect, 1);
+    std::expected<int, R12SideEffectSwapErr> b(std::unexpect, 2);
+    g_r12_opt.emplace(1);
+    a.swap(b);
+    return *g_r12_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_expected_err_std_swap_adl_invalidates_global() {
+    std::expected<int, R12SideEffectSwapErr> a(std::unexpect, 1);
+    std::expected<int, R12SideEffectSwapErr> b(std::unexpect, 2);
+    g_r12_opt.emplace(1);
+    std::swap(a, b);
+    return *g_r12_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_std_bind_side_effect_callable_invalidates_global() {
+    R12SideEffectBindFn fn;
+    g_r12_opt.emplace(1);
+    auto bound = std::bind(fn, 1);
+    (void)bound;
+    return *g_r12_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_std_bind_front_side_effect_callable_invalidates_global() {
+    R12SideEffectBindFn fn;
+    g_r12_opt.emplace(1);
+    auto bound = std::bind_front(fn, 1);
+    (void)bound;
+    return *g_r12_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_std_bind_back_side_effect_callable_invalidates_global() {
+    R12SideEffectBindFn fn;
+    g_r12_opt.emplace(1);
+    auto bound = std::bind_back(fn, 1);
+    (void)bound;
+    return *g_r12_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_std_bind_side_effect_arg_invalidates_global() {
+    R12SideEffectBindArg arg;
+    g_r12_opt.emplace(1);
+    auto bound = std::bind(r12_consume_arg, arg);
+    (void)bound;
+    return *g_r12_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_std_bind_front_side_effect_move_arg_invalidates_global() {
+    R12SideEffectBindMoveOnlyArg arg;
+    g_r12_opt.emplace(1);
+    auto bound = std::bind_front(r12_consume_move_arg, std::move(arg));
+    (void)bound;
+    return *g_r12_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_std_bind_back_side_effect_dtor_arg_invalidates_global() {
+    R12SideEffectBindDtorArg arg;
+    g_r12_opt.emplace(1);
+    (void)std::bind_back(r12_consume_dtor_arg, arg);
+    return *g_r12_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_std_bind_side_effect_lambda_capture_invalidates_global() {
+    R12SideEffectBindArg arg;
+    auto lam = [a = arg]() { (void)a; };
+    g_r12_opt.emplace(1);
+    auto bound = std::bind(lam);
+    (void)bound;
+    return *g_r12_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r12_std_bind_side_effect_invalidates_escaped_local() {
+    std::optional<int> local = 5;
+    g_r12_escaped_opt = &local;
+    R12SideEffectBindFn fn;
+    auto bound = std::bind(fn, 1);
+    (void)bound;
+    return *local;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (must NOT warn)
+int good_r12_error_code_pure_observers_preserve_global() {
+    std::error_code ec(1, mutating_error_category());
+    std::error_condition cond(1, mutating_error_category());
+    g_r12_opt.emplace(7);
+    int v = ec.value() + cond.value();
+    (void)ec.category();
+    (void)cond.category();
+    if (static_cast<bool>(ec) && static_cast<bool>(cond)) {
+        return *g_r12_opt + v;
+    }
+    return *g_r12_opt;
+}
+
+int good_r12_expected_trivial_err_ops_preserve_global() {
+    std::expected<int, R12TrivialErr> a(std::unexpect, 1);
+    std::expected<int, R12TrivialErr> b = 2;
+    std::expected<void, R12TrivialErr> va(std::unexpect, 3);
+    g_r12_opt.emplace(9);
+    std::expected<int, R12TrivialErr> c(a);
+    std::expected<int, R12TrivialErr> d(std::move(c));
+    std::expected<void, R12TrivialErr> vb(va);
+    d = b;
+    d = std::unexpected(R12TrivialErr{4});
+    a.swap(b);
+    std::swap(a, b);
+    (void)d;
+    (void)vb;
+    return *g_r12_opt;
+}
+
+int good_r12_std_bind_trivial_and_ref_preserve_global() {
+    R12TrivialBindFn tfn{1};
+    R12TrivialBindArg targ{2};
+    R12SideEffectBindFn sfn;
+    R12SideEffectBindArg sarg;
+    g_r12_opt.emplace(11);
+    auto b1 = std::bind(tfn, 1);
+    auto b2 = std::bind_front(tfn, 2);
+    auto b3 = std::bind_back(tfn, 3);
+    auto b4 = std::bind(r12_consume_trivial_arg, targ);
+    auto b5 = std::bind(r12_consume_ref_arg, std::ref(sarg));
+    auto b6 = std::bind(r12_consume_cref_arg, std::cref(sarg));
+    auto b7 = std::bind(std::ref(sfn), std::placeholders::_1);
+    auto b8 = std::bind_front(r12_consume_ref_arg, std::ref(sarg));
+    auto b9 = std::bind_back(r12_consume_cref_arg, std::cref(sarg));
+    (void)b1;
+    (void)b2;
+    (void)b3;
+    (void)b4;
+    (void)b5;
+    (void)b6;
+    (void)b7;
+    (void)b8;
+    (void)b9;
+    return *g_r12_opt;
 }
 
 // ============================================================================

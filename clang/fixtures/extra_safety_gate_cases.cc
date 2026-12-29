@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <expected>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -65,6 +67,11 @@ struct CustomScanner {
 
 [[noreturn]] void fatal_trap(const char* msg);
 void fill_int_ptr(int* out);
+void fill_int_ref(int& out);
+void read_const_int_ptr(const int* p);
+void read_const_int_ref(const int& r);
+void rebind_int_ptr_ref(int*& p);
+void rebind_int_ptr_ptr(int** pp);
 
 // ============================================================================
 // 1. const_cast ban
@@ -522,6 +529,10 @@ public:
     constexpr T& value() noexcept { return val_; }
     constexpr const T& value() const noexcept { return val_; }
     constexpr E error() const noexcept { return err_; }
+
+    friend constexpr bool operator==(const TestExpected& e, TestUnexpected<E> u) noexcept {
+        return !e.ok_ && e.err_ == u.err;
+    }
 };
 
 TestOptional<int> maybe_optional();
@@ -610,6 +621,160 @@ int bad_expected_unchecked(TestExpected<OptPoint, int> exp) {
 int bad_expected_unexpected_ctor() {
     TestExpected<int, int> exp(TestUnexpected<int>{-1});
     return exp.value();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_std_expected_param(std::expected<int, int> exp) {
+    return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_std_expected_unexpected_ctor() {
+    std::expected<int, int> exp(std::unexpected(1));
+    return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_std_expected_unexpect_tag_ctor() {
+    std::expected<int, int> exp(std::unexpect, 1);
+    return exp.value();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+void bad_std_expected_void_unexpected_ctor() {
+    std::expected<void, int> exp(std::unexpected(1));
+    exp.value();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_std_expected_assigned_unexpected() {
+    std::expected<int, int> exp;
+    exp = std::unexpected(1);
+    return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+struct BadOptMemberCtor {
+    std::optional<int> opt;
+    BadOptMemberCtor() {
+        (void)*opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+};
+
+struct GoodExpectedMemberCtor {
+    std::expected<int, int> exp;
+    GoodExpectedMemberCtor() {
+        (void)*exp;
+    }
+};
+
+int bad_expected_ne_unexpected(std::expected<int, int> exp) {
+    if (exp != std::unexpected(1)) {
+        return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_expected_ne_unexpected_reversed(std::expected<int, int> exp) {
+    if (std::unexpected(1) != exp) {
+        return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_expected_eq_unexpected_else(std::expected<int, int> exp) {
+    if (exp == std::unexpected(1)) {
+        return 0;
+    }
+    return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_expected_eq_unexpected_true(std::expected<int, int> exp) {
+    if (exp == std::unexpected(1)) {
+        return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_expected_cached_ne_unexpected(std::expected<int, int> exp) {
+    bool ok = (exp != std::unexpected(1));
+    if (ok) {
+        return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_expected_cached_eq_unexpected_else(std::expected<int, int> exp) {
+    bool is_err = (exp == std::unexpected(1));
+    if (is_err) {
+        return 0;
+    }
+    return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_expected_cached_not_eq_unexpected(std::expected<int, int> exp) {
+    bool ok = !(exp == std::unexpected(1));
+    if (ok) {
+        return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_expected_cached_eq_false(std::expected<int, int> exp) {
+    bool ok = ((exp == std::unexpected(1)) == false);
+    if (ok) {
+        return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_custom_expected_ne_unexpected(TestExpected<int, int> exp) {
+    if (exp != TestUnexpected<int>{1}) {
+        return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int good_std_expected_checks(std::expected<int, int> exp, std::optional<int> sopt) {
+    int sum = 0;
+
+    // C++23 std::expected default construction produces an engaged value.
+    std::expected<int, int> def;
+    sum += *def + def.value();
+    std::expected<int, int> def_brace{};
+    sum += *def_brace;
+    std::expected<int, int> def_copy = std::expected<int, int>{};
+    sum += *def_copy;
+    std::expected<OptPoint, int> def_pt;
+    sum += def_pt->x;
+    std::expected<void, int> def_void;
+    def_void.value();
+
+    std::expected<int, int> reset_to_default(std::unexpected(1));
+    reset_to_default = std::expected<int, int>{};
+    sum += *reset_to_default;
+
+    // Already-engaged std::expected stays engaged across unequal error comparison.
+    if (def != std::unexpected(1)) {
+        sum += *def;
+    }
+    if (def == std::unexpected(1)) {
+        return *def;
+    }
+
+    // Unequal error comparison combined with explicit engagement check is safe.
+    if (exp != std::unexpected(1) && exp.has_value()) {
+        sum += *exp;
+    }
+    if (exp == std::unexpected(1) || !exp.has_value()) {
+        return sum;
+    }
+    sum += *exp;
+
+    // std::optional nullopt comparisons remain bidirectional (direct & cached).
+    bool opt_ok = (sopt != std::nullopt);
+    if (opt_ok) {
+        sum += *sopt;
+    }
+    bool opt_empty = (sopt == std::nullopt);
+    if (!opt_empty) {
+        sum += *sopt;
+    }
+    return sum;
 }
 
 // Negative cases (must NOT warn)
@@ -778,6 +943,97 @@ void out_forward_declared(bool cond, int* out) {
     if (cond) *out = 1;
 }
 
+// Creating local pointer/reference aliases must NOT count as writing the out-parameter.
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_ptr_alias_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    (void)alias;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_ref_alias_unwritten(SAFECPP_OUT_PARAM int& out) {
+    int& alias = out;
+    (void)alias;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_deref_ref_alias_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int& alias = *out;
+    (void)alias;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_addr_ptr_alias_unwritten(SAFECPP_OUT_PARAM int& out) {
+    int* alias = &out;
+    (void)alias;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_assign_ptr_alias_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int* alias = nullptr;
+    alias = out;
+    (void)alias;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_ptr_alias_const_read_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    read_const_int_ptr(alias);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_ref_alias_const_read_unwritten(SAFECPP_OUT_PARAM int& out) {
+    int& alias = out;
+    read_const_int_ref(alias);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_ptr_alias_rebound_before_write(SAFECPP_OUT_PARAM int* out) {
+    int local = 0;
+    int* alias = out;
+    alias = &local;
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_ptr_alias_partial_branch(bool cond, SAFECPP_OUT_PARAM int* out) {
+    int local = 0;
+    int* alias = &local;
+    if (cond) {
+        alias = out;
+    }
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_ptr_alias_rebound_by_callee(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    rebind_int_ptr_ref(alias);
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_ptr_alias_rebound_by_ptr_ptr(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    rebind_int_ptr_ptr(&alias);
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_rebind_out_then_write(SAFECPP_OUT_PARAM int* out) {
+    int local = 0;
+    out = &local;
+    *out = 1;
+}
+
+bool out_bool_ptr_alias_returns_true_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    (void)alias;
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return true;
+}
+
 // Negative cases (must NOT warn)
 
 void out_void_always_written(bool cond, SAFECPP_OUT_PARAM int* out) {
@@ -838,6 +1094,81 @@ bool out_bool_noreturn_trap_ok(bool cond, SAFECPP_OUT_PARAM int* out) {
     if (!cond) fatal_trap("bad");
     *out = 5;
     return true;
+}
+
+void out_void_ptr_alias_written(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    *alias = 1;
+}
+
+void out_void_const_ptr_alias_written(SAFECPP_OUT_PARAM int* out) {
+    int* const alias = out;
+    *alias = 1;
+}
+
+void out_void_ref_alias_written(SAFECPP_OUT_PARAM int& out) {
+    int& alias = out;
+    alias = 2;
+}
+
+void out_void_deref_ref_alias_written(SAFECPP_OUT_PARAM int* out) {
+    int& alias = *out;
+    alias = 3;
+}
+
+void out_void_addr_ptr_alias_written(SAFECPP_OUT_PARAM int& out) {
+    int* alias = &out;
+    *alias = 4;
+}
+
+void out_void_addressof_ptr_alias_written(SAFECPP_OUT_PARAM int& out) {
+    int* alias = std::addressof(out);
+    *alias = 5;
+}
+
+void out_void_transitive_alias_written(SAFECPP_OUT_PARAM int* out) {
+    int* a1 = out;
+    int* a2 = a1;
+    int& r = *a2;
+    r = 6;
+}
+
+void out_void_ptr_alias_delayed_assign_written(SAFECPP_OUT_PARAM int* out) {
+    int* alias = nullptr;
+    alias = out;
+    *alias = 7;
+}
+
+void out_void_ptr_alias_passed_to_nonconst_callee(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    fill_int_ptr(alias);
+}
+
+void out_void_ref_alias_passed_to_nonconst_callee(SAFECPP_OUT_PARAM int& out) {
+    int& alias = out;
+    fill_int_ref(alias);
+}
+
+void out_void_member_alias_written(SAFECPP_OUT_PARAM UnpaddedPair* out) {
+    int& ra = out->a;
+    ra = 1;
+}
+
+void out_void_ptr_alias_both_branches(bool cond, SAFECPP_OUT_PARAM int* out) {
+    int* alias = nullptr;
+    if (cond) {
+        alias = out;
+    } else {
+        alias = out;
+    }
+    *alias = 8;
+}
+
+void out_void_alias_survives_out_rebind(SAFECPP_OUT_PARAM int* out) {
+    int local = 0;
+    int* alias = out;
+    out = &local;
+    *alias = 9;
 }
 
 // ============================================================================

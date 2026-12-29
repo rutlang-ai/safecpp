@@ -1526,12 +1526,16 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         PathKey default_init_this_prefix;
         const PathKey* source_this_prefix = implicit_this_prefix;
 
-        // Unwrap ExprWithCleanups / parens / CXXDefaultInitExpr / same-type
-        // functional list initialization (e.g. `U u = U{.a = 1};`).
+        // Unwrap ExprWithCleanups / bound temporaries / parens / CXXDefaultInitExpr
+        // / same-type functional list initialization (e.g. `U u = U{.a = 1};`).
         init = init->IgnoreParens();
         for (unsigned d = 0; init && d < 8; ++d) {
             if (const auto* ec = dyn_cast<ExprWithCleanups>(init)) {
                 init = ec->getSubExpr()->IgnoreParens();
+                continue;
+            }
+            if (const auto* bind = dyn_cast<CXXBindTemporaryExpr>(init)) {
+                init = bind->getSubExpr()->IgnoreParens();
                 continue;
             }
             if (const auto* die = dyn_cast<CXXDefaultInitExpr>(init)) {

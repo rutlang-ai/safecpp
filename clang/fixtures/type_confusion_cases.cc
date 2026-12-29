@@ -8112,6 +8112,21 @@ int reject_constructor_indirect_anonymous_member() {
     return u.a;  // expected-warning {{read from uninitialized union member}}
 }
 
+union NonTrivialDtorInitU {
+    int a;
+    float b;
+    constexpr ~NonTrivialDtorInitU() {}
+};
+
+constexpr int ok_nontrivial_dtor_union_temporary_active_member() {
+    return NonTrivialDtorInitU{.a = 42}.a;
+}
+static_assert(ok_nontrivial_dtor_union_temporary_active_member() == 42);
+
+float bad_nontrivial_dtor_union_temporary_inactive_member() {
+    return NonTrivialDtorInitU{.a = 42}.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
 }  // namespace review22_regressions
 
 void global_new_effect() {

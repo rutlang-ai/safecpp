@@ -7,6 +7,11 @@ using size_t = decltype(sizeof(0));
 
 namespace std {
 
+class type_info {
+public:
+    virtual ~type_info();
+};
+
 template <typename T>
 struct remove_reference {
     using type = T;
@@ -194,8 +199,12 @@ struct defer_lock_t {
 struct adopt_lock_t {
     explicit adopt_lock_t() = default;
 };
+struct try_to_lock_t {
+    explicit try_to_lock_t() = default;
+};
 inline constexpr defer_lock_t defer_lock{};
 inline constexpr adopt_lock_t adopt_lock{};
+inline constexpr try_to_lock_t try_to_lock{};
 
 struct mutex {
     void lock() {}
@@ -247,9 +256,20 @@ struct unique_lock {
     explicit unique_lock(Mutex& mtx) : m(&mtx), owns(true) { m->lock(); }
     unique_lock(Mutex& mtx, defer_lock_t) noexcept : m(&mtx), owns(false) {}
     unique_lock(Mutex& mtx, adopt_lock_t) noexcept : m(&mtx), owns(true) {}
+    unique_lock(Mutex& mtx, try_to_lock_t) : m(&mtx), owns(m->try_lock()) {}
     unique_lock(unique_lock&& o) noexcept : m(o.m), owns(o.owns) {
         o.m = nullptr;
         o.owns = false;
+    }
+    unique_lock& operator=(unique_lock&& o) noexcept {
+        if (this != &o) {
+            if (m && owns) m->unlock();
+            m = o.m;
+            owns = o.owns;
+            o.m = nullptr;
+            o.owns = false;
+        }
+        return *this;
     }
     void lock() {
         m->lock();
@@ -1804,3 +1824,442 @@ void test_generic_lambda(std::atomic<int>& a, std::mutex& m) {
     }; // expected-warning {{mutex locked without matching unlock on exit path}}
     glam(a, m);
 }
+
+// ===========================================================================
+// Round 6 regressions:
+// 1. Recursive lambda-valued captures (stack escapes, NotSend, NotSync)
+// 2. Local reference/pointer mutex aliases and RAII lock guards
+// 3. Unevaluated operands in signal-safety scanning
+// ===========================================================================
+
+void test_nested_lambda_capture_positive() {
+    int x = 0;
+    int* local_ptr = &x;
+    auto task = [&x] { ++x; };
+    auto task2 = [task] { task(); };
+    auto copy_task = task;
+    auto ptr_task = [local_ptr] { (void)local_ptr; };
+    auto rw_task = [r = std::ref(x)] { ++r.get(); };
+
+    // Detached thread capturing a stack-capturing lambda by value, copy/move, or init-capture.
+    std::thread([task] { task(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([=] { task(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread(task2).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread(std::move(task2)).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([t = [&x] { ++x; }] { t(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([t = task] { t(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([t = std::move(copy_task)] { t(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([ptr_task] { ptr_task(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([rw_task] { rw_task(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    custom_spawn([task2] { task2(); }); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Functor struct or shared_ptr wrapping a stack-capturing lambda on a detached thread.
+    struct LambdaWrap {
+        decltype(task) fn;
+        void operator()() const { fn(); }
+    };
+    LambdaWrap wrap{task};
+    std::thread(wrap).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([wrap] { wrap(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::shared_ptr<decltype(task)> sp_task(new decltype(task)(task));
+    std::thread([sp_task] { (*sp_task.ptr)(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Nested lambda capturing NotSend or NotSync (even on joined threads).
+    ThreadLocalHandle h{};
+    UnsafeCell cell{};
+    std::shared_ptr<UnsafeCell> sp_cell(new UnsafeCell{});
+    auto ns_task = [h] { (void)h; };
+    auto nsync_ref_task = [&cell] { ++cell.value; };
+    auto nsync_ptr_task = [p = &cell] { ++p->value; };
+    auto nsync_rw_task = [r = std::ref(cell)] { ++r.get().value; };
+    auto nsync_sp_task = [sp_cell] { (void)sp_cell; };
+
+    std::thread tj1([ns_task] { ns_task(); }); // expected-warning {{non-Send type transferred across thread boundary}}
+    tj1.join();
+    std::thread tj2([nsync_ref_task] { nsync_ref_task(); }); // expected-warning {{non-Sync type shared across thread boundary}}
+    tj2.join();
+    std::thread tj3([nsync_ptr_task] { nsync_ptr_task(); }); // expected-warning {{non-Sync type shared across thread boundary}}
+    tj3.join();
+    std::thread tj4([nsync_rw_task] { nsync_rw_task(); }); // expected-warning {{non-Sync type shared across thread boundary}}
+    tj4.join();
+    std::thread tj5([nsync_sp_task] { nsync_sp_task(); }); // expected-warning {{non-Sync type shared across thread boundary}}
+    tj5.join();
+    std::thread tj6([&nsync_ref_task] { nsync_ref_task(); }); // expected-warning {{non-Sync type shared across thread boundary}}
+    tj6.join();
+}
+
+void test_nested_lambda_capture_negative(int& param_ref) {
+    int x = 0;
+    static int static_x = 0;
+    auto local_ref_task = [&x] { ++x; };
+    auto local_ref_task2 = [local_ref_task] { local_ref_task(); };
+    auto val_task = [x] { (void)x; };
+    auto val_task2 = [val_task] { val_task(); };
+    auto static_task = [&sr = static_x] { ++sr; };
+    auto static_ptr_task = [sp = &static_x] { ++(*sp); };
+    auto global_task = [&gr = g_ref_wrapper_target] { ++gr; };
+    auto global_rw_task = [r = std::ref(g_ref_wrapper_target)] { ++r.get(); };
+    auto param_task = [&param_ref] { ++param_ref; };
+
+    // Joined std::thread and std::jthread with nested stack-capturing lambdas are safe.
+    std::thread t1([local_ref_task] { local_ref_task(); });
+    t1.join();
+    std::thread t2(local_ref_task2);
+    t2.join();
+    std::jthread jt([local_ref_task] { local_ref_task(); });
+
+    // Detached threads with value/static/global/param-ref nested lambdas are safe.
+    std::thread([val_task] { val_task(); }).detach();
+    std::thread(val_task2).detach();
+    std::thread([t = [x] { (void)x; }] { t(); }).detach();
+    std::thread([static_task] { static_task(); }).detach();
+    std::thread([static_ptr_task] { static_ptr_task(); }).detach();
+    std::thread([global_task] { global_task(); }).detach();
+    std::thread([global_rw_task] { global_rw_task(); }).detach();
+    std::thread([param_task] { param_task(); }).detach();
+}
+
+struct AliasInner {
+    std::mutex m;
+};
+
+struct AliasOuter {
+    AliasInner inner;
+    std::mutex m;
+    mutable std::mutex mm;
+
+    void member_alias_ok() {
+        auto& alias = m;
+        this->m.lock();
+        alias.unlock();
+    }
+
+    void member_alias_double_lock_bad() {
+        auto& alias = this->m;
+        m.lock();
+        alias.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
+};
+
+std::mutex& get_external_mutex();
+
+void cfg_mutex_alias_ok(std::mutex& m,
+                        std::mutex& m2,
+                        std::recursive_mutex& rm,
+                        std::mutex* mptr,
+                        AliasOuter& outer,
+                        AliasOuter* outer_ptr) {
+    // Balanced lock/unlock through local reference alias (both orders).
+    auto& alias = m;
+    m.lock();
+    alias.unlock();
+    alias.lock();
+    m.unlock();
+
+    // Chained references and const_cast on const reference.
+    auto& r1 = m;
+    auto& r2 = r1;
+    const auto& r3 = r2;
+    m.lock();
+    const_cast<std::mutex&>(r3).unlock();
+
+    // Member, nested member, const struct ref, pointer deref, and unmutated pointer aliases.
+    auto& mem_alias = outer.m;
+    outer.m.lock();
+    mem_alias.unlock();
+
+    auto& inner_alias = outer.inner;
+    inner_alias.m.lock();
+    outer.inner.m.unlock();
+
+    const auto& const_outer = outer;
+    outer.mm.lock();
+    const_outer.mm.unlock();
+
+    auto& ptr_ref = *mptr;
+    mptr->lock();
+    ptr_ref.unlock();
+
+    auto& outer_ptr_mem = outer_ptr->m;
+    (*outer_ptr).m.lock();
+    outer_ptr_mem.unlock();
+
+    std::mutex* p = &m;
+    m.lock();
+    p->unlock();
+
+    std::mutex* const cp = std::addressof(m);
+    (*cp).lock();
+    m.unlock();
+
+    // Mutated local pointer reassigned to a different mutex must not falsely alias m.
+    std::mutex* mp = &m;
+    mp = &m2;
+    m.lock();
+    mp->lock();
+    mp->unlock();
+    m.unlock();
+
+    // Distinct reference parameters remain distinct keys.
+    m.lock();
+    m2.lock();
+    m2.unlock();
+    m.unlock();
+    {
+        std::scoped_lock sl_distinct(m, m2);
+        (void)sl_distinct;
+    }
+
+    // Fallback when reference initializer is not a resolvable variable/member expression.
+    auto& ext1 = get_external_mutex();
+    auto& ext2 = ext1;
+    ext1.lock();
+    ext2.unlock();
+
+    // RAII lock guards and try_lock through local reference aliases.
+    {
+        std::lock_guard<std::mutex> lk(alias);
+        (void)lk;
+    }
+    {
+        m.lock();
+        std::lock_guard<std::mutex> lk(alias, std::adopt_lock);
+        (void)lk;
+    }
+    {
+        m.lock();
+        std::unique_lock<std::mutex> ul(alias, std::adopt_lock);
+        (void)ul;
+    }
+    {
+        std::unique_lock<std::mutex> ul(alias);
+        ul.unlock();
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> ul(alias);
+        (void)ul.release();
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> ul(alias, std::defer_lock);
+        m.lock();
+        m.unlock();
+        (void)ul;
+    }
+    {
+        std::unique_lock<std::mutex> ul(alias, std::defer_lock);
+        if (ul.try_lock()) {
+            do_work();
+        }
+    }
+    {
+        std::unique_lock<std::mutex> ul(alias, std::try_to_lock);
+        (void)ul;
+    }
+    {
+        m.lock();
+        std::scoped_lock sl(std::adopt_lock, alias);
+        (void)sl;
+    }
+    {
+        auto& rm_alias = rm;
+        std::scoped_lock sl_rec(rm, rm_alias);
+        (void)sl_rec;
+    }
+    if (alias.try_lock()) {
+        m.unlock();
+    }
+    bool ok = alias.try_lock();
+    if (ok) {
+        m.unlock();
+    }
+}
+
+void cfg_mutex_alias_double_lock_bad(std::mutex& m) {
+    auto& alias = m;
+    m.lock();
+    alias.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void cfg_mutex_chained_alias_double_lock_bad(std::mutex& m) {
+    auto& r1 = m;
+    auto& r2 = r1;
+    m.lock();
+    r2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    r2.unlock();
+}
+
+void cfg_mutex_member_alias_double_lock_bad(AliasOuter& outer) {
+    auto& alias = outer.m;
+    outer.m.lock();
+    alias.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    outer.m.unlock();
+}
+
+void cfg_mutex_ptr_alias_double_lock_bad(std::mutex& m, std::mutex* mptr) {
+    std::mutex* p = &m;
+    m.lock();
+    (*p).lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+
+    auto& pref = *mptr;
+    (*mptr).lock();
+    pref.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    mptr->unlock();
+}
+
+void cfg_mutex_lock_guard_alias_double_lock_bad(std::mutex& m) {
+    auto& alias = m;
+    m.lock();
+    std::lock_guard<std::mutex> lk(alias); // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)lk;
+}
+
+void cfg_mutex_lock_guard_then_raw_alias_bad(std::mutex& m) {
+    auto& alias = m;
+    std::lock_guard<std::mutex> lk(alias);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)lk;
+}
+
+void cfg_mutex_two_lock_guards_alias_bad(std::mutex& m) {
+    auto& alias = m;
+    std::lock_guard<std::mutex> lk1(m);
+    std::lock_guard<std::mutex> lk2(alias); // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)lk1;
+    (void)lk2;
+}
+
+void cfg_mutex_unique_lock_alias_double_lock_bad(std::mutex& m) {
+    auto& alias = m;
+    std::unique_lock<std::mutex> ul(alias);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)ul;
+}
+
+void cfg_mutex_unique_lock_defer_alias_double_lock_bad(std::mutex& m) {
+    auto& alias = m;
+    std::unique_lock<std::mutex> ul(alias, std::defer_lock);
+    ul.lock();
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+}
+
+void cfg_mutex_unique_lock_release_alias_leak_bad(std::mutex& m) {
+    auto& alias = m;
+    std::unique_lock<std::mutex> ul(alias);
+    (void)ul.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_mutex_scoped_lock_alias_double_lock_bad(std::mutex& m) {
+    auto& alias = m;
+    std::scoped_lock sl(m, alias); // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)sl;
+}
+
+void cfg_mutex_try_lock_alias_double_lock_bad(std::mutex& m) {
+    auto& alias = m;
+    if (alias.try_lock()) {
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        alias.unlock();
+    }
+}
+
+void cfg_mutex_try_lock_alias_leak_bad(std::mutex& m) {
+    auto& alias = m;
+    if (alias.try_lock()) {
+        do_work();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_mutex_external_ref_leak_bad() {
+    auto& ext = get_external_mutex();
+    ext.lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+struct NonPolyType {
+    int x = 0;
+};
+
+struct PolyType {
+    virtual ~PolyType() = default;
+    int x = 0;
+};
+
+NonPolyType g_non_poly;
+PolyType g_poly;
+
+NonPolyType* get_non_poly_ptr_unsafe() {
+    puts("unsafe non-poly");
+    return &g_non_poly;
+}
+
+PolyType* get_poly_ptr_unsafe() {
+    puts("unsafe poly ptr");
+    return &g_poly;
+}
+
+PolyType& get_poly_ref_unsafe() {
+    puts("unsafe poly ref");
+    return g_poly;
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wpotentially-evaluated-expression"
+#pragma clang diagnostic ignored "-Wunevaluated-expression"
+
+void helper_unevaluated_operands_safe() {
+    (void)sizeof(puts("unused"));
+    (void)sizeof(UnsafeCleanup{});
+    (void)alignof(decltype(puts("unused")));
+    (void)noexcept(puts("unused"));
+    (void)noexcept(UnsafeCleanup{});
+    (void)typeid(puts("unused"));
+    (void)typeid(*get_non_poly_ptr_unsafe());
+    (void)typeid(PolyType{});
+    decltype(puts("unused")) v = 0;
+    (void)v;
+}
+
+void helper_poly_typeid_unsafe() {
+    (void)typeid(*get_poly_ptr_unsafe());
+}
+
+SAFECPP_SIGNAL_HANDLER void signal_handler_unevaluated_ok(int) {
+    (void)sizeof(puts("unused"));
+    (void)sizeof(UnsafeCleanup{});
+    (void)sizeof(new int(1));
+    (void)alignof(decltype(puts("unused")));
+    (void)noexcept(puts("unused"));
+    (void)noexcept(UnsafeCleanup{});
+    (void)noexcept(depth1_mid());
+    (void)typeid(puts("unused"));
+    (void)typeid(NonPolyType{});
+    (void)typeid(*get_non_poly_ptr_unsafe());
+    (void)typeid(PolyType{});
+    (void)typeid(PolyType);
+    decltype(puts("unused")) x = 0;
+    using UnusedAlias = decltype(puts("unused"));
+    UnusedAlias ua = 0;
+    decltype(UnsafeCleanup{})* uptr = nullptr;
+    __typeof__(puts("unused")) ty = 0;
+    bool req = requires { puts("unused"); };
+    static_assert(sizeof(puts("unused")) > 0);
+    helper_unevaluated_operands_safe();
+    (void)x; (void)ua; (void)uptr; (void)ty; (void)req;
+}
+
+SAFECPP_SIGNAL_HANDLER void signal_handler_evaluated_typeid_and_decltype_bad(int) {
+    (void)typeid(*get_poly_ptr_unsafe()); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)typeid(get_poly_ref_unsafe()); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)typeid(*(puts("evaluated"), &g_poly)); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    decltype(puts("unused")) z = puts("evaluated"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    decltype(UnsafeCleanup{}) uc; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    helper_poly_typeid_unsafe(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)z; (void)uc;
+}
+
+#pragma clang diagnostic pop

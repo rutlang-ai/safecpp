@@ -1299,6 +1299,106 @@ SAFECPP_SIGNAL_HANDLER void sig_r5_lambda_bad(int) {
         self.assertIn('concurrency=4', out_r5_sig)
         self.assertIn('call to non-async-signal-safe operation inside signal handler', out_r5_sig)
 
+        # 8) Real <thread>/<mutex>/<cstdio>/<typeinfo>: round-6 regressions for
+        #    recursive lambda captures, local mutex reference aliases + RAII guards,
+        #    and unevaluated operands in signal handlers.
+        r6_src = self.root / 'round6_real.cc'
+        r6_src.write_text('''#include "safecpp/concurrency.h"
+#include <cstdio>
+#include <mutex>
+#include <thread>
+#include <typeinfo>
+#include <utility>
+
+struct Poly { virtual ~Poly() = default; };
+struct NonPoly { int x = 0; };
+Poly g_poly;
+NonPoly g_non_poly;
+NonPoly* get_non_poly_unsafe() { std::puts("unused"); return &g_non_poly; }
+Poly* get_poly_unsafe() { std::puts("used"); return &g_poly; }
+
+void test_r6_ok(std::mutex& m, std::mutex& m2) {
+    int x = 0;
+    auto task_val = [x] { (void)x; };
+    std::thread([task_val] { task_val(); }).detach();
+    auto task_ref = [&x] { ++x; };
+    std::thread joined([task_ref] { task_ref(); });
+    joined.join();
+
+    auto& alias = m;
+    auto& alias2 = alias;
+    m.lock();
+    alias2.unlock();
+    if (alias.try_lock()) {
+        m.unlock();
+    }
+    {
+        std::lock_guard<std::mutex> lk(alias);
+        (void)lk;
+    }
+    {
+        std::unique_lock<std::mutex> ul(alias);
+        ul.unlock();
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::scoped_lock sl(m, m2);
+        (void)sl;
+    }
+}
+
+SAFECPP_SIGNAL_HANDLER void sig_r6_uneval_ok(int) {
+    (void)sizeof(std::puts("unused"));
+    (void)noexcept(std::puts("unused"));
+    (void)typeid(*get_non_poly_unsafe());
+    (void)typeid(Poly{});
+    decltype(std::puts("unused")) v = 0;
+    (void)v;
+}
+
+#ifdef TEST_BAD_R6_LAMBDA
+void test_r6_lambda_bad() {
+    int x = 0;
+    auto task = [&x] { ++x; };
+    auto task2 = [task] { task(); };
+    std::thread([task] { task(); }).detach();
+    std::thread(task2).detach();
+    std::thread([t = [&x] { ++x; }] { t(); }).detach();
+}
+#endif
+
+#ifdef TEST_BAD_R6_MUTEX_ALIAS
+void test_r6_mutex_alias_bad(std::mutex& m) {
+    auto& alias = m;
+    m.lock();
+    alias.lock();
+    m.unlock();
+    std::scoped_lock sl(m, alias);
+    (void)sl;
+}
+#endif
+
+#ifdef TEST_BAD_R6_SIG_TYPEID
+SAFECPP_SIGNAL_HANDLER void sig_r6_eval_bad(int) {
+    (void)typeid(*get_poly_unsafe());
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r6_src)
+        out_r6_lam = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                  r6_src, '--', '-DTEST_BAD_R6_LAMBDA')
+        self.assertIn('concurrency=3', out_r6_lam)
+        self.assertIn('stack address or local reference passed across thread boundary', out_r6_lam)
+        out_r6_mtx = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                  r6_src, '--', '-DTEST_BAD_R6_MUTEX_ALIAS')
+        self.assertIn('concurrency=2', out_r6_mtx)
+        self.assertIn('double lock of non-recursive mutex on same path', out_r6_mtx)
+        out_r6_sig = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                  r6_src, '--', '-DTEST_BAD_R6_SIG_TYPEID')
+        self.assertIn('concurrency=1', out_r6_sig)
+        self.assertIn('call to non-async-signal-safe operation inside signal handler', out_r6_sig)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

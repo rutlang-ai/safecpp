@@ -5801,6 +5801,43 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return RecursiveASTVisitor<FrameSizeCollector>::TraverseIfStmt(ifs);
         }
 
+        bool TraverseConditionalOperator(ConditionalOperator* cond) {
+            if (!cond) return true;
+            if (cond->getCond() && !TraverseStmt(cond->getCond())) return false;
+            bool cond_val = false;
+            if (CallCollector::eval_const_bool(cond->getCond(), ctx, cond_val)) {
+                Expr* taken = cond_val ? cond->getTrueExpr() : cond->getFalseExpr();
+                return !taken || TraverseStmt(taken);
+            }
+            if (cond->getTrueExpr() && !TraverseStmt(cond->getTrueExpr())) return false;
+            return !cond->getFalseExpr() || TraverseStmt(cond->getFalseExpr());
+        }
+
+        bool TraverseBinaryConditionalOperator(BinaryConditionalOperator* bcond) {
+            if (!bcond) return true;
+            if (bcond->getCommon() && !TraverseStmt(bcond->getCommon())) return false;
+            bool cond_val = false;
+            if (CallCollector::eval_const_bool(bcond->getCommon(), ctx, cond_val) && cond_val) {
+                return true;
+            }
+            return !bcond->getFalseExpr() || TraverseStmt(bcond->getFalseExpr());
+        }
+
+        bool TraverseBinaryOperator(BinaryOperator* bo) {
+            if (!bo) return true;
+            if (bo->getOpcode() != BO_LAnd && bo->getOpcode() != BO_LOr) {
+                return RecursiveASTVisitor<FrameSizeCollector>::TraverseBinaryOperator(bo);
+            }
+            if (bo->getLHS() && !TraverseStmt(bo->getLHS())) return false;
+            bool lhs_val = false;
+            if (CallCollector::eval_const_bool(bo->getLHS(), ctx, lhs_val) &&
+                ((bo->getOpcode() == BO_LAnd && !lhs_val) ||
+                 (bo->getOpcode() == BO_LOr && lhs_val))) {
+                return true;
+            }
+            return !bo->getRHS() || TraverseStmt(bo->getRHS());
+        }
+
         bool TraverseFunctionDecl(FunctionDecl*) { return true; }
         bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
         bool TraverseLambdaExpr(LambdaExpr* lam) {

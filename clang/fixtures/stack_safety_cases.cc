@@ -2634,6 +2634,25 @@ struct HugeTempFrame {
     char bytes[32768];
 };
 void consume_huge_temp(const HugeTempFrame&);
+bool use_huge_temp(const HugeTempFrame&);
+
+void ok_const_dead_short_circuit_huge_temp() {
+    (void)(false && use_huge_temp(HugeTempFrame{}));
+    (void)(true || use_huge_temp(HugeTempFrame{}));
+}
+
+void ok_const_dead_conditional_huge_temp() {
+    (void)(true ? false : use_huge_temp(HugeTempFrame{}));
+    (void)(false ? use_huge_temp(HugeTempFrame{}) : false);
+}
+
+void bad_runtime_short_circuit_huge_temp(bool use) {
+    (void)(use && use_huge_temp(HugeTempFrame{}));  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
+void bad_runtime_conditional_huge_temp(bool use) {
+    (void)(use ? use_huge_temp(HugeTempFrame{}) : false);  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
 
 void bad_materialized_temp_ref() {
     const HugeTempFrame& h = HugeTempFrame{};  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}

@@ -491,6 +491,7 @@ bool is_local_stack_var(const ValueDecl* decl) {
 }
 
 bool expr_points_to_local_stack(const Expr* e, unsigned depth = 0);
+bool expr_ref_wrapper_targets_local_stack(const Expr* e, unsigned depth = 0);
 
 // Check if an expression refers to an lvalue residing in local stack storage.
 bool expr_is_local_stack_lvalue(const Expr* e, unsigned depth = 0) {
@@ -498,7 +499,23 @@ bool expr_is_local_stack_lvalue(const Expr* e, unsigned depth = 0) {
     e = strip_wrappers(e);
     if (!e) return false;
     if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
-        return is_local_stack_var(dre->getDecl());
+        if (is_local_stack_var(dre->getDecl())) return true;
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+            vd && !isa<ParmVarDecl>(vd) && (vd->isInitCapture() || vd->hasLocalStorage()) &&
+            vd->getType()->isReferenceType() && vd->hasInit()) {
+            return expr_is_local_stack_lvalue(vd->getInit(), depth + 1);
+        }
+        return false;
+    }
+    if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+        const CXXMethodDecl* md = mce->getMethodDecl();
+        if (md && is_std_record_named(md->getParent(), "reference_wrapper")) {
+            if ((md->getIdentifier() && md->getName() == "get") || isa<CXXConversionDecl>(md)) {
+                return expr_ref_wrapper_targets_local_stack(mce->getImplicitObjectArgument(),
+                                                            depth + 1);
+            }
+        }
+        return false;
     }
     if (const auto* me = dyn_cast<MemberExpr>(e)) {
         const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
@@ -521,6 +538,16 @@ bool expr_is_local_stack_lvalue(const Expr* e, unsigned depth = 0) {
             return expr_points_to_local_stack(uo->getSubExpr(), depth + 1);
         }
         return false;
+    }
+    if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+        if (bo->getOpcode() == BO_Comma) {
+            return expr_is_local_stack_lvalue(bo->getRHS(), depth + 1);
+        }
+        return false;
+    }
+    if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+        return expr_is_local_stack_lvalue(co->getTrueExpr(), depth + 1) ||
+               expr_is_local_stack_lvalue(co->getFalseExpr(), depth + 1);
     }
     return false;
 }
@@ -568,14 +595,20 @@ bool expr_points_to_local_stack(const Expr* e, unsigned depth) {
             if (lhs && (lhs->getType()->isPointerType() || lhs->getType()->isArrayType())) {
                 return expr_points_to_local_stack(lhs, depth + 1);
             }
+        } else if (bo->getOpcode() == BO_Comma) {
+            return expr_points_to_local_stack(bo->getRHS(), depth + 1);
         }
         return false;
+    }
+    if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+        return expr_points_to_local_stack(co->getTrueExpr(), depth + 1) ||
+               expr_points_to_local_stack(co->getFalseExpr(), depth + 1);
     }
     if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
         const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
         if (!vd || isa<ParmVarDecl>(vd)) return false;
         // Local pointer variable initialized directly from a local stack pointer.
-        if (vd->hasLocalStorage() && vd->getType()->isPointerType()) {
+        if ((vd->isInitCapture() || vd->hasLocalStorage()) && vd->getType()->isPointerType()) {
             if (const Expr* init = vd->getInit()) {
                 return expr_points_to_local_stack(init, depth + 1);
             }
@@ -595,6 +628,80 @@ bool is_std_ref_or_cref_call(const Expr* e, const Expr*& inner_arg) {
     if (fn->getName() == "ref" || fn->getName() == "cref") {
         inner_arg = call->getArg(0);
         return true;
+    }
+    return false;
+}
+
+// Check if a std::reference_wrapper<T> expression targets a local stack lvalue.
+bool expr_ref_wrapper_targets_local_stack(const Expr* e, unsigned depth) {
+    if (!e || depth > 8) return false;
+    e = strip_wrappers(e);
+    if (!e) return false;
+
+    const Expr* ref_inner = nullptr;
+    if (is_std_ref_or_cref_call(e, ref_inner)) {
+        if (!ref_inner || ref_inner->isTypeDependent()) return false;
+        if (get_std_template_first_type_arg(ref_inner->getType(), "reference_wrapper")) {
+            return expr_ref_wrapper_targets_local_stack(ref_inner, depth + 1);
+        }
+        return expr_is_local_stack_lvalue(ref_inner, depth + 1);
+    }
+    if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
+        return expr_ref_wrapper_targets_local_stack(fce->getSubExpr(), depth + 1);
+    }
+    if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+        const CXXConstructorDecl* cd = ctor->getConstructor();
+        if (!cd || !is_std_record_named(cd->getParent(), "reference_wrapper") ||
+            ctor->getNumArgs() < 1) {
+            return false;
+        }
+        const Expr* arg0 = ctor->getArg(0);
+        if (!arg0 || arg0->isTypeDependent()) return false;
+        if (get_std_template_first_type_arg(arg0->getType(), "reference_wrapper")) {
+            return expr_ref_wrapper_targets_local_stack(arg0, depth + 1);
+        }
+        return expr_is_local_stack_lvalue(arg0, depth + 1);
+    }
+    if (const auto* ile = dyn_cast<InitListExpr>(e)) {
+        if (get_std_template_first_type_arg(ile->getType(), "reference_wrapper") &&
+            ile->getNumInits() == 1) {
+            const Expr* arg0 = ile->getInit(0);
+            if (!arg0 || arg0->isTypeDependent()) return false;
+            if (get_std_template_first_type_arg(arg0->getType(), "reference_wrapper")) {
+                return expr_ref_wrapper_targets_local_stack(arg0, depth + 1);
+            }
+            return expr_is_local_stack_lvalue(arg0, depth + 1);
+        }
+        return false;
+    }
+    if (const auto* call = dyn_cast<CallExpr>(e)) {
+        if (const FunctionDecl* fn = call->getDirectCallee();
+            fn && fn->getIdentifier() && fn->getName() == "move" &&
+            is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
+            return expr_ref_wrapper_targets_local_stack(call->getArg(0), depth + 1);
+        }
+        return false;
+    }
+    if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+        return expr_ref_wrapper_targets_local_stack(co->getTrueExpr(), depth + 1) ||
+               expr_ref_wrapper_targets_local_stack(co->getFalseExpr(), depth + 1);
+    }
+    if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+        if (bo->getOpcode() == BO_Comma) {
+            return expr_ref_wrapper_targets_local_stack(bo->getRHS(), depth + 1);
+        }
+        return false;
+    }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+        if (!vd || isa<ParmVarDecl>(vd)) return false;
+        if ((vd->isInitCapture() || vd->hasLocalStorage()) &&
+            get_std_template_first_type_arg(vd->getType(), "reference_wrapper")) {
+            if (const Expr* init = vd->getInit()) {
+                return expr_ref_wrapper_targets_local_stack(init, depth + 1);
+            }
+        }
+        return false;
     }
     return false;
 }
@@ -1554,6 +1661,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     if (type_is_not_sync(context, *inner)) {
                         report(loc, range, DiagKind::NotSync, kDiagNotSync);
                     }
+                    if (check_stack) {
+                        if (const auto* var = dyn_cast<VarDecl>(vd);
+                            var && !isa<ParmVarDecl>(var) &&
+                            (var->isInitCapture() || var->hasLocalStorage()) &&
+                            expr_ref_wrapper_targets_local_stack(var->getInit())) {
+                            report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+                        }
+                    }
                 } else if (auto inner = get_std_template_first_type_arg(vty, "shared_ptr")) {
                     if (type_is_not_sync(context, *inner)) {
                         report(loc, range, DiagKind::NotSync, kDiagNotSync);
@@ -1568,8 +1683,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (type_is_not_sync(context, vty)) {
                     report(loc, range, DiagKind::NotSync, kDiagNotSync);
                 }
-                if (check_stack && is_local_stack_var(vd)) {
-                    report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+                if (check_stack) {
+                    if (is_local_stack_var(vd)) {
+                        report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+                    } else if (const auto* var = dyn_cast<VarDecl>(vd);
+                               var && !isa<ParmVarDecl>(var) &&
+                               (var->isInitCapture() || var->hasLocalStorage()) &&
+                               var->getType()->isReferenceType() &&
+                               expr_is_local_stack_lvalue(var->getInit())) {
+                        report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+                    }
                 }
             } else if (kind == LCK_This) {
                 // Find the captured `this` pointer field on the lambda closure.
@@ -1613,10 +1736,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         const Expr* ref_inner = nullptr;
         if (is_std_ref_or_cref_call(arg, ref_inner)) {
             if (ref_inner && !ref_inner->isTypeDependent()) {
-                if (type_is_not_sync(context, ref_inner->getType())) {
+                QualType inner_ty = ref_inner->getType();
+                if (auto wrapped = get_std_template_first_type_arg(inner_ty, "reference_wrapper")) {
+                    inner_ty = *wrapped;
+                }
+                if (type_is_not_sync(context, inner_ty)) {
                     report(loc, range, DiagKind::NotSync, kDiagNotSync);
                 }
-                if (check_stack && expr_is_local_stack_lvalue(ref_inner)) {
+                if (check_stack && expr_ref_wrapper_targets_local_stack(arg)) {
                     report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
                 }
             }
@@ -1638,6 +1765,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (auto inner = get_std_template_first_type_arg(ty, "reference_wrapper")) {
             if (type_is_not_sync(context, *inner)) {
                 report(loc, range, DiagKind::NotSync, kDiagNotSync);
+            }
+            if (check_stack && expr_ref_wrapper_targets_local_stack(stripped)) {
+                report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
             }
             return;
         }
@@ -1830,8 +1960,36 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                   root_range(root_range),
                   active(active) {}
 
-            // Do not scan uninvoked nested lambdas or local classes.
-            bool TraverseLambdaExpr(LambdaExpr*) { return true; }
+            // Scan lambda capture initializers (which execute immediately when the
+            // closure is constructed), while skipping the uninvoked lambda body and
+            // local class declarations.
+            bool TraverseLambdaExpr(LambdaExpr* le) {
+                if (!le) return true;
+                auto cap_it = le->capture_begin();
+                auto cap_end = le->capture_end();
+                for (Expr* init : le->capture_inits()) {
+                    const LambdaCapture* cap = (cap_it != cap_end) ? &(*cap_it++) : nullptr;
+                    if (!init) continue;
+                    if (cap && (cap->getCaptureKind() == LCK_ByCopy ||
+                                cap->getCaptureKind() == LCK_StarThis)) {
+                        QualType field_ty;
+                        if (cap->capturesVariable()) {
+                            if (const ValueDecl* vd = cap->getCapturedVar()) {
+                                field_ty = vd->getType().getNonReferenceType();
+                            }
+                        } else if (cap->getCaptureKind() == LCK_StarThis) {
+                            field_ty = init->getType().getNonReferenceType();
+                        }
+                        if (!field_ty.isNull() &&
+                            field_ty.getCanonicalType().getUnqualifiedType() ==
+                                init->getType().getCanonicalType().getUnqualifiedType()) {
+                            mark_elided_temp_init(init);
+                        }
+                    }
+                    if (!TraverseStmt(init)) return false;
+                }
+                return true;
+            }
             bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
 
             // Traverse the semantic form of InitListExpr (plus any array filler) so

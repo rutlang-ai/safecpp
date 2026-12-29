@@ -1221,6 +1221,84 @@ SAFECPP_SIGNAL_HANDLER void sig_ctor_bad(int) {
         self.assertIn('concurrency=2', out_r4_sig)
         self.assertIn('call to non-async-signal-safe operation inside signal handler', out_r4_sig)
 
+        # 7) Real <functional>/<memory>/<thread>/<cstdio>: captured reference wrappers
+        #    for stack escapes and lambda capture initializers inside signal handlers.
+        r5_src = self.root / 'round5_real.cc'
+        r5_src.write_text('''#include "safecpp/concurrency.h"
+#include <cstdio>
+#include <functional>
+#include <memory>
+#include <thread>
+#include <utility>
+
+int g_r5_val = 0;
+
+struct UnsafeCopy {
+    UnsafeCopy() noexcept = default;
+    UnsafeCopy(const UnsafeCopy&) { std::puts("unsafe copy"); }
+};
+
+struct UnsafeDtor {
+    ~UnsafeDtor() { std::puts("unsafe dtor"); }
+};
+
+void test_r5_ref_wrapper_ok() {
+    int local_x = 0;
+    static int static_x = 0;
+    auto rw_static = std::ref(static_x);
+    std::thread([r = std::ref(static_x)] { ++r.get(); }).detach();
+    std::thread([r = std::cref(g_r5_val)] { (void)r.get(); }).detach();
+    std::thread([rw_static] { ++rw_static.get(); }).detach();
+    std::thread([r = std::ref(rw_static)] { ++r.get(); }).detach();
+    std::thread([p = std::addressof(static_x)] { (void)p; }).detach();
+    std::thread joined([r = std::ref(local_x)] { ++r.get(); });
+    joined.join();
+}
+
+SAFECPP_SIGNAL_HANDLER void sig_r5_lambda_ok(int) {
+    UnsafeCopy uc;
+    auto f1 = [] { std::puts("uninvoked"); };
+    auto f2 = [&uc] { (void)uc; };
+    auto f3 = [inner = [] { std::puts("uninvoked inner"); }] {};
+    auto f4 = [] { auto inner = [n = std::puts("uninvoked outer")] {}; (void)inner; };
+    (void)f1; (void)f2; (void)f3; (void)f4;
+}
+
+#ifdef TEST_BAD_R5_REF_WRAPPER
+void test_r5_ref_wrapper_bad() {
+    int x = 0;
+    auto rw = std::ref(x);
+    std::thread([r = std::ref(x)] { ++r.get(); }).detach();
+    std::thread([r = std::cref(x)] { (void)r.get(); }).detach();
+    std::thread([r = std::reference_wrapper<int>(x)] { ++r.get(); }).detach();
+    std::thread([rw] { ++rw.get(); }).detach();
+    std::thread([r = std::ref(rw)] { ++r.get(); }).detach();
+    std::thread([p = std::addressof(x)] { (void)p; }).detach();
+    std::thread([&r = x] { ++r; }).detach();
+}
+#endif
+
+#ifdef TEST_BAD_R5_SIG_LAMBDA
+SAFECPP_SIGNAL_HANDLER void sig_r5_lambda_bad(int) {
+    UnsafeCopy uc;
+    auto f1 = [n = std::puts("unsafe")] {};
+    auto f2 = [uc] {};
+    auto f3 = [inner = [n = std::puts("nested")] {}] {};
+    auto f4 = [n = ((void)UnsafeDtor{}, 1)] {};
+    (void)f1; (void)f2; (void)f3; (void)f4;
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r5_src)
+        out_r5_ref = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                  r5_src, '--', '-DTEST_BAD_R5_REF_WRAPPER')
+        self.assertIn('concurrency=7', out_r5_ref)
+        self.assertIn('stack address or local reference passed across thread boundary', out_r5_ref)
+        out_r5_sig = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                  r5_src, '--', '-DTEST_BAD_R5_SIG_LAMBDA')
+        self.assertIn('concurrency=4', out_r5_sig)
+        self.assertIn('call to non-async-signal-safe operation inside signal handler', out_r5_sig)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

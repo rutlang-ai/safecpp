@@ -30,7 +30,10 @@ struct reference_wrapper {
     T* ptr;
     explicit reference_wrapper(T& t) noexcept : ptr(&t) {}
     T& get() const noexcept { return *ptr; }
+    operator T&() const noexcept { return *ptr; }
 };
+template <typename T>
+reference_wrapper(T&) -> reference_wrapper<T>;
 
 template <typename T>
 reference_wrapper<T> ref(T& t) noexcept {
@@ -38,8 +41,23 @@ reference_wrapper<T> ref(T& t) noexcept {
 }
 
 template <typename T>
+reference_wrapper<T> ref(reference_wrapper<T> t) noexcept {
+    return t;
+}
+
+template <typename T>
 reference_wrapper<const T> cref(const T& t) noexcept {
     return reference_wrapper<const T>(t);
+}
+
+template <typename T>
+reference_wrapper<const T> cref(reference_wrapper<T> t) noexcept {
+    return reference_wrapper<const T>(t.get());
+}
+
+template <typename T>
+T* addressof(T& arg) noexcept {
+    return __builtin_addressof(arg);
 }
 
 template <typename T>
@@ -397,6 +415,7 @@ void take_not_sync_ptr(UnsafeCell*) {}
 void take_not_sync_ref(UnsafeCell&) {}
 void take_not_sync_val(UnsafeCell) {}
 void take_int_ptr(int*) {}
+void take_int_ref(int&) {}
 void take_safe(SafeData) {}
 
 void test_send_sync_positive() {
@@ -454,6 +473,10 @@ void test_send_sync_positive() {
     auto cref_cell = std::cref(cell);
     std::thread t9([cref_cell]() { (void)cref_cell; }); // expected-warning {{non-Sync type shared across thread boundary}}
     t9.join();
+
+    auto rw_cell = std::ref(cell);
+    std::thread t9_rewrap(take_not_sync_ref, std::ref(rw_cell)); // expected-warning {{non-Sync type shared across thread boundary}}
+    t9_rewrap.join();
 
     // Custom SAFECPP_SPAWN_THREAD taking explicit reference to non-Sync
     static UnsafeCell static_cell{};
@@ -534,6 +557,105 @@ void test_stack_boundary_positive() {
     custom_spawn_int_ref(local_arr[0]); // expected-warning {{stack address or local reference passed across thread boundary}}
     custom_spawn_int_ref(local_ptr[0]); // expected-warning {{stack address or local reference passed across thread boundary}}
     custom_spawn_int_ref(local_box_ptr->field); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+int g_ref_wrapper_target = 0;
+
+void test_ref_wrapper_stack_positive(bool cond, int param_val) {
+    int x = 0;
+    static int static_x = 0;
+    int local_arr[4]{};
+    StackBox local_box{};
+    int* local_ptr = &x;
+    auto rw = std::ref(x);
+    auto rw2 = rw;
+
+    // Captured std::ref / std::cref / std::reference_wrapper init-captures on detached thread
+    std::thread([r = std::ref(x)] { ++r.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([r = std::cref(x)] { (void)r.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([r = std::reference_wrapper<int>(x)] { ++r.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([r = std::reference_wrapper(x)] { ++r.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([r = std::reference_wrapper<int>{x}] { ++r.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([r = std::ref(param_val)] { ++r.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Ordinary by-value capture and re-wrapping of existing local reference_wrapper
+    std::thread([rw] { ++rw.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([=] { ++rw.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([r = rw] { ++r.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([r = std::ref(rw)] { ++r.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([r = std::cref(rw)] { (void)r.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([r = std::move(rw)] { ++r.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([rw2] { ++rw2.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto named_rw_lambda = [r = std::ref(x)] { ++r.get(); };
+    std::thread(named_rw_lambda).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Named detached std::thread and direct reference_wrapper args
+    std::thread dt_rw([r = std::ref(x)] { ++r.get(); }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    dt_rw.detach();
+    std::thread(take_int_ref, rw).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread(take_int_ref, std::ref(rw)).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread(take_int_ref, std::reference_wrapper<int>(x)).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Subobjects, dereferences, rw.get(), std::addressof, ref init-captures, conditional expr
+    std::thread([r = std::ref(local_box.field)] { ++r.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([r = std::ref(local_arr[0])] { ++r.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([r = std::ref(*local_ptr)] { ++r.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([r = std::ref(rw.get())] { ++r.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([p = std::addressof(x)] { (void)p; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([p = &rw.get()] { (void)p; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([&r = x] { ++r; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    int& rx = x;
+    std::thread([&rx] { ++rx; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([r = std::ref(rx)] { ++r.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([r = cond ? std::ref(x) : std::ref(static_x)] { ++r.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // SAFECPP_SPAWN_THREAD with captured reference_wrapper
+    custom_spawn([r = std::ref(x)] { ++r.get(); }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    custom_spawn([rw] { ++rw.get(); }); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+void test_ref_wrapper_stack_negative(int& param_ref, std::reference_wrapper<int> param_rw) {
+    int x = 0;
+    static int static_x = 0;
+    int* heap_ptr = new int(1);
+    auto rw_local = std::ref(x);
+    auto rw_static = std::ref(static_x);
+    auto rw_global = std::ref(g_ref_wrapper_target);
+    auto rw_heap = std::ref(*heap_ptr);
+
+    // Static, global, heap, and caller-owned parameter targets are safe on detached threads.
+    std::thread([r = std::ref(static_x)] { ++r.get(); }).detach();
+    std::thread([r = std::cref(g_ref_wrapper_target)] { (void)r.get(); }).detach();
+    std::thread([r = std::reference_wrapper<int>(static_x)] { ++r.get(); }).detach();
+    std::thread([r = std::reference_wrapper(g_ref_wrapper_target)] { ++r.get(); }).detach();
+    std::thread([rw_static] { ++rw_static.get(); }).detach();
+    std::thread([rw_global] { ++rw_global.get(); }).detach();
+    std::thread([rw_heap] { ++rw_heap.get(); }).detach();
+    std::thread([r = rw_static] { ++r.get(); }).detach();
+    std::thread([r = std::ref(rw_static)] { ++r.get(); }).detach();
+    std::thread(take_int_ref, rw_static).detach();
+    std::thread(take_int_ref, std::ref(rw_static)).detach();
+    std::thread([p = &static_x] { (void)p; }).detach();
+    std::thread([p = std::addressof(static_x)] { (void)p; }).detach();
+    std::thread([p = &rw_static.get()] { (void)p; }).detach();
+    std::thread([&r = static_x] { ++r; }).detach();
+    int& r_static = static_x;
+    std::thread([&r_static] { ++r_static; }).detach();
+    std::thread([r = std::ref(r_static)] { ++r.get(); }).detach();
+    std::thread([r = std::ref(*heap_ptr)] { ++r.get(); }).detach();
+    std::thread([r = std::ref(param_ref)] { ++r.get(); }).detach();
+    std::thread([param_rw] { ++param_rw.get(); }).detach();
+    std::thread([r = std::ref(param_rw)] { ++r.get(); }).detach();
+    custom_spawn([r = std::ref(static_x)] { ++r.get(); });
+
+    // Joined std::thread and std::jthread with local reference wrappers are safe.
+    std::thread t_join([r = std::ref(x)] { ++r.get(); });
+    t_join.join();
+    std::thread t_join2([rw_local] { ++rw_local.get(); });
+    t_join2.join();
+    std::thread t_join3(take_int_ref, rw_local);
+    t_join3.join();
+    std::jthread jt_ref([r = std::ref(x)] { ++r.get(); });
 }
 
 void test_send_sync_stack_negative(int* param_ptr) {
@@ -1209,6 +1331,78 @@ SAFECPP_SIGNAL_HANDLER void signal_handler_ctor_init_ok(int) {
     helper_safe_default_arg();
     helper_unsafe_default_arg(1);
     (void)s1; (void)s2; (void)s3; (void)s4; (void)s5; (void)s6; (void)s7; (void)s8;
+}
+
+struct UnsafeCopyCtor {
+    UnsafeCopyCtor() noexcept = default;
+    UnsafeCopyCtor(const UnsafeCopyCtor&) { puts("unsafe copy"); }
+    void capture_star_this_bad() {
+        auto task = [*this] {};
+        (void)task;
+    }
+    void capture_this_ok() {
+        auto task = [this] { (void)this; };
+        (void)task;
+    }
+};
+
+struct UnsafeMoveCtor {
+    UnsafeMoveCtor() noexcept = default;
+    UnsafeMoveCtor(UnsafeMoveCtor&&) { puts("unsafe move"); }
+};
+
+struct SafeCopyCtor {
+    SafeCopyCtor() noexcept = default;
+    SafeCopyCtor(const SafeCopyCtor&) noexcept { g_sig_flag = 1; }
+};
+
+void helper_lambda_capture_init_unsafe() {
+    auto task = [n = puts("unsafe")] {};
+    (void)task;
+}
+
+void helper_lambda_capture_init_safe() {
+    auto task = [n = 1] { puts("never called"); (void)n; };
+    (void)task;
+}
+
+SAFECPP_SIGNAL_HANDLER void signal_handler_lambda_capture_init_bad(int) {
+    UnsafeCopyCtor uc;
+    UnsafeMoveCtor um;
+    auto l1 = [n = puts("unsafe")] {}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    auto l2 = [n = (depth1_mid(), 1)] {}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    auto l3 = [uc] {}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    auto l4 = [=] { (void)uc; }; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    auto l5 = [m = std::move(um)] {}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    uc.capture_star_this_bad(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    auto l6 = [c = CtorMemberInitUnsafe{}] {}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    auto l7 = [n = ((void)UnsafeCleanup{}, 1)] {}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    auto l8 = [c = UnsafeCleanup{}] {}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)[c = UnsafeCleanup{}] {}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    auto l9 = [inner = [n = puts("unsafe")] {}] {}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    auto l10 = [n = [] { return puts("unsafe"); }()] {}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    auto l11 = [n = ((void)[c = UnsafeCleanup{}] {}, 1)] {}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    helper_lambda_capture_init_unsafe(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    auto l12 = [] { auto inner = [n = puts("unsafe")] {}; (void)inner; };
+    l12(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)l1; (void)l2; (void)l3; (void)l4; (void)l5; (void)l6;
+    (void)l7; (void)l8; (void)l9; (void)l10; (void)l11;
+}
+
+SAFECPP_SIGNAL_HANDLER void signal_handler_lambda_capture_init_ok(int) {
+    UnsafeCopyCtor uc;
+    UnsafeMoveCtor um;
+    SafeCopyCtor sc;
+    auto ok1 = [] { puts("never called"); };
+    auto ok2 = [n = 42] { puts("never called"); (void)n; };
+    auto ok3 = [&uc, &um] { (void)uc; (void)um; };
+    uc.capture_this_ok();
+    auto ok4 = [sc] {};
+    auto ok5 = [c = SafeCleanup{}] {};
+    auto ok6 = [inner = [] { puts("uninvoked inner"); }] {};
+    auto ok7 = [] { auto inner = [n = puts("uninvoked outer")] {}; (void)inner; };
+    helper_lambda_capture_init_safe();
+    (void)ok1; (void)ok2; (void)ok3; (void)ok4; (void)ok5; (void)ok6; (void)ok7;
 }
 
 // ===========================================================================

@@ -4485,6 +4485,15 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                     inner, fd->getType().getCanonicalType());
                             }
                             if (expr_may_have_call(inner)) saw_call = true;
+                            const RecordDecl* default_field_rd =
+                                fd->getType().getCanonicalType()->getAsRecordDecl();
+                            if (has_aggregate_prefix && default_field_rd &&
+                                record_contains_union(default_field_rd)) {
+                                PathKey field_prefix = aggregate_prefix;
+                                field_prefix.fields.push_back(fd->getCanonicalDecl());
+                                self.seed_union_from_init(state, field_prefix, fd->getType(), fi,
+                                                          false, false, 0);
+                            }
                             extract_this(state.unions, agg_unions);
                             extract_this(state.proven_derived, agg_derived);
                             extract_this(state.proven_tags, agg_tags);

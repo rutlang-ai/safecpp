@@ -7622,6 +7622,17 @@ int local_populated_base_prefix_ok() {
 struct NamespacePrefixFloatH { NamespacePrefixU u; float n; };
 const NamespacePrefixFloatH namespace_prefix_bad{{.a = 42}, namespace_prefix_bad.u.b};  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
 
+struct NamespaceDefaultPrefixH { NamespacePrefixU u{.a = 42}; int n; };
+constexpr NamespaceDefaultPrefixH namespace_default_prefix_ok{.n = namespace_default_prefix_ok.u.a};
+static_assert(namespace_default_prefix_ok.n == 42);
+struct NamespaceDefaultSiblingPrefixH { NamespacePrefixU u{.a = 42}; NamespacePrefixU v = u; int n; };
+constexpr NamespaceDefaultSiblingPrefixH namespace_default_sibling_prefix_ok{
+    .n = namespace_default_sibling_prefix_ok.v.a};
+static_assert(namespace_default_sibling_prefix_ok.n == 42);
+struct NamespaceDefaultPrefixFloatH { NamespacePrefixU u{.a = 42}; float n; };
+const NamespaceDefaultPrefixFloatH namespace_default_prefix_bad{
+    .n = namespace_default_prefix_bad.u.b};  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+
 struct NestedBox { V inner; };
 int conditional_destroy_record_with_union(bool cond) {
     NestedBox left{.inner = {.a = {1}}};

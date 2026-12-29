@@ -555,6 +555,136 @@ void ok_param_borrowed_close_and_release(int fd, GpuHandle* h) {
     release_gpu(h);
 }
 
+void ok_chained_assign_close_outer() {
+    int a;
+    int b = (a = open("a", 0));
+    if (b < 0) return;
+    close(b);
+}
+
+void ok_chained_assign_close_inner() {
+    int a;
+    int b = (a = open("a", 0));
+    if (b < 0) return;
+    close(a);
+}
+
+void ok_chained_assign_from_var() {
+    int c = open("a", 0);
+    if (c < 0) return;
+    int a = -1;
+    int b = (a = c);
+    close(b);
+}
+
+void ok_chained_assign_via_ref() {
+    int a = -1;
+    int& ref = a;
+    int b = (ref = open("a", 0));
+    if (b < 0) return;
+    close(b);
+}
+
+void ok_chained_assign_escaping_global() {
+    int b = (g_fd = open("a", 0));
+    (void)b;
+}
+
+void ok_local_ref_close() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int& ref = fd;
+    close(ref);
+}
+
+void ok_local_const_ref_close() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    const int& cref = fd;
+    close(cref);
+}
+
+void ok_local_chained_ref_close() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int& ref = fd;
+    int& ref2 = ref;
+    close(ref2);
+}
+
+void ok_local_ref_guard_and_close() {
+    int fd = open("a", 0);
+    int& ref = fd;
+    if (ref < 0) return;
+    close(ref);
+}
+
+int ok_local_ref_return() {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    int& ref = fd;
+    return ref;
+}
+
+void ok_local_ref_cond_non_aliasing(bool cond) {
+    int a = open("a", 0);
+    if (a < 0) return;
+    int b = open("b", 0);
+    if (b < 0) {
+        close(a);
+        return;
+    }
+    int& r = cond ? a : b;
+    (void)r;
+    close(a);
+    close(b);
+}
+
+void ok_local_ref_cond_same_var(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int& r = cond ? fd : fd;
+    close(r);
+}
+
+void ok_local_ref_to_global() {
+    int& r = g_fd;
+    r = open("a", 0);
+}
+
+void ok_local_ref_to_out_param(int& p) {
+    int& r = p;
+    r = open("a", 0);
+}
+
+void out_ref_param_still_escapes(int& p) {
+    p = open("a", 0);
+}
+
+void ok_local_ptr_ref_guard_and_close() {
+    FILE* f = fopen("a", "r");
+    FILE*& ref = f;
+    if (!ref) return;
+    fclose(ref);
+}
+
+void ok_rvalue_ref_to_temp_copy() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int&& r = int(fd);
+    r = -1;
+    close(fd);
+}
+
+void ok_local_ref_cond_assign_open(bool cond) {
+    int a = -1;
+    int b = -1;
+    int& r = cond ? a : b;
+    r = open("a", 0);
+    if (r < 0) return;
+    close(r);
+}
+
 // ============================================================================
 // 2. Clean (no warning) Escape cases
 // ============================================================================
@@ -936,6 +1066,21 @@ void bad_param_transferred_local_leak(int fd) {
     fd = local;
 }  // expected-warning {{resource handle leaked without release}}
 
+void bad_chained_assign_leak() {
+    int a;
+    int b = (a = open("a", 0));
+    if (b < 0) return;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_local_ref_inner_scope_does_not_close_outer() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    {
+        int& ref = fd;
+        (void)ref;
+    }
+}  // expected-warning {{resource handle leaked without release}}
+
 // ============================================================================
 // 5. Overwrite leak ("overwriting open resource handle leaks previous resource")
 // ============================================================================
@@ -973,6 +1118,21 @@ void bad_overwrite_in_loop() {
         fd = open("a", 0);  // expected-warning {{overwriting open resource handle leaks previous resource}}
     }
     if (fd >= 0) close(fd);
+}
+
+void bad_overwrite_via_local_ref() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int& ref = fd;
+    ref = open("b", 0);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    if (ref >= 0) close(ref);
+}
+
+void bad_overwrite_sentinel_via_local_ref() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int& ref = fd;
+    ref = -1;  // expected-warning {{overwriting open resource handle leaks previous resource}}
 }
 
 // ============================================================================
@@ -1109,6 +1269,40 @@ void bad_double_close_cond_assign_alias(bool choose) {
     int b = choose ? a : alias_of_a;
     close(b);
     close(a);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_chained_assign() {
+    int a;
+    int b = (a = open("a", 0));
+    if (b < 0) return;
+    close(b);
+    close(a);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_chained_assign_from_var() {
+    int c = open("a", 0);
+    if (c < 0) return;
+    int a = -1;
+    int b = (a = c);
+    close(b);
+    close(c);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_local_ref() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int& ref = fd;
+    close(ref);
+    close(fd);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_chained_local_ref() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int& ref = fd;
+    int& ref2 = ref;
+    close(ref2);
+    close(ref);  // expected-warning {{double release/close of resource handle}}
 }
 
 // ============================================================================
@@ -1260,6 +1454,42 @@ void bad_uac_dup2_ret_after_close_dst() {
     close(dst);
     char buf[4];
     (void)read(r, buf, sizeof(buf));  // expected-warning {{use of resource handle after close/release}}
+}
+
+void bad_uac_close_ref_read_fd() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int& ref = fd;
+    close(ref);
+    char buf[4];
+    (void)read(fd, buf, sizeof(buf));  // expected-warning {{use of resource handle after close/release}}
+}
+
+void bad_uac_close_fd_read_ref() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int& ref = fd;
+    close(fd);
+    char buf[4];
+    (void)read(ref, buf, sizeof(buf));  // expected-warning {{use of resource handle after close/release}}
+}
+
+void bad_uac_chained_assign() {
+    int a;
+    int b = (a = open("a", 0));
+    if (b < 0) return;
+    close(b);
+    char buf[4];
+    (void)read(a, buf, sizeof(buf));  // expected-warning {{use of resource handle after close/release}}
+}
+
+void bad_uac_ref_bound_after_close_single_warning() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    close(fd);
+    int& ref = fd;
+    char buf[4];
+    (void)read(ref, buf, sizeof(buf));  // expected-warning {{use of resource handle after close/release}}
 }
 
 void instantiate_templates() {

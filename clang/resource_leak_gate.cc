@@ -559,10 +559,8 @@ bool is_raii_class(const CXXRecordDecl* record) {
     return !record->hasTrivialDestructor();
 }
 
-bool is_local_tracked_var(const VarDecl* var, const FunctionDecl* current_fn) {
-    if (!var) return false;
-    if (!var->hasLocalStorage()) return false;
-    if (var->getType()->isReferenceType()) return false;
+bool is_in_current_fn(const VarDecl* var, const FunctionDecl* current_fn) {
+    if (!var || !var->hasLocalStorage()) return false;
     // Must belong to current_fn (not captured from an enclosing function).
     const DeclContext* dc = var->getDeclContext();
     while (dc && dc != current_fn) {
@@ -572,12 +570,82 @@ bool is_local_tracked_var(const VarDecl* var, const FunctionDecl* current_fn) {
     return dc == current_fn;
 }
 
+bool is_local_tracked_var(const VarDecl* var, const FunctionDecl* current_fn) {
+    if (!var || var->getType()->isReferenceType()) return false;
+    return is_in_current_fn(var, current_fn);
+}
+
+bool is_local_ref_var(const VarDecl* var, const FunctionDecl* current_fn) {
+    if (!var || isa<ParmVarDecl>(var) || !var->getType()->isReferenceType()) return false;
+    return is_in_current_fn(var, current_fn);
+}
+
+const VarDecl* resolve_local_ref_expr(const Expr* expr,
+                                      const FunctionDecl* fn,
+                                      llvm::SmallPtrSetImpl<const VarDecl*>& visited) {
+    while (expr) {
+        expr = expr->IgnoreParens();
+        if (const auto* clean = dyn_cast<ExprWithCleanups>(expr)) {
+            expr = clean->getSubExpr();
+            continue;
+        }
+        if (const auto* cast_expr = dyn_cast<CastExpr>(expr);
+            cast_expr && cast_expr->isGLValue() && cast_expr->getCastKind() == CK_NoOp) {
+            expr = cast_expr->getSubExpr();
+            continue;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(expr); call && is_std_move_or_forward(call)) {
+            expr = call->getArg(0);
+            continue;
+        }
+        break;
+    }
+    if (!expr) return nullptr;
+
+    if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+        const auto* vd = dyn_cast<VarDecl>(ref->getDecl());
+        if (!vd) return nullptr;
+        if (is_local_tracked_var(vd, fn)) return vd;
+        if (is_local_ref_var(vd, fn) && vd->hasInit() && visited.insert(vd).second) {
+            return resolve_local_ref_expr(vd->getInit(), fn, visited);
+        }
+        return nullptr;
+    }
+    if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
+        if (bin->getOpcode() == BO_Assign) {
+            return resolve_local_ref_expr(bin->getLHS(), fn, visited);
+        }
+        if (bin->getOpcode() == BO_Comma) {
+            return resolve_local_ref_expr(bin->getRHS(), fn, visited);
+        }
+        return nullptr;
+    }
+    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
+        op && op->getOperator() == OO_Equal && op->isGLValue() && op->getNumArgs() >= 1) {
+        return resolve_local_ref_expr(op->getArg(0), fn, visited);
+    }
+    if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+        llvm::SmallPtrSet<const VarDecl*, 4> visited_true(visited.begin(), visited.end());
+        llvm::SmallPtrSet<const VarDecl*, 4> visited_false(visited.begin(), visited.end());
+        const VarDecl* t = resolve_local_ref_expr(cond->getTrueExpr(), fn, visited_true);
+        if (!t) return nullptr;
+        const VarDecl* f = resolve_local_ref_expr(cond->getFalseExpr(), fn, visited_false);
+        return (t == f) ? t : nullptr;
+    }
+    return nullptr;
+}
+
 const VarDecl* extract_local_var(const Expr* expr, const FunctionDecl* fn) {
     expr = strip_wrappers(expr);
     if (!expr) return nullptr;
     if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
         if (const auto* vd = dyn_cast<VarDecl>(ref->getDecl())) {
             if (is_local_tracked_var(vd, fn)) return vd;
+            if (is_local_ref_var(vd, fn) && vd->hasInit()) {
+                llvm::SmallPtrSet<const VarDecl*, 4> visited;
+                visited.insert(vd);
+                return resolve_local_ref_expr(vd->getInit(), fn, visited);
+            }
         }
     }
     return nullptr;
@@ -596,8 +664,8 @@ bool is_escaping_lhs(const Expr* lhs, const FunctionDecl* fn) {
         if (ok == OO_Subscript || ok == OO_Star || ok == OO_Arrow) return true;
     }
     if (const auto* ref = dyn_cast<DeclRefExpr>(lhs)) {
-        if (const auto* vd = dyn_cast<VarDecl>(ref->getDecl())) {
-            if (!is_local_tracked_var(vd, fn)) return true;
+        if (isa<VarDecl>(ref->getDecl())) {
+            if (!extract_local_var(ref, fn)) return true;
         }
     }
     return false;
@@ -859,8 +927,7 @@ class EscapedCondBranchCollector : public RecursiveASTVisitor<EscapedCondBranchC
         }
         if (in_cond) {
             if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
-                if (const auto* vd = dyn_cast<VarDecl>(ref->getDecl());
-                    vd && is_local_tracked_var(vd, fn)) {
+                if (extract_local_var(ref, fn)) {
                     escaped_exprs.insert(ref);
                 }
             }
@@ -1405,8 +1472,37 @@ private:
                 return compute_rhs(bin->getRHS(), fn, state);
             }
             if (bin->getOpcode() == BO_Assign) {
-                return compute_rhs(bin->getRHS(), fn, state);
+                if (const VarDecl* lhs_var = extract_local_var(bin->getLHS(), fn)) {
+                    if (state.vars.count(lhs_var)) {
+                        return RhsInfo{state.get_var(lhs_var), lhs_var, nullptr, true};
+                    }
+                    return {};
+                }
+                RhsInfo rhs_info = compute_rhs(bin->getRHS(), fn, state);
+                if (is_escaping_lhs(bin->getLHS(), fn) && rhs_info.value.may_be_open()) {
+                    rhs_info.value.bits = static_cast<uint8_t>(
+                        (rhs_info.value.bits & ~ResourceValue::BitOpen) |
+                        ResourceValue::BitEscaped);
+                }
+                return rhs_info;
             }
+        }
+
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(rhs);
+            op && op->getOperator() == OO_Equal && op->getNumArgs() >= 2) {
+            if (const VarDecl* lhs_var = extract_local_var(op->getArg(0), fn)) {
+                if (state.vars.count(lhs_var)) {
+                    return RhsInfo{state.get_var(lhs_var), lhs_var, nullptr, true};
+                }
+                return {};
+            }
+            RhsInfo rhs_info = compute_rhs(op->getArg(1), fn, state);
+            if (is_escaping_lhs(op->getArg(0), fn) && rhs_info.value.may_be_open()) {
+                rhs_info.value.bits = static_cast<uint8_t>(
+                    (rhs_info.value.bits & ~ResourceValue::BitOpen) |
+                    ResourceValue::BitEscaped);
+            }
+            return rhs_info;
         }
 
         return {};
@@ -1536,7 +1632,17 @@ private:
         if (const auto* ds = dyn_cast<DeclStmt>(s)) {
             for (const Decl* d : ds->decls()) {
                 const auto* vd = dyn_cast<VarDecl>(d);
-                if (!vd || !is_local_tracked_var(vd, fn)) continue;
+                if (!vd) continue;
+                if (!is_local_tracked_var(vd, fn)) {
+                    if (is_local_ref_var(vd, fn)) {
+                        if (const Expr* init = vd->getInit();
+                            init && !extract_local_var(init, fn)) {
+                            eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated,
+                                      consumed_calls, false);
+                        }
+                    }
+                    continue;
+                }
                 const Expr* init = vd->getInit();
                 if (init) {
                     if (!extract_local_var(init, fn)) {
@@ -1939,8 +2045,7 @@ private:
         // Bare DeclRefExpr (rvalue read of a closed variable outside comparisons/null checks,
         // or selected branch handle inside an escaping ConditionalOperator).
         if (const auto* ref = dyn_cast<DeclRefExpr>(s)) {
-            if (const auto* vd = dyn_cast<VarDecl>(ref->getDecl());
-                vd && is_local_tracked_var(vd, fn)) {
+            if (const VarDecl* vd = extract_local_var(ref, fn)) {
                 if (current_escaped_cond_exprs && current_escaped_cond_exprs->count(ref)) {
                     escape_var(vd, ref->getBeginLoc(), state, diagnose);
                 } else if (!in_comparison) {

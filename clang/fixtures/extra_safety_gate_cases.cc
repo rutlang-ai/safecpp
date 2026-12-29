@@ -8220,6 +8220,58 @@ struct BitfieldTight {
     uint32_t b : 16;
 };
 
+union PaddedUnionSingle {
+    PaddedInternal p;
+};
+
+struct PacketWithPaddedUnion {
+    PaddedUnionSingle u;
+};
+
+union PaddedUnionWithRaw {
+    PaddedInternal p;
+    uint64_t raw;
+};
+
+union PaddedUnionArray {
+    PaddedInternal arr[2];
+};
+
+union NestedPaddedUnion {
+    PaddedUnionSingle inner;
+};
+
+union DiffSizeUnion {
+    uint64_t wide;
+    uint32_t narrow;
+};
+
+struct AnonPaddedUnionStruct {
+    union {
+        PaddedInternal p;
+    };
+};
+
+union CleanScalarUnion {
+    int a;
+    float b;
+};
+
+union CleanStructAndRawUnion {
+    UnpaddedPair pair;
+    uint64_t raw;
+};
+
+union CleanArrayUnion {
+    UnpaddedPair arr[2];
+    uint64_t raw[2];
+};
+
+struct CleanUnionPacket {
+    CleanScalarUnion u;
+    int tag;
+};
+
 void padding_leak_positive(int fd, std::FILE* fp) {
     PaddedInternal s{1, 2};
     PaddedInternal s2{1, 2};
@@ -8228,6 +8280,26 @@ void padding_leak_positive(int fd, std::FILE* fp) {
     NestedPadded n{{'z', 3}, 4};
     BitfieldPadded bf{1, 2};
     UnpaddedPair ui{1, 2};
+    PaddedUnionSingle pu{};
+    pu.p.c = 1;
+    pu.p.x = 2;
+    PacketWithPaddedUnion pkt{};
+    pkt.u.p.c = 1;
+    pkt.u.p.x = 2;
+    PaddedUnionWithRaw pur{};
+    pur.p.c = 1;
+    pur.p.x = 2;
+    PaddedUnionArray pua{};
+    pua.arr[0].c = 1;
+    pua.arr[0].x = 2;
+    NestedPaddedUnion npu{};
+    npu.inner.p.c = 1;
+    npu.inner.p.x = 2;
+    DiffSizeUnion dsu{};
+    dsu.narrow = 7;
+    AnonPaddedUnionStruct apu{};
+    apu.p.c = 1;
+    apu.p.x = 2;
     char buf[64]{};
 
     // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
@@ -8254,6 +8326,20 @@ void padding_leak_positive(int fd, std::FILE* fp) {
     std::memcpy(buf, reinterpret_cast<const std::byte*>(&bf), sizeof(bf));
     // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
     (void)std::memcmp(&ui, &t, sizeof(ui));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &pu, sizeof(pu));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &pkt, sizeof(pkt));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &pur, sizeof(pur));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &pua, sizeof(pua));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &npu, sizeof(npu));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &dsu, sizeof(dsu));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &apu, sizeof(apu));
 }
 
 void padding_leak_negative(int fd, std::FILE* fp) {
@@ -8263,6 +8349,16 @@ void padding_leak_negative(int fd, std::FILE* fp) {
     PackedStruct pk{'x', 9.0};
     BitfieldTight bft{1, 2};
     PaddedInternal dst{};
+    PacketWithPaddedUnion pkt_dst{};
+    CleanScalarUnion csu{};
+    csu.a = 1;
+    CleanStructAndRawUnion csru{};
+    csru.pair = {1, 2};
+    CleanArrayUnion cau{};
+    cau.arr[0] = {1, 2};
+    CleanUnionPacket cup{};
+    cup.u.a = 1;
+    cup.tag = 2;
     char raw_buf[64]{};
 
     std::memcpy(raw_buf, &ui, sizeof(ui));
@@ -8273,11 +8369,17 @@ void padding_leak_negative(int fd, std::FILE* fp) {
     (void)write(fd, &pk, sizeof(pk));
     (void)send(fd, reinterpret_cast<const unsigned char*>(&bft), sizeof(bft), 0);
     (void)std::fwrite(&ud2, sizeof(ud2), 1, fp);
+    std::memcpy(raw_buf, &csu, sizeof(csu));
+    std::memcpy(raw_buf, &csru, sizeof(csru));
+    std::memcpy(raw_buf, &cau, sizeof(cau));
+    std::memcpy(raw_buf, &cup, sizeof(cup));
 
-    // Deserializing INTO a padded struct is not a leak.
+    // Deserializing INTO a padded struct/union packet is not a leak.
     std::memcpy(&dst, raw_buf, sizeof(dst));
+    std::memcpy(&pkt_dst, raw_buf, sizeof(pkt_dst));
     // Copying a single non-padded scalar field is not a leak.
     std::memcpy(raw_buf, &dst.x, sizeof(dst.x));
+    std::memcpy(raw_buf, &pkt_dst.u.p.x, sizeof(pkt_dst.u.p.x));
 }
 
 // ============================================================================

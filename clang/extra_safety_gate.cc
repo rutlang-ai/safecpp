@@ -2691,12 +2691,86 @@ bool is_raw_byte_or_void_ptr(QualType qt) {
     return false;
 }
 
+bool intervals_cover_full_range(
+    llvm::SmallVectorImpl<std::pair<uint64_t, uint64_t>>& intervals,
+    uint64_t total_bits) {
+    std::sort(intervals.begin(), intervals.end());
+    uint64_t covered = 0;
+    for (auto [start, end] : intervals) {
+        if (start > covered) return false;
+        if (end > covered) covered = end;
+    }
+    return covered >= total_bits;
+}
+
 bool collect_value_bits(ASTContext& context,
                         const RecordDecl* rd,
                         uint64_t base_bit_offset,
                         llvm::SmallVectorImpl<std::pair<uint64_t, uint64_t>>& intervals,
-                        unsigned depth = 0) {
-    if (depth > 16) return false;
+                        unsigned depth = 0);
+
+bool collect_field_value_bits(ASTContext& context,
+                              const FieldDecl* f,
+                              uint64_t foff,
+                              llvm::SmallVectorImpl<std::pair<uint64_t, uint64_t>>& intervals,
+                              unsigned depth) {
+    if (f->isBitField()) {
+        const uint64_t bw = f->getBitWidthValue();
+        if (bw > 0) {
+            intervals.push_back({foff, foff + bw});
+        }
+        return false;
+    }
+
+    const QualType ft = f->getType().getCanonicalType();
+    if (ft->isIncompleteType() || ft->isDependentType()) return false;
+
+    uint64_t count = 1;
+    QualType elem = ft;
+    while (const auto* arr = context.getAsConstantArrayType(elem)) {
+        count *= arr->getZExtSize();
+        elem = arr->getElementType().getCanonicalType();
+    }
+    if (count == 0 || elem->isIncompleteType() || elem->isDependentType()) return false;
+
+    if (const RecordDecl* sub_rd = elem->getAsRecordDecl()) {
+        sub_rd = sub_rd->getDefinition();
+        if (!sub_rd || !sub_rd->isCompleteDefinition() || sub_rd->isInvalidDecl() ||
+            sub_rd->isDependentContext()) {
+            const uint64_t fbits = context.getTypeSize(ft);
+            intervals.push_back({foff, foff + fbits});
+            return false;
+        }
+        if (const auto* sub_cxx = dyn_cast<CXXRecordDecl>(sub_rd);
+            sub_cxx && sub_cxx->isEmpty()) {
+            return false;
+        }
+        if (count == 1) {
+            return collect_value_bits(context, sub_rd, foff, intervals, depth + 1);
+        }
+        const uint64_t elem_bits = context.getTypeSize(elem);
+        llvm::SmallVector<std::pair<uint64_t, uint64_t>, 16> elem_intervals;
+        if (collect_value_bits(context, sub_rd, 0, elem_intervals, depth + 1)) {
+            return true;
+        }
+        if (!intervals_cover_full_range(elem_intervals, elem_bits)) {
+            return true;
+        }
+        const uint64_t fbits = context.getTypeSize(ft);
+        intervals.push_back({foff, foff + fbits});
+        return false;
+    }
+
+    const uint64_t fbits = context.getTypeSize(ft);
+    intervals.push_back({foff, foff + fbits});
+    return false;
+}
+
+bool collect_value_bits(ASTContext& context,
+                        const RecordDecl* rd,
+                        uint64_t base_bit_offset,
+                        llvm::SmallVectorImpl<std::pair<uint64_t, uint64_t>>& intervals,
+                        unsigned depth) {
     rd = rd->getDefinition();
     if (!rd || !rd->isCompleteDefinition() || rd->isInvalidDecl() || rd->isDependentContext()) {
         return false;
@@ -2704,20 +2778,37 @@ bool collect_value_bits(ASTContext& context,
 
     const ASTRecordLayout& layout = context.getASTRecordLayout(rd);
     const uint64_t total_bits = static_cast<uint64_t>(context.toBits(layout.getSize()));
+    if (depth > 16) {
+        if (total_bits > 0) {
+            intervals.push_back({base_bit_offset, base_bit_offset + total_bits});
+        }
+        return false;
+    }
 
     if (rd->isUnion()) {
-        uint64_t max_member_bits = 0;
+        if (rd->field_empty()) return false;
+        bool has_member = false;
         for (const FieldDecl* f : rd->fields()) {
             if (f->isUnnamedBitField()) continue;
-            const QualType ft = f->getType().getCanonicalType();
-            if (ft->isIncompleteType()) continue;
-            const uint64_t fbits = f->isBitField() ? f->getBitWidthValue() : context.getTypeSize(ft);
-            max_member_bits = std::max(max_member_bits, fbits);
+            if (!f->isBitField()) {
+                const QualType ft = f->getType().getCanonicalType();
+                if (ft->isIncompleteType() || ft->isDependentType()) continue;
+            }
+            has_member = true;
+            llvm::SmallVector<std::pair<uint64_t, uint64_t>, 16> member_intervals;
+            const uint64_t foff = layout.getFieldOffset(f->getFieldIndex());
+            if (collect_field_value_bits(context, f, foff, member_intervals, depth)) {
+                return true;
+            }
+            if (!intervals_cover_full_range(member_intervals, total_bits)) {
+                return true;
+            }
         }
-        if (max_member_bits > 0) {
-            intervals.push_back({base_bit_offset, base_bit_offset + max_member_bits});
+        if (!has_member) return total_bits > 0;
+        if (total_bits > 0) {
+            intervals.push_back({base_bit_offset, base_bit_offset + total_bits});
         }
-        return max_member_bits < total_bits;
+        return false;
     }
 
     if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
@@ -2744,61 +2835,8 @@ bool collect_value_bits(ASTContext& context,
     for (const FieldDecl* f : rd->fields()) {
         if (f->isUnnamedBitField()) continue;
         const uint64_t foff = base_bit_offset + layout.getFieldOffset(f->getFieldIndex());
-        if (f->isBitField()) {
-            const uint64_t bw = f->getBitWidthValue();
-            if (bw > 0) {
-                intervals.push_back({foff, foff + bw});
-            }
-            continue;
-        }
-
-        const QualType ft = f->getType().getCanonicalType();
-        if (ft->isIncompleteType()) continue;
-
-        uint64_t count = 1;
-        QualType elem = ft;
-        while (const auto* arr = context.getAsConstantArrayType(elem)) {
-            count *= arr->getZExtSize();
-            elem = arr->getElementType().getCanonicalType();
-        }
-        if (count == 0 || elem->isIncompleteType()) continue;
-
-        if (const RecordDecl* sub_rd = elem->getAsRecordDecl()) {
-            sub_rd = sub_rd->getDefinition();
-            if (!sub_rd || !sub_rd->isCompleteDefinition() || sub_rd->isInvalidDecl()) {
-                const uint64_t fbits = context.getTypeSize(ft);
-                intervals.push_back({foff, foff + fbits});
-                continue;
-            }
-            if (const auto* sub_cxx = dyn_cast<CXXRecordDecl>(sub_rd);
-                sub_cxx && sub_cxx->isEmpty()) {
-                continue;
-            }
-            const uint64_t elem_bits = context.getTypeSize(elem);
-            if (count <= 64) {
-                for (uint64_t i = 0; i < count; ++i) {
-                    if (collect_value_bits(context, sub_rd, foff + i * elem_bits, intervals,
-                                           depth + 1)) {
-                        return true;
-                    }
-                }
-            } else {
-                llvm::SmallVector<std::pair<uint64_t, uint64_t>, 16> elem_intervals;
-                if (collect_value_bits(context, sub_rd, 0, elem_intervals, depth + 1)) {
-                    return true;
-                }
-                std::sort(elem_intervals.begin(), elem_intervals.end());
-                uint64_t cov = 0;
-                for (auto [s, e] : elem_intervals) {
-                    if (s > cov) return true;
-                    cov = std::max(cov, e);
-                }
-                if (cov < elem_bits) return true;
-                intervals.push_back({foff, foff + count * elem_bits});
-            }
-        } else {
-            const uint64_t fbits = context.getTypeSize(ft);
-            intervals.push_back({foff, foff + fbits});
+        if (collect_field_value_bits(context, f, foff, intervals, depth)) {
+            return true;
         }
     }
 
@@ -2825,13 +2863,7 @@ bool record_has_padding_bytes(ASTContext& context, const RecordDecl* rd) {
     }
     if (intervals.empty()) return false;
 
-    std::sort(intervals.begin(), intervals.end());
-    uint64_t covered = 0;
-    for (auto [start, end] : intervals) {
-        if (start > covered) return true;
-        if (end > covered) covered = end;
-    }
-    return covered < total_bits;
+    return !intervals_cover_full_range(intervals, total_bits);
 }
 
 const RecordDecl* unwrap_raw_byte_ptr_to_record(ASTContext& context, const Expr* arg) {

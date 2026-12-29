@@ -8,6 +8,7 @@
 #include "safecpp/checked_arithmetic.h"
 #include "safecpp/checked_index_range.h"
 #include "safecpp/complete_reset.h"
+#include "safecpp/crypto_safety.h"
 #include "safecpp/cstring_view.h"
 #include "safecpp/initialized_memory.h"
 #include "safecpp/integer_conversion.h"
@@ -129,6 +130,15 @@ extern "C" int safecpp_freestanding_exercise(safecpp::u8 (&buf)[32]) noexcept {
     safecpp::nullable_ptr<int*> np_set(nn);
     int* unwrapped = nullptr;
     if (!np_set.try_unwrap(&unwrapped) || unwrapped != &nn_val) return -24;
+
+    // crypto_safety
+    const safecpp::u8 mac_a[4]{1, 2, 3, 4};
+    const safecpp::u8 mac_b[4]{1, 2, 3, 4};
+    if (!safecpp::constant_time_equal(mac_a, mac_b)) return -25;
+    if (safecpp::constant_time_select(true, safecpp::u8{7}, safecpp::u8{9}) != 7) return -26;
+    safecpp::u8 wipe_buf[4]{1, 2, 3, 4};
+    safecpp::secure_zero(wipe_buf, sizeof(wipe_buf));
+    if (!safecpp::constant_time_is_zero(wipe_buf)) return -27;
 
     return static_cast<int>(out[0] + obj->x);
 }

@@ -21,11 +21,13 @@ MULTI_GATE_TU = r'''
 #include "safecpp/linear_type.h"
 #include "safecpp/complete_reset.h"
 #include "safecpp/cstring_view.h"
+#include "safecpp/crypto_safety.h"
 #include "safecpp/non_null.h"
 #include "safecpp/shard_affinity.h"
 #include "safecpp/sensitive_context.h"
 
 extern "C" void* memcpy(void*, const void*, unsigned long);
+extern "C" int memcmp(const void*, const void*, unsigned long);
 extern "C" unsigned long strlen(const char*);
 namespace rut {
 struct SlicePool { void alloc(); void safe_op(); };
@@ -177,6 +179,14 @@ int test_null(int* raw, int* ok SAFECPP_NONNULL) {
 #else
     if (!raw) return *ok;
     return *raw + *ok;
+#endif
+}
+
+bool test_crypto(const safecpp::u8* key SAFECPP_SENSITIVE, const safecpp::u8* tag) {
+#ifdef VIOLATE_CRYPTO
+    return memcmp(key, tag, 16) == 0;
+#else
+    return safecpp::constant_time_equal(key, tag, 16);
 #endif
 }
 '''
@@ -422,13 +432,13 @@ class LlvmUpgradeMatrix(unittest.TestCase):
             '-DVIOLATE_CFG', '-DVIOLATE_BORROW', '-DVIOLATE_POINTER',
             '-DVIOLATE_HEAP', '-DVIOLATE_ALLOCATOR', '-DVIOLATE_INIT',
             '-DVIOLATE_RESET', '-DVIOLATE_LIFETIME', '-DVIOLATE_SHARD',
-            '-DVIOLATE_SENSITIVE', '-DVIOLATE_CSTRING', '-DVIOLATE_NULL',
+            '-DVIOLATE_SENSITIVE', '-DVIOLATE_CSTRING', '-DVIOLATE_NULL', '-DVIOLATE_CRYPTO',
         ]
         expected_rules = {
             'safecpp/cfg', 'safecpp/borrow', 'safecpp/pointer',
             'safecpp/heap', 'safecpp/allocator', 'safecpp/init',
             'safecpp/reset', 'safecpp/lifetime', 'safecpp/shard',
-            'safecpp/sensitive', 'safecpp/cstring', 'safecpp/null',
+            'safecpp/sensitive', 'safecpp/cstring', 'safecpp/null', 'safecpp/crypto',
         }
         flag_matrix = [
             ('cxx14', ['-std=c++14']),

@@ -89,6 +89,12 @@ PAIRS = {
         '#include "safecpp/non_null.h"\n'
         'int read_val(int* ok SAFECPP_NONNULL, int* raw){ return *@; }',
         "ok", "raw", "dereference of unchecked pointer 'raw'"),
+    "uaf-crypto-gate": (
+        '#include "safecpp/crypto_safety.h"\n'
+        'extern "C" int memcmp(const void*, const void*, unsigned long);\n'
+        'bool eq(const safecpp::u8* key SAFECPP_SENSITIVE, const safecpp::u8* tag){ return @; }',
+        "safecpp::constant_time_equal(key, tag, 16)", "memcmp(key, tag, 16) == 0",
+        "non-constant-time comparison 'memcmp' on sensitive data"),
 }
 
 

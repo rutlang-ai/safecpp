@@ -249,6 +249,307 @@ int test_cxx23_clean(const char* token SAFECPP_SENSITIVE, const char* pub) {
                 self.assertEqual(bad.returncode, 1, bad.stderr)
                 self.assertIn(expected, bad.stderr)
 
+    def test_cxx23_multidimensional_subscript_and_placement_new_aliases(self):
+        src = self.root / 'cxx23_aliases.cc'
+        src.write_text('''
+#include <new>
+#include "safecpp/sensitive_context.h"
+
+SAFECPP_LOG_SINK void use_public(int);
+
+struct Grid {
+    int values[4]{0, 1, 2, 3};
+    int operator[](int row, int col) const noexcept { return values[row * 2 + col]; }
+};
+
+int read_public_index(const Grid& grid, int row, int col) {
+    return grid[row, col];
+}
+
+void placement_public_control() {
+    unsigned char out = 0;
+    unsigned char public_value = 1;
+    unsigned char* p = ::new (&out) unsigned char(0);
+    *p = public_value;
+    if (out) use_public(1);
+}
+
+#ifdef BAD_SECOND_SUBSCRIPT_INDEX
+int read_secret_index(const Grid& grid, int row, int col SAFECPP_SENSITIVE) {
+    return grid[row, col];
+}
+#endif
+
+#ifdef BAD_PLACEMENT_NEW_RETURN_ALIAS
+void placement_secret_alias(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned char out = 0;
+    unsigned char* p = ::new (&out) unsigned char(0);
+    *p = secret;
+    if (out) use_public(1);
+}
+#endif
+''')
+        clean = self.run_cli_raw(src, '--', '-std=c++23')
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+
+        cases = [
+            ('BAD_SECOND_SUBSCRIPT_INDEX', 'secret-dependent array subscript'),
+            ('BAD_PLACEMENT_NEW_RETURN_ALIAS', 'secret-dependent branch condition'),
+        ]
+        for macro, expected in cases:
+            with self.subTest(macro=macro):
+                bad = self.run_cli_raw(src, '--', '-std=c++23', f'-D{macro}')
+                self.assertEqual(bad.returncode, 1, bad.stderr)
+                self.assertIn(expected, bad.stderr)
+
+    def test_cxx23_generic_selection_preserves_selected_sensitivity(self):
+        src = self.root / 'generic_selection_sensitivity.cc'
+        src.write_text('''
+#include "safecpp/sensitive_context.h"
+
+SAFECPP_LOG_SINK void use_public(int);
+
+void unselected_sensitive_control(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned char out = _Generic(0, int: (unsigned char)0, default: secret);
+    if (out) use_public(1);
+}
+
+template <class T>
+unsigned char dependent_generic_control(T selector) {
+    return _Generic(selector, int: (unsigned char)1, default: (unsigned char)0);
+}
+
+template <class T>
+void dependent_generic_pointer_control(T selector, unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned out = 0;
+    unsigned* p = _Generic(selector, int: &out, default: (unsigned*)nullptr);
+    *p = secret;
+}
+
+#ifdef BAD_GENERIC_SELECTED_SENSITIVE
+void selected_sensitive(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned char out = _Generic(0, int: secret, default: (unsigned char)0);
+    if (out) use_public(1);
+}
+
+#endif
+
+#ifdef BAD_GENERIC_SELECTED_WRITE
+void selected_write_target(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned out = 0, other = 0;
+    _Generic(0, int: out, default: other) = secret;
+    if (out) use_public(1);
+}
+#endif
+
+#ifdef BAD_GENERIC_POINTER_ALIAS
+void selected_pointer_alias(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned out = 0;
+    unsigned* p = _Generic(0, int: &out, default: (unsigned*)nullptr);
+    *p = secret;
+    if (out) use_public(1);
+}
+#endif
+
+#ifdef BAD_GENERIC_POINTER_OFFSET
+unsigned char selected_pointer_offset(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned char table[4]{};
+    const unsigned char* p = _Generic(0, int: table + secret, default: table);
+    return *p;
+}
+#endif
+
+#ifdef BAD_STMT_EXPR_POINTER_ALIAS
+void statement_expression_pointer_alias(unsigned secret SAFECPP_SENSITIVE) {
+    unsigned out = 0;
+    unsigned* p = ({ &out; });
+    *p = secret;
+    if (out) use_public(1);
+}
+#endif
+
+#ifdef BAD_STMT_EXPR_POINTER_OFFSET
+unsigned char statement_expression_pointer_offset(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned char table[4]{};
+    const unsigned char* p = ({ table + secret; });
+    return *p;
+}
+#endif
+
+unsigned char clean_statement_expression_pointer_offset() {
+    unsigned char table[4]{1, 2, 3, 4};
+    const unsigned char* p = ({ table + 1; });
+    if (!p) return 0;
+    return *p;
+}
+
+void clean_selected_write_target() {
+    unsigned out = 0, other = 0;
+    _Generic(0, int: out, default: other) = 0;
+    if (out) use_public(1);
+}
+''')
+        clean = self.run_cli_raw(src, '--', '-std=c++23')
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+
+        bad = self.run_cli_raw(src, '--', '-std=c++23', '-DBAD_GENERIC_SELECTED_SENSITIVE')
+        self.assertEqual(bad.returncode, 1, bad.stderr)
+        self.assertIn('secret-dependent branch condition', bad.stderr)
+
+        bad_write = self.run_cli_raw(src, '--', '-std=c++23', '-DBAD_GENERIC_SELECTED_WRITE')
+        self.assertEqual(bad_write.returncode, 1, bad_write.stderr)
+        self.assertIn('secret-dependent branch condition', bad_write.stderr)
+
+        bad_pointer = self.run_cli_raw(src, '--', '-std=c++23', '-DBAD_GENERIC_POINTER_ALIAS')
+        self.assertEqual(bad_pointer.returncode, 1, bad_pointer.stderr)
+        self.assertIn('secret-dependent branch condition', bad_pointer.stderr)
+
+        bad_offset = self.run_cli_raw(src, '--', '-std=c++23', '-DBAD_GENERIC_POINTER_OFFSET')
+        self.assertEqual(bad_offset.returncode, 1, bad_offset.stderr)
+        self.assertIn('secret-dependent pointer offset dereference', bad_offset.stderr)
+
+        bad_stmt_expr_pointer = self.run_cli_raw(
+            src, '--', '-std=c++23', '-DBAD_STMT_EXPR_POINTER_ALIAS')
+        self.assertEqual(bad_stmt_expr_pointer.returncode, 1, bad_stmt_expr_pointer.stderr)
+        self.assertIn('secret-dependent branch condition', bad_stmt_expr_pointer.stderr)
+
+        bad_stmt_expr_offset = self.run_cli_raw(
+            src, '--', '-std=c++23', '-DBAD_STMT_EXPR_POINTER_OFFSET')
+        self.assertEqual(bad_stmt_expr_offset.returncode, 1, bad_stmt_expr_offset.stderr)
+        self.assertIn('secret-dependent pointer offset dereference', bad_stmt_expr_offset.stderr)
+
+    def test_scalar_pointer_list_initializers_preserve_aliases_and_offsets(self):
+        src = self.root / 'scalar_pointer_lists.cc'
+        src.write_text('''
+#include "safecpp/sensitive_context.h"
+
+SAFECPP_LOG_SINK void use_public(int);
+
+void clean_braced_alias() {
+    unsigned out = 0, public_value = 1;
+    unsigned* p{&out};
+    if (!p) return;
+    *p = public_value;
+    if (out) use_public(1);
+}
+#ifdef BAD_SCALAR_LIST_ALIAS
+void bad_braced_alias(unsigned secret SAFECPP_SENSITIVE) {
+    unsigned out = 0;
+    unsigned* p{&out};
+    if (!p) return;
+    *p = secret;
+    if (out) use_public(1);
+}
+#endif
+#ifdef BAD_SCALAR_LIST_OFFSET
+unsigned char bad_braced_offset(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned char table[4]{};
+    const unsigned char* p{table + secret};
+    if (!p) return 0;
+    return *p;
+}
+#endif
+unsigned char clean_braced_offset() {
+    unsigned char table[4]{1, 2, 3, 4};
+    const unsigned char* p{table + 1};
+    if (!p) return 0;
+    return *p;
+}
+''')
+        clean = self.run_cli_raw(src, '--', '-std=c++23')
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+
+        for macro, expected in [
+            ('BAD_SCALAR_LIST_ALIAS', 'secret-dependent branch condition'),
+            ('BAD_SCALAR_LIST_OFFSET', 'secret-dependent pointer offset dereference'),
+        ]:
+            with self.subTest(macro=macro):
+                bad = self.run_cli_raw(src, '--', '-std=c++23', f'-D{macro}')
+                self.assertEqual(bad.returncode, 1, bad.stderr)
+                self.assertIn(expected, bad.stderr)
+
+        c_src = self.root / 'compound_pointer_lists.cc'
+        c_src.write_text('''
+#include "safecpp/sensitive_context.h"
+
+SAFECPP_LOG_SINK void use_public(int);
+void clean_compound_alias(void) {
+    unsigned out = 0, public_value = 1;
+    unsigned* p = (unsigned*){&out};
+    if (!p) return;
+    *p = public_value;
+    if (out) use_public(1);
+}
+#ifdef BAD_COMPOUND_LIST_ALIAS
+void bad_compound_alias(unsigned secret SAFECPP_SENSITIVE) {
+    unsigned out = 0;
+    unsigned* p = (unsigned*){&out};
+    if (!p) return;
+    *p = secret;
+    if (out) use_public(1);
+}
+#endif
+#ifdef BAD_COMPOUND_LIST_OFFSET
+unsigned char bad_compound_offset(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned char table[4] = {0};
+    const unsigned char* p = (const unsigned char*){table + secret};
+    if (!p) return 0;
+    return *p;
+}
+#endif
+unsigned char clean_compound_offset(void) {
+    unsigned char table[4] = {1, 2, 3, 4};
+    const unsigned char* p = (const unsigned char*){table + 1};
+    if (!p) return 0;
+    return *p;
+}
+''')
+        clean = self.run_cli_raw(c_src, '--', '-std=c++23')
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+        for macro, expected in [
+            ('BAD_COMPOUND_LIST_ALIAS', 'secret-dependent branch condition'),
+            ('BAD_COMPOUND_LIST_OFFSET', 'secret-dependent pointer offset dereference'),
+        ]:
+            with self.subTest(macro=macro):
+                bad = self.run_cli_raw(c_src, '--', '-std=c++23', f'-D{macro}')
+                self.assertEqual(bad.returncode, 1, bad.stderr)
+                self.assertIn(expected, bad.stderr)
+
+    def test_cxx23_choose_expr_selected_write_target(self):
+        src = self.root / 'choose_expr_write_target.cc'
+        src.write_text('''
+#include "safecpp/sensitive_context.h"
+
+SAFECPP_LOG_SINK void use_public(int);
+
+void clean_selected_write_target(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned out = 0, other = 0;
+    __builtin_choose_expr(0, secret, out) = 0;
+    if (out) use_public(1);
+}
+
+template <class T>
+void dependent_choose_guard(T selector, unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned out = 0, other = 0;
+    __builtin_choose_expr(sizeof(T) == 1, out, other) = secret;
+}
+
+#ifdef BAD_CHOOSE_SELECTED_WRITE
+void selected_write_target(unsigned char secret SAFECPP_SENSITIVE) {
+    unsigned out = 0, other = 0;
+    __builtin_choose_expr(1, out, other) = secret;
+    if (out) use_public(1);
+}
+#endif
+
+''')
+        clean = self.run_cli_raw(src, '--', '-std=c++23')
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+
+        bad = self.run_cli_raw(src, '--', '-std=c++23', '-DBAD_CHOOSE_SELECTED_WRITE')
+        self.assertEqual(bad.returncode, 1, bad.stderr)
+        self.assertIn('secret-dependent branch condition', bad.stderr)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

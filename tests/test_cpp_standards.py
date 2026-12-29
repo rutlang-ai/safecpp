@@ -45,6 +45,7 @@ CXX14_HEADERS = (
     'safecpp/sensitive_context.h',
     'safecpp/cstring_view.h',
     'safecpp/non_null.h',
+    'safecpp/crypto_safety.h',
 )
 
 CXX20_FREESTANDING_HEADERS = (
@@ -66,6 +67,7 @@ CXX14_RUNTIME_TEST = r'''
 #include "safecpp/checked_arithmetic.h"
 #include "safecpp/complete_reset.h"
 #include "safecpp/cstring_view.h"
+#include "safecpp/crypto_safety.h"
 #include "safecpp/non_null.h"
 #include "safecpp/initialized_memory.h"
 #include "safecpp/integer_conversion_base.h"
@@ -222,6 +224,17 @@ int main() {
     int* out_ptr = nullptr;
     if (!np_full.try_unwrap(&out_ptr) || out_ptr != &nn_val) return 42;
 
+    // 9. crypto_safety
+    const u8 mac_a[4] = {1, 2, 3, 4};
+    const u8 mac_b[4] = {1, 2, 3, 4};
+    const u8 mac_c[4] = {1, 2, 3, 5};
+    if (!constant_time_equal(mac_a, mac_b) || constant_time_equal(mac_a, mac_c)) return 43;
+    if (constant_time_select(true, u32{7u}, u32{9u}) != 7u) return 44;
+    if (constant_time_select(false, u32{7u}, u32{9u}) != 9u) return 45;
+    u8 wipe_buf[4] = {9, 8, 7, 6};
+    secure_zero_object(wipe_buf);
+    if (!constant_time_is_zero(wipe_buf)) return 46;
+
     return 0;
 }
 '''
@@ -314,6 +327,7 @@ CLI_MULTI_STD_TU = r'''
 #include "safecpp/linear_type.h"
 #include "safecpp/complete_reset.h"
 #include "safecpp/cstring_view.h"
+#include "safecpp/crypto_safety.h"
 #include "safecpp/non_null.h"
 #include "safecpp/shard_affinity.h"
 #include "safecpp/sensitive_context.h"
@@ -331,6 +345,7 @@ static_assert(__cplusplus > 202302L, "expected C++26");
 #endif
 
 extern "C" void* memcpy(void*, const void*, unsigned long);
+extern "C" int memcmp(const void*, const void*, unsigned long);
 extern "C" unsigned long strlen(const char*);
 namespace rut {
 struct SlicePool { void alloc(); void ok(); };
@@ -460,6 +475,14 @@ int test_null(int* raw, int* ok SAFECPP_NONNULL) {
     return *raw + *ok;
 #endif
 }
+
+bool test_crypto(const safecpp::u8* key SAFECPP_SENSITIVE, const safecpp::u8* tag) {
+#ifdef VIOLATE_CRYPTO
+    return memcmp(key, tag, 16) == 0;
+#else
+    return safecpp::constant_time_equal(key, tag, 16);
+#endif
+}
 '''
 
 
@@ -559,13 +582,13 @@ class CppStandardsMatrix(unittest.TestCase):
             '-DVIOLATE_CFG', '-DVIOLATE_BORROW', '-DVIOLATE_POINTER',
             '-DVIOLATE_HEAP', '-DVIOLATE_ALLOCATOR', '-DVIOLATE_INIT',
             '-DVIOLATE_RESET', '-DVIOLATE_LIFETIME', '-DVIOLATE_SHARD',
-            '-DVIOLATE_SENSITIVE', '-DVIOLATE_CSTRING', '-DVIOLATE_NULL',
+            '-DVIOLATE_SENSITIVE', '-DVIOLATE_CSTRING', '-DVIOLATE_NULL', '-DVIOLATE_CRYPTO',
         ]
         expected_rules = {
             'safecpp/cfg', 'safecpp/borrow', 'safecpp/pointer',
             'safecpp/heap', 'safecpp/allocator', 'safecpp/init',
             'safecpp/reset', 'safecpp/lifetime', 'safecpp/shard',
-            'safecpp/sensitive', 'safecpp/cstring', 'safecpp/null',
+            'safecpp/sensitive', 'safecpp/cstring', 'safecpp/null', 'safecpp/crypto',
         }
         std_macros = {
             'c++14': '-DEXPECT_CXX14',

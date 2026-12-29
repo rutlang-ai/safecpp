@@ -131,6 +131,11 @@ if(SAFECPP_BUILD_TESTS)
     target_compile_options(test_safecpp_non_null PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
     add_test(NAME test_safecpp_non_null COMMAND test_safecpp_non_null)
 
+    add_executable(test_safecpp_crypto_safety tests/test_crypto_safety.cc)
+    target_link_libraries(test_safecpp_crypto_safety PRIVATE safecpp::headers)
+    target_compile_options(test_safecpp_crypto_safety PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+    add_test(NAME test_safecpp_crypto_safety COMMAND test_safecpp_crypto_safety)
+
     add_executable(test_safecpp_trap_death_bin tests/test_trap_death.cc)
     target_link_libraries(test_safecpp_trap_death_bin PRIVATE safecpp::headers)
     target_compile_options(test_safecpp_trap_death_bin PRIVATE -O2 -fno-exceptions -fno-rtti -Wall -Wextra)
@@ -215,6 +220,18 @@ if(SAFECPP_BUILD_TESTS)
                 -I${CMAKE_CURRENT_SOURCE_DIR}/include
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_non_null_compile_fail.cc
         )
+        add_test(NAME test_safecpp_crypto_safety_compile_fail
+            COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only
+                -Werror=unused-result -Xclang -verify -Xclang -verify-ignore-unexpected=note
+                -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_crypto_safety_compile_fail.cc
+        )
+        add_test(NAME test_safecpp_crypto_safety_codegen
+            COMMAND ${CMAKE_COMMAND}
+                -DCOMPILER=${CMAKE_CXX_COMPILER}
+                -DINCLUDE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/include
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_crypto_safety_codegen.cmake
+        )
         add_test(NAME test_safecpp_sensitive_context_codegen
             COMMAND ${CMAKE_COMMAND}
                 -DCOMPILER=${CMAKE_CXX_COMPILER}
@@ -293,6 +310,14 @@ if(SAFECPP_BUILD_TESTS)
                     -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
                     -Xclang -add-plugin -Xclang safecpp-uaf-null-gate
                     -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/null_safety_cases.cc
+            )
+            add_test(NAME test_safecpp_crypto_safety_gate
+                COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0
+                    -Wno-fortify-source
+                    -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                    -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
+                    -Xclang -add-plugin -Xclang safecpp-uaf-crypto-gate
+                    -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/crypto_safety_cases.cc
             )
             foreach(suite IN ITEMS contract resource view init_contract span loop interval input callback storage_invalidation reentrant)
                 add_test(NAME test_safecpp_uaf_${suite}s

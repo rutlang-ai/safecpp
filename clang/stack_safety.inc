@@ -5764,6 +5764,16 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return RecursiveASTVisitor<FrameSizeCollector>::TraverseConstantExpr(expr);
         }
 
+        bool TraverseVarDecl(VarDecl* var) {
+            if (var && var->isConstexpr() && var->hasInit()) {
+                // A constexpr initializer is evaluated at compile time. Keep
+                // VisitVarDecl's accounting for the declared object's storage,
+                // but do not count its initializer's temporary objects or calls.
+                return WalkUpFromVarDecl(var);
+            }
+            return RecursiveASTVisitor<FrameSizeCollector>::TraverseVarDecl(var);
+        }
+
         bool TraverseIfStmt(IfStmt* ifs) {
             if (!ifs) return true;
             Stmt* runtime_branch = nullptr;

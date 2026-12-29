@@ -133,6 +133,16 @@ int bad_ordinary_constexpr_large_argument() {
     return ordinary_constexpr_read(ImmediateInvocationLargeArgument{});  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
 }
 
+int ok_constexpr_variable_initializer_large_argument() {
+    constexpr int value = ordinary_constexpr_read(ImmediateInvocationLargeArgument{});
+    return value;
+}
+
+int bad_constexpr_large_local_storage() {
+    constexpr ImmediateInvocationLargeArgument value{};  // expected-warning {{local variable 'value' (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+    return value.bytes[0];
+}
+
 constexpr int bad_constexpr_large_runtime_frame(int value) {
     char frame[20000]{};  // expected-warning {{local variable 'frame' (20000 bytes) exceeds stack frame limit (16384 bytes)}}
     return frame[value & 1];

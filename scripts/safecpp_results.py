@@ -95,6 +95,13 @@ class Result:
 
 
 DIAGNOSTIC = re.compile(r'^(.+?):(\d+):(\d+): (warning|(?:fatal )?error): (.+)$')
+PTR_ARITH_MESSAGES = frozenset((
+    'raw pointer arithmetic risks out-of-bounds memory access; use bounded span or range_int',
+    'raw pointer increment or decrement risks out-of-bounds memory access',
+    'subscripting raw pointer without bounds; use bounded span or range_int',
+    'constant array index out of bounds',
+))
+ARRAY_BOUNDS_DIAGNOSTIC = re.compile(r'\[[^\]]*(?:-Werror=|-W)array-bounds\b')
 
 
 def findings(result):
@@ -110,7 +117,9 @@ def findings(result):
             continue
         filename, row, column, severity, message = match.groups()
         gate = UAF_MESSAGE_GATE.get(message)
-        if message.startswith(("read before definite initialization of '",
+        if message in PTR_ARITH_MESSAGES:
+            gate = 'ptr-arith'
+        elif message.startswith(("read before definite initialization of '",
                                "constructor may leave field '",
                                "incomplete definite initialization analysis")):
             gate = 'init'
@@ -145,6 +154,8 @@ def findings(result):
                                             'view source must', 'view requires', 'incomplete UAF CFG',
                                             'SAFECPP_NO_REENTER')):
             gate = 'cfg'
+        if not gate and ARRAY_BOUNDS_DIAGNOSTIC.search(message):
+            gate = 'ptr-arith'
         yield gate or 'clang', message, (result.cwd / filename).resolve(), int(row), int(column)
     for gate, count in result.counts.items():
         missing = count - seen[gate]

@@ -483,6 +483,92 @@ void f(const char* tok SAFECPP_SENSITIVE, const char* pub) {
         self.assertIn('0 cached', out)
         self.assertIn('sensitive=1', out)
 
+    def test_ptr_arith_gate_cli_sarif_and_array_bounds(self):
+        ptr_src = self.root / 'ptr_arith.cc'
+        ptr_src.write_text('''#ifdef TEST_PTR_ADD
+int* step_ptr(int* p) { return p + 1; }
+#endif
+#ifdef TEST_PTR_INC
+void inc_ptr(int* p) { ++p; }
+#endif
+#ifdef TEST_PTR_SUB
+int sub_ptr(int* p) { return p[0]; }
+#endif
+#ifdef TEST_ARRAY_OOB
+int oob_elem() { int a[2] = {1, 2}; return a[5]; }
+#endif
+#ifdef TEST_SAFE
+#include <span>
+int safe_use(std::span<int> sp) {
+    int a[4] = {1, 2, 3, 4};
+    int* end = a + 4;
+    return static_cast<int>(end - a) + a[3] + (sp.empty() ? 0 : sp[0]);
+}
+#endif
+''')
+        # Clean code and safe idioms pass --checks ptr-arith.
+        clean = self.run_cli(0, '--checks', 'ptr-arith', ptr_src, '--', '-DTEST_SAFE')
+        self.assertIn('[ptr-arith]', clean)
+
+        # ptr-arith is opt-in and does not run under the default 14 checks.
+        self.run_cli(0, ptr_src, '--', '-DTEST_PTR_ADD')
+
+        # All 3 pointer-operation diagnostics map to safecpp/ptr-arith in SARIF.
+        report = self.root / 'ptr_arith.sarif'
+        for define, message in [
+            ('-DTEST_PTR_ADD',
+             'raw pointer arithmetic risks out-of-bounds memory access; use bounded span or range_int'),
+            ('-DTEST_PTR_INC',
+             'raw pointer increment or decrement risks out-of-bounds memory access'),
+            ('-DTEST_PTR_SUB',
+             'subscripting raw pointer without bounds; use bounded span or range_int'),
+        ]:
+            with self.subTest(define=define):
+                stderr = self.run_cli(1, '--checks', 'ptr-arith', '--sarif', report, ptr_src,
+                                      '--', define)
+                self.assertIn('ptr-arith=1', stderr)
+                self.assertIn(message, stderr)
+                entries = json.loads(report.read_text())['runs'][0]['results']
+                self.assertEqual([e['ruleId'] for e in entries], ['safecpp/ptr-arith'])
+                self.assertIn(message, entries[0]['message']['text'])
+                loc = entries[0]['locations'][0]['physicalLocation']
+                self.assertEqual(loc['artifactLocation']['uri'], 'ptr_arith.cc')
+                self.assertGreater(loc['region']['startLine'], 1)
+
+        # Combining ptr-arith with other checks works seamlessly.
+        combined = self.run_cli(1, '--checks', 'heap,ptr-arith', self.source, '--', '-DTEST_HEAP')
+        self.assertIn('[heap, ptr-arith]', combined)
+        self.assertIn('heap=1', combined)
+
+        # -Werror=array-bounds stays active even if -w or -Xclang -w is passed, and routes to safecpp/ptr-arith.
+        for suppress in (['-w'], ['-Xclang', '-w']):
+            with self.subTest(suppress=suppress):
+                stderr = self.run_cli(1, '--checks', 'ptr-arith', '--sarif', report, ptr_src,
+                                      '--', '-DTEST_ARRAY_OOB', *suppress)
+                self.assertIn('array-bounds', stderr)
+                entries = json.loads(report.read_text())['runs'][0]['results']
+                self.assertTrue(any(e['ruleId'] == 'safecpp/ptr-arith' for e in entries), entries)
+                self.assertFalse(any(e['ruleId'] == 'safecpp/clang' for e in entries), entries)
+
+        # Plugin constant-array-OOB warning and missing completion handling also route cleanly.
+        fake = self.root / 'fake-ptr-arith-driver'
+        fake.write_text(
+            '#!/bin/sh\n'
+            'echo "ptr_arith.cc:11:45: warning: constant array index out of bounds" >&2\n'
+            'echo "safecpp-uaf-complete: ptr-arith 1 ptr_arith.cc" >&2\n'
+        )
+        fake.chmod(0o755)
+        stderr = self.run_cli(1, '--clang', fake, '--checks', 'ptr-arith', '--sarif', report, ptr_src)
+        self.assertIn('ptr-arith=1', stderr)
+        entries = json.loads(report.read_text())['runs'][0]['results']
+        self.assertEqual([e['ruleId'] for e in entries], ['safecpp/ptr-arith'])
+        self.assertEqual(entries[0]['message']['text'], 'constant array index out of bounds')
+        self.assertEqual(entries[0]['locations'][0]['physicalLocation']['region']['startLine'], 11)
+
+        fake.write_text('#!/bin/sh\nexit 0\n')
+        self.assertIn('expected one PTR-ARITH completion',
+                      self.run_cli(2, '--clang', fake, '--checks', 'ptr-arith', ptr_src))
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

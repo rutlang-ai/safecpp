@@ -130,7 +130,16 @@ template <typename T1, typename T2>
 struct [[clang::annotate("safecpp.allow_view_field")]] pair {
     T1 first;
     T2 second;
+    void swap(pair& o) noexcept {
+        std::swap(first, o.first);
+        std::swap(second, o.second);
+    }
 };
+
+template <typename T1, typename T2>
+constexpr pair<T1, T2> make_pair(T1 a, T2 b) {
+    return pair<T1, T2>{std::move(a), std::move(b)};
+}
 
 template <size_t I, typename T1, typename T2>
 constexpr auto& get(pair<T1, T2>& p) noexcept {
@@ -169,6 +178,10 @@ template <typename T1, typename T2>
 struct [[clang::annotate("safecpp.allow_view_field")]] tuple_pair {
     T1 first;
     T2 second;
+    void swap(tuple_pair& o) noexcept {
+        std::swap(first, o.first);
+        std::swap(second, o.second);
+    }
 };
 
 template <typename T1, typename T2>
@@ -7734,6 +7747,555 @@ std::function<int()> ok_std_exchange_local_ptr_borrow_cleared(int* ext_ptr) {
     std::function<int()> cb;
     cb = [p]() { return *p; };
     return cb;
+}
+
+// ============================================================================
+// Round-17 regressions:
+//   (1) Preserve alias origins & tuple-element aliases for std::exchange result
+//   (2) Exchange tracked tuple-element aliases when swapping pairs/tuples or
+//       individual tuple elements
+// ============================================================================
+
+// --- (1) std::exchange alias origins & tuple-element aliases ---
+
+int bad_exchange_ptr_old_invalidated_by_a(std::vector<int>& a, std::vector<int>& b) {
+    int* p = a.data();
+    auto old = std::exchange(p, b.data());
+    a.clear();
+    return *old; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_exchange_ptr_old_survives_b_clear(std::vector<int>& a, std::vector<int>& b) {
+    int* p = a.data();
+    auto old = std::exchange(p, b.data());
+    b.clear();
+    return *old;
+}
+
+int bad_exchange_ptr_new_invalidated_by_b(std::vector<int>& a, std::vector<int>& b) {
+    int* p = a.data();
+    auto old = std::exchange(p, b.data());
+    (void)old;
+    b.clear();
+    return *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_exchange_ptr_new_survives_a_clear(std::vector<int>& a, std::vector<int>& b) {
+    int* p = a.data();
+    auto old = std::exchange(p, b.data());
+    (void)old;
+    a.clear();
+    return *p;
+}
+
+int bad_exchange_iter_old_invalidated_by_a(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    auto old = std::exchange(it, b.begin());
+    a.clear();
+    return *old; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_exchange_iter_old_survives_b_clear(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    auto old = std::exchange(it, b.begin());
+    b.clear();
+    return *old;
+}
+
+int bad_exchange_iter_new_invalidated_by_b(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    auto old = std::exchange(it, b.begin());
+    (void)old;
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_exchange_iter_new_survives_a_clear(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    auto old = std::exchange(it, b.begin());
+    (void)old;
+    a.clear();
+    return *it;
+}
+
+int bad_exchange_map_iter_preserves_is_iterator_on_rehash(std::unordered_map<int, int>& a,
+                                                          std::unordered_map<int, int>& b) {
+    auto it = a.begin();
+    auto old = std::exchange(it, b.begin());
+    a.rehash(128);
+    return *old; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_exchange_map_elem_ptr_survives_rehash(std::unordered_map<int, int>& a,
+                                             std::unordered_map<int, int>& b) {
+    int* p = &*a.begin();
+    auto old = std::exchange(p, &*b.begin());
+    a.rehash(128);
+    return *old;
+}
+
+void bad_exchange_string_view_old_invalidated_by_s1(std::string& s1, std::string& s2) {
+    std::string_view sv = s1;
+    auto old = std::exchange(sv, s2);
+    s1.clear();
+    use_sv(old); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void ok_exchange_string_view_old_survives_s2_clear(std::string& s1, std::string& s2) {
+    std::string_view sv = s1;
+    auto old = std::exchange(sv, s2);
+    s2.clear();
+    use_sv(old);
+}
+
+void bad_exchange_string_view_new_invalidated_by_s2(std::string& s1, std::string& s2) {
+    std::string_view sv = s1;
+    auto old = std::exchange(sv, s2);
+    (void)old;
+    s2.clear();
+    use_sv(sv); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void ok_exchange_string_view_new_survives_s1_clear(std::string& s1, std::string& s2) {
+    std::string_view sv = s1;
+    auto old = std::exchange(sv, s2);
+    (void)old;
+    s1.clear();
+    use_sv(sv);
+}
+
+int bad_exchange_pair_old_invalidated_by_a(std::unordered_map<int, int>& a,
+                                           std::unordered_map<int, int>& b) {
+    auto pr = a.try_emplace(1, 2);
+    auto old = std::exchange(pr, b.try_emplace(1, 2));
+    a.clear();
+    return *old.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_exchange_pair_old_survives_b_clear(std::unordered_map<int, int>& a,
+                                          std::unordered_map<int, int>& b) {
+    auto pr = a.try_emplace(1, 2);
+    auto old = std::exchange(pr, b.try_emplace(1, 2));
+    b.clear();
+    return *old.first;
+}
+
+int bad_exchange_pair_new_invalidated_by_b(std::unordered_map<int, int>& a,
+                                           std::unordered_map<int, int>& b) {
+    auto pr = a.try_emplace(1, 2);
+    auto old = std::exchange(pr, b.try_emplace(1, 2));
+    (void)old;
+    b.clear();
+    return *pr.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_exchange_pair_new_survives_a_clear(std::unordered_map<int, int>& a,
+                                          std::unordered_map<int, int>& b) {
+    auto pr = a.try_emplace(1, 2);
+    auto old = std::exchange(pr, b.try_emplace(1, 2));
+    (void)old;
+    a.clear();
+    return *pr.first;
+}
+
+int bad_exchange_pair_structured_binding(std::unordered_map<int, int>& a,
+                                         std::unordered_map<int, int>& b) {
+    auto pr = a.try_emplace(1, 2);
+    auto [old_it, inserted] = std::exchange(pr, b.try_emplace(1, 2));
+    (void)inserted;
+    a.clear();
+    return *old_it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_via_local_ref_alias_old(std::vector<int>& a, std::vector<int>& b) {
+    int* p = a.data();
+    auto& rp = p;
+    auto old = std::exchange(rp, b.data());
+    a.clear();
+    return *old; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_exchange_via_local_ref_alias_new_survives_a_clear(std::vector<int>& a, std::vector<int>& b) {
+    int* p = a.data();
+    auto& rp = p;
+    auto old = std::exchange(rp, b.data());
+    (void)old;
+    a.clear();
+    return *p + *rp;
+}
+
+int bad_exchange_via_local_ref_alias_new(std::vector<int>& a, std::vector<int>& b) {
+    int* p = a.data();
+    auto& rp = p;
+    auto old = std::exchange(rp, b.data());
+    (void)old;
+    b.clear();
+    return *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_exchange_via_local_ref_alias_old_survives_b_clear(std::vector<int>& a, std::vector<int>& b) {
+    int* p = a.data();
+    auto& rp = p;
+    auto old = std::exchange(rp, b.data());
+    b.clear();
+    return *old;
+}
+
+int bad_exchange_via_local_ptr_alias(std::vector<int>& a, std::vector<int>& b) {
+    int* p = a.data();
+    auto* pp = &p;
+    auto old = std::exchange(*pp, b.data());
+    a.clear();
+    return *old; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_exchange_via_local_ptr_alias_new_survives_a_clear(std::vector<int>& a, std::vector<int>& b) {
+    int* p = a.data();
+    auto* pp = &p;
+    auto old = std::exchange(*pp, b.data());
+    (void)old;
+    a.clear();
+    return *p;
+}
+
+int bad_exchange_pair_via_ref_and_ptr(std::unordered_map<int, int>& a,
+                                      std::unordered_map<int, int>& b) {
+    auto pr = a.try_emplace(1, 2);
+    auto& rpr = pr;
+    auto old = std::exchange(rpr, b.try_emplace(1, 2));
+    a.clear();
+    return *old.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_pair_elem_field(std::unordered_map<int, int>& a,
+                                 std::unordered_map<int, int>& b) {
+    auto pr = a.try_emplace(1, 2);
+    auto old_it = std::exchange(pr.first, b.begin());
+    a.clear();
+    return *old_it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_exchange_pair_elem_field_refreshed(std::unordered_map<int, int>& a,
+                                          std::unordered_map<int, int>& b) {
+    auto pr = a.try_emplace(1, 2);
+    auto old_it = std::exchange(pr.first, b.begin());
+    (void)old_it;
+    a.clear();
+    return *pr.first;
+}
+
+int bad_exchange_already_invalidated_iter_saved_and_used(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    a.clear();
+    auto old = std::exchange(it, b.begin()); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return *old; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_already_invalidated_iter_direct_deref(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    a.clear();
+    return *std::exchange(it, b.begin()); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_invalidated_in_arg1_direct_deref(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    return *std::exchange(it, (a.clear(), b.begin())); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_already_invalidated_pair_saved(std::unordered_map<int, int>& a,
+                                                std::unordered_map<int, int>& b) {
+    auto pr = a.try_emplace(1, 2);
+    a.clear();
+    auto old = std::exchange(pr, b.try_emplace(1, 2));
+    return *old.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_exchange_already_invalidated_pair_refreshes_obj(std::unordered_map<int, int>& a,
+                                                       std::unordered_map<int, int>& b) {
+    auto pr = a.try_emplace(1, 2);
+    a.clear();
+    auto old = std::exchange(pr, b.try_emplace(1, 2));
+    (void)old;
+    return *pr.first;
+}
+
+int bad_exchange_already_invalidated_pair_direct_member(std::unordered_map<int, int>& a,
+                                                        std::unordered_map<int, int>& b) {
+    auto pr = a.try_emplace(1, 2);
+    a.clear();
+    return *std::exchange(pr, b.try_emplace(1, 2)).first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_already_invalidated_pair_direct_get(std::unordered_map<int, int>& a,
+                                                     std::unordered_map<int, int>& b) {
+    auto pr = a.try_emplace(1, 2);
+    a.clear();
+    return *std::get<0>(std::exchange(pr, b.try_emplace(1, 2))); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_ptr_ternary_cfg_join(std::vector<int>& a, std::vector<int>& b, bool cond) {
+    int* p = a.data();
+    int* old = cond ? std::exchange(p, b.data()) : nullptr;
+    a.clear();
+    return *old; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+// --- (2) Swapping pairs/tuples and tuple elements ---
+
+int bad_std_swap_pair_x_invalidated_by_b(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    std::swap(x, y);
+    b.clear();
+    return *x.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_std_swap_pair_x_survives_a_clear(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    std::swap(x, y);
+    a.clear();
+    return *x.first;
+}
+
+int bad_std_swap_pair_y_invalidated_by_a(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    std::swap(x, y);
+    a.clear();
+    return *y.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_std_swap_pair_y_survives_b_clear(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    std::swap(x, y);
+    b.clear();
+    return *y.first;
+}
+
+int bad_member_swap_pair_x_invalidated_by_b(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    x.swap(y);
+    b.clear();
+    return *x.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_member_swap_pair_x_survives_a_clear(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    x.swap(y);
+    a.clear();
+    return *x.first;
+}
+
+int bad_member_swap_pair_y_invalidated_by_a(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    x.swap(y);
+    a.clear();
+    return *y.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_member_swap_pair_y_survives_b_clear(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    x.swap(y);
+    b.clear();
+    return *y.first;
+}
+
+int bad_swap_tuple_pair_get(std::vector<int>& a, std::vector<int>& b) {
+    std::tuple_pair<std::vector<int>::iterator, bool> x{a.begin(), true};
+    std::tuple_pair<std::vector<int>::iterator, bool> y{b.begin(), true};
+    x.swap(y);
+    b.clear();
+    return *std::get<0>(x); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_swap_tuple_pair_get_survives_old_origin(std::vector<int>& a, std::vector<int>& b) {
+    std::tuple_pair<std::vector<int>::iterator, bool> x{a.begin(), true};
+    std::tuple_pair<std::vector<int>::iterator, bool> y{b.begin(), true};
+    std::swap(x, y);
+    a.clear();
+    return *std::get<0>(x);
+}
+
+int bad_swap_pair_via_local_ref_alias(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    auto& rx = x;
+    std::swap(rx, y);
+    b.clear();
+    return *x.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_swap_pair_via_local_ref_alias_old_origin_cleared(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    auto& rx = x;
+    std::swap(rx, y);
+    a.clear();
+    return *x.first;
+}
+
+int bad_swap_pair_via_arrow_ptr_aliases(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    auto* px = &x;
+    auto* py = &y;
+    px->swap(*py);
+    b.clear();
+    return *x.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_swap_pair_via_arrow_ptr_aliases_old_origin_cleared(std::vector<int>& a,
+                                                          std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    auto* px = &x;
+    auto* py = &y;
+    px->swap(*py);
+    a.clear();
+    return *x.first;
+}
+
+int bad_swap_pair_conditional_may_alias_weak_join(std::vector<int>& a,
+                                                  std::vector<int>& b,
+                                                  std::vector<int>& c,
+                                                  bool cond) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    auto z = std::make_pair(c.begin(), true);
+    auto* p = cond ? &x : &y;
+    std::swap(*p, z);
+    c.clear();
+    return *x.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_swap_pair_conditional_may_alias_must_rhs_cleared(std::vector<int>& a,
+                                                        std::vector<int>& b,
+                                                        std::vector<int>& c,
+                                                        bool cond) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    auto z = std::make_pair(c.begin(), true);
+    auto* p = cond ? &x : &y;
+    std::swap(*p, z);
+    c.clear();
+    return *z.first;
+}
+
+int ok_swap_pair_with_empty_clears_origin(std::vector<int>& a) {
+    auto x = std::make_pair(a.begin(), true);
+    std::pair<std::vector<int>::iterator, bool> empty{};
+    std::swap(x, empty);
+    a.clear();
+    return *x.first;
+}
+
+int bad_swap_pair_with_empty_transfers_origin(std::vector<int>& a) {
+    auto x = std::make_pair(a.begin(), true);
+    std::pair<std::vector<int>::iterator, bool> empty{};
+    std::swap(x, empty);
+    a.clear();
+    return *empty.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_swap_pair_transfers_already_invalidated(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    a.clear();
+    std::swap(x, y);
+    return *y.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_swap_pair_replaces_already_invalidated(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    a.clear();
+    std::swap(x, y);
+    return *x.first;
+}
+
+int bad_swap_pair_self_swap_keeps_origin(std::vector<int>& a) {
+    auto x = std::make_pair(a.begin(), true);
+    auto& rx = x;
+    std::swap(x, x);
+    x.swap(rx);
+    a.clear();
+    return *x.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_std_swap_pair_elements_x_first(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    std::swap(x.first, y.first);
+    b.clear();
+    return *x.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_std_swap_pair_elements_x_first_survives_a_clear(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    std::swap(x.first, y.first);
+    a.clear();
+    return *x.first;
+}
+
+int bad_std_swap_pair_elements_y_first(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    std::swap(x.first, y.first);
+    a.clear();
+    return *y.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_std_swap_pair_elements_y_first_survives_b_clear(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    std::swap(x.first, y.first);
+    b.clear();
+    return *y.first;
+}
+
+int bad_std_swap_same_pair_first_and_second(std::vector<int>& a, std::vector<int>& b) {
+    auto p = std::make_pair(a.begin(), b.begin());
+    std::swap(p.first, p.second);
+    b.clear();
+    return *p.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_std_swap_same_pair_first_and_second_old_origin(std::vector<int>& a, std::vector<int>& b) {
+    auto p = std::make_pair(a.begin(), b.begin());
+    std::swap(p.first, p.second);
+    a.clear();
+    return *p.first;
+}
+
+int bad_std_swap_pair_elem_with_plain_iter(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto it = b.begin();
+    std::swap(x.first, it);
+    a.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_member_swap_pair_string_view_elems(std::string& s1, std::string& s2) {
+    auto x = std::make_pair(std::string_view(s1), 1);
+    auto y = std::make_pair(std::string_view(s2), 2);
+    x.first.swap(y.first);
+    s2.clear();
+    use_sv(x.first); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void ok_member_swap_pair_string_view_elems_old_origin(std::string& s1, std::string& s2) {
+    auto x = std::make_pair(std::string_view(s1), 1);
+    auto y = std::make_pair(std::string_view(s2), 2);
+    x.first.swap(y.first);
+    s1.clear();
+    use_sv(x.first);
 }
 
 }  // namespace lifetime_ext_tests

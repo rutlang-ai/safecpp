@@ -1103,6 +1103,23 @@ struct AliasInfo {
     }
 };
 
+struct ExchangeAliasState {
+    AliasInfo info;
+    // True iff `arg 0` of `std::exchange(arg0, new_val)` was already invalidated before the
+    // call evaluated `arg 0` (so `arg 0`'s own evaluation already emitted an InvalidatedAlias
+    // diagnostic and direct dereference `*std::exchange(arg0, ...)` should not double-warn).
+    bool arg0_already_warned = false;
+
+    bool join_from(const ExchangeAliasState& other) {
+        bool changed = info.join_from(other.info);
+        if (arg0_already_warned && !other.arg0_already_warned) {
+            arg0_already_warned = false;
+            changed = true;
+        }
+        return changed;
+    }
+};
+
 struct TrackedKeySet {
     ContainerKeyList keys;
     // True if on at least one CFG path or ternary arm this alias may refer to an
@@ -1183,6 +1200,12 @@ struct CfgState {
     // Maps local pointer aliases (`auto* p = &v;`, `std::addressof(v)`, `q = p`) to possible storage keys.
     llvm::DenseMap<const ValueDecl*, TrackedKeySet> ptr_aliases;
 
+    // Check (b): pre-update alias and tuple-element alias state preserved for
+    // `std::exchange(obj, new_val)` call expressions so enclosing initializers/assignments/
+    // dereferences observe `obj`'s pre-exchange state.
+    llvm::DenseMap<const CallExpr*, ExchangeAliasState> exchange_aliases;
+    llvm::DenseMap<const CallExpr*, TupleElementAliasList> exchange_tuple_elem_aliases;
+
     // Check (c): local variables currently holding a ref/this-capturing lambda closure or callback.
     llvm::DenseSet<const ValueDecl*> ref_lambdas;
     // Check (c): local non-reference pointer/view/iterator variables borrowing local storage.
@@ -1210,6 +1233,21 @@ struct CfgState {
             }
         }
         for (auto& entry : tuple_elem_aliases) {
+            for (TupleElementAlias& elem : entry.second) {
+                if (elem.info.depends_on(ck, kind)) {
+                    elem.info.invalidated = true;
+                }
+            }
+        }
+        for (auto& entry : exchange_aliases) {
+            if (entry.second.info.depends_on(ck, kind)) {
+                if (!entry.second.info.invalidated) {
+                    entry.second.info.invalidated = true;
+                    entry.second.arg0_already_warned = false;
+                }
+            }
+        }
+        for (auto& entry : exchange_tuple_elem_aliases) {
             for (TupleElementAlias& elem : entry.second) {
                 if (elem.info.depends_on(ck, kind)) {
                     elem.info.invalidated = true;
@@ -1333,6 +1371,16 @@ struct CfgState {
                                             replace_source);
             }
         }
+        for (auto& entry : exchange_aliases) {
+            transfer_alias_info_origins(entry.second.info, src_cks, dst_cks,
+                                        erase_first_const_index, replace_source);
+        }
+        for (auto& entry : exchange_tuple_elem_aliases) {
+            for (TupleElementAlias& elem : entry.second) {
+                transfer_alias_info_origins(elem.info, src_cks, dst_cks, erase_first_const_index,
+                                            replace_source);
+            }
+        }
         for (auto& entry : container_refs) {
             transfer_strict_child_keys(entry.second, src_cks, dst_cks, erase_first_const_index,
                                        replace_source);
@@ -1350,6 +1398,8 @@ struct CfgState {
             threw = false;
             aliases = other.aliases;
             tuple_elem_aliases = other.tuple_elem_aliases;
+            exchange_aliases = other.exchange_aliases;
+            exchange_tuple_elem_aliases = other.exchange_tuple_elem_aliases;
             alias_refs = other.alias_refs;
             alias_ptrs = other.alias_ptrs;
             container_refs = other.container_refs;
@@ -1379,6 +1429,30 @@ struct CfgState {
             auto it = tuple_elem_aliases.find(entry.first);
             if (it == tuple_elem_aliases.end()) {
                 tuple_elem_aliases[entry.first] = entry.second;
+                changed = true;
+            } else {
+                for (const TupleElementAlias& elem : entry.second) {
+                    if (add_tuple_elem_alias(it->second, elem.index, elem.info)) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Join std::exchange pre-update alias and tuple-element alias states.
+        for (const auto& entry : other.exchange_aliases) {
+            auto it = exchange_aliases.find(entry.first);
+            if (it == exchange_aliases.end()) {
+                exchange_aliases[entry.first] = entry.second;
+                changed = true;
+            } else {
+                if (it->second.join_from(entry.second)) changed = true;
+            }
+        }
+        for (const auto& entry : other.exchange_tuple_elem_aliases) {
+            auto it = exchange_tuple_elem_aliases.find(entry.first);
+            if (it == exchange_tuple_elem_aliases.end()) {
+                exchange_tuple_elem_aliases[entry.first] = entry.second;
                 changed = true;
             } else {
                 for (const TupleElementAlias& elem : entry.second) {
@@ -2605,6 +2679,13 @@ private:
         }
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
+            const auto exit = st.exchange_aliases.find(call);
+            if (exit != st.exchange_aliases.end()) {
+                for (const ContainerKey& ck : exit->second.info.origins) {
+                    add_unique_container_key(out, ck);
+                }
+                return;
+            }
             if (const FunctionDecl* callee = call->getDirectCallee()) {
                 if (call->getNumArgs() == 1) {
                     const bool is_addressof =
@@ -2781,13 +2862,23 @@ private:
         e = strip_transparent(e);
         if (!e) return;
 
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            const auto extit = st.exchange_tuple_elem_aliases.find(call);
+            if (extit != st.exchange_tuple_elem_aliases.end()) {
+                for (const TupleElementAlias& entry : extit->second) {
+                    add_tuple_elem_alias(out, entry.index, entry.info);
+                }
+                return;
+            }
+        }
+
         if (is_std_ranges_subrange_type(e->getType())) {
             ContainerKeyList origins;
             extract_alias_origins(e, st, origins, false);
             if (!origins.empty()) {
                 AliasInfo info;
                 info.origins = std::move(origins);
-                info.invalidated = false;
+                info.invalidated = expr_has_invalidated_exchange_alias(e, st);
                 info.is_iterator = true;
                 add_tuple_elem_alias(out, 0u, info);
                 add_tuple_elem_alias(out, 1u, info);
@@ -3030,7 +3121,7 @@ private:
                                 if (!origins.empty()) {
                                     AliasInfo info;
                                     info.origins = std::move(origins);
-                                    info.invalidated = false;
+                                    info.invalidated = expr_has_invalidated_exchange_alias(arg, st);
                                     info.is_iterator =
                                         !elem_is_ref &&
                                         (is_iterator_like_type(arg_ty) ||
@@ -3083,7 +3174,7 @@ private:
                         if (!origins.empty()) {
                             AliasInfo info;
                             info.origins = std::move(origins);
-                            info.invalidated = false;
+                            info.invalidated = expr_has_invalidated_exchange_alias(arg, st);
                             info.is_iterator =
                                 !elem_ty->isReferenceType() &&
                                 (is_iterator_like_type(elem_ty) ||
@@ -3119,7 +3210,7 @@ private:
                     if (!origins.empty()) {
                         AliasInfo info;
                         info.origins = std::move(origins);
-                        info.invalidated = false;
+                        info.invalidated = expr_has_invalidated_exchange_alias(elem, st);
                         info.is_iterator =
                             !elem_ty->isReferenceType() &&
                             (is_iterator_like_type(elem_ty) ||
@@ -3215,6 +3306,10 @@ private:
             if (ook != OO_Call) return false;
         }
         if (const auto* call = dyn_cast<CallExpr>(e)) {
+            const auto exit = st.exchange_aliases.find(call);
+            if (exit != st.exchange_aliases.end()) {
+                return exit->second.info.is_iterator;
+            }
             if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
                 TupleElementAliasList pair_elems;
                 extract_tuple_elem_aliases(call->getArg(0), st, pair_elems);
@@ -3236,6 +3331,280 @@ private:
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
             if (ctor->getNumArgs() >= 1) {
                 return expr_produces_iterator(ctor->getArg(0), st);
+            }
+            return false;
+        }
+        return false;
+    }
+
+    // Returns true if `e` refers to an already-invalidated alias variable, tuple element,
+    // or `std::exchange` result (used when capturing `std::exchange(obj, new_val)`'s
+    // pre-exchange state).
+    bool expr_has_invalidated_alias(const Expr* e, const CfgState& st) const {
+        e = strip_transparent(e);
+        if (!e) return false;
+        if (const auto* cast = dyn_cast<CastExpr>(e)) {
+            switch (cast->getCastKind()) {
+                case CK_LValueToRValue:
+                case CK_NoOp:
+                case CK_DerivedToBase:
+                case CK_UncheckedDerivedToBase:
+                case CK_BaseToDerived:
+                case CK_BitCast:
+                case CK_AddressSpaceConversion:
+                case CK_UserDefinedConversion:
+                case CK_ConstructorConversion:
+                    return expr_has_invalidated_alias(cast->getSubExpr(), st);
+                default:
+                    return false;
+            }
+        }
+        if (const auto* fcast = dyn_cast<CXXFunctionalCastExpr>(e)) {
+            return expr_has_invalidated_alias(fcast->getSubExpr(), st);
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+            return expr_has_invalidated_alias(cond->getTrueExpr(), st) ||
+                   expr_has_invalidated_alias(cond->getFalseExpr(), st);
+        }
+        if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+            if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
+                const auto ait = st.aliases.find(vd);
+                if (ait != st.aliases.end() && ait->second.invalidated) return true;
+                const auto arit = st.alias_refs.find(vd);
+                if (arit != st.alias_refs.end()) {
+                    for (const ValueDecl* tvd : arit->second.vars) {
+                        const auto tait = st.aliases.find(tvd);
+                        if (tait != st.aliases.end() && tait->second.invalidated) return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            switch (uo->getOpcode()) {
+                case UO_Deref: {
+                    const AliasVarTargets ptr_targets =
+                        resolve_alias_var_ptr_targets(uo->getSubExpr(), st);
+                    for (const ValueDecl* tvd : ptr_targets.vars) {
+                        const auto ait = st.aliases.find(tvd);
+                        if (ait != st.aliases.end() && ait->second.invalidated) return true;
+                    }
+                    return false;
+                }
+                case UO_PreInc:
+                case UO_PostInc:
+                case UO_PreDec:
+                case UO_PostDec:
+                    return expr_has_invalidated_alias(uo->getSubExpr(), st);
+                default:
+                    return false;
+            }
+        }
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+            const AliasVarTargets ptr_targets =
+                resolve_alias_var_ptr_targets(ase->getBase(), st);
+            for (const ValueDecl* tvd : ptr_targets.vars) {
+                const auto ait = st.aliases.find(tvd);
+                if (ait != st.aliases.end() && ait->second.invalidated) return true;
+            }
+            return false;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) {
+                return expr_has_invalidated_alias(bo->getLHS(), st) ||
+                       expr_has_invalidated_alias(bo->getRHS(), st);
+            }
+            return false;
+        }
+        if (const auto* me = dyn_cast<MemberExpr>(e)) {
+            if (const std::optional<unsigned> fidx = extract_member_tuple_index(me)) {
+                TupleElementAliasList pair_elems;
+                extract_tuple_elem_aliases_from_base(me->getBase(), me->isArrow(), st, pair_elems);
+                for (const TupleElementAlias& entry : pair_elems) {
+                    if (entry.index == *fidx && entry.info.invalidated) return true;
+                }
+            }
+            return false;
+        }
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            const OverloadedOperatorKind ook = ocall->getOperator();
+            if ((ook == OO_Plus || ook == OO_Minus || ook == OO_PlusPlus ||
+                 ook == OO_MinusMinus) &&
+                ocall->getNumArgs() >= 1) {
+                return expr_has_invalidated_alias(ocall->getArg(0), st);
+            }
+            if (ook != OO_Call) return false;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            const auto exit = st.exchange_aliases.find(call);
+            if (exit != st.exchange_aliases.end()) {
+                return exit->second.info.invalidated;
+            }
+            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+                return expr_has_invalidated_alias(call->getArg(0), st);
+            }
+            if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
+                TupleElementAliasList pair_elems;
+                extract_tuple_elem_aliases(call->getArg(0), st, pair_elems);
+                for (const TupleElementAlias& entry : pair_elems) {
+                    if (entry.index == *idx && entry.info.invalidated) return true;
+                }
+                return false;
+            }
+            if (const std::optional<StdAlgorithmCall> alg = decode_std_algorithm_call(call)) {
+                if ((alg->name == "next" || alg->name == "prev") && alg->num_args >= 1) {
+                    return expr_has_invalidated_alias(call->getArg(alg->first_arg), st);
+                }
+            }
+            return false;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+            if (ctor->getNumArgs() >= 1) {
+                return expr_has_invalidated_alias(ctor->getArg(0), st);
+            }
+            return false;
+        }
+        return false;
+    }
+
+    // Returns true if `base` is (or wraps) a `std::exchange` call whose saved tuple-element
+    // alias at `index` is invalidated.
+    bool expr_has_invalidated_exchange_tuple_elem(const Expr* base,
+                                                  unsigned index,
+                                                  const CfgState& st) const {
+        base = strip_transparent(base);
+        if (!base) return false;
+        if (const auto* cast = dyn_cast<CastExpr>(base)) {
+            switch (cast->getCastKind()) {
+                case CK_LValueToRValue:
+                case CK_NoOp:
+                case CK_DerivedToBase:
+                case CK_UncheckedDerivedToBase:
+                case CK_BaseToDerived:
+                case CK_UserDefinedConversion:
+                case CK_ConstructorConversion:
+                    return expr_has_invalidated_exchange_tuple_elem(cast->getSubExpr(), index, st);
+                default:
+                    return false;
+            }
+        }
+        if (const auto* fcast = dyn_cast<CXXFunctionalCastExpr>(base)) {
+            return expr_has_invalidated_exchange_tuple_elem(fcast->getSubExpr(), index, st);
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(base)) {
+            return expr_has_invalidated_exchange_tuple_elem(cond->getTrueExpr(), index, st) ||
+                   expr_has_invalidated_exchange_tuple_elem(cond->getFalseExpr(), index, st);
+        }
+        if (const auto* call = dyn_cast<CallExpr>(base)) {
+            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+                return expr_has_invalidated_exchange_tuple_elem(call->getArg(0), index, st);
+            }
+            const auto extit = st.exchange_tuple_elem_aliases.find(call);
+            if (extit != st.exchange_tuple_elem_aliases.end()) {
+                for (const TupleElementAlias& entry : extit->second) {
+                    if (entry.index == index && entry.info.invalidated) return true;
+                }
+            }
+            return false;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(base)) {
+            if (ctor->getNumArgs() == 1) {
+                return expr_has_invalidated_exchange_tuple_elem(ctor->getArg(0), index, st);
+            }
+            return false;
+        }
+        return false;
+    }
+
+    // Returns true if `e` derives its alias value from a `std::exchange` result that was
+    // already invalidated. When `unwarned_only` is true, ignores `exchange_aliases` entries
+    // whose `arg 0` already emitted an InvalidatedAlias diagnostic and does not recurse into
+    // tuple-element accesses (`MemberExpr`/`std::get`) which are checked independently.
+    bool expr_has_invalidated_exchange_alias(const Expr* e,
+                                             const CfgState& st,
+                                             bool unwarned_only = false) const {
+        e = strip_transparent(e);
+        if (!e) return false;
+        if (const auto* cast = dyn_cast<CastExpr>(e)) {
+            switch (cast->getCastKind()) {
+                case CK_LValueToRValue:
+                case CK_NoOp:
+                case CK_DerivedToBase:
+                case CK_UncheckedDerivedToBase:
+                case CK_BaseToDerived:
+                case CK_BitCast:
+                case CK_AddressSpaceConversion:
+                case CK_UserDefinedConversion:
+                case CK_ConstructorConversion:
+                    return expr_has_invalidated_exchange_alias(cast->getSubExpr(), st,
+                                                               unwarned_only);
+                default:
+                    return false;
+            }
+        }
+        if (const auto* fcast = dyn_cast<CXXFunctionalCastExpr>(e)) {
+            return expr_has_invalidated_exchange_alias(fcast->getSubExpr(), st, unwarned_only);
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+            return expr_has_invalidated_exchange_alias(cond->getTrueExpr(), st, unwarned_only) ||
+                   expr_has_invalidated_exchange_alias(cond->getFalseExpr(), st, unwarned_only);
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            const auto op = uo->getOpcode();
+            if (op == UO_PreInc || op == UO_PostInc || op == UO_PreDec || op == UO_PostDec) {
+                return expr_has_invalidated_exchange_alias(uo->getSubExpr(), st, unwarned_only);
+            }
+            return false;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) {
+                return expr_has_invalidated_exchange_alias(bo->getLHS(), st, unwarned_only) ||
+                       expr_has_invalidated_exchange_alias(bo->getRHS(), st, unwarned_only);
+            }
+            return false;
+        }
+        if (const auto* me = dyn_cast<MemberExpr>(e)) {
+            if (!unwarned_only && !me->isArrow()) {
+                if (const std::optional<unsigned> fidx = extract_member_tuple_index(me)) {
+                    return expr_has_invalidated_exchange_tuple_elem(me->getBase(), *fidx, st);
+                }
+            }
+            return false;
+        }
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            const OverloadedOperatorKind ook = ocall->getOperator();
+            if ((ook == OO_Plus || ook == OO_Minus || ook == OO_PlusPlus ||
+                 ook == OO_MinusMinus) &&
+                ocall->getNumArgs() >= 1) {
+                return expr_has_invalidated_exchange_alias(ocall->getArg(0), st, unwarned_only);
+            }
+            if (ook != OO_Call) return false;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            const auto exit = st.exchange_aliases.find(call);
+            if (exit != st.exchange_aliases.end()) {
+                return exit->second.info.invalidated &&
+                       (!unwarned_only || !exit->second.arg0_already_warned);
+            }
+            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+                return expr_has_invalidated_exchange_alias(call->getArg(0), st, unwarned_only);
+            }
+            if (!unwarned_only) {
+                if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
+                    return expr_has_invalidated_exchange_tuple_elem(call->getArg(0), *idx, st);
+                }
+            }
+            if (const std::optional<StdAlgorithmCall> alg = decode_std_algorithm_call(call)) {
+                if ((alg->name == "next" || alg->name == "prev") && alg->num_args >= 1) {
+                    return expr_has_invalidated_exchange_alias(call->getArg(alg->first_arg), st,
+                                                               unwarned_only);
+                }
+            }
+            return false;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+            if (ctor->getNumArgs() >= 1) {
+                return expr_has_invalidated_exchange_alias(ctor->getArg(0), st, unwarned_only);
             }
             return false;
         }
@@ -4253,22 +4622,84 @@ private:
         }
     }
 
-    void transfer_swap_alias_states(const AliasVarTargets& lhs,
-                                    const AliasVarTargets& rhs,
-                                    CfgState& st) const {
-        if (lhs.vars.empty() && rhs.vars.empty()) return;
+    struct SwapAliasSlot {
+        AliasVarTargets alias_targets;
+        std::optional<TupleElemAccess> tuple_elem;
 
-        auto collect_alias = [&](const AliasVarTargets& targets) -> std::optional<AliasInfo> {
+        bool has_targets() const {
+            return !alias_targets.vars.empty() ||
+                   (tuple_elem && !tuple_elem->targets.vars.empty());
+        }
+
+        bool is_must_alias() const {
+            if (!alias_targets.vars.empty()) {
+                return alias_targets.is_must_alias && alias_targets.vars.size() == 1;
+            }
+            if (tuple_elem) {
+                return tuple_elem->targets.is_must_alias && tuple_elem->targets.vars.size() == 1;
+            }
+            return false;
+        }
+
+        bool is_same_must_target(const SwapAliasSlot& other) const {
+            if (!is_must_alias() || !other.is_must_alias()) return false;
+            if (!alias_targets.vars.empty() && !other.alias_targets.vars.empty()) {
+                return alias_targets.vars[0] == other.alias_targets.vars[0];
+            }
+            if (tuple_elem && other.tuple_elem) {
+                return tuple_elem->targets.vars[0] == other.tuple_elem->targets.vars[0] &&
+                       tuple_elem->index == other.tuple_elem->index;
+            }
+            return false;
+        }
+    };
+
+    SwapAliasSlot resolve_swap_alias_slot(const Expr* e,
+                                          const CfgState& st,
+                                          bool is_arrow = false) const {
+        SwapAliasSlot slot;
+        slot.alias_targets = is_arrow ? resolve_alias_var_ptr_targets(e, st)
+                                      : resolve_alias_var_targets(e, st);
+        if (slot.alias_targets.vars.empty() && !is_arrow) {
+            slot.tuple_elem = extract_tuple_elem_access(e, st);
+        }
+        return slot;
+    }
+
+    void transfer_swap_alias_slots(const SwapAliasSlot& lhs,
+                                   const SwapAliasSlot& rhs,
+                                   CfgState& st) const {
+        if (!lhs.has_targets() && !rhs.has_targets()) return;
+        if (lhs.is_same_must_target(rhs)) return;
+
+        auto collect_slot = [&](const SwapAliasSlot& slot) -> std::optional<AliasInfo> {
             AliasInfo combined;
             bool has_any = false;
-            for (const ValueDecl* v : targets.vars) {
-                const auto it = st.aliases.find(v);
-                if (it != st.aliases.end()) {
-                    if (!has_any) {
-                        combined = it->second;
-                        has_any = true;
-                    } else {
-                        combined.join_from(it->second);
+            if (!slot.alias_targets.vars.empty()) {
+                for (const ValueDecl* v : slot.alias_targets.vars) {
+                    const auto it = st.aliases.find(v);
+                    if (it != st.aliases.end()) {
+                        if (!has_any) {
+                            combined = it->second;
+                            has_any = true;
+                        } else {
+                            combined.join_from(it->second);
+                        }
+                    }
+                }
+            } else if (slot.tuple_elem) {
+                const unsigned idx = slot.tuple_elem->index;
+                for (const ValueDecl* v : slot.tuple_elem->targets.vars) {
+                    const auto tit = st.tuple_elem_aliases.find(v);
+                    if (tit == st.tuple_elem_aliases.end()) continue;
+                    for (const TupleElementAlias& elem : tit->second) {
+                        if (elem.index != idx) continue;
+                        if (!has_any) {
+                            combined = elem.info;
+                            has_any = true;
+                        } else {
+                            combined.join_from(elem.info);
+                        }
                     }
                 }
             }
@@ -4276,47 +4707,122 @@ private:
             return combined;
         };
 
-        const std::optional<AliasInfo> lhs_in = collect_alias(lhs);
-        const std::optional<AliasInfo> rhs_in = collect_alias(rhs);
-
-        if (lhs.is_must_alias && lhs.vars.size() == 1 &&
-            rhs.is_must_alias && rhs.vars.size() == 1) {
-            const ValueDecl* a = lhs.vars[0];
-            const ValueDecl* b = rhs.vars[0];
-            if (a == b) return;
-            if (rhs_in) {
-                st.aliases[a] = *rhs_in;
-            } else {
-                st.aliases.erase(a);
-            }
-            if (lhs_in) {
-                st.aliases[b] = *lhs_in;
-            } else {
-                st.aliases.erase(b);
-            }
-            return;
-        }
-
-        auto apply_side = [&](const AliasVarTargets& dst, const std::optional<AliasInfo>& incoming) {
-            if (dst.is_must_alias && dst.vars.size() == 1) {
-                if (incoming) {
-                    st.aliases[dst.vars[0]] = *incoming;
-                } else {
-                    st.aliases.erase(dst.vars[0]);
-                }
-            } else if (incoming) {
-                for (const ValueDecl* v : dst.vars) {
-                    auto it = st.aliases.find(v);
-                    if (it == st.aliases.end()) {
-                        st.aliases[v] = *incoming;
+        auto apply_slot = [&](const SwapAliasSlot& dst, const std::optional<AliasInfo>& incoming) {
+            if (!dst.alias_targets.vars.empty()) {
+                if (dst.alias_targets.is_must_alias && dst.alias_targets.vars.size() == 1) {
+                    if (incoming) {
+                        st.aliases[dst.alias_targets.vars[0]] = *incoming;
                     } else {
-                        it->second.join_from(*incoming);
+                        st.aliases.erase(dst.alias_targets.vars[0]);
+                    }
+                } else if (incoming) {
+                    for (const ValueDecl* v : dst.alias_targets.vars) {
+                        auto it = st.aliases.find(v);
+                        if (it == st.aliases.end()) {
+                            st.aliases[v] = *incoming;
+                        } else {
+                            it->second.join_from(*incoming);
+                        }
+                    }
+                }
+                return;
+            }
+            if (dst.tuple_elem && !dst.tuple_elem->targets.vars.empty()) {
+                const unsigned idx = dst.tuple_elem->index;
+                if (dst.tuple_elem->targets.is_must_alias &&
+                    dst.tuple_elem->targets.vars.size() == 1) {
+                    const ValueDecl* target = dst.tuple_elem->targets.vars[0];
+                    auto tit = st.tuple_elem_aliases.find(target);
+                    if (tit != st.tuple_elem_aliases.end()) {
+                        auto& elems = tit->second;
+                        elems.erase(std::remove_if(elems.begin(), elems.end(),
+                                                   [idx](const TupleElementAlias& e) {
+                                                       return e.index == idx;
+                                                   }),
+                                    elems.end());
+                        if (incoming) {
+                            add_tuple_elem_alias(elems, idx, *incoming);
+                        }
+                        if (elems.empty()) {
+                            st.tuple_elem_aliases.erase(tit);
+                        }
+                    } else if (incoming) {
+                        TupleElementAliasList elems;
+                        add_tuple_elem_alias(elems, idx, *incoming);
+                        st.tuple_elem_aliases[target] = std::move(elems);
+                    }
+                } else if (incoming) {
+                    for (const ValueDecl* target : dst.tuple_elem->targets.vars) {
+                        add_tuple_elem_alias(st.tuple_elem_aliases[target], idx, *incoming);
                     }
                 }
             }
         };
-        apply_side(lhs, rhs_in);
-        apply_side(rhs, lhs_in);
+
+        const std::optional<AliasInfo> lhs_in = collect_slot(lhs);
+        const std::optional<AliasInfo> rhs_in = collect_slot(rhs);
+
+        if (rhs.is_must_alias() && !lhs.is_must_alias()) {
+            apply_slot(rhs, lhs_in);
+            apply_slot(lhs, rhs_in);
+        } else {
+            apply_slot(lhs, rhs_in);
+            apply_slot(rhs, lhs_in);
+        }
+    }
+
+    void transfer_swap_tuple_elem_aliases(const TupleVarTargets& lhs,
+                                          const TupleVarTargets& rhs,
+                                          CfgState& st) const {
+        if (lhs.vars.empty() && rhs.vars.empty()) return;
+
+        if (lhs.is_must_alias && lhs.vars.size() == 1 &&
+            rhs.is_must_alias && rhs.vars.size() == 1 &&
+            lhs.vars[0] == rhs.vars[0]) {
+            return;
+        }
+
+        auto collect_tuple = [&](const TupleVarTargets& targets) -> TupleElementAliasList {
+            TupleElementAliasList combined;
+            for (const ValueDecl* v : targets.vars) {
+                const auto it = st.tuple_elem_aliases.find(v);
+                if (it == st.tuple_elem_aliases.end()) continue;
+                for (const TupleElementAlias& elem : it->second) {
+                    add_tuple_elem_alias(combined, elem.index, elem.info);
+                }
+            }
+            return combined;
+        };
+
+        auto apply_tuple = [&](const TupleVarTargets& dst,
+                               const TupleElementAliasList& incoming) {
+            if (dst.is_must_alias && dst.vars.size() == 1) {
+                if (!incoming.empty()) {
+                    st.tuple_elem_aliases[dst.vars[0]] = incoming;
+                } else {
+                    st.tuple_elem_aliases.erase(dst.vars[0]);
+                }
+            } else if (!incoming.empty()) {
+                for (const ValueDecl* v : dst.vars) {
+                    auto& elems = st.tuple_elem_aliases[v];
+                    for (const TupleElementAlias& entry : incoming) {
+                        add_tuple_elem_alias(elems, entry.index, entry.info);
+                    }
+                }
+            }
+        };
+
+        const TupleElementAliasList lhs_in = collect_tuple(lhs);
+        const TupleElementAliasList rhs_in = collect_tuple(rhs);
+        if (lhs_in.empty() && rhs_in.empty()) return;
+
+        if (rhs.is_must_alias && !lhs.is_must_alias) {
+            apply_tuple(rhs, lhs_in);
+            apply_tuple(lhs, rhs_in);
+        } else {
+            apply_tuple(lhs, rhs_in);
+            apply_tuple(rhs, lhs_in);
+        }
     }
 
     // If `arg` is `std::move(c)` where `c` is a container-like record object, populate `out` with
@@ -4396,7 +4902,7 @@ private:
             if (!origins.empty()) {
                 AliasInfo info;
                 info.origins = std::move(origins);
-                info.invalidated = false;
+                info.invalidated = expr_has_invalidated_exchange_alias(rhs, st);
                 info.is_iterator = false;
                 if (const std::optional<TupleElemAccess> tea = extract_tuple_elem_access(rhs, st)) {
                     for (const ValueDecl* tvd : tea->targets.vars) {
@@ -4511,7 +5017,7 @@ private:
         if (!origins.empty()) {
             AliasInfo info;
             info.origins = std::move(origins);
-            info.invalidated = false;
+            info.invalidated = expr_has_invalidated_exchange_alias(rhs, st);
             info.is_iterator = is_iterator_like_type(vty) || expr_produces_iterator(rhs, st);
             st.aliases[cvd] = std::move(info);
         } else {
@@ -4631,7 +5137,7 @@ private:
         if (!origins.empty()) {
             AliasInfo info;
             info.origins = std::move(origins);
-            info.invalidated = false;
+            info.invalidated = expr_has_invalidated_exchange_alias(rhs, st);
             info.is_iterator = is_iterator_like_type(vty) || expr_produces_iterator(rhs, st);
             auto it = st.aliases.find(cvd);
             if (it == st.aliases.end()) {
@@ -4899,6 +5405,35 @@ private:
         }
     }
 
+    void check_invalidated_exchange_result(const Expr* e,
+                                           SourceLocation diag_loc,
+                                           SourceRange diag_range,
+                                           const CfgState& st,
+                                           bool emit_diags) {
+        if (!emit_diags || !e) return;
+        if (expr_has_invalidated_exchange_alias(e, st, /*unwarned_only=*/true)) {
+            emit_diag(diag_loc,
+                      DiagKind::InvalidatedAlias,
+                      "use of iterator, pointer, or view invalidated by container mutation",
+                      diag_range);
+        }
+    }
+
+    void check_invalidated_exchange_tuple_elem(const Expr* base,
+                                               unsigned index,
+                                               SourceLocation diag_loc,
+                                               SourceRange diag_range,
+                                               const CfgState& st,
+                                               bool emit_diags) {
+        if (!emit_diags || !base) return;
+        if (expr_has_invalidated_exchange_tuple_elem(base, index, st)) {
+            emit_diag(diag_loc,
+                      DiagKind::InvalidatedAlias,
+                      "use of iterator, pointer, or view invalidated by container mutation",
+                      diag_range);
+        }
+    }
+
     void update_tuple_elem_for_targets(const TupleVarTargets& targets,
                                        unsigned index,
                                        QualType elem_ty,
@@ -4913,7 +5448,7 @@ private:
             if (!origins.empty()) {
                 AliasInfo info;
                 info.origins = std::move(origins);
-                info.invalidated = false;
+                info.invalidated = expr_has_invalidated_exchange_alias(rhs, st);
                 info.is_iterator =
                     is_iterator_like_type(elem_ty) || expr_produces_iterator(rhs, st);
                 new_info = std::move(info);
@@ -5410,12 +5945,20 @@ private:
                                           emit_diags);
                     check_invalidated_alias_ptr_deref(me->getBase(), me->getExprLoc(),
                                                       me->getSourceRange(), st, emit_diags);
+                    check_invalidated_exchange_result(me->getBase(), me->getExprLoc(),
+                                                      me->getSourceRange(), st, emit_diags);
                 }
                 if (const std::optional<TupleElemAccess> access =
                         extract_tuple_elem_access(me, st)) {
                     check_invalidated_tuple_elem(access->targets, access->index,
                                                  me->getMemberLoc(), me->getSourceRange(), st,
                                                  emit_diags);
+                } else if (!me->isArrow()) {
+                    if (const std::optional<unsigned> fidx = extract_member_tuple_index(me)) {
+                        check_invalidated_exchange_tuple_elem(me->getBase(), *fidx,
+                                                              me->getMemberLoc(),
+                                                              me->getSourceRange(), st, emit_diags);
+                    }
                 }
             }
             return;
@@ -5430,6 +5973,8 @@ private:
                 check_moved_ptr_deref(ase->getBase(), ase->getExprLoc(), ase->getSourceRange(), st,
                                       emit_diags);
                 check_invalidated_alias_ptr_deref(ase->getBase(), ase->getExprLoc(),
+                                                  ase->getSourceRange(), st, emit_diags);
+                check_invalidated_exchange_result(ase->getBase(), ase->getExprLoc(),
                                                   ase->getSourceRange(), st, emit_diags);
             }
             return;
@@ -5464,6 +6009,8 @@ private:
                     check_moved_ptr_deref(uo->getSubExpr(), uo->getOperatorLoc(),
                                           uo->getSourceRange(), st, emit_diags);
                     check_invalidated_alias_ptr_deref(uo->getSubExpr(), uo->getOperatorLoc(),
+                                                      uo->getSourceRange(), st, emit_diags);
+                    check_invalidated_exchange_result(uo->getSubExpr(), uo->getOperatorLoc(),
                                                       uo->getSourceRange(), st, emit_diags);
                 } else if (uo->isIncrementDecrementOp()) {
                     if (const VarDecl* sub_vd = extract_direct_local_var(uo->getSubExpr())) {
@@ -5638,6 +6185,12 @@ private:
             }
             if (st.halted()) return;
 
+            if ((ook == OO_Star || ook == OO_Arrow || ook == OO_Subscript) &&
+                ocall->getNumArgs() >= 1) {
+                check_invalidated_exchange_result(ocall->getArg(0), ocall->getExprLoc(),
+                                                  ocall->getSourceRange(), st, emit_diags);
+            }
+
             // Check (b): mutating operator like `s += "abc"` or `unordered_map::operator[]`.
             const InvalidationKind inv_kind =
                 md ? container_invalidation_kind(md)
@@ -5753,6 +6306,11 @@ private:
             }
             if (st.halted()) return;
 
+            if (!is_arrow && obj) {
+                check_invalidated_exchange_result(obj, mcall->getExprLoc(),
+                                                  mcall->getSourceRange(), st, emit_diags);
+            }
+
             // Check (c): async-retained method parameter or member container storing callback.
             if (md) {
                 for (unsigned i = 0; i < mcall->getNumArgs(); ++i) {
@@ -5787,12 +6345,16 @@ private:
                     resolve_movable_targets(mcall->getArg(0), st);
                 transfer_swap_move_states(obj_movable, arg_movable, st);
 
-                const AliasVarTargets obj_alias = is_arrow
-                                                      ? resolve_alias_var_ptr_targets(obj, st)
-                                                      : resolve_alias_var_targets(obj, st);
-                const AliasVarTargets arg_alias =
-                    resolve_alias_var_targets(mcall->getArg(0), st);
-                transfer_swap_alias_states(obj_alias, arg_alias, st);
+                const SwapAliasSlot obj_slot = resolve_swap_alias_slot(obj, st, is_arrow);
+                const SwapAliasSlot arg_slot =
+                    resolve_swap_alias_slot(mcall->getArg(0), st, false);
+                transfer_swap_alias_slots(obj_slot, arg_slot, st);
+
+                const TupleVarTargets obj_tuple = resolve_tuple_var_targets(obj, st, is_arrow);
+                const TupleVarTargets arg_tuple =
+                    resolve_tuple_var_targets(mcall->getArg(0), st, false);
+                transfer_swap_tuple_elem_aliases(obj_tuple, arg_tuple, st);
+
                 transfer_swap_ref_lambdas(obj, mcall->getArg(0), is_arrow, st, emit_diags);
             } else if (reset_vd) {
                 st.move_states[reset_vd] = MoveState::Valid;
@@ -5885,6 +6447,11 @@ private:
                 callee && callee->isInStdNamespace() && callee->getIdentifier() &&
                 callee->getName() == "exchange" && call->getNumArgs() == 2;
 
+            // Record whether `arg 0` of `std::exchange(obj, new_val)` was already invalidated
+            // before evaluating arguments (so its own evaluation will diagnose it).
+            const bool exchange_arg0_was_invalidated =
+                is_std_exchange && expr_has_invalidated_alias(call->getArg(0), st);
+
             // Evaluate callee first.
             check_and_transfer(call->getCallee(), st, emit_diags, current_fn, cfg_stmts,
                                unevaluated_stmts, false);
@@ -5909,17 +6476,48 @@ private:
                         extract_tuple_elem_access(call, st)) {
                     check_invalidated_tuple_elem(access->targets, access->index, call->getExprLoc(),
                                                  call->getSourceRange(), st, emit_diags);
+                } else if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
+                    check_invalidated_exchange_tuple_elem(call->getArg(0), *idx, call->getExprLoc(),
+                                                          call->getSourceRange(), st, emit_diags);
                 }
             }
 
-            // Capture incoming MoveState and pre-exchange callback/borrow state for
+            // Capture incoming MoveState and pre-exchange callback/borrow/alias state for
             // `std::exchange(obj, new_val)` BEFORE `consume_moved_expr` or updating `obj`.
             MoveState exchange_incoming = MoveState::Valid;
             bool exchange_old_ref_lambda = false;
             bool exchange_old_local_borrow = false;
+            std::optional<ExchangeAliasState> exchange_old_alias;
+            TupleElementAliasList exchange_old_tuple_elems;
             if (is_std_exchange) {
-                exchange_old_ref_lambda = find_escaping_lambda(call->getArg(0), st).has_value();
-                exchange_old_local_borrow = expr_borrows_local_storage(call->getArg(0), st);
+                const Expr* ex_arg0 = call->getArg(0);
+                exchange_old_ref_lambda = find_escaping_lambda(ex_arg0, st).has_value();
+                exchange_old_local_borrow = expr_borrows_local_storage(ex_arg0, st);
+
+                const QualType ex_arg0_ty =
+                    ex_arg0->getType().getNonReferenceType().getCanonicalType();
+                const bool ex_arg0_can_alias =
+                    can_hold_container_alias(ex_arg0_ty) || expr_produces_iterator(ex_arg0, st);
+                if (ex_arg0_can_alias) {
+                    ContainerKeyList origins;
+                    extract_alias_origins(ex_arg0, st, origins,
+                                          is_non_owning_view_type(ex_arg0_ty));
+                    const bool old_invalidated = expr_has_invalidated_alias(ex_arg0, st);
+                    if (!origins.empty() || old_invalidated) {
+                        ExchangeAliasState saved;
+                        saved.info.origins = std::move(origins);
+                        saved.info.invalidated = old_invalidated;
+                        saved.info.is_iterator =
+                            is_iterator_like_type(ex_arg0_ty) ||
+                            expr_produces_iterator(ex_arg0, st);
+                        saved.arg0_already_warned = exchange_arg0_was_invalidated;
+                        exchange_old_alias = std::move(saved);
+                    }
+                }
+                if (!ex_arg0_can_alias || is_std_ranges_subrange_type(ex_arg0_ty)) {
+                    extract_tuple_elem_aliases(ex_arg0, st, exchange_old_tuple_elems);
+                }
+
                 const Expr* new_val = strip_place_casts(call->getArg(1));
                 while (const auto* inner_call = dyn_cast_or_null<CallExpr>(new_val)) {
                     if (is_std_move_or_forward_call(inner_call) && inner_call->getNumArgs() == 1) {
@@ -5970,6 +6568,16 @@ private:
                 } else {
                     st.exchange_local_borrows.erase(call);
                 }
+                if (exchange_old_alias) {
+                    st.exchange_aliases[call] = std::move(*exchange_old_alias);
+                } else {
+                    st.exchange_aliases.erase(call);
+                }
+                if (!exchange_old_tuple_elems.empty()) {
+                    st.exchange_tuple_elem_aliases[call] = std::move(exchange_old_tuple_elems);
+                } else {
+                    st.exchange_tuple_elem_aliases.erase(call);
+                }
                 const CallbackVarTargets ex_targets =
                     resolve_callback_targets(call->getArg(0), st);
                 const bool tracks_ex_target =
@@ -6000,11 +6608,23 @@ private:
                     st.invalidate_containers(cks);
                 }
                 const AliasVarTargets obj_alias = resolve_alias_var_targets(call->getArg(0), st);
-                if (obj_alias.is_must_alias && obj_alias.vars.size() == 1) {
-                    update_alias_for_decl(obj_alias.vars[0], call->getArg(1), st);
+                if (!obj_alias.vars.empty()) {
+                    if (obj_alias.is_must_alias && obj_alias.vars.size() == 1) {
+                        update_alias_for_decl(obj_alias.vars[0], call->getArg(1), st);
+                    } else {
+                        for (const ValueDecl* tvd : obj_alias.vars) {
+                            weak_update_alias_for_decl(tvd, call->getArg(1), st);
+                        }
+                    }
+                } else if (const std::optional<TupleElemAccess> obj_tuple_elem =
+                               extract_tuple_elem_access(call->getArg(0), st)) {
+                    update_tuple_elem_for_targets(obj_tuple_elem->targets, obj_tuple_elem->index,
+                                                  obj_tuple_elem->elem_type, call->getArg(1), st);
                 } else {
-                    for (const ValueDecl* tvd : obj_alias.vars) {
-                        weak_update_alias_for_decl(tvd, call->getArg(1), st);
+                    const TupleVarTargets obj_tuple_vars =
+                        resolve_tuple_var_targets(call->getArg(0), st);
+                    if (!obj_tuple_vars.vars.empty()) {
+                        update_whole_tuple_for_targets(obj_tuple_vars, call->getArg(1), st);
                     }
                 }
             }
@@ -6016,9 +6636,14 @@ private:
                 const MovableTargets a1 = resolve_movable_targets(call->getArg(1), st);
                 transfer_swap_move_states(a0, a1, st);
 
-                const AliasVarTargets al0 = resolve_alias_var_targets(call->getArg(0), st);
-                const AliasVarTargets al1 = resolve_alias_var_targets(call->getArg(1), st);
-                transfer_swap_alias_states(al0, al1, st);
+                const SwapAliasSlot slot0 = resolve_swap_alias_slot(call->getArg(0), st, false);
+                const SwapAliasSlot slot1 = resolve_swap_alias_slot(call->getArg(1), st, false);
+                transfer_swap_alias_slots(slot0, slot1, st);
+
+                const TupleVarTargets t0 = resolve_tuple_var_targets(call->getArg(0), st, false);
+                const TupleVarTargets t1 = resolve_tuple_var_targets(call->getArg(1), st, false);
+                transfer_swap_tuple_elem_aliases(t0, t1, st);
+
                 transfer_swap_ref_lambdas(call->getArg(0), call->getArg(1), false, st, emit_diags);
 
                 for (unsigned i = 0; i < 2; ++i) {

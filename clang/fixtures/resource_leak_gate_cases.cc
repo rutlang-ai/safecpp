@@ -1,0 +1,789 @@
+#include "safecpp/linear_type.h"
+
+#include <cstddef>
+
+extern "C" {
+struct FILE {
+    int dummy;
+};
+struct DIR {
+    int dummy;
+};
+
+int open(const char* path, int flags, ...);
+int openat(int dirfd, const char* path, int flags, ...);
+int creat(const char* path, unsigned mode);
+int socket(int domain, int type, int protocol);
+int accept(int sockfd, void* addr, unsigned* addrlen);
+int accept4(int sockfd, void* addr, unsigned* addrlen, int flags);
+int dup(int oldfd);
+int dup2(int oldfd, int newfd);
+int dup3(int oldfd, int newfd, int flags);
+int epoll_create(int size);
+int epoll_create1(int flags);
+int eventfd(unsigned initval, int flags);
+int timerfd_create(int clockid, int flags);
+int signalfd(int fd, const void* mask, int flags);
+int memfd_create(const char* name, unsigned flags);
+int close(int fd);
+long read(int fd, void* buf, size_t count);
+long write(int fd, const void* buf, size_t count);
+
+FILE* fopen(const char* path, const char* mode);
+FILE* fdopen(int fd, const char* mode);
+FILE* freopen(const char* path, const char* mode, FILE* stream);
+FILE* tmpfile(void);
+int fclose(FILE* stream);
+int fgetc(FILE* stream);
+
+FILE* popen(const char* cmd, const char* type);
+int pclose(FILE* stream);
+
+DIR* opendir(const char* name);
+DIR* fdopendir(int fd);
+int closedir(DIR* dirp);
+void* readdir(DIR* dirp);
+
+void* dlopen(const char* filename, int flags);
+int dlclose(void* handle);
+void* dlsym(void* handle, const char* symbol);
+
+[[noreturn]] void fatal_trap(const char* msg);
+}  // extern "C"
+
+namespace std {
+using ::FILE;
+using ::fclose;
+using ::fopen;
+}  // namespace std
+
+// Custom user-annotated resources
+struct GpuHandle {
+    int id;
+};
+struct AudioHandle {
+    int id;
+};
+
+SAFECPP_ACQUIRE_RESOURCE("gpu") GpuHandle* acquire_gpu();
+void acquire_gpu_out(SAFECPP_ACQUIRE_RESOURCE("gpu") GpuHandle** out);
+bool try_acquire_gpu_ref(SAFECPP_ACQUIRE_RESOURCE("gpu") GpuHandle*& out);
+void release_gpu(SAFECPP_RELEASE_RESOURCE("gpu") GpuHandle* h);
+void escape_gpu(SAFECPP_ESCAPE_RESOURCE("gpu") GpuHandle* h);
+void use_gpu(GpuHandle* h);
+
+SAFECPP_ACQUIRE_RESOURCE("audio") AudioHandle* acquire_audio();
+void release_audio(SAFECPP_RELEASE_RESOURCE("audio") void* h);
+
+SAFECPP_ACQUIRE_RESOURCE("custom_id") int acquire_custom_id();
+void release_custom_id(SAFECPP_RELEASE_RESOURCE("custom_id") int id);
+
+void escape_fd(SAFECPP_ESCAPE_RESOURCE("fd") int fd);
+
+struct GpuPool {
+    SAFECPP_ACQUIRE_RESOURCE("gpu") GpuHandle* create();
+    void destroy(SAFECPP_RELEASE_RESOURCE("gpu") GpuHandle* h);
+};
+
+// RAII wrapper (non-trivial destructor) -> escapes handle
+struct FdGuard {
+    int fd;
+    explicit FdGuard(int f) : fd(f) {}
+    ~FdGuard() {
+        if (fd >= 0) close(fd);
+    }
+};
+
+// RAII aggregate with a RAII member (also non-trivial destructor)
+struct OuterGuard {
+    FdGuard inner;
+};
+
+// Non-RAII reader (trivial destructor) -> does NOT escape handle
+struct PlainFdReader {
+    int fd;
+    explicit PlainFdReader(int f) : fd(f) {}
+    long peek(char* buf) const { return read(fd, buf, 1); }
+};
+
+struct FdHolder {
+    int fd = -1;
+};
+
+struct CtorOwningFd {
+    int fd;
+    explicit CtorOwningFd(const char* p) : fd(open(p, 0)) {}
+    ~CtorOwningFd() {
+        if (fd >= 0) close(fd);
+    }
+};
+
+static int g_fd = -1;
+static FILE* g_file = nullptr;
+
+// ============================================================================
+// 1. Clean (no warning) POSIX & C cases
+// ============================================================================
+
+void ok_open_guard_lt_zero() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    char buf[4];
+    (void)read(fd, buf, sizeof(buf));
+    close(fd);
+}
+
+void ok_open_guard_ge_zero() {
+    int fd = open("a", 0);
+    if (fd >= 0) {
+        close(fd);
+    }
+}
+
+void ok_open_guard_eq_neg1() {
+    int fd = open("a", 0);
+    if (fd == -1) return;
+    close(fd);
+}
+
+void ok_open_guard_ne_neg1() {
+    int fd = open("a", 0);
+    if (fd != -1) {
+        close(fd);
+    }
+}
+
+void ok_open_assign_in_cond() {
+    int fd = -1;
+    if ((fd = open("a", 0)) < 0) return;
+    close(fd);
+}
+
+void ok_open_if_init_stmt() {
+    if (int fd = open("a", 0); fd >= 0) {
+        close(fd);
+    }
+}
+
+void ok_all_fd_acquirers(int base_fd) {
+    int a = openat(base_fd, "x", 0);
+    if (a >= 0) close(a);
+    int b = creat("x", 0644);
+    if (b >= 0) close(b);
+    int c = socket(2, 1, 0);
+    if (c >= 0) close(c);
+    int d = accept(base_fd, nullptr, nullptr);
+    if (d >= 0) close(d);
+    int e = accept4(base_fd, nullptr, nullptr, 0);
+    if (e >= 0) close(e);
+    int f = dup(base_fd);
+    if (f >= 0) close(f);
+    int g = dup2(base_fd, 5);
+    if (g >= 0) close(g);
+    int h = dup3(base_fd, 6, 0);
+    if (h >= 0) close(h);
+    int i = epoll_create(1);
+    if (i >= 0) close(i);
+    int j = epoll_create1(0);
+    if (j >= 0) close(j);
+    int k = eventfd(0, 0);
+    if (k >= 0) close(k);
+    int l = timerfd_create(0, 0);
+    if (l >= 0) close(l);
+    int m = signalfd(-1, nullptr, 0);
+    if (m >= 0) close(m);
+    int n = memfd_create("m", 0);
+    if (n >= 0) close(n);
+}
+
+void ok_fopen_guards() {
+    FILE* f1 = fopen("a", "r");
+    if (!f1) return;
+    (void)fgetc(f1);
+    fclose(f1);
+
+    FILE* f2 = std::fopen("b", "r");
+    if (f2 != nullptr) {
+        std::fclose(f2);
+    }
+
+    if (FILE* f3 = fopen("c", "r")) {
+        fclose(f3);
+    }
+
+    FILE* f4 = tmpfile();
+    if (f4 == nullptr) return;
+    fclose(f4);
+}
+
+void ok_fdopen_escapes_fd() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    FILE* f = fdopen(fd, "r");
+    if (!f) return;
+    fclose(f);
+}
+
+void ok_freopen_replaces_stream() {
+    FILE* f = fopen("a", "r");
+    if (!f) return;
+    f = freopen("b", "r", f);
+    if (!f) return;
+    fclose(f);
+}
+
+void ok_popen_pclose() {
+    FILE* p = popen("ls", "r");
+    if (!p) return;
+    (void)fgetc(p);
+    pclose(p);
+}
+
+void ok_dir_and_fdopendir() {
+    DIR* d1 = opendir(".");
+    if (!d1) return;
+    (void)readdir(d1);
+    closedir(d1);
+
+    int fd = open(".", 0);
+    if (fd < 0) return;
+    DIR* d2 = fdopendir(fd);
+    if (!d2) return;
+    closedir(d2);
+}
+
+void ok_dlopen_dlclose() {
+    void* h = dlopen("libfoo.so", 1);
+    if (!h) return;
+    (void)dlsym(h, "sym");
+    dlclose(h);
+}
+
+void ok_reset_after_close(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    if (cond) {
+        close(fd);
+        fd = -1;
+    }
+    if (fd >= 0) {
+        close(fd);
+        fd = -1;
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+
+    FILE* f = fopen("a", "r");
+    if (!f) return;
+    fclose(f);
+    f = nullptr;
+    if (f != nullptr) {
+        fclose(f);
+    }
+}
+
+void ok_reacquire_after_close() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    close(fd);
+    fd = open("b", 0);
+    if (fd < 0) return;
+    close(fd);
+}
+
+void ok_loop_scoped_and_reacquire() {
+    for (int i = 0; i < 3; ++i) {
+        int fd = open("a", 0);
+        if (fd < 0) continue;
+        close(fd);
+    }
+
+    int fd = -1;
+    for (int i = 0; i < 3; ++i) {
+        if (fd >= 0) {
+            close(fd);
+            fd = -1;
+        }
+        fd = open("b", 0);
+    }
+    if (fd >= 0) close(fd);
+}
+
+void ok_goto_cleanup(bool cond) {
+    int fd1 = -1;
+    int fd2 = -1;
+    fd1 = open("a", 0);
+    if (fd1 < 0) goto cleanup;
+    if (cond) goto cleanup;
+    fd2 = open("b", 0);
+    if (fd2 < 0) goto cleanup;
+cleanup:
+    if (fd2 >= 0) close(fd2);
+    if (fd1 >= 0) close(fd1);
+}
+
+void ok_bool_guard_var() {
+    int fd = open("a", 0);
+    bool valid = (fd >= 0);
+    if (!valid) return;
+    close(fd);
+}
+
+void ok_local_alias_transfer() {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return;
+    int fd2 = fd1;
+    close(fd2);
+}
+
+void ok_unevaluated() {
+    (void)sizeof(open("a", 0));
+    using T = decltype(fopen("a", "r"));
+    (void)sizeof(T);
+}
+
+void ok_noreturn_trap_path(bool fatal) {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    if (fatal) fatal_trap("fatal");
+    close(fd);
+}
+
+void ok_noreturn_unconditional() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    fatal_trap("always fatal");
+}
+
+// ============================================================================
+// 2. Clean (no warning) Escape cases
+// ============================================================================
+
+int ok_escape_return() {
+    int fd = open("a", 0);
+    return fd;
+}
+
+FdHolder ok_escape_return_struct() {
+    int fd = open("a", 0);
+    return FdHolder{fd};
+}
+
+void ok_escape_global_and_static() {
+    int fd = open("a", 0);
+    g_fd = fd;
+
+    FILE* f = fopen("a", "r");
+    g_file = f;
+
+    static int s_fd = -1;
+    int fd2 = open("b", 0);
+    s_fd = fd2;
+}
+
+void ok_escape_field_out_array(FdHolder& holder, int* out_ptr, int& out_ref, int arr[2]) {
+    int f1 = open("1", 0);
+    holder.fd = f1;
+
+    int f2 = open("2", 0);
+    *out_ptr = f2;
+
+    int f3 = open("3", 0);
+    out_ref = f3;
+
+    int f4 = open("4", 0);
+    arr[0] = f4;
+}
+
+void ok_escape_annotation() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    escape_fd(fd);
+}
+
+void ok_escape_raii_class() {
+    int fd1 = open("a", 0);
+    FdGuard g1(fd1);
+
+    int fd2 = open("b", 0);
+    FdGuard g2{fd2};
+
+    FdGuard g3(open("c", 0));
+
+    int fd4 = open("d", 0);
+    OuterGuard og{FdGuard(fd4)};
+}
+
+// ============================================================================
+// 3. Clean (no warning) Custom annotation cases
+// ============================================================================
+
+void ok_custom_annotations(GpuPool& pool) {
+    GpuHandle* h1 = acquire_gpu();
+    if (!h1) return;
+    use_gpu(h1);
+    release_gpu(h1);
+
+    GpuHandle* h2 = nullptr;
+    acquire_gpu_out(&h2);
+    if (!h2) return;
+    release_gpu(h2);
+
+    GpuHandle* h3 = nullptr;
+    if (!try_acquire_gpu_ref(h3)) return;
+    release_gpu(h3);
+
+    GpuHandle* h4 = acquire_gpu();
+    if (!h4) return;
+    escape_gpu(h4);
+
+    GpuHandle* h5 = pool.create();
+    if (!h5) return;
+    pool.destroy(h5);
+
+    int cid = acquire_custom_id();
+    if (cid == 0) return;
+    release_custom_id(cid);
+}
+
+template <typename T>
+void ok_template_fn(T) {
+    int fd = open("tmpl", 0);
+    if (fd < 0) return;
+    close(fd);
+}
+
+// ============================================================================
+// 4. Leak diagnostics ("resource handle leaked without release")
+// ============================================================================
+
+void bad_leak_fd() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_leak_file() {
+    FILE* f = fopen("a", "r");
+    if (!f) return;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_leak_popen() {
+    FILE* p = popen("ls", "r");
+    if (!p) return;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_leak_dir() {
+    DIR* d = opendir(".");
+    if (!d) return;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_leak_dl() {
+    void* h = dlopen("libfoo.so", 1);
+    if (!h) return;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_leak_custom_and_out_param() {
+    GpuHandle* h1 = acquire_gpu();
+    if (!h1) return;
+    GpuHandle* h2 = nullptr;
+    acquire_gpu_out(&h2);
+    if (!h2) return;  // expected-warning {{resource handle leaked without release}}
+    release_gpu(h1);
+}  // expected-warning {{resource handle leaked without release}}
+
+int bad_leak_early_return(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    if (cond) return -2;  // expected-warning {{resource handle leaked without release}}
+    close(fd);
+    return 0;
+}
+
+void bad_leak_one_branch(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    if (cond) {
+        close(fd);
+    }
+}  // expected-warning {{resource handle leaked without release}}
+
+long bad_leak_return_read_not_escape() {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    char buf[4];
+    return read(fd, buf, sizeof(buf));  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_leak_in_loop() {
+    for (int i = 0; i < 3; ++i) {
+        int fd = open("a", 0);
+        if (fd < 0) continue;
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_leak_discarded_call() {
+    open("a", 0);  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_leak_trivial_wrapper_not_raii() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    PlainFdReader r(fd);
+    char c;
+    (void)r.peek(&c);
+}  // expected-warning {{resource handle leaked without release}}
+
+template <typename T>
+void bad_template_leak(T) {
+    int fd = open("t", 0);
+    if (fd < 0) return;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_leak() {
+    auto fn = []() {
+        int fd = open("lam", 0);
+        if (fd < 0) return;
+    };  // expected-warning {{resource handle leaked without release}}
+    fn();
+
+    auto gen = [](auto) {
+        int fd = open("gen_lam", 0);
+        if (fd < 0) return;
+    };  // expected-warning {{resource handle leaked without release}}
+    gen(1);
+    gen(2.0);
+}
+
+void bad_wrong_fd_truthy_guard() {
+    int fd = open("a", 0);
+    if (!fd) return;  // expected-warning {{resource handle leaked without release}}
+    close(fd);
+}
+
+// ============================================================================
+// 5. Overwrite leak ("overwriting open resource handle leaks previous resource")
+// ============================================================================
+
+void bad_overwrite_fd() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    fd = open("b", 0);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    if (fd >= 0) close(fd);
+}
+
+void bad_overwrite_file() {
+    FILE* f = fopen("a", "r");
+    if (!f) return;
+    f = fopen("b", "r");  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    if (f) fclose(f);
+}
+
+void bad_overwrite_with_sentinel() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    fd = -1;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+}
+
+void bad_overwrite_out_param() {
+    GpuHandle* h = acquire_gpu();
+    if (!h) return;
+    acquire_gpu_out(&h);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    if (h) release_gpu(h);
+}
+
+void bad_overwrite_in_loop() {
+    int fd = -1;
+    for (int i = 0; i < 3; ++i) {
+        fd = open("a", 0);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    }
+    if (fd >= 0) close(fd);
+}
+
+// ============================================================================
+// 6. Double release/close ("double release/close of resource handle")
+// ============================================================================
+
+void bad_double_close_posix() {
+    int fd = open("a", 0);
+    if (fd >= 0) {
+        close(fd);
+        close(fd);  // expected-warning {{double release/close of resource handle}}
+    }
+
+    FILE* f = fopen("a", "r");
+    if (f) {
+        fclose(f);
+        fclose(f);  // expected-warning {{double release/close of resource handle}}
+    }
+
+    FILE* p = popen("ls", "r");
+    if (p) {
+        pclose(p);
+        pclose(p);  // expected-warning {{double release/close of resource handle}}
+    }
+
+    DIR* d = opendir(".");
+    if (d) {
+        closedir(d);
+        closedir(d);  // expected-warning {{double release/close of resource handle}}
+    }
+
+    void* h = dlopen("libfoo.so", 1);
+    if (h) {
+        dlclose(h);
+        dlclose(h);  // expected-warning {{double release/close of resource handle}}
+    }
+}
+
+void bad_double_close_conditional(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    if (cond) {
+        close(fd);
+    }
+    if (fd >= 0) {
+        close(fd);  // expected-warning {{double release/close of resource handle}}
+    }
+}
+
+void bad_double_release_custom() {
+    GpuHandle* h = acquire_gpu();
+    if (!h) return;
+    release_gpu(h);
+    release_gpu(h);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_alias() {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return;
+    int fd2 = fd1;
+    close(fd1);
+    close(fd2);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_param(int fd) {
+    close(fd);
+    close(fd);  // expected-warning {{double release/close of resource handle}}
+}
+
+// ============================================================================
+// 7. Mismatched releaser ("resource handle released with mismatched releaser")
+// ============================================================================
+
+void bad_mismatch_popen_fclose() {
+    FILE* p = popen("ls", "r");
+    if (!p) return;
+    fclose(p);  // expected-warning {{resource handle released with mismatched releaser}}
+}
+
+void bad_mismatch_fopen_pclose() {
+    FILE* f = fopen("a", "r");
+    if (!f) return;
+    pclose(f);  // expected-warning {{resource handle released with mismatched releaser}}
+}
+
+void bad_mismatch_mixed_branch(bool cond) {
+    FILE* f = cond ? fopen("a", "r") : popen("ls", "r");
+    if (!f) return;
+    fclose(f);  // expected-warning {{resource handle released with mismatched releaser}}
+}
+
+void bad_mismatch_custom() {
+    GpuHandle* g = acquire_gpu();
+    if (!g) return;
+    release_audio(g);  // expected-warning {{resource handle released with mismatched releaser}}
+}
+
+// ============================================================================
+// 8. Use after close/release ("use of resource handle after close/release")
+// ============================================================================
+
+void bad_uac_posix() {
+    int fd = open("a", 0);
+    if (fd >= 0) {
+        close(fd);
+        char buf[4];
+        (void)read(fd, buf, sizeof(buf));  // expected-warning {{use of resource handle after close/release}}
+    }
+
+    FILE* f = fopen("a", "r");
+    if (f) {
+        fclose(f);
+        (void)fgetc(f);  // expected-warning {{use of resource handle after close/release}}
+    }
+
+    DIR* d = opendir(".");
+    if (d) {
+        closedir(d);
+        (void)readdir(d);  // expected-warning {{use of resource handle after close/release}}
+    }
+
+    void* h = dlopen("libfoo.so", 1);
+    if (h) {
+        dlclose(h);
+        (void)dlsym(h, "x");  // expected-warning {{use of resource handle after close/release}}
+    }
+}
+
+void bad_uac_conditional(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    if (cond) {
+        close(fd);
+    }
+    char buf[4];
+    (void)read(fd, buf, sizeof(buf));  // expected-warning {{use of resource handle after close/release}}
+    if (!cond) {
+        // Intentional leak on !cond also checked unless closed:
+    }
+}  // expected-warning {{resource handle leaked without release}}
+
+int bad_uac_deref_and_return() {
+    FILE* f = fopen("a", "r");
+    if (!f) return 0;
+    fclose(f);
+    int v = f->dummy;  // expected-warning {{use of resource handle after close/release}}
+
+    int fd = open("a", 0);
+    if (fd < 0) return v;
+    close(fd);
+    return fd;  // expected-warning {{use of resource handle after close/release}}
+}
+
+void bad_uac_fdopen_and_raii() {
+    int fd1 = open("a", 0);
+    if (fd1 >= 0) {
+        close(fd1);
+        FILE* f = fdopen(fd1, "r");  // expected-warning {{use of resource handle after close/release}}
+        if (f) fclose(f);
+    }
+
+    int fd2 = open("b", 0);
+    if (fd2 >= 0) {
+        close(fd2);
+        FdGuard g(fd2);  // expected-warning {{use of resource handle after close/release}}
+    }
+}
+
+void bad_uac_custom() {
+    GpuHandle* h = acquire_gpu();
+    if (!h) return;
+    release_gpu(h);
+    use_gpu(h);  // expected-warning {{use of resource handle after close/release}}
+}
+
+void bad_uac_vardecl_copy_single_warning() {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return;
+    close(fd1);
+    int fd2 = fd1;  // expected-warning {{use of resource handle after close/release}}
+    (void)fd2;
+}
+
+void instantiate_templates() {
+    ok_template_fn(1);
+    ok_template_fn(2.0);
+    bad_template_leak(1);
+    bad_template_leak(2.0);
+}

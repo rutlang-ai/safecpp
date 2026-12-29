@@ -96,6 +96,13 @@ struct SlicePool { void alloc(); };
 void acquire(SlicePool& pool) { pool.alloc(); }
 }
 #endif
+#ifdef TEST_RESOURCE
+extern "C" int open(const char* path, int flags, ...);
+void leak_resource_fd() {
+    int fd = open("data.txt", 0);
+    if (fd < 0) return;
+}
+#endif
 ''')
 
     def run_cli(self, status, *args):
@@ -239,6 +246,99 @@ void encode(bool flag) {
         self.assertIn('[cfg+borrow, heap]', result)
         self.run_cli(2, '--checks', 'heap,unknown', self.source)
         self.run_cli(2, '--checks', '', self.source)
+
+    def test_resource_opt_in_check_and_sarif(self):
+        # Default checks do not run opt-in resource gate.
+        self.run_cli(0, self.source, '--', '-DTEST_RESOURCE')
+        clean = self.run_cli(0, '--checks', 'resource', self.source)
+        self.assertIn('[resource]', clean)
+
+        report = self.root / 'resource.sarif'
+        args = ['--checks', 'resource', '--sarif', report, self.source, '--', '-DTEST_RESOURCE']
+        out = self.run_cli(1, *args)
+        self.assertIn('resource handle leaked without release', out)
+        self.assertIn('resource=1', out)
+        results = json.loads(report.read_text())['runs'][0]['results']
+        self.assertEqual([r['ruleId'] for r in results], ['safecpp/resource'])
+        self.assertIn('startLine', results[0]['locations'][0]['physicalLocation']['region'])
+
+        # Warning suppression (-w) still fails and emits SARIF entry.
+        suppressed_report = self.root / 'resource_suppressed.sarif'
+        suppressed = self.run_cli(
+            1, '--checks', 'resource', '--sarif', suppressed_report,
+            self.source, '--', '-DTEST_RESOURCE', '-w')
+        self.assertIn('resource=1', suppressed)
+        suppressed_results = json.loads(suppressed_report.read_text())['runs'][0]['results']
+        self.assertEqual([r['ruleId'] for r in suppressed_results], ['safecpp/resource'])
+
+        # Suppressed diagnostic text falls back to file-level SARIF finding count.
+        silent_driver = self.root / 'silent_resource_driver'
+        silent_driver.write_text(
+            '#!/bin/sh\n'
+            'echo "safecpp-uaf-complete: resource 2 check me.cc" >&2\n'
+        )
+        silent_driver.chmod(0o755)
+        fallback_report = self.root / 'resource_fallback.sarif'
+        fallback_out = self.run_cli(
+            1, '--clang', silent_driver, '--checks', 'resource',
+            '--sarif', fallback_report, self.source)
+        self.assertIn('resource=2', fallback_out)
+        fallback_results = json.loads(fallback_report.read_text())['runs'][0]['results']
+        self.assertEqual([r['ruleId'] for r in fallback_results], ['safecpp/resource'])
+        self.assertIn('2 resource findings without diagnostic locations',
+                      fallback_results[0]['message']['text'])
+
+        # Combinable with other checks.
+        combined = self.run_cli(1, '--checks', 'heap,resource', self.source, '--',
+                                '-DTEST_HEAP', '-DTEST_RESOURCE')
+        self.assertIn('heap=1, resource=1', combined)
+        self.assertIn('[heap, resource]', combined)
+
+        # All 5 resource diagnostics map to safecpp/resource with locations.
+        all_five = self.root / 'resource_all_five.cc'
+        all_five.write_text('''#include "safecpp/linear_type.h"
+extern "C" {
+struct FILE { int dummy; };
+int open(const char*, int, ...);
+int close(int);
+long read(int, void*, unsigned long);
+FILE* fopen(const char*, const char*);
+FILE* popen(const char*, const char*);
+int fclose(FILE*);
+}
+void all_five() {
+    int fd1 = open("a", 0);
+    if (fd1 >= 0) {
+        fd1 = open("b", 0);
+        if (fd1 >= 0) {
+            close(fd1);
+            close(fd1);
+            char buf[2];
+            (void)read(fd1, buf, sizeof(buf));
+        }
+    }
+    FILE* p = popen("ls", "r");
+    if (p) fclose(p);
+    int fd2 = open("c", 0);
+    if (fd2 < 0) return;
+}
+''')
+        all_five_report = self.root / 'resource_all_five.sarif'
+        self.run_cli(1, '--checks', 'resource', '--sarif', all_five_report, all_five)
+        all_results = json.loads(all_five_report.read_text())['runs'][0]['results']
+        self.assertEqual({r['ruleId'] for r in all_results}, {'safecpp/resource'})
+        self.assertEqual(
+            {r['message']['text'] for r in all_results},
+            {
+                'resource handle leaked without release',
+                'overwriting open resource handle leaks previous resource',
+                'double release/close of resource handle',
+                'resource handle released with mismatched releaser',
+                'use of resource handle after close/release',
+            },
+        )
+        for entry in all_results:
+            self.assertIn('startLine', entry['locations'][0]['physicalLocation']['region'])
 
     def test_database_checks_each_variant_even_with_warning_text_disabled(self):
         self.source.write_text(self.source.read_text() + '#warning SAFECPP_WARNING_PROBE\n')

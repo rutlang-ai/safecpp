@@ -1,0 +1,1805 @@
+#include "gate_common.h"
+
+#include "clang/AST/DeclTemplate.h"
+#include "clang/AST/Expr.h"
+#include "clang/AST/ExprCXX.h"
+#include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/AST/Stmt.h"
+#include "clang/AST/StmtCXX.h"
+#include "clang/Analysis/CFG.h"
+#include "clang/Basic/SourceManager.h"
+#include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace clang;
+
+constexpr llvm::StringLiteral kAcquirePrefix = "safecpp.acquire_resource:";
+constexpr llvm::StringLiteral kReleasePrefix = "safecpp.release_resource:";
+constexpr llvm::StringLiteral kEscapePrefix = "safecpp.escape_resource:";
+constexpr llvm::StringLiteral kMixedKind = "<mixed>";
+
+constexpr llvm::StringLiteral kDiagLeak = "resource handle leaked without release";
+constexpr llvm::StringLiteral kDiagOverwrite =
+    "overwriting open resource handle leaks previous resource";
+constexpr llvm::StringLiteral kDiagDoubleRelease = "double release/close of resource handle";
+constexpr llvm::StringLiteral kDiagMismatch =
+    "resource handle released with mismatched releaser";
+constexpr llvm::StringLiteral kDiagUseAfterClose = "use of resource handle after close/release";
+
+enum class DiagKind : uint8_t {
+    Leak = 1,
+    Overwrite = 2,
+    DoubleRelease = 3,
+    Mismatch = 4,
+    UseAfterClose = 5,
+};
+
+enum class ResourceState : uint8_t {
+    Unowned,
+    Open,
+    MaybeOpen,
+    Closed,
+    MaybeClosed,
+    Escaped,
+};
+
+struct ResourceValue {
+    static constexpr uint8_t BitUnowned = 1u << 0;
+    static constexpr uint8_t BitOpen = 1u << 1;
+    static constexpr uint8_t BitClosed = 1u << 2;
+    static constexpr uint8_t BitEscaped = 1u << 3;
+
+    uint8_t bits = BitUnowned;
+    std::string kind;
+
+    static ResourceValue unowned() { return ResourceValue{BitUnowned, {}}; }
+    static ResourceValue open(llvm::StringRef k) { return ResourceValue{BitOpen, k.str()}; }
+    static ResourceValue closed(llvm::StringRef k) { return ResourceValue{BitClosed, k.str()}; }
+    static ResourceValue escaped(llvm::StringRef k) { return ResourceValue{BitEscaped, k.str()}; }
+
+    bool has(uint8_t bit) const { return (bits & bit) != 0; }
+    bool may_be_open() const { return has(BitOpen); }
+    bool may_be_closed() const { return has(BitClosed); }
+
+    ResourceState state() const {
+        if (bits == BitUnowned) return ResourceState::Unowned;
+        if (bits == BitOpen) return ResourceState::Open;
+        if (bits == BitClosed) return ResourceState::Closed;
+        if (bits == BitEscaped) return ResourceState::Escaped;
+        if (has(BitClosed)) return ResourceState::MaybeClosed;
+        if (has(BitOpen)) return ResourceState::MaybeOpen;
+        return ResourceState::Escaped;
+    }
+
+    bool join_from(const ResourceValue& other) {
+        bool changed = false;
+        const uint8_t merged = bits | other.bits;
+        if (merged != bits) {
+            bits = merged;
+            changed = true;
+        }
+        if (!other.kind.empty() && kind != kMixedKind) {
+            if (kind.empty()) {
+                kind = other.kind;
+                changed = true;
+            } else if (kind != other.kind) {
+                kind = kMixedKind.str();
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    void refine_invalid() {
+        if (has(BitOpen)) {
+            bits = static_cast<uint8_t>((bits & ~BitOpen) | BitUnowned);
+        }
+    }
+
+    void refine_valid() {
+        if (has(BitUnowned) && (bits & (BitOpen | BitClosed | BitEscaped)) != 0) {
+            bits = static_cast<uint8_t>(bits & ~BitUnowned);
+        }
+    }
+};
+
+struct GuardInfo {
+    const VarDecl* target = nullptr;
+    bool true_means_valid = true;
+
+    bool operator==(const GuardInfo& other) const {
+        return target == other.target && true_means_valid == other.true_means_valid;
+    }
+    bool operator!=(const GuardInfo& other) const { return !(*this == other); }
+};
+
+struct CfgState {
+    bool initialized = false;
+    llvm::DenseMap<const VarDecl*, ResourceValue> vars;
+    // Direct must-alias link: alias_of[dst] = src when dst was assigned from src on all paths.
+    llvm::DenseMap<const VarDecl*, const VarDecl*> alias_of;
+    // Boolean guard variable tracking: e.g., bool ok = (fd >= 0); or bool ok = try_acquire(&h);
+    llvm::DenseMap<const VarDecl*, GuardInfo> bool_guards;
+
+    bool join_from(const CfgState& other) {
+        if (!other.initialized) return false;
+        if (!initialized) {
+            *this = other;
+            return true;
+        }
+        bool changed = false;
+
+        for (const auto& [var, val] : other.vars) {
+            auto it = vars.find(var);
+            if (it == vars.end()) {
+                ResourceValue merged = ResourceValue::unowned();
+                merged.join_from(val);
+                vars.try_emplace(var, std::move(merged));
+                changed = true;
+            } else {
+                changed |= it->second.join_from(val);
+            }
+        }
+        for (auto& [var, val] : vars) {
+            if (!other.vars.count(var)) {
+                changed |= val.join_from(ResourceValue::unowned());
+            }
+        }
+
+        // Intersection join for must-alias links.
+        llvm::SmallVector<const VarDecl*, 4> drop_aliases;
+        for (const auto& [dst, src] : alias_of) {
+            auto it = other.alias_of.find(dst);
+            if (it == other.alias_of.end() || it->second != src) {
+                drop_aliases.push_back(dst);
+            }
+        }
+        for (const VarDecl* dst : drop_aliases) {
+            alias_of.erase(dst);
+            changed = true;
+        }
+
+        // Intersection join for boolean guards.
+        llvm::SmallVector<const VarDecl*, 4> drop_guards;
+        for (const auto& [gv, gi] : bool_guards) {
+            auto it = other.bool_guards.find(gv);
+            if (it == other.bool_guards.end() || it->second != gi) {
+                drop_guards.push_back(gv);
+            }
+        }
+        for (const VarDecl* gv : drop_guards) {
+            bool_guards.erase(gv);
+            changed = true;
+        }
+
+        return changed;
+    }
+
+    ResourceValue get_var(const VarDecl* var) const {
+        auto it = vars.find(var);
+        if (it == vars.end()) return ResourceValue::unowned();
+        return it->second;
+    }
+
+    void invalidate_guards_for(const VarDecl* target) {
+        llvm::SmallVector<const VarDecl*, 4> drop;
+        for (const auto& [gv, gi] : bool_guards) {
+            if (gi.target == target) drop.push_back(gv);
+        }
+        for (const VarDecl* gv : drop) bool_guards.erase(gv);
+    }
+
+    void break_aliases_for(const VarDecl* var) {
+        alias_of.erase(var);
+        llvm::SmallVector<const VarDecl*, 4> drop;
+        for (const auto& [dst, src] : alias_of) {
+            if (src == var) drop.push_back(dst);
+        }
+        for (const VarDecl* dst : drop) alias_of.erase(dst);
+    }
+
+    llvm::SmallVector<const VarDecl*, 4> alias_group(const VarDecl* var) const {
+        llvm::SmallVector<const VarDecl*, 4> group;
+        llvm::SmallPtrSet<const VarDecl*, 8> seen;
+        llvm::SmallVector<const VarDecl*, 4> stack;
+        stack.push_back(var);
+        seen.insert(var);
+        while (!stack.empty()) {
+            const VarDecl* cur = stack.pop_back_val();
+            group.push_back(cur);
+            if (auto it = alias_of.find(cur); it != alias_of.end()) {
+                if (seen.insert(it->second).second) stack.push_back(it->second);
+            }
+            for (const auto& [dst, src] : alias_of) {
+                if (src == cur && seen.insert(dst).second) stack.push_back(dst);
+            }
+        }
+        return group;
+    }
+};
+
+// Collect all statements inside unevaluated operands (sizeof, decltype, noexcept, alignof, etc.).
+class UnevaluatedStmtCollector : public RecursiveASTVisitor<UnevaluatedStmtCollector> {
+    llvm::DenseSet<const Stmt*>& unevaluated;
+    unsigned depth = 0;
+
+public:
+    explicit UnevaluatedStmtCollector(llvm::DenseSet<const Stmt*>& unevaluated)
+        : unevaluated(unevaluated) {}
+
+    bool VisitStmt(Stmt* s) {
+        if (depth > 0 && s) unevaluated.insert(s);
+        return true;
+    }
+
+    bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr* e) {
+        ++depth;
+        const bool ok = RecursiveASTVisitor::TraverseUnaryExprOrTypeTraitExpr(e);
+        --depth;
+        return ok;
+    }
+
+    bool TraverseCXXNoexceptExpr(CXXNoexceptExpr* e) {
+        ++depth;
+        const bool ok = RecursiveASTVisitor::TraverseCXXNoexceptExpr(e);
+        --depth;
+        return ok;
+    }
+
+    bool TraverseCXXTypeidExpr(CXXTypeidExpr* e) {
+        if (e && !e->isPotentiallyEvaluated()) {
+            ++depth;
+            const bool ok = RecursiveASTVisitor::TraverseCXXTypeidExpr(e);
+            --depth;
+            return ok;
+        }
+        return RecursiveASTVisitor::TraverseCXXTypeidExpr(e);
+    }
+
+    bool TraverseDecltypeTypeLoc(DecltypeTypeLoc tl, bool traverse_qualifier = true) {
+        ++depth;
+        const bool ok =
+            RecursiveASTVisitor::TraverseDecltypeTypeLoc(tl, traverse_qualifier);
+        --depth;
+        return ok;
+    }
+
+    bool TraverseDecltypeType(DecltypeType* t, bool traverse_qualifier = true) {
+        ++depth;
+        const bool ok = RecursiveASTVisitor::TraverseDecltypeType(t, traverse_qualifier);
+        --depth;
+        return ok;
+    }
+
+    bool TraverseLambdaExpr(LambdaExpr*) {
+        // Do not descend into nested lambda bodies when analyzing enclosing function.
+        return true;
+    }
+};
+
+// Check if a DeclContext is global or ::std namespace (ignoring linkage specs and inline namespaces).
+bool is_global_or_std_ns(const FunctionDecl* fn) {
+    if (!fn || isa<CXXMethodDecl>(fn)) return false;
+    const DeclContext* dc = fn->getDeclContext();
+    while (dc && (isa<LinkageSpecDecl>(dc) ||
+                  (isa<NamespaceDecl>(dc) && cast<NamespaceDecl>(dc)->isInline()))) {
+        dc = dc->getParent();
+    }
+    if (!dc) return false;
+    if (dc->isTranslationUnit()) return true;
+    if (const auto* ns = dyn_cast<NamespaceDecl>(dc)) {
+        if (ns->getIdentifier() && ns->getName() == "std") {
+            const DeclContext* parent = ns->getParent();
+            while (parent && (isa<LinkageSpecDecl>(parent) ||
+                              (isa<NamespaceDecl>(parent) &&
+                               cast<NamespaceDecl>(parent)->isInline()))) {
+                parent = parent->getParent();
+            }
+            return parent && parent->isTranslationUnit();
+        }
+    }
+    return false;
+}
+
+llvm::StringRef find_fn_annotation(const FunctionDecl* fn, llvm::StringRef prefix) {
+    if (!fn) return {};
+    for (const FunctionDecl* redecl : fn->redecls()) {
+        const llvm::StringRef val = safecpp_plugin::annotation_with_prefix(redecl, prefix);
+        if (!val.empty()) return val;
+    }
+    if (const FunctionDecl* pattern = fn->getTemplateInstantiationPattern()) {
+        for (const FunctionDecl* redecl : pattern->redecls()) {
+            const llvm::StringRef val = safecpp_plugin::annotation_with_prefix(redecl, prefix);
+            if (!val.empty()) return val;
+        }
+    }
+    return {};
+}
+
+llvm::StringRef find_param_annotation(const FunctionDecl* fn,
+                                      unsigned param_idx,
+                                      llvm::StringRef prefix) {
+    if (!fn) return {};
+    for (const FunctionDecl* redecl : fn->redecls()) {
+        if (param_idx < redecl->getNumParams()) {
+            const llvm::StringRef val =
+                safecpp_plugin::annotation_with_prefix(redecl->getParamDecl(param_idx), prefix);
+            if (!val.empty()) return val;
+        }
+    }
+    if (const FunctionDecl* pattern = fn->getTemplateInstantiationPattern()) {
+        for (const FunctionDecl* redecl : pattern->redecls()) {
+            if (param_idx < redecl->getNumParams()) {
+                const llvm::StringRef val =
+                    safecpp_plugin::annotation_with_prefix(redecl->getParamDecl(param_idx), prefix);
+                if (!val.empty()) return val;
+            }
+        }
+    }
+    return {};
+}
+
+bool is_std_move_or_forward(const CallExpr* call) {
+    if (!call || call->getNumArgs() != 1) return false;
+    const FunctionDecl* fn = call->getDirectCallee();
+    if (!fn || !fn->getIdentifier()) return false;
+    const llvm::StringRef name = fn->getName();
+    if (name != "move" && name != "forward") return false;
+    return is_global_or_std_ns(fn);
+}
+
+const Expr* strip_wrappers(const Expr* expr) {
+    while (expr) {
+        expr = expr->IgnoreParens();
+        if (const auto* clean = dyn_cast<ExprWithCleanups>(expr)) {
+            expr = clean->getSubExpr();
+            continue;
+        }
+        if (const auto* mat = dyn_cast<MaterializeTemporaryExpr>(expr)) {
+            expr = mat->getSubExpr();
+            continue;
+        }
+        if (const auto* bind = dyn_cast<CXXBindTemporaryExpr>(expr)) {
+            expr = bind->getSubExpr();
+            continue;
+        }
+        if (const auto* imp = dyn_cast<ImplicitCastExpr>(expr)) {
+            expr = imp->getSubExpr();
+            continue;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(expr); call && is_std_move_or_forward(call)) {
+            expr = call->getArg(0);
+            continue;
+        }
+        break;
+    }
+    return expr;
+}
+
+bool is_raii_class(const CXXRecordDecl* record) {
+    if (!record || !record->hasDefinition()) return false;
+    return !record->hasTrivialDestructor();
+}
+
+bool is_local_tracked_var(const VarDecl* var, const FunctionDecl* current_fn) {
+    if (!var) return false;
+    if (!var->hasLocalStorage()) return false;
+    if (var->getType()->isReferenceType()) return false;
+    // Must belong to current_fn (not captured from an enclosing function).
+    const DeclContext* dc = var->getDeclContext();
+    while (dc && dc != current_fn) {
+        if (isa<FunctionDecl>(dc)) return false;
+        dc = dc->getParent();
+    }
+    return dc == current_fn;
+}
+
+// Built-in POSIX/C acquirer lookup (returns resource kind or empty).
+llvm::StringRef builtin_acquire_kind(const FunctionDecl* fn) {
+    if (!is_global_or_std_ns(fn) || !fn->getIdentifier()) return {};
+    const llvm::StringRef name = fn->getName();
+    if (name == "open" || name == "openat" || name == "creat" || name == "socket" ||
+        name == "accept" || name == "accept4" || name == "dup" || name == "dup2" ||
+        name == "dup3" || name == "epoll_create" || name == "epoll_create1" ||
+        name == "eventfd" || name == "timerfd_create" || name == "signalfd" ||
+        name == "memfd_create") {
+        return "fd";
+    }
+    if (name == "fopen" || name == "fdopen" || name == "freopen" || name == "tmpfile") {
+        return "FILE";
+    }
+    if (name == "popen") return "POPEN";
+    if (name == "opendir" || name == "fdopendir") return "DIR";
+    if (name == "dlopen") return "dl";
+    return {};
+}
+
+// Built-in POSIX/C releaser lookup (returns resource kind for arg 0, or empty).
+llvm::StringRef builtin_release_kind(const FunctionDecl* fn) {
+    if (!is_global_or_std_ns(fn) || !fn->getIdentifier()) return {};
+    const llvm::StringRef name = fn->getName();
+    if (name == "close") return "fd";
+    if (name == "fclose") return "FILE";
+    if (name == "pclose") return "POPEN";
+    if (name == "closedir") return "DIR";
+    if (name == "dlclose") return "dl";
+    return {};
+}
+
+// Returns resource kind acquired by calling `fn` (return value), or empty.
+llvm::StringRef acquire_return_kind(const FunctionDecl* fn) {
+    if (!fn) return {};
+    const llvm::StringRef ann = find_fn_annotation(fn, kAcquirePrefix);
+    if (!ann.empty()) return ann;
+    return builtin_acquire_kind(fn);
+}
+
+// Check if `fn` is built-in `fdopen` or `fdopendir` (escapes its arg 0 fd).
+bool is_fd_taking_wrapper(const FunctionDecl* fn) {
+    if (!is_global_or_std_ns(fn) || !fn->getIdentifier()) return false;
+    const llvm::StringRef name = fn->getName();
+    return name == "fdopen" || name == "fdopendir";
+}
+
+bool is_freopen_fn(const FunctionDecl* fn) {
+    return is_global_or_std_ns(fn) && fn->getIdentifier() && fn->getName() == "freopen";
+}
+
+// Extract the call-argument index corresponding to `param_idx`.
+// For member CXXOperatorCallExpr, arg 0 is `this`, so param_idx maps to arg_idx = param_idx + 1.
+unsigned call_arg_offset(const CallExpr* call, const FunctionDecl* callee) {
+    if (isa<CXXOperatorCallExpr>(call) && isa<CXXMethodDecl>(callee)) return 1;
+    return 0;
+}
+
+// Pre-collect acquirer CallExprs whose return value is consumed (not discarded).
+class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCollector> {
+    llvm::DenseSet<const CallExpr*>& consumed;
+    const llvm::DenseSet<const Stmt*>& unevaluated;
+
+    void mark_consumed_expr(const Expr* expr) {
+        expr = strip_wrappers(expr);
+        if (!expr) return;
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            if (!acquire_return_kind(call->getDirectCallee()).empty()) {
+                consumed.insert(call);
+            }
+            return;
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            mark_consumed_expr(cond->getTrueExpr());
+            mark_consumed_expr(cond->getFalseExpr());
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
+            if (bin->getOpcode() == BO_Comma) {
+                mark_consumed_expr(bin->getRHS());
+            } else if (bin->getOpcode() == BO_Assign) {
+                mark_consumed_expr(bin->getRHS());
+            }
+            return;
+        }
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+            if (!cast_expr->getType()->isVoidType()) {
+                mark_consumed_expr(cast_expr->getSubExpr());
+            }
+            return;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            for (const Expr* arg : ctor->arguments()) mark_consumed_expr(arg);
+            return;
+        }
+        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
+            for (const Expr* init : init_list->inits()) mark_consumed_expr(init);
+            return;
+        }
+    }
+
+public:
+    ConsumedAcquirerCollector(llvm::DenseSet<const CallExpr*>& consumed,
+                              const llvm::DenseSet<const Stmt*>& unevaluated)
+        : consumed(consumed), unevaluated(unevaluated) {}
+
+    bool TraverseLambdaExpr(LambdaExpr* lam) {
+        if (!lam) return true;
+        for (Expr* init : lam->capture_inits()) {
+            mark_consumed_expr(init);
+        }
+        return true;
+    }
+
+    bool VisitVarDecl(VarDecl* vd) {
+        if (vd && vd->hasInit() && !unevaluated.count(vd->getInit())) {
+            mark_consumed_expr(vd->getInit());
+        }
+        return true;
+    }
+
+    bool VisitBinaryOperator(BinaryOperator* op) {
+        if (op && !unevaluated.count(op) && op->getOpcode() == BO_Assign) {
+            mark_consumed_expr(op->getRHS());
+        }
+        return true;
+    }
+
+    bool VisitCXXOperatorCallExpr(CXXOperatorCallExpr* op) {
+        if (op && !unevaluated.count(op) && op->getOperator() == OO_Equal && op->getNumArgs() >= 2) {
+            mark_consumed_expr(op->getArg(1));
+        }
+        return true;
+    }
+
+    bool VisitReturnStmt(ReturnStmt* ret) {
+        if (ret && ret->getRetValue() && !unevaluated.count(ret)) {
+            mark_consumed_expr(ret->getRetValue());
+        }
+        return true;
+    }
+
+    bool VisitCXXConstructExpr(CXXConstructExpr* ctor) {
+        if (!ctor || unevaluated.count(ctor)) return true;
+        const CXXConstructorDecl* decl = ctor->getConstructor();
+        if (!decl) return true;
+        if (is_raii_class(decl->getParent())) {
+            for (const Expr* arg : ctor->arguments()) mark_consumed_expr(arg);
+        } else {
+            for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                if (!find_param_annotation(decl, i, kEscapePrefix).empty() ||
+                    !find_param_annotation(decl, i, kReleasePrefix).empty()) {
+                    mark_consumed_expr(ctor->getArg(i));
+                }
+            }
+        }
+        return true;
+    }
+
+    bool VisitInitListExpr(InitListExpr* init_list) {
+        if (!init_list || unevaluated.count(init_list)) return true;
+        if (init_list->getType()->isRecordType() || init_list->getType()->isArrayType()) {
+            for (const Expr* init : init_list->inits()) mark_consumed_expr(init);
+        }
+        return true;
+    }
+
+    bool VisitCallExpr(CallExpr* call) {
+        if (!call || unevaluated.count(call)) return true;
+        const FunctionDecl* callee = call->getDirectCallee();
+        if (!callee) return true;
+        if (!builtin_release_kind(callee).empty() && call->getNumArgs() >= 1) {
+            mark_consumed_expr(call->getArg(0));
+        }
+        if (is_fd_taking_wrapper(callee) && call->getNumArgs() >= 1) {
+            mark_consumed_expr(call->getArg(0));
+        }
+        if (is_freopen_fn(callee) && call->getNumArgs() >= 3) {
+            mark_consumed_expr(call->getArg(2));
+        }
+        const unsigned offset = call_arg_offset(call, callee);
+        for (unsigned p = 0; p < callee->getNumParams() && (p + offset) < call->getNumArgs(); ++p) {
+            if (!find_param_annotation(callee, p, kReleasePrefix).empty() ||
+                !find_param_annotation(callee, p, kEscapePrefix).empty()) {
+                mark_consumed_expr(call->getArg(p + offset));
+            }
+        }
+        return true;
+    }
+};
+
+class ResourceLeakGateVisitor : public RecursiveASTVisitor<ResourceLeakGateVisitor> {
+    ASTContext& context;
+    std::string checkout;
+    llvm::DenseSet<const FunctionDecl*> analyzed_fns;
+    llvm::DenseSet<std::tuple<unsigned, uint8_t, unsigned>> reported;
+
+public:
+    static constexpr llvm::StringLiteral gate_name = "resource";
+    safecpp_plugin::GateWarnings warnings;
+
+    ResourceLeakGateVisitor(ASTContext& context, llvm::StringRef checkout)
+        : context(context), checkout(checkout.str()) {}
+
+    bool shouldVisitTemplateInstantiations() const { return true; }
+
+    bool VisitFunctionDecl(FunctionDecl* fn) {
+        if (!fn || !fn->hasBody() || fn->isDependentContext() ||
+            fn->getDescribedFunctionTemplate() || fn->isDefaulted() || fn->isDeleted()) {
+            return true;
+        }
+        if (!analyzed_fns.insert(fn).second) return true;
+        if (!safecpp_plugin::is_in_scope(context, checkout, fn->getLocation())) return true;
+        analyze_function(fn);
+        return true;
+    }
+
+    bool VisitLambdaExpr(LambdaExpr* lam) {
+        if (!lam) return true;
+        CXXMethodDecl* op = lam->getCallOperator();
+        if (!op) return true;
+        if (FunctionTemplateDecl* tmpl = op->getDescribedFunctionTemplate()) {
+            for (FunctionDecl* spec : tmpl->specializations()) {
+                if (!spec || !spec->hasBody() || spec->isDependentContext()) continue;
+                if (!analyzed_fns.insert(spec).second) continue;
+                if (!safecpp_plugin::is_in_scope(context, checkout, lam->getBeginLoc())) continue;
+                analyze_function(spec);
+            }
+            return true;
+        }
+        if (!op->hasBody() || op->isDependentContext()) return true;
+        if (!analyzed_fns.insert(op).second) return true;
+        if (!safecpp_plugin::is_in_scope(context, checkout, lam->getBeginLoc())) return true;
+        analyze_function(op);
+        return true;
+    }
+
+private:
+    void emit(SourceLocation loc,
+              DiagKind kind,
+              llvm::StringRef message,
+              SourceLocation key_loc = SourceLocation(),
+              SourceRange range = SourceRange()) {
+        if (!safecpp_plugin::is_in_scope(context, checkout, loc)) return;
+        const auto& sm = context.getSourceManager();
+        const SourceLocation exp = sm.getExpansionLoc(loc);
+        const SourceLocation key_exp =
+            key_loc.isValid() ? sm.getExpansionLoc(key_loc) : SourceLocation();
+        if (!reported
+                 .insert({exp.getRawEncoding(), static_cast<uint8_t>(kind),
+                          key_exp.getRawEncoding()})
+                 .second) {
+            return;
+        }
+        warnings.report(context, exp, message, range);
+    }
+
+    const VarDecl* extract_local_var(const Expr* expr, const FunctionDecl* fn) const {
+        expr = strip_wrappers(expr);
+        if (!expr) return nullptr;
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* vd = dyn_cast<VarDecl>(ref->getDecl())) {
+                if (is_local_tracked_var(vd, fn)) return vd;
+            }
+        }
+        return nullptr;
+    }
+
+    // Extract out-param target local variable from `&v` or `v` (for pointer or reference out-param).
+    const VarDecl* extract_out_param_var(const Expr* arg,
+                                         const ParmVarDecl* param,
+                                         const FunctionDecl* fn) const {
+        arg = strip_wrappers(arg);
+        if (!arg || !param) return nullptr;
+        if (param->getType()->isReferenceType()) {
+            return extract_local_var(arg, fn);
+        }
+        if (param->getType()->isPointerType()) {
+            if (const auto* un = dyn_cast<UnaryOperator>(arg);
+                un && un->getOpcode() == UO_AddrOf) {
+                return extract_local_var(un->getSubExpr(), fn);
+            }
+        }
+        return nullptr;
+    }
+
+    // Extract a local variable being checked in a condition, including `(fd = open(...))`.
+    const VarDecl* extract_checked_var(const Expr* expr, const FunctionDecl* fn) const {
+        expr = strip_wrappers(expr);
+        if (!expr) return nullptr;
+        if (const auto* vd = extract_local_var(expr, fn)) return vd;
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr); bin && bin->getOpcode() == BO_Assign) {
+            return extract_local_var(bin->getLHS(), fn);
+        }
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
+            op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
+            return extract_local_var(op->getArg(0), fn);
+        }
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+            return extract_checked_var(cast_expr->getSubExpr(), fn);
+        }
+        return nullptr;
+    }
+
+    bool is_null_literal(const Expr* expr) const {
+        if (!expr) return false;
+        expr = expr->IgnoreParenImpCasts();
+        if (isa<CXXNullPtrLiteralExpr>(expr) || isa<GNUNullExpr>(expr)) return true;
+        return expr->isNullPointerConstant(context, Expr::NPC_ValueDependentIsNotNull) !=
+               Expr::NPCK_NotNull;
+    }
+
+    bool eval_int_const(const Expr* expr, int64_t& out) const {
+        if (!expr) return false;
+        expr = expr->IgnoreParenImpCasts();
+        Expr::EvalResult res;
+        if (expr->EvaluateAsInt(res, context)) {
+            const llvm::APSInt val = res.Val.getInt();
+            if (val.isSignedIntN(64)) {
+                out = val.getSExtValue();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool is_fd_kind(const VarDecl* var, const CfgState& state) const {
+        const ResourceValue rv = state.get_var(var);
+        if (rv.kind == "fd") return true;
+        return false;
+    }
+
+    // Extract a validity guard from a boolean condition expression.
+    // Returns true if `cond` tests whether `out_var` is valid (true_means_valid = true)
+    // or invalid (true_means_valid = false).
+    bool extract_guard(const Expr* cond,
+                       const FunctionDecl* fn,
+                       const CfgState& state,
+                       GuardInfo& out) const {
+        if (!cond) return false;
+        bool negate = false;
+        while (cond) {
+            cond = strip_wrappers(cond);
+            if (const auto* un = dyn_cast<UnaryOperator>(cond); un && un->getOpcode() == UO_LNot) {
+                negate = !negate;
+                cond = un->getSubExpr();
+                continue;
+            }
+            if (const auto* op = dyn_cast<CXXOperatorCallExpr>(cond);
+                op && op->getOperator() == OO_Exclaim && op->getNumArgs() == 1) {
+                negate = !negate;
+                cond = op->getArg(0);
+                continue;
+            }
+            if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(cond);
+                cast_expr && cast_expr->getType()->isBooleanType()) {
+                cond = cast_expr->getSubExpr();
+                continue;
+            }
+            break;
+        }
+        if (!cond) return false;
+
+        // Direct variable: `if (f)` / `if (!f)` or `if (ok)` (bool guard var).
+        if (const VarDecl* vd = extract_checked_var(cond, fn)) {
+            if (auto it = state.bool_guards.find(vd); it != state.bool_guards.end()) {
+                out = it->second;
+                if (negate) out.true_means_valid = !out.true_means_valid;
+                return true;
+            }
+            // Pointer types (or non-fd custom handles) use truthiness for validity.
+            if (vd->getType()->isPointerType() ||
+                (!is_fd_kind(vd, state) && !vd->getType()->isBooleanType())) {
+                // For `int` fd, `if (fd)` is NOT a valid failure check because 0 (stdin) is valid.
+                if (vd->getType()->isIntegerType() && !state.vars.count(vd)) return false;
+                if (is_fd_kind(vd, state)) return false;
+                out = GuardInfo{vd, !negate};
+                return true;
+            }
+            return false;
+        }
+
+        // Direct bool-returning out-param acquirer call: `if (try_acquire(&h))` / `if (!try_acquire(&h))`
+        if (const auto* call = dyn_cast<CallExpr>(cond)) {
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (callee && call->getType()->isBooleanType()) {
+                const unsigned offset = call_arg_offset(call, callee);
+                for (unsigned p = 0; p < callee->getNumParams() && (p + offset) < call->getNumArgs();
+                     ++p) {
+                    if (!find_param_annotation(callee, p, kAcquirePrefix).empty()) {
+                        if (const VarDecl* vd = extract_out_param_var(
+                                call->getArg(p + offset), callee->getParamDecl(p), fn)) {
+                            out = GuardInfo{vd, !negate};
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        // Binary comparison: `fd < 0`, `fd >= 0`, `fd == -1`, `f == nullptr`, `f != nullptr`, etc.
+        if (const auto* bin = dyn_cast<BinaryOperator>(cond); bin && bin->isComparisonOp()) {
+            const BinaryOperatorKind op = bin->getOpcode();
+            const Expr* lhs = bin->getLHS();
+            const Expr* rhs = bin->getRHS();
+
+            const VarDecl* vd = extract_checked_var(lhs, fn);
+            const Expr* other = rhs;
+            BinaryOperatorKind norm_op = op;
+            if (!vd) {
+                vd = extract_checked_var(rhs, fn);
+                other = lhs;
+                switch (op) {
+                    case BO_LT: norm_op = BO_GT; break;
+                    case BO_LE: norm_op = BO_GE; break;
+                    case BO_GT: norm_op = BO_LT; break;
+                    case BO_GE: norm_op = BO_LE; break;
+                    default: norm_op = op; break;
+                }
+            }
+            if (!vd) return false;
+
+            bool matched = false;
+            bool true_is_valid = true;
+
+            if (vd->getType()->isPointerType()) {
+                if (is_null_literal(other)) {
+                    if (norm_op == BO_EQ) {
+                        matched = true;
+                        true_is_valid = false;
+                    } else if (norm_op == BO_NE) {
+                        matched = true;
+                        true_is_valid = true;
+                    }
+                }
+            } else if (vd->getType()->isIntegerType()) {
+                int64_t cval = 0;
+                if (eval_int_const(other, cval)) {
+                    if (cval == 0) {
+                        if (norm_op == BO_LT) {
+                            matched = true;
+                            true_is_valid = false;
+                        } else if (norm_op == BO_GE) {
+                            matched = true;
+                            true_is_valid = true;
+                        } else if (!is_fd_kind(vd, state)) {
+                            if (norm_op == BO_EQ) {
+                                matched = true;
+                                true_is_valid = false;
+                            } else if (norm_op == BO_NE) {
+                                matched = true;
+                                true_is_valid = true;
+                            }
+                        }
+                    } else if (cval == -1) {
+                        if (norm_op == BO_EQ || norm_op == BO_LE) {
+                            matched = true;
+                            true_is_valid = false;
+                        } else if (norm_op == BO_NE || norm_op == BO_GT) {
+                            matched = true;
+                            true_is_valid = true;
+                        }
+                    }
+                }
+            }
+
+            if (matched) {
+                out = GuardInfo{vd, negate ? !true_is_valid : true_is_valid};
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // Check if an expression is an assignment LHS that escapes (non-local, field, *ptr, array, ref).
+    bool is_escaping_lhs(const Expr* lhs, const FunctionDecl* fn) const {
+        lhs = strip_wrappers(lhs);
+        if (!lhs) return false;
+        if (isa<MemberExpr>(lhs) || isa<ArraySubscriptExpr>(lhs)) return true;
+        if (const auto* un = dyn_cast<UnaryOperator>(lhs); un && un->getOpcode() == UO_Deref) {
+            return true;
+        }
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(lhs)) {
+            const OverloadedOperatorKind ok = op->getOperator();
+            if (ok == OO_Subscript || ok == OO_Star || ok == OO_Arrow) return true;
+        }
+        if (const auto* ref = dyn_cast<DeclRefExpr>(lhs)) {
+            if (const auto* vd = dyn_cast<VarDecl>(ref->getDecl())) {
+                if (!is_local_tracked_var(vd, fn)) return true;
+            }
+        }
+        return false;
+    }
+
+    void check_use_after_close(const VarDecl* var,
+                               SourceLocation loc,
+                               const CfgState& state,
+                               bool diagnose) {
+        if (!diagnose || !var) return;
+        if (state.get_var(var).may_be_closed()) {
+            emit(loc, DiagKind::UseAfterClose, kDiagUseAfterClose, var->getLocation());
+        }
+    }
+
+    // Escape a tracked variable (mark as Escaped across its alias group if open).
+    void escape_var(const VarDecl* var, SourceLocation loc, CfgState& state, bool diagnose) {
+        if (!var) return;
+        check_use_after_close(var, loc, state, diagnose);
+        const auto group = state.alias_group(var);
+        for (const VarDecl* member : group) {
+            auto it = state.vars.find(member);
+            if (it != state.vars.end() && it->second.may_be_open()) {
+                it->second.bits = static_cast<uint8_t>(
+                    (it->second.bits & ~ResourceValue::BitOpen) | ResourceValue::BitEscaped);
+            }
+        }
+    }
+
+    // Recursively mark any handles returned via direct ref / wrapper ctor / init-list / ternary as escaped.
+    void escape_return_expr(const Expr* expr,
+                            const FunctionDecl* fn,
+                            CfgState& state,
+                            bool diagnose) {
+        expr = strip_wrappers(expr);
+        if (!expr) return;
+        if (const VarDecl* vd = extract_local_var(expr, fn)) {
+            escape_var(vd, expr->getBeginLoc(), state, diagnose);
+            return;
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            escape_return_expr(cond->getTrueExpr(), fn, state, diagnose);
+            escape_return_expr(cond->getFalseExpr(), fn, state, diagnose);
+            return;
+        }
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+            if (!cast_expr->getType()->isVoidType()) {
+                escape_return_expr(cast_expr->getSubExpr(), fn, state, diagnose);
+            }
+            return;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            for (const Expr* arg : ctor->arguments()) {
+                escape_return_expr(arg, fn, state, diagnose);
+            }
+            return;
+        }
+        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
+            for (const Expr* init : init_list->inits()) {
+                escape_return_expr(init, fn, state, diagnose);
+            }
+            return;
+        }
+    }
+
+    void handle_release(const Expr* arg,
+                        llvm::StringRef expected_kind,
+                        SourceLocation call_loc,
+                        const FunctionDecl* fn,
+                        CfgState& state,
+                        bool diagnose) {
+        const VarDecl* var = extract_local_var(arg, fn);
+        if (!var) return;
+
+        const auto group = state.alias_group(var);
+        bool any_closed = false;
+        bool any_open = false;
+        std::string active_kind;
+        for (const VarDecl* member : group) {
+            const ResourceValue rv = state.get_var(member);
+            if (rv.may_be_closed()) any_closed = true;
+            if (rv.may_be_open()) any_open = true;
+            if (!rv.kind.empty()) {
+                if (active_kind.empty()) active_kind = rv.kind;
+                else if (active_kind != rv.kind) active_kind = kMixedKind.str();
+            }
+        }
+
+        if (any_closed) {
+            if (diagnose) {
+                emit(call_loc, DiagKind::DoubleRelease, kDiagDoubleRelease, var->getLocation());
+            }
+        } else if (!expected_kind.empty() && !active_kind.empty() && active_kind != expected_kind) {
+            if (diagnose) {
+                emit(call_loc, DiagKind::Mismatch, kDiagMismatch, var->getLocation());
+            }
+        }
+
+        for (const VarDecl* member : group) {
+            ResourceValue& rv = state.vars[member];
+            if (any_open || rv.may_be_open()) {
+                rv.bits = static_cast<uint8_t>((rv.bits & ~ResourceValue::BitOpen) |
+                                               ResourceValue::BitClosed);
+            } else if (rv.bits == ResourceValue::BitUnowned) {
+                // Closing an unowned handle (e.g. a function parameter) transitions it to Closed
+                // so a subsequent double close or use-after-close is still caught.
+                rv.bits = ResourceValue::BitClosed;
+            } else {
+                rv.bits = static_cast<uint8_t>(rv.bits | ResourceValue::BitClosed);
+            }
+            if (rv.kind.empty() && !expected_kind.empty()) rv.kind = expected_kind.str();
+            state.invalidate_guards_for(member);
+        }
+    }
+
+    // Compute the ResourceValue produced by an RHS expression (without re-running CFG side effects).
+    struct RhsInfo {
+        ResourceValue value = ResourceValue::unowned();
+        const VarDecl* source_var = nullptr;
+        bool has_resource = false;
+    };
+
+    RhsInfo compute_rhs(const Expr* rhs, const FunctionDecl* fn, const CfgState& state) const {
+        rhs = strip_wrappers(rhs);
+        if (!rhs) return {};
+
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(rhs)) {
+            if (!cast_expr->getType()->isVoidType()) {
+                return compute_rhs(cast_expr->getSubExpr(), fn, state);
+            }
+            return {};
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(rhs)) {
+            const llvm::StringRef k = acquire_return_kind(call->getDirectCallee());
+            if (!k.empty()) {
+                return RhsInfo{ResourceValue::open(k), nullptr, true};
+            }
+            return {};
+        }
+
+        if (const VarDecl* src = extract_local_var(rhs, fn)) {
+            if (state.vars.count(src)) {
+                return RhsInfo{state.get_var(src), src, true};
+            }
+            return {};
+        }
+
+        // Copy/move constructor of a non-RAII custom handle struct: `CustomHandle h2 = h1;`
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(rhs)) {
+            const CXXConstructorDecl* decl = ctor->getConstructor();
+            if (decl && !is_raii_class(decl->getParent()) && ctor->getNumArgs() == 1 &&
+                decl->isCopyOrMoveConstructor()) {
+                return compute_rhs(ctor->getArg(0), fn, state);
+            }
+            return {};
+        }
+
+        if (const auto* cond = dyn_cast<ConditionalOperator>(rhs)) {
+            const RhsInfo t = compute_rhs(cond->getTrueExpr(), fn, state);
+            const RhsInfo f = compute_rhs(cond->getFalseExpr(), fn, state);
+            if (!t.has_resource && !f.has_resource) return {};
+            ResourceValue merged = t.has_resource ? t.value : ResourceValue::unowned();
+            merged.join_from(f.has_resource ? f.value : ResourceValue::unowned());
+            return RhsInfo{merged, nullptr, true};
+        }
+
+        if (const auto* bin = dyn_cast<BinaryOperator>(rhs)) {
+            if (bin->getOpcode() == BO_Comma) {
+                return compute_rhs(bin->getRHS(), fn, state);
+            }
+            if (bin->getOpcode() == BO_Assign) {
+                return compute_rhs(bin->getRHS(), fn, state);
+            }
+        }
+
+        return {};
+    }
+
+    void assign_to_local(const VarDecl* dst,
+                         const Expr* rhs,
+                         SourceLocation assign_loc,
+                         const FunctionDecl* fn,
+                         CfgState& state,
+                         bool diagnose,
+                         bool is_init) {
+        if (!dst) return;
+
+        // Check boolean guard assignment: `bool ok = (fd >= 0);` or `bool ok = try_acquire(&h);`
+        if (dst->getType()->isBooleanType() && rhs) {
+            GuardInfo gi;
+            if (extract_guard(rhs, fn, state, gi) && gi.target != dst) {
+                state.bool_guards[dst] = gi;
+            } else {
+                state.bool_guards.erase(dst);
+            }
+        }
+
+        const RhsInfo info = compute_rhs(rhs, fn, state);
+
+        // Self-assignment `h = h` is a no-op.
+        if (info.source_var == dst) return;
+
+        // Check overwrite leak on existing open local variable.
+        if (!is_init && state.get_var(dst).may_be_open()) {
+            // Do not warn if overwriting with an alias of the same handle.
+            bool same_alias = false;
+            if (info.source_var) {
+                for (const VarDecl* m : state.alias_group(dst)) {
+                    if (m == info.source_var) same_alias = true;
+                }
+            }
+            if (!same_alias && diagnose) {
+                emit(assign_loc, DiagKind::Overwrite, kDiagOverwrite, dst->getLocation());
+            }
+        }
+
+        state.break_aliases_for(dst);
+        state.invalidate_guards_for(dst);
+
+        if (info.source_var) {
+            // Local-to-local transfer: dst receives src's resource state.
+            if (info.value.may_be_closed()) {
+                check_use_after_close(info.source_var, assign_loc, state, diagnose);
+            }
+            state.vars[dst] = info.value;
+            if (info.value.may_be_open()) {
+                // Mark source as Escaped so only dst warns if leaked, while keeping alias link
+                // so closing either src or dst closes both.
+                ResourceValue& src_rv = state.vars[info.source_var];
+                src_rv.bits = static_cast<uint8_t>((src_rv.bits & ~ResourceValue::BitOpen) |
+                                                   ResourceValue::BitEscaped);
+                state.alias_of[dst] = info.source_var;
+            }
+        } else if (info.has_resource) {
+            state.vars[dst] = info.value;
+        } else {
+            // Resetting to sentinel (-1, nullptr) or any unowned value -> Unowned.
+            if (is_init) {
+                if (dst->getType()->isIntegerType() || dst->getType()->isPointerType() ||
+                    dst->getType()->isRecordType()) {
+                    state.vars[dst] = ResourceValue::unowned();
+                }
+            } else if (state.vars.count(dst)) {
+                state.vars[dst] = ResourceValue::unowned();
+            }
+        }
+    }
+
+    // Evaluate a statement/expression in CFG order.
+    // `is_root` is true for the top-level CFGStmt being evaluated; subexpressions that are
+    // themselves in `cfg_stmts` were already evaluated by the CFG and are not re-evaluated.
+    void eval_stmt(const Stmt* s,
+                   const FunctionDecl* fn,
+                   CfgState& state,
+                   bool diagnose,
+                   const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                   const llvm::DenseSet<const Stmt*>& unevaluated,
+                   const llvm::DenseSet<const CallExpr*>& consumed_calls,
+                   bool is_root,
+                   bool in_comparison = false) {
+        if (!s || unevaluated.count(s)) return;
+        if (!is_root && cfg_stmts.count(s)) return;
+
+        // Do not descend into nested lambda bodies; RecursiveASTVisitor analyzes them separately.
+        if (const auto* lam = dyn_cast<LambdaExpr>(s)) {
+            for (const Expr* init : lam->capture_inits()) {
+                if (!init) continue;
+                if (const VarDecl* vd = extract_local_var(init, fn)) {
+                    escape_var(vd, init->getBeginLoc(), state, diagnose);
+                } else {
+                    eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                              false);
+                }
+            }
+            return;
+        }
+
+        if (const auto* ds = dyn_cast<DeclStmt>(s)) {
+            for (const Decl* d : ds->decls()) {
+                const auto* vd = dyn_cast<VarDecl>(d);
+                if (!vd || !is_local_tracked_var(vd, fn)) continue;
+                const Expr* init = vd->getInit();
+                if (init) {
+                    if (!extract_local_var(init, fn)) {
+                        eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated,
+                                  consumed_calls, false);
+                    }
+                    assign_to_local(vd, init, vd->getLocation(), fn, state, diagnose, true);
+                } else {
+                    state.vars[vd] = ResourceValue::unowned();
+                }
+            }
+            return;
+        }
+
+        if (const auto* ret = dyn_cast<ReturnStmt>(s)) {
+            if (const Expr* rv = ret->getRetValue()) {
+                // Evaluate inner side effects first (e.g., `return read(fd, ...);`).
+                eval_stmt(rv, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false,
+                          false);
+                // Escape directly returned handles / wrapper-constructed return values.
+                escape_return_expr(rv, fn, state, diagnose);
+            }
+            return;
+        }
+
+        // Assignment `lhs = rhs`
+        if (const auto* bin = dyn_cast<BinaryOperator>(s)) {
+            if (bin->getOpcode() == BO_Assign) {
+                const Expr* lhs = bin->getLHS();
+                const Expr* rhs = bin->getRHS();
+
+                // Evaluate RHS first (skipping direct bare DeclRefExpr to avoid duplicate UAC).
+                const VarDecl* rhs_var = extract_local_var(rhs, fn);
+                if (!rhs_var) {
+                    eval_stmt(rhs, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                              false);
+                }
+
+                if (const VarDecl* dst = extract_local_var(lhs, fn)) {
+                    assign_to_local(dst, rhs, bin->getOperatorLoc(), fn, state, diagnose, false);
+                } else {
+                    // Evaluate LHS subexpressions (e.g., `arr[i]` or `*ptr`).
+                    eval_lhs_subexprs(lhs, fn, state, diagnose, cfg_stmts, unevaluated,
+                                      consumed_calls);
+                    if (is_escaping_lhs(lhs, fn)) {
+                        if (rhs_var) {
+                            escape_var(rhs_var, rhs->getBeginLoc(), state, diagnose);
+                        } else {
+                            escape_return_expr(rhs, fn, state, diagnose);
+                        }
+                    } else if (rhs_var) {
+                        check_use_after_close(rhs_var, rhs->getBeginLoc(), state, diagnose);
+                    }
+                }
+                return;
+            }
+
+            const bool is_cmp = bin->isComparisonOp() || bin->isLogicalOp();
+            eval_stmt(bin->getLHS(), fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                      false, is_cmp);
+            eval_stmt(bin->getRHS(), fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                      false, is_cmp);
+            return;
+        }
+
+        // Overloaded `operator=` for custom handle structs
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(s);
+            op && op->getOperator() == OO_Equal && op->getNumArgs() >= 2) {
+            const Expr* lhs = op->getArg(0);
+            const Expr* rhs = op->getArg(1);
+            const VarDecl* rhs_var = extract_local_var(rhs, fn);
+            if (!rhs_var) {
+                eval_stmt(rhs, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
+            }
+            if (const VarDecl* dst = extract_local_var(lhs, fn)) {
+                assign_to_local(dst, rhs, op->getOperatorLoc(), fn, state, diagnose, false);
+            } else {
+                eval_lhs_subexprs(lhs, fn, state, diagnose, cfg_stmts, unevaluated,
+                                  consumed_calls);
+                if (is_escaping_lhs(lhs, fn)) {
+                    if (rhs_var) escape_var(rhs_var, rhs->getBeginLoc(), state, diagnose);
+                    else escape_return_expr(rhs, fn, state, diagnose);
+                } else if (rhs_var) {
+                    check_use_after_close(rhs_var, rhs->getBeginLoc(), state, diagnose);
+                }
+            }
+            return;
+        }
+
+        // Function / method call
+        if (const auto* call = dyn_cast<CallExpr>(s)) {
+            if (is_std_move_or_forward(call)) return;
+
+            const FunctionDecl* callee = call->getDirectCallee();
+            const unsigned offset = callee ? call_arg_offset(call, callee) : 0;
+
+            // Evaluate callee expression (for indirect calls / member receiver).
+            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                eval_stmt(mcall->getImplicitObjectArgument(), fn, state, diagnose, cfg_stmts,
+                          unevaluated, consumed_calls, false);
+            } else if (!callee) {
+                eval_stmt(call->getCallee(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false);
+            }
+
+            // Track which argument indices receive special lifecycle treatment.
+            llvm::SmallVector<bool, 8> handled_arg(call->getNumArgs(), false);
+
+            // Built-in releasers (`close`, `fclose`, `pclose`, `closedir`, `dlclose`).
+            if (callee && call->getNumArgs() >= 1) {
+                const llvm::StringRef rel_kind = builtin_release_kind(callee);
+                if (!rel_kind.empty()) {
+                    const Expr* arg0 = call->getArg(0);
+                    if (!extract_local_var(arg0, fn)) {
+                        eval_stmt(arg0, fn, state, diagnose, cfg_stmts, unevaluated,
+                                  consumed_calls, false);
+                    }
+                    handle_release(arg0, rel_kind, call->getBeginLoc(), fn, state, diagnose);
+                    handled_arg[0] = true;
+                }
+            }
+
+            // Built-in `fdopen(fd, mode)` / `fdopendir(fd)` escape arg 0 (`fd`).
+            if (callee && is_fd_taking_wrapper(callee) && call->getNumArgs() >= 1) {
+                const Expr* arg0 = call->getArg(0);
+                if (const VarDecl* fd_var = extract_local_var(arg0, fn)) {
+                    escape_var(fd_var, arg0->getBeginLoc(), state, diagnose);
+                    handled_arg[0] = true;
+                }
+            }
+
+            // Built-in `freopen(path, mode, stream)` consumes arg 2 (`stream`, must be FILE).
+            if (callee && is_freopen_fn(callee) && call->getNumArgs() >= 3) {
+                const Expr* arg2 = call->getArg(2);
+                if (const VarDecl* stream_var = extract_local_var(arg2, fn)) {
+                    const ResourceValue rv = state.get_var(stream_var);
+                    if (rv.may_be_closed()) {
+                        check_use_after_close(stream_var, arg2->getBeginLoc(), state, diagnose);
+                    } else if (!rv.kind.empty() && rv.kind != "FILE") {
+                        if (diagnose) {
+                            emit(call->getBeginLoc(), DiagKind::Mismatch, kDiagMismatch,
+                                 stream_var->getLocation());
+                        }
+                    }
+                    // Ownership of old stream is consumed by freopen.
+                    for (const VarDecl* m : state.alias_group(stream_var)) {
+                        auto it = state.vars.find(m);
+                        if (it != state.vars.end() && it->second.may_be_open()) {
+                            it->second.bits = static_cast<uint8_t>(
+                                (it->second.bits & ~ResourceValue::BitOpen) |
+                                ResourceValue::BitEscaped);
+                        }
+                    }
+                    handled_arg[2] = true;
+                }
+            }
+
+            // User-extensible parameter annotations: release, escape, out-param acquire.
+            if (callee) {
+                for (unsigned p = 0;
+                     p < callee->getNumParams() && (p + offset) < call->getNumArgs(); ++p) {
+                    const unsigned a = p + offset;
+                    if (handled_arg[a]) continue;
+                    const Expr* arg = call->getArg(a);
+                    const ParmVarDecl* param = callee->getParamDecl(p);
+
+                    const llvm::StringRef rel_ann = find_param_annotation(callee, p, kReleasePrefix);
+                    if (!rel_ann.empty()) {
+                        if (!extract_local_var(arg, fn)) {
+                            eval_stmt(arg, fn, state, diagnose, cfg_stmts, unevaluated,
+                                      consumed_calls, false);
+                        }
+                        handle_release(arg, rel_ann, call->getBeginLoc(), fn, state, diagnose);
+                        handled_arg[a] = true;
+                        continue;
+                    }
+
+                    const llvm::StringRef esc_ann = find_param_annotation(callee, p, kEscapePrefix);
+                    if (!esc_ann.empty()) {
+                        if (const VarDecl* vd = extract_local_var(arg, fn)) {
+                            check_use_after_close(vd, arg->getBeginLoc(), state, diagnose);
+                            const ResourceValue rv = state.get_var(vd);
+                            if (esc_ann.empty() || rv.kind.empty() || rv.kind == esc_ann) {
+                                escape_var(vd, arg->getBeginLoc(), state, diagnose);
+                            }
+                            handled_arg[a] = true;
+                            continue;
+                        }
+                    }
+
+                    const llvm::StringRef acq_ann = find_param_annotation(callee, p, kAcquirePrefix);
+                    if (!acq_ann.empty()) {
+                        if (const VarDecl* vd = extract_out_param_var(arg, param, fn)) {
+                            if (state.get_var(vd).may_be_open() && diagnose) {
+                                emit(call->getBeginLoc(), DiagKind::Overwrite, kDiagOverwrite,
+                                     vd->getLocation());
+                            }
+                            state.break_aliases_for(vd);
+                            state.invalidate_guards_for(vd);
+                            state.vars[vd] = ResourceValue::open(acq_ann);
+                            handled_arg[a] = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Evaluate remaining regular arguments (checking for use-after-close!).
+            for (unsigned a = 0; a < call->getNumArgs(); ++a) {
+                if (handled_arg[a]) continue;
+                const Expr* arg = call->getArg(a);
+                // Passing `&v` to a non-const pointer param may be an unannotated out-param;
+                // do not report use-after-close on `&v`.
+                if (const auto* un = dyn_cast<UnaryOperator>(strip_wrappers(arg));
+                    un && un->getOpcode() == UO_AddrOf) {
+                    if (extract_local_var(un->getSubExpr(), fn)) continue;
+                }
+                eval_stmt(arg, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
+            }
+
+            // Check discarded return value of an acquirer call.
+            if (callee && !acquire_return_kind(callee).empty() && !consumed_calls.count(call)) {
+                if (diagnose) {
+                    emit(call->getBeginLoc(), DiagKind::Leak, kDiagLeak, call->getBeginLoc());
+                }
+            }
+            return;
+        }
+
+        // Constructor call (RAII escape or regular constructor).
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
+            const CXXConstructorDecl* decl = ctor->getConstructor();
+            const bool raii = decl && is_raii_class(decl->getParent());
+            for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                const Expr* arg = ctor->getArg(i);
+                const VarDecl* vd = extract_local_var(arg, fn);
+                if (decl) {
+                    const llvm::StringRef rel_ann = find_param_annotation(decl, i, kReleasePrefix);
+                    if (!rel_ann.empty()) {
+                        handle_release(arg, rel_ann, ctor->getBeginLoc(), fn, state, diagnose);
+                        continue;
+                    }
+                    const llvm::StringRef esc_ann = find_param_annotation(decl, i, kEscapePrefix);
+                    if (!esc_ann.empty() && vd) {
+                        check_use_after_close(vd, arg->getBeginLoc(), state, diagnose);
+                        const ResourceValue rv = state.get_var(vd);
+                        if (esc_ann.empty() || rv.kind.empty() || rv.kind == esc_ann) {
+                            escape_var(vd, arg->getBeginLoc(), state, diagnose);
+                        }
+                        continue;
+                    }
+                }
+                if (raii && vd) {
+                    escape_var(vd, arg->getBeginLoc(), state, diagnose);
+                } else if (decl && !raii && decl->isCopyOrMoveConstructor() &&
+                           ctor->getNumArgs() == 1 && vd) {
+                    // Copy/move of a non-RAII handle is handled by VarDecl init / assignment.
+                    continue;
+                } else {
+                    eval_stmt(arg, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                              false);
+                }
+            }
+            return;
+        }
+
+        // Aggregate / initializer list (e.g., RAII aggregate `FdGuard{fd}` or struct/array init).
+        if (const auto* init_list = dyn_cast<InitListExpr>(s)) {
+            const CXXRecordDecl* rec = init_list->getType()->getAsCXXRecordDecl();
+            const bool escapes = is_raii_class(rec) || init_list->getType()->isArrayType();
+            for (const Expr* init : init_list->inits()) {
+                if (escapes) {
+                    if (const VarDecl* vd = extract_local_var(init, fn)) {
+                        escape_var(vd, init->getBeginLoc(), state, diagnose);
+                        continue;
+                    }
+                }
+                eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
+            }
+            return;
+        }
+
+        // Explicit cast to void: `(void)fd;` is not a resource use.
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(s)) {
+            if (cast_expr->getType()->isVoidType()) return;
+            eval_stmt(cast_expr->getSubExpr(), fn, state, diagnose, cfg_stmts, unevaluated,
+                      consumed_calls, false, in_comparison);
+            return;
+        }
+
+        // Unary operators
+        if (const auto* un = dyn_cast<UnaryOperator>(s)) {
+            if (un->getOpcode() == UO_LNot) {
+                eval_stmt(un->getSubExpr(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, true);
+                return;
+            }
+            if (un->getOpcode() == UO_Deref) {
+                if (const VarDecl* vd = extract_local_var(un->getSubExpr(), fn)) {
+                    check_use_after_close(vd, un->getBeginLoc(), state, diagnose);
+                    return;
+                }
+            }
+            eval_stmt(un->getSubExpr(), fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                      false, false);
+            return;
+        }
+
+        // Member access (`f->field`)
+        if (const auto* mem = dyn_cast<MemberExpr>(s)) {
+            if (mem->isArrow()) {
+                if (const VarDecl* vd = extract_local_var(mem->getBase(), fn)) {
+                    check_use_after_close(vd, mem->getBeginLoc(), state, diagnose);
+                    return;
+                }
+            }
+            eval_stmt(mem->getBase(), fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                      false);
+            return;
+        }
+
+        // Subscript (`f[0]`)
+        if (const auto* sub = dyn_cast<ArraySubscriptExpr>(s)) {
+            if (const VarDecl* vd = extract_local_var(sub->getBase(), fn)) {
+                check_use_after_close(vd, sub->getBeginLoc(), state, diagnose);
+            } else {
+                eval_stmt(sub->getBase(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false);
+            }
+            eval_stmt(sub->getIdx(), fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                      false);
+            return;
+        }
+
+        // Bare DeclRefExpr (rvalue read of a closed variable outside comparisons/null checks)
+        if (const auto* ref = dyn_cast<DeclRefExpr>(s)) {
+            if (!in_comparison) {
+                if (const auto* vd = dyn_cast<VarDecl>(ref->getDecl());
+                    vd && is_local_tracked_var(vd, fn)) {
+                    check_use_after_close(vd, ref->getBeginLoc(), state, diagnose);
+                }
+            }
+            return;
+        }
+
+        // Implicit cast to bool (e.g., `if (f)`): treat as comparison/check, not resource use.
+        if (const auto* imp = dyn_cast<ImplicitCastExpr>(s)) {
+            const bool cmp_cast = in_comparison ||
+                                  imp->getCastKind() == CK_PointerToBoolean ||
+                                  imp->getCastKind() == CK_IntegralToBoolean;
+            eval_stmt(imp->getSubExpr(), fn, state, diagnose, cfg_stmts, unevaluated,
+                      consumed_calls, false, cmp_cast);
+            return;
+        }
+
+        // Default: recurse into children.
+        for (const Stmt* child : s->children()) {
+            if (child) {
+                eval_stmt(child, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false,
+                          in_comparison);
+            }
+        }
+    }
+
+    void eval_lhs_subexprs(const Expr* lhs,
+                           const FunctionDecl* fn,
+                           CfgState& state,
+                           bool diagnose,
+                           const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                           const llvm::DenseSet<const Stmt*>& unevaluated,
+                           const llvm::DenseSet<const CallExpr*>& consumed_calls) {
+        lhs = strip_wrappers(lhs);
+        if (!lhs) return;
+        if (const auto* sub = dyn_cast<ArraySubscriptExpr>(lhs)) {
+            eval_stmt(sub->getBase(), fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                      false);
+            eval_stmt(sub->getIdx(), fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                      false);
+        } else if (const auto* un = dyn_cast<UnaryOperator>(lhs); un && un->getOpcode() == UO_Deref) {
+            eval_stmt(un->getSubExpr(), fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                      false);
+        } else if (const auto* mem = dyn_cast<MemberExpr>(lhs)) {
+            eval_stmt(mem->getBase(), fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                      false);
+        }
+    }
+
+    void handle_lifetime_end(const CFGLifetimeEnds& le,
+                             const FunctionDecl* fn,
+                             CfgState& state,
+                             bool diagnose) {
+        const VarDecl* vd = le.getVarDecl();
+        if (!vd || !is_local_tracked_var(vd, fn)) return;
+        auto it = state.vars.find(vd);
+        if (it != state.vars.end() && it->second.may_be_open()) {
+            if (diagnose) {
+                const Stmt* trigger = le.getTriggerStmt();
+                SourceLocation loc = vd->getLocation();
+                if (trigger) {
+                    if (isa<ReturnStmt>(trigger) || isa<BreakStmt>(trigger) ||
+                        isa<ContinueStmt>(trigger) || isa<GotoStmt>(trigger)) {
+                        loc = trigger->getBeginLoc();
+                    } else {
+                        loc = trigger->getEndLoc();
+                    }
+                }
+                emit(loc, DiagKind::Leak, kDiagLeak, vd->getLocation());
+            }
+        }
+        state.break_aliases_for(vd);
+        state.invalidate_guards_for(vd);
+        state.vars.erase(vd);
+    }
+
+    void refine_edge(const CFGBlock* block,
+                     unsigned succ_idx,
+                     const FunctionDecl* fn,
+                     CfgState& edge_state) const {
+        const Stmt* term_stmt = block->getTerminatorStmt();
+        if (!term_stmt) return;
+        // Two-branch conditional terminators have succ[0] = true branch, succ[1] = false branch.
+        const bool is_two_way = isa<IfStmt>(term_stmt) || isa<WhileStmt>(term_stmt) ||
+                                isa<ForStmt>(term_stmt) || isa<DoStmt>(term_stmt) ||
+                                isa<ConditionalOperator>(term_stmt) ||
+                                (isa<BinaryOperator>(term_stmt) &&
+                                 cast<BinaryOperator>(term_stmt)->isLogicalOp());
+        if (!is_two_way || succ_idx > 1) return;
+
+        const Expr* cond = dyn_cast_or_null<Expr>(block->getTerminatorCondition());
+        if (!cond) return;
+
+        GuardInfo guard;
+        if (!extract_guard(cond, fn, edge_state, guard) || !guard.target) return;
+
+        const bool branch_is_true = (succ_idx == 0);
+        const bool is_valid_branch = (branch_is_true == guard.true_means_valid);
+
+        const auto group = edge_state.alias_group(guard.target);
+        for (const VarDecl* member : group) {
+            auto it = edge_state.vars.find(member);
+            if (it == edge_state.vars.end()) continue;
+            if (is_valid_branch) {
+                it->second.refine_valid();
+            } else {
+                it->second.refine_invalid();
+            }
+        }
+    }
+
+    void analyze_function(const FunctionDecl* fn) {
+        Stmt* body = fn->getBody();
+        if (!body) return;
+
+        llvm::DenseSet<const Stmt*> unevaluated;
+        UnevaluatedStmtCollector(unevaluated).TraverseStmt(body);
+
+        llvm::DenseSet<const CallExpr*> consumed_calls;
+        ConsumedAcquirerCollector(consumed_calls, unevaluated).TraverseStmt(body);
+        // Constructor member initializers escape any acquired resource into the initialized field.
+        if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
+            for (const CXXCtorInitializer* init : ctor->inits()) {
+                if (const Expr* e = init ? init->getInit() : nullptr) {
+                    const Expr* stripped = strip_wrappers(e);
+                    if (const auto* call = dyn_cast_or_null<CallExpr>(stripped)) {
+                        if (!acquire_return_kind(call->getDirectCallee()).empty()) {
+                            consumed_calls.insert(call);
+                        }
+                    }
+                }
+            }
+        }
+
+        CFG::BuildOptions opts;
+        opts.AddImplicitDtors = false;
+        opts.AddTemporaryDtors = false;
+        opts.AddLifetime = true;
+        opts.AddInitializers = false;
+        const std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, body, &context, opts);
+        if (!cfg) return;
+
+        const unsigned num_blocks = cfg->getNumBlockIDs();
+        if (num_blocks == 0 || num_blocks > 4096) return;
+
+        // Compute reachable blocks from entry.
+        llvm::BitVector reachable(num_blocks, false);
+        llvm::SmallVector<const CFGBlock*, 64> stack;
+        stack.push_back(&cfg->getEntry());
+        reachable.set(cfg->getEntry().getBlockID());
+        while (!stack.empty()) {
+            const CFGBlock* b = stack.pop_back_val();
+            for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                const CFGBlock* s = succ.getReachableBlock();
+                if (s && !reachable.test(s->getBlockID())) {
+                    reachable.set(s->getBlockID());
+                    stack.push_back(s);
+                }
+            }
+        }
+
+        llvm::DenseSet<const Stmt*> cfg_stmts;
+        for (const CFGBlock* b : *cfg) {
+            if (!b || !reachable.test(b->getBlockID())) continue;
+            for (const CFGElement& elem : *b) {
+                if (const auto cfg_stmt = elem.getAs<CFGStmt>()) {
+                    cfg_stmts.insert(cfg_stmt->getStmt());
+                }
+            }
+        }
+
+        std::vector<CfgState> in_states(num_blocks);
+        const unsigned entry_bid = cfg->getEntry().getBlockID();
+        in_states[entry_bid].initialized = true;
+        for (const ParmVarDecl* param : fn->parameters()) {
+            if (param && is_local_tracked_var(param, fn)) {
+                in_states[entry_bid].vars[param] = ResourceValue::unowned();
+            }
+        }
+
+        llvm::BitVector in_worklist(num_blocks, false);
+        std::deque<const CFGBlock*> worklist;
+        worklist.push_back(&cfg->getEntry());
+        in_worklist.set(entry_bid);
+
+        const unsigned max_steps = num_blocks * 16 + 64;
+        unsigned steps = 0;
+        while (!worklist.empty() && steps < max_steps) {
+            ++steps;
+            const CFGBlock* b = worklist.front();
+            worklist.pop_front();
+            const unsigned bid = b->getBlockID();
+            in_worklist.reset(bid);
+            if (!in_states[bid].initialized) continue;
+
+            CfgState cur = in_states[bid];
+            for (const CFGElement& elem : *b) {
+                if (const auto cfg_stmt = elem.getAs<CFGStmt>()) {
+                    eval_stmt(cfg_stmt->getStmt(), fn, cur, false, cfg_stmts, unevaluated,
+                              consumed_calls, true);
+                } else if (const auto le = elem.getAs<CFGLifetimeEnds>()) {
+                    handle_lifetime_end(*le, fn, cur, false);
+                }
+            }
+            if (const Stmt* term_cond = b->getTerminatorCondition()) {
+                if (!cfg_stmts.count(term_cond) && !unevaluated.count(term_cond)) {
+                    eval_stmt(term_cond, fn, cur, false, cfg_stmts, unevaluated, consumed_calls,
+                              true, true);
+                }
+            }
+
+            if (!b->hasNoReturnElement()) {
+                unsigned succ_idx = 0;
+                for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                    const CFGBlock* s = succ.getReachableBlock();
+                    if (s && reachable.test(s->getBlockID())) {
+                        CfgState edge = cur;
+                        refine_edge(b, succ_idx, fn, edge);
+                        const unsigned sid = s->getBlockID();
+                        if (in_states[sid].join_from(edge)) {
+                            if (!in_worklist.test(sid)) {
+                                in_worklist.set(sid);
+                                worklist.push_back(s);
+                            }
+                        }
+                    }
+                    ++succ_idx;
+                }
+            }
+        }
+
+        // Diagnostic pass over converged block states.
+        for (const CFGBlock* b : *cfg) {
+            if (!b || !reachable.test(b->getBlockID())) continue;
+            if (!in_states[b->getBlockID()].initialized) continue;
+
+            const bool is_noreturn = b->hasNoReturnElement();
+            size_t last_stmt_idx = 0;
+            if (is_noreturn) {
+                for (size_t i = 0; i < b->size(); ++i) {
+                    if ((*b)[i].getAs<CFGStmt>()) last_stmt_idx = i;
+                }
+            }
+
+            CfgState cur = in_states[b->getBlockID()];
+            for (size_t i = 0; i < b->size(); ++i) {
+                const CFGElement& elem = (*b)[i];
+                if (const auto cfg_stmt = elem.getAs<CFGStmt>()) {
+                    eval_stmt(cfg_stmt->getStmt(), fn, cur, true, cfg_stmts, unevaluated,
+                              consumed_calls, true);
+                } else if (const auto le = elem.getAs<CFGLifetimeEnds>()) {
+                    const bool diagnose_le = !is_noreturn || i < last_stmt_idx;
+                    handle_lifetime_end(*le, fn, cur, diagnose_le);
+                }
+            }
+            if (const Stmt* term_cond = b->getTerminatorCondition()) {
+                if (!cfg_stmts.count(term_cond) && !unevaluated.count(term_cond)) {
+                    eval_stmt(term_cond, fn, cur, true, cfg_stmts, unevaluated, consumed_calls,
+                              true, true);
+                }
+            }
+
+            // Safety net at CFG Exit block for any open local variable without CFGLifetimeEnds.
+            if (b == &cfg->getExit()) {
+                for (const auto& [vd, rv] : cur.vars) {
+                    if (isa<ParmVarDecl>(vd)) continue;
+                    if (rv.may_be_open()) {
+                        emit(body->getEndLoc(), DiagKind::Leak, kDiagLeak, vd->getLocation());
+                    }
+                }
+            }
+        }
+    }
+};
+
+using ResourceLeakGateAction = safecpp_plugin::GateAction<ResourceLeakGateVisitor>;
+
+}  // namespace
+
+static clang::FrontendPluginRegistry::Add<ResourceLeakGateAction>
+    safecpp_resource_leak_gate_registration(
+        "safecpp-resource-leak-gate",
+        "Detect intraprocedural resource handle leaks, double close, mismatched releasers, and "
+        "use-after-close via Clang CFG");

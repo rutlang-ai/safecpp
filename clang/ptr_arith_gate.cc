@@ -58,6 +58,7 @@ class PtrArithGateVisitor : public RecursiveASTVisitor<PtrArithGateVisitor> {
     ASTContext& context;
     std::string checkout;
     llvm::DenseSet<std::pair<unsigned, unsigned>> reported;
+    const ArraySubscriptExpr* addr_of_subscript = nullptr;
 
     void report(SourceLocation loc, SourceRange range, DiagKind kind, llvm::StringRef message) {
         if (loc.isInvalid()) return;
@@ -78,6 +79,69 @@ public:
         : context(context), checkout(std::move(checkout)) {}
 
     bool shouldVisitTemplateInstantiations() const { return true; }
+
+    // Skip unevaluated operands (sizeof/alignof, decltype, typeof, noexcept, requires,
+    // concepts, unevaluated typeid/builtins, expression traits, and unselected _Generic
+    // branches). Preserve sizeof checks when the operand is a VLA (which is evaluated).
+    bool TraverseConceptDecl(ConceptDecl*) { return true; }
+    bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+    bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+    bool TraverseExpressionTraitExpr(ExpressionTraitExpr*) { return true; }
+    bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
+    bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
+    bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc, bool = true) { return true; }
+    bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
+
+    bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr* expr) {
+        if (!expr) return true;
+        if (expr->getKind() == UETT_SizeOf) {
+            const QualType arg_ty =
+                expr->isArgumentType()
+                    ? expr->getArgumentType()
+                    : (expr->getArgumentExpr() ? expr->getArgumentExpr()->getType() : QualType());
+            if (!arg_ty.isNull() && !arg_ty->isDependentType() &&
+                arg_ty.getNonReferenceType()->isArrayType() &&
+                arg_ty->isVariablyModifiedType()) {
+                return RecursiveASTVisitor<PtrArithGateVisitor>::TraverseUnaryExprOrTypeTraitExpr(
+                    expr);
+            }
+        }
+        return true;
+    }
+
+    bool TraverseCXXTypeidExpr(CXXTypeidExpr* expr) {
+        if (!expr || expr->isTypeOperand() || !expr->isPotentiallyEvaluated()) return true;
+        return TraverseStmt(expr->getExprOperand());
+    }
+
+    bool TraverseCallExpr(CallExpr* call) {
+        if (!call) return true;
+        if (call->isUnevaluatedBuiltinCall(context)) return true;
+        return RecursiveASTVisitor<PtrArithGateVisitor>::TraverseCallExpr(call);
+    }
+
+    bool TraverseGenericSelectionExpr(GenericSelectionExpr* expr) {
+        if (!expr || expr->isResultDependent()) return true;
+        return TraverseStmt(expr->getResultExpr());
+    }
+
+    // Track direct `&a[i]` (skipping parentheses) so one-past-the-end `&a[N]` is allowed
+    // without relaxing nested subscript expressions or actual element accesses.
+    bool TraverseUnaryOperator(UnaryOperator* uo) {
+        if (!uo) return true;
+        if (uo->getOpcode() == UO_AddrOf) {
+            const ArraySubscriptExpr* target = nullptr;
+            if (const Expr* sub = uo->getSubExpr()) {
+                target = dyn_cast<ArraySubscriptExpr>(sub->IgnoreParens());
+            }
+            const ArraySubscriptExpr* prev = addr_of_subscript;
+            addr_of_subscript = target;
+            const bool ok = RecursiveASTVisitor<PtrArithGateVisitor>::TraverseUnaryOperator(uo);
+            addr_of_subscript = prev;
+            return ok;
+        }
+        return RecursiveASTVisitor<PtrArithGateVisitor>::TraverseUnaryOperator(uo);
+    }
 
     // Generic lambdas store instantiated call operators on the implicit closure class,
     // which RecursiveASTVisitor skips unless shouldVisitImplicitCode() is enabled.
@@ -197,7 +261,8 @@ public:
         if (const ConstantArrayType* cat = get_constant_array_base(context, base)) {
             if (!idx->isValueDependent()) {
                 if (const auto val = idx->getIntegerConstantExpr(context)) {
-                    if (!is_in_array_bounds(*val, cat->getSize(), /*allow_end=*/false)) {
+                    const bool allow_end = (ase == addr_of_subscript);
+                    if (!is_in_array_bounds(*val, cat->getSize(), allow_end)) {
                         report(loc,
                                ase->getSourceRange(),
                                kConstArrayOob,

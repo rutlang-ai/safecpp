@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <iterator>
 #include <span>
+#include <type_traits>
+#include <typeinfo>
 
 // ============================================================================
 // 1. Raw pointer additive arithmetic (p + n, n + p, p - n, p += n, p -= n)
@@ -472,5 +474,284 @@ void extra_edge_cases(Holder& h, Holder* hp, int** pp, int* p, int i, int j) {
     (void)pe;
     (void)pm;
     (void)x;
+}
+
+// ============================================================================
+// 9. Unevaluated operands (sizeof, decltype, alignof, noexcept, requires, etc.)
+// ============================================================================
+
+struct PolyBase {
+    virtual ~PolyBase() = default;
+};
+
+template <typename T>
+concept PtrOpsConcept = requires(T ptr) {
+    ptr[0];
+    ptr + 1;
+    ptr - 1;
+    ++ptr;
+    ptr--;
+};
+
+static_assert(PtrOpsConcept<int*>);
+
+template <typename T>
+auto unevaluated_trailing_return(T* p) -> decltype(p[0]);
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunevaluated-expression"
+#pragma clang diagnostic ignored "-Wsizeof-array-decay"
+#pragma clang diagnostic ignored "-Wvla-cxx-extension"
+
+template <typename T>
+std::size_t unevaluated_template_sizeof(T* p) {
+    using Elem = std::remove_reference_t<decltype(p[0])>;
+    static_assert(noexcept(p[0]));
+    static_assert(noexcept(p + 1));
+    static_assert(noexcept(++p));
+    return sizeof(p[0]) + sizeof(Elem) + sizeof(p + 1) + sizeof(++p);
+}
+
+void unevaluated_operands_cases(int* p, PolyBase* poly, int i, int n) {
+    int arr[4] = {1, 2, 3, 4};
+
+    // Safe (unevaluated): sizeof / alignof / __alignof__ / decltype / __typeof__ /
+    // noexcept / requires / non-polymorphic typeid / unevaluated builtins / _Generic.
+    std::size_t s1 = sizeof(p[0]);
+    std::size_t s2 = sizeof(p[i]);
+    std::size_t s3 = sizeof(p + 1);
+    std::size_t s4 = sizeof(p - 1);
+    std::size_t s5 = sizeof(++p);
+    std::size_t s6 = sizeof(p--);
+    std::size_t s7 = sizeof(arr[4]);
+    std::size_t s8 = sizeof(arr + 5);
+    std::size_t s9 = alignof(decltype(p[0]));
+    std::size_t s10 = __alignof__(p[0]);
+    std::size_t s11 = __alignof__(p + 1);
+
+    using SubType = decltype(p[0]);
+    using AddType = decltype(p + 1);
+    using IncType = decltype(++p);
+    using OobType = decltype(arr[4]);
+    using TypeOfSub = __typeof__(p[0]);
+    using TypeOfAdd = __typeof__(p + 1);
+    std::remove_reference_t<SubType> val = 0;
+    AddType q = nullptr;
+    IncType inc_ref = q;
+    std::remove_reference_t<OobType> oob_val = 0;
+    TypeOfSub tos = 0;
+    TypeOfAdd toa = nullptr;
+
+    bool n1 = noexcept(p[0]);
+    bool n2 = noexcept(p + 1);
+    bool n3 = noexcept(++p);
+    bool n4 = noexcept(arr[4]);
+    bool req1 = requires(int* rp) {
+        rp[0];
+        rp + 1;
+        ++rp;
+    };
+    bool req2 = requires {
+        p[0];
+        p + 1;
+        ++p;
+        arr[4];
+    };
+
+    const std::type_info& ti_nonpoly = typeid(p[0]);
+    const std::type_info& ti_type = typeid(decltype(p[0]));
+    bool bc = __builtin_constant_p(p[0]);
+    int gen_safe = _Generic(p[0], int: 1, default: p[1]);
+    std::size_t tmpl_s = unevaluated_template_sizeof(p);
+
+    // Bad (evaluated): must still diagnose evaluated expressions alongside unevaluated ones.
+    // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+    std::size_t mixed_sizeof = sizeof(p[0]) + static_cast<std::size_t>(p[1]);
+    // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+    decltype(p[0]) mixed_decltype = p[1];
+    // Outer arr[sizeof(p[0])] is evaluated (and OOB for sizeof(int) == 4); inner sizeof(p[0]) is not.
+    // expected-warning@+1 {{constant array index out of bounds}}
+    int arr_with_sizeof_idx = arr[sizeof(p[0])];
+    // typeid on a polymorphic glvalue IS potentially evaluated.
+    // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+    const std::type_info& ti_poly = typeid(poly[0]);
+    // Selected _Generic association IS evaluated.
+    // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+    int gen_bad = _Generic(p[0], int: p[1], default: 0);
+    // sizeof on a VLA expression or VLA type bound IS evaluated.
+    int (*vla_ptr)[n] = nullptr;
+    // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+    std::size_t vla_expr_sz = sizeof(vla_ptr[0]);
+    // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+    std::size_t vla_type_sz = sizeof(int[p[0]]);
+
+    (void)s1;
+    (void)s2;
+    (void)s3;
+    (void)s4;
+    (void)s5;
+    (void)s6;
+    (void)s7;
+    (void)s8;
+    (void)s9;
+    (void)s10;
+    (void)s11;
+    (void)val;
+    (void)q;
+    (void)inc_ref;
+    (void)oob_val;
+    (void)tos;
+    (void)toa;
+    (void)n1;
+    (void)n2;
+    (void)n3;
+    (void)n4;
+    (void)req1;
+    (void)req2;
+    (void)ti_nonpoly;
+    (void)ti_type;
+    (void)bc;
+    (void)gen_safe;
+    (void)tmpl_s;
+    (void)mixed_sizeof;
+    (void)mixed_decltype;
+    (void)arr_with_sizeof_idx;
+    (void)ti_poly;
+    (void)gen_bad;
+    (void)vla_expr_sz;
+    (void)vla_type_sz;
+}
+
+#pragma clang diagnostic pop
+
+// ============================================================================
+// 10. One-past-the-end address idiom (&a[N]) vs invalid accesses
+// ============================================================================
+
+struct ElemWithField {
+    int x;
+};
+
+struct CustomAddrOf {
+    CustomAddrOf* operator&() { return this; }
+};
+
+template <int K>
+int* tmpl_addr_end_safe(int (&arr)[4]) {
+    return &arr[K];
+}
+
+template <int K>
+int* tmpl_addr_end_bad(int (&arr)[4]) {
+    // expected-warning@+1 {{constant array index out of bounds}}
+    return &arr[K];
+}
+
+void one_past_address_cases(Holder& h, Holder* hp, int* p) {
+    int a[4] = {1, 2, 3, 4};
+    const int ca[4] = {1, 2, 3, 4};
+    int (&ref)[4] = a;
+    int mat[3][4] = {};
+    int (*pa)[4] = &a;
+    ElemWithField elems[4] = {};
+    CustomAddrOf custom[4] = {};
+
+    // Safe: taking the address of the one-past-the-end element of a constant array.
+    int* e1 = &a[4];
+    int* e2 = &(a[4]);
+    int* e3 = &((a[4]));
+    int* e4 = &4[a];
+    int* e5 = &a[0];
+    int* e6 = &a[3];
+    const int* ce = &ca[4];
+    int* re = &ref[4];
+    int* he = &h.buf[4];
+    int* hpe = &(hp->buf[4]);
+    int (*row_end)[4] = &mat[3];
+    int* col_end = &mat[0][4];
+    int* pa_end = &(*pa)[4];
+    const char* str_end = &"hello"[6];
+    int* tmpl_ok = tmpl_addr_end_safe<4>(a);
+    std::ptrdiff_t dist = &a[4] - &a[0];
+
+    // Bad: actual element access at extent, > extent, negative index, raw pointer,
+    // nested OOB, member access on one-past, overloaded operator&, or further ptr ops.
+    // expected-warning@+1 {{constant array index out of bounds}}
+    int access_end = a[4];
+    // expected-warning@+1 {{constant array index out of bounds}}
+    int access_paren = (a[4]);
+    // expected-warning@+1 {{constant array index out of bounds}}
+    int* bad_past1 = &a[5];
+    // expected-warning@+1 {{constant array index out of bounds}}
+    int* bad_past2 = &(a[5]);
+    // expected-warning@+1 {{constant array index out of bounds}}
+    int* bad_past_rev = &5[a];
+    // expected-warning@+1 {{constant array index out of bounds}}
+    int* bad_neg1 = &a[-1];
+    // expected-warning@+1 {{constant array index out of bounds}}
+    int* bad_neg2 = &(a[-1]);
+    // expected-warning@+1 {{constant array index out of bounds}}
+    int* bad_unsigned = &a[static_cast<std::size_t>(-1)];
+    // expected-warning@+1 {{constant array index out of bounds}}
+    const char* bad_str = &"hello"[7];
+    // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+    int* bad_raw1 = &p[0];
+    // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+    int* bad_raw2 = &(p[0]);
+    // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+    int* bad_raw3 = &p[4];
+    // expected-warning@+1 {{constant array index out of bounds}}
+    int* bad_nested_idx = &a[a[4]];
+    // expected-warning@+1 {{constant array index out of bounds}}
+    int* bad_outer_row = &mat[3][0];
+    // expected-warning@+1 {{constant array index out of bounds}}
+    int* bad_member_oob = &(elems[4].x);
+    // Overloaded operator& invokes a member function on an OOB object (not UO_AddrOf).
+    // expected-warning@+1 {{constant array index out of bounds}}
+    CustomAddrOf* bad_overloaded = &custom[4];
+    // Forming &a[4] is allowed, but subsequent arithmetic/subscripting on it is still raw pointer usage.
+    // expected-warning@+1 {{raw pointer arithmetic risks out-of-bounds memory access; use bounded span or range_int}}
+    int* bad_after_add = (&a[4]) + 1;
+    // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+    int bad_after_sub = (&a[4])[0];
+    int* tmpl_bad1 = tmpl_addr_end_bad<5>(a);
+    int* tmpl_bad2 = tmpl_addr_end_bad<-1>(a);
+
+    (void)e1;
+    (void)e2;
+    (void)e3;
+    (void)e4;
+    (void)e5;
+    (void)e6;
+    (void)ce;
+    (void)re;
+    (void)he;
+    (void)hpe;
+    (void)row_end;
+    (void)col_end;
+    (void)pa_end;
+    (void)str_end;
+    (void)tmpl_ok;
+    (void)dist;
+    (void)access_end;
+    (void)access_paren;
+    (void)bad_past1;
+    (void)bad_past2;
+    (void)bad_past_rev;
+    (void)bad_neg1;
+    (void)bad_neg2;
+    (void)bad_unsigned;
+    (void)bad_str;
+    (void)bad_raw1;
+    (void)bad_raw2;
+    (void)bad_raw3;
+    (void)bad_nested_idx;
+    (void)bad_outer_row;
+    (void)bad_member_oob;
+    (void)bad_overloaded;
+    (void)bad_after_add;
+    (void)bad_after_sub;
+    (void)tmpl_bad1;
+    (void)tmpl_bad2;
 }
 

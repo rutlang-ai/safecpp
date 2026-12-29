@@ -112,9 +112,15 @@ struct jthread {
     jthread() noexcept = default;
     jthread(const jthread&) = delete;
     jthread(jthread&&) noexcept = default;
+    jthread& operator=(jthread&&) noexcept = default;
     template <typename F, typename... Args>
     explicit jthread(F&&, Args&&...) {}
     ~jthread() {}
+    bool joinable() const noexcept { return true; }
+    void join() {}
+    void detach() {}
+    void swap(jthread&) noexcept {}
+    friend void swap(jthread&, jthread&) noexcept {}
 };
 
 enum class launch { async = 1, deferred = 2 };
@@ -3074,6 +3080,305 @@ void test_signal_const_alias_ok() {
     signal(2, null_h);
 
     signal(2, SignalHandlerHolderR8::kSafe);
+}
+
+// ---------------------------------------------------------------------------
+// Round-9 regressions: detached std::jthread stack escapes & discarded
+// if constexpr / if consteval branches.
+// ---------------------------------------------------------------------------
+
+void r9_worker_ptr(int* p) { ++(*p); }
+void r9_worker_ref(int& r) { ++r; }
+
+void test_r9_detached_jthread_bad(bool cond) {
+    int x = 0;
+
+    // 1. Temporary detached jthread
+    std::jthread([&x] { ++x; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // 2. Named detached jthread
+    std::jthread jt_named([&x] { ++x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    jt_named.detach();
+
+    // 3. Detached jthread with pointer/std::ref argument
+    std::jthread(r9_worker_ptr, &x).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::jthread jt_ref(r9_worker_ref, std::ref(x)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    jt_ref.detach();
+
+    // 4. Move-constructor transfer then detach
+    std::jthread jt_mv1([&x] { ++x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::jthread jt_mv2(std::move(jt_mv1));
+    jt_mv2.detach();
+
+    // 5. Move-assignment transfer then detach
+    std::jthread jt_ma1([&x] { ++x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::jthread jt_ma2;
+    jt_ma2 = std::move(jt_ma1);
+    jt_ma2.detach();
+
+    // 6. Member swap, std::swap, and ADL swap then detach
+    std::jthread jt_sw1([&x] { ++x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::jthread jt_sw2;
+    jt_sw1.swap(jt_sw2);
+    jt_sw2.detach();
+
+    std::jthread jt_stdsw1([&x] { ++x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::jthread jt_stdsw2;
+    std::swap(jt_stdsw1, jt_stdsw2);
+    jt_stdsw2.detach();
+
+    std::jthread jt_adlsw1([&x] { ++x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::jthread jt_adlsw2;
+    swap(jt_adlsw1, jt_adlsw2);
+    jt_adlsw2.detach();
+
+    // 7. Aggregate field jthread detached
+    struct JHolder {
+        std::jthread jt;
+    };
+    JHolder holder{std::jthread([&x] { ++x; })}; // expected-warning {{stack address or local reference passed across thread boundary}}
+    holder.jt.detach();
+
+    // 8. Conditional detach and reference alias detach
+    std::jthread jt_cond([&x] { ++x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    if (cond) {
+        jt_cond.detach();
+    }
+
+    std::jthread jt_alias([&x] { ++x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::jthread& jt_alias_ref = jt_alias;
+    jt_alias_ref.detach();
+}
+
+void test_r9_joining_jthread_ok() {
+    int x = 0;
+
+    // 1. Ordinary scoped joining jthread
+    std::jthread jt_ok([&x] { ++x; });
+
+    // 2. Explicit join, reassign to safe task, then detach
+    std::jthread jt_rejoin([&x] { ++x; });
+    jt_rejoin.join();
+    jt_rejoin = std::jthread([] {});
+    jt_rejoin.detach();
+
+    // 3. Reassignment (jthread implicitly stops+joins previous) then detach
+    std::jthread jt_reassign([&x] { ++x; });
+    jt_reassign = std::jthread([] {});
+    jt_reassign.detach();
+
+    // 4. Swap into another joining jthread; detaching empty slot is safe
+    std::jthread jt_sw1([&x] { ++x; });
+    std::jthread jt_sw2;
+    jt_sw1.swap(jt_sw2);
+    jt_sw1.detach();
+
+    // 5. Move into another joining jthread; detaching moved-from slot is safe
+    std::jthread jt_mv1([&x] { ++x; });
+    std::jthread jt_mv2(std::move(jt_mv1));
+    jt_mv1.detach();
+
+    // 6. Detached jthread capturing only by value
+    std::jthread([x] { (void)x; }).detach();
+
+    // 7. Discarded if constexpr / if consteval / unevaluated detach does not taint joining jthread
+    std::jthread jt_discard([&x] { ++x; });
+    if constexpr (false) {
+        jt_discard.detach();
+    }
+    if consteval {
+        jt_discard.detach();
+    }
+    (void)noexcept(jt_discard.detach());
+}
+
+template <bool Unsafe>
+void sig_r9_tmpl_helper() {
+    if constexpr (Unsafe) {
+        puts("unsafe in instantiated constexpr branch");
+    } else {
+        g_sig_flag = 1;
+    }
+}
+
+constexpr bool sig_r9_cond_helper(bool compile_time) {
+    if (!compile_time) {
+        puts("never reached at compile time");
+    }
+    return true;
+}
+
+constexpr int sig_r9_consteval_ok_helper() {
+    if consteval {
+        int* p = new int(1);
+        int v = *p;
+        delete p;
+        return v;
+    } else {
+        return 2;
+    }
+}
+
+constexpr int sig_r9_not_consteval_ok_helper() {
+    if !consteval {
+        return 3;
+    } else {
+        int* p = new int(1);
+        int v = *p;
+        delete p;
+        return v;
+    }
+}
+
+constexpr int sig_r9_consteval_bad_helper() {
+    if consteval {
+        return 1;
+    } else {
+        puts("unsafe runtime else");
+        return 2;
+    }
+}
+
+constexpr int sig_r9_not_consteval_bad_helper() {
+    if !consteval {
+        puts("unsafe runtime then");
+        return 2;
+    } else {
+        return 1;
+    }
+}
+
+void sig_r9_discarded_ok(int) {
+    if constexpr (false) {
+        puts("discarded then");
+    }
+    if constexpr (true) {
+        g_sig_flag = 1;
+    } else {
+        puts("discarded else");
+    }
+    if constexpr (false) {
+        puts("discarded chain 1");
+    } else if constexpr (false) {
+        puts("discarded chain 2");
+    } else {
+        g_sig_flag = 2;
+    }
+    if constexpr (sig_r9_cond_helper(true)) {
+        g_sig_flag = 3;
+    }
+    sig_r9_tmpl_helper<false>();
+    if consteval {
+        puts("compile-time only");
+    }
+    if consteval {
+        int* p = new int(1);
+        delete p;
+    } else {
+        g_sig_flag = 4;
+    }
+    if !consteval {
+        g_sig_flag = 5;
+    } else {
+        int* p = new int(1);
+        delete p;
+    }
+    g_sig_flag = sig_r9_consteval_ok_helper();
+    g_sig_flag = sig_r9_not_consteval_ok_helper();
+}
+
+void sig_r9_taken_bad(int) {
+    if constexpr (true) {
+        puts("taken then"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    } else {
+        g_sig_flag = 1;
+    }
+    if constexpr (false) {
+        g_sig_flag = 1;
+    } else {
+        puts("taken else"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    }
+    if constexpr (int init_r = puts("runtime init"); false) { // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        (void)init_r;
+    }
+    sig_r9_tmpl_helper<true>(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    if consteval {
+        g_sig_flag = 1;
+    } else {
+        puts("taken consteval else"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    }
+    if !consteval {
+        puts("taken not-consteval then"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    } else {
+        g_sig_flag = 1;
+    }
+    g_sig_flag = sig_r9_consteval_bad_helper(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_sig_flag = sig_r9_not_consteval_bad_helper(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+void sig_r9_unregistered_unsafe(int) {
+    puts("never registered");
+}
+
+void test_r9_constexpr_visitor_ok(std::atomic<int>& a, std::mutex& m) {
+    signal(2, sig_r9_discarded_ok);
+    signal(2, sig_r9_taken_bad);
+
+    if constexpr (false) {
+        (void)a.load(std::memory_order_release);
+        int local = 0;
+        std::jthread([&local] { ++local; }).detach();
+        signal(2, sig_r9_unregistered_unsafe);
+    }
+    if constexpr (true) {
+        (void)a.load(std::memory_order_acquire);
+    } else {
+        (void)a.load(std::memory_order_release);
+    }
+    if constexpr (false)
+        std::lock_guard<std::mutex>{m};
+    if constexpr (true)
+        (void)0;
+    else
+        std::lock_guard<std::mutex>{m};
+    if consteval {
+        (void)a.load(std::memory_order_release);
+    }
+    if !consteval {
+        (void)a.load(std::memory_order_acquire);
+    } else {
+        (void)a.load(std::memory_order_release);
+    }
+}
+
+void test_r9_constexpr_visitor_bad(std::atomic<int>& a, std::mutex& m) {
+    if constexpr (true) {
+        (void)a.load(std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    }
+    if constexpr (false) {
+        (void)a.load(std::memory_order_acquire);
+    } else {
+        (void)a.load(std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    }
+    if constexpr (true)
+        std::lock_guard<std::mutex>{m}; // expected-warning {{unnamed temporary lock guard is immediately destroyed}}
+    if constexpr (std::lock_guard<std::mutex>{m}; false) { // expected-warning {{unnamed temporary lock guard is immediately destroyed}}
+    }
+    if consteval {
+        (void)0;
+    } else {
+        (void)a.load(std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    }
+    if !consteval {
+        (void)a.load(std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    }
+}
+
+template <bool Cond>
+void test_r9_dependent_constexpr_fallback(std::atomic<int>& a) {
+    if constexpr (Cond) {
+        (void)a.load(std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    }
 }
 
 #pragma clang diagnostic pop

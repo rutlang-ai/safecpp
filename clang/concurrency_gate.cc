@@ -753,17 +753,25 @@ bool param_is_explicit_lvalue_ref(const FunctionDecl* fn, unsigned idx) {
     return true;
 }
 
+bool is_std_thread_record(const CXXRecordDecl* rd) {
+    return is_std_record_named(rd, "thread") || is_std_record_named(rd, "jthread");
+}
+
 bool is_std_thread_type(QualType ty) {
     if (ty.isNull()) return false;
     const CXXRecordDecl* rd = ty.getNonReferenceType()->getAsCXXRecordDecl();
-    return is_std_record_named(rd, "thread");
+    return is_std_thread_record(rd);
 }
 
-// Fast pre-check to skip CFG construction when a function never calls std::thread::detach().
+// Fast pre-check to skip CFG construction when a function never calls
+// std::thread::detach() or std::jthread::detach().
 class ThreadDetachDetector : public RecursiveASTVisitor<ThreadDetachDetector> {
+    const ASTContext& ctx;
     bool found = false;
 
 public:
+    explicit ThreadDetachDetector(const ASTContext& ctx) : ctx(ctx) {}
+
     // Do not cross into nested lambdas or local classes; they are scanned as
     // separate FunctionDecls.
     bool TraverseLambdaExpr(LambdaExpr*) { return true; }
@@ -784,10 +792,34 @@ public:
     bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
     bool TraverseStaticAssertDecl(StaticAssertDecl*) { return true; }
 
+    // Skip discarded `if constexpr` branches and compile-time-only `if consteval` branches.
+    bool TraverseIfStmt(IfStmt* s) {
+        if (!s) return true;
+        if (s->isConsteval()) {
+            Stmt* active_branch = s->isNegatedConsteval() ? s->getThen() : s->getElse();
+            return active_branch ? TraverseStmt(active_branch) : true;
+        }
+        if (s->isConstexpr()) {
+            if (std::optional<Stmt*> non_discarded = s->getNondiscardedCase(ctx)) {
+                if (Stmt* init = s->getInit()) {
+                    if (!TraverseStmt(init)) return false;
+                }
+                if (DeclStmt* cond_var = s->getConditionVariableDeclStmt()) {
+                    if (!TraverseStmt(cond_var)) return false;
+                }
+                if (*non_discarded) {
+                    if (!TraverseStmt(*non_discarded)) return false;
+                }
+                return true;
+            }
+        }
+        return RecursiveASTVisitor<ThreadDetachDetector>::TraverseIfStmt(s);
+    }
+
     bool VisitCXXMemberCallExpr(const CXXMemberCallExpr* call) {
         const CXXMethodDecl* md = call->getMethodDecl();
         if (!md || !md->getIdentifier() || md->getName() != "detach") return true;
-        if (is_std_record_named(md->getParent(), "thread")) {
+        if (is_std_thread_record(md->getParent())) {
             found = true;
             return false;
         }
@@ -799,6 +831,7 @@ public:
 
 // Fallback collector used only if CFG construction fails or exceeds the block cap.
 class DetachedThreadFallbackCollector : public RecursiveASTVisitor<DetachedThreadFallbackCollector> {
+    const ASTContext& ctx;
     llvm::SmallPtrSet<const VarDecl*, 8> detached_vars;
     llvm::SmallPtrSetImpl<const CXXConstructExpr*>& detached_ctors;
     llvm::DenseMap<const VarDecl*, llvm::SmallVector<const CXXConstructExpr*, 2>> var_ctors;
@@ -813,7 +846,7 @@ class DetachedThreadFallbackCollector : public RecursiveASTVisitor<DetachedThrea
             }
             if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
                 const CXXConstructorDecl* cd = ctor->getConstructor();
-                if (!cd || !is_std_record_named(cd->getParent(), "thread")) return nullptr;
+                if (!cd || !is_std_thread_record(cd->getParent())) return nullptr;
                 if (cd->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
                     e = ctor->getArg(0);
                     continue;
@@ -826,9 +859,10 @@ class DetachedThreadFallbackCollector : public RecursiveASTVisitor<DetachedThrea
     }
 
 public:
-    explicit DetachedThreadFallbackCollector(
+    DetachedThreadFallbackCollector(
+        const ASTContext& ctx,
         llvm::SmallPtrSetImpl<const CXXConstructExpr*>& detached_ctors)
-        : detached_ctors(detached_ctors) {}
+        : ctx(ctx), detached_ctors(detached_ctors) {}
 
     bool TraverseLambdaExpr(LambdaExpr*) { return true; }
     bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
@@ -845,6 +879,30 @@ public:
     bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
     bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
     bool TraverseStaticAssertDecl(StaticAssertDecl*) { return true; }
+
+    // Skip discarded `if constexpr` branches and compile-time-only `if consteval` branches.
+    bool TraverseIfStmt(IfStmt* s) {
+        if (!s) return true;
+        if (s->isConsteval()) {
+            Stmt* active_branch = s->isNegatedConsteval() ? s->getThen() : s->getElse();
+            return active_branch ? TraverseStmt(active_branch) : true;
+        }
+        if (s->isConstexpr()) {
+            if (std::optional<Stmt*> non_discarded = s->getNondiscardedCase(ctx)) {
+                if (Stmt* init = s->getInit()) {
+                    if (!TraverseStmt(init)) return false;
+                }
+                if (DeclStmt* cond_var = s->getConditionVariableDeclStmt()) {
+                    if (!TraverseStmt(cond_var)) return false;
+                }
+                if (*non_discarded) {
+                    if (!TraverseStmt(*non_discarded)) return false;
+                }
+                return true;
+            }
+        }
+        return RecursiveASTVisitor<DetachedThreadFallbackCollector>::TraverseIfStmt(s);
+    }
 
     bool VisitVarDecl(const VarDecl* vd) {
         if (!vd || !vd->hasInit()) return true;
@@ -870,7 +928,7 @@ public:
     bool VisitCXXMemberCallExpr(const CXXMemberCallExpr* call) {
         const CXXMethodDecl* md = call->getMethodDecl();
         if (!md || !md->getIdentifier() || md->getName() != "detach") return true;
-        if (!is_std_record_named(md->getParent(), "thread")) return true;
+        if (!is_std_thread_record(md->getParent())) return true;
         const Expr* obj = strip_wrappers(call->getImplicitObjectArgument());
         if (!obj) return true;
         if (const auto* dre = dyn_cast<DeclRefExpr>(obj)) {
@@ -2056,7 +2114,7 @@ void record_thread_rhs_ctors(const Expr* e,
     }
     if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
         const CXXConstructorDecl* cd = ctor->getConstructor();
-        if (!cd || !is_std_record_named(cd->getParent(), "thread")) return;
+        if (!cd || !is_std_thread_record(cd->getParent())) return;
         out.insert(ctor);
         if (cd->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
             record_thread_rhs_ctors(ctor->getArg(0), out, depth + 1);
@@ -2110,7 +2168,7 @@ void extract_thread_rhs(const Expr* e,
     }
     if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
         const CXXConstructorDecl* cd = ctor->getConstructor();
-        if (!cd || !is_std_record_named(cd->getParent(), "thread")) return;
+        if (!cd || !is_std_thread_record(cd->getParent())) return;
         if (cd->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
             extract_thread_rhs(ctor->getArg(0), state, out, is_conditional, depth + 1);
         } else if (ctor->getNumArgs() > 0) {
@@ -2162,6 +2220,31 @@ MutexKey extract_thread_lhs_key(const Expr* e, unsigned depth = 0) {
         }
     }
     return extract_mutex_key(e);
+}
+
+void collect_sub_stmts(const Stmt* s, llvm::DenseSet<const Stmt*>& out) {
+    if (!s || !out.insert(s).second) return;
+    for (const Stmt* child : s->children()) {
+        if (child) collect_sub_stmts(child, out);
+    }
+}
+
+void collect_unevaluated_stmts(const Stmt* s, llvm::DenseSet<const Stmt*>& out) {
+    if (!s) return;
+    if (isa<LambdaExpr>(s)) return;
+    if (isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) || isa<RequiresExpr>(s)) {
+        collect_sub_stmts(s, out);
+        return;
+    }
+    if (const auto* te = dyn_cast<CXXTypeidExpr>(s)) {
+        if (!te->isPotentiallyEvaluated() || te->isTypeOperand()) {
+            collect_sub_stmts(s, out);
+            return;
+        }
+    }
+    for (const Stmt* child : s->children()) {
+        if (child) collect_unevaluated_stmts(child, out);
+    }
 }
 
 void swap_thread_keys(ThreadCfgState& state, const MutexKey& k1, const MutexKey& k2) {
@@ -2679,6 +2762,32 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
             bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
             bool TraverseStaticAssertDecl(StaticAssertDecl*) { return true; }
+
+            // Skip discarded `if constexpr` branches and compile-time-only `if consteval`
+            // branches (a signal handler only ever executes at runtime).
+            bool TraverseIfStmt(IfStmt* s) {
+                if (!s) return true;
+                if (s->isConsteval()) {
+                    Stmt* active_branch = s->isNegatedConsteval() ? s->getThen() : s->getElse();
+                    return active_branch ? TraverseStmt(active_branch) : true;
+                }
+                if (s->isConstexpr()) {
+                    if (std::optional<Stmt*> non_discarded =
+                            s->getNondiscardedCase(owner.context)) {
+                        if (Stmt* init = s->getInit()) {
+                            if (!TraverseStmt(init)) return false;
+                        }
+                        if (DeclStmt* cond_var = s->getConditionVariableDeclStmt()) {
+                            if (!TraverseStmt(cond_var)) return false;
+                        }
+                        if (*non_discarded) {
+                            if (!TraverseStmt(*non_discarded)) return false;
+                        }
+                        return true;
+                    }
+                }
+                return RecursiveASTVisitor<BodyScanner>::TraverseIfStmt(s);
+            }
 
             // Traverse the semantic form of InitListExpr (plus any array filler) so
             // omitted fields' CXXDefaultInitExpr and implicit CXXConstructExpr are
@@ -3971,8 +4080,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                           const llvm::DenseSet<const CXXConstructExpr*>& handled_ctors,
                           bool collect,
                           const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                          const llvm::DenseSet<const Stmt*>& unevaluated_stmts,
                           bool is_top) {
         if (!s) return;
+        if (unevaluated_stmts.count(s)) return;
         if (!is_top && cfg_stmts.count(s)) return;
         if (isa<LambdaExpr>(s) || isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) ||
             isa<RequiresExpr>(s)) {
@@ -3980,7 +4091,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         }
         if (const auto* te = dyn_cast<CXXTypeidExpr>(s)) {
             if (!te->isPotentiallyEvaluated() || te->isTypeOperand()) return;
-            eval_thread_stmt(te->getExprOperand(), state, handled_ctors, collect, cfg_stmts, false);
+            eval_thread_stmt(te->getExprOperand(), state, handled_ctors, collect, cfg_stmts,
+                             unevaluated_stmts, false);
             return;
         }
 
@@ -3990,7 +4102,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (!vd) continue;
                 const Expr* init = vd->getInit();
                 if (init) {
-                    eval_thread_stmt(init, state, handled_ctors, collect, cfg_stmts, false);
+                    eval_thread_stmt(init, state, handled_ctors, collect, cfg_stmts,
+                                     unevaluated_stmts, false);
                 }
                 if (vd->getType()->isReferenceType()) continue;
                 if (is_std_thread_type(vd->getType())) {
@@ -4051,8 +4164,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (const auto* op = dyn_cast<CXXOperatorCallExpr>(s);
             op && op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
             is_std_thread_type(op->getArg(0)->getType())) {
-            eval_thread_stmt(op->getArg(1), state, handled_ctors, collect, cfg_stmts, false);
-            eval_thread_stmt(op->getArg(0), state, handled_ctors, collect, cfg_stmts, false);
+            eval_thread_stmt(op->getArg(1), state, handled_ctors, collect, cfg_stmts,
+                             unevaluated_stmts, false);
+            eval_thread_stmt(op->getArg(0), state, handled_ctors, collect, cfg_stmts,
+                             unevaluated_stmts, false);
             MutexKey lhs_key = extract_thread_lhs_key(op->getArg(0));
             ThreadRhsInfo rhs;
             extract_thread_rhs(op->getArg(1), state, rhs);
@@ -4071,12 +4186,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
             for (const Expr* a : ctor->arguments()) {
-                eval_thread_stmt(a, state, handled_ctors, collect, cfg_stmts, false);
+                eval_thread_stmt(a, state, handled_ctors, collect, cfg_stmts, unevaluated_stmts,
+                                 false);
             }
             if (handled_ctors.count(ctor)) return;
             const CXXConstructorDecl* cd = ctor->getConstructor();
             if (cd && cd->isMoveConstructor() &&
-                is_std_record_named(cd->getParent(), "thread") && ctor->getNumArgs() == 1) {
+                is_std_thread_record(cd->getParent()) && ctor->getNumArgs() == 1) {
                 ThreadRhsInfo rhs;
                 extract_thread_rhs(ctor->getArg(0), state, rhs);
                 for (const MutexKey& moved : rhs.definite_keys) {
@@ -4088,12 +4204,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
         if (const auto* mce = dyn_cast<CXXMemberCallExpr>(s)) {
             eval_thread_stmt(mce->getImplicitObjectArgument(), state, handled_ctors, collect,
-                             cfg_stmts, false);
+                             cfg_stmts, unevaluated_stmts, false);
             for (const Expr* a : mce->arguments()) {
-                eval_thread_stmt(a, state, handled_ctors, collect, cfg_stmts, false);
+                eval_thread_stmt(a, state, handled_ctors, collect, cfg_stmts, unevaluated_stmts,
+                                 false);
             }
             const CXXMethodDecl* md = mce->getMethodDecl();
-            if (md && md->getIdentifier() && is_std_record_named(md->getParent(), "thread")) {
+            if (md && md->getIdentifier() && is_std_thread_record(md->getParent())) {
                 const llvm::StringRef name = md->getName();
                 if (name == "detach") {
                     ThreadRhsInfo obj;
@@ -4122,9 +4239,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         }
 
         if (const auto* call = dyn_cast<CallExpr>(s)) {
-            eval_thread_stmt(call->getCallee(), state, handled_ctors, collect, cfg_stmts, false);
+            eval_thread_stmt(call->getCallee(), state, handled_ctors, collect, cfg_stmts,
+                             unevaluated_stmts, false);
             for (const Expr* a : call->arguments()) {
-                eval_thread_stmt(a, state, handled_ctors, collect, cfg_stmts, false);
+                eval_thread_stmt(a, state, handled_ctors, collect, cfg_stmts, unevaluated_stmts,
+                                 false);
             }
             const FunctionDecl* callee = call->getDirectCallee();
             if (callee && callee->getIdentifier() && callee->getName() == "swap" &&
@@ -4140,7 +4259,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
         for (const Stmt* child : s->children()) {
             if (child) {
-                eval_thread_stmt(child, state, handled_ctors, collect, cfg_stmts, false);
+                eval_thread_stmt(child, state, handled_ctors, collect, cfg_stmts,
+                                 unevaluated_stmts, false);
             }
         }
     }
@@ -4149,13 +4269,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                               ThreadCfgState& cur,
                               const llvm::DenseSet<const CXXConstructExpr*>& handled_ctors,
                               bool collect,
-                              const llvm::DenseSet<const Stmt*>& cfg_stmts) {
+                              const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                              const llvm::DenseSet<const Stmt*>& unevaluated_stmts) {
         if (const auto cs = elem.getAs<CFGStmt>()) {
-            eval_thread_stmt(cs->getStmt(), cur, handled_ctors, collect, cfg_stmts, true);
+            eval_thread_stmt(cs->getStmt(), cur, handled_ctors, collect, cfg_stmts,
+                             unevaluated_stmts, true);
         } else if (const auto init_elem = elem.getAs<CFGInitializer>()) {
             if (const CXXCtorInitializer* ci = init_elem->getInitializer()) {
                 if (const Expr* init_expr = ci->getInit()) {
-                    eval_thread_stmt(init_expr, cur, handled_ctors, collect, cfg_stmts, false);
+                    eval_thread_stmt(init_expr, cur, handled_ctors, collect, cfg_stmts,
+                                     unevaluated_stmts, false);
                     if (const FieldDecl* fd = ci->getMember();
                         fd && is_std_thread_type(fd->getType()) &&
                         !fd->getType()->isReferenceType()) {
@@ -4196,7 +4319,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (!body) return;
         if (!safecpp_plugin::is_in_scope(context, checkout, fn->getLocation())) return;
 
-        ThreadDetachDetector detector;
+        ThreadDetachDetector detector(context);
         if (const auto* ctor_fn = dyn_cast<CXXConstructorDecl>(fn)) {
             for (const CXXCtorInitializer* ci : ctor_fn->inits()) {
                 if (ci && ci->getInit()) {
@@ -4215,30 +4338,50 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
         const std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, body, &context, opts);
         if (!cfg || cfg->getNumBlockIDs() == 0 || cfg->getNumBlockIDs() > 4096) {
-            DetachedThreadFallbackCollector fallback(detached_thread_ctors);
+            DetachedThreadFallbackCollector fallback(context, detached_thread_ctors);
             fallback.TraverseStmt(body);
             fallback.finalize();
             return;
         }
         const unsigned num_blocks = cfg->getNumBlockIDs();
 
-        // Compute reachable blocks from CFG entry.
+        // Compute reachable blocks from CFG entry (pruning compile-time-only
+        // `if consteval` branches).
         llvm::BitVector reachable(num_blocks, false);
         llvm::SmallVector<const CFGBlock*, 64> stack;
         stack.push_back(&cfg->getEntry());
         reachable.set(cfg->getEntry().getBlockID());
         while (!stack.empty()) {
             const CFGBlock* b = stack.pop_back_val();
+            const auto* consteval_if = dyn_cast_or_null<IfStmt>(b->getTerminatorStmt());
+            const bool skip_consteval = consteval_if && consteval_if->isConsteval();
+            const unsigned active_idx =
+                (skip_consteval && consteval_if->isNegatedConsteval()) ? 0u : 1u;
+            unsigned succ_idx = 0;
             for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                if (skip_consteval && succ_idx != active_idx) {
+                    ++succ_idx;
+                    continue;
+                }
                 const CFGBlock* s = succ.getReachableBlock();
                 if (s && !reachable.test(s->getBlockID())) {
                     reachable.set(s->getBlockID());
                     stack.push_back(s);
                 }
+                ++succ_idx;
             }
         }
 
         llvm::DenseSet<const Stmt*> cfg_stmts;
+        llvm::DenseSet<const Stmt*> unevaluated_stmts;
+        if (const auto* ctor_fn = dyn_cast<CXXConstructorDecl>(fn)) {
+            for (const CXXCtorInitializer* ci : ctor_fn->inits()) {
+                if (ci && ci->getInit()) {
+                    collect_unevaluated_stmts(ci->getInit(), unevaluated_stmts);
+                }
+            }
+        }
+        collect_unevaluated_stmts(body, unevaluated_stmts);
         llvm::DenseSet<const CXXConstructExpr*> handled_ctors;
         for (const CFGBlock* b : *cfg) {
             if (!b || !reachable.test(b->getBlockID())) continue;
@@ -4246,6 +4389,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (const auto cs = elem.getAs<CFGStmt>()) {
                     const Stmt* st = cs->getStmt();
                     cfg_stmts.insert(st);
+                    if (unevaluated_stmts.count(st)) continue;
                     if (const auto* ds = dyn_cast<DeclStmt>(st)) {
                         for (const Decl* d : ds->decls()) {
                             const auto* vd = dyn_cast<VarDecl>(d);
@@ -4280,7 +4424,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     } else if (const auto* mce = dyn_cast<CXXMemberCallExpr>(st)) {
                         const CXXMethodDecl* md = mce->getMethodDecl();
                         if (md && md->getIdentifier() && md->getName() == "detach" &&
-                            is_std_record_named(md->getParent(), "thread")) {
+                            is_std_thread_record(md->getParent())) {
                             record_thread_rhs_ctors(mce->getImplicitObjectArgument(),
                                                     handled_ctors);
                         }
@@ -4318,16 +4462,27 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
             ThreadCfgState cur = in_states[bid];
             for (const CFGElement& elem : *b) {
-                eval_thread_cfg_elem(elem, cur, handled_ctors, /*collect=*/false, cfg_stmts);
+                eval_thread_cfg_elem(elem, cur, handled_ctors, /*collect=*/false, cfg_stmts,
+                                     unevaluated_stmts);
             }
             if (const Stmt* tc = b->getTerminatorCondition()) {
                 if (!cfg_stmts.count(tc)) {
-                    eval_thread_stmt(tc, cur, handled_ctors, /*collect=*/false, cfg_stmts, true);
+                    eval_thread_stmt(tc, cur, handled_ctors, /*collect=*/false, cfg_stmts,
+                                     unevaluated_stmts, true);
                 }
             }
 
             if (!b->hasNoReturnElement()) {
+                const auto* consteval_if = dyn_cast_or_null<IfStmt>(b->getTerminatorStmt());
+                const bool skip_consteval = consteval_if && consteval_if->isConsteval();
+                const unsigned active_idx =
+                    (skip_consteval && consteval_if->isNegatedConsteval()) ? 0u : 1u;
+                unsigned succ_idx = 0;
                 for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                    if (skip_consteval && succ_idx != active_idx) {
+                        ++succ_idx;
+                        continue;
+                    }
                     const CFGBlock* s = succ.getReachableBlock();
                     if (s && reachable.test(s->getBlockID())) {
                         const unsigned sid = s->getBlockID();
@@ -4338,6 +4493,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             }
                         }
                     }
+                    ++succ_idx;
                 }
             }
         }
@@ -4349,11 +4505,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
             ThreadCfgState cur = in_states[b->getBlockID()];
             for (const CFGElement& elem : *b) {
-                eval_thread_cfg_elem(elem, cur, handled_ctors, /*collect=*/true, cfg_stmts);
+                eval_thread_cfg_elem(elem, cur, handled_ctors, /*collect=*/true, cfg_stmts,
+                                     unevaluated_stmts);
             }
             if (const Stmt* tc = b->getTerminatorCondition()) {
                 if (!cfg_stmts.count(tc)) {
-                    eval_thread_stmt(tc, cur, handled_ctors, /*collect=*/true, cfg_stmts, true);
+                    eval_thread_stmt(tc, cur, handled_ctors, /*collect=*/true, cfg_stmts,
+                                     unevaluated_stmts, true);
                 }
             }
         }
@@ -4383,6 +4541,34 @@ public:
     bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
     bool TraverseStaticAssertDecl(StaticAssertDecl*) { return true; }
 
+    // Skip discarded `if constexpr` branches and compile-time-only `if consteval`
+    // branches while preserving temp-lock checks on init and non-discarded branches.
+    bool TraverseIfStmt(IfStmt* s) {
+        if (!s) return true;
+        if (s->isConsteval()) {
+            Stmt* active_branch = s->isNegatedConsteval() ? s->getThen() : s->getElse();
+            check_discarded_stmt_for_temp_lock(active_branch);
+            return active_branch ? TraverseStmt(active_branch) : true;
+        }
+        if (s->isConstexpr()) {
+            if (std::optional<Stmt*> non_discarded = s->getNondiscardedCase(context)) {
+                check_discarded_stmt_for_temp_lock(s->getInit());
+                if (Stmt* init = s->getInit()) {
+                    if (!TraverseStmt(init)) return false;
+                }
+                if (DeclStmt* cond_var = s->getConditionVariableDeclStmt()) {
+                    if (!TraverseStmt(cond_var)) return false;
+                }
+                if (Stmt* branch = *non_discarded) {
+                    check_discarded_stmt_for_temp_lock(branch);
+                    if (!TraverseStmt(branch)) return false;
+                }
+                return true;
+            }
+        }
+        return RecursiveASTVisitor<ConcurrencyGateVisitor>::TraverseIfStmt(s);
+    }
+
     bool VisitFunctionDecl(const FunctionDecl* fn) {
         if (!fn) return true;
         if (has_any_annotation(fn, kAnnSignalHandler)) {
@@ -4390,7 +4576,8 @@ public:
                                                        : fn->getCanonicalDecl());
         }
         if (fn->doesThisDeclarationHaveABody() && !fn->isDependentContext()) {
-            // Pre-scan via CFG reaching-constructions for detached std::thread objects.
+            // Pre-scan via CFG reaching-constructions for detached std::thread /
+            // std::jthread objects.
             analyze_thread_detach_cfg(fn);
 
             // Run CFG mutex check on this function.
@@ -4420,13 +4607,12 @@ public:
         if (cd->isCopyOrMoveConstructor() || ctor->getNumArgs() == 0) return true;
 
         const CXXRecordDecl* parent = cd->getParent();
-        const bool is_std_thread = is_std_record_named(parent, "thread");
-        const bool is_std_jthread = is_std_record_named(parent, "jthread");
+        const bool is_std_thread_like = is_std_thread_record(parent);
         const bool is_annotated_spawn = has_any_annotation(cd, kAnnSpawnThread);
-        if (!is_std_thread && !is_std_jthread && !is_annotated_spawn) return true;
+        if (!is_std_thread_like && !is_annotated_spawn) return true;
 
         const bool check_stack =
-            is_annotated_spawn || (is_std_thread && detached_thread_ctors.count(ctor));
+            is_annotated_spawn || (is_std_thread_like && detached_thread_ctors.count(ctor));
         for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
             const bool param_lval =
                 is_annotated_spawn && param_is_explicit_lvalue_ref(cd, i);

@@ -1626,6 +1626,153 @@ void test_r8_sig_alias_bad(bool b) {
         self.assertIn('concurrency=3', out_r8_sig)
         self.assertIn('call to non-async-signal-safe operation inside signal handler', out_r8_sig)
 
+        # 11) Real <thread>/<atomic>/<csignal>/<cstdio>/<mutex>: round-9 regressions
+        #     for detached std::jthread stack-reference escapes and discarded
+        #     if constexpr / if consteval branches.
+        r9_src = self.root / 'round9_real.cc'
+        r9_src.write_text('''#include "safecpp/concurrency.h"
+#include <atomic>
+#include <csignal>
+#include <cstdio>
+#include <mutex>
+#include <thread>
+#include <utility>
+
+volatile std::sig_atomic_t g_r9_flag = 0;
+
+template <bool Unsafe>
+void r9_sig_helper() {
+    if constexpr (Unsafe) {
+        std::puts("unsafe template branch");
+    } else {
+        g_r9_flag = 1;
+    }
+}
+
+constexpr int r9_consteval_ok_helper() {
+    if consteval {
+        int* p = new int(7);
+        int v = *p;
+        delete p;
+        return v;
+    } else {
+        return 1;
+    }
+}
+
+void r9_sig_ok(int) {
+    if constexpr (false) {
+        std::puts("discarded");
+    }
+    if constexpr (true) {
+        g_r9_flag = 1;
+    } else {
+        std::puts("discarded else");
+    }
+    r9_sig_helper<false>();
+    if consteval {
+        std::puts("compile-time only");
+    } else {
+        g_r9_flag = r9_consteval_ok_helper();
+    }
+    if !consteval {
+        g_r9_flag = 2;
+    } else {
+        int* p = new int(1);
+        delete p;
+    }
+}
+
+void r9_unregistered_unsafe(int) {
+    std::puts("unregistered");
+}
+
+void test_r9_ok(std::atomic<int>& a, std::mutex& m) {
+    int x = 0;
+    // Ordinary scoped joining std::jthread is safe with local references.
+    std::jthread jt_ok([&x] { ++x; });
+    std::jthread jt_stop([&x](std::stop_token) { ++x; });
+    // Joined / reassigned before detach stays clean.
+    std::jthread jt_rejoin([&x] { ++x; });
+    jt_rejoin.join();
+    jt_rejoin = std::jthread([] {});
+    jt_rejoin.detach();
+    std::jthread jt_reassign([&x] { ++x; });
+    jt_reassign = std::jthread([] {});
+    jt_reassign.detach();
+    // Swapped out before detaching empty jthread stays clean.
+    std::jthread jt_sw1([&x] { ++x; });
+    std::jthread jt_sw2;
+    swap(jt_sw1, jt_sw2);
+    jt_sw1.detach();
+    // Discarded if constexpr branches stay clean across signal, atomic, thread, and lock checks.
+    std::signal(SIGINT, r9_sig_ok);
+    if constexpr (false) {
+        (void)a.load(std::memory_order_release);
+        std::jthread([&x] { ++x; }).detach();
+        std::signal(SIGINT, r9_unregistered_unsafe);
+    }
+    if constexpr (false)
+        std::lock_guard<std::mutex>{m};
+}
+
+#ifdef TEST_BAD_R9_JTHREAD
+void test_r9_detached_jthread_bad() {
+    int x = 0;
+    std::jthread([&x] { ++x; }).detach();
+    std::jthread jt([&x] { ++x; });
+    jt.detach();
+    std::jthread jt_mv1([&x] { ++x; });
+    std::jthread jt_mv2(std::move(jt_mv1));
+    jt_mv2.detach();
+    std::jthread jt_sw1([&x] { ++x; });
+    std::jthread jt_sw2;
+    swap(jt_sw1, jt_sw2);
+    jt_sw2.detach();
+}
+#endif
+
+#ifdef TEST_BAD_R9_CONSTEXPR
+void r9_sig_bad(int) {
+    if constexpr (true) {
+        std::puts("taken then");
+    }
+    if constexpr (false) {
+        g_r9_flag = 1;
+    } else {
+        std::puts("taken else");
+    }
+    r9_sig_helper<true>();
+    if consteval {
+        g_r9_flag = 1;
+    } else {
+        std::puts("runtime else");
+    }
+    if !consteval {
+        std::puts("runtime then");
+    }
+}
+
+void test_r9_constexpr_bad(std::atomic<int>& a) {
+    std::signal(SIGINT, r9_sig_bad);
+    if constexpr (true) {
+        (void)a.load(std::memory_order_release);
+    }
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r9_src)
+        out_r9_jt = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                 r9_src, '--', '-DTEST_BAD_R9_JTHREAD')
+        self.assertIn('concurrency=4', out_r9_jt)
+        self.assertIn('stack address or local reference passed across thread boundary',
+                      out_r9_jt)
+        out_r9_ce = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                 r9_src, '--', '-DTEST_BAD_R9_CONSTEXPR')
+        self.assertIn('concurrency=6', out_r9_ce)
+        self.assertIn('call to non-async-signal-safe operation inside signal handler', out_r9_ce)
+        self.assertIn('invalid memory_order for atomic load', out_r9_ce)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

@@ -43,12 +43,23 @@ reference_wrapper<const T> cref(const T& t) noexcept {
 }
 
 template <typename T>
+struct default_delete {
+    constexpr default_delete() noexcept = default;
+    void operator()(T* p) const { delete p; }
+};
+
+template <typename T, typename Deleter = default_delete<T>>
 struct unique_ptr {
     T* ptr = nullptr;
+    Deleter del{};
     unique_ptr() = default;
     explicit unique_ptr(T* p) : ptr(p) {}
-    unique_ptr(unique_ptr&& o) noexcept : ptr(o.ptr) { o.ptr = nullptr; }
-    ~unique_ptr() { delete ptr; }
+    unique_ptr(T* p, Deleter d) : ptr(p), del(std::move(d)) {}
+    unique_ptr(unique_ptr&& o) noexcept : ptr(o.ptr), del(std::move(o.del)) { o.ptr = nullptr; }
+    ~unique_ptr() {
+        if (ptr) del(ptr);
+    }
+    T* operator->() const noexcept { return ptr; }
 };
 
 template <typename T>
@@ -208,12 +219,35 @@ lock_guard(Mutex&) -> lock_guard<Mutex>;
 template <typename Mutex>
 struct unique_lock {
     Mutex* m = nullptr;
+    bool owns = false;
     unique_lock() noexcept = default;
-    explicit unique_lock(Mutex& mtx) : m(&mtx) { m->lock(); }
-    unique_lock(Mutex& mtx, defer_lock_t) noexcept : m(&mtx) {}
-    unique_lock(Mutex& mtx, adopt_lock_t) noexcept : m(&mtx) {}
+    explicit unique_lock(Mutex& mtx) : m(&mtx), owns(true) { m->lock(); }
+    unique_lock(Mutex& mtx, defer_lock_t) noexcept : m(&mtx), owns(false) {}
+    unique_lock(Mutex& mtx, adopt_lock_t) noexcept : m(&mtx), owns(true) {}
+    unique_lock(unique_lock&& o) noexcept : m(o.m), owns(o.owns) {
+        o.m = nullptr;
+        o.owns = false;
+    }
+    void lock() {
+        m->lock();
+        owns = true;
+    }
+    bool try_lock() {
+        owns = m->try_lock();
+        return owns;
+    }
+    void unlock() {
+        m->unlock();
+        owns = false;
+    }
+    Mutex* release() noexcept {
+        Mutex* ret = m;
+        m = nullptr;
+        owns = false;
+        return ret;
+    }
     ~unique_lock() {
-        if (m) m->unlock();
+        if (m && owns) m->unlock();
     }
 };
 template <typename Mutex>
@@ -222,6 +256,7 @@ unique_lock(Mutex&) -> unique_lock<Mutex>;
 template <typename... Mutexes>
 struct scoped_lock {
     explicit scoped_lock(Mutexes&...) {}
+    explicit scoped_lock(adopt_lock_t, Mutexes&...) {}
     ~scoped_lock() {}
 };
 template <typename... Mutexes>
@@ -579,6 +614,54 @@ void test_send_sync_stack_negative(int* param_ptr) {
     custom_spawn_int_ref(heap_box->field);
 }
 
+struct SAFECPP_NOT_SEND NotSendDeleter {
+    void operator()(int* p) const { delete p; }
+};
+
+struct UniquePtrHolder {
+    std::unique_ptr<UnsafeCell> owned;
+};
+
+struct UniquePtrSharingWrapper {
+    UnsafeCell* shared = nullptr;
+};
+
+void take_unique_not_sync(std::unique_ptr<UnsafeCell>) {}
+void take_unique_not_sync_ptr(std::unique_ptr<UnsafeCell>*) {}
+
+void test_unique_ptr_send_sync_cases() {
+    // Exclusive ownership of Send + !Sync via std::unique_ptr is allowed across threads.
+    std::unique_ptr<UnsafeCell> up_ok(new UnsafeCell{});
+    std::thread t_ok1([p = std::move(up_ok)]() { ++p->value; });
+    t_ok1.join();
+
+    std::unique_ptr<UnsafeCell> up_ok2(new UnsafeCell{});
+    std::thread t_ok2(take_unique_not_sync, std::move(up_ok2));
+    t_ok2.join();
+
+    UniquePtrHolder holder{std::unique_ptr<UnsafeCell>(new UnsafeCell{})};
+    std::thread t_ok3([h = std::move(holder)]() { ++h.owned->value; });
+    t_ok3.join();
+
+    // Sharing a unique_ptr<NotSync> by reference or pointer IS rejected as non-Sync.
+    std::unique_ptr<UnsafeCell> up_ref(new UnsafeCell{});
+    std::thread t_bad_ref([&up_ref]() { ++up_ref->value; }); // expected-warning {{non-Sync type shared across thread boundary}}
+    t_bad_ref.join();
+
+    std::thread t_bad_ptr(take_unique_not_sync_ptr, &up_ref); // expected-warning {{non-Sync type shared across thread boundary}}
+    t_bad_ptr.join();
+
+    // Moving a unique_ptr whose deleter is non-Send IS rejected as non-Send.
+    std::unique_ptr<int, NotSendDeleter> up_bad_del(new int(1));
+    std::thread t_bad_del([p = std::move(up_bad_del)]() { (void)p; }); // expected-warning {{non-Send type transferred across thread boundary}}
+    t_bad_del.join();
+
+    // Moving a unique_ptr whose pointee embeds a raw pointer to non-Sync IS rejected.
+    std::unique_ptr<UniquePtrSharingWrapper> up_bad_wrap(new UniquePtrSharingWrapper{});
+    std::thread t_bad_wrap([p = std::move(up_bad_wrap)]() { (void)p; }); // expected-warning {{non-Sync type shared across thread boundary}}
+    t_bad_wrap.join();
+}
+
 // ===========================================================================
 // Check (b): std::atomic memory_order misuse
 // ===========================================================================
@@ -739,6 +822,76 @@ void register_signals() {
 // Forward-declared signal handler defined after registration
 void registered_via_signal_bad(int) {
     (void)strerror(1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+struct UnsafeCleanup {
+    ~UnsafeCleanup() { puts("unsafe"); }
+};
+
+struct CtorUnsafeCleanup {
+    CtorUnsafeCleanup() noexcept {}
+    ~CtorUnsafeCleanup() { puts("unsafe"); }
+};
+
+struct DerivedUnsafeCleanup : UnsafeCleanup {};
+
+struct MemberUnsafeCleanup {
+    UnsafeCleanup inner;
+};
+
+struct SafeOuterWithUnsafeMember {
+    UnsafeCleanup inner;
+    ~SafeOuterWithUnsafeMember() { g_sig_flag = 1; }
+};
+
+struct SafeCleanup {
+    ~SafeCleanup() { g_sig_flag = 1; }
+};
+
+struct CtorSafeCleanup {
+    CtorSafeCleanup() noexcept {}
+    ~CtorSafeCleanup() { g_sig_flag = 1; }
+};
+
+struct SafeOuterCleanup {
+    SafeCleanup inner;
+};
+
+void helper_with_unsafe_dtor() {
+    UnsafeCleanup c;
+}
+
+void helper_with_safe_dtor() {
+    SafeCleanup c;
+}
+
+SAFECPP_SIGNAL_HANDLER void signal_handler_implicit_dtor_bad(int) {
+    UnsafeCleanup c; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    UnsafeCleanup c_elided = UnsafeCleanup{}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)UnsafeCleanup{}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    CtorUnsafeCleanup{}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    const UnsafeCleanup& cr = UnsafeCleanup{}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)cr;
+    UnsafeCleanup arr[2]; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    DerivedUnsafeCleanup dc; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    MemberUnsafeCleanup mc; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)MemberUnsafeCleanup{}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    SafeOuterWithUnsafeMember sm; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    helper_with_unsafe_dtor(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::unique_ptr<int> up; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+SAFECPP_SIGNAL_HANDLER void signal_handler_implicit_dtor_ok(int) {
+    SafeCleanup sc;
+    SafeCleanup sc_elided = SafeCleanup{};
+    (void)SafeCleanup{};
+    CtorSafeCleanup{};
+    const SafeCleanup& scr = SafeCleanup{};
+    (void)scr;
+    SafeCleanup sarr[2];
+    SafeOuterCleanup soc;
+    (void)SafeOuterCleanup{};
+    helper_with_safe_dtor();
 }
 
 // ===========================================================================
@@ -914,6 +1067,108 @@ void cfg_adopt_lock_ok(std::mutex& m) {
     m.lock();
     std::lock_guard<std::mutex> guard(m, std::adopt_lock);
     do_work();
+}
+
+void cfg_adopt_lock_early_return_ok(std::mutex& m, bool err) {
+    m.lock();
+    std::lock_guard<std::mutex> guard(m, std::adopt_lock);
+    if (err) {
+        return;
+    }
+    do_work();
+}
+
+void cfg_adopt_lock_after_scope_ok(std::mutex& m) {
+    m.lock();
+    {
+        std::lock_guard<std::mutex> guard(m, std::adopt_lock);
+        do_work();
+    }
+    m.lock();
+    do_work();
+    m.unlock();
+}
+
+void cfg_adopt_lock_double_lock_bad(std::mutex& m) {
+    m.lock();
+    std::lock_guard<std::mutex> guard(m, std::adopt_lock);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+}
+
+void cfg_adopt_unique_lock_double_lock_bad(std::mutex& m) {
+    m.lock();
+    std::unique_lock<std::mutex> guard(m, std::adopt_lock);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+}
+
+void cfg_adopt_unique_lock_method_double_lock_bad(std::mutex& m) {
+    m.lock();
+    std::unique_lock<std::mutex> guard(m, std::adopt_lock);
+    guard.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+}
+
+void cfg_adopt_unique_lock_unlock_then_relock_ok(std::mutex& m) {
+    m.lock();
+    std::unique_lock<std::mutex> guard(m, std::adopt_lock);
+    guard.unlock();
+    m.lock();
+    do_work();
+    m.unlock();
+}
+
+void cfg_adopt_unique_lock_conditional_unlock_ok(std::mutex& m, bool cond) {
+    m.lock();
+    std::unique_lock<std::mutex> guard(m, std::adopt_lock);
+    if (cond) {
+        guard.unlock();
+    }
+    do_work();
+}
+
+void cfg_adopt_unique_lock_unlock_then_leak_bad(std::mutex& m) {
+    m.lock();
+    std::unique_lock<std::mutex> guard(m, std::adopt_lock);
+    guard.unlock();
+    m.lock();
+    do_work();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_adopt_unique_lock_release_leak_bad(std::mutex& m) {
+    m.lock();
+    std::unique_lock<std::mutex> guard(m, std::adopt_lock);
+    (void)guard.release();
+    do_work();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_adopt_unique_lock_conditional_release_leak_bad(std::mutex& m, bool cond) {
+    m.lock();
+    std::unique_lock<std::mutex> guard(m, std::adopt_lock);
+    if (cond) {
+        (void)guard.release();
+    }
+    do_work();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_adopt_unique_lock_release_manual_unlock_ok(std::mutex& m) {
+    m.lock();
+    std::unique_lock<std::mutex> guard(m, std::adopt_lock);
+    (void)guard.release();
+    do_work();
+    m.unlock();
+}
+
+void cfg_adopt_unique_lock_release_double_lock_bad(std::mutex& m) {
+    m.lock();
+    std::unique_lock<std::mutex> guard(m, std::adopt_lock);
+    (void)guard.release();
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+std::unique_lock<std::mutex> cfg_adopt_unique_lock_return_ok(std::mutex& m) {
+    m.lock();
+    std::unique_lock<std::mutex> guard(m, std::adopt_lock);
+    return guard;
 }
 
 void cfg_recursive_mutex_ok(std::recursive_mutex& rm) {

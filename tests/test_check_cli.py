@@ -1040,6 +1040,100 @@ void test_async_bad(std::launch runtime_policy) {
         self.assertIn('concurrency=4', out_async)
         self.assertIn('non-Send type transferred across thread boundary', out_async)
 
+        # 4) Real <memory> + <thread>: std::unique_ptr transfers exclusive ownership
+        #    (NotSyncOnly allowed, NotSend rejected), while std::shared_ptr<NotSyncOnly>
+        #    and references to std::unique_ptr<NotSyncOnly> are rejected.
+        mem_thread = self.root / 'unique_ptr_thread_real.cc'
+        mem_thread.write_text('''#include "safecpp/concurrency.h"
+#include <memory>
+#include <thread>
+struct SAFECPP_NOT_SYNC NotSyncOnly { int value = 0; };
+struct SAFECPP_NOT_SEND NotSend { int id = 0; };
+struct Holder { std::unique_ptr<NotSyncOnly> ptr; };
+void take_unique_not_sync(std::unique_ptr<NotSyncOnly> p) { ++p->value; }
+void test_unique_ptr_exclusive_ok() {
+    std::thread t1([p = std::make_unique<NotSyncOnly>()]() { ++p->value; });
+    t1.join();
+    std::thread t2(take_unique_not_sync, std::make_unique<NotSyncOnly>());
+    t2.join();
+    Holder h{std::make_unique<NotSyncOnly>()};
+    std::thread t3([h = std::move(h)]() { ++h.ptr->value; });
+    t3.join();
+}
+#ifdef TEST_BAD_UNIQUE_NOT_SEND
+void test_unique_not_send_bad() {
+    std::thread t([p = std::make_unique<NotSend>()]() { (void)p; });
+    t.join();
+}
+#endif
+#ifdef TEST_BAD_SHARED_NOT_SYNC
+void test_shared_not_sync_bad() {
+    std::thread t([p = std::make_shared<NotSyncOnly>()]() { ++p->value; });
+    t.join();
+}
+#endif
+#ifdef TEST_BAD_UNIQUE_BY_REF
+void test_unique_by_ref_bad() {
+    auto p = std::make_unique<NotSyncOnly>();
+    std::thread t([&p]() { ++p->value; });
+    t.join();
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', mem_thread)
+        out_u_send = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                  mem_thread, '--', '-DTEST_BAD_UNIQUE_NOT_SEND')
+        self.assertIn('concurrency=1', out_u_send)
+        self.assertIn('non-Send type transferred across thread boundary', out_u_send)
+        out_s_sync = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                  mem_thread, '--', '-DTEST_BAD_SHARED_NOT_SYNC')
+        self.assertIn('concurrency=1', out_s_sync)
+        self.assertIn('non-Sync type shared across thread boundary', out_s_sync)
+        out_u_ref = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                 mem_thread, '--', '-DTEST_BAD_UNIQUE_BY_REF')
+        self.assertIn('concurrency=1', out_u_ref)
+        self.assertIn('non-Sync type shared across thread boundary', out_u_ref)
+
+        # 5) Real <mutex>: adopting guards preserve mutex ownership until destroyed.
+        mutex_real = self.root / 'adopt_mutex_real.cc'
+        mutex_real.write_text('''#include <mutex>
+void test_adopt_ok(std::mutex& m, bool err) {
+    m.lock();
+    std::lock_guard<std::mutex> g(m, std::adopt_lock);
+    if (err) return;
+}
+void test_unique_adopt_ok(std::mutex& m) {
+    m.lock();
+    std::unique_lock<std::mutex> g(m, std::adopt_lock);
+    g.unlock();
+    m.lock();
+    m.unlock();
+}
+#ifdef TEST_BAD_ADOPT_DOUBLE_LOCK
+void test_adopt_double_lock_bad(std::mutex& m) {
+    m.lock();
+    std::lock_guard<std::mutex> g(m, std::adopt_lock);
+    m.lock();
+}
+#endif
+#ifdef TEST_BAD_ADOPT_RELEASE_LEAK
+void test_adopt_release_leak_bad(std::mutex& m) {
+    m.lock();
+    std::unique_lock<std::mutex> g(m, std::adopt_lock);
+    (void)g.release();
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', mutex_real)
+        out_dl = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                              mutex_real, '--', '-DTEST_BAD_ADOPT_DOUBLE_LOCK')
+        self.assertIn('concurrency=1', out_dl)
+        self.assertIn('double lock of non-recursive mutex on same path', out_dl)
+        out_rel = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                               mutex_real, '--', '-DTEST_BAD_ADOPT_RELEASE_LEAK')
+        self.assertIn('concurrency=1', out_rel)
+        self.assertIn('mutex locked without matching unlock on exit path', out_rel)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

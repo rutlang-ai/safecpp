@@ -5118,4 +5118,471 @@ struct R15DefaultInitAdoptMemberOk {
     R15DefaultInitAdoptMemberOk(std::mutex& mtx) : m(mtx) {}
 };
 
+// ===========================================================================
+// Round 16 regressions:
+//   1. Expand default arguments (CXXDefaultArgExpr) during mutex analysis
+//   2. Preserve stack provenance when aggregate arguments are copied/mutated
+// ===========================================================================
+
+// --- Finding 1: Default arguments in mutex CFG analysis ---
+
+static std::mutex r16_m;
+
+void r16_consume_try_lock(bool = r16_m.try_lock()) {}
+void r16_lock_default(int = (r16_m.lock(), 0)) {}
+void r16_done_unlock(int = (r16_m.unlock(), 0)) {}
+void r16_hold(std::unique_lock<std::mutex> = std::unique_lock<std::mutex>(r16_m)) {}
+void r16_hold_ref(const std::lock_guard<std::mutex>& = std::lock_guard<std::mutex>(r16_m)) {}
+void r16_hold_adopt(
+    std::unique_lock<std::mutex> = std::unique_lock<std::mutex>(r16_m, std::adopt_lock)) {}
+void r16_hold_release(int = (std::unique_lock<std::mutex>(r16_m).release(), 0)) {}
+
+struct R16CtorDefLock {
+    R16CtorDefLock(bool = r16_m.try_lock()) {}
+};
+
+void test_r16_default_arg_try_lock_leak_bad() {
+    r16_consume_try_lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r16_default_arg_lock_leak_bad() {
+    r16_lock_default();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r16_default_arg_release_leak_bad() {
+    r16_hold_release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r16_ctor_default_arg_try_lock_leak_bad() {
+    R16CtorDefLock x;
+    (void)x;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r16_default_arg_hold_double_lock_bad() {
+    r16_m.lock();
+    r16_hold(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    r16_m.unlock();
+}
+
+void test_r16_default_arg_hold_comma_double_lock_bad() {
+    (r16_hold(), r16_m.lock()); // expected-warning {{double lock of non-recursive mutex on same path}}
+    r16_m.unlock();
+}
+
+struct R16DefInitCallsDefArgDoubleBad {
+    int a = (r16_m.lock(), r16_hold(), 0); // expected-warning {{double lock of non-recursive mutex on same path}}
+    R16DefInitCallsDefArgDoubleBad() { r16_m.unlock(); }
+};
+
+struct R16DefInitCallsDefArgReleaseLeakBad {
+    int a = (r16_hold_release(), 0);
+    R16DefInitCallsDefArgReleaseLeakBad() {} // expected-warning {{mutex locked without matching unlock on exit path}}
+};
+
+void test_r16_default_arg_mutex_ok(bool cond) {
+    // Default arg unlocks m -> clean, no false leak.
+    r16_m.lock();
+    r16_done_unlock();
+
+    // Default arg locks m, second default arg unlocks m -> clean.
+    r16_lock_default();
+    r16_done_unlock();
+
+    // Temporary unique_lock / lock_guard inside default arg unlocks at end of full-expression.
+    r16_hold();
+    r16_hold();
+    r16_hold_ref();
+    r16_m.lock();
+    r16_m.unlock();
+
+    // Adopt-lock guard inside default arg releases previously-locked mutex.
+    r16_m.lock();
+    r16_hold_adopt();
+
+    // Conditional temporary guard in default arg followed by another call.
+    int x = cond ? (r16_hold(), 1) : 2;
+    (void)x;
+    r16_hold();
+
+    r16_m.lock();
+    int y = cond ? (r16_hold_adopt(), 1) : (r16_m.unlock(), 2);
+    (void)y;
+
+    // Explicit argument overrides default arg (no try_lock executed).
+    r16_consume_try_lock(false);
+}
+
+struct R16DefInitCallsDefArgOk {
+    int a = (r16_hold(), 0);
+    R16DefInitCallsDefArgOk() {
+        r16_m.lock();
+        r16_m.unlock();
+    }
+};
+
+// --- Finding 2: Aggregate stack provenance across copies, mutations, and lambdas ---
+
+static int r16_shared = 0;
+
+struct R16Packet {
+    int* ptr;
+};
+
+struct R16Pair {
+    int* a;
+    int* b;
+};
+
+struct R16RefPacket {
+    int& r;
+};
+
+struct R16Nested {
+    R16Packet inner;
+};
+
+struct R16NestedPair {
+    R16Packet inner;
+    int* other;
+};
+
+struct R16Wrapper {
+    std::span<int> s;
+};
+
+struct R16Derived : R16Packet {
+    int tag;
+};
+
+struct R16WithDef {
+    int* a = &r16_shared;
+    int* b;
+};
+
+struct R16CtorBox {
+    int* ptr;
+    explicit R16CtorBox(int* p) : ptr(p) {}
+};
+
+struct R16RwPacket {
+    std::reference_wrapper<int> rw;
+};
+
+struct R16VoidPacket {
+    void* ptr;
+};
+
+SAFECPP_SPAWN_THREAD void r16_spawn_packet(R16Packet p) { (void)p; }
+SAFECPP_SPAWN_THREAD void r16_spawn_pair(R16Pair p) { (void)p; }
+SAFECPP_SPAWN_THREAD void r16_spawn_ref_packet(R16RefPacket p) { (void)p; }
+SAFECPP_SPAWN_THREAD void r16_spawn_nested(R16Nested n) { (void)n; }
+SAFECPP_SPAWN_THREAD void r16_spawn_nested_pair(R16NestedPair n) { (void)n; }
+SAFECPP_SPAWN_THREAD void r16_spawn_wrapper(R16Wrapper w) { (void)w; }
+SAFECPP_SPAWN_THREAD void r16_spawn_derived(R16Derived d) { (void)d; }
+SAFECPP_SPAWN_THREAD void r16_spawn_with_def(R16WithDef d) { (void)d; }
+SAFECPP_SPAWN_THREAD void r16_spawn_ctor_box(R16CtorBox b) { (void)b; }
+SAFECPP_SPAWN_THREAD void r16_spawn_rw_packet(R16RwPacket p) { (void)p; }
+SAFECPP_SPAWN_THREAD void r16_spawn_void_packet(R16VoidPacket p) { (void)p; }
+SAFECPP_SPAWN_THREAD void r16_spawn_span(std::span<int> s) { (void)s; }
+
+void r16_packet_worker(R16Packet) {}
+void r16_opaque_mutate(R16Packet&, int*);
+void r16_opaque_read(const R16Packet&);
+
+void test_r16_agg_stack_escape_bad(bool cond) {
+    int local = 0;
+    int local2 = 1;
+
+    {
+        R16Packet p{&local};
+        r16_spawn_packet(p); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Packet p{&local};
+        R16Packet q = p;
+        r16_spawn_packet(q); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Packet p{&r16_shared};
+        p = R16Packet{&local};
+        r16_spawn_packet(p); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Packet p{&r16_shared};
+        p.ptr = &local;
+        r16_spawn_packet(p); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Packet p{&r16_shared};
+        if (cond) p.ptr = &local;
+        r16_spawn_packet(p); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Packet p{&local};
+        if (cond) p.ptr = &r16_shared;
+        r16_spawn_packet(p); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Pair pr{&local, &local2};
+        pr.a = &r16_shared;
+        r16_spawn_pair(pr); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16RefPacket rp{local};
+        r16_spawn_ref_packet(rp); // expected-warning {{stack address or local reference passed across thread boundary}}
+        custom_spawn_int_ref(rp.r); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Nested n{{&local}};
+        r16_spawn_nested(n); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Nested n{R16Packet{&local}};
+        r16_spawn_nested(n); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16NestedPair np{{&local}, &local2};
+        np.inner.ptr = &r16_shared;
+        r16_spawn_nested_pair(np); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Wrapper w{std::span<int>{&local, 1}};
+        r16_spawn_wrapper(w); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        std::span<int> sp{&local, 1};
+        r16_spawn_span(sp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Derived d{{&local}, 1};
+        r16_spawn_derived(d); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16WithDef wd{.b = &local};
+        r16_spawn_with_def(wd); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16CtorBox b(&local);
+        r16_spawn_ctor_box(b); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Packet p{&local};
+        std::thread t1([p] { (void)p; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        t1.detach();
+    }
+    {
+        R16Packet p{&local};
+        std::thread t2(r16_packet_worker, p); // expected-warning {{stack address or local reference passed across thread boundary}}
+        t2.detach();
+    }
+    {
+        R16Packet p{&local};
+        std::jthread jt(r16_packet_worker, p); // expected-warning {{stack address or local reference passed across thread boundary}}
+        jt.detach();
+    }
+    {
+        R16Packet p{&local};
+        custom_spawn([p] { (void)p; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Packet a{&local};
+        R16Packet b{&r16_shared};
+        std::swap(a, b);
+        r16_spawn_packet(b); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Packet p{&local};
+        R16Packet old = std::exchange(p, R16Packet{&r16_shared});
+        r16_spawn_packet(old); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Packet p{&r16_shared};
+        r16_opaque_mutate(p, &local);
+        r16_spawn_packet(p); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Packet p{&local};
+        r16_opaque_read(p);
+        r16_spawn_packet(p); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Packet p{&local};
+        custom_spawn_ptr(p.ptr); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Packet p{&r16_shared};
+        R16Packet& ref = p;
+        ref.ptr = &local;
+        r16_spawn_packet(p); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Packet p{&r16_shared};
+        R16Packet* pp = &p;
+        pp->ptr = &local;
+        r16_spawn_packet(p); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Packet p(&local);
+        r16_spawn_packet(p); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16RwPacket p{std::ref(local)};
+        r16_spawn_rw_packet(p); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16VoidPacket vp{&local};
+        r16_spawn_void_packet(vp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R16Packet p{&local};
+        const R16Packet& cp = p;
+        r16_spawn_packet(cp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        std::array<int*, 2> arr{&local, &r16_shared};
+        custom_spawn(arr); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+}
+
+void test_r16_agg_stack_escape_ok() {
+    int local = 0;
+
+    {
+        R16Packet p{&r16_shared};
+        r16_spawn_packet(p);
+    }
+    {
+        R16Packet p{&local};
+        p.ptr = &r16_shared;
+        r16_spawn_packet(p);
+    }
+    {
+        R16Packet p{&local};
+        p = R16Packet{&r16_shared};
+        r16_spawn_packet(p);
+    }
+    {
+        R16Packet p{&local};
+        R16Packet q = p;
+        q.ptr = &r16_shared;
+        r16_spawn_packet(q);
+    }
+    {
+        R16Pair pr{&local, &r16_shared};
+        pr.a = &r16_shared;
+        r16_spawn_pair(pr);
+    }
+    {
+        R16RefPacket rp{r16_shared};
+        r16_spawn_ref_packet(rp);
+        custom_spawn_int_ref(rp.r);
+    }
+    {
+        R16Nested n{{&local}};
+        n.inner.ptr = &r16_shared;
+        r16_spawn_nested(n);
+    }
+    {
+        R16Nested n{{&local}};
+        n.inner = R16Packet{&r16_shared};
+        r16_spawn_nested(n);
+    }
+    {
+        R16Wrapper w{std::span<int>{&r16_shared, 1}};
+        r16_spawn_wrapper(w);
+    }
+    {
+        R16Wrapper w{std::span<int>{&local, 1}};
+        w.s = std::span<int>{&r16_shared, 1};
+        r16_spawn_wrapper(w);
+    }
+    {
+        R16Derived d{{&local}, 1};
+        d.ptr = &r16_shared;
+        r16_spawn_derived(d);
+    }
+    {
+        R16WithDef wd{.b = &local};
+        wd.b = &r16_shared;
+        r16_spawn_with_def(wd);
+    }
+    {
+        R16CtorBox b(&local);
+        b.ptr = &r16_shared;
+        r16_spawn_ctor_box(b);
+    }
+    {
+        R16Packet p{&local};
+        p.ptr = &r16_shared;
+        std::thread t1([p] { (void)p; });
+        t1.detach();
+    }
+    {
+        R16Packet p{&r16_shared};
+        std::thread t2(r16_packet_worker, p);
+        t2.detach();
+    }
+    {
+        R16Packet p{&local};
+        std::thread t_joined([p] { (void)p; });
+        t_joined.join();
+    }
+    {
+        R16Packet p{&local};
+        std::thread t_joined2(r16_packet_worker, p);
+        t_joined2.join();
+    }
+    {
+        R16Packet a{&local};
+        R16Packet b{&r16_shared};
+        std::swap(a, b);
+        r16_spawn_packet(a);
+    }
+    {
+        R16Packet p{&local};
+        (void)std::exchange(p, R16Packet{&r16_shared});
+        r16_spawn_packet(p);
+    }
+    {
+        R16Packet p{&local};
+        R16Packet& ref = p;
+        ref.ptr = &r16_shared;
+        r16_spawn_packet(p);
+    }
+    {
+        R16Packet p{&local};
+        R16Packet* pp = &p;
+        pp->ptr = &r16_shared;
+        r16_spawn_packet(p);
+    }
+    {
+        R16Packet p{&r16_shared};
+        r16_opaque_mutate(p, &r16_shared);
+        r16_spawn_packet(p);
+    }
+    {
+        R16Packet p{&local};
+        p.ptr = &r16_shared;
+        custom_spawn_ptr(p.ptr);
+    }
+    {
+        R16Packet p(&r16_shared);
+        r16_spawn_packet(p);
+    }
+    {
+        R16RwPacket p{std::ref(local)};
+        p.rw = std::ref(r16_shared);
+        r16_spawn_rw_packet(p);
+    }
+    {
+        R16VoidPacket vp{&local};
+        vp.ptr = &r16_shared;
+        r16_spawn_void_packet(vp);
+    }
+    {
+        std::array<int*, 2> arr{&r16_shared, &r16_shared};
+        custom_spawn(arr);
+    }
+}
+
 #pragma clang diagnostic pop

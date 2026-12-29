@@ -4771,4 +4771,351 @@ void test_r14_cmpxchg_release_acquire_cpp17_plus_ok(std::atomic<int>& a) {
     (void)a.compare_exchange_weak(exp, 3, std::memory_order_release, std::memory_order_relaxed);
 }
 
+// ===========================================================================
+// Round 15 regressions:
+//   1. Temporary lock guard ownership preserved until CFGTemporaryDtor
+//   2. Default arguments (CXXDefaultArgExpr / CXXDefaultInitExpr) at thread boundaries
+//   3. Constructor member/base/default initializers in mutex pre-scan & CFG
+// ===========================================================================
+
+void r15_use_under_lock() {}
+bool r15_check_under_lock() { return true; }
+void r15_take_ref_guard(const std::lock_guard<std::mutex>&, int) {}
+void r15_take_val_guard(std::unique_lock<std::mutex>, int) {}
+
+// --- Finding 1: Temporary guard ownership until destruction ---
+
+void test_r15_temp_lock_guard_comma_double_bad(std::mutex& m) {
+    (std::lock_guard<std::mutex>{m}, m.lock()); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r15_temp_unique_lock_comma_double_bad(std::mutex& m) {
+    (std::unique_lock<std::mutex>{m}, m.lock()); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r15_temp_scoped_lock_comma_double_bad(std::mutex& m) {
+    (std::scoped_lock{m}, m.lock()); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r15_temp_guard_call_arg_double_bad(std::mutex& m) {
+    r15_take_ref_guard(std::lock_guard<std::mutex>{m}, (m.lock(), 1)); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r15_temp_val_guard_call_arg_double_bad(std::mutex& m) {
+    r15_take_val_guard(std::unique_lock<std::mutex>{m}, (m.lock(), 1)); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r15_temp_two_guards_same_expr_double_bad(std::mutex& m) {
+    (std::lock_guard<std::mutex>{m}, std::lock_guard<std::mutex>{m}); // expected-warning {{double lock of non-recursive mutex on same path}}
+}
+
+void test_r15_temp_adopt_comma_double_bad(std::mutex& m) {
+    m.lock();
+    (std::lock_guard<std::mutex>{m, std::adopt_lock}, m.lock()); // expected-warning {{double lock of non-recursive mutex on same path}}
+}
+
+void test_r15_temp_try_to_lock_comma_double_bad(std::mutex& m) {
+    (std::unique_lock<std::mutex>{m, std::try_to_lock}, m.lock()); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r15_temp_unnamed_guard_no_leak_bad(std::mutex& m) {
+    std::lock_guard<std::mutex>{m}; // expected-warning {{unnamed temporary lock guard is immediately destroyed}}
+}
+
+void test_r15_temp_adopt_unnamed_no_leak_bad(std::mutex& m) {
+    m.lock();
+    (std::lock_guard<std::mutex>{m, std::adopt_lock}); // expected-warning {{unnamed temporary lock guard is immediately destroyed}}
+}
+
+void test_r15_temp_adopt_ternary_missing_unlock_bad(std::mutex& m, bool cond) {
+    m.lock();
+    int x = cond ? (std::lock_guard<std::mutex>{m, std::adopt_lock}, 1) : 2;
+    (void)x;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r15_temp_release_leak_bad(std::mutex& m) {
+    (void)std::unique_lock<std::mutex>{m}.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r15_temp_guard_releases_at_semicolon_ok(std::mutex& m) {
+    (std::unique_lock<std::mutex>{m}, r15_use_under_lock());
+    m.lock();
+    m.unlock();
+}
+
+void test_r15_temp_adopt_releases_at_semicolon_ok(std::mutex& m) {
+    m.lock();
+    (std::lock_guard<std::mutex>{m, std::adopt_lock}, r15_use_under_lock());
+    m.lock();
+    m.unlock();
+}
+
+std::unique_lock<std::mutex> test_r15_elided_return_guard_ok(std::mutex& m) {
+    return std::unique_lock<std::mutex>(m);
+}
+
+std::unique_lock<std::mutex> test_r15_elided_return_adopt_guard_ok(std::mutex& m) {
+    m.lock();
+    return std::unique_lock<std::mutex>(m, std::adopt_lock);
+}
+
+void test_r15_elided_named_and_conditional_temps_ok(std::mutex& m1, std::mutex& m2, bool cond) {
+    {
+        auto lk = std::unique_lock<std::mutex>(m1);
+        (void)lk;
+    }
+    if (cond && (std::lock_guard<std::mutex>{m1}, r15_check_under_lock())) {
+        m1.lock();
+        m1.unlock();
+    }
+    for (int i = 0; i < 2; ++i) {
+        int x = cond ? (std::lock_guard<std::mutex>{m1}, 1)
+                     : (std::lock_guard<std::mutex>{m2}, 2);
+        (void)x;
+        m1.lock();
+        m1.unlock();
+        m2.lock();
+        m2.unlock();
+    }
+    {
+        m1.lock();
+        int x = cond ? (std::lock_guard<std::mutex>{m1, std::adopt_lock}, 1)
+                     : (m1.unlock(), 2);
+        (void)x;
+    }
+    {
+        (std::unique_lock<std::mutex>{m1}.unlock(), m1.lock());
+        m1.unlock();
+    }
+}
+
+void test_r15_temp_recursive_mutex_ok(std::recursive_mutex& rm) {
+    (std::lock_guard<std::recursive_mutex>{rm}, rm.lock());
+    rm.unlock();
+}
+
+// --- Finding 2: Default arguments at annotated thread boundaries ---
+
+static UnsafeCell r15_global_cell{};
+static int r15_global_int = 0;
+
+struct R15VoidCellJob {
+    void* p = &r15_global_cell;
+};
+
+struct R15SafeJob {
+    int* p = nullptr;
+    void* q = &r15_global_int;
+};
+
+struct R15PtrJob {
+    int* p = nullptr;
+};
+
+inline auto r15_bad_send_lambda = [h = ThreadLocalHandle{}]() { (void)h; };
+inline auto r15_bad_sync_lambda = [p = &r15_global_cell]() { (void)p; };
+inline auto r15_safe_lambda = [p = &r15_global_int]() { (void)p; };
+
+SAFECPP_SPAWN_THREAD void r15_spawn_def_handle(ThreadLocalHandle h = {}) { (void)h; }
+SAFECPP_SPAWN_THREAD void r15_spawn_def_cell_ptr(UnsafeCell* p = &r15_global_cell) { (void)p; }
+SAFECPP_SPAWN_THREAD void r15_spawn_def_void_cell(void* p = &r15_global_cell) { (void)p; }
+SAFECPP_SPAWN_THREAD void r15_spawn_def_cell_ref(UnsafeCell& r = r15_global_cell) { (void)r; }
+SAFECPP_SPAWN_THREAD void r15_spawn_def_sp_cell(
+    std::shared_ptr<UnsafeCell> p = std::shared_ptr<UnsafeCell>(&r15_global_cell)) {
+    (void)p;
+}
+SAFECPP_SPAWN_THREAD void r15_spawn_def_rw_cell(
+    std::reference_wrapper<UnsafeCell> r = std::ref(r15_global_cell)) {
+    (void)r;
+}
+SAFECPP_SPAWN_THREAD void r15_spawn_def_lam_send(
+    decltype(r15_bad_send_lambda) f = r15_bad_send_lambda) {
+    (void)f;
+}
+SAFECPP_SPAWN_THREAD void r15_spawn_def_lam_sync(
+    decltype(r15_bad_sync_lambda) f = r15_bad_sync_lambda) {
+    (void)f;
+}
+SAFECPP_SPAWN_THREAD void r15_spawn_def_job_bad(R15VoidCellJob j = {}) { (void)j; }
+SAFECPP_SPAWN_THREAD void r15_spawn_def_job_safe(R15SafeJob j = {}) { (void)j; }
+SAFECPP_SPAWN_THREAD void r15_spawn_def_safe(int* p = nullptr,
+                                             int n = 0,
+                                             int* gp = &r15_global_int,
+                                             std::basic_string<char> s = {},
+                                             decltype(r15_safe_lambda) f = r15_safe_lambda) {
+    (void)p;
+    (void)n;
+    (void)gp;
+    (void)s;
+    (void)f;
+}
+
+struct R15SpawnCtor {
+    SAFECPP_SPAWN_THREAD R15SpawnCtor(ThreadLocalHandle h = {}) { (void)h; }
+};
+
+struct R15SpawnPool {
+    SAFECPP_SPAWN_THREAD void submit(ThreadLocalHandle h = {}) { (void)h; }
+};
+
+void test_r15_default_args_bad() {
+    r15_spawn_def_handle(); // expected-warning {{non-Send type transferred across thread boundary}}
+    r15_spawn_def_cell_ptr(); // expected-warning {{non-Sync type shared across thread boundary}}
+    r15_spawn_def_void_cell(); // expected-warning {{non-Sync type shared across thread boundary}}
+    r15_spawn_def_cell_ref(); // expected-warning {{non-Sync type shared across thread boundary}}
+    r15_spawn_def_sp_cell(); // expected-warning {{non-Sync type shared across thread boundary}}
+    r15_spawn_def_rw_cell(); // expected-warning {{non-Sync type shared across thread boundary}}
+    r15_spawn_def_lam_send(); // expected-warning {{non-Send type transferred across thread boundary}}
+    r15_spawn_def_lam_sync(); // expected-warning {{non-Sync type shared across thread boundary}}
+    r15_spawn_def_job_bad(); // expected-warning {{non-Sync type shared across thread boundary}}
+    r15_spawn_def_job_bad(R15VoidCellJob{}); // expected-warning {{non-Sync type shared across thread boundary}}
+    R15SpawnCtor s; // expected-warning {{non-Send type transferred across thread boundary}}
+    (void)s;
+    R15SpawnPool pool;
+    pool.submit(); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    int local = 42;
+    int* q = &r15_global_int;
+    q = &local;
+    custom_spawn(R15PtrJob{q}); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+void test_r15_default_args_ok() {
+    r15_spawn_def_safe();
+    r15_spawn_def_job_safe();
+    r15_spawn_def_job_safe(R15SafeJob{});
+    // Explicitly overriding a bad void* default with a safe pointer stays clean.
+    r15_spawn_def_void_cell(nullptr);
+    r15_spawn_def_void_cell(&r15_global_int);
+
+    int local = 42;
+    int* q = &local;
+    q = &r15_global_int;
+    custom_spawn(R15PtrJob{q});
+}
+
+// --- Finding 3: Constructor initializers in mutex pre-scan & CFG ---
+
+struct R15TaskLeak {
+    bool acquired;
+    R15TaskLeak(std::mutex& m) : acquired(m.try_lock()) {} // expected-warning {{mutex locked without matching unlock on exit path}}
+};
+
+struct R15BaseTask {
+    explicit R15BaseTask(bool) {}
+};
+
+struct R15DerivedTaskLeak : R15BaseTask {
+    R15DerivedTaskLeak(std::mutex& m) : R15BaseTask(m.try_lock()) {} // expected-warning {{mutex locked without matching unlock on exit path}}
+};
+
+struct R15DoubleInitBad {
+    int a;
+    int b;
+    R15DoubleInitBad(std::mutex& m)
+        : a((m.lock(), 1)),
+          b((m.lock(), 2)) { // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
+};
+
+struct R15TempGuardInInitBad {
+    int x;
+    R15TempGuardInInitBad(std::mutex& m)
+        : x((std::lock_guard<std::mutex>{m}, m.lock(), 1)) { // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
+};
+
+struct R15DefaultMemberInitLeak {
+    std::mutex& m;
+    bool ok = m.try_lock();
+    R15DefaultMemberInitLeak(std::mutex& mtx) : m(mtx) {} // expected-warning {{mutex locked without matching unlock on exit path}}
+};
+
+struct R15TaskClean {
+    bool acquired;
+    R15TaskClean(std::mutex& m) : acquired(m.try_lock()) {
+        if (acquired) m.unlock();
+    }
+};
+
+struct R15DefaultMemberInitClean {
+    std::mutex& m;
+    bool ok = m.try_lock();
+    R15DefaultMemberInitClean(std::mutex& mtx) : m(mtx) {
+        if (ok) m.unlock();
+    }
+};
+
+struct R15GuardedUnique {
+    std::unique_lock<std::mutex> lk;
+    R15GuardedUnique(std::mutex& m) : lk(m) {}
+};
+
+struct R15GuardedLockGuard {
+    std::lock_guard<std::mutex> lk;
+    R15GuardedLockGuard(std::mutex& m) : lk(m) {}
+};
+
+struct R15GuardedAdopt {
+    std::lock_guard<std::mutex> lk;
+    R15GuardedAdopt(std::mutex& m) : lk((m.lock(), m), std::adopt_lock) {}
+};
+
+struct R15AggWithUnnamedBitfield {
+    int : 4;
+    int& r;
+};
+
+SAFECPP_SPAWN_THREAD void r15_spawn_unnamed_bitfield_agg(R15AggWithUnnamedBitfield a) { (void)a; }
+
+void test_r15_unnamed_bitfield_agg_ref_bad() {
+    int local = 1;
+    r15_spawn_unnamed_bitfield_agg(R15AggWithUnnamedBitfield{local}); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+void test_r15_unnamed_bitfield_agg_ref_ok() {
+    r15_spawn_unnamed_bitfield_agg(R15AggWithUnnamedBitfield{r15_global_int});
+}
+
+struct R15DefaultInitTempDoubleBad {
+    std::mutex& m;
+    int a = (std::lock_guard<std::mutex>{m}, m.lock(), 1); // expected-warning {{double lock of non-recursive mutex on same path}}
+    R15DefaultInitTempDoubleBad(std::mutex& mtx) : m(mtx) { m.unlock(); }
+};
+
+struct R15DefaultInitAdoptTempDoubleBad {
+    std::mutex& m;
+    int a = (m.lock(), std::lock_guard<std::mutex>{m, std::adopt_lock}, m.lock(), 1); // expected-warning {{double lock of non-recursive mutex on same path}}
+    R15DefaultInitAdoptTempDoubleBad(std::mutex& mtx) : m(mtx) {}
+};
+
+struct R15DefaultInitTempCleanOk {
+    std::mutex& m;
+    int a = (std::lock_guard<std::mutex>{m}, 1);
+    R15DefaultInitTempCleanOk(std::mutex& mtx) : m(mtx) {
+        m.lock();
+        m.unlock();
+    }
+};
+
+struct R15DefaultInitGuardMemberOk {
+    std::mutex& m;
+    std::unique_lock<std::mutex> lk = std::unique_lock<std::mutex>(m);
+    R15DefaultInitGuardMemberOk(std::mutex& mtx) : m(mtx) {}
+};
+
+struct R15DefaultInitAdoptMemberOk {
+    std::mutex& m;
+    std::unique_lock<std::mutex> lk = std::unique_lock<std::mutex>((m.lock(), m), std::adopt_lock);
+    R15DefaultInitAdoptMemberOk(std::mutex& mtx) : m(mtx) {}
+};
+
 #pragma clang diagnostic pop

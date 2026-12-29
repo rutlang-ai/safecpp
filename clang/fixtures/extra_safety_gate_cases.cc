@@ -14,12 +14,17 @@
 #include <cstring>
 #include <expected>
 #include <functional>
+#include <map>
 #include <memory>
+#include <new>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <strings.h>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -4609,6 +4614,401 @@ struct ConstThisRefPtrFields {
 };
 
 // ============================================================================
+// 8l. Round-11: String char_traits, assoc container comparators/hashers,
+//     placement new, user operator new, explicit dtor / destroy_at / construct_at
+// ============================================================================
+
+std::optional<int> g_r11_opt;
+
+struct MutatingCharTraits : std::char_traits<char> {
+    static bool eq(char a, char b) noexcept {
+        g_r11_opt.reset();
+        return a == b;
+    }
+    static int compare(const char* a, const char* b, std::size_t n) {
+        g_r11_opt.reset();
+        return std::char_traits<char>::compare(a, b, n);
+    }
+    static const char* find(const char* p, std::size_t n, const char& ch) {
+        g_r11_opt.reset();
+        return std::char_traits<char>::find(p, n, ch);
+    }
+    static std::size_t length(const char* s) {
+        g_r11_opt.reset();
+        return std::char_traits<char>::length(s);
+    }
+};
+
+template <typename T>
+struct CustomCharAlloc {
+    using value_type = T;
+    CustomCharAlloc() = default;
+    template <typename U>
+    CustomCharAlloc(const CustomCharAlloc<U>&) noexcept {}
+    T* allocate(std::size_t n) {
+        g_r11_opt.reset();
+        return std::allocator<T>{}.allocate(n);
+    }
+    void deallocate(T* p, std::size_t n) noexcept { std::allocator<T>{}.deallocate(p, n); }
+    bool operator==(const CustomCharAlloc&) const noexcept { return true; }
+};
+
+struct MutatingMapCmp {
+    bool operator()(int a, int b) const {
+        g_r11_opt.reset();
+        return a < b;
+    }
+};
+
+struct MutatingMapHash {
+    std::size_t operator()(int a) const {
+        g_r11_opt.reset();
+        return std::hash<int>{}(a);
+    }
+};
+
+struct MutatingMapEq {
+    bool operator()(int a, int b) const {
+        g_r11_opt.reset();
+        return a == b;
+    }
+};
+
+// Positive cases: custom char_traits / allocator / comparator / hash / key_eq must invalidate
+int bad_string_view_custom_traits_ctor_length() {
+    g_r11_opt.emplace(1);
+    std::basic_string_view<char, MutatingCharTraits> sv("hello");
+    (void)sv;
+    return *g_r11_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_string_view_custom_traits_find(
+    std::basic_string_view<char, MutatingCharTraits> sv) {
+    g_r11_opt.emplace(1);
+    (void)sv.find('a');
+    return *g_r11_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_string_view_custom_traits_compare(
+    std::basic_string_view<char, MutatingCharTraits> sv1,
+    std::basic_string_view<char, MutatingCharTraits> sv2) {
+    g_r11_opt.emplace(1);
+    (void)sv1.compare(sv2);
+    return *g_r11_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_string_view_custom_traits_starts_with(
+    std::basic_string_view<char, MutatingCharTraits> sv) {
+    g_r11_opt.emplace(1);
+    (void)sv.starts_with('a');
+    return *g_r11_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_string_view_custom_traits_ends_with(
+    std::basic_string_view<char, MutatingCharTraits> sv) {
+    g_r11_opt.emplace(1);
+    (void)sv.ends_with('a');
+    return *g_r11_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_string_view_custom_traits_contains(
+    std::basic_string_view<char, MutatingCharTraits> sv) {
+    g_r11_opt.emplace(1);
+    (void)sv.contains('a');
+    return *g_r11_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_string_custom_traits_find(
+    const std::basic_string<char, MutatingCharTraits>& s) {
+    g_r11_opt.emplace(1);
+    (void)s.find('a');
+    return *g_r11_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_string_custom_traits_rfind(
+    const std::basic_string<char, MutatingCharTraits>& s) {
+    g_r11_opt.emplace(1);
+    (void)s.rfind('a');
+    return *g_r11_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_string_custom_traits_find_first_of(
+    const std::basic_string<char, MutatingCharTraits>& s,
+    std::basic_string_view<char, MutatingCharTraits> needle) {
+    g_r11_opt.emplace(1);
+    (void)s.find_first_of(needle);
+    return *g_r11_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_string_custom_alloc_substr(
+    const std::basic_string<char, std::char_traits<char>, CustomCharAlloc<char>>& s) {
+    g_r11_opt.emplace(1);
+    auto sub = s.substr(0, 1);
+    (void)sub;
+    return *g_r11_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_map_custom_comparator_find(const std::map<int, int, MutatingMapCmp>& m) {
+    g_r11_opt.emplace(1);
+    (void)m.find(1);
+    return *g_r11_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_map_custom_comparator_contains(const std::map<int, int, MutatingMapCmp>& m) {
+    g_r11_opt.emplace(1);
+    (void)m.contains(1);
+    return *g_r11_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_unordered_map_custom_hash_find(
+    const std::unordered_map<int, int, MutatingMapHash>& m) {
+    g_r11_opt.emplace(1);
+    (void)m.find(1);
+    return *g_r11_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_unordered_map_custom_eq_contains(
+    const std::unordered_map<int, int, std::hash<int>, MutatingMapEq>& m) {
+    g_r11_opt.emplace(1);
+    (void)m.contains(1);
+    return *g_r11_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases: standard char_traits / pure container observers / non-trait observers must stay pure
+int good_std_string_and_sv_pure_search_observers(const std::string& s, std::string_view sv) {
+    g_r11_opt.emplace(10);
+    (void)sv.find('a');
+    (void)sv.rfind('a');
+    (void)sv.find_first_of("ab");
+    (void)sv.find_last_of("ab");
+    (void)sv.find_first_not_of("ab");
+    (void)sv.find_last_not_of("ab");
+    (void)sv.compare(s);
+    (void)sv.starts_with('a');
+    (void)sv.ends_with('z');
+    (void)sv.contains('a');
+    (void)sv.substr(0, 1);
+    (void)s.find('a');
+    (void)s.rfind('a');
+    (void)s.compare(sv);
+    (void)s.starts_with('a');
+    (void)s.ends_with('z');
+    (void)s.contains('a');
+    (void)s.substr(0, 1);
+    return *g_r11_opt;
+}
+
+int good_custom_traits_non_trait_observers(
+    const std::basic_string<char, MutatingCharTraits>& s,
+    std::basic_string_view<char, MutatingCharTraits> sv) {
+    g_r11_opt.emplace(10);
+    (void)sv.size();
+    (void)sv.length();
+    (void)sv.empty();
+    (void)sv.data();
+    (void)sv.front();
+    (void)sv.back();
+    (void)sv.at(0);
+    (void)sv[0];
+    (void)sv.begin();
+    (void)sv.end();
+    (void)sv.substr(0, 1);
+    (void)s.size();
+    (void)s.length();
+    (void)s.empty();
+    (void)s.capacity();
+    (void)s.data();
+    (void)s.c_str();
+    (void)s[0];
+    return *g_r11_opt;
+}
+
+int good_custom_alloc_std_traits_string_find(
+    const std::basic_string<char, std::char_traits<char>, CustomCharAlloc<char>>& s) {
+    g_r11_opt.emplace(10);
+    (void)s.find('a');
+    (void)s.starts_with('a');
+    return *g_r11_opt;
+}
+
+int good_std_assoc_containers_pure_observers(const std::map<int, int>& m,
+                                             const std::set<int>& st_set,
+                                             const std::unordered_map<int, int>& um,
+                                             const std::map<int, int, MutatingMapCmp>& cm) {
+    g_r11_opt.emplace(10);
+    (void)m.find(1);
+    (void)m.contains(1);
+    (void)m.count(1);
+    (void)m.lower_bound(1);
+    (void)m.upper_bound(1);
+    (void)m.equal_range(1);
+    (void)st_set.find(1);
+    (void)st_set.contains(1);
+    (void)um.find(1);
+    (void)um.contains(1);
+    (void)um.count(1);
+    (void)cm.size();
+    (void)cm.empty();
+    return *g_r11_opt;
+}
+
+// Placement new, user-defined operator new, explicit dtor / pseudo-dtor, destroy_at / construct_at
+struct PlacementOptHolder {
+    std::optional<int> opt;
+};
+
+struct PlacementCustomTag {};
+void* operator new(std::size_t sz, PlacementCustomTag);
+
+struct PlacementMemberNew {
+    int x = 0;
+    static void* operator new(std::size_t sz);
+};
+
+// Positive cases (must warn)
+int bad_placement_new_direct_opt() {
+    std::optional<int> opt = 1;
+    new (&opt) std::optional<int>();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_placement_new_ptr_opt() {
+    std::optional<int> opt = 1;
+    std::optional<int>* p = &opt;
+    new (p) std::optional<int>();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_placement_new_void_ptr_opt() {
+    std::optional<int> opt = 1;
+    void* p = &opt;
+    new (p) std::optional<int>();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_placement_new_param_ptr_opt(std::optional<int>* p) {
+    if (p->has_value()) {
+        new (p) std::optional<int>();
+        return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_placement_new_holder_field_and_cast_offset() {
+    PlacementOptHolder h{1};
+    new (&h.opt) std::optional<int>();
+    int a = *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    h.opt.emplace(2);
+    new (reinterpret_cast<char*>(&h) + 0) PlacementOptHolder{};
+    int b = *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    return a + b;
+}
+
+int bad_placement_new_holder() {
+    PlacementOptHolder h{1};
+    new (&h) PlacementOptHolder{};
+    return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_placement_new_bool_fact(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    new (&ok) bool(true);
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_placement_new_user_global_op_new() {
+    g_r11_opt.emplace(1);
+    int* p = new (PlacementCustomTag{}) int(42);
+    (void)p;
+    return *g_r11_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_placement_new_member_op_new() {
+    g_r11_opt.emplace(1);
+    auto* p = new PlacementMemberNew();
+    (void)p;
+    return *g_r11_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_explicit_dtor_optional() {
+    std::optional<int> opt = 1;
+    opt.~optional();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_explicit_pseudo_dtor_bool(std::optional<int> opt) {
+    using BoolAlias = bool;
+    bool ok = opt.has_value();
+    ok.~BoolAlias();
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_std_destroy_at_optional() {
+    std::optional<int> opt = 1;
+    std::destroy_at(&opt);
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_std_construct_at_optional() {
+    std::optional<int> opt = 1;
+    std::construct_at(&opt);
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_std_construct_at_bool(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    std::construct_at(&ok, true);
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+// Negative cases (must NOT warn)
+int good_placement_new_rechecked_opt() {
+    std::optional<int> opt = 1;
+    new (&opt) std::optional<int>();
+    if (opt.has_value()) {
+        return *opt;
+    }
+    return 0;
+}
+
+int good_placement_new_preserves_unrelated_local() {
+    std::optional<int> a = 1;
+    std::optional<int> b = 2;
+    new (&a) std::optional<int>();
+    return *b;
+}
+
+int good_standard_global_new_preserves_escaped_and_global(std::optional<int> opt) {
+    std::optional<int>* p = &opt;
+    (void)p;
+    g_r11_opt.emplace(5);
+    if (opt.has_value()) {
+        int* x = new int(1);
+        int* y = new (std::nothrow) int(2);
+        delete x;
+        delete y;
+        return *opt + *g_r11_opt;
+    }
+    return 0;
+}
+
+int good_placement_new_deref_before_reconstruct() {
+    std::optional<int> opt = 1;
+    int v = *opt;
+    new (&opt) std::optional<int>(v);
+    return v;
+}
+
+// ============================================================================
 // 9a. SAFECPP_OUT_PARAM definite-write check via CFG
 // ============================================================================
 
@@ -5078,6 +5478,210 @@ void out_void_ptr_alias_addr_zero_subscript_written(SAFECPP_OUT_PARAM int* out) 
     int* alias = out;
     int* p = &alias[0];
     *p = 1;
+}
+
+// Round-11: Exception edges (try/catch/throw/noexcept) in OutParamAnalyzer
+
+void out_may_throw();
+int out_may_throw_int();
+void out_noexcept_fn() noexcept;
+void out_fill_or_throw(int* p);
+[[noreturn]] void out_throw_noreturn();
+[[noreturn]] void out_abort_noexcept() noexcept;
+
+// Positive cases (must warn)
+void out_void_try_may_throw_before_write_catch_return(SAFECPP_OUT_PARAM int* out) {
+    try {
+        out_may_throw();
+        *out = 1;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_try_may_throw_before_write_catch_fallthrough(SAFECPP_OUT_PARAM int* out) {
+    try {
+        out_may_throw();
+        *out = 1;
+    } catch (...) {
+    }
+}
+
+void out_void_try_explicit_throw_catch_return(bool cond, SAFECPP_OUT_PARAM int* out) {
+    try {
+        if (cond) {
+            throw 1;
+        }
+        *out = 1;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+}
+
+void out_void_try_fill_or_throw_catch_return(SAFECPP_OUT_PARAM int* out) {
+    try {
+        out_fill_or_throw(out);
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+}
+
+void out_void_try_assign_rhs_may_throw_catch_return(SAFECPP_OUT_PARAM int* out) {
+    try {
+        *out = out_may_throw_int();
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+}
+
+void out_void_try_noreturn_throwing_catch_return(SAFECPP_OUT_PARAM int* out) {
+    try {
+        out_throw_noreturn();
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+}
+
+void out_void_nested_try_rethrow_outer_catch_return(SAFECPP_OUT_PARAM int* out) {
+    try {
+        try {
+            out_may_throw();
+        } catch (...) {
+            throw;
+        }
+        *out = 1;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+}
+
+bool out_bool_try_may_throw_catch_return_true(SAFECPP_OUT_PARAM int* out) {
+    try {
+        out_may_throw();
+        *out = 1;
+        return true;
+    } catch (...) {
+        return true;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_try_may_throw_no_write_rethrow(SAFECPP_OUT_PARAM int* out) {
+    try {
+        out_may_throw();
+    } catch (...) {
+        throw;
+    }
+}
+
+// Negative cases (must NOT warn)
+void out_void_try_write_before_may_throw_catch_return(SAFECPP_OUT_PARAM int* out) {
+    try {
+        *out = 1;
+        out_may_throw();
+    } catch (...) {
+        return;
+    }
+}
+
+void out_void_try_noexcept_before_write_catch_return(SAFECPP_OUT_PARAM int* out) {
+    try {
+        out_noexcept_fn();
+        *out = 1;
+    } catch (...) {
+        return;
+    }
+}
+
+void out_void_try_write_before_noexcept_catch_return(SAFECPP_OUT_PARAM int* out) {
+    try {
+        *out = 1;
+        out_noexcept_fn();
+    } catch (...) {
+        return;
+    }
+}
+
+void out_void_try_may_throw_catch_writes_and_returns(SAFECPP_OUT_PARAM int* out) {
+    try {
+        out_may_throw();
+        *out = 1;
+    } catch (...) {
+        *out = 2;
+        return;
+    }
+}
+
+void out_void_try_may_throw_catch_writes_and_falls_through(SAFECPP_OUT_PARAM int* out) {
+    try {
+        out_may_throw();
+        *out = 1;
+    } catch (...) {
+        *out = 2;
+    }
+}
+
+void out_void_try_may_throw_write_catch_rethrow(SAFECPP_OUT_PARAM int* out) {
+    try {
+        out_may_throw();
+        *out = 1;
+    } catch (...) {
+        throw;
+    }
+}
+
+void out_void_try_noreturn_throwing_catch_rethrow(SAFECPP_OUT_PARAM int* out) {
+    try {
+        out_throw_noreturn();
+    } catch (...) {
+        throw;
+    }
+}
+
+void out_void_try_noreturn_noexcept_catch_return(SAFECPP_OUT_PARAM int* out) {
+    try {
+        out_abort_noexcept();
+    } catch (...) {
+        return;
+    }
+}
+
+void out_void_try_always_throw_catch_writes(SAFECPP_OUT_PARAM int* out) {
+    try {
+        throw 1;
+    } catch (...) {
+        *out = 2;
+    }
+}
+
+void out_void_try_write_then_explicit_throw_catch_return(SAFECPP_OUT_PARAM int* out) {
+    try {
+        *out = 1;
+        throw 1;
+    } catch (...) {
+        return;
+    }
+}
+
+void out_void_try_typed_catch_writes_uncaught_exits(SAFECPP_OUT_PARAM int* out) {
+    try {
+        out_may_throw();
+        *out = 1;
+    } catch (int) {
+        *out = 2;
+        return;
+    }
+}
+
+bool out_bool_try_may_throw_catch_return_false(SAFECPP_OUT_PARAM int* out) {
+    try {
+        out_may_throw();
+        *out = 1;
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 // ============================================================================

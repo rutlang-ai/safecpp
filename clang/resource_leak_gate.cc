@@ -144,9 +144,11 @@ struct PendingRebindInfo {
     // True when keyed on `target` itself for a direct call in a condition
     // (e.g. `if (dup2(src, dst) < 0)` or `if (!freopen(..., f))`).
     bool direct_call = false;
-    // True when the return value overwrote a member of `target`'s own alias group
+    // Non-null when the return value overwrote a member of `target`'s own alias group
     // (e.g. `dst = dup2(src, dst)` or `f = freopen(..., f)`).
-    bool overwrites_member = false;
+    const VarDecl* overwritten_var = nullptr;
+    // Source location of the self-overwriting assignment (for diagnostics on failure).
+    SourceLocation assign_loc;
 
     bool has_saved_var(const VarDecl* v) const {
         for (const auto& [sv, _] : saved_states) {
@@ -157,7 +159,8 @@ struct PendingRebindInfo {
 
     bool operator==(const PendingRebindInfo& other) const {
         if (target != other.target || on_failure != other.on_failure ||
-            direct_call != other.direct_call || overwrites_member != other.overwrites_member ||
+            direct_call != other.direct_call || overwritten_var != other.overwritten_var ||
+            assign_loc.getRawEncoding() != other.assign_loc.getRawEncoding() ||
             saved_states.size() != other.saved_states.size()) {
             return false;
         }
@@ -173,6 +176,21 @@ struct PendingRebindInfo {
     bool operator!=(const PendingRebindInfo& other) const { return !(*this == other); }
 };
 
+struct AdoptedInfo {
+    // Adopted underlying descriptor variable (or nullptr if overwritten/dead after being closed).
+    const VarDecl* src_fd = nullptr;
+    // True once the wrapper has been proven non-null (fdopen/fdopendir succeeded).
+    bool confirmed = false;
+    // True if the adopted underlying descriptor was directly closed while the wrapper is live.
+    bool src_closed = false;
+
+    bool operator==(const AdoptedInfo& other) const {
+        return src_fd == other.src_fd && confirmed == other.confirmed &&
+               src_closed == other.src_closed;
+    }
+    bool operator!=(const AdoptedInfo& other) const { return !(*this == other); }
+};
+
 struct CfgState {
     bool initialized = false;
     llvm::DenseMap<const VarDecl*, ResourceValue> vars;
@@ -181,8 +199,9 @@ struct CfgState {
     llvm::DenseMap<const VarDecl*, const VarDecl*> alias_of;
     // Boolean guard variable tracking: e.g., bool ok = (fd >= 0); or bool ok = try_acquire(&h);
     llvm::DenseMap<const VarDecl*, GuardInfo> bool_guards;
-    // Pending conditional ownership transfer from fdopen/fdopendir: wrapper -> source fd var.
-    llvm::DenseMap<const VarDecl*, const VarDecl*> adopted_from;
+    // Lifecycle adoption from fdopen/fdopendir: wrapper -> adopted source fd info.
+    // Pending until the wrapper is validated non-null, then retained until release or overwrite.
+    llvm::DenseMap<const VarDecl*, AdoptedInfo> adopted_from;
     // Pending conditional rebind/alias results (dup2/dup3, signalfd reconfig, freopen).
     llvm::DenseMap<const VarDecl*, PendingRebindInfo> pending_rebinds;
 
@@ -205,7 +224,7 @@ struct CfgState {
         }
         bool changed = false;
 
-        // Flat-lattice join for pending fdopen/fdopendir adoptions (must run before mutating vars):
+        // Flat-lattice join for fdopen/fdopendir adoptions (must run before mutating vars):
         // A path where the wrapper is strictly Unowned (null) acts as Bottom for that wrapper;
         // a path where the wrapper is non-Unowned without a matching adoption acts as Top.
         if (!adopted_from.empty() || !other.adopted_from.empty()) {
@@ -218,26 +237,53 @@ struct CfgState {
                 const bool other_unowned = (other.get_var(w).bits == ResourceValue::BitUnowned);
                 auto it_this = adopted_from.find(w);
                 auto it_other = other.adopted_from.find(w);
-                const VarDecl* ad_this =
-                    (it_this != adopted_from.end()) ? it_this->second : nullptr;
-                const VarDecl* ad_other =
-                    (it_other != other.adopted_from.end()) ? it_other->second : nullptr;
+                const bool has_this = (it_this != adopted_from.end());
+                const bool has_other = (it_other != other.adopted_from.end());
 
-                const VarDecl* merged_ad = nullptr;
-                if (this_unowned) {
-                    merged_ad = ad_other;
-                } else if (other_unowned) {
-                    merged_ad = ad_this;
-                } else if (ad_this == ad_other) {
-                    merged_ad = ad_this;
+                bool has_merged = false;
+                AdoptedInfo merged;
+                if (this_unowned && !has_this) {
+                    has_merged = has_other;
+                    if (has_other) merged = it_other->second;
+                } else if (other_unowned && !has_other) {
+                    has_merged = has_this;
+                    if (has_this) merged = it_this->second;
+                } else if (has_this && has_other) {
+                    const AdoptedInfo& a = it_this->second;
+                    const AdoptedInfo& b = it_other->second;
+                    const VarDecl* common_src = nullptr;
+                    if (a.src_fd == b.src_fd) {
+                        common_src = a.src_fd;
+                    } else if (a.src_fd && b.src_fd) {
+                        const bool aliased_here = are_aliased(a.src_fd, b.src_fd);
+                        const bool aliased_there = other.are_aliased(a.src_fd, b.src_fd);
+                        if (aliased_here && aliased_there) {
+                            common_src = std::less<const VarDecl*>{}(a.src_fd, b.src_fd)
+                                             ? a.src_fd
+                                             : b.src_fd;
+                        } else if (aliased_here) {
+                            common_src = b.src_fd;
+                        } else if (aliased_there) {
+                            common_src = a.src_fd;
+                        }
+                    }
+                    if (common_src || (a.src_fd == nullptr && b.src_fd == nullptr)) {
+                        has_merged = true;
+                        merged = AdoptedInfo{common_src, a.confirmed && b.confirmed,
+                                             a.src_closed || b.src_closed};
+                    } else if (a.src_closed && b.src_closed) {
+                        has_merged = true;
+                        merged = AdoptedInfo{nullptr, a.confirmed && b.confirmed, true};
+                    }
                 }
 
-                if (merged_ad != ad_this) {
-                    if (merged_ad) {
-                        adopted_from[w] = merged_ad;
-                    } else {
-                        adopted_from.erase(w);
+                if (has_merged) {
+                    if (!has_this || it_this->second != merged) {
+                        adopted_from[w] = merged;
+                        changed = true;
                     }
+                } else if (has_this) {
+                    adopted_from.erase(w);
                     changed = true;
                 }
             }
@@ -375,22 +421,28 @@ struct CfgState {
         const VarDecl* replacement = nullptr;
         const std::less<const VarDecl*> lt;
         for (const VarDecl* m : alias_group(var)) {
-            if (m != var && (!replacement || lt(m, replacement))) {
+            if (m != var && vars.count(m) && (!replacement || lt(m, replacement))) {
                 replacement = m;
             }
         }
         if (auto it = adopted_from.find(var); it != adopted_from.end()) {
-            const VarDecl* src = it->second;
+            const AdoptedInfo info = it->second;
             adopted_from.erase(it);
-            if (replacement && !adopted_from.count(replacement)) {
-                adopted_from[replacement] = src;
+            if (replacement) {
+                auto [rep_it, inserted] = adopted_from.try_emplace(replacement, info);
+                if (!inserted) {
+                    rep_it->second.confirmed = rep_it->second.confirmed && info.confirmed;
+                    rep_it->second.src_closed = rep_it->second.src_closed || info.src_closed;
+                }
             }
         }
         llvm::SmallVector<const VarDecl*, 4> drop;
-        for (auto& [wrapper, src] : adopted_from) {
-            if (src == var) {
+        for (auto& [wrapper, info] : adopted_from) {
+            if (info.src_fd == var) {
                 if (replacement) {
-                    src = replacement;
+                    info.src_fd = replacement;
+                } else if (info.src_closed) {
+                    info.src_fd = nullptr;
                 } else {
                     drop.push_back(wrapper);
                 }
@@ -1444,6 +1496,36 @@ private:
         }
     }
 
+    void close_adopted_fd_group(const VarDecl* src_fd, bool confirmed, CfgState& state) const {
+        if (!src_fd) return;
+        for (const VarDecl* fd_member : state.alias_group(src_fd)) {
+            state.invalidate_pending_rebinds_for(fd_member);
+            auto it = state.vars.find(fd_member);
+            if (it != state.vars.end()) {
+                if (confirmed) {
+                    if (it->second.bits == ResourceValue::BitUnowned) {
+                        it->second.bits = ResourceValue::BitClosed;
+                    } else {
+                        it->second.bits = static_cast<uint8_t>(
+                            (it->second.bits & ~ResourceValue::BitOpen) |
+                            ResourceValue::BitClosed);
+                    }
+                } else {
+                    it->second.bits = static_cast<uint8_t>(
+                        it->second.bits | ResourceValue::BitClosed);
+                }
+                if (it->second.kind.empty()) it->second.kind = "fd";
+            }
+            state.invalidate_guards_for(fd_member);
+        }
+        // Any other live wrapper still linked to this descriptor must also know it is now closed.
+        for (auto& [other_wrapper, other_info] : state.adopted_from) {
+            if (other_info.src_fd && state.are_aliased(other_info.src_fd, src_fd)) {
+                other_info.src_closed = true;
+            }
+        }
+    }
+
     void handle_release(const Expr* arg,
                         llvm::StringRef expected_kind,
                         SourceLocation call_loc,
@@ -1467,7 +1549,20 @@ private:
             }
         }
 
-        if (any_closed) {
+        // Collect any underlying descriptors adopted by this wrapper (e.g., fdopen/fdopendir).
+        bool adopted_already_closed = false;
+        llvm::SmallVector<std::pair<const VarDecl*, bool>, 2> adopted_to_close;
+        for (const VarDecl* member : group) {
+            if (auto it = state.adopted_from.find(member); it != state.adopted_from.end()) {
+                if (it->second.src_closed) adopted_already_closed = true;
+                if (it->second.src_fd) {
+                    adopted_to_close.push_back({it->second.src_fd, it->second.confirmed});
+                }
+                state.adopted_from.erase(it);
+            }
+        }
+
+        if (any_closed || adopted_already_closed) {
             if (diagnose) {
                 emit(call_loc, DiagKind::DoubleRelease, kDiagDoubleRelease, var->getLocation());
             }
@@ -1492,6 +1587,19 @@ private:
             }
             if (rv.kind.empty() && !expected_kind.empty()) rv.kind = expected_kind.str();
             state.invalidate_guards_for(member);
+        }
+
+        // Releasing a wrapper also closes its adopted underlying descriptor(s) and their aliases.
+        for (const auto& [src_fd, confirmed] : adopted_to_close) {
+            close_adopted_fd_group(src_fd, confirmed, state);
+        }
+
+        // If a live wrapper has adopted a member of `group`, record that its underlying
+        // descriptor has been directly closed so releasing the wrapper catches double-close.
+        for (auto& [wrapper, info] : state.adopted_from) {
+            if (info.src_fd && state.are_aliased(info.src_fd, var)) {
+                info.src_closed = true;
+            }
         }
     }
 
@@ -1708,7 +1816,8 @@ private:
         // `f = freopen(..., f)`).
         if (info.source_var == dst) {
             if (has_rebind && info.from_rebind_call) {
-                rebind_info.overwrites_member = true;
+                rebind_info.overwritten_var = dst;
+                rebind_info.assign_loc = assign_loc;
                 state.pending_rebinds[dst] = std::move(rebind_info);
             }
             return;
@@ -1731,7 +1840,8 @@ private:
                 check_use_after_close(info.source_var, assign_loc, state, diagnose);
             }
             if (has_rebind && info.from_rebind_call) {
-                rebind_info.overwrites_member = true;
+                rebind_info.overwritten_var = dst;
+                rebind_info.assign_loc = assign_loc;
                 state.pending_rebinds[dst] = std::move(rebind_info);
             }
             return;
@@ -1776,7 +1886,7 @@ private:
         } else if (info.has_resource) {
             state.vars[dst] = info.value;
             if (info.adopted_var) {
-                state.adopted_from[dst] = info.adopted_var;
+                state.adopted_from[dst] = AdoptedInfo{info.adopted_var, false, false};
             }
         } else {
             // Resetting to sentinel (-1, nullptr) or any unowned value -> Unowned.
@@ -2031,7 +2141,7 @@ private:
                     }
                     state.pending_rebinds[dst_var] = PendingRebindInfo{
                         dst_var, RebindFailureAction::RestoreTarget, saved,
-                        /*direct_call=*/true, /*overwrites_member=*/false};
+                        /*direct_call=*/true, /*overwritten_var=*/nullptr, SourceLocation()};
                 }
             }
 
@@ -2053,7 +2163,7 @@ private:
                         }
                         state.pending_rebinds[fd_var] = PendingRebindInfo{
                             fd_var, RebindFailureAction::RestoreTarget, saved,
-                            /*direct_call=*/true, /*overwrites_member=*/false};
+                            /*direct_call=*/true, /*overwritten_var=*/nullptr, SourceLocation()};
                     }
                 }
             }
@@ -2074,6 +2184,29 @@ private:
                         }
                     }
                     if (rv.bits != ResourceValue::BitClosed) {
+                        // freopen closes any underlying fd adopted via fdopen (even on failure)
+                        // and disassociates the stream from that old descriptor.
+                        bool adopted_already_closed = false;
+                        llvm::SmallVector<std::pair<const VarDecl*, bool>, 2> adopted_to_close;
+                        for (const VarDecl* m : state.alias_group(stream_var)) {
+                            if (auto it = state.adopted_from.find(m);
+                                it != state.adopted_from.end()) {
+                                if (it->second.src_closed) adopted_already_closed = true;
+                                if (it->second.src_fd) {
+                                    adopted_to_close.push_back(
+                                        {it->second.src_fd, it->second.confirmed});
+                                }
+                                state.adopted_from.erase(it);
+                            }
+                        }
+                        if (adopted_already_closed && diagnose) {
+                            emit(call->getBeginLoc(), DiagKind::DoubleRelease, kDiagDoubleRelease,
+                                 stream_var->getLocation());
+                        }
+                        for (const auto& [src_fd, confirmed] : adopted_to_close) {
+                            close_adopted_fd_group(src_fd, confirmed, state);
+                        }
+
                         const auto saved = capture_group_states(stream_var, state);
                         state.invalidate_guards_for(stream_var);
                         state.invalidate_pending_rebinds_for(stream_var);
@@ -2091,7 +2224,7 @@ private:
                         }
                         state.pending_rebinds[stream_var] = PendingRebindInfo{
                             stream_var, RebindFailureAction::CloseTarget, saved,
-                            /*direct_call=*/true, /*overwrites_member=*/false};
+                            /*direct_call=*/true, /*overwritten_var=*/nullptr, SourceLocation()};
                     }
                 }
             }
@@ -2371,7 +2504,8 @@ private:
     void refine_edge(const CFGBlock* block,
                      unsigned succ_idx,
                      const FunctionDecl* fn,
-                     CfgState& edge_state) const {
+                     CfgState& edge_state,
+                     bool diagnose = false) {
         const Stmt* term_stmt = block->getTerminatorStmt();
         if (!term_stmt) return;
         // Two-branch conditional terminators have succ[0] = true branch, succ[1] = false branch.
@@ -2409,8 +2543,7 @@ private:
                 if (!info.direct_call) {
                     llvm::SmallVector<const VarDecl*, 4> ret_vars;
                     for (const VarDecl* m : group) {
-                        if (!info.has_saved_var(m) ||
-                            (info.overwrites_member && m == guard.target)) {
+                        if (!info.has_saved_var(m) || m == info.overwritten_var) {
                             ret_vars.push_back(m);
                         }
                     }
@@ -2428,7 +2561,7 @@ private:
                     std::string lost_kind;
                     const VarDecl* surviving_target = nullptr;
                     for (const auto& [sv, saved_rv] : info.saved_states) {
-                        if (!info.direct_call && info.overwrites_member && sv == guard.target) {
+                        if (!info.direct_call && sv == info.overwritten_var) {
                             if (saved_rv.may_be_open()) {
                                 lost_open = true;
                                 lost_kind = saved_rv.kind;
@@ -2440,16 +2573,27 @@ private:
                             if (!surviving_target) surviving_target = sv;
                         }
                     }
-                    if (lost_open && surviving_target) {
-                        ResourceValue& dst_rv = edge_state.vars[surviving_target];
-                        dst_rv.bits = static_cast<uint8_t>(dst_rv.bits | ResourceValue::BitOpen);
-                        if (!lost_kind.empty() && dst_rv.kind.empty()) {
-                            dst_rv.kind = lost_kind;
+                    if (lost_open) {
+                        if (surviving_target) {
+                            ResourceValue& dst_rv = edge_state.vars[surviving_target];
+                            dst_rv.bits =
+                                static_cast<uint8_t>(dst_rv.bits | ResourceValue::BitOpen);
+                            if (!lost_kind.empty() && dst_rv.kind.empty()) {
+                                dst_rv.kind = lost_kind;
+                            }
+                        } else if (diagnose) {
+                            const SourceLocation diag_loc =
+                                info.assign_loc.isValid() ? info.assign_loc
+                                                          : term_stmt->getBeginLoc();
+                            const VarDecl* key_var =
+                                info.overwritten_var ? info.overwritten_var : guard.target;
+                            emit(diag_loc, DiagKind::Overwrite, kDiagOverwrite,
+                                 key_var->getLocation());
                         }
                     }
                 } else {
                     for (const auto& [sv, _] : info.saved_states) {
-                        if (!info.direct_call && info.overwrites_member && sv == guard.target) {
+                        if (!info.direct_call && sv == info.overwritten_var) {
                             continue;
                         }
                         if (edge_state.vars.count(sv)) {
@@ -2473,16 +2617,23 @@ private:
         }
 
         // Resolve conditional ownership transfer for fdopen/fdopendir wrappers:
-        // on the valid branch (non-null), the source fd transitions to Escaped;
-        // on the invalid branch (null), the source fd retains its Open ownership.
+        // on the valid branch (non-null), transition the source fd to Escaped and retain the
+        // confirmed adoption link so releasing the wrapper closes the underlying fd;
+        // on the invalid branch (null), drop the adoption so the source fd retains Open ownership.
         llvm::SmallVector<const VarDecl*, 2> adopted_sources;
         for (const VarDecl* member : group) {
             if (auto ad_it = edge_state.adopted_from.find(member);
                 ad_it != edge_state.adopted_from.end()) {
                 if (is_valid_branch) {
-                    adopted_sources.push_back(ad_it->second);
+                    if (!ad_it->second.confirmed) {
+                        ad_it->second.confirmed = true;
+                        if (ad_it->second.src_fd) {
+                            adopted_sources.push_back(ad_it->second.src_fd);
+                        }
+                    }
+                } else {
+                    edge_state.adopted_from.erase(ad_it);
                 }
-                edge_state.adopted_from.erase(ad_it);
             }
         }
         for (const VarDecl* src_fd : adopted_sources) {
@@ -2658,6 +2809,18 @@ private:
                 if (!cfg_stmts.count(term_cond) && !unevaluated.count(term_cond)) {
                     eval_stmt(term_cond, fn, cur, true, cfg_stmts, unevaluated, consumed_calls,
                               true, true);
+                }
+            }
+
+            if (!is_noreturn) {
+                unsigned succ_idx = 0;
+                for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                    const CFGBlock* s = succ.getReachableBlock();
+                    if (s && reachable.test(s->getBlockID())) {
+                        CfgState edge = cur;
+                        refine_edge(b, succ_idx, fn, edge, !s->hasNoReturnElement());
+                    }
+                    ++succ_idx;
                 }
             }
 

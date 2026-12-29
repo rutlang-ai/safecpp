@@ -272,6 +272,104 @@ void ok_fdopen_bool_guard_and_cond_assign(bool cond) {
     }
 }
 
+void ok_fdopen_rebind_and_lifecycle(bool cond) {
+    // Reassigning fd to a new descriptor after fdopen must not let fclose(f) close the new fd.
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return;
+    FILE* f1 = fdopen(fd1, "r");
+    if (!f1) {
+        close(fd1);
+        return;
+    }
+    fd1 = open("b", 0);
+    if (fd1 < 0) {
+        fclose(f1);
+        return;
+    }
+    fclose(f1);
+    close(fd1);
+
+    // Resetting fd to sentinel before fclose(f) is clean.
+    int fd2 = open("a", 0);
+    if (fd2 < 0) return;
+    FILE* f2 = fdopen(fd2, "r");
+    if (!f2) {
+        close(fd2);
+        return;
+    }
+    fd2 = -1;
+    fclose(f2);
+
+    // Reacquiring fd after fclose(f) is clean.
+    int fd3 = open("a", 0);
+    if (fd3 < 0) return;
+    FILE* f3 = fdopen(fd3, "r");
+    if (!f3) {
+        close(fd3);
+        return;
+    }
+    fclose(f3);
+    fd3 = open("b", 0);
+    if (fd3 >= 0) close(fd3);
+
+    // Conditional fclose(f) + reset to nullptr followed by guarded fclose(f) has no false positive.
+    int fd4 = open("a", 0);
+    if (fd4 < 0) return;
+    FILE* f4 = fdopen(fd4, "r");
+    if (!f4) {
+        close(fd4);
+        return;
+    }
+    if (cond) {
+        fclose(f4);
+        f4 = nullptr;
+    }
+    if (f4) {
+        fclose(f4);
+    }
+
+    // Reassigning fd after fdopendir must not let closedir(d) close the new fd.
+    int fd5 = open(".", 0);
+    if (fd5 < 0) return;
+    DIR* d5 = fdopendir(fd5);
+    if (!d5) {
+        close(fd5);
+        return;
+    }
+    fd5 = open("b", 0);
+    if (fd5 < 0) {
+        closedir(d5);
+        return;
+    }
+    closedir(d5);
+    close(fd5);
+
+    // freopen after fdopen closes old fd and disassociates the reopened stream from it.
+    int fd6 = open("a", 0);
+    if (fd6 < 0) return;
+    FILE* f6 = fdopen(fd6, "r");
+    if (!f6) {
+        close(fd6);
+        return;
+    }
+    FILE* r6 = freopen("b", "r", f6);
+    if (!r6) return;
+    fclose(r6);
+
+    // Adopted fd going out of scope before fclose(f) is clean.
+    FILE* f7 = nullptr;
+    {
+        int fd7 = open("a", 0);
+        if (fd7 < 0) return;
+        f7 = fdopen(fd7, "r");
+        if (!f7) {
+            close(fd7);
+            return;
+        }
+    }
+    fclose(f7);
+}
+
 void ok_freopen_replaces_stream() {
     FILE* f = fopen("a", "r");
     if (!f) return;
@@ -334,11 +432,27 @@ void ok_signalfd_reconfig_patterns(int param_sfd, const void* mask1, const void*
     signalfd(fd1, mask2, 0);
     close(fd1);
 
-    // Self-assigning reconfiguration result back to fd does not report overwrite.
+    // Self-assigning reconfiguration result back to fd with a surviving alias closed on failure.
     int fd2 = signalfd(-1, mask1, 0);
     if (fd2 < 0) return;
+    int fd2_saved = fd2;
     fd2 = signalfd(fd2, mask2, 0);
-    if (fd2 >= 0) close(fd2);
+    if (fd2 < 0) {
+        close(fd2_saved);
+        return;
+    }
+    close(fd2);
+
+    // Surviving alias where the self-assigned variable held Open ownership.
+    int fd2_orig = signalfd(-1, mask1, 0);
+    if (fd2_orig < 0) return;
+    int fd2_copy = fd2_orig;
+    fd2_copy = signalfd(fd2_copy, mask2, 0);
+    if (fd2_copy < 0) {
+        close(fd2_orig);
+        return;
+    }
+    close(fd2_copy);
 
     // Separate return variable: close fd on failure, close return var on success.
     int fd3 = signalfd(-1, mask1, 0);
@@ -369,10 +483,12 @@ void ok_signalfd_reconfig_patterns(int param_sfd, const void* mask1, const void*
     }
     close(fd5);
 
-    // Reconfiguring a borrowed parameter signalfd does not leak.
+    // Reconfiguring a borrowed parameter signalfd does not leak (even when self-assigned).
     signalfd(param_sfd, mask1, 0);
     int rp = signalfd(param_sfd, mask2, 0);
     if (rp < 0) return;
+    param_sfd = signalfd(param_sfd, mask2, 0);
+    if (param_sfd < 0) return;
 
     // Constant -1 variable still acquires a new signalfd.
     constexpr int kNewSignalFd = -1;
@@ -547,9 +663,15 @@ void ok_dup2_dup3_patterns() {
     // Discarded return value replaces open dst without overwrite leak or return-value leak.
     dup2(src, dst);
     dup3(src, dst, 0);
-    // Self-assigning return value back to dst is not an overwrite leak.
+    // Self-assigning return value back to dst with a surviving alias closed on failure.
+    int dst_saved = dst;
     dst = dup2(src, dst);
-    if (dst >= 0) close(dst);
+    if (dst < 0) {
+        close(dst_saved);
+        close(src);
+        return;
+    }
+    close(dst);
 
     // Reopening a previously closed local dst via dup2 is valid.
     if (dup2(src, dst) >= 0) {
@@ -652,6 +774,55 @@ void ok_dup2_dup3_failure_preservation(int src) {
     int r6 = dup2(src, dst6);
     if (r6 < 0) return;
     close(dst6);
+}
+
+void ok_dup2_dup3_self_assign_safe_patterns(int src, int param_dst) {
+    // Surviving alias created after open: closed on failure, no overwrite diagnostic.
+    int dst1 = open("a", 0);
+    if (dst1 < 0) return;
+    int saved1 = dst1;
+    dst1 = dup2(src, dst1);
+    if (dst1 < 0) {
+        close(saved1);
+        return;
+    }
+    close(dst1);
+
+    // Surviving alias where self-assigned variable held Open ownership.
+    int orig2 = open("b", 0);
+    if (orig2 < 0) return;
+    int dst2 = orig2;
+    dst2 = dup3(src, dst2, 0);
+    if (dst2 < 0) {
+        close(orig2);
+        return;
+    }
+    close(dst2);
+
+    // Unowned destination before dup2: failure drops no open resource.
+    int dst3 = 7;
+    dst3 = dup2(src, dst3);
+    if (dst3 < 0) return;
+    close(dst3);
+
+    // Previously closed destination before dup2: failure drops no open resource.
+    int dst4 = open("c", 0);
+    if (dst4 < 0) return;
+    close(dst4);
+    dst4 = dup2(src, dst4);
+    if (dst4 < 0) return;
+    close(dst4);
+
+    // Borrowed parameter destination before dup2: failure drops no open resource.
+    param_dst = dup2(src, param_dst);
+    if (param_dst < 0) return;
+
+    // Noreturn failure path does not leak.
+    int dst5 = open("d", 0);
+    if (dst5 < 0) return;
+    dst5 = dup2(src, dst5);
+    if (dst5 < 0) fatal_trap("dup2 failed");
+    close(dst5);
 }
 
 void ok_unevaluated() {
@@ -1234,6 +1405,24 @@ void bad_signalfd_reconfig_direct_cond_fail_leaks_fd(const void* mask1, const vo
     close(fd);
 }
 
+void bad_dup2_self_assign_fail_leaks_saved_alias(int src) {
+    int dst = open("a", 0);
+    if (dst < 0) return;
+    int saved = dst;
+    dst = dup2(src, dst);
+    if (dst < 0) return;  // expected-warning {{resource handle leaked without release}}
+    close(dst);
+}
+
+void bad_signalfd_self_assign_fail_leaks_saved_alias(const void* mask1, const void* mask2) {
+    int fd = signalfd(-1, mask1, 0);
+    if (fd < 0) return;
+    int saved = fd;
+    fd = signalfd(fd, mask2, 0);
+    if (fd < 0) return;  // expected-warning {{resource handle leaked without release}}
+    close(fd);
+}
+
 void bad_freopen_leak() {
     FILE* f = fopen("a", "r");
     if (!f) return;
@@ -1380,6 +1569,59 @@ void bad_overwrite_signalfd_neg1(const void* mask) {
     int fd = signalfd(-1, mask, 0);
     if (fd < 0) return;
     fd = signalfd(-1, mask, 0);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    if (fd >= 0) close(fd);
+}
+
+void bad_overwrite_dup2_self_assign_fail(int src) {
+    int dst = open("a", 0);
+    if (dst < 0) return;
+    dst = dup2(src, dst);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    if (dst < 0) return;
+    close(dst);
+}
+
+void bad_overwrite_dup2_self_assign_ge_zero(int src) {
+    int dst = open("a", 0);
+    if (dst < 0) return;
+    dst = dup2(src, dst);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    if (dst >= 0) close(dst);
+}
+
+void bad_overwrite_dup3_self_assign_fail(int src) {
+    int dst = open("a", 0);
+    if (dst < 0) return;
+    dst = dup3(src, dst, 0);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    if (dst < 0) return;
+    close(dst);
+}
+
+void bad_overwrite_dup2_self_assign_in_cond(int src) {
+    int dst = open("a", 0);
+    if (dst < 0) return;
+    if ((dst = dup2(src, dst)) < 0) return;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    close(dst);
+}
+
+void bad_overwrite_dup2_self_assign_chained(int src) {
+    int dst = open("a", 0);
+    if (dst < 0) return;
+    int r = (dst = dup2(src, dst));  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    if (r < 0) return;
+    close(r);
+}
+
+void bad_overwrite_signalfd_self_assign_fail(const void* mask1, const void* mask2) {
+    int fd = signalfd(-1, mask1, 0);
+    if (fd < 0) return;
+    fd = signalfd(fd, mask2, 0);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    if (fd < 0) return;
+    close(fd);
+}
+
+void bad_overwrite_signalfd_self_assign_ge_zero(const void* mask1, const void* mask2) {
+    int fd = signalfd(-1, mask1, 0);
+    if (fd < 0) return;
+    fd = signalfd(fd, mask2, 0);  // expected-warning {{overwriting open resource handle leaks previous resource}}
     if (fd >= 0) close(fd);
 }
 
@@ -1628,6 +1870,150 @@ void bad_double_close_chained_local_ref() {
     close(ref);  // expected-warning {{double release/close of resource handle}}
 }
 
+void bad_double_close_fdopen_fclose_then_close() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    FILE* f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return;
+    }
+    fclose(f);
+    close(fd);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_fdopendir_closedir_then_close() {
+    int fd = open(".", 0);
+    if (fd < 0) return;
+    DIR* d = fdopendir(fd);
+    if (!d) {
+        close(fd);
+        return;
+    }
+    closedir(d);
+    close(fd);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_fdopen_wrapper_alias() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    FILE* f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return;
+    }
+    FILE* f2 = f;
+    fclose(f2);
+    close(fd);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_fdopen_wrapper_alias_before_check() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    FILE* f = fdopen(fd, "r");
+    FILE* f2 = f;
+    f = nullptr;
+    if (!f2) {
+        close(fd);
+        return;
+    }
+    fclose(f2);
+    close(fd);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_fdopen_fd_alias() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int fd2 = fd;
+    FILE* f = fdopen(fd, "r");
+    if (!f) {
+        close(fd2);
+        return;
+    }
+    fclose(f);
+    close(fd2);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_fdopen_rebound_fd_still_closes_alias() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int fd2 = fd;
+    FILE* f = fdopen(fd, "r");
+    if (!f) {
+        close(fd2);
+        return;
+    }
+    fd = open("b", 0);
+    if (fd < 0) {
+        fclose(f);
+        return;
+    }
+    fclose(f);
+    close(fd);
+    close(fd2);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_fdopen_close_fd_before_fclose() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    FILE* f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return;
+    }
+    close(fd);
+    fclose(f);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_fdopen_close_fd_reset_then_fclose() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    FILE* f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return;
+    }
+    close(fd);
+    fd = -1;
+    fclose(f);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_fdopendir_close_fd_before_closedir() {
+    int fd = open(".", 0);
+    if (fd < 0) return;
+    DIR* d = fdopendir(fd);
+    if (!d) {
+        close(fd);
+        return;
+    }
+    close(fd);
+    closedir(d);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_fdopen_param_fd(int fd) {
+    FILE* f = fdopen(fd, "r");
+    if (!f) return;
+    fclose(f);
+    close(fd);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_fdopen_freopen_then_close_fd() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    FILE* f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return;
+    }
+    FILE* r = freopen("b", "r", f);
+    if (!r) {
+        close(fd);  // expected-warning {{double release/close of resource handle}}
+        return;
+    }
+    fclose(r);
+    close(fd);  // expected-warning {{double release/close of resource handle}}
+}
+
 // ============================================================================
 // 7. Mismatched releaser ("resource handle released with mismatched releaser")
 // ============================================================================
@@ -1869,6 +2255,47 @@ void bad_uac_ref_bound_after_close_single_warning() {
     int& ref = fd;
     char buf[4];
     (void)read(ref, buf, sizeof(buf));  // expected-warning {{use of resource handle after close/release}}
+}
+
+void bad_uac_fdopen_read_fd_after_fclose() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    FILE* f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return;
+    }
+    fclose(f);
+    char buf[4];
+    (void)read(fd, buf, sizeof(buf));  // expected-warning {{use of resource handle after close/release}}
+}
+
+void bad_uac_fdopendir_read_fd_after_closedir() {
+    int fd = open(".", 0);
+    if (fd < 0) return;
+    DIR* d = fdopendir(fd);
+    if (!d) {
+        close(fd);
+        return;
+    }
+    closedir(d);
+    char buf[4];
+    (void)read(fd, buf, sizeof(buf));  // expected-warning {{use of resource handle after close/release}}
+}
+
+void bad_uac_fdopen_read_fd_alias_after_fclose_wrapper_alias() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int fd2 = fd;
+    FILE* f = fdopen(fd, "r");
+    if (!f) {
+        close(fd2);
+        return;
+    }
+    FILE* f2 = f;
+    fclose(f2);
+    char buf[4];
+    (void)read(fd2, buf, sizeof(buf));  // expected-warning {{use of resource handle after close/release}}
 }
 
 void instantiate_templates() {

@@ -1593,6 +1593,60 @@ class OutParamAnalyzer {
         }
     }
 
+    template <typename InitRange>
+    void record_aggregate_ptr_ref_escapes(QualType ty,
+                                          const InitRange& inits,
+                                          CfgState& state,
+                                          unsigned depth = 0) const {
+        if (ty.isNull() || depth > 16) return;
+
+        auto recurse_sub_init = [&](const Expr* sub) {
+            if (!sub) return;
+            const Expr* clean = strip_transparent(sub);
+            if (const auto* die = dyn_cast_or_null<CXXDefaultInitExpr>(clean)) {
+                clean = strip_transparent(die->getExpr());
+            }
+            if (const auto* sub_ile = dyn_cast_or_null<InitListExpr>(clean)) {
+                const InitListExpr* sub_sem =
+                    sub_ile->isSemanticForm() ? sub_ile : sub_ile->getSemanticForm();
+                if (!sub_sem) sub_sem = sub_ile;
+                record_aggregate_ptr_ref_escapes(sub_sem->getType(), sub_sem->inits(), state,
+                                                 depth + 1);
+            } else if (const auto* sub_plie = dyn_cast_or_null<CXXParenListInitExpr>(clean)) {
+                record_aggregate_ptr_ref_escapes(sub_plie->getType(), sub_plie->getInitExprs(),
+                                                 state, depth + 1);
+            }
+        };
+
+        if (const RecordDecl* rd = ty->getAsRecordDecl()) {
+            if (!rd->isCompleteDefinition() || rd->isUnion()) return;
+            unsigned idx = 0;
+            if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
+                const unsigned num_bases = cxx_rd->getNumBases();
+                for (unsigned bi = 0; bi < num_bases && idx < inits.size(); ++bi) {
+                    recurse_sub_init(inits[idx++]);
+                }
+            }
+            for (const FieldDecl* fd : rd->fields()) {
+                if (fd->isUnnamedBitField()) continue;
+                if (idx >= inits.size()) break;
+                const Expr* init = inits[idx++];
+                const QualType ft = fd->getType().getCanonicalType();
+                if (ft->isLValueReferenceType() &&
+                    !ft.getNonReferenceType().isConstQualified() &&
+                    ft.getNonReferenceType()->isPointerType()) {
+                    escape_ptr_alias(state, init);
+                } else {
+                    recurse_sub_init(init);
+                }
+            }
+        } else if (context.getAsArrayType(ty)) {
+            for (const Expr* init : inits) {
+                recurse_sub_init(init);
+            }
+        }
+    }
+
     void eval_stmt(const Stmt* stmt,
                    CfgState& state,
                    bool emit_diag,
@@ -1775,27 +1829,22 @@ class OutParamAnalyzer {
         }
 
         if (const auto* ile = dyn_cast<InitListExpr>(stmt)) {
-            for (const Expr* init : ile->inits()) {
+            const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            if (!sem) sem = ile;
+            for (const Expr* init : sem->inits()) {
                 eval_stmt(init, state, emit_diag, cfg_stmts, unevaluated, false);
                 if (state.terminated) return;
             }
-            if (const RecordDecl* rd = ile->getType()->getAsRecordDecl()) {
-                unsigned idx = 0;
-                if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
-                    idx = cxx_rd->getNumBases();
-                }
-                for (const FieldDecl* fd : rd->fields()) {
-                    if (fd->isUnnamedBitField()) continue;
-                    if (idx >= ile->getNumInits()) break;
-                    const QualType ft = fd->getType().getCanonicalType();
-                    if (ft->isLValueReferenceType() &&
-                        !ft.getNonReferenceType().isConstQualified() &&
-                        ft.getNonReferenceType()->isPointerType()) {
-                        escape_ptr_alias(state, ile->getInit(idx));
-                    }
-                    ++idx;
-                }
+            record_aggregate_ptr_ref_escapes(sem->getType(), sem->inits(), state);
+            return;
+        }
+
+        if (const auto* plie = dyn_cast<CXXParenListInitExpr>(stmt)) {
+            for (const Expr* init : plie->getInitExprs()) {
+                eval_stmt(init, state, emit_diag, cfg_stmts, unevaluated, false);
+                if (state.terminated) return;
             }
+            record_aggregate_ptr_ref_escapes(plie->getType(), plie->getInitExprs(), state);
             return;
         }
 
@@ -4800,7 +4849,15 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             return ctor_decl_may_have_side_effects(cdecl, cdecl->getParent(), cargs, depth + 1);
         }
         if (const auto* ile = dyn_cast<InitListExpr>(e)) {
-            for (const Expr* init : ile->inits()) {
+            const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            if (!sem) sem = ile;
+            for (const Expr* init : sem->inits()) {
+                if (init_expr_may_have_side_effects(init, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (const auto* plie = dyn_cast<CXXParenListInitExpr>(e)) {
+            for (const Expr* init : plie->getInitExprs()) {
                 if (init_expr_may_have_side_effects(init, depth + 1)) return true;
             }
             return false;
@@ -5229,12 +5286,12 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
     bool is_standard_global_operator_new(const FunctionDecl* op_new) const {
         if (!op_new || isa<CXXMethodDecl>(op_new)) return false;
         if (!op_new->getDeclContext()->getRedeclContext()->isTranslationUnit()) return false;
-        if (op_new->isImplicit()) return true;
         if (const FunctionDecl* def = op_new->getDefinition()) {
             if (!context.getSourceManager().isInSystemHeader(def->getLocation())) {
                 return false;
             }
         }
+        if (op_new->isImplicit()) return true;
         if (!context.getSourceManager().isInSystemHeader(op_new->getLocation())) {
             return false;
         }
@@ -5264,6 +5321,55 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             return ed1 && ed1->isInStdNamespace() && ed1->getIdentifier() &&
                    ed1->getName() == "align_val_t" && rd2 && rd2->isInStdNamespace() &&
                    rd2->getIdentifier() && rd2->getName() == "nothrow_t";
+        }
+        return false;
+    }
+
+    bool is_standard_global_operator_delete(const FunctionDecl* op_del) const {
+        if (!op_del || isa<CXXMethodDecl>(op_del)) return false;
+        if (!op_del->getDeclContext()->getRedeclContext()->isTranslationUnit()) return false;
+        if (const FunctionDecl* def = op_del->getDefinition()) {
+            if (!context.getSourceManager().isInSystemHeader(def->getLocation())) {
+                return false;
+            }
+        }
+        if (op_del->isImplicit()) return true;
+        if (!context.getSourceManager().isInSystemHeader(op_del->getLocation())) {
+            return false;
+        }
+        const unsigned nparams = op_del->getNumParams();
+        if (nparams == 0) return false;
+        const QualType p0 = op_del->getParamDecl(0)->getType().getCanonicalType();
+        if (!p0->isVoidPointerType()) return false;
+        if (nparams == 1) return true;
+
+        auto is_size_t_param = [&](QualType qt) -> bool {
+            return qt.getCanonicalType().getUnqualifiedType() ==
+                   context.getSizeType().getCanonicalType().getUnqualifiedType();
+        };
+        auto is_align_val_param = [](QualType qt) -> bool {
+            const QualType nr = qt.getNonReferenceType();
+            const auto* ed = nr->getAsEnumDecl();
+            return ed && ed->isInStdNamespace() && ed->getIdentifier() &&
+                   ed->getName() == "align_val_t";
+        };
+        auto is_nothrow_param = [](QualType qt) -> bool {
+            const QualType nr = qt.getNonReferenceType();
+            const auto* rd = nr->getAsCXXRecordDecl();
+            return rd && rd->isInStdNamespace() && rd->getIdentifier() &&
+                   rd->getName() == "nothrow_t";
+        };
+
+        if (nparams == 2) {
+            const QualType p1 = op_del->getParamDecl(1)->getType();
+            return is_size_t_param(p1) || is_align_val_param(p1) || is_nothrow_param(p1) ||
+                   p1.getCanonicalType()->isVoidPointerType();
+        }
+        if (nparams == 3) {
+            const QualType p1 = op_del->getParamDecl(1)->getType();
+            const QualType p2 = op_del->getParamDecl(2)->getType();
+            return (is_size_t_param(p1) && is_align_val_param(p2)) ||
+                   (is_align_val_param(p1) && is_nothrow_param(p2));
         }
         return false;
     }
@@ -5720,6 +5826,74 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         st.invalidate_globals();
     }
 
+    void record_init_list_slot_escape(QualType slot_ty,
+                                      const Expr* init,
+                                      OptCfgState& st,
+                                      unsigned depth) {
+        if (!init || slot_ty.isNull() || depth > 16) return;
+        const Expr* clean = strip_transparent(init);
+        if (const auto* die = dyn_cast_or_null<CXXDefaultInitExpr>(clean)) {
+            clean = strip_transparent(die->getExpr());
+        }
+        if (slot_ty->isReferenceType()) {
+            record_escaped_ref_escape(clean ? clean : init, slot_ty.getNonReferenceType(), st);
+        } else if (slot_ty->isPointerType()) {
+            handle_ptr_escape(clean ? clean : init, slot_ty->getPointeeType().isConstQualified(),
+                              st);
+        } else if (const auto* sub_ile = dyn_cast_or_null<InitListExpr>(clean)) {
+            record_init_list_escapes(sub_ile, st, depth + 1);
+        } else if (const auto* sub_plie = dyn_cast_or_null<CXXParenListInitExpr>(clean)) {
+            record_aggregate_init_escapes(sub_plie->getType(), sub_plie->getInitExprs(),
+                                          sub_plie->getInitializedFieldInUnion(), st, depth + 1);
+        }
+    }
+
+    template <typename InitRange>
+    void record_aggregate_init_escapes(QualType ty,
+                                       const InitRange& inits,
+                                       const FieldDecl* union_field,
+                                       OptCfgState& st,
+                                       unsigned depth = 0) {
+        if (ty.isNull() || depth > 16 || is_optional_like_type(ty)) return;
+
+        if (const RecordDecl* rd = ty->getAsRecordDecl()) {
+            if (!rd->isCompleteDefinition()) return;
+            if (rd->isUnion()) {
+                if (union_field && !inits.empty()) {
+                    record_init_list_slot_escape(union_field->getType(), inits[0], st, depth + 1);
+                }
+                return;
+            }
+            unsigned idx = 0;
+            if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
+                for (const CXXBaseSpecifier& base : cxx_rd->bases()) {
+                    if (idx >= inits.size()) break;
+                    record_init_list_slot_escape(base.getType(), inits[idx++], st, depth + 1);
+                }
+            }
+            for (const FieldDecl* fd : rd->fields()) {
+                if (fd->isUnnamedBitField()) continue;
+                if (idx >= inits.size()) break;
+                record_init_list_slot_escape(fd->getType(), inits[idx++], st, depth + 1);
+            }
+        } else if (const ArrayType* at = context.getAsArrayType(ty)) {
+            const QualType ety = at->getElementType();
+            for (const Expr* init : inits) {
+                record_init_list_slot_escape(ety, init, st, depth + 1);
+            }
+        }
+    }
+
+    void record_init_list_escapes(const InitListExpr* ile,
+                                  OptCfgState& st,
+                                  unsigned depth = 0) {
+        if (!ile || depth > 16) return;
+        const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+        if (!sem) sem = ile;
+        record_aggregate_init_escapes(sem->getType(), sem->inits(),
+                                      sem->getInitializedFieldInUnion(), st, depth);
+    }
+
     void check_and_transfer_opt(const Stmt* s,
                                 OptCfgState& st,
                                 bool emit_diags,
@@ -5961,10 +6135,13 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             if (!is_standard_global_operator_new(op_new)) {
                 llvm::SmallVector<const Expr*, 4> op_new_args;
                 op_new_args.push_back(nullptr);  // size_t parameter slot
+                if (ne->passAlignment()) {
+                    op_new_args.push_back(nullptr);  // std::align_val_t parameter slot
+                }
                 for (const Expr* parg : ne->placement_arguments()) {
                     op_new_args.push_back(parg);
                 }
-                if (op_new_args.size() > 1) {
+                if (op_new_args.size() > (ne->passAlignment() ? 2u : 1u)) {
                     apply_opt_arg_escapes(op_new, nullptr, op_new_args, 0, st,
                                           /*record_escapes=*/true);
                 }
@@ -5980,6 +6157,26 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 if (parg && parg->getType()->isPointerType()) {
                     invalidate_placement_target(parg, st);
                 }
+            }
+            return;
+        }
+
+        if (const auto* de = dyn_cast<CXXDeleteExpr>(s)) {
+            for (const Stmt* child : de->children()) {
+                if (child) {
+                    check_and_transfer_opt(child, st, emit_diags, cfg_stmts, unevaluated_stmts,
+                                           false);
+                    if (st.terminated) return;
+                }
+            }
+            const FunctionDecl* op_del = de->getOperatorDelete();
+            const QualType destroyed_ty = de->getDestroyedType();
+            const bool dtor_mutates =
+                destroyed_ty.isNull() || dtor_may_mutate_type(destroyed_ty);
+            if (dtor_mutates || !is_standard_global_operator_delete(op_del)) {
+                st.invalidate_escaped_bools();
+                st.invalidate_escaped_places();
+                st.invalidate_globals();
             }
             return;
         }
@@ -6030,36 +6227,23 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         }
 
         if (const auto* ile = dyn_cast<InitListExpr>(s)) {
-            for (const Expr* init : ile->inits()) {
+            const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            if (!sem) sem = ile;
+            for (const Expr* init : sem->inits()) {
                 check_and_transfer_opt(init, st, emit_diags, cfg_stmts, unevaluated_stmts, false);
                 if (st.terminated) return;
             }
-            if (!is_optional_like_type(ile->getType())) {
-                if (const RecordDecl* rd = ile->getType()->getAsRecordDecl()) {
-                    if (rd->isCompleteDefinition() && !rd->isUnion()) {
-                        unsigned idx = 0;
-                        for (const FieldDecl* fd : rd->fields()) {
-                            if (idx >= ile->getNumInits()) break;
-                            const Expr* init = ile->getInit(idx++);
-                            const QualType fty = fd->getType();
-                            if (fty->isReferenceType()) {
-                                record_escaped_ref_escape(init, fty.getNonReferenceType(), st);
-                            } else if (fty->isPointerType()) {
-                                handle_ptr_escape(init, fty->getPointeeType().isConstQualified(),
-                                                  st);
-                            }
-                        }
-                    }
-                } else if (const ArrayType* at = context.getAsArrayType(ile->getType())) {
-                    const QualType ety = at->getElementType();
-                    if (ety->isPointerType()) {
-                        const bool elem_pointee_const = ety->getPointeeType().isConstQualified();
-                        for (const Expr* init : ile->inits()) {
-                            handle_ptr_escape(init, elem_pointee_const, st);
-                        }
-                    }
-                }
+            record_init_list_escapes(sem, st);
+            return;
+        }
+
+        if (const auto* plie = dyn_cast<CXXParenListInitExpr>(s)) {
+            for (const Expr* init : plie->getInitExprs()) {
+                check_and_transfer_opt(init, st, emit_diags, cfg_stmts, unevaluated_stmts, false);
+                if (st.terminated) return;
             }
+            record_aggregate_init_escapes(plie->getType(), plie->getInitExprs(),
+                                          plie->getInitializedFieldInUnion(), st);
             return;
         }
 

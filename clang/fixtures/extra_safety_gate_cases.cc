@@ -5690,6 +5690,267 @@ int good_r13_move_only_function_default_and_nullptr_preserve_global() {
 #endif
 
 // ============================================================================
+// 8q. Round-15: Aggregate InitListExpr base initializers & delete/new side effects
+// ============================================================================
+
+std::optional<int> g_r15_opt;
+std::optional<int>* g_r15_escaped_opt = nullptr;
+
+struct R15EmptyBase {};
+
+struct R15HolderWithEmptyBase : R15EmptyBase {
+    std::optional<int>& ref;
+    void clear() const { ref.reset(); }
+};
+
+struct R15PtrHolderWithEmptyBase : R15EmptyBase {
+    std::optional<int>* ptr;
+    void clear() const { ptr->reset(); }
+};
+
+struct R15RefBase {
+    std::optional<int>& ref;
+    void clear() const { ref.reset(); }
+};
+
+struct R15DerivedFromRefBase : R15RefBase {
+    int x;
+};
+
+struct R15MultiDerived : R15EmptyBase, R15RefBase {
+    std::optional<int>& ref2;
+    void clear_both() const {
+        ref.reset();
+        ref2.reset();
+    }
+};
+
+struct R15BitfieldHolder : R15EmptyBase {
+    int : 4;
+    std::optional<int>& ref;
+    void clear() const { ref.reset(); }
+};
+
+struct R15SafeDerived : R15EmptyBase {
+    int x;
+    const std::optional<int>& cref;
+    std::optional<int> copy;
+    void mutate();
+};
+
+struct R15CustomDel {
+    int x = 0;
+    static void operator delete(void* p) {
+        g_r15_opt.reset();
+        ::operator delete(p);
+    }
+};
+
+struct R15CustomArrayDel {
+    int x = 0;
+    static void operator delete[](void* p) {
+        g_r15_opt.reset();
+        ::operator delete[](p);
+    }
+};
+
+struct R15DestroyingDel {
+    int x = 0;
+    static void operator delete(R15DestroyingDel* p, std::destroying_delete_t) {
+        g_r15_opt.reset();
+        ::operator delete(p);
+    }
+};
+
+struct R15SizedDel {
+    int x = 0;
+    static void operator delete(void* p, std::size_t) {
+        g_r15_opt.reset();
+        ::operator delete(p);
+    }
+};
+
+struct R15CustomNew {
+    int x = 0;
+    static void* operator new(std::size_t n) {
+        g_r15_opt.reset();
+        return ::operator new(n);
+    }
+};
+
+struct R15CustomArrayNew {
+    int x = 0;
+    static void* operator new[](std::size_t n) {
+        g_r15_opt.reset();
+        return ::operator new[](n);
+    }
+};
+
+struct R15PolyBase {
+    virtual ~R15PolyBase() = default;
+};
+
+struct R15DtorMut {
+    ~R15DtorMut() { g_r15_opt.reset(); }
+};
+
+struct R15Plain {
+    int x = 0;
+};
+
+// Positive cases (must warn): aggregate base initializers
+int bad_r15_agg_empty_base_ref_field() {
+    std::optional<int> opt = 1;
+    R15HolderWithEmptyBase h{{}, opt};
+    h.clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r15_agg_empty_base_ptr_field() {
+    std::optional<int> opt = 1;
+    R15PtrHolderWithEmptyBase h{{}, &opt};
+    h.clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r15_agg_ref_base_explicit_braces() {
+    std::optional<int> opt = 1;
+    R15DerivedFromRefBase d{{opt}, 1};
+    d.clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r15_agg_ref_base_brace_elision() {
+    std::optional<int> opt = 1;
+    R15DerivedFromRefBase d{opt, 1};
+    d.clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r15_agg_multi_base_ref_in_base_and_derived() {
+    std::optional<int> opt1 = 1;
+    std::optional<int> opt2 = 2;
+    R15MultiDerived d{{}, {opt1}, opt2};
+    d.clear_both();
+    return *opt1 + *opt2;  // expected-warning 2 {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r15_agg_unnamed_bitfield_before_ref() {
+    std::optional<int> opt = 1;
+    R15BitfieldHolder h{{}, opt};
+    h.clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r15_agg_paren_init_empty_base_ref() {
+    std::optional<int> opt = 1;
+    R15HolderWithEmptyBase h(R15EmptyBase{}, opt);
+    h.clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (must NOT warn): non-escaping aggregates with bases
+int good_r15_agg_empty_base_non_escaping() {
+    std::optional<int> opt = 1;
+    R15SafeDerived d{{}, 42, opt, opt};
+    opt.emplace(5);
+    d.mutate();
+    return *opt;
+}
+
+int good_r15_agg_ref_base_other_opt_preserved() {
+    std::optional<int> opt = 1;
+    std::optional<int> other = 2;
+    R15DerivedFromRefBase d{{other}, 1};
+    d.clear();
+    return *opt;
+}
+
+// Positive cases (must warn): class-specific delete/new and polymorphic delete
+int bad_r15_class_operator_delete_invalidates_global(R15CustomDel* p) {
+    g_r15_opt.emplace(1);
+    delete p;
+    return *g_r15_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r15_class_operator_delete_invalidates_escaped_local(R15CustomDel* p) {
+    std::optional<int> local;
+    g_r15_escaped_opt = &local;
+    local.emplace(1);
+    delete p;
+    return *local;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r15_class_operator_delete_array_invalidates_global(R15CustomArrayDel* p) {
+    g_r15_opt.emplace(1);
+    delete[] p;
+    return *g_r15_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r15_destroying_operator_delete_invalidates_global(R15DestroyingDel* p) {
+    g_r15_opt.emplace(1);
+    delete p;
+    return *g_r15_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r15_sized_operator_delete_invalidates_global(R15SizedDel* p) {
+    g_r15_opt.emplace(1);
+    delete p;
+    return *g_r15_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r15_class_operator_new_invalidates_global() {
+    g_r15_opt.emplace(1);
+    R15CustomNew* p = new R15CustomNew();
+    (void)p;
+    return *g_r15_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r15_class_operator_new_array_invalidates_global() {
+    g_r15_opt.emplace(1);
+    R15CustomArrayNew* p = new R15CustomArrayNew[2];
+    (void)p;
+    return *g_r15_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r15_polymorphic_base_delete_invalidates_global(R15PolyBase* p) {
+    g_r15_opt.emplace(1);
+    delete p;
+    return *g_r15_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r15_delete_array_mutating_dtor_invalidates_global(R15DtorMut* p) {
+    g_r15_opt.emplace(1);
+    delete[] p;
+    return *g_r15_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (must NOT warn): plain delete on trivially destructible non-polymorphic types
+int good_r15_plain_delete_preserves_global_and_escaped(R15Plain* p, R15Plain* arr) {
+    std::optional<int> local;
+    g_r15_escaped_opt = &local;
+    local.emplace(1);
+    g_r15_opt.emplace(2);
+    delete p;
+    delete[] arr;
+    delete new int(1);
+    delete[] new int[2];
+    return *local + *g_r15_opt;
+}
+
+int good_r15_class_delete_preserves_unescaped_local(R15CustomDel* p) {
+    std::optional<int> local = 7;
+    delete p;
+    return *local;
+}
+
+int good_r15_global_qualified_delete_bypasses_class_delete(R15CustomDel* p) {
+    g_r15_opt.emplace(3);
+    ::delete p;
+    return *g_r15_opt;
+}
+
+// ============================================================================
 // 9a. SAFECPP_OUT_PARAM definite-write check via CFG
 // ============================================================================
 

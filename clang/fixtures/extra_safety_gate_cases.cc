@@ -1,5 +1,6 @@
 #pragma clang diagnostic ignored "-Wmemset-transposed-args"
 #pragma clang diagnostic ignored "-Wformat-security"
+#pragma clang diagnostic ignored "-Wsuspicious-bzero"
 
 #include "safecpp/linear_type.h"
 #include "safecpp/trap.h"
@@ -12,6 +13,7 @@
 #include <expected>
 #include <memory>
 #include <optional>
+#include <strings.h>
 #include <utility>
 
 extern "C" {
@@ -1221,6 +1223,179 @@ int good_cached_bool_reassigned_after_force_true(std::optional<int> opt) {
     return 0;
 }
 
+// Positive cases: ordinary & implicit by-ref optional/expected lambda captures (must warn)
+template <typename F>
+void invoke_opt_cb(F&& f) {
+    f();
+}
+
+int bad_opt_lambda_explicit_ref_reset() {
+    std::optional<int> opt = 1;
+    auto clear = [&opt] { opt.reset(); };
+    clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_lambda_default_ref_reset() {
+    std::optional<int> opt = 1;
+    auto clear = [&] { opt.reset(); };
+    clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_lambda_ref_holder_reset() {
+    OptBox holder;
+    holder.opt = 1;
+    auto clear = [&holder] { holder.opt.reset(); };
+    clear();
+    return *holder.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_lambda_ref_holder_late_init_reset() {
+    OptBox holder;
+    auto clear = [&holder] { holder.opt.reset(); };
+    holder.opt = 1;
+    clear();
+    return *holder.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_lambda_ref_alias_reset() {
+    std::optional<int> opt = 1;
+    auto& alias = opt;
+    auto clear = [&alias] { alias.reset(); };
+    clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_expected_lambda_ref_unexpected() {
+    std::expected<int, int> exp = 1;
+    auto fail = [&exp] { exp = std::unexpected(7); };
+    fail();
+    return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_lambda_ref_passed_to_helper() {
+    std::optional<int> opt = 1;
+    auto clear = [&opt] { opt.reset(); };
+    invoke_opt_cb(clear);
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+struct OptMemberLambda {
+    std::optional<int> opt;
+    int bad_reset() {
+        opt = 1;
+        auto clear = [this] { opt.reset(); };
+        clear();
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+};
+
+// Negative cases: const/by-value optional lambda captures (must NOT warn)
+int good_opt_lambda_const_ref_capture() {
+    const std::optional<int> opt = 1;
+    auto f = [&opt] { return *opt; };
+    (void)f();
+    return *opt;
+}
+
+int good_opt_lambda_const_default_ref_capture() {
+    const std::optional<int> opt = 1;
+    auto f = [&] { return *opt; };
+    (void)f();
+    return *opt;
+}
+
+int good_opt_lambda_by_value_capture() {
+    std::optional<int> opt = 1;
+    auto f = [opt] { return opt.has_value(); };
+    (void)f();
+    return *opt;
+}
+
+int good_opt_lambda_const_ref_alias_capture() {
+    std::optional<int> opt = 1;
+    const auto& cref = opt;
+    auto f = [&cref] { return cref.has_value(); };
+    (void)f();
+    return *opt;
+}
+
+// Nested optional/expected value wrapping vs engagement-preserving copy/converting construction.
+// Negative cases (must NOT warn)
+bool good_nested_std_optional_wraps_empty() {
+    std::optional<int> inner;
+    std::optional<std::optional<int>> outer(inner);
+    return outer->has_value();
+}
+
+bool good_nested_std_optional_copy_init_and_assign() {
+    std::optional<int> inner;
+    std::optional<std::optional<int>> outer1 = inner;
+    std::optional<std::optional<long>> outer2(inner);
+    std::optional<std::optional<int>> outer3;
+    outer3 = inner;
+    return outer1->has_value() || outer2->has_value() || outer3->has_value();
+}
+
+bool good_expected_wrapping_empty_optional_and_expected() {
+    std::optional<int> inner_opt;
+    std::expected<std::optional<int>, int> exp_opt(inner_opt);
+    std::expected<int, int> inner_exp = std::unexpected(1);
+    std::expected<std::expected<int, int>, int> exp_exp(inner_exp);
+    return exp_opt->has_value() || exp_exp->has_value();
+}
+
+bool good_stub_nested_optional_and_expected() {
+    TestOptional<int> inner;
+    TestOptional<TestOptional<int>> outer_opt(inner);
+    TestExpected<TestOptional<int>, int> outer_exp(inner);
+    return outer_opt->has_value() || outer_exp->has_value();
+}
+
+long good_converting_engaged_std_optional() {
+    std::optional<int> a = 42;
+    std::optional<long> b(a);
+    return *b;
+}
+
+// Positive cases (must warn)
+int bad_copy_empty_std_optional() {
+    std::optional<int> a;
+    std::optional<int> b(a);
+    return *b;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+long bad_converting_empty_std_optional() {
+    std::optional<int> a;
+    std::optional<long> b(a);
+    return *b;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+long bad_converting_assign_empty_std_optional() {
+    std::optional<int> a;
+    std::optional<long> b = 5L;
+    b = a;
+    return *b;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+long bad_converting_empty_std_expected() {
+    std::expected<int, int> a = std::unexpected(1);
+    std::expected<long, long> b(a);
+    return *b;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_nested_std_optional_inner_deref() {
+    std::optional<int> inner;
+    std::optional<std::optional<int>> outer(inner);
+    return **outer;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+bool bad_nested_std_optional_nullopt_outer() {
+    std::optional<std::optional<int>> outer(std::nullopt);
+    return outer->has_value();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
 // ============================================================================
 // 9a. SAFECPP_OUT_PARAM definite-write check via CFG
 // ============================================================================
@@ -1385,6 +1560,34 @@ bool out_bool_ptr_alias_returns_true_unwritten(SAFECPP_OUT_PARAM int* out) {
     return true;
 }
 
+// Zero-byte memory calls must NOT credit out-parameters as initialized.
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_memset_zero(SAFECPP_OUT_PARAM int* out) {
+    std::memset(out, 0, 0);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_memcpy_zero(SAFECPP_OUT_PARAM int* out, const int* src) {
+    std::memcpy(out, src, 0);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_memmove_zero(SAFECPP_OUT_PARAM int* out, const int* src) {
+    std::memmove(out, src, 0);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_bzero_zero(SAFECPP_OUT_PARAM int* out) {
+    bzero(out, 0);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_memset_constexpr_zero(SAFECPP_OUT_PARAM int* out) {
+    constexpr size_t kZero = 0;
+    std::memset(out, 0, kZero);
+}
+
 // Negative cases (must NOT warn)
 
 void out_void_always_written(bool cond, SAFECPP_OUT_PARAM int* out) {
@@ -1409,6 +1612,22 @@ void out_void_delegated_helper(SAFECPP_OUT_PARAM int* out) {
 
 void out_void_memset(SAFECPP_OUT_PARAM UnpaddedPair* out) {
     std::memset(out, 0, sizeof(*out));
+}
+
+void out_void_memcpy_nonzero(SAFECPP_OUT_PARAM int* out, const int* src) {
+    std::memcpy(out, src, sizeof(*out));
+}
+
+void out_void_memmove_nonzero(SAFECPP_OUT_PARAM int* out, const int* src) {
+    std::memmove(out, src, sizeof(*out));
+}
+
+void out_void_bzero_nonzero(SAFECPP_OUT_PARAM int* out) {
+    bzero(out, sizeof(*out));
+}
+
+void out_void_memset_dynamic_len(SAFECPP_OUT_PARAM int* out, size_t n) {
+    std::memset(out, 0, n);
 }
 
 void out_void_member_arrow(SAFECPP_OUT_PARAM UnpaddedPair* out) {

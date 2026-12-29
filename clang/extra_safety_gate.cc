@@ -1160,11 +1160,23 @@ class OutParamAnalyzer {
 
         if (callee && callee->getIdentifier() && is_global_or_std_free_function(callee)) {
             const llvm::StringRef name = callee->getName();
-            if (name == "memset" || name == "__builtin_memset" || name == "bzero" ||
-                name == "__builtin_bzero" || name == "memcpy" || name == "__builtin_memcpy" ||
-                name == "memmove" || name == "__builtin_memmove") {
-                if (!args.empty()) {
-                    mark_ptr_written(state, args[0]);
+            const bool is_bzero = (name == "bzero" || name == "__builtin_bzero");
+            if (is_bzero || name == "memset" || name == "__builtin_memset" ||
+                name == "memcpy" || name == "__builtin_memcpy" || name == "memmove" ||
+                name == "__builtin_memmove") {
+                const unsigned len_idx = is_bzero ? 1 : 2;
+                if (args.size() > len_idx && args[0] && args[len_idx]) {
+                    const Expr* len_arg = args[len_idx];
+                    bool zero_or_nonpositive = false;
+                    if (!len_arg->isValueDependent() && !len_arg->isTypeDependent()) {
+                        Expr::EvalResult eval_res;
+                        if (len_arg->EvaluateAsInt(eval_res, context)) {
+                            zero_or_nonpositive = eval_res.Val.getInt().isNonPositive();
+                        }
+                    }
+                    if (!zero_or_nonpositive) {
+                        mark_ptr_written(state, args[0]);
+                    }
                 }
                 return;
             }
@@ -1768,6 +1780,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
     llvm::DenseSet<const FunctionDecl*> analyzed_functions;
     llvm::DenseSet<const Decl*> visited_lambda_specs;
     llvm::DenseMap<const CXXRecordDecl*, bool> optional_cache;
+    const FunctionDecl* current_opt_fn = nullptr;
 
     void report(SourceLocation loc, SourceRange range, DiagKind kind, llvm::StringRef message) {
         if (loc.isInvalid()) return;
@@ -2255,6 +2268,48 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return true;
     }
 
+    static bool is_engagement_preserving_optional_op(QualType target_ty,
+                                                     QualType arg_ty,
+                                                     const CXXMethodDecl* md) {
+        if (!md) {
+            return target_ty.getNonReferenceType().getCanonicalType().getUnqualifiedType() ==
+                   arg_ty.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructorDecl>(md)) {
+            if (ctor->isCopyOrMoveConstructor()) return true;
+        } else if (md->isCopyAssignmentOperator() || md->isMoveAssignmentOperator()) {
+            return true;
+        }
+
+        const auto* target_spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
+            target_ty.getNonReferenceType()->getAsCXXRecordDecl());
+        const auto* arg_spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
+            arg_ty.getNonReferenceType()->getAsCXXRecordDecl());
+        if (!target_spec || !arg_spec) return false;
+
+        const Decl* target_tmpl = target_spec->getSpecializedTemplate()->getCanonicalDecl();
+        const Decl* arg_tmpl = arg_spec->getSpecializedTemplate()->getCanonicalDecl();
+        if (target_tmpl != arg_tmpl) return false;
+
+        // A converting optional/expected constructor or assignment operator must be a
+        // member function template whose uninstantiated first parameter is itself a
+        // specialization of the same optional/expected class template (e.g.,
+        // `optional(const optional<U>&)`), rather than a value-forwarding template
+        // parameter (`optional(U&&)`) or a non-template value constructor (`optional(T)`).
+        const FunctionTemplateDecl* ftd = md->getPrimaryTemplate();
+        if (!ftd) return false;
+        const FunctionDecl* pat = ftd->getTemplatedDecl();
+        if (!pat || pat->getNumParams() < 1) return false;
+        const QualType pat_p0 =
+            pat->getParamDecl(0)->getType().getNonReferenceType().getUnqualifiedType();
+        if (const auto* tst = pat_p0->getAs<TemplateSpecializationType>()) {
+            if (const TemplateDecl* td = tst->getTemplateName().getAsTemplateDecl()) {
+                return td->getCanonicalDecl() == target_tmpl;
+            }
+        }
+        return false;
+    }
+
     EngageState eval_optional_construct(const CXXConstructExpr* ctor, const OptCfgState& st) {
         unsigned explicit_args = 0;
         const Expr* first_arg = nullptr;
@@ -2269,7 +2324,11 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             return EngageState::Empty;
         }
         if (explicit_args == 1 && first_arg && is_optional_like_type(first_arg->getType())) {
-            return eval_engagement(first_arg, st);
+            if (is_engagement_preserving_optional_op(ctor->getType(), first_arg->getType(),
+                                                     ctor->getConstructor())) {
+                return eval_engagement(first_arg, st);
+            }
+            return EngageState::Engaged;
         }
         return EngageState::Engaged;
     }
@@ -2348,7 +2407,11 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     const Expr* init0 = ile->getInit(0);
                     if (is_nullopt_or_unexpected_type(init0->getType())) return EngageState::Empty;
                     if (is_optional_like_type(init0->getType())) {
-                        return eval_engagement(init0, st);
+                        if (is_engagement_preserving_optional_op(ile->getType(), init0->getType(),
+                                                                 nullptr)) {
+                            return eval_engagement(init0, st);
+                        }
+                        return EngageState::Engaged;
                     }
                     return EngageState::Engaged;
                 }
@@ -2494,6 +2557,50 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         }
     }
 
+    void record_escaped_opt_fields_of_record(const OptPlaceKey& base_pk,
+                                             const RecordDecl* rd,
+                                             OptCfgState& st,
+                                             unsigned depth = 0) {
+        if (!rd || depth > 4) return;
+        rd = rd->getDefinition();
+        if (!rd || !rd->isCompleteDefinition() || rd->isInvalidDecl()) return;
+
+        for (const auto& entry : st.places) {
+            if (entry.first.base == base_pk.base &&
+                (base_pk.field1 == nullptr || entry.first.field1 == base_pk.field1) &&
+                (base_pk.field2 == nullptr || entry.first.field2 == base_pk.field2)) {
+                st.escaped_places.insert(entry.first);
+            }
+        }
+
+        if (base_pk.field2 != nullptr) return;
+
+        if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+            for (const CXXBaseSpecifier& base : cxx->bases()) {
+                if (const CXXRecordDecl* base_rd = base.getType()->getAsCXXRecordDecl()) {
+                    record_escaped_opt_fields_of_record(base_pk, base_rd, st, depth + 1);
+                }
+            }
+        }
+
+        for (const FieldDecl* fd : rd->fields()) {
+            const QualType fty = fd->getType().getNonReferenceType();
+            if (fty.isConstQualified()) continue;
+            const FieldDecl* can_fd = canonical_field_decl(fd);
+            const OptPlaceKey field_pk =
+                (base_pk.field1 == nullptr)
+                    ? OptPlaceKey{base_pk.base, can_fd, nullptr}
+                    : OptPlaceKey{base_pk.base, base_pk.field1, can_fd};
+            if (is_optional_like_type(fty)) {
+                st.escaped_places.insert(field_pk);
+            } else if (field_pk.field2 == nullptr) {
+                if (const RecordDecl* sub_rd = fty->getAsRecordDecl()) {
+                    record_escaped_opt_fields_of_record(field_pk, sub_rd, st, depth + 1);
+                }
+            }
+        }
+    }
+
     void handle_mutable_ptr_init_or_assign(const Expr* rhs, OptCfgState& st) {
         const Expr* target = unwrap_addr_of_expr(rhs);
         if (!target) return;
@@ -2537,6 +2644,13 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             const Expr* arg = strip_transparent(args[i]);
             if (!arg) continue;
             const QualType param_ty = get_param_type(i - arg_offset);
+
+            if (const CXXRecordDecl* arg_rd =
+                    arg->getType().getNonReferenceType()->getAsCXXRecordDecl();
+                arg_rd && arg_rd->isLambda()) {
+                st.invalidate_escaped_bools();
+                st.invalidate_escaped_places();
+            }
 
             if (!param_ty.isNull() && param_ty->isLValueReferenceType() &&
                 !param_ty.getNonReferenceType().isConstQualified()) {
@@ -2684,7 +2798,13 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                         if (is_nullopt_or_unexpected_type(rhs->getType())) {
                             rhs_state = EngageState::Empty;
                         } else if (is_optional_like_type(rhs->getType())) {
-                            rhs_state = eval_engagement(rhs, st);
+                            if (is_engagement_preserving_optional_op(
+                                    lhs->getType(), rhs->getType(),
+                                    dyn_cast_or_null<CXXMethodDecl>(ocall->getDirectCallee()))) {
+                                rhs_state = eval_engagement(rhs, st);
+                            } else {
+                                rhs_state = EngageState::Engaged;
+                            }
                         } else {
                             rhs_state = EngageState::Engaged;
                         }
@@ -2740,22 +2860,21 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 if (st.terminated) return;
             }
             for (const LambdaCapture& cap : lam->captures()) {
+                if (cap.capturesThis()) {
+                    if (cap.getCaptureKind() == LCK_This) {
+                        if (const auto* cur_md = dyn_cast_or_null<CXXMethodDecl>(current_opt_fn);
+                            cur_md && !cur_md->isConst()) {
+                            if (const CXXRecordDecl* parent = cur_md->getParent()) {
+                                record_escaped_opt_fields_of_record(
+                                    OptPlaceKey{nullptr, nullptr, nullptr}, parent, st);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if (!cap.capturesVariable()) continue;
                 const ValueDecl* cv = cap.getCapturedVar();
                 if (!cv) continue;
-                if (cap.getCaptureKind() == LCK_ByRef) {
-                    const QualType cv_ty = cv->getType().getNonReferenceType();
-                    if (cv_ty->isBooleanType() && !cv_ty.isConstQualified()) {
-                        const ValueDecl* can_cv = canonical_value_decl(cv);
-                        const OptPlaceKey resolved =
-                            st.resolve_place(OptPlaceKey{can_cv, nullptr, nullptr});
-                        const ValueDecl* target_vd =
-                            (resolved.field1 == nullptr && resolved.base) ? resolved.base : can_cv;
-                        st.bool_facts.erase(can_cv);
-                        st.bool_facts.erase(target_vd);
-                        st.escaped_bools.insert(target_vd);
-                    }
-                }
                 if (const auto* cap_vd = dyn_cast<VarDecl>(cv);
                     cap_vd && cap_vd->isInitCapture()) {
                     const Expr* ci = cap_vd->getInit();
@@ -2772,10 +2891,40 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                             } else {
                                 record_escaped_opt_places(ci, st);
                             }
+                        } else if (const RecordDecl* rd = nr_ty->getAsRecordDecl()) {
+                            if (auto pk = extract_opt_place(ci, true, st)) {
+                                record_escaped_opt_fields_of_record(*pk, rd, st);
+                            }
                         }
                     } else if (cap_ty->isPointerType() &&
                                !cap_ty->getPointeeType().isConstQualified()) {
                         handle_mutable_ptr_init_or_assign(ci, st);
+                    }
+                    continue;
+                }
+                if (cap.getCaptureKind() == LCK_ByRef) {
+                    const QualType cv_ty = cv->getType().getNonReferenceType();
+                    if (cv_ty.isConstQualified()) continue;
+                    const ValueDecl* can_cv = canonical_value_decl(cv);
+                    const OptPlaceKey resolved =
+                        st.resolve_place(OptPlaceKey{can_cv, nullptr, nullptr});
+                    if (cv_ty->isBooleanType()) {
+                        const ValueDecl* target_vd =
+                            (resolved.field1 == nullptr && resolved.base) ? resolved.base : can_cv;
+                        st.bool_facts.erase(can_cv);
+                        st.bool_facts.erase(target_vd);
+                        st.escaped_bools.insert(target_vd);
+                    } else if (is_optional_like_type(cv_ty)) {
+                        st.escaped_places.insert(resolved);
+                    } else if (const RecordDecl* rd = cv_ty->getAsRecordDecl()) {
+                        record_escaped_opt_fields_of_record(resolved, rd, st);
+                    } else if (cv_ty->isPointerType()) {
+                        const QualType pty = cv_ty->getPointeeType();
+                        if (is_optional_like_type(pty)) {
+                            st.escaped_places.insert(resolved);
+                        } else if (const RecordDecl* rd = pty->getAsRecordDecl()) {
+                            record_escaped_opt_fields_of_record(resolved, rd, st);
+                        }
                     }
                 }
             }
@@ -3141,6 +3290,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         const unsigned entry_bid = cfg->getEntry().getBlockID();
         in_states[entry_bid].initialized = true;
 
+        const FunctionDecl* prev_opt_fn = current_opt_fn;
+        current_opt_fn = fn;
+
         for (unsigned i = 0; i < fn->getNumParams(); ++i) {
             const ParmVarDecl* param = fn->getParamDecl(i);
             if (!param) continue;
@@ -3148,6 +3300,22 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             if (is_optional_like_type(pty)) {
                 in_states[entry_bid].places[OptPlaceKey{canonical_value_decl(param), nullptr,
                                                         nullptr}] = EngageState::MaybeEmpty;
+            }
+        }
+
+        if (const auto* md = dyn_cast<CXXMethodDecl>(fn);
+            md && md->getParent() && md->getParent()->isLambda()) {
+            const OptCfgState empty_state;
+            for (const LambdaCapture& cap : md->getParent()->captures()) {
+                if (!cap.capturesVariable()) continue;
+                const auto* cv = dyn_cast_or_null<VarDecl>(cap.getCapturedVar());
+                if (!cv || cv->isInitCapture() || !cv->hasInit()) continue;
+                const QualType vty = cv->getType();
+                if (vty->isReferenceType() || !vty.isConstQualified()) continue;
+                if (!is_optional_like_type(vty)) continue;
+                const EngageState init_es = eval_engagement(cv->getInit(), empty_state);
+                in_states[entry_bid].places[OptPlaceKey{canonical_value_decl(cv), nullptr,
+                                                        nullptr}] = init_es;
             }
         }
 
@@ -3207,6 +3375,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             cur.terminated = false;
             process_opt_block_elements(b, cur, true, cfg_stmts, unevaluated_stmts);
         }
+
+        current_opt_fn = prev_opt_fn;
     }
 
     void analyze_function_cfg(const FunctionDecl* fn) {

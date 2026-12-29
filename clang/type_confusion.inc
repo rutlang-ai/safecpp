@@ -5927,6 +5927,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     if (!expr) return false;
                     if (isa<ConditionalOperator>(expr) ||
                         isa<BinaryConditionalOperator>(expr)) return true;
+                    if (const auto* comma = dyn_cast<BinaryOperator>(expr);
+                        comma && comma->getOpcode() == BO_Comma)
+                        return contains(contains, comma->getRHS());
                     if (const auto* member = dyn_cast<MemberExpr>(expr))
                         return contains(contains, member->getBase());
                     return false;
@@ -5941,6 +5944,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                             llvm::SmallVector<AccessStep, 8>& suffix) -> void {
                         expr = strip_trivial(expr);
                         if (!expr) return;
+                        if (const auto* comma = dyn_cast<BinaryOperator>(expr);
+                            comma && comma->getOpcode() == BO_Comma) {
+                            collect(collect, comma->getRHS(), suffix);
+                            return;
+                        }
                         if (const auto* nested = dyn_cast<ConditionalOperator>(expr)) {
                             collect(collect, nested->getTrueExpr(), suffix);
                             collect(collect, nested->getFalseExpr(), suffix);

@@ -7511,6 +7511,12 @@ int member_wrapped_conditional_destroy_may_end_lifetime(bool cond) {
     (cond ? left : right).a.~A();
     return left.a.x;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
+int comma_wrapped_conditional_destroy_may_end_lifetime(bool cond) {
+    MemberWrappedDestroyU left{.a = {1}};
+    MemberWrappedDestroyU right{.a = {2}};
+    ((void)0, (cond ? left : right)).a.~A();
+    return left.a.x;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
 int member_wrapped_conditional_destroy_read_control(bool cond) {
     MemberWrappedDestroyU left{.a = {1}};
     MemberWrappedDestroyU right{.a = {2}};

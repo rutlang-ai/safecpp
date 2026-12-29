@@ -4150,3 +4150,507 @@ bool bad_return_bool_ref_to_local_file() {
     const bool& ok = f;
     return ok;  // expected-warning {{resource handle leaked without release}}
 }
+
+// --- 9j. Conditional alias joins (round 11) ---
+
+void ok_conditional_alias_reset_then_close_orig(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int copy = fd;
+    if (cond) {
+        copy = -1;
+    }
+    close(fd);
+}
+
+void ok_conditional_alias_assign_then_close_orig(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int copy = -1;
+    if (cond) {
+        copy = fd;
+    }
+    close(fd);
+}
+
+int ok_conditional_alias_reset_then_return_orig(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    int copy = fd;
+    if (cond) {
+        copy = -1;
+    }
+    return fd;
+}
+
+void ok_conditional_alias_if_copy_else_orig(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int copy = fd;
+    if (cond) {
+        copy = -1;
+    }
+    if (copy >= 0) {
+        close(copy);
+    } else {
+        close(fd);
+    }
+}
+
+void ok_conditional_alias_overwrite_and_inner_scope(bool c1, bool c2) {
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int copy = fd;
+        if (c1) copy = -1;
+        if (c2) copy = -1;
+        close(fd);
+    }
+    {
+        int fd = open("b", 0);
+        if (fd < 0) return;
+        {
+            int copy = fd;
+            if (c1) copy = -1;
+        }
+        close(fd);
+    }
+    {
+        int fd = open("c", 0);
+        if (fd < 0) return;
+        int b = fd;
+        if (c1) b = -1;
+        int c = b;
+        if (c2) c = -1;
+        close(fd);
+    }
+    {
+        int fd = open("d", 0);
+        if (fd < 0) return;
+        int b = fd;
+        if (c1) b = -1;
+        int c = b;
+        if (c2) {
+            (void)c;
+        }
+        close(fd);
+    }
+    {
+        int fd = open("e", 0);
+        if (fd < 0) return;
+        int b = fd;
+        if (c1) {
+            close(b);
+            b = -1;
+        } else {
+            close(fd);
+        }
+    }
+    {
+        FILE* f = fopen("f", "r");
+        if (!f) return;
+        FILE* copy = f;
+        if (c1) copy = nullptr;
+        fclose(f);
+    }
+    {
+        int fd = open("g", 0);
+        if (fd < 0) return;
+        FdHolder h{fd};
+        if (c1) h.fd = -1;
+        close(fd);
+    }
+}
+
+void ok_conditional_alias_two_fds_and_ternary(bool cond) {
+    {
+        int fd1 = open("a", 0);
+        int fd2 = open("b", 0);
+        if (fd1 < 0) {
+            if (fd2 >= 0) close(fd2);
+            return;
+        }
+        if (fd2 < 0) {
+            close(fd1);
+            return;
+        }
+        int copy = -1;
+        if (cond) {
+            copy = fd1;
+        } else {
+            copy = fd2;
+        }
+        close(fd1);
+        close(fd2);
+    }
+    {
+        int fd = open("c", 0);
+        if (fd < 0) return;
+        int copy = cond ? fd : -1;
+        (void)copy;
+        close(fd);
+    }
+    {
+        int fd1 = open("d", 0);
+        int fd2 = open("e", 0);
+        if (fd1 < 0) {
+            if (fd2 >= 0) close(fd2);
+            return;
+        }
+        if (fd2 < 0) {
+            close(fd1);
+            return;
+        }
+        int copy = cond ? fd1 : fd2;
+        (void)copy;
+        close(fd1);
+        close(fd2);
+    }
+}
+
+void bad_conditional_alias_diagnostics(bool cond) {
+    {
+        // Independent acquisition on branch 1 must still leak after close(fd).
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int copy = fd;
+        if (cond) {
+            copy = open("b", 0);
+        }
+        close(fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Unconditional close(copy) does not release fd on the cond==true path.
+        int fd = open("c", 0);
+        if (fd < 0) return;
+        int copy = fd;
+        if (cond) {
+            copy = -1;
+        }
+        close(copy);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Guarded close(copy) without else close(fd) leaks fd on the cond==true path.
+        int fd = open("d", 0);
+        if (fd < 0) return;
+        int copy = fd;
+        if (cond) {
+            copy = -1;
+        }
+        if (copy >= 0) {
+            close(copy);
+        }
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Closing fd then closing surviving copy is a double close.
+        int fd = open("e", 0);
+        if (fd < 0) return;
+        int copy = fd;
+        if (cond) {
+            copy = -1;
+        }
+        close(fd);
+        if (copy >= 0) {
+            close(copy);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+    {
+        // Using surviving copy after close(fd) is a use-after-close.
+        int fd = open("f", 0);
+        if (fd < 0) return;
+        int copy = fd;
+        if (cond) {
+            copy = -1;
+        }
+        close(fd);
+        if (copy >= 0) {
+            char buf[4];
+            (void)read(copy, buf, sizeof(buf));  // expected-warning {{use of resource handle after close/release}}
+        }
+    }
+    {
+        // Closing copy when valid then unconditionally closing fd is a double close on cond==false.
+        int fd = open("g", 0);
+        if (fd < 0) return;
+        int copy = fd;
+        if (cond) {
+            copy = -1;
+        }
+        if (copy >= 0) {
+            close(copy);
+        }
+        close(fd);  // expected-warning {{double release/close of resource handle}}
+    }
+    {
+        // Overwriting fd when copy may be -1 leaks fd on cond==true.
+        int fd = open("h", 0);
+        if (fd < 0) return;
+        int copy = fd;
+        if (cond) {
+            copy = -1;
+        }
+        fd = -1;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        if (copy >= 0) {
+            close(copy);
+        }
+    }
+    {
+        // Ternary with independent acquisition still leaks.
+        int fd = open("i", 0);
+        if (fd < 0) return;
+        int copy = cond ? fd : open("j", 0);
+        (void)copy;
+        close(fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Neither fd nor copy closed leaks once.
+        int fd = open("k", 0);
+        if (fd < 0) return;
+        int copy = fd;
+        if (cond) {
+            copy = -1;
+        }
+        (void)copy;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Two-fd join closing only fd1 still leaks fd2.
+        int fd1 = open("l", 0);
+        int fd2 = open("m", 0);
+        if (fd1 < 0) {
+            if (fd2 >= 0) close(fd2);
+            return;
+        }
+        if (fd2 < 0) {
+            close(fd1);
+            return;
+        }
+        int copy = -1;
+        if (cond) {
+            copy = fd1;
+        } else {
+            copy = fd2;
+        }
+        (void)copy;
+        close(fd1);
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+// --- 9k. Default member initializers & implicit/defaulted constructors (round 11) ---
+
+struct DmiHolder {
+    int fd = open("a", 0);
+};
+
+struct DmiHolderWithExtra {
+    int fd = open("a", 0);
+    int x;
+};
+
+struct DmiOuterBrace {
+    DmiHolder inner{};
+};
+
+struct DmiOuterImplicit {
+    DmiHolder inner;
+};
+
+struct DmiPair {
+    DmiHolder a;
+    DmiHolder b;
+};
+
+struct DmiDerived : DmiHolder {
+    int x = 1;
+};
+
+struct DmiUserCtor {
+    int fd = open("a", 0);
+    int x = 0;
+    DmiUserCtor() = default;
+    explicit DmiUserCtor(int v) : x(v) {}
+    DmiUserCtor(int f, int v) : fd(f), x(v) {}
+};
+
+struct DmiCustomBox {
+    CustomBoxHandle box = acquire_custom_box();
+};
+
+struct RaiiDmiHolder {
+    int fd = open("a", 0);
+    ~RaiiDmiHolder() {
+        if (fd >= 0) close(fd);
+    }
+};
+
+DmiHolder ok_dmi_make_brace() {
+    DmiHolder h{};
+    return h;
+}
+
+DmiHolder ok_dmi_make_default() {
+    DmiHolder h;
+    return h;
+}
+
+DmiHolder ok_dmi_return_temp() {
+    return DmiHolder{};
+}
+
+void ok_dmi_closed_and_overridden() {
+    {
+        DmiHolder h{};
+        if (h.fd >= 0) close(h.fd);
+    }
+    {
+        DmiHolder h;
+        if (h.fd >= 0) close(h.fd);
+    }
+    {
+        DmiHolder h{-1};
+        (void)h;
+    }
+    {
+        DmiHolderWithExtra h{.x = 1};
+        if (h.fd >= 0) close(h.fd);
+    }
+    {
+        DmiHolderWithExtra h{-1, 1};
+        (void)h;
+    }
+    {
+        DmiOuterBrace o;
+        if (o.inner.fd >= 0) close(o.inner.fd);
+    }
+    {
+        DmiOuterImplicit o;
+        if (o.inner.fd >= 0) close(o.inner.fd);
+    }
+    {
+        DmiOuterImplicit o{};
+        if (o.inner.fd >= 0) close(o.inner.fd);
+    }
+    {
+        DmiPair p;
+        if (p.a.fd >= 0) close(p.a.fd);
+        if (p.b.fd >= 0) close(p.b.fd);
+    }
+    {
+        DmiDerived d;
+        if (d.fd >= 0) close(d.fd);
+    }
+    {
+        DmiUserCtor a;
+        if (a.fd >= 0) close(a.fd);
+        DmiUserCtor b(1);
+        if (b.fd >= 0) close(b.fd);
+        DmiUserCtor c(-1, 1);
+        (void)c;
+    }
+    {
+        // Copying an overridden (unowned) holder must not re-run the default member initializer.
+        DmiHolder a{-1};
+        DmiHolder b = a;
+        (void)b;
+    }
+    {
+        // Copying an open DMI holder transfers ownership via alias.
+        DmiHolder a{};
+        DmiHolder b = a;
+        if (b.fd >= 0) close(b.fd);
+    }
+    {
+        // Reassigning after close with a fresh DMI temporary and closing again.
+        DmiHolder h{};
+        if (h.fd >= 0) close(h.fd);
+        h = DmiHolder{};
+        if (h.fd >= 0) close(h.fd);
+    }
+    {
+        int fd1 = DmiHolder{}.fd;
+        if (fd1 >= 0) close(fd1);
+        int fd2 = DmiHolder().fd;
+        if (fd2 >= 0) close(fd2);
+    }
+    {
+        DmiCustomBox b;
+        release_custom_box(b.box);
+    }
+    {
+        RaiiDmiHolder r1;
+        RaiiDmiHolder r2{};
+        (void)RaiiDmiHolder{};
+        (void)r1;
+        (void)r2;
+    }
+}
+
+void bad_dmi_leaks() {
+    {
+        DmiHolder h{};
+        (void)h;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        DmiHolder h;
+        (void)h;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        DmiHolderWithExtra h{.x = 1};
+        (void)h;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        DmiOuterBrace o;
+        (void)o;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        DmiOuterImplicit o;
+        (void)o;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        DmiOuterImplicit o{};
+        (void)o;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Sibling fields of the same struct type must both be tracked independently.
+        DmiPair p;
+        if (p.a.fd >= 0) close(p.a.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        DmiDerived d;
+        (void)d;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        DmiDerived d{};
+        (void)d;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        DmiUserCtor a;
+        (void)a;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        DmiUserCtor b(1);
+        (void)b;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        DmiCustomBox b;
+        (void)b;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        DmiHolder h{-1};
+        h = DmiHolder{};
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        DmiHolder h{};
+        h = DmiHolder{};  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        if (h.fd >= 0) close(h.fd);
+    }
+    {
+        (void)DmiHolder{};  // expected-warning {{resource handle leaked without release}}
+        (void)DmiHolder();  // expected-warning {{resource handle leaked without release}}
+        int x = DmiHolderWithExtra{.x = 1}.x;  // expected-warning {{resource handle leaked without release}}
+        (void)x;
+    }
+    {
+        int fd = DmiHolder{}.fd;
+        (void)fd;
+    }  // expected-warning {{resource handle leaked without release}}
+}

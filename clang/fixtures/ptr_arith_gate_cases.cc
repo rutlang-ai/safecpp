@@ -622,6 +622,79 @@ void unevaluated_operands_cases(int* p, PolyBase* poly, int i, int n) {
     (void)vla_type_sz;
 }
 
+using DecltypeLambdaAccess = decltype([](int* p) {
+    // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+    return p[0];
+});
+
+using DecltypeGenericLambdaAccess = decltype([](auto p) {
+    // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+    return p[0];
+});
+
+using DecltypeGenericLambdaSafe = decltype([](auto s) { return s[0]; });
+
+void unevaluated_lambda_cases(int* p, std::span<int> sp) {
+    int r1 = DecltypeLambdaAccess{}(p);
+    int r2 = DecltypeGenericLambdaAccess{}(p);
+    int r3 = DecltypeGenericLambdaSafe{}(sp);
+
+    // Local decltype lambda body must still be checked.
+    using LocalAccess = decltype([](int* q) {
+        // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+        return q[0];
+    });
+    int r4 = LocalAccess{}(p);
+
+    // Local generic lambda inside decltype instantiated later.
+    using LocalGenAccess = decltype([](auto q) {
+        // expected-warning@+1 {{raw pointer arithmetic risks out-of-bounds memory access; use bounded span or range_int}}
+        return q + 1;
+    });
+    int* r5 = LocalGenAccess{}(p);
+
+    // sizeof([](int* q) { return q + 1; }) must check the lambda body.
+    std::size_t sz_lam = sizeof([](int* q) {
+        // expected-warning@+1 {{raw pointer arithmetic risks out-of-bounds memory access; use bounded span or range_int}}
+        return q + 1;
+    });
+
+    // noexcept([](int* q) { return ++q; }) must check the lambda body.
+    bool noex_lam = noexcept([](int* q) {
+        // expected-warning@+1 {{raw pointer increment or decrement risks out-of-bounds memory access}}
+        return ++q;
+    });
+
+    // Nested unevaluated operand inside a lambda inside decltype stays suppressed.
+    using NestedUnevalLam = decltype([](int* q) { return sizeof(q[0]); });
+    std::size_t r6 = NestedUnevalLam{}(p);
+
+    // Init-capture stays in the outer unevaluated context (suppressed), while the
+    // lambda body is checked; trailing return decltype stays suppressed.
+    using CapAndTrailingLam = decltype([x = p[0]](int* q) -> decltype(q[0]) {
+        (void)x;
+        // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+        return q[1];
+    });
+    std::size_t cap_sz = sizeof(CapAndTrailingLam);
+
+    // Evaluated init-capture is still diagnosed.
+    // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+    auto eval_cap_lam = [x = p[0]]() { return x; };
+    int r7 = eval_cap_lam();
+
+    (void)r1;
+    (void)r2;
+    (void)r3;
+    (void)r4;
+    (void)r5;
+    (void)sz_lam;
+    (void)noex_lam;
+    (void)r6;
+    (void)cap_sz;
+    (void)r7;
+}
+
 #pragma clang diagnostic pop
 
 // ============================================================================

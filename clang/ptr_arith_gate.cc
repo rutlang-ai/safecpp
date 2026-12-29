@@ -59,9 +59,27 @@ class PtrArithGateVisitor : public RecursiveASTVisitor<PtrArithGateVisitor> {
     std::string checkout;
     llvm::DenseSet<std::pair<unsigned, unsigned>> reported;
     const ArraySubscriptExpr* addr_of_subscript = nullptr;
+    unsigned unevaluated_depth = 0;
+
+    struct UnevaluatedScope {
+        unsigned& depth;
+        explicit UnevaluatedScope(unsigned& depth) : depth(depth) { ++depth; }
+        ~UnevaluatedScope() { --depth; }
+        UnevaluatedScope(const UnevaluatedScope&) = delete;
+        UnevaluatedScope& operator=(const UnevaluatedScope&) = delete;
+    };
+
+    struct EvaluatedScope {
+        unsigned& depth;
+        unsigned prev;
+        explicit EvaluatedScope(unsigned& depth) : depth(depth), prev(depth) { depth = 0; }
+        ~EvaluatedScope() { depth = prev; }
+        EvaluatedScope(const EvaluatedScope&) = delete;
+        EvaluatedScope& operator=(const EvaluatedScope&) = delete;
+    };
 
     void report(SourceLocation loc, SourceRange range, DiagKind kind, llvm::StringRef message) {
-        if (loc.isInvalid()) return;
+        if (unevaluated_depth > 0 || loc.isInvalid()) return;
         const auto& sm = context.getSourceManager();
         const SourceLocation exp_loc = sm.getExpansionLoc(loc);
         if (!safecpp_plugin::is_in_scope(context, checkout, exp_loc)) return;
@@ -80,17 +98,64 @@ public:
 
     bool shouldVisitTemplateInstantiations() const { return true; }
 
-    // Skip unevaluated operands (sizeof/alignof, decltype, typeof, noexcept, requires,
-    // concepts, unevaluated typeid/builtins, expression traits, and unselected _Generic
-    // branches). Preserve sizeof checks when the operand is a VLA (which is evaluated).
-    bool TraverseConceptDecl(ConceptDecl*) { return true; }
-    bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
-    bool TraverseRequiresExpr(RequiresExpr*) { return true; }
-    bool TraverseExpressionTraitExpr(ExpressionTraitExpr*) { return true; }
-    bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
-    bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
-    bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc, bool = true) { return true; }
-    bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
+    // Track unevaluated operand depth (sizeof/alignof, decltype, typeof, noexcept,
+    // requires, concepts, unevaluated typeid/builtins, expression traits, and unselected
+    // _Generic branches) instead of pruning the entire subtree. That suppresses diagnostics
+    // on unevaluated pointer expressions while allowing C++20+ lambdas defined inside
+    // unevaluated operands (e.g. `using Access = decltype([](int* p) { return p[0]; });`)
+    // to still check their potentially-evaluated call operator bodies. Preserve sizeof
+    // checks when the operand is a VLA (which is evaluated).
+    bool TraverseConceptDecl(ConceptDecl* decl) {
+        if (!decl) return true;
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<PtrArithGateVisitor>::TraverseConceptDecl(decl);
+    }
+
+    bool TraverseCXXNoexceptExpr(CXXNoexceptExpr* expr) {
+        if (!expr) return true;
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<PtrArithGateVisitor>::TraverseCXXNoexceptExpr(expr);
+    }
+
+    bool TraverseRequiresExpr(RequiresExpr* expr) {
+        if (!expr) return true;
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<PtrArithGateVisitor>::TraverseRequiresExpr(expr);
+    }
+
+    bool TraverseExpressionTraitExpr(ExpressionTraitExpr* expr) {
+        if (!expr) return true;
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<PtrArithGateVisitor>::TraverseExpressionTraitExpr(expr);
+    }
+
+    bool TraverseDecltypeTypeLoc(DecltypeTypeLoc tl, bool traverse_qualifier = true) {
+        if (tl.isNull()) return true;
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<PtrArithGateVisitor>::TraverseDecltypeTypeLoc(
+            tl, traverse_qualifier);
+    }
+
+    bool TraverseDecltypeType(DecltypeType* type, bool traverse_qualifier = true) {
+        if (!type) return true;
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<PtrArithGateVisitor>::TraverseDecltypeType(
+            type, traverse_qualifier);
+    }
+
+    bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc tl, bool traverse_qualifier = true) {
+        if (tl.isNull()) return true;
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<PtrArithGateVisitor>::TraverseTypeOfExprTypeLoc(
+            tl, traverse_qualifier);
+    }
+
+    bool TraverseTypeOfExprType(TypeOfExprType* type, bool traverse_qualifier = true) {
+        if (!type) return true;
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<PtrArithGateVisitor>::TraverseTypeOfExprType(
+            type, traverse_qualifier);
+    }
 
     bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr* expr) {
         if (!expr) return true;
@@ -106,23 +171,51 @@ public:
                     expr);
             }
         }
-        return true;
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<PtrArithGateVisitor>::TraverseUnaryExprOrTypeTraitExpr(expr);
     }
 
     bool TraverseCXXTypeidExpr(CXXTypeidExpr* expr) {
-        if (!expr || expr->isTypeOperand() || !expr->isPotentiallyEvaluated()) return true;
-        return TraverseStmt(expr->getExprOperand());
+        if (!expr) return true;
+        if (!expr->isTypeOperand() && expr->isPotentiallyEvaluated()) {
+            return RecursiveASTVisitor<PtrArithGateVisitor>::TraverseCXXTypeidExpr(expr);
+        }
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<PtrArithGateVisitor>::TraverseCXXTypeidExpr(expr);
     }
 
     bool TraverseCallExpr(CallExpr* call) {
         if (!call) return true;
-        if (call->isUnevaluatedBuiltinCall(context)) return true;
+        if (call->isUnevaluatedBuiltinCall(context)) {
+            UnevaluatedScope scope(unevaluated_depth);
+            return RecursiveASTVisitor<PtrArithGateVisitor>::TraverseCallExpr(call);
+        }
         return RecursiveASTVisitor<PtrArithGateVisitor>::TraverseCallExpr(call);
     }
 
     bool TraverseGenericSelectionExpr(GenericSelectionExpr* expr) {
-        if (!expr || expr->isResultDependent()) return true;
-        return TraverseStmt(expr->getResultExpr());
+        if (!expr) return true;
+        {
+            UnevaluatedScope scope(unevaluated_depth);
+            if (expr->isExprPredicate()) {
+                if (!TraverseStmt(expr->getControllingExpr())) return false;
+            } else if (TypeSourceInfo* tsi = expr->getControllingType()) {
+                if (!TraverseTypeLoc(tsi->getTypeLoc())) return false;
+            }
+        }
+        for (const GenericSelectionExpr::Association assoc : expr->associations()) {
+            if (TypeSourceInfo* tsi = assoc.getTypeSourceInfo()) {
+                UnevaluatedScope scope(unevaluated_depth);
+                if (!TraverseTypeLoc(tsi->getTypeLoc())) return false;
+            }
+            if (!expr->isResultDependent() && assoc.isSelected()) {
+                if (!TraverseStmt(assoc.getAssociationExpr())) return false;
+            } else {
+                UnevaluatedScope scope(unevaluated_depth);
+                if (!TraverseStmt(assoc.getAssociationExpr())) return false;
+            }
+        }
+        return true;
     }
 
     // Track direct `&a[i]` (skipping parentheses) so one-past-the-end `&a[N]` is allowed
@@ -143,14 +236,73 @@ public:
         return RecursiveASTVisitor<PtrArithGateVisitor>::TraverseUnaryOperator(uo);
     }
 
-    // Generic lambdas store instantiated call operators on the implicit closure class,
-    // which RecursiveASTVisitor skips unless shouldVisitImplicitCode() is enabled.
-    bool VisitLambdaExpr(const LambdaExpr* lambda) {
+    // Keep lambda captures/init-captures in the enclosing (possibly unevaluated) context,
+    // while resetting unevaluated_depth for the lambda's call operator body (and generic
+    // lambda specializations, which live on the implicit closure class).
+    bool TraverseLambdaExpr(LambdaExpr* lambda) {
         if (!lambda) return true;
-        if (FunctionTemplateDecl* ftd = lambda->getDependentCallOperator()) {
-            for (FunctionDecl* spec : ftd->specializations()) {
-                if (spec && spec->hasBody()) {
-                    if (!TraverseStmt(spec->getBody())) return false;
+
+        for (unsigned i = 0, n = lambda->capture_size(); i != n; ++i) {
+            const LambdaCapture* capture = lambda->capture_begin() + i;
+            if (capture->isExplicit()) {
+                if (!TraverseLambdaCapture(lambda, capture, lambda->capture_init_begin()[i])) {
+                    return false;
+                }
+            }
+        }
+
+        if (TemplateParameterList* tpl = lambda->getTemplateParameterList()) {
+            for (NamedDecl* d : *tpl) {
+                if (!TraverseDecl(d)) return false;
+            }
+            if (Expr* req = tpl->getRequiresClause()) {
+                UnevaluatedScope scope(unevaluated_depth);
+                if (!TraverseStmt(req)) return false;
+            }
+        }
+
+        if (CXXMethodDecl* call_op = lambda->getCallOperator()) {
+            if (TypeSourceInfo* tsi = call_op->getTypeSourceInfo()) {
+                if (FunctionProtoTypeLoc proto =
+                        tsi->getTypeLoc().getAsAdjusted<FunctionProtoTypeLoc>()) {
+                    if (lambda->hasExplicitParameters()) {
+                        EvaluatedScope scope(unevaluated_depth);
+                        for (unsigned i = 0, n = proto.getNumParams(); i != n; ++i) {
+                            if (!TraverseDecl(proto.getParam(i))) return false;
+                        }
+                    }
+
+                    if (const FunctionProtoType* fpt = proto.getTypePtr()) {
+                        for (const QualType& exc : fpt->exceptions()) {
+                            if (!TraverseType(exc)) return false;
+                        }
+                        if (Expr* ne = fpt->getNoexceptExpr()) {
+                            if (!TraverseStmt(ne)) return false;
+                        }
+                    }
+
+                    if (lambda->hasExplicitResultType()) {
+                        if (!TraverseTypeLoc(proto.getReturnLoc())) return false;
+                    }
+                }
+            }
+        }
+
+        if (const Expr* trailing_req = lambda->getTrailingRequiresClause().ConstraintExpr) {
+            UnevaluatedScope scope(unevaluated_depth);
+            if (!TraverseStmt(const_cast<Expr*>(trailing_req))) return false;
+        }
+
+        {
+            EvaluatedScope scope(unevaluated_depth);
+            if (Stmt* body = lambda->getBody()) {
+                if (!TraverseStmt(body)) return false;
+            }
+            if (FunctionTemplateDecl* ftd = lambda->getDependentCallOperator()) {
+                for (FunctionDecl* spec : ftd->specializations()) {
+                    if (spec && spec->hasBody()) {
+                        if (!TraverseStmt(spec->getBody())) return false;
+                    }
                 }
             }
         }
@@ -177,7 +329,9 @@ public:
     }
 
     bool VisitBinaryOperator(const BinaryOperator* bo) {
-        if (!bo || bo->isTypeDependent() || bo->isValueDependent()) return true;
+        if (unevaluated_depth > 0 || !bo || bo->isTypeDependent() || bo->isValueDependent()) {
+            return true;
+        }
 
         const BinaryOperatorKind op = bo->getOpcode();
         if (op != BO_Add && op != BO_Sub && op != BO_AddAssign && op != BO_SubAssign) {
@@ -230,7 +384,9 @@ public:
     }
 
     bool VisitUnaryOperator(const UnaryOperator* uo) {
-        if (!uo || uo->isTypeDependent() || uo->isValueDependent()) return true;
+        if (unevaluated_depth > 0 || !uo || uo->isTypeDependent() || uo->isValueDependent()) {
+            return true;
+        }
 
         const UnaryOperatorKind op = uo->getOpcode();
         if (op != UO_PreInc && op != UO_PostInc && op != UO_PreDec && op != UO_PostDec) {
@@ -249,7 +405,9 @@ public:
     }
 
     bool VisitArraySubscriptExpr(const ArraySubscriptExpr* ase) {
-        if (!ase || ase->isTypeDependent() || ase->isValueDependent()) return true;
+        if (unevaluated_depth > 0 || !ase || ase->isTypeDependent() || ase->isValueDependent()) {
+            return true;
+        }
 
         const Expr* base = ase->getBase();
         const Expr* idx = ase->getIdx();

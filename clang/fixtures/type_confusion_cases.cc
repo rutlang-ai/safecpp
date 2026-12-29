@@ -7721,6 +7721,54 @@ struct DataDerived : EmptyBase { int n; };
 EmptyBase* interconvertible_empty_base(DataDerived* p) {
     return static_cast<EmptyBase*>(static_cast<void*>(p));
 }
+int reject_conditional_pointer_destructor_targets(bool c) {
+    union {
+        struct A { int x; } a;
+        struct B { int x; } b;
+    } u{.a = {1}}, v{.a = {2}};
+    (c ? &u : &v)->a.~A();
+    return u.a.x;  // expected-warning {{unproven active union member 'a' on read}}
+}
+
+int reject_dereferenced_conditional_pointer_destructor_targets(bool c) {
+    union {
+        struct A { int x; } a;
+        struct B { int x; } b;
+    } u{.a = {1}}, v{.a = {2}};
+    (*(c ? &u : &v)).a.~A();
+    return u.a.x;  // expected-warning {{unproven active union member 'a' on read}}
+}
+
+int ok_conditional_pointer_member_access(bool c) {
+    union {
+        struct A { int x; } a;
+        struct B { int x; } b;
+    } u{.a = {1}}, v{.a = {2}};
+    return (c ? &u : &v)->a.x;
+}
+
+int ok_dereferenced_conditional_pointer_member_access(bool c) {
+    union {
+        struct A { int x; } a;
+        struct B { int x; } b;
+    } u{.a = {1}}, v{.a = {2}};
+    return (*(c ? &u : &v)).a.x;
+}
+union ConditionalThisUnion {
+    struct A { int x; } a;
+    struct B { int x; } b;
+
+    int reject_dereferenced_this_target(bool c, ConditionalThisUnion& other) {
+        (c ? *this : other).a.~A();  // expected-warning 2 {{[type] unproven active union member 'a' on destroy}}
+        return a.x;  // expected-warning {{unproven active union member 'a' on read}}
+    }
+
+    int reject_arrow_this_target(bool c, ConditionalThisUnion& other) {
+        (c ? this : &other)->a.~A();  // expected-warning 2 {{[type] unproven active union member 'a' on destroy}}
+        return a.x;  // expected-warning {{unproven active union member 'a' on read}}
+    }
+};
+
 }  // namespace review22_regressions
 
 void global_new_effect() {

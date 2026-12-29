@@ -5932,6 +5932,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         return contains(contains, comma->getRHS());
                     if (const auto* member = dyn_cast<MemberExpr>(expr))
                         return contains(contains, member->getBase());
+                    if (const auto* unary = dyn_cast<UnaryOperator>(expr);
+                        unary && unary->getOpcode() == UO_Deref)
+                        return contains(contains, unary->getSubExpr());
                     return false;
                 };
                 if (contains_conditional_receiver(contains_conditional_receiver, receiver)) {
@@ -5959,6 +5962,24 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                             collect(collect, nested->getFalseExpr(), suffix);
                             return;
                         }
+                        if (const auto* unary = dyn_cast<UnaryOperator>(expr);
+                            unary && unary->getOpcode() == UO_Deref) {
+                            const bool dereferences_this =
+                                isa<CXXThisExpr>(unary->getSubExpr()->IgnoreParenImpCasts());
+                            if (!dereferences_this)
+                                suffix.insert(suffix.begin(), {nullptr, true, false, nullptr});
+                            collect(collect, unary->getSubExpr(), suffix);
+                            if (!dereferences_this) suffix.erase(suffix.begin());
+                            return;
+                        }
+                        if (const auto* unary = dyn_cast<UnaryOperator>(expr);
+                            unary && unary->getOpcode() == UO_AddrOf) {
+                            auto target_suffix = suffix;
+                            if (!target_suffix.empty() && target_suffix.front().is_deref)
+                                target_suffix.erase(target_suffix.begin());
+                            collect(collect, unary->getSubExpr(), target_suffix);
+                            return;
+                        }
                         if (const auto* member = dyn_cast<MemberExpr>(expr);
                             member && contains_conditional_receiver(
                                           contains_conditional_receiver, member->getBase())) {
@@ -5975,8 +5996,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                             suffix.erase(suffix.begin(), suffix.begin() + (has_deref ? 2 : 1));
                             return;
                         }
+                        auto target_suffix = suffix;
+                        if (isa<CXXThisExpr>(expr) && !target_suffix.empty() &&
+                            target_suffix.front().is_deref)
+                            target_suffix.erase(target_suffix.begin());
                         UnionAccessChain chain = extract_union_chain(expr);
-                        chain.steps.append(suffix.begin(), suffix.end());
+                        chain.steps.append(target_suffix.begin(), target_suffix.end());
                         target_chains.push_back(std::move(chain));
                     };
                     llvm::SmallVector<AccessStep, 8> suffix;

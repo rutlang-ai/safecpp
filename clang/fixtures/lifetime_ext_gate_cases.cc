@@ -858,12 +858,71 @@ template <typename R, typename... Args>
 class function<R(Args...)> {
 public:
     function() = default;
+    function(decltype(nullptr)) noexcept {}
+    function(const function&) = default;
+    function(function&&) noexcept = default;
     template <typename F>
     function(F&&) {}
+    function& operator=(const function&) = default;
+    function& operator=(function&&) noexcept = default;
+    function& operator=(decltype(nullptr)) noexcept {
+        return *this;
+    }
     template <typename F>
     function& operator=(F&&) {
         return *this;
     }
+    void swap(function&) noexcept {}
+    R operator()(Args...) const { return R(); }
+};
+
+template <typename Sig>
+class move_only_function;
+
+template <typename R, typename... Args>
+class move_only_function<R(Args...)> {
+public:
+    move_only_function() = default;
+    move_only_function(decltype(nullptr)) noexcept {}
+    move_only_function(const move_only_function&) = delete;
+    move_only_function(move_only_function&&) noexcept = default;
+    template <typename F>
+    move_only_function(F&&) {}
+    move_only_function& operator=(const move_only_function&) = delete;
+    move_only_function& operator=(move_only_function&&) noexcept = default;
+    move_only_function& operator=(decltype(nullptr)) noexcept {
+        return *this;
+    }
+    template <typename F>
+    move_only_function& operator=(F&&) {
+        return *this;
+    }
+    void swap(move_only_function&) noexcept {}
+    R operator()(Args...) const { return R(); }
+};
+
+template <typename Sig>
+class copyable_function;
+
+template <typename R, typename... Args>
+class copyable_function<R(Args...)> {
+public:
+    copyable_function() = default;
+    copyable_function(decltype(nullptr)) noexcept {}
+    copyable_function(const copyable_function&) = default;
+    copyable_function(copyable_function&&) noexcept = default;
+    template <typename F>
+    copyable_function(F&&) {}
+    copyable_function& operator=(const copyable_function&) = default;
+    copyable_function& operator=(copyable_function&&) noexcept = default;
+    copyable_function& operator=(decltype(nullptr)) noexcept {
+        return *this;
+    }
+    template <typename F>
+    copyable_function& operator=(F&&) {
+        return *this;
+    }
+    void swap(copyable_function&) noexcept {}
     R operator()(Args...) const { return R(); }
 };
 
@@ -1163,6 +1222,19 @@ struct [[clang::annotate("safecpp.allow_view_field")]] in_in_out_result {
     O out;
 };
 
+template <typename I, typename O1, typename O2>
+struct [[clang::annotate("safecpp.allow_view_field")]] in_out_out_result {
+    I in;
+    O1 out1;
+    O2 out2;
+};
+
+template <typename I>
+struct [[clang::annotate("safecpp.allow_view_field")]] in_found_result {
+    I in;
+    bool found;
+};
+
 template <typename T>
 struct [[clang::annotate("safecpp.allow_view_field")]] min_max_result {
     T min;
@@ -1242,6 +1314,105 @@ struct __merge_fn {
     }
 };
 inline constexpr __merge_fn merge{};
+
+struct __set_difference_fn {
+    template <typename I1, typename S1, typename I2, typename S2, typename O>
+    in_out_result<I1, O> operator()(I1 first1, S1, I2, S2, O result) const {
+        return {first1, result};
+    }
+    template <typename R1, typename R2, typename O>
+    auto operator()(R1&& r1, R2&&, O result) const {
+        return in_out_result<decltype(r1.begin()), O>{r1.begin(), result};
+    }
+};
+inline constexpr __set_difference_fn set_difference{};
+
+struct __set_union_fn {
+    template <typename I1, typename S1, typename I2, typename S2, typename O>
+    in_in_out_result<I1, I2, O> operator()(I1 first1, S1, I2 first2, S2, O result) const {
+        return {first1, first2, result};
+    }
+    template <typename R1, typename R2, typename O>
+    auto operator()(R1&& r1, R2&& r2, O result) const {
+        return in_in_out_result<decltype(r1.begin()), decltype(r2.begin()), O>{
+            r1.begin(), r2.begin(), result};
+    }
+};
+inline constexpr __set_union_fn set_union{};
+
+struct __set_intersection_fn {
+    template <typename R1, typename R2, typename O>
+    auto operator()(R1&& r1, R2&& r2, O result) const {
+        return in_in_out_result<decltype(r1.begin()), decltype(r2.begin()), O>{
+            r1.begin(), r2.begin(), result};
+    }
+};
+inline constexpr __set_intersection_fn set_intersection{};
+
+struct __set_symmetric_difference_fn {
+    template <typename R1, typename R2, typename O>
+    auto operator()(R1&& r1, R2&& r2, O result) const {
+        return in_in_out_result<decltype(r1.begin()), decltype(r2.begin()), O>{
+            r1.begin(), r2.begin(), result};
+    }
+};
+inline constexpr __set_symmetric_difference_fn set_symmetric_difference{};
+
+struct __partition_copy_fn {
+    template <typename I, typename S, typename O1, typename O2, typename Pred>
+    in_out_out_result<I, O1, O2> operator()(I first, S, O1 out1, O2 out2, Pred) const {
+        return {first, out1, out2};
+    }
+    template <typename R, typename O1, typename O2, typename Pred>
+    auto operator()(R&& r, O1 out1, O2 out2, Pred) const {
+        return in_out_out_result<decltype(r.begin()), O1, O2>{r.begin(), out1, out2};
+    }
+};
+inline constexpr __partition_copy_fn partition_copy{};
+
+struct __swap_ranges_fn {
+    template <typename R1, typename R2>
+    auto operator()(R1&& r1, R2&& r2) const {
+        return in_in_result<decltype(r1.begin()), decltype(r2.begin())>{r1.begin(), r2.begin()};
+    }
+};
+inline constexpr __swap_ranges_fn swap_ranges{};
+
+struct __next_permutation_fn {
+    template <typename R>
+    auto operator()(R&& r) const {
+        return in_found_result<decltype(r.begin())>{r.begin(), true};
+    }
+};
+inline constexpr __next_permutation_fn next_permutation{};
+
+struct __copy_n_fn {
+    template <typename I, typename O>
+    in_out_result<I, O> operator()(I first, size_t, O result) const {
+        return {first, result};
+    }
+};
+inline constexpr __copy_n_fn copy_n{};
+
+struct __rotate_copy_fn {
+    template <typename R, typename I, typename O>
+    auto operator()(R&& r, I, O result) const {
+        return in_out_result<decltype(r.begin()), O>{r.begin(), result};
+    }
+};
+inline constexpr __rotate_copy_fn rotate_copy{};
+
+struct __partial_sort_copy_fn {
+    template <typename I1, typename S1, typename I2, typename S2>
+    in_out_result<I1, I2> operator()(I1 first1, S1, I2 first2, S2) const {
+        return {first1, first2};
+    }
+    template <typename R1, typename R2>
+    auto operator()(R1&& r1, R2&& r2) const {
+        return in_out_result<decltype(r1.begin()), decltype(r2.begin())>{r1.begin(), r2.begin()};
+    }
+};
+inline constexpr __partial_sort_copy_fn partial_sort_copy{};
 
 struct __for_each_fn {
     template <typename R, typename F>
@@ -6908,6 +7079,301 @@ void ok_emplace_back_emplace_front_and_map_mutations(std::vector<int>& v,
     use_int(um_r);
     int& fm_r = fm[1];
     use_int(fm_r);
+}
+
+// ============================================================================
+// Round 15:
+//   (1) PRRT_kwDOWaTJHM7KL1b0: Track reference/local-capturing callbacks
+//       assigned to std::function / std::move_only_function /
+//       std::copyable_function (including reassignment clearing, conditional
+//       paths, pointer/view captures, copy/move chains, and immediate checks
+//       for non-local / out-param / member targets).
+//   (2) PRRT_kwDOWaTJHM7KL1b4: Map std::ranges::set_difference's `in_out_result`
+//       fields ({in, out}) accurately (and audit other std::ranges::* results).
+// ============================================================================
+
+std::function<int()> g_int_cb;
+std::move_only_function<int()> g_mo_cb;
+std::copyable_function<int()> g_cp_cb;
+
+void store_global_int_cb(std::function<int()> cb) {
+    (void)cb;
+}
+
+void store_global_int_cb_ref(SAFECPP_ASYNC_RETAINED const std::function<int()>& cb) {
+    (void)cb;
+}
+
+void run_sync_int_cb(const std::function<int()>& cb) {
+    use_int(cb());
+}
+
+std::function<int()> bad_std_function_assign_return() {
+    int x = 1;
+    std::function<int()> cb;
+    cb = [&x]() { return x; };
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_std_function_assign_ptr_init_capture() {
+    int x = 1;
+    std::function<int()> cb;
+    cb = [p = &x]() { return *p; };
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_std_function_assign_local_ptr_var() {
+    int x = 1;
+    int* p = &x;
+    std::function<int()> cb;
+    cb = [p]() { return *p; };
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_std_function_assign_local_view_capture() {
+    std::string s;
+    std::function<int()> cb;
+    cb = [sv = std::string_view(s)]() { return static_cast<int>(sv.size()); };
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_std_function_assign_escape_sinks(std::function<int()>& out_cb) {
+    int x = 1;
+    std::function<int()> cb;
+    cb = [&x]() { return x; };
+    store_global_int_cb(cb); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    store_global_int_cb_ref(cb); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    g_int_cb = cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+    out_cb = cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_std_function_copy_and_move_assign() {
+    int x = 1;
+    std::function<int()> cb;
+    cb = [&x]() { return x; };
+    std::function<int()> cb2;
+    cb2 = cb;
+    std::function<int()> cb3;
+    cb3 = std::move(cb2);
+    return cb3; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_std_function_conditional_assign(bool cond) {
+    int x = 1;
+    std::function<int()> cb;
+    if (cond) {
+        cb = [&x]() { return x; };
+    }
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::move_only_function<int()> bad_move_only_function_assign_return() {
+    int x = 1;
+    std::move_only_function<int()> cb;
+    cb = [&x]() { return x; };
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::copyable_function<int()> bad_copyable_function_assign_return() {
+    int x = 1;
+    std::copyable_function<int()> cb;
+    cb = [&x]() { return x; };
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+struct CallbackHolder {
+    std::function<int()> member_cb;
+    std::move_only_function<int()> member_mo;
+    std::copyable_function<int()> member_cp;
+
+    void bad_direct_member_assign() {
+        int x = 1;
+        this->member_cb = [&x]() { return x; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+        member_mo = [&x]() { return x; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+        member_cp = [&x]() { return x; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+};
+
+void bad_direct_nonlocal_function_assign(std::function<int()>& out_cb,
+                                         std::move_only_function<int()>& out_mo,
+                                         std::copyable_function<int()>& out_cp) {
+    int x = 1;
+    g_int_cb = [&x]() { return x; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+    g_mo_cb = [&x]() { return x; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+    g_cp_cb = [&x]() { return x; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+    out_cb = [&x]() { return x; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+    out_mo = [&x]() { return x; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+    out_cp = [&x]() { return x; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> ok_std_function_reassigned_by_value() {
+    int x = 1;
+    std::function<int()> cb;
+    cb = [&x]() { return x; };
+    cb = [x]() { return x; };
+    return cb;
+}
+
+std::function<int()> ok_std_function_cleared_nullptr() {
+    int x = 1;
+    std::function<int()> cb;
+    cb = [&x]() { return x; };
+    cb = nullptr;
+    return cb;
+}
+
+std::move_only_function<int()> ok_move_only_function_cleared_and_reassigned() {
+    int x = 1;
+    std::move_only_function<int()> cb;
+    cb = [&x]() { return x; };
+    cb = nullptr;
+    cb = [x]() { return x; };
+    return cb;
+}
+
+std::copyable_function<int()> ok_copyable_function_cleared_nullptr() {
+    int x = 1;
+    std::copyable_function<int()> cb;
+    cb = [&x]() { return x; };
+    cb = nullptr;
+    return cb;
+}
+
+std::function<int()> ok_std_function_nonlocal_ptr_and_ref_param(int* ext_ptr,
+                                                                const std::string& param_s) {
+    int x = 1;
+    int* p = &x;
+    p = ext_ptr;
+    std::function<int()> cb;
+    cb = [&x]() { return x; };
+    run_sync_int_cb(cb);
+    cb = [p, sv = std::string_view(param_s)]() { return *p + static_cast<int>(sv.size()); };
+    return cb;
+}
+
+auto ok_scalar_conversions_from_local_ptr_do_not_borrow() {
+    int x = 1;
+    int* p = &x;
+    bool has_p = p;
+    unsigned long addr = reinterpret_cast<unsigned long>(p);
+    std::function<int()> cb;
+    cb = [has_p, addr, has_x = static_cast<bool>(&x)]() {
+        return static_cast<int>(has_p) + static_cast<int>(has_x) + static_cast<int>(addr);
+    };
+    return cb;
+}
+
+auto ok_return_scalar_bool_and_int_from_local_ptr() {
+    int x = 1;
+    int* p = &x;
+    bool has_p = p;
+    unsigned long addr = reinterpret_cast<unsigned long>(p);
+    return [has_p, addr, has_x = static_cast<bool>(&x)]() {
+        return static_cast<int>(has_p) + static_cast<int>(has_x) + static_cast<int>(addr);
+    };
+}
+
+void test_ranges_set_difference_range_overload(std::vector<int>& a,
+                                               std::vector<int>& b,
+                                               std::vector<int>& out) {
+    auto res = std::ranges::set_difference(a, b, out.begin());
+
+    // Clearing second input `b` must NOT falsely invalidate `res.in` or `res.out`.
+    b.clear();
+    use_int(*res.in);
+    use_int(*res.out);
+
+    // Clearing first input `a` invalidates `res.in`, NOT `res.out`.
+    a.clear();
+    use_int(*res.in); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*res.out);
+
+    // Clearing `out` invalidates `res.out`.
+    out.clear();
+    use_int(*res.out); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void test_ranges_set_difference_iter_overload(std::vector<int>& a,
+                                              std::vector<int>& b,
+                                              std::vector<int>& out) {
+    auto res = std::ranges::set_difference(a.begin(), a.end(), b.begin(), b.end(), out.begin());
+
+    // Clearing `b` must NOT falsely invalidate `res.in` or `res.out`.
+    b.clear();
+    use_int(*res.in);
+    use_int(*res.out);
+
+    // Clearing `a` invalidates `res.in`, NOT `res.out`.
+    a.clear();
+    use_int(*res.in); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*res.out);
+
+    // Clearing `out` invalidates `res.out`.
+    out.clear();
+    use_int(*res.out); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void test_ranges_audited_result_structs(std::vector<int>& a,
+                                        std::vector<int>& b,
+                                        std::vector<int>& out1,
+                                        std::vector<int>& out2) {
+    auto is_pos = [](int x) { return x > 0; };
+
+    auto ru = std::ranges::set_union(a, b, out1.begin());
+    auto ri = std::ranges::set_intersection(a, b, out1.begin());
+    auto rs = std::ranges::set_symmetric_difference(a, b, out1.begin());
+    auto rp = std::ranges::partition_copy(a, out1.begin(), out2.begin(), is_pos);
+    auto rpi = std::ranges::partition_copy(a.begin(), a.end(), out1.begin(), out2.begin(), is_pos);
+    auto rsw = std::ranges::swap_ranges(a, b);
+    auto rnp = std::ranges::next_permutation(a);
+    auto rcn = std::ranges::copy_n(a.begin(), 1, out1.begin());
+    auto rrc = std::ranges::rotate_copy(a, a.begin(), out1.begin());
+    auto rps = std::ranges::partial_sort_copy(a, out1);
+
+    a.clear();
+    use_int(*ru.in1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*ru.in2);
+    use_int(*ru.out);
+    use_int(*ri.in1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rs.in1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rp.in); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rp.out1);
+    use_int(*rp.out2);
+    use_int(*rpi.in); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rpi.out1);
+    use_int(*rpi.out2);
+    use_int(*rsw.in1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rsw.in2);
+    use_int(*rnp.in); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rcn.in); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rcn.out);
+    use_int(*rrc.in); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rrc.out);
+    use_int(*rps.in); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rps.out);
+
+    b.clear();
+    use_int(*ru.in2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*ri.in2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rs.in2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rsw.in2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*ru.out);
+
+    out1.clear();
+    use_int(*ru.out); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*ri.out); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rs.out); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rp.out1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rpi.out1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rp.out2);
+    use_int(*rpi.out2);
+    use_int(*rcn.out); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rrc.out); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rps.out); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    out2.clear();
+    use_int(*rp.out2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rpi.out2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
 }
 
 }  // namespace lifetime_ext_tests

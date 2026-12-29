@@ -402,7 +402,7 @@ bool is_non_owning_view_type(QualType qt) {
 bool is_std_function_record(const CXXRecordDecl* rd) {
     if (!rd || !rd->getIdentifier() || !rd->isInStdNamespace()) return false;
     const llvm::StringRef name = rd->getName();
-    return name == "function" || name == "move_only_function";
+    return name == "function" || name == "move_only_function" || name == "copyable_function";
 }
 
 bool is_std_thread_record(const CXXRecordDecl* rd) {
@@ -841,7 +841,8 @@ bool is_std_first_range_iter_algo_name(llvm::StringRef name, bool is_ranges) {
         name == "is_sorted_until" || name == "is_heap_until" || name == "remove" ||
         name == "remove_if" || name == "unique" || name == "partition" ||
         name == "stable_partition" || name == "rotate" || name == "fill_n" ||
-        name == "for_each_n" || name == "shift_left" || name == "shift_right") {
+        name == "generate_n" || name == "for_each_n" || name == "shift_left" ||
+        name == "shift_right") {
         return true;
     }
     if (is_ranges && (name == "equal_range" || name == "find_last" || name == "find_last_if" ||
@@ -855,7 +856,13 @@ bool is_std_in_out_copy_algo_name(llvm::StringRef name) {
     return name == "copy" || name == "copy_if" || name == "copy_n" || name == "copy_backward" ||
            name == "move_backward" || name == "replace_copy" || name == "replace_copy_if" ||
            name == "remove_copy" || name == "remove_copy_if" || name == "unique_copy" ||
-           name == "reverse_copy" || name == "partial_sort_copy";
+           name == "reverse_copy" || name == "partial_sort_copy" ||
+           name == "uninitialized_copy" || name == "uninitialized_copy_n" ||
+           name == "uninitialized_move" || name == "uninitialized_move_n";
+}
+
+bool is_std_iter_n_copy_algo_name(llvm::StringRef name) {
+    return name == "copy_n" || name == "uninitialized_copy_n" || name == "uninitialized_move_n";
 }
 
 bool is_std_two_range_out_algo_name(llvm::StringRef name) {
@@ -882,12 +889,12 @@ std::optional<unsigned> std_algorithm_single_iter_source_arg(const CallExpr* cal
         return std::nullopt;
     }
 
-    if (is_std_in_out_copy_algo_name(name) || name == "move") {
+    if (is_std_in_out_copy_algo_name(name) || name == "move" || name == "swap_ranges") {
         if (!alg.is_ranges) {
             if (alg.num_args >= 3) return alg.first_arg + 2;
             return std::nullopt;
         }
-        if (name == "copy_n") {
+        if (is_std_iter_n_copy_algo_name(name)) {
             if (alg.num_args >= 3) return alg.first_arg + 2;
             return std::nullopt;
         }
@@ -1154,8 +1161,10 @@ struct CfgState {
     // Maps local pointer aliases (`auto* p = &v;`, `std::addressof(v)`, `q = p`) to possible storage keys.
     llvm::DenseMap<const ValueDecl*, TrackedKeySet> ptr_aliases;
 
-    // Check (c): local variables currently holding a ref/this-capturing lambda closure.
+    // Check (c): local variables currently holding a ref/this-capturing lambda closure or callback.
     llvm::DenseSet<const ValueDecl*> ref_lambdas;
+    // Check (c): local non-reference pointer/view/iterator variables borrowing local storage.
+    llvm::DenseSet<const ValueDecl*> local_borrows;
 
     // Check (e): local movable class variable -> MoveState.
     llvm::DenseMap<const ValueDecl*, MoveState> move_states;
@@ -1320,6 +1329,7 @@ struct CfgState {
             container_refs = other.container_refs;
             ptr_aliases = other.ptr_aliases;
             ref_lambdas = other.ref_lambdas;
+            local_borrows = other.local_borrows;
             move_states = other.move_states;
             return true;
         }
@@ -1416,6 +1426,11 @@ struct CfgState {
         // Join ref_lambdas (union).
         for (const ValueDecl* vd : other.ref_lambdas) {
             if (ref_lambdas.insert(vd).second) changed = true;
+        }
+
+        // Join local_borrows (union).
+        for (const ValueDecl* vd : other.local_borrows) {
+            if (local_borrows.insert(vd).second) changed = true;
         }
 
         // Join move_states (bitwise OR over {Unknown, Valid, Moved, MaybeMoved}).
@@ -2824,7 +2839,13 @@ private:
                     add_iter_elem(1u, alg->first_arg);
                     return;
                 }
-                if (name == "mismatch") {
+                if (alg->is_ranges && is_std_ranges_subrange_type(call->getType()) &&
+                    is_std_first_range_iter_algo_name(name, true) && alg->num_args >= 1) {
+                    add_iter_elem(0u, alg->first_arg);
+                    add_iter_elem(1u, alg->first_arg);
+                    return;
+                }
+                if (name == "mismatch" || (alg->is_ranges && name == "swap_ranges")) {
                     if (alg->is_ranges && alg->num_args >= 2 &&
                         is_ranges_range_arg(call->getArg(alg->first_arg))) {
                         add_iter_elem(0u, alg->first_arg);
@@ -2837,14 +2858,21 @@ private:
                         return;
                     }
                 }
+                if (!alg->is_ranges && name == "partition_copy" && alg->num_args >= 5) {
+                    add_iter_elem(0u, alg->first_arg + 2);
+                    add_iter_elem(1u, alg->first_arg + 3);
+                    return;
+                }
                 if (alg->is_ranges && is_std_ranges_result_type(call->getType())) {
-                    if ((name == "for_each" || name == "for_each_n") && alg->num_args >= 1) {
+                    if ((name == "for_each" || name == "for_each_n" ||
+                         name == "next_permutation" || name == "prev_permutation") &&
+                        alg->num_args >= 1) {
                         add_iter_elem(0u, alg->first_arg);
                         return;
                     }
                     if (is_std_in_out_copy_algo_name(name) || name == "move") {
                         add_iter_elem(0u, alg->first_arg);
-                        if (name != "copy_n" && alg->num_args >= 2 &&
+                        if (!is_std_iter_n_copy_algo_name(name) && alg->num_args >= 2 &&
                             is_ranges_range_arg(call->getArg(alg->first_arg))) {
                             add_iter_elem(1u, alg->first_arg + 1);
                         } else if (alg->num_args >= 3) {
@@ -2862,31 +2890,73 @@ private:
                         }
                         return;
                     }
-                    if (name == "transform") {
-                        if (alg->num_args >= 3 &&
+                    if (name == "partition_copy") {
+                        if (alg->num_args >= 4 &&
                             is_ranges_range_arg(call->getArg(alg->first_arg))) {
+                            add_iter_elem(0u, alg->first_arg);
+                            add_iter_elem(1u, alg->first_arg + 1);
+                            add_iter_elem(2u, alg->first_arg + 2);
+                            return;
+                        }
+                        if (alg->num_args >= 5) {
+                            add_iter_elem(0u, alg->first_arg);
+                            add_iter_elem(1u, alg->first_arg + 2);
+                            add_iter_elem(2u, alg->first_arg + 3);
+                            return;
+                        }
+                        return;
+                    }
+                    if (name == "transform") {
+                        const CXXRecordDecl* res_rd = call->getType()
+                                                          .getNonReferenceType()
+                                                          .getCanonicalType()
+                                                          ->getAsCXXRecordDecl();
+                        const bool is_binary = res_rd && res_rd->getIdentifier() &&
+                                               res_rd->getName() == "in_in_out_result";
+                        if (is_binary) {
                             if (alg->num_args >= 4 &&
-                                is_ranges_range_arg(call->getArg(alg->first_arg + 1))) {
+                                is_ranges_range_arg(call->getArg(alg->first_arg))) {
                                 add_iter_elem(0u, alg->first_arg);
                                 add_iter_elem(1u, alg->first_arg + 1);
                                 add_iter_elem(2u, alg->first_arg + 2);
-                            } else {
+                                return;
+                            }
+                            if (alg->num_args >= 6) {
+                                add_iter_elem(0u, alg->first_arg);
+                                add_iter_elem(1u, alg->first_arg + 2);
+                                add_iter_elem(2u, alg->first_arg + 4);
+                                return;
+                            }
+                        } else {
+                            if (alg->num_args >= 3 &&
+                                is_ranges_range_arg(call->getArg(alg->first_arg))) {
                                 add_iter_elem(0u, alg->first_arg);
                                 add_iter_elem(1u, alg->first_arg + 1);
+                                return;
                             }
-                            return;
+                            if (alg->num_args >= 4) {
+                                add_iter_elem(0u, alg->first_arg);
+                                add_iter_elem(1u, alg->first_arg + 2);
+                                return;
+                            }
                         }
-                        if (alg->num_args >= 6) {
+                        return;
+                    }
+                    // C++20 `std::ranges::set_difference` returns `in_out_result<I1, O>`
+                    // ({in, out}), NOT `in_in_out_result`.
+                    if (name == "set_difference") {
+                        if (alg->num_args >= 3 &&
+                            is_ranges_range_arg(call->getArg(alg->first_arg))) {
                             add_iter_elem(0u, alg->first_arg);
                             add_iter_elem(1u, alg->first_arg + 2);
-                            add_iter_elem(2u, alg->first_arg + 4);
                             return;
                         }
-                        if (alg->num_args >= 4) {
+                        if (alg->num_args >= 5) {
                             add_iter_elem(0u, alg->first_arg);
-                            add_iter_elem(1u, alg->first_arg + 2);
+                            add_iter_elem(1u, alg->first_arg + 4);
                             return;
                         }
+                        return;
                     }
                     if (is_std_two_range_out_algo_name(name)) {
                         if (alg->num_args >= 3 &&
@@ -3161,6 +3231,148 @@ private:
         return false;
     }
 
+    bool expr_refers_to_local_storage(const Expr* e, unsigned depth = 0) const {
+        if (!e || depth > 8) return false;
+        e = strip_place_casts(e);
+        if (!e) return false;
+
+        if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+            const auto* vd = dyn_cast_or_null<VarDecl>(dre->getDecl());
+            if (!vd || !vd->hasLocalStorage()) return false;
+            if (!vd->getType()->isReferenceType()) return true;
+            if (!isa<ParmVarDecl>(vd) && vd->getInit()) {
+                return expr_refers_to_local_storage(vd->getInit(), depth + 1);
+            }
+            return false;
+        }
+        if (const auto* me = dyn_cast<MemberExpr>(e)) {
+            if (me->isArrow()) return false;
+            return expr_refers_to_local_storage(me->getBase(), depth + 1);
+        }
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+            if (const Expr* arr_base = unwrap_array_decay(ase->getBase())) {
+                return expr_refers_to_local_storage(arr_base, depth + 1);
+            }
+            return false;
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+            return expr_refers_to_local_storage(cond->getTrueExpr(), depth + 1) ||
+                   expr_refers_to_local_storage(cond->getFalseExpr(), depth + 1);
+        }
+        return false;
+    }
+
+    static bool origin_list_has_local_storage(const ContainerKeyList& origins) {
+        for (const ContainerKey& ck : origins) {
+            if (const auto* vd = dyn_cast_or_null<VarDecl>(ck.base)) {
+                if (vd->hasLocalStorage() && !vd->getType()->isReferenceType()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static bool is_std_reference_wrapper_type(QualType qt) {
+        if (qt.isNull()) return false;
+        qt = qt.getNonReferenceType().getCanonicalType();
+        const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
+        return rd && rd->isInStdNamespace() && rd->getIdentifier() &&
+               rd->getName() == "reference_wrapper";
+    }
+
+    static bool is_local_borrow_value_type(QualType qt) {
+        if (qt.isNull()) return false;
+        qt = qt.getNonReferenceType().getCanonicalType();
+        if (qt.isNull()) return false;
+        return (qt->isPointerType() && !qt->isFunctionPointerType()) ||
+               is_non_owning_view_type(qt) || is_iterator_like_type(qt) ||
+               is_std_reference_wrapper_type(qt);
+    }
+
+    bool expr_borrows_local_storage(const Expr* e, const CfgState& st, unsigned depth = 0) const {
+        if (!e || depth > 8) return false;
+        e = strip_transparent(e);
+        if (!e) return false;
+
+        // Guard on the expression's own type BEFORE unwrapping casts so scalar or owned
+        // conversions (e.g. `bool has_p = p;`, `static_cast<bool>(&x)`,
+        // `reinterpret_cast<uintptr_t>(p)`, `std::string copy(sv)`) do not propagate
+        // local-borrow taint.
+        const QualType ty = e->getType().getNonReferenceType().getCanonicalType();
+        if (!is_local_borrow_value_type(ty)) return false;
+
+        if (isa<CXXThisExpr>(e)) return true;
+
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_AddrOf) {
+                return expr_refers_to_local_storage(uo->getSubExpr());
+            }
+            return false;
+        }
+
+        if (const auto* cast = dyn_cast<CastExpr>(e)) {
+            if (cast->getCastKind() == CK_ArrayToPointerDecay) {
+                return expr_refers_to_local_storage(cast->getSubExpr());
+            }
+            return expr_borrows_local_storage(cast->getSubExpr(), st, depth + 1);
+        }
+
+        if (const auto* fcast = dyn_cast<CXXFunctionalCastExpr>(e)) {
+            return expr_borrows_local_storage(fcast->getSubExpr(), st, depth + 1);
+        }
+
+        if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+            return expr_borrows_local_storage(cond->getTrueExpr(), st, depth + 1) ||
+                   expr_borrows_local_storage(cond->getFalseExpr(), st, depth + 1);
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (call->getNumArgs() == 1) {
+                if (is_std_move_or_forward_call(call)) {
+                    return expr_borrows_local_storage(call->getArg(0), st, depth + 1);
+                }
+                if (const FunctionDecl* callee = call->getDirectCallee()) {
+                    const bool is_ref_or_addr =
+                        (callee->isInStdNamespace() && callee->getIdentifier() &&
+                         (callee->getName() == "addressof" || callee->getName() == "ref" ||
+                          callee->getName() == "cref")) ||
+                        callee->getBuiltinID() == Builtin::BI__builtin_addressof;
+                    if (is_ref_or_addr) {
+                        return expr_refers_to_local_storage(call->getArg(0));
+                    }
+                }
+            }
+        }
+
+        if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+            const ValueDecl* vd = canonical_value_decl(dre->getDecl());
+            if (vd && st.local_borrows.count(vd)) return true;
+        }
+
+        ContainerKeyList origins;
+        extract_alias_origins(e, st, origins, is_non_owning_view_type(ty));
+        if (origin_list_has_local_storage(origins)) return true;
+
+        if (ty->isPointerType() && !ty->isFunctionPointerType()) {
+            TrackedKeySet ptr_keys;
+            extract_container_ptr_keys(e, st, ptr_keys);
+            if (origin_list_has_local_storage(ptr_keys.keys)) return true;
+        }
+
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+            if (is_std_reference_wrapper_type(ty) && ctor->getNumArgs() == 1 &&
+                expr_refers_to_local_storage(ctor->getArg(0))) {
+                return true;
+            }
+            for (const Expr* arg : ctor->arguments()) {
+                if (expr_borrows_local_storage(arg, st, depth + 1)) return true;
+            }
+        }
+
+        return false;
+    }
+
     bool lambda_captures_ref_or_this(const LambdaExpr* le, const CfgState& st) const {
         if (!le) return false;
         for (const LambdaCapture& cap : le->captures()) {
@@ -3171,18 +3383,25 @@ private:
                     if (vd->getType()->isReferenceType()) return true;
                     if (const auto* var = dyn_cast<VarDecl>(vd)) {
                         if (const Expr* init = var->getInit()) {
-                            if (find_escaping_lambda(init, st).has_value()) return true;
+                            if (find_escaping_lambda(init, st).has_value() ||
+                                expr_borrows_local_storage(init, st)) {
+                                return true;
+                            }
                         }
                     }
                 }
             } else if (cap.capturesVariable()) {
                 if (const ValueDecl* vd = canonical_value_decl(cap.getCapturedVar())) {
-                    if (st.ref_lambdas.count(vd)) return true;
+                    if (st.ref_lambdas.count(vd) || st.local_borrows.count(vd)) return true;
                 }
             }
         }
         for (const Expr* init : le->capture_inits()) {
-            if (init && find_escaping_lambda(init, st).has_value()) return true;
+            if (init &&
+                (find_escaping_lambda(init, st).has_value() ||
+                 expr_borrows_local_storage(init, st))) {
+                return true;
+            }
         }
         return false;
     }
@@ -3976,6 +4195,7 @@ private:
         st.container_refs.erase(cdd);
         st.ptr_aliases.erase(cdd);
         st.ref_lambdas.erase(cdd);
+        st.local_borrows.erase(cdd);
 
         const bool is_ref_to_obj = is_reference_to_existing_object(dd);
         ContainerKeyList elem_origins;
@@ -4000,6 +4220,7 @@ private:
             st.container_refs.erase(cbd);
             st.ptr_aliases.erase(cbd);
             st.ref_lambdas.erase(cbd);
+            st.local_borrows.erase(cbd);
 
             const QualType bty = bd->getType();
             const QualType bcanon = bty.getNonReferenceType().getCanonicalType();
@@ -4078,18 +4299,53 @@ private:
     void update_ref_lambda_for_var(const VarDecl* vd, const Expr* rhs, CfgState& st) const {
         if (!vd) return;
         const ValueDecl* cvd = canonical_value_decl(vd);
-        // Only track closure-typed variables (not std::function which already warns at ctor).
-        const QualType vty = vd->getType().getNonReferenceType().getCanonicalType();
-        if (const CXXRecordDecl* rd = vty->getAsCXXRecordDecl()) {
-            if (is_std_function_record(rd)) {
-                st.ref_lambdas.erase(cvd);
-                return;
-            }
-        }
         if (rhs && find_escaping_lambda(rhs, st).has_value()) {
             st.ref_lambdas.insert(cvd);
         } else {
             st.ref_lambdas.erase(cvd);
+        }
+        if (!vd->getType()->isReferenceType() && rhs && expr_borrows_local_storage(rhs, st)) {
+            st.local_borrows.insert(cvd);
+        } else {
+            st.local_borrows.erase(cvd);
+        }
+    }
+
+    void transfer_swap_ref_lambdas(const Expr* e0,
+                                   const Expr* e1,
+                                   bool is_arrow_e0,
+                                   CfgState& st,
+                                   bool emit_diags) {
+        if (is_arrow_e0 || is_escaping_assignment_target(e0)) {
+            check_escaping_lambda_expr(e1, st, emit_diags);
+        }
+        if (is_escaping_assignment_target(e1)) {
+            check_escaping_lambda_expr(e0, st, emit_diags);
+        }
+        const VarDecl* vd0 = is_arrow_e0 ? nullptr : extract_direct_local_var(e0);
+        const VarDecl* vd1 = extract_direct_local_var(e1);
+        const bool track0 = vd0 && !vd0->getType()->isReferenceType();
+        const bool track1 = vd1 && !vd1->getType()->isReferenceType();
+        if (track0 && track1) {
+            const bool r0 = st.ref_lambdas.count(vd0) != 0;
+            const bool r1 = st.ref_lambdas.count(vd1) != 0;
+            if (r1) st.ref_lambdas.insert(vd0);
+            else st.ref_lambdas.erase(vd0);
+            if (r0) st.ref_lambdas.insert(vd1);
+            else st.ref_lambdas.erase(vd1);
+
+            const bool b0 = st.local_borrows.count(vd0) != 0;
+            const bool b1 = st.local_borrows.count(vd1) != 0;
+            if (b1) st.local_borrows.insert(vd0);
+            else st.local_borrows.erase(vd0);
+            if (b0) st.local_borrows.insert(vd1);
+            else st.local_borrows.erase(vd1);
+        } else if (track0) {
+            st.ref_lambdas.erase(vd0);
+            st.local_borrows.erase(vd0);
+        } else if (track1) {
+            st.ref_lambdas.erase(vd1);
+            st.local_borrows.erase(vd1);
         }
     }
 
@@ -4508,13 +4764,16 @@ private:
         }
         if (st.halted()) return;
 
-        // Check (c): escaping lambda assigned to global/static/member/out-param, std::function,
-        // or SAFECPP_ASYNC_RETAINED operator=.
+        // Check (c): escaping lambda assigned to global/static/member/out-param, untracked
+        // std::function target, or SAFECPP_ASYNC_RETAINED operator=.
+        // Direct non-reference local std::function / move_only_function / copyable_function
+        // variables are tracked flow-sensitively in `st.ref_lambdas` and checked at escape points.
+        const bool tracks_lhs_ref_lambda = lhs_vd && !lhs_is_ref;
         if (is_arrow_lhs || is_escaping_assignment_target(lhs)) {
             check_escaping_lambda_expr(rhs, st, emit_diags);
         }
         if (assign_md &&
-            (is_std_function_record(assign_md->getParent()) ||
+            ((!tracks_lhs_ref_lambda && is_std_function_record(assign_md->getParent())) ||
              param_has_async_retained(
                  assign_md, assign_md->isExplicitObjectMemberFunction() ? 1u : 0u))) {
             check_escaping_lambda_expr(rhs, st, emit_diags);
@@ -4675,6 +4934,7 @@ private:
                 st.container_refs.erase(ex_vd);
                 st.ptr_aliases.erase(ex_vd);
                 st.ref_lambdas.erase(ex_vd);
+                st.local_borrows.erase(ex_vd);
             }
             return;
         }
@@ -4845,6 +5105,7 @@ private:
                     st.container_refs.erase(cvd);
                     st.ptr_aliases.erase(cvd);
                     st.ref_lambdas.erase(cvd);
+                    st.local_borrows.erase(cvd);
                 }
             }
             return;
@@ -5094,6 +5355,7 @@ private:
                 const AliasVarTargets arg_alias =
                     resolve_alias_var_targets(mcall->getArg(0), st);
                 transfer_swap_alias_states(obj_alias, arg_alias, st);
+                transfer_swap_ref_lambdas(obj, mcall->getArg(0), is_arrow, st, emit_diags);
             } else if (reset_vd) {
                 st.move_states[reset_vd] = MoveState::Valid;
             }
@@ -5253,6 +5515,14 @@ private:
 
             // `std::exchange(obj, new_val)` replaces `obj` with `new_val`.
             if (is_std_exchange) {
+                if (is_escaping_assignment_target(call->getArg(0))) {
+                    check_escaping_lambda_expr(call->getArg(1), st, emit_diags);
+                }
+                if (const VarDecl* ex_vd = extract_direct_local_var(call->getArg(0))) {
+                    if (!ex_vd->getType()->isReferenceType()) {
+                        update_ref_lambda_for_var(ex_vd, call->getArg(1), st);
+                    }
+                }
                 const MovableTargets obj_movable = resolve_movable_targets(call->getArg(0), st);
                 if (obj_movable.is_must_alias && obj_movable.vars.size() == 1) {
                     st.move_states[obj_movable.vars[0]] = exchange_incoming;
@@ -5291,6 +5561,7 @@ private:
                 const AliasVarTargets al0 = resolve_alias_var_targets(call->getArg(0), st);
                 const AliasVarTargets al1 = resolve_alias_var_targets(call->getArg(1), st);
                 transfer_swap_alias_states(al0, al1, st);
+                transfer_swap_ref_lambdas(call->getArg(0), call->getArg(1), false, st, emit_diags);
 
                 for (unsigned i = 0; i < 2; ++i) {
                     ContainerKeyList cks;

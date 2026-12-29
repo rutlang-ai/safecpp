@@ -5757,4 +5757,169 @@ constexpr void test_r17_constexpr_fn_if_not_consteval_double_bad(std::mutex& m) 
     m.unlock();
 }
 
+// =========================================================================
+// Round 18: SAFECPP_SPAWN_THREAD annotated member operators (offsetting
+// receiver arg 0 for implicit-object and C++23 static operators, while
+// keeping arg 0 paired with param 0 for C++23 explicit-object operators).
+// =========================================================================
+
+static int r18_shared_int = 7;
+
+struct R18MemberOpSpawner {
+    SAFECPP_SPAWN_THREAD void operator()(int& x) const { (void)x; }
+    SAFECPP_SPAWN_THREAD void operator()(UnsafeCell& c) const { (void)c; }
+    SAFECPP_SPAWN_THREAD void operator()(ThreadLocalHandle h) const { (void)h; }
+    SAFECPP_SPAWN_THREAD void operator()(int* p) const { (void)p; }
+    SAFECPP_SPAWN_THREAD void operator<<(int& x) const { (void)x; }
+    SAFECPP_SPAWN_THREAD void operator[](int& x) const { (void)x; }
+    SAFECPP_SPAWN_THREAD void operator+=(int& x) const { (void)x; }
+};
+
+struct R18DefaultArgOpSpawner {
+    SAFECPP_SPAWN_THREAD void operator()(int& x = r18_shared_int) const { (void)x; }
+};
+
+struct R18NotSendDefaultOpSpawner {
+    SAFECPP_SPAWN_THREAD void operator()(int& x, ThreadLocalHandle h = {}) const {
+        (void)x;
+        (void)h;
+    }
+};
+
+struct R18StaticOpSpawner {
+    SAFECPP_SPAWN_THREAD static void operator()(int& x) { (void)x; }
+    SAFECPP_SPAWN_THREAD static void operator()(int* p) { (void)p; }
+    SAFECPP_SPAWN_THREAD static void operator[](int& x) { (void)x; }
+};
+
+struct R18StaticPtrMutator {
+    static void operator()(int*& out, int* in) { out = in; }
+};
+
+struct R18ExplicitObjSpawner {
+    SAFECPP_SPAWN_THREAD void operator()(this const R18ExplicitObjSpawner&, int& x) { (void)x; }
+};
+
+struct R18ExplicitObjByValSpawner {
+    SAFECPP_SPAWN_THREAD void operator()(this R18ExplicitObjByValSpawner, int& x) { (void)x; }
+};
+
+struct R18ExplicitObjPtrMutator {
+    void operator()(this const R18ExplicitObjPtrMutator&, int*& out, int* in) { out = in; }
+};
+
+struct SAFECPP_NOT_SEND R18NotSendSpawner {
+    SAFECPP_SPAWN_THREAD void run(int& x) const { (void)x; }
+    SAFECPP_SPAWN_THREAD void operator()(int& x) const { (void)x; }
+};
+
+struct R18TemplateOpSpawner {
+    template <typename T>
+    SAFECPP_SPAWN_THREAD void operator()(int& x, T&& y) const {
+        (void)x;
+        (void)y;
+    }
+};
+
+struct R18MutexPtrMutator {
+    void operator()(std::mutex*& mp) const { (void)mp; }
+};
+
+static R18MemberOpSpawner r18_global_spawner;
+static R18ExplicitObjSpawner r18_global_explicit_spawner;
+
+void test_r18_member_operator_spawn_ok(std::mutex& m) {
+    static int shared = 1;
+    R18MemberOpSpawner local_spawner;
+    R18NotSendSpawner not_send_spawner;
+    R18TemplateOpSpawner tpl_spawner;
+    R18DefaultArgOpSpawner def_spawner;
+    R18StaticOpSpawner static_spawner;
+    R18ExplicitObjByValSpawner explicit_val_spawner;
+    R18MutexPtrMutator mutex_mut;
+
+    r18_global_spawner(shared);
+    local_spawner(shared);
+    local_spawner.operator()(shared);
+    not_send_spawner.run(shared);
+    not_send_spawner(shared);
+    local_spawner << shared;
+    local_spawner[shared];
+    local_spawner += shared;
+    def_spawner();
+    def_spawner(shared);
+
+    int local = 2;
+    tpl_spawner(shared, local);
+    int* p = &local;
+    p = &shared;
+    local_spawner(p);
+
+    static_spawner(shared);
+    static_spawner[shared];
+    R18StaticOpSpawner::operator()(shared);
+    r18_global_explicit_spawner(shared);
+    explicit_val_spawner(shared);
+
+    // Member operator mutating std::mutex*& marks `mp` mutated (no false alias to `m`).
+    std::mutex* mp = &m;
+    mutex_mut(mp);
+    mp->lock();
+    m.lock();
+    m.unlock();
+    mp->unlock();
+}
+
+void test_r18_member_operator_spawn_bad() {
+    static int shared = 1;
+    static UnsafeCell static_cell{};
+    int local = 1;
+    R18MemberOpSpawner local_spawner;
+    R18NotSendSpawner not_send_spawner;
+    R18TemplateOpSpawner tpl_spawner;
+    R18DefaultArgOpSpawner def_spawner;
+    R18NotSendDefaultOpSpawner ns_def_spawner;
+    R18StaticOpSpawner static_spawner;
+    R18StaticPtrMutator static_mut;
+    R18ExplicitObjByValSpawner explicit_val_spawner;
+    R18ExplicitObjPtrMutator explicit_mut;
+
+    r18_global_spawner(local); // expected-warning {{stack address or local reference passed across thread boundary}}
+    local_spawner(local); // expected-warning {{stack address or local reference passed across thread boundary}}
+    local_spawner.operator()(local); // expected-warning {{stack address or local reference passed across thread boundary}}
+    not_send_spawner.run(local); // expected-warning {{stack address or local reference passed across thread boundary}}
+    not_send_spawner(local); // expected-warning {{stack address or local reference passed across thread boundary}}
+    tpl_spawner(local, shared); // expected-warning {{stack address or local reference passed across thread boundary}}
+    local_spawner(static_cell); // expected-warning {{non-Sync type shared across thread boundary}}
+    local_spawner(ThreadLocalHandle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    local_spawner(&local); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    int* p = &shared;
+    p = &local;
+    local_spawner(p); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    local_spawner << local; // expected-warning {{stack address or local reference passed across thread boundary}}
+    local_spawner[local]; // expected-warning {{stack address or local reference passed across thread boundary}}
+    local_spawner += local; // expected-warning {{stack address or local reference passed across thread boundary}}
+    def_spawner(local); // expected-warning {{stack address or local reference passed across thread boundary}}
+    ns_def_spawner(shared); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    // C++23 static operator() / operator[]
+    static_spawner(local); // expected-warning {{stack address or local reference passed across thread boundary}}
+    static_spawner[local]; // expected-warning {{stack address or local reference passed across thread boundary}}
+    R18StaticOpSpawner::operator()(local); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    int* p2 = &shared;
+    static_mut(p2, &local);
+    static_spawner(p2); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // C++23 explicit-object (deducing-this) operator()
+    r18_global_explicit_spawner(local); // expected-warning {{stack address or local reference passed across thread boundary}}
+    explicit_val_spawner(local); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    int* p3 = &shared;
+    explicit_mut(p3, &local);
+    local_spawner(p3); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
 #pragma clang diagnostic pop

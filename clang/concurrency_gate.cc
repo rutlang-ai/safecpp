@@ -1931,6 +1931,22 @@ TrackedSlot resolve_addr_of_tracked_slot(const Expr* e,
     return {};
 }
 
+// Return the index of the first explicit argument in `call` corresponding to
+// `callee->getParamDecl(0)`. For `CXXOperatorCallExpr` invoking a member
+// operator without an explicit object parameter (both implicit-object and
+// C++23 `static` member operators), Clang stores the receiver/object operand
+// as `getArg(0)`, so explicit parameters start at argument index 1.
+unsigned call_expr_param_arg_offset(const CallExpr* call, const FunctionDecl* callee) {
+    if (!call || !callee) return 0;
+    if (isa<CXXOperatorCallExpr>(call)) {
+        if (const auto* md = dyn_cast<CXXMethodDecl>(callee);
+            md && !md->isExplicitObjectMemberFunction()) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Check whether parameter `idx` of `fn` is an explicit lvalue reference (not a
 // deduced forwarding reference T&& or forwarding parameter pack Args&&...).
 bool param_is_explicit_lvalue_ref(const FunctionDecl* fn, unsigned idx) {
@@ -3578,8 +3594,11 @@ public:
             return true;
         }
         if (callee) {
-            for (unsigned i = 0; i < call->getNumArgs() && i < callee->getNumParams(); ++i) {
-                QualType pty = callee->getParamDecl(i)->getType();
+            const unsigned arg_offset = call_expr_param_arg_offset(call, callee);
+            for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
+                const unsigned param_idx = i - arg_offset;
+                if (param_idx >= callee->getNumParams()) break;
+                QualType pty = callee->getParamDecl(param_idx)->getType();
                 if (pty->isLValueReferenceType() &&
                     !pty.getNonReferenceType().isConstQualified()) {
                     mark_if_ptr_var(call->getArg(i));
@@ -7755,7 +7774,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             const FunctionDecl* callee = call->getDirectCallee();
             if (collect && callee) {
                 if (has_any_annotation(callee, kAnnSpawnThread)) {
-                    for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                    const unsigned arg_offset = call_expr_param_arg_offset(call, callee);
+                    for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
                         record_spawn_arg_prov(call->getArg(i), /*is_pthread_arg=*/false, prov_ctx);
                     }
                 }
@@ -7980,19 +8000,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
             }
 
-            unsigned arg_offset = 0;
+            const unsigned arg_offset = call_expr_param_arg_offset(call, callee);
             const Expr* mutable_receiver = nullptr;
             if (isa<CXXOperatorCallExpr>(call)) {
                 if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(callee);
-                    md && !md->isStatic()) {
-                    arg_offset = 1;
-                    if (!md->isConst() && call->getNumArgs() > 0) {
-                        mutable_receiver = call->getArg(0);
-                    }
+                    md && !md->isStatic() && !md->isExplicitObjectMemberFunction() &&
+                    !md->isConst() && call->getNumArgs() > 0) {
+                    mutable_receiver = call->getArg(0);
                 }
             } else if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
                 if (const CXXMethodDecl* md = mce->getMethodDecl();
-                    md && !md->isStatic() && !md->isConst()) {
+                    md && !md->isStatic() && !md->isExplicitObjectMemberFunction() &&
+                    !md->isConst()) {
                     mutable_receiver = mce->getImplicitObjectArgument();
                 }
             }
@@ -8303,8 +8322,10 @@ public:
 
         // Check (a): SAFECPP_SPAWN_THREAD functions/methods.
         if (has_any_annotation(fn, kAnnSpawnThread)) {
-            for (unsigned i = 0; i < call->getNumArgs(); ++i) {
-                const bool param_lval = param_is_explicit_lvalue_ref(fn, i);
+            const unsigned arg_offset = call_expr_param_arg_offset(call, fn);
+            for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
+                const unsigned param_idx = i - arg_offset;
+                const bool param_lval = param_is_explicit_lvalue_ref(fn, param_idx);
                 check_thread_arg(call->getArg(i), call->getExprLoc(), call->getSourceRange(),
                                  /*check_stack=*/true, /*is_pthread_arg=*/false, param_lval);
             }

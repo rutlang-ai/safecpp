@@ -5951,6 +5951,257 @@ int good_r15_global_qualified_delete_bypasses_class_delete(R15CustomDel* p) {
 }
 
 // ============================================================================
+// 8r. Round-16: Exception unwinding invalidates global engagement facts
+// ============================================================================
+
+static std::optional<int> g_r16_opt;
+static OptHolder g_r16_holder;
+static std::optional<int>* g_r16_opt_ptr = &g_r16_opt;
+extern std::optional<int>& g_r16_opt_ref;
+static bool g_r16_ok = false;
+
+struct R16GlobalPtrHolder {
+    std::optional<int>* p = &g_r16_opt;
+};
+static R16GlobalPtrHolder g_r16_ptr_holder;
+
+struct R16GlobalResetGuard {
+    ~R16GlobalResetGuard() { g_r16_opt.reset(); }
+};
+
+struct R16GlobalStructResetGuard {
+    ~R16GlobalStructResetGuard() { g_r16_holder.opt.reset(); }
+};
+
+struct R16FlipGlobalBoolGuard {
+    ~R16FlipGlobalBoolGuard() { g_r16_ok = true; }
+};
+
+struct R16RebindPtrFieldGuard {
+    std::optional<int>* empty_opt;
+    ~R16RebindPtrFieldGuard() { g_r16_ptr_holder.p = empty_opt; }
+};
+
+struct R16MutCtorExc {
+    R16MutCtorExc() { g_r16_opt.reset(); }
+};
+
+struct R16MutCopyExc {
+    R16MutCopyExc() = default;
+    R16MutCopyExc(const R16MutCopyExc&) { g_r16_opt.reset(); }
+};
+
+// Positive cases (must warn)
+int bad_r16_try_throw_unwinds_global_reset_guard() {
+    try {
+        R16GlobalResetGuard r;
+        g_r16_opt.emplace(1);
+        throw 1;
+    } catch (...) {
+        return *g_r16_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+}
+
+int bad_r16_try_throw_unwinds_global_cached_bool() {
+    bool ok = false;
+    try {
+        R16GlobalResetGuard r;
+        g_r16_opt.emplace(1);
+        ok = g_r16_opt.has_value();
+        throw 1;
+    } catch (...) {
+        if (ok) {
+            return *g_r16_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    return 0;
+}
+
+int bad_r16_try_throw_unwinds_global_cached_bool_without_emplace() {
+    bool ok = g_r16_opt.has_value();
+    try {
+        R16GlobalResetGuard r;
+        throw 1;
+    } catch (...) {
+        if (ok) {
+            return *g_r16_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    return 0;
+}
+
+int bad_r16_try_throw_unwinds_global_struct_member() {
+    try {
+        R16GlobalStructResetGuard r;
+        g_r16_holder.opt.emplace(1);
+        throw 1;
+    } catch (...) {
+        return *g_r16_holder.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+}
+
+int bad_r16_try_throw_unwinds_global_ptr() {
+    try {
+        R16GlobalResetGuard r;
+        g_r16_opt_ptr->emplace(1);
+        throw 1;
+    } catch (...) {
+        return **g_r16_opt_ptr;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+}
+
+int bad_r16_try_throw_unwinds_global_ref() {
+    try {
+        R16GlobalResetGuard r;
+        g_r16_opt_ref.emplace(1);
+        throw 1;
+    } catch (...) {
+        return *g_r16_opt_ref;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+}
+
+int bad_r16_try_throw_unwinds_global_struct_ptr_field_rebind(std::optional<int>& empty_opt) {
+    auto& ref = *g_r16_ptr_holder.p;
+    try {
+        R16RebindPtrFieldGuard r{&empty_opt};
+        throw 1;
+    } catch (...) {
+        if (ref.has_value()) {
+            return **g_r16_ptr_holder.p;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    return 0;
+}
+
+int bad_r16_try_throw_unwinds_global_bool_flag_for_local() {
+    std::optional<int> loc;
+    g_r16_ok = loc.has_value();
+    try {
+        R16FlipGlobalBoolGuard r;
+        throw 1;
+    } catch (...) {
+        if (g_r16_ok) {
+            return *loc;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    return 0;
+}
+
+int bad_r16_try_pure_throwing_call_unwinds_global_guard(const std::vector<int>& v) {
+    try {
+        R16GlobalResetGuard r;
+        g_r16_opt.emplace(1);
+        (void)v.at(0);
+    } catch (...) {
+        return *g_r16_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r16_try_nested_unwinds_outer_global_guard() {
+    try {
+        R16GlobalResetGuard r;
+        try {
+            g_r16_opt.emplace(1);
+            throw 1;
+        } catch (const char*) {
+            return 0;
+        }
+    } catch (...) {
+        return *g_r16_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+}
+
+int bad_r16_try_nested_rethrow_unwinds_outer_global_guard() {
+    try {
+        R16GlobalResetGuard r;
+        try {
+            throw 1;
+        } catch (int) {
+            g_r16_opt.emplace(1);
+            throw;
+        }
+    } catch (...) {
+        return *g_r16_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+}
+
+int bad_r16_try_throw_exc_ctor_mutates_global() {
+    try {
+        g_r16_opt.emplace(1);
+        throw R16MutCtorExc{};
+    } catch (...) {
+        return *g_r16_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+}
+
+int bad_r16_try_throw_exc_copy_mutates_global() {
+    R16MutCopyExc exc;
+    try {
+        g_r16_opt.emplace(1);
+        throw exc;
+    } catch (...) {
+        return *g_r16_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+}
+
+struct R16MemberHolder {
+    std::optional<int> opt;
+    struct ThisResetGuard {
+        R16MemberHolder* self;
+        ~ThisResetGuard() { self->opt.reset(); }
+    };
+
+    int bad_r16_try_this_guard_unwinds() {
+        try {
+            ThisResetGuard r{this};
+            opt.emplace(1);
+            throw 1;
+        } catch (...) {
+            return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+};
+
+// Negative cases (must NOT warn): unescaped local optionals/bools preserved across unwinding
+int good_r16_try_unescaped_local_preserved() {
+    std::optional<int> loc(1);
+    try {
+        R16GlobalResetGuard r;
+        throw 1;
+    } catch (...) {
+        return *loc;
+    }
+}
+
+int good_r16_try_unescaped_local_cached_bool_preserved() {
+    std::optional<int> loc(1);
+    bool ok = loc.has_value();
+    try {
+        R16GlobalResetGuard r;
+        throw 1;
+    } catch (...) {
+        if (ok) {
+            return *loc;
+        }
+    }
+    return 0;
+}
+
+int good_r16_try_global_rechecked_in_catch() {
+    try {
+        R16GlobalResetGuard r;
+        g_r16_opt.emplace(1);
+        throw 1;
+    } catch (...) {
+        if (g_r16_opt.has_value()) {
+            return *g_r16_opt;
+        }
+    }
+    return 0;
+}
+
+// ============================================================================
 // 9a. SAFECPP_OUT_PARAM definite-write check via CFG
 // ============================================================================
 

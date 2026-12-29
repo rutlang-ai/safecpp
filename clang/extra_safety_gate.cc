@@ -750,16 +750,25 @@ struct OptCfgState {
             set_place(pk, EngageState::MaybeEmpty);
         }
         llvm::SmallVector<const ValueDecl*, 4> ptr_globals;
+        llvm::SmallVector<const ValueDecl*, 4> ptr_field_globals;
         for (const auto& entry : ref_aliases) {
             if (const auto* vd = dyn_cast_or_null<VarDecl>(entry.second.base)) {
-                if (vd->hasGlobalStorage() &&
-                    vd->getType().getNonReferenceType()->isPointerType()) {
+                if (!vd->hasGlobalStorage()) continue;
+                if (vd->getType().getNonReferenceType()->isPointerType()) {
                     ptr_globals.push_back(vd);
+                } else if ((entry.second.field1 &&
+                            entry.second.field1->getType().getNonReferenceType()->isPointerType()) ||
+                           (entry.second.field2 &&
+                            entry.second.field2->getType().getNonReferenceType()->isPointerType())) {
+                    ptr_field_globals.push_back(vd);
                 }
             }
         }
         for (const ValueDecl* vd : ptr_globals) {
             detach_ref_aliases_to_base(vd);
+        }
+        for (const ValueDecl* vd : ptr_field_globals) {
+            detach_ptr_field_ref_aliases(OptPlaceKey{vd, nullptr, nullptr});
         }
         llvm::SmallVector<const ValueDecl*, 4> stale_bools;
         for (const auto& entry : bool_facts) {
@@ -6565,10 +6574,12 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     }
                     eh_state.terminated = false;
                     eh_state.terminated_by_throw = false;
-                    // Unwinding from a potentially-throwing call can execute destructors of
-                    // try-scoped RAII guards holding escaped optionals/bools.
+                    // Unwinding from a throw or potentially-throwing call can execute
+                    // destructors of try-scoped RAII guards mutating escaped optionals/bools
+                    // or globals (and global-backed cached predicates).
                     eh_state.invalidate_escaped_bools();
                     eh_state.invalidate_escaped_places();
+                    eh_state.invalidate_globals();
                     if (tail_kind == TailEhKind::PotentiallyThrowing && !b->empty()) {
                         if (const auto tail_stmt = b->back().getAs<CFGStmt>()) {
                             const Expr* te =

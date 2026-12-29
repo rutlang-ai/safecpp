@@ -7376,4 +7376,364 @@ void test_ranges_audited_result_structs(std::vector<int>& a,
     use_int(*rpi.out2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
 }
 
+// ============================================================================
+// Round 16:
+//   (1) PRRT_kwDOWaTJHM7KMTsH: Resolve callback swap/assignment/exchange
+//       operands through local reference and pointer aliases (including
+//       may-alias weak joins and escaping non-local / out-param targets).
+//   (2) PRRT_kwDOWaTJHM7KMTsW: Preserve pre-exchange capture/borrow state on
+//       the result of `std::exchange(cb, replacement)`.
+// ============================================================================
+
+std::function<int()> bad_callback_member_swap_ref_alias() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x]() { return x; };
+    auto& rb = b;
+    a.swap(rb);
+    return b; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> ok_callback_member_swap_ref_alias_clears_src() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x]() { return x; };
+    auto& rb = b;
+    a.swap(rb);
+    return a;
+}
+
+std::function<int()> ok_callback_member_swap_clears_src_ref_alias() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x]() { return x; };
+    auto& ra = a;
+    a.swap(b);
+    return ra;
+}
+
+std::function<int()> bad_callback_std_swap_ref_aliases() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x]() { return x; };
+    auto& ra = a;
+    auto& rb = b;
+    std::swap(ra, rb);
+    return b; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_callback_member_swap_ptr_deref() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x]() { return x; };
+    auto* pb = &b;
+    a.swap(*pb);
+    return b; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> ok_callback_member_swap_ptr_deref_clears_src() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x]() { return x; };
+    auto* pb = &b;
+    a.swap(*pb);
+    return a;
+}
+
+std::function<int()> bad_callback_arrow_swap_ptr_alias() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x]() { return x; };
+    auto* pb = &b;
+    pb->swap(a);
+    return b; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> ok_callback_arrow_swap_ptr_alias_clears_arg() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x]() { return x; };
+    auto* pb = &b;
+    pb->swap(a);
+    return a;
+}
+
+std::function<int()> bad_callback_swap_conditional_ptr_alias_target_b(bool cond) {
+    int x = 1;
+    std::function<int()> a, b, c2;
+    a = [&x]() { return x; };
+    auto* p = cond ? &b : &c2;
+    a.swap(*p);
+    return b; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_callback_swap_conditional_ptr_alias_target_c2(bool cond) {
+    int x = 1;
+    std::function<int()> a, b, c2;
+    a = [&x]() { return x; };
+    auto* p = cond ? &b : &c2;
+    a.swap(*p);
+    return c2; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> ok_callback_swap_conditional_ptr_alias_clears_src(bool cond) {
+    int x = 1;
+    std::function<int()> a, b, c2;
+    a = [&x]() { return x; };
+    auto* p = cond ? &b : &c2;
+    a.swap(*p);
+    return a;
+}
+
+std::function<int()> bad_callback_self_swap_via_ref() {
+    int x = 1;
+    std::function<int()> a;
+    a = [&x]() { return x; };
+    auto& ra = a;
+    a.swap(ra);
+    return a; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_callback_swap_escaping_targets(std::function<int()>& out_cb,
+                                        std::function<int()>* out_ptr,
+                                        bool cond) {
+    int x = 1;
+    {
+        std::function<int()> a;
+        a = [&x]() { return x; };
+        a.swap(g_int_cb); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+    {
+        std::function<int()> a;
+        a = [&x]() { return x; };
+        g_int_cb.swap(a); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+    {
+        std::function<int()> a;
+        a = [&x]() { return x; };
+        a.swap(out_cb); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+    {
+        std::function<int()> a;
+        a = [&x]() { return x; };
+        auto* pa = &a;
+        pa->swap(g_int_cb); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+    {
+        std::function<int()> a;
+        a = [&x]() { return x; };
+        auto& rg = g_int_cb;
+        a.swap(rg); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+    {
+        std::function<int()> a;
+        a = [&x]() { return x; };
+        a.swap(*out_ptr); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+    {
+        std::function<int()> a, b;
+        a = [&x]() { return x; };
+        auto* p = cond ? &b : &g_int_cb;
+        a.swap(*p); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+}
+
+std::function<int()> bad_callback_assign_via_local_ref_and_ptr() {
+    int x = 1;
+    std::function<int()> b;
+    auto& rb = b;
+    rb = [&x]() { return x; };
+    return b; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> ok_callback_assign_and_clear_via_local_ref() {
+    int x = 1;
+    std::function<int()> b;
+    auto& rb = b;
+    rb = [&x]() { return x; };
+    rb = nullptr;
+    return b;
+}
+
+std::function<int()> bad_callback_assign_via_local_ptr_deref() {
+    int x = 1;
+    std::function<int()> b;
+    auto* pb = &b;
+    *pb = [&x]() { return x; };
+    return b; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> ok_callback_assign_and_clear_via_local_ptr_deref() {
+    int x = 1;
+    std::function<int()> b;
+    auto* pb = &b;
+    *pb = [&x]() { return x; };
+    *pb = nullptr;
+    return b;
+}
+
+std::function<int()> bad_callback_may_alias_ptr_clear_does_not_kill(bool cond) {
+    int x = 1;
+    std::function<int()> b, c2;
+    b = [&x]() { return x; };
+    auto* p = cond ? &b : &c2;
+    *p = nullptr;
+    return b; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_std_exchange_extract_to_old() {
+    int x = 1;
+    std::function<int()> cb;
+    cb = [&x]() { return x; };
+    auto old = std::exchange(cb, nullptr);
+    return old; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> ok_std_exchange_clears_cb() {
+    int x = 1;
+    std::function<int()> cb;
+    cb = [&x]() { return x; };
+    auto old = std::exchange(cb, nullptr);
+    (void)old;
+    return cb;
+}
+
+std::function<int()> bad_std_exchange_direct_return() {
+    int x = 1;
+    std::function<int()> cb;
+    cb = [&x]() { return x; };
+    return std::exchange(cb, nullptr); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_std_exchange_assign_to_other() {
+    int x = 1;
+    std::function<int()> cb, cb2;
+    cb = [&x]() { return x; };
+    cb2 = std::exchange(cb, [x]() { return x; });
+    return cb2; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> ok_std_exchange_assign_clears_source() {
+    int x = 1;
+    std::function<int()> cb, cb2;
+    cb = [&x]() { return x; };
+    cb2 = std::exchange(cb, [x]() { return x; });
+    (void)cb2;
+    return cb;
+}
+
+std::function<int()> ok_std_exchange_empty_with_ref_lambda_returns_old() {
+    int x = 1;
+    std::function<int()> empty_cb;
+    auto old = std::exchange(empty_cb, [&x]() { return x; });
+    return old;
+}
+
+std::function<int()> bad_std_exchange_empty_with_ref_lambda_returns_cb() {
+    int x = 1;
+    std::function<int()> empty_cb;
+    auto old = std::exchange(empty_cb, [&x]() { return x; });
+    (void)old;
+    return empty_cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_std_exchange_via_local_ref_alias() {
+    int x = 1;
+    std::function<int()> cb;
+    cb = [&x]() { return x; };
+    auto& rb = cb;
+    auto old = std::exchange(rb, nullptr);
+    return old; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> ok_std_exchange_via_local_ref_alias_clears_cb() {
+    int x = 1;
+    std::function<int()> cb;
+    cb = [&x]() { return x; };
+    auto& rb = cb;
+    auto old = std::exchange(rb, nullptr);
+    (void)old;
+    return cb;
+}
+
+std::function<int()> bad_std_exchange_via_local_ptr_deref() {
+    int x = 1;
+    std::function<int()> cb;
+    cb = [&x]() { return x; };
+    auto* pb = &cb;
+    auto old = std::exchange(*pb, nullptr);
+    return old; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_std_exchange_ternary_cfg_split(bool cond) {
+    int x = 1;
+    std::function<int()> cb;
+    cb = [&x]() { return x; };
+    auto old = cond ? std::exchange(cb, nullptr) : std::function<int()>{};
+    return old; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_std_exchange_escape_sinks(std::function<int()>& out_cb) {
+    int x = 1;
+    {
+        std::function<int()> cb;
+        cb = [&x]() { return x; };
+        store_global_int_cb(std::exchange(cb, nullptr)); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+    {
+        std::function<int()> cb;
+        cb = [&x]() { return x; };
+        store_global_int_cb_ref(std::exchange(cb, nullptr)); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+    {
+        std::function<int()> cb;
+        cb = [&x]() { return x; };
+        g_int_cb = std::exchange(cb, nullptr); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+    {
+        auto old = std::exchange(g_int_cb, [&x]() { return x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+        (void)old;
+    }
+    {
+        auto old = std::exchange(out_cb, [&x]() { return x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+        (void)old;
+    }
+}
+
+std::move_only_function<int()> bad_std_exchange_move_only_function() {
+    int x = 1;
+    std::move_only_function<int()> cb;
+    cb = [&x]() { return x; };
+    auto old = std::exchange(cb, nullptr);
+    return old; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::move_only_function<int()> ok_std_exchange_move_only_function_clears() {
+    int x = 1;
+    std::move_only_function<int()> cb;
+    cb = [&x]() { return x; };
+    auto old = std::exchange(cb, nullptr);
+    (void)old;
+    return cb;
+}
+
+std::function<int()> bad_std_exchange_local_ptr_borrow(int* ext_ptr) {
+    int x = 1;
+    int* p = &x;
+    auto old_p = std::exchange(p, ext_ptr);
+    std::function<int()> cb;
+    cb = [old_p]() { return *old_p; };
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> ok_std_exchange_local_ptr_borrow_cleared(int* ext_ptr) {
+    int x = 1;
+    int* p = &x;
+    auto old_p = std::exchange(p, ext_ptr);
+    (void)old_p;
+    std::function<int()> cb;
+    cb = [p]() { return *p; };
+    return cb;
+}
+
 }  // namespace lifetime_ext_tests

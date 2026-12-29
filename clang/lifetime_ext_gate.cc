@@ -405,6 +405,28 @@ bool is_std_function_record(const CXXRecordDecl* rd) {
     return name == "function" || name == "move_only_function" || name == "copyable_function";
 }
 
+bool is_std_function_expr(const Expr* e, bool is_arrow = false) {
+    if (!e) return false;
+    QualType ty = e->getType().getNonReferenceType().getCanonicalType();
+    if (is_arrow) {
+        if (const auto* pt = ty->getAs<PointerType>()) {
+            ty = pt->getPointeeType().getCanonicalType();
+        } else {
+            return false;
+        }
+    }
+    return is_std_function_record(ty->getAsCXXRecordDecl());
+}
+
+bool param_is_by_value_std_function(const FunctionDecl* fn, unsigned param_idx) {
+    if (!fn || param_idx >= fn->getNumParams()) return false;
+    const ParmVarDecl* param = fn->getParamDecl(param_idx);
+    if (!param) return false;
+    const QualType pty = param->getType();
+    if (pty->isReferenceType()) return false;
+    return is_std_function_record(pty.getCanonicalType()->getAsCXXRecordDecl());
+}
+
 bool is_std_thread_record(const CXXRecordDecl* rd) {
     if (!rd || !rd->getIdentifier() || !rd->isInStdNamespace()) return false;
     const llvm::StringRef name = rd->getName();
@@ -1165,6 +1187,10 @@ struct CfgState {
     llvm::DenseSet<const ValueDecl*> ref_lambdas;
     // Check (c): local non-reference pointer/view/iterator variables borrowing local storage.
     llvm::DenseSet<const ValueDecl*> local_borrows;
+    // Check (c): pre-update capture/borrow state preserved for `std::exchange(obj, new_val)`
+    // call expressions so enclosing initializers/assignments/returns observe `obj`'s old state.
+    llvm::DenseSet<const CallExpr*> exchange_ref_lambdas;
+    llvm::DenseSet<const CallExpr*> exchange_local_borrows;
 
     // Check (e): local movable class variable -> MoveState.
     llvm::DenseMap<const ValueDecl*, MoveState> move_states;
@@ -1330,6 +1356,8 @@ struct CfgState {
             ptr_aliases = other.ptr_aliases;
             ref_lambdas = other.ref_lambdas;
             local_borrows = other.local_borrows;
+            exchange_ref_lambdas = other.exchange_ref_lambdas;
+            exchange_local_borrows = other.exchange_local_borrows;
             move_states = other.move_states;
             return true;
         }
@@ -1431,6 +1459,14 @@ struct CfgState {
         // Join local_borrows (union).
         for (const ValueDecl* vd : other.local_borrows) {
             if (local_borrows.insert(vd).second) changed = true;
+        }
+
+        // Join std::exchange expression capture/borrow results (union).
+        for (const CallExpr* call : other.exchange_ref_lambdas) {
+            if (exchange_ref_lambdas.insert(call).second) changed = true;
+        }
+        for (const CallExpr* call : other.exchange_local_borrows) {
+            if (exchange_local_borrows.insert(call).second) changed = true;
         }
 
         // Join move_states (bitwise OR over {Unknown, Valid, Moved, MaybeMoved}).
@@ -3273,6 +3309,249 @@ private:
         return false;
     }
 
+    struct CallbackVarTargets {
+        llvm::SmallVector<const VarDecl*, 2> vars;
+        // True iff the expression unambiguously refers to a single tracked local non-reference
+        // variable (no unknown/untracked/escaping targets on any path).
+        bool is_must_alias = false;
+        // True iff the expression may refer to storage that is NOT a tracked local non-reference
+        // variable (e.g. global, static local, member field, out-param, unknown pointer, element).
+        bool may_be_unknown = false;
+        // True iff the expression may refer to storage that outlives the current function scope
+        // (global, static local, member of this/non-local, ref/ptr param, unknown deref/ref).
+        bool may_escape = false;
+    };
+
+    static bool is_trackable_callback_var(const VarDecl* vd) {
+        if (!vd || vd->isImplicit() || isa<DecompositionDecl>(vd)) return false;
+        if (!vd->hasLocalStorage()) return false;
+        const QualType qt = vd->getType();
+        if (qt.isNull() || qt->isReferenceType()) return false;
+        return true;
+    }
+
+    static bool is_escaping_container_key(const ContainerKey& ck) {
+        if (!ck.base) return true;  // `this` (member field of current object)
+        const auto* vd = dyn_cast<VarDecl>(ck.base);
+        if (!vd) return true;
+        if (vd->hasGlobalStorage()) return true;  // global or static local
+        if (isa<ParmVarDecl>(vd)) {
+            const QualType pty = vd->getType();
+            if (pty->isReferenceType() || pty->isPointerType()) return true;
+        }
+        return false;
+    }
+
+    CallbackVarTargets resolve_callback_ptr_targets(const Expr* ptr_expr,
+                                                    const CfgState& st) const {
+        CallbackVarTargets res;
+        ptr_expr = strip_place_casts(ptr_expr);
+        if (!ptr_expr) {
+            res.may_be_unknown = true;
+            res.may_escape = true;
+            return res;
+        }
+
+        const QualType ty = ptr_expr->getType().getNonReferenceType().getCanonicalType();
+        if (!ty->isPointerType() || ty->isFunctionPointerType()) {
+            res.may_be_unknown = true;
+            res.may_escape = true;
+            return res;
+        }
+
+        // First check pointer-to-alias-variable tracking (e.g., `int** pp = &p;` where `p` is
+        // a local pointer/view/iterator tracked in `local_borrows`).
+        AliasVarTargetSet alias_ptr_info;
+        extract_alias_var_ptr_targets(ptr_expr, st, alias_ptr_info);
+        if (!alias_ptr_info.vars.empty()) {
+            for (const ValueDecl* v : alias_ptr_info.vars) {
+                if (const auto* vd = dyn_cast<VarDecl>(v)) {
+                    if (is_trackable_callback_var(vd)) {
+                        add_unique_var(res.vars, canonical_var_decl(vd));
+                        continue;
+                    }
+                }
+                res.may_be_unknown = true;
+                res.may_escape = true;
+            }
+            if (alias_ptr_info.may_be_unknown) {
+                res.may_be_unknown = true;
+                res.may_escape = true;
+            }
+            res.is_must_alias = (!res.may_be_unknown && res.vars.size() == 1);
+            return res;
+        }
+
+        TrackedKeySet ptr_info;
+        extract_container_ptr_keys(ptr_expr, st, ptr_info);
+        if (ptr_info.keys.empty()) {
+            res.may_be_unknown = true;
+            res.may_escape = true;
+            return res;
+        }
+        for (const ContainerKey& ck : ptr_info.keys) {
+            if (is_escaping_container_key(ck)) {
+                res.may_be_unknown = true;
+                res.may_escape = true;
+                continue;
+            }
+            if (ck.is_plain_var()) {
+                if (const auto* target = dyn_cast<VarDecl>(ck.base)) {
+                    if (is_trackable_callback_var(target)) {
+                        add_unique_var(res.vars, canonical_var_decl(target));
+                        continue;
+                    }
+                }
+            }
+            res.may_be_unknown = true;
+        }
+        if (ptr_info.may_be_unknown) {
+            res.may_be_unknown = true;
+            res.may_escape = true;
+        }
+        res.is_must_alias = (!res.may_be_unknown && res.vars.size() == 1);
+        return res;
+    }
+
+    CallbackVarTargets resolve_callback_targets(const Expr* e, const CfgState& st) const {
+        CallbackVarTargets res;
+        e = strip_place_casts(e);
+        if (!e) {
+            res.may_be_unknown = true;
+            return res;
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+                return resolve_callback_targets(call->getArg(0), st);
+            }
+            res.may_be_unknown = true;
+            res.may_escape = is_escaping_assignment_target(e);
+            return res;
+        }
+
+        if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+            const ValueDecl* cvd = canonical_value_decl(dre->getDecl());
+            if (!cvd) {
+                res.may_be_unknown = true;
+                return res;
+            }
+            if (const auto* vd = dyn_cast<VarDecl>(cvd)) {
+                if (vd->hasGlobalStorage()) {
+                    res.may_be_unknown = true;
+                    res.may_escape = true;
+                    return res;
+                }
+                if (isa<ParmVarDecl>(vd) && vd->getType()->isReferenceType()) {
+                    res.may_be_unknown = true;
+                    res.may_escape = true;
+                    return res;
+                }
+                if (is_trackable_callback_var(vd)) {
+                    res.vars.push_back(vd);
+                    res.is_must_alias = true;
+                    return res;
+                }
+                if (vd->getType()->isReferenceType()) {
+                    const auto ait = st.alias_refs.find(cvd);
+                    if (ait != st.alias_refs.end() && !ait->second.vars.empty()) {
+                        for (const ValueDecl* v : ait->second.vars) {
+                            if (const auto* target = dyn_cast<VarDecl>(v)) {
+                                if (is_trackable_callback_var(target)) {
+                                    add_unique_var(res.vars, canonical_var_decl(target));
+                                    continue;
+                                }
+                            }
+                            res.may_be_unknown = true;
+                            res.may_escape = true;
+                        }
+                        if (ait->second.may_be_unknown) {
+                            res.may_be_unknown = true;
+                            res.may_escape = true;
+                        }
+                        res.is_must_alias = (!res.may_be_unknown && res.vars.size() == 1);
+                        return res;
+                    }
+                    const auto rit = st.container_refs.find(cvd);
+                    if (rit != st.container_refs.end() && !rit->second.keys.empty()) {
+                        for (const ContainerKey& ck : rit->second.keys) {
+                            if (is_escaping_container_key(ck)) {
+                                res.may_be_unknown = true;
+                                res.may_escape = true;
+                                continue;
+                            }
+                            if (ck.is_plain_var()) {
+                                if (const auto* target = dyn_cast<VarDecl>(ck.base)) {
+                                    if (is_trackable_callback_var(target)) {
+                                        add_unique_var(res.vars, canonical_var_decl(target));
+                                        continue;
+                                    }
+                                }
+                            }
+                            res.may_be_unknown = true;
+                        }
+                        if (rit->second.may_be_unknown) {
+                            res.may_be_unknown = true;
+                            res.may_escape = true;
+                        }
+                        res.is_must_alias = (!res.may_be_unknown && res.vars.size() == 1);
+                        return res;
+                    }
+                    // Unknown local reference (e.g. `auto& r = get_global_cb();`).
+                    res.may_be_unknown = true;
+                    res.may_escape = !st.ref_lambdas.count(cvd);
+                    return res;
+                }
+            }
+            res.may_be_unknown = true;
+            res.may_escape = is_escaping_assignment_target(e);
+            return res;
+        }
+
+        if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+            const CallbackVarTargets t = resolve_callback_targets(cond->getTrueExpr(), st);
+            const CallbackVarTargets f = resolve_callback_targets(cond->getFalseExpr(), st);
+            for (const VarDecl* v : t.vars) add_unique_var(res.vars, v);
+            for (const VarDecl* v : f.vars) add_unique_var(res.vars, v);
+            res.may_be_unknown =
+                t.may_be_unknown || f.may_be_unknown || t.vars.empty() || f.vars.empty();
+            res.may_escape = t.may_escape || f.may_escape;
+            res.is_must_alias = (!res.may_be_unknown && res.vars.size() == 1);
+            return res;
+        }
+
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_Deref) {
+                return resolve_callback_ptr_targets(uo->getSubExpr(), st);
+            }
+            res.may_be_unknown = true;
+            return res;
+        }
+
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+            if (!unwrap_array_decay(ase->getBase())) {
+                return resolve_callback_ptr_targets(ase->getBase(), st);
+            }
+            res.may_be_unknown = true;
+            res.may_escape = is_escaping_assignment_target(ase->getBase());
+            return res;
+        }
+
+        res.may_be_unknown = true;
+        res.may_escape = is_escaping_assignment_target(e);
+        if (!res.may_escape) {
+            ContainerKeyList cks;
+            extract_container_keys(e, st, cks);
+            for (const ContainerKey& ck : cks) {
+                if (is_escaping_container_key(ck)) {
+                    res.may_escape = true;
+                    break;
+                }
+            }
+        }
+        return res;
+    }
+
     static bool is_std_reference_wrapper_type(QualType qt) {
         if (qt.isNull()) return false;
         qt = qt.getNonReferenceType().getCanonicalType();
@@ -3308,6 +3587,13 @@ private:
             if (uo->getOpcode() == UO_AddrOf) {
                 return expr_refers_to_local_storage(uo->getSubExpr());
             }
+            if (uo->getOpcode() == UO_Deref) {
+                const CallbackVarTargets targets =
+                    resolve_callback_ptr_targets(uo->getSubExpr(), st);
+                for (const VarDecl* v : targets.vars) {
+                    if (st.local_borrows.count(v)) return true;
+                }
+            }
             return false;
         }
 
@@ -3328,6 +3614,7 @@ private:
         }
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (st.exchange_local_borrows.count(call)) return true;
             if (call->getNumArgs() == 1) {
                 if (is_std_move_or_forward_call(call)) {
                     return expr_borrows_local_storage(call->getArg(0), st, depth + 1);
@@ -3348,6 +3635,10 @@ private:
         if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
             const ValueDecl* vd = canonical_value_decl(dre->getDecl());
             if (vd && st.local_borrows.count(vd)) return true;
+            const CallbackVarTargets targets = resolve_callback_targets(dre, st);
+            for (const VarDecl* v : targets.vars) {
+                if (st.local_borrows.count(v)) return true;
+            }
         }
 
         ContainerKeyList origins;
@@ -3393,6 +3684,24 @@ private:
             } else if (cap.capturesVariable()) {
                 if (const ValueDecl* vd = canonical_value_decl(cap.getCapturedVar())) {
                     if (st.ref_lambdas.count(vd) || st.local_borrows.count(vd)) return true;
+                    const auto rit = st.container_refs.find(vd);
+                    if (rit != st.container_refs.end()) {
+                        for (const ContainerKey& ck : rit->second.keys) {
+                            if (ck.is_plain_var() && ck.base &&
+                                (st.ref_lambdas.count(ck.base) ||
+                                 st.local_borrows.count(ck.base))) {
+                                return true;
+                            }
+                        }
+                    }
+                    const auto ait = st.alias_refs.find(vd);
+                    if (ait != st.alias_refs.end()) {
+                        for (const ValueDecl* target : ait->second.vars) {
+                            if (st.ref_lambdas.count(target) || st.local_borrows.count(target)) {
+                                return true;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3427,6 +3736,38 @@ private:
             if (vd && st.ref_lambdas.count(vd)) {
                 return std::make_pair(dre->getLocation(), dre->getSourceRange());
             }
+            const CallbackVarTargets targets = resolve_callback_targets(dre, st);
+            for (const VarDecl* v : targets.vars) {
+                if (st.ref_lambdas.count(v)) {
+                    return std::make_pair(dre->getLocation(), dre->getSourceRange());
+                }
+            }
+            return std::nullopt;
+        }
+
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_Deref) {
+                const CallbackVarTargets targets =
+                    resolve_callback_ptr_targets(uo->getSubExpr(), st);
+                for (const VarDecl* v : targets.vars) {
+                    if (st.ref_lambdas.count(v)) {
+                        return std::make_pair(uo->getOperatorLoc(), uo->getSourceRange());
+                    }
+                }
+            }
+            return std::nullopt;
+        }
+
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+            if (!unwrap_array_decay(ase->getBase())) {
+                const CallbackVarTargets targets =
+                    resolve_callback_ptr_targets(ase->getBase(), st);
+                for (const VarDecl* v : targets.vars) {
+                    if (st.ref_lambdas.count(v)) {
+                        return std::make_pair(ase->getExprLoc(), ase->getSourceRange());
+                    }
+                }
+            }
             return std::nullopt;
         }
 
@@ -3455,6 +3796,9 @@ private:
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
                 return find_escaping_lambda(call->getArg(0), st);
+            }
+            if (st.exchange_ref_lambdas.count(call)) {
+                return std::make_pair(call->getExprLoc(), call->getSourceRange());
             }
             return std::nullopt;
         }
@@ -4114,7 +4458,9 @@ private:
                     for (const ContainerKey& ck : f_keys) {
                         add_unique_container_key(ref_keys.keys, ck);
                     }
-                    if (t_keys.empty() || f_keys.empty()) {
+                    if (t_keys.empty() || f_keys.empty() ||
+                        expr_container_may_be_unknown(cond->getTrueExpr(), st) ||
+                        expr_container_may_be_unknown(cond->getFalseExpr(), st)) {
                         ref_keys.may_be_unknown = true;
                     }
                 } else if (unwrapped) {
@@ -4299,6 +4645,15 @@ private:
     void update_ref_lambda_for_var(const VarDecl* vd, const Expr* rhs, CfgState& st) const {
         if (!vd) return;
         const ValueDecl* cvd = canonical_value_decl(vd);
+        // Local references dynamically tracked in `container_refs` or `alias_refs` delegate
+        // their callback/borrow state to their underlying targets instead of caching a stale
+        // snapshot on the reference decl itself.
+        if (vd->getType()->isReferenceType() &&
+            (st.container_refs.count(cvd) || st.alias_refs.count(cvd))) {
+            st.ref_lambdas.erase(cvd);
+            st.local_borrows.erase(cvd);
+            return;
+        }
         if (rhs && find_escaping_lambda(rhs, st).has_value()) {
             st.ref_lambdas.insert(cvd);
         } else {
@@ -4311,42 +4666,118 @@ private:
         }
     }
 
+    void update_ref_lambda_for_targets(const CallbackVarTargets& targets,
+                                       const Expr* rhs,
+                                       CfgState& st) const {
+        if (targets.vars.empty()) return;
+        const bool has_ref_lambda = rhs && find_escaping_lambda(rhs, st).has_value();
+        const bool has_local_borrow = rhs && expr_borrows_local_storage(rhs, st);
+        if (targets.is_must_alias && targets.vars.size() == 1) {
+            const ValueDecl* cvd = canonical_value_decl(targets.vars[0]);
+            if (has_ref_lambda) st.ref_lambdas.insert(cvd);
+            else st.ref_lambdas.erase(cvd);
+            if (!targets.vars[0]->getType()->isReferenceType() && has_local_borrow) {
+                st.local_borrows.insert(cvd);
+            } else {
+                st.local_borrows.erase(cvd);
+            }
+            return;
+        }
+        // May-alias target set: weak-join so we never clear a variable that may not have been
+        // overwritten.
+        for (const VarDecl* vd : targets.vars) {
+            const ValueDecl* cvd = canonical_value_decl(vd);
+            if (has_ref_lambda) st.ref_lambdas.insert(cvd);
+            if (!vd->getType()->isReferenceType() && has_local_borrow) {
+                st.local_borrows.insert(cvd);
+            }
+        }
+    }
+
     void transfer_swap_ref_lambdas(const Expr* e0,
                                    const Expr* e1,
                                    bool is_arrow_e0,
                                    CfgState& st,
                                    bool emit_diags) {
-        if (is_arrow_e0 || is_escaping_assignment_target(e0)) {
+        const CallbackVarTargets t0 = is_arrow_e0 ? resolve_callback_ptr_targets(e0, st)
+                                                  : resolve_callback_targets(e0, st);
+        const CallbackVarTargets t1 = resolve_callback_targets(e1, st);
+
+        auto has_in_set = [](const CallbackVarTargets& targets,
+                             const llvm::DenseSet<const ValueDecl*>& set) {
+            for (const VarDecl* v : targets.vars) {
+                if (set.count(v)) return true;
+            }
+            return false;
+        };
+
+        const bool r0 = has_in_set(t0, st.ref_lambdas) ||
+                        (!is_arrow_e0 && find_escaping_lambda(e0, st).has_value());
+        const bool r1 = has_in_set(t1, st.ref_lambdas) ||
+                        find_escaping_lambda(e1, st).has_value();
+        const bool b0 = has_in_set(t0, st.local_borrows);
+        const bool b1 = has_in_set(t1, st.local_borrows);
+
+        const bool tracks0 = !t0.vars.empty() && !t0.may_be_unknown;
+        const bool tracks1 = !t1.vars.empty() && !t1.may_be_unknown;
+        const bool escapes0 = t0.may_escape || (!tracks0 && is_std_function_expr(e0, is_arrow_e0));
+        const bool escapes1 = t1.may_escape || (!tracks1 && is_std_function_expr(e1, false));
+
+        if (escapes0 && r1) {
             check_escaping_lambda_expr(e1, st, emit_diags);
         }
-        if (is_escaping_assignment_target(e1)) {
-            check_escaping_lambda_expr(e0, st, emit_diags);
+        if (escapes1 && r0) {
+            if (!is_arrow_e0) {
+                check_escaping_lambda_expr(e0, st, emit_diags);
+            } else if (emit_diags && e0) {
+                emit_diag(e0->getExprLoc(),
+                          DiagKind::EscapingLambda,
+                          "escaping lambda captures local variable or this by reference",
+                          e0->getSourceRange());
+            }
         }
-        const VarDecl* vd0 = is_arrow_e0 ? nullptr : extract_direct_local_var(e0);
-        const VarDecl* vd1 = extract_direct_local_var(e1);
-        const bool track0 = vd0 && !vd0->getType()->isReferenceType();
-        const bool track1 = vd1 && !vd1->getType()->isReferenceType();
-        if (track0 && track1) {
-            const bool r0 = st.ref_lambdas.count(vd0) != 0;
-            const bool r1 = st.ref_lambdas.count(vd1) != 0;
-            if (r1) st.ref_lambdas.insert(vd0);
-            else st.ref_lambdas.erase(vd0);
-            if (r0) st.ref_lambdas.insert(vd1);
-            else st.ref_lambdas.erase(vd1);
 
-            const bool b0 = st.local_borrows.count(vd0) != 0;
-            const bool b1 = st.local_borrows.count(vd1) != 0;
-            if (b1) st.local_borrows.insert(vd0);
-            else st.local_borrows.erase(vd0);
-            if (b0) st.local_borrows.insert(vd1);
-            else st.local_borrows.erase(vd1);
-        } else if (track0) {
-            st.ref_lambdas.erase(vd0);
-            st.local_borrows.erase(vd0);
-        } else if (track1) {
-            st.ref_lambdas.erase(vd1);
-            st.local_borrows.erase(vd1);
-        }
+        if (t0.vars.empty() && t1.vars.empty()) return;
+
+        auto apply_bool_set_swap = [&](llvm::DenseSet<const ValueDecl*>& set,
+                                       bool in0,
+                                       bool in1) {
+            if (t0.is_must_alias && t0.vars.size() == 1 &&
+                t1.is_must_alias && t1.vars.size() == 1) {
+                const VarDecl* a = t0.vars[0];
+                const VarDecl* b = t1.vars[0];
+                if (a == b) return;
+                if (in1) set.insert(a);
+                else set.erase(a);
+                if (in0) set.insert(b);
+                else set.erase(b);
+                return;
+            }
+            llvm::SmallDenseMap<const VarDecl*, bool, 4> updates;
+            auto record = [&](const VarDecl* v, bool next) {
+                auto it = updates.find(v);
+                if (it == updates.end()) {
+                    updates[v] = next;
+                } else {
+                    it->second = it->second || next;
+                }
+            };
+            for (const VarDecl* v : t0.vars) {
+                const bool old_v = set.count(v) != 0;
+                record(v, t0.is_must_alias ? in1 : (old_v || in1));
+            }
+            for (const VarDecl* v : t1.vars) {
+                const bool old_v = set.count(v) != 0;
+                record(v, t1.is_must_alias ? in0 : (old_v || in0));
+            }
+            for (const auto& entry : updates) {
+                if (entry.second) set.insert(entry.first);
+                else set.erase(entry.first);
+            }
+        };
+
+        apply_bool_set_swap(st.ref_lambdas, r0, r1);
+        apply_bool_set_swap(st.local_borrows, b0, b1);
     }
 
     void check_decl_ref_use(const DeclRefExpr* dre,
@@ -4766,10 +5197,13 @@ private:
 
         // Check (c): escaping lambda assigned to global/static/member/out-param, untracked
         // std::function target, or SAFECPP_ASYNC_RETAINED operator=.
-        // Direct non-reference local std::function / move_only_function / copyable_function
+        // Direct or aliased local std::function / move_only_function / copyable_function
         // variables are tracked flow-sensitively in `st.ref_lambdas` and checked at escape points.
-        const bool tracks_lhs_ref_lambda = lhs_vd && !lhs_is_ref;
-        if (is_arrow_lhs || is_escaping_assignment_target(lhs)) {
+        const CallbackVarTargets lhs_cb =
+            is_arrow_lhs ? resolve_callback_ptr_targets(lhs, st)
+                         : resolve_callback_targets(lhs, st);
+        const bool tracks_lhs_ref_lambda = !lhs_cb.vars.empty() && !lhs_cb.may_be_unknown;
+        if (lhs_cb.may_escape) {
             check_escaping_lambda_expr(rhs, st, emit_diags);
         }
         if (assign_md &&
@@ -4805,9 +5239,11 @@ private:
         if (lhs_movable.is_must_alias && lhs_movable.vars.size() == 1) {
             st.move_states[lhs_movable.vars[0]] = MoveState::Valid;
         }
+        if (!lhs_cb.vars.empty()) {
+            update_ref_lambda_for_targets(lhs_cb, rhs, st);
+        }
         if (lhs_vd && !lhs_is_ref) {
             update_alias_for_decl(lhs_vd, rhs, st);
-            update_ref_lambda_for_var(lhs_vd, rhs, st);
         } else if (!lhs_alias.vars.empty()) {
             if (lhs_alias.is_must_alias && lhs_alias.vars.size() == 1) {
                 update_alias_for_decl(lhs_alias.vars[0], rhs, st);
@@ -5218,7 +5654,8 @@ private:
             if (callee) {
                 for (unsigned i = arg_offset; i < ocall->getNumArgs(); ++i) {
                     const unsigned pidx = i - arg_offset;
-                    if (param_has_async_retained(callee, pidx)) {
+                    if (param_has_async_retained(callee, pidx) ||
+                        param_is_by_value_std_function(callee, pidx)) {
                         check_escaping_lambda_expr(ocall->getArg(i), st, emit_diags);
                     }
                     if (pidx < callee->getNumParams()) {
@@ -5319,7 +5756,8 @@ private:
             // Check (c): async-retained method parameter or member container storing callback.
             if (md) {
                 for (unsigned i = 0; i < mcall->getNumArgs(); ++i) {
-                    if (param_has_async_retained(md, i + param_offset)) {
+                    if (param_has_async_retained(md, i + param_offset) ||
+                        param_is_by_value_std_function(md, i + param_offset)) {
                         check_escaping_lambda_expr(mcall->getArg(i), st, emit_diags);
                     }
                 }
@@ -5474,10 +5912,14 @@ private:
                 }
             }
 
-            // Capture incoming MoveState for `std::exchange(obj, new_val)` BEFORE `consume_moved_expr`
-            // marks `new_val` (if `std::move(q)`) as Moved.
+            // Capture incoming MoveState and pre-exchange callback/borrow state for
+            // `std::exchange(obj, new_val)` BEFORE `consume_moved_expr` or updating `obj`.
             MoveState exchange_incoming = MoveState::Valid;
+            bool exchange_old_ref_lambda = false;
+            bool exchange_old_local_borrow = false;
             if (is_std_exchange) {
+                exchange_old_ref_lambda = find_escaping_lambda(call->getArg(0), st).has_value();
+                exchange_old_local_borrow = expr_borrows_local_storage(call->getArg(0), st);
                 const Expr* new_val = strip_place_casts(call->getArg(1));
                 while (const auto* inner_call = dyn_cast_or_null<CallExpr>(new_val)) {
                     if (is_std_move_or_forward_call(inner_call) && inner_call->getNumArgs() == 1) {
@@ -5490,12 +5932,14 @@ private:
                 exchange_incoming = compute_incoming_move_state(val_targets, st);
             }
 
-            // Check (c): std::async or SAFECPP_ASYNC_RETAINED sink.
+            // Check (c): std::async, SAFECPP_ASYNC_RETAINED sink, or by-value std::function param.
             const bool is_std_async =
                 callee && callee->isInStdNamespace() && callee->getIdentifier() &&
                 callee->getName() == "async";
             for (unsigned i = 0; i < call->getNumArgs(); ++i) {
-                if (is_std_async || (callee && param_has_async_retained(callee, i))) {
+                if (is_std_async ||
+                    (callee && (param_has_async_retained(callee, i) ||
+                                param_is_by_value_std_function(callee, i)))) {
                     check_escaping_lambda_expr(call->getArg(i), st, emit_diags);
                 }
             }
@@ -5513,15 +5957,29 @@ private:
                 }
             }
 
-            // `std::exchange(obj, new_val)` replaces `obj` with `new_val`.
+            // `std::exchange(obj, new_val)` replaces `obj` with `new_val` and returns `obj`'s
+            // pre-exchange value.
             if (is_std_exchange) {
-                if (is_escaping_assignment_target(call->getArg(0))) {
+                if (exchange_old_ref_lambda) {
+                    st.exchange_ref_lambdas.insert(call);
+                } else {
+                    st.exchange_ref_lambdas.erase(call);
+                }
+                if (exchange_old_local_borrow) {
+                    st.exchange_local_borrows.insert(call);
+                } else {
+                    st.exchange_local_borrows.erase(call);
+                }
+                const CallbackVarTargets ex_targets =
+                    resolve_callback_targets(call->getArg(0), st);
+                const bool tracks_ex_target =
+                    !ex_targets.vars.empty() && !ex_targets.may_be_unknown;
+                if (ex_targets.may_escape ||
+                    (!tracks_ex_target && is_std_function_expr(call->getArg(0)))) {
                     check_escaping_lambda_expr(call->getArg(1), st, emit_diags);
                 }
-                if (const VarDecl* ex_vd = extract_direct_local_var(call->getArg(0))) {
-                    if (!ex_vd->getType()->isReferenceType()) {
-                        update_ref_lambda_for_var(ex_vd, call->getArg(1), st);
-                    }
+                if (!ex_targets.vars.empty()) {
+                    update_ref_lambda_for_targets(ex_targets, call->getArg(1), st);
                 }
                 const MovableTargets obj_movable = resolve_movable_targets(call->getArg(0), st);
                 if (obj_movable.is_must_alias && obj_movable.vars.size() == 1) {

@@ -7178,6 +7178,30 @@ void good_rule_c_evaluated_builtin_assignment(u8 secret SAFECPP_SENSITIVE) {
     if (out) use_public(6);
 }
 
+void good_rule_c_unevaluated_builtin_result(u8 secret SAFECPP_SENSITIVE) {
+    unsigned out = __builtin_constant_p(secret);
+    if (out) use_public(8);
+}
+
+void good_rule_c_unevaluated_builtin_pointer_offset(u8 secret SAFECPP_SENSITIVE) {
+    static const u8 table[] = {1, 2, 3, 4};
+    const u8* p = table + __builtin_constant_p(secret);
+    use_public(*p);
+}
+
+void bad_rule_c_evaluated_builtin_result(u8 secret SAFECPP_SENSITIVE) {
+    unsigned out = __builtin_expect(secret, 0);
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(9);
+}
+
+void bad_rule_c_evaluated_builtin_pointer_offset(u8 secret SAFECPP_SENSITIVE) {
+    static const u8 table[] = {1, 2, 3, 4};
+    const u8* p = table + __builtin_expect(secret, 0);
+    // expected-warning@+1 {{[crypto] secret-dependent pointer offset dereference (cache-timing side-channel)}}
+    use_public(*p);
+}
+
 void bad_rule_c_generic_unselected_assignment(u8 secret SAFECPP_SENSITIVE) {
     u8 out = secret;
     u8 ignored = _Generic(0, int: 0u, default: (out = 0u));

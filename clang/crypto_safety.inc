@@ -3803,6 +3803,11 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             return expr_is_sensitive(convert->getSrcExpr(), state, depth + 1);
 
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            // These builtins inspect their arguments only for compile-time
+            // properties. Their runtime result is not sensitive to the
+            // argument's value, including when queried from declaration
+            // transfer rather than CFG statement transfer.
+            if (call->isUnevaluatedBuiltinCall(context)) return false;
             if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call);
                 mcall && is_metadata_method_call(mcall))
                 return false;

@@ -564,6 +564,38 @@ void bad_derived_subspan(std::vector<int>& v) {
     use_int(sub[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
 }
 
+void bad_member_swap_arg_then_clear(std::vector<int>& a, std::vector<int>& b) {
+    auto it = b.begin();
+    a.swap(b);
+    a.clear();
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_member_swap_arg_view(std::string& a, std::string& b) {
+    std::string_view sv = b;
+    a.swap(b);
+    use_sv(sv); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_member_swap_receiver(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    a.swap(b);
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_member_self_swap(std::vector<int>& a) {
+    auto it = a.begin();
+    a.swap(a);
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_std_swap_arg_then_clear(std::vector<int>& a, std::vector<int>& b) {
+    auto it = b.begin();
+    std::swap(a, b);
+    a.clear();
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
 // Negative tests for Check (b):
 void ok_value_copy_not_alias(std::vector<int>& v) {
     int x = v.front();
@@ -643,6 +675,20 @@ void ok_string_view_literal(std::string& s) {
     use_sv(sv);
 }
 
+void ok_member_swap_unrelated_container(std::vector<int>& a, std::vector<int>& b,
+                                        std::vector<int>& c) {
+    auto it = c.begin();
+    a.swap(b);
+    use_int(*it);
+}
+
+void ok_member_swap_rebind_after(std::vector<int>& a, std::vector<int>& b) {
+    auto it = b.begin();
+    a.swap(b);
+    it = b.begin();
+    use_int(*it);
+}
+
 // ============================================================================
 // Check (c): Escaping lambda reference/this capture
 // ============================================================================
@@ -658,6 +704,41 @@ template <typename F>
 void run_sync(F&& cb) {
     cb();
 }
+
+struct AsyncOperatorSink {
+    template <typename F>
+    void operator()(SAFECPP_ASYNC_RETAINED F&& cb) const {
+        (void)cb;
+    }
+    template <typename SyncF, typename AsyncF>
+    void operator()(SyncF&& sync_cb, SAFECPP_ASYNC_RETAINED AsyncF&& async_cb) const {
+        sync_cb();
+        (void)async_cb;
+    }
+    template <typename F>
+    AsyncOperatorSink& operator+=(SAFECPP_ASYNC_RETAINED F&& cb) {
+        (void)cb;
+        return *this;
+    }
+    template <typename F>
+    AsyncOperatorSink& operator=(SAFECPP_ASYNC_RETAINED F&& cb) {
+        (void)cb;
+        return *this;
+    }
+};
+
+template <typename F>
+AsyncOperatorSink& operator<<(AsyncOperatorSink& sink, SAFECPP_ASYNC_RETAINED F&& cb) {
+    (void)cb;
+    return sink;
+}
+
+struct SyncOperatorSink {
+    template <typename F>
+    void operator()(F&& cb) const {
+        cb();
+    }
+};
 
 auto bad_return_default_ref() {
     int x = 10;
@@ -716,6 +797,39 @@ void bad_std_async() {
 void bad_async_retained_sink() {
     int x = 1;
     schedule_async([&x]() { ++x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_async_retained_member_call_op() {
+    int x = 1;
+    AsyncOperatorSink sink;
+    sink([&x]() { ++x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_async_retained_member_plus_eq_op() {
+    int x = 1;
+    AsyncOperatorSink sink;
+    auto cb = [&]() { ++x; };
+    sink += cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_async_retained_free_shift_op() {
+    int x = 1;
+    AsyncOperatorSink sink;
+    sink << [&x]() { ++x; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_async_retained_member_assign_op() {
+    int x = 1;
+    AsyncOperatorSink sink;
+    sink = [&x]() { ++x; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_async_retained_member_second_param_only() {
+    int x = 1;
+    AsyncOperatorSink sink;
+    sink(
+        [&x]() { ++x; },
+        [&x]() { ++x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
 }
 
 void bad_std_function_ctor() {
@@ -798,6 +912,22 @@ void ok_thread_by_value() {
 void ok_async_retained_by_value() {
     int x = 1;
     schedule_async([x]() { use_int(x); });
+}
+
+void ok_async_retained_operators_by_value() {
+    int x = 1;
+    AsyncOperatorSink sink;
+    sink([x]() { use_int(x); });
+    sink([&x]() { ++x; }, [x]() { use_int(x); });
+    sink += [x]() { use_int(x); };
+    sink << [x]() { use_int(x); };
+    sink = [x]() { use_int(x); };
+}
+
+void ok_sync_operator_ref_lambda() {
+    int x = 1;
+    SyncOperatorSink sync_sink;
+    sync_sink([&x]() { ++x; });
 }
 
 void ok_generic_lambda_escaping_inner() {

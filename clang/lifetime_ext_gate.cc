@@ -1130,11 +1130,15 @@ private:
         check_and_transfer(rhs, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts, false);
         if (st.terminated) return;
 
-        // Check (c): escaping lambda assigned to global/static/member/out-param or std::function.
+        // Check (c): escaping lambda assigned to global/static/member/out-param, std::function,
+        // or SAFECPP_ASYNC_RETAINED operator=.
         if (is_escaping_assignment_target(lhs)) {
             check_escaping_lambda_expr(rhs, st, emit_diags);
         }
-        if (assign_md && is_std_function_record(assign_md->getParent())) {
+        if (assign_md &&
+            (is_std_function_record(assign_md->getParent()) ||
+             param_has_async_retained(
+                 assign_md, assign_md->isExplicitObjectMemberFunction() ? 1u : 0u))) {
             check_escaping_lambda_expr(rhs, st, emit_diags);
         }
 
@@ -1337,11 +1341,16 @@ private:
                 }
             }
 
+            // Check (c): SAFECPP_ASYNC_RETAINED parameter on overloaded operator.
             // Check (e): non-const T&& parameter consumes std::move(x).
             if (callee) {
-                const unsigned arg_offset = md ? 1u : 0u;
+                const unsigned arg_offset =
+                    (md && !md->isExplicitObjectMemberFunction()) ? 1u : 0u;
                 for (unsigned i = arg_offset; i < ocall->getNumArgs(); ++i) {
                     const unsigned pidx = i - arg_offset;
+                    if (param_has_async_retained(callee, pidx)) {
+                        check_escaping_lambda_expr(ocall->getArg(i), st, emit_diags);
+                    }
                     if (pidx < callee->getNumParams()) {
                         const ParmVarDecl* param = callee->getParamDecl(pidx);
                         if (param && param->getType()->isRValueReferenceType() &&
@@ -1421,9 +1430,18 @@ private:
             }
 
             // Check (b): container mutation invalidates all derived aliases.
+            // Member `swap(other)` mutates both the receiver and the argument container.
             if (md && is_container_mutating_method(md) && obj) {
-                if (auto ck = extract_container_key(obj, st)) {
-                    st.invalidate_container(*ck);
+                const std::optional<ContainerKey> obj_ck = extract_container_key(obj, st);
+                if (obj_ck) {
+                    st.invalidate_container(*obj_ck);
+                }
+                if (md->getIdentifier() && md->getName() == "swap" && mcall->getNumArgs() == 1) {
+                    if (auto arg_ck = extract_container_key(mcall->getArg(0), st)) {
+                        if (!obj_ck || *arg_ck != *obj_ck) {
+                            st.invalidate_container(*arg_ck);
+                        }
+                    }
                 }
             }
 
@@ -1484,12 +1502,24 @@ private:
                 }
             }
 
-            // `std::swap(a, b)` mutates both containers if they are containers.
-            if (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
-                callee->getName() == "swap" && call->getNumArgs() == 2) {
+            // `swap(a, b)` (including `std::swap` and ADL `swap`) mutates both containers.
+            if (callee && callee->getIdentifier() && callee->getName() == "swap" &&
+                call->getNumArgs() == 2) {
+                std::optional<ContainerKey> first_ck;
                 for (unsigned i = 0; i < 2; ++i) {
+                    const bool mutating_param =
+                        callee->isInStdNamespace() ||
+                        (i < callee->getNumParams() &&
+                         callee->getParamDecl(i)->getType()->isLValueReferenceType() &&
+                         !callee->getParamDecl(i)->getType().getNonReferenceType().isConstQualified());
+                    if (!mutating_param) continue;
                     if (auto ck = extract_container_key(call->getArg(i), st)) {
-                        st.invalidate_container(*ck);
+                        if (i == 0) {
+                            first_ck = ck;
+                            st.invalidate_container(*ck);
+                        } else if (!first_ck || *ck != *first_ck) {
+                            st.invalidate_container(*ck);
+                        }
                     }
                 }
             }

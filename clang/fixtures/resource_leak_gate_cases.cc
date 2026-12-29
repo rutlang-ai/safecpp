@@ -524,6 +524,37 @@ void ok_noreturn_unconditional() {
     fatal_trap("always fatal");
 }
 
+void ok_cond_assign_same_var(bool choose) {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int b = choose ? fd : fd;
+    close(b);
+}
+
+void ok_cond_assign_alias(bool choose) {
+    int a = open("a", 0);
+    if (a < 0) return;
+    int alias_of_a = a;
+    int b = choose ? a : alias_of_a;
+    close(b);
+}
+
+void ok_param_reassigned_and_closed(int fd) {
+    fd = open("a", 0);
+    if (fd < 0) return;
+    close(fd);
+}
+
+void ok_param_borrow(int fd) {
+    char buf[4];
+    (void)read(fd, buf, sizeof(buf));
+}
+
+void ok_param_borrowed_close_and_release(int fd, GpuHandle* h) {
+    close(fd);
+    release_gpu(h);
+}
+
 // ============================================================================
 // 2. Clean (no warning) Escape cases
 // ============================================================================
@@ -613,6 +644,10 @@ void ok_escape_field_out_array(FdHolder& holder, int* out_ptr, int& out_ref, int
 
     int f4 = open("4", 0);
     arr[0] = f4;
+}
+
+void ok_escape_out_ref_direct(int& fd) {
+    fd = open("a", 0);
 }
 
 void ok_escape_annotation() {
@@ -883,6 +918,24 @@ void bad_escape_global_ternary_distinct(bool choose) {
     g_fd = choose ? a : b;
 }  // expected-warning 2 {{resource handle leaked without release}}
 
+void bad_cond_assign_one_sentinel(bool ok) {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int b = ok ? fd : -1;
+    if (b >= 0) close(b);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_param_reassigned_leak(int fd) {
+    fd = open("a", 0);
+    if (fd < 0) return;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_param_transferred_local_leak(int fd) {
+    int local = open("a", 0);
+    if (local < 0) return;
+    fd = local;
+}  // expected-warning {{resource handle leaked without release}}
+
 // ============================================================================
 // 5. Overwrite leak ("overwriting open resource handle leaks previous resource")
 // ============================================================================
@@ -1039,6 +1092,23 @@ void bad_double_close_dup3_ret_and_dst() {
 void bad_double_close_param(int fd) {
     close(fd);
     close(fd);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_cond_assign_same_var(bool choose) {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int b = choose ? fd : fd;
+    close(b);
+    close(fd);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_cond_assign_alias(bool choose) {
+    int a = open("a", 0);
+    if (a < 0) return;
+    int alias_of_a = a;
+    int b = choose ? a : alias_of_a;
+    close(b);
+    close(a);  // expected-warning {{double release/close of resource handle}}
 }
 
 // ============================================================================

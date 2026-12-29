@@ -1385,6 +1385,10 @@ private:
             if (!t.has_resource && !f.has_resource) return {};
             ResourceValue merged = t.has_resource ? t.value : ResourceValue::unowned();
             merged.join_from(f.has_resource ? f.value : ResourceValue::unowned());
+            const VarDecl* source_var = nullptr;
+            if (t.source_var && f.source_var && state.are_aliased(t.source_var, f.source_var)) {
+                source_var = t.value.may_be_open() ? t.source_var : f.source_var;
+            }
             const VarDecl* adopted = nullptr;
             if (t.adopted_var && !f.has_resource) {
                 adopted = t.adopted_var;
@@ -1393,7 +1397,7 @@ private:
             } else if (t.adopted_var == f.adopted_var) {
                 adopted = t.adopted_var;
             }
-            return RhsInfo{merged, nullptr, adopted, true};
+            return RhsInfo{merged, source_var, adopted, true};
         }
 
         if (const auto* bin = dyn_cast<BinaryOperator>(rhs)) {
@@ -1462,11 +1466,16 @@ private:
             }
             state.vars[dst] = info.value;
             if (info.value.may_be_open()) {
-                // Mark source as Escaped so only dst warns if leaked, while keeping alias link
-                // so closing either src or dst closes both.
-                ResourceValue& src_rv = state.vars[info.source_var];
-                src_rv.bits = static_cast<uint8_t>((src_rv.bits & ~ResourceValue::BitOpen) |
-                                                   ResourceValue::BitEscaped);
+                // Mark source (and any open aliases in its group) as Escaped so only dst warns
+                // if leaked, while keeping alias link so closing any alias closes all.
+                for (const VarDecl* member : state.alias_group(info.source_var)) {
+                    auto it = state.vars.find(member);
+                    if (it != state.vars.end() && it->second.may_be_open()) {
+                        it->second.bits = static_cast<uint8_t>(
+                            (it->second.bits & ~ResourceValue::BitOpen) |
+                            ResourceValue::BitEscaped);
+                    }
+                }
             }
             // Preserve alias-group membership even when src already transferred Open ownership
             // to another alias (e.g. `int b = a; int c = a; close(c); close(b);`).
@@ -2235,10 +2244,13 @@ private:
                 }
             }
 
-            // Safety net at CFG Exit block for any open local variable without CFGLifetimeEnds.
+            // Safety net at CFG Exit block for any open local variable or by-value parameter
+            // without CFGLifetimeEnds. Incoming parameters start Unowned, so a by-value
+            // ParmVarDecl can only carry BitOpen if a resource was acquired or transferred into
+            // it inside the function; reference parameters escape to the caller.
             if (b == &cfg->getExit()) {
                 for (const auto& [vd, rv] : cur.vars) {
-                    if (isa<ParmVarDecl>(vd)) continue;
+                    if (isa<ParmVarDecl>(vd) && vd->getType()->isReferenceType()) continue;
                     if (rv.may_be_open()) {
                         emit(body->getEndLoc(), DiagKind::Leak, kDiagLeak, vd->getLocation());
                     }

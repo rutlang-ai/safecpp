@@ -1869,7 +1869,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 return;
             }
             if (ce->getConstructor()->isUserProvided()) {
-                set_nested_unions_unknown(state, prefix, rd, depth);
+                seed_user_provided_record_constructor(state, prefix, rd,
+                                                       ce->getConstructor(), depth);
                 return;
             }
         }
@@ -1982,6 +1983,59 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
     }
 
+    static void seed_user_provided_record_constructor(FlowState& state,
+                                                      const PathKey& prefix,
+                                                      const RecordDecl* rd,
+                                                      const CXXConstructorDecl* ctor,
+                                                      unsigned depth) {
+        set_nested_unions_unknown(state, prefix, rd, depth,
+                                  UnionState::possibly_uninitialized());
+        if (!rd || rd->isUnion() || depth > 8 || !ctor) return;
+        const auto* definition = dyn_cast_or_null<CXXConstructorDecl>(ctor->getDefinition());
+        const auto* body = definition ? dyn_cast_or_null<CompoundStmt>(definition->getBody())
+                                      : nullptr;
+        if (!body || !body->body_empty() || definition->isDelegatingConstructor()) return;
+        for (const CXXCtorInitializer* init : definition->inits()) {
+            if (init && init->getInit() && init->getInit()->HasSideEffects(ctor->getASTContext())) {
+                return;
+            }
+        }
+
+        for (const CXXCtorInitializer* init : definition->inits()) {
+            if (!init) continue;
+            PathKey child = prefix;
+            QualType target_type;
+            if (init->isMemberInitializer()) {
+                const FieldDecl* member = init->getMember();
+                if (!member) continue;
+                target_type = member->getType();
+                child.fields.push_back(member->getCanonicalDecl());
+            } else if (init->isBaseInitializer()) {
+                target_type = QualType(init->getBaseClass(), 0);
+                const RecordDecl* base_rd = target_type.getCanonicalType()->getAsRecordDecl();
+                if (!base_rd) continue;
+                child.fields.push_back(base_rd->getCanonicalDecl());
+            } else if (init->isIndirectMemberInitializer()) {
+                const IndirectFieldDecl* indirect = init->getIndirectMember();
+                if (!indirect) continue;
+                for (const NamedDecl* nd : indirect->chain()) {
+                    if (const auto* field = dyn_cast<FieldDecl>(nd)) {
+                        child.fields.push_back(field->getCanonicalDecl());
+                        target_type = field->getType();
+                    }
+                }
+            } else {
+                continue;
+            }
+            if (target_type.isNull()) continue;
+            const RecordDecl* target_rd = target_type.getCanonicalType()->getAsRecordDecl();
+            if (target_rd && record_contains_union(target_rd)) {
+                seed_union_from_init(state, child, target_type, init->getInit(), false, false,
+                                     depth + 1);
+            }
+        }
+    }
+
     static void seed_default_nested_unions(FlowState& state,
                                            const PathKey& prefix,
                                            const RecordDecl* rd,
@@ -2023,7 +2077,20 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
         if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
             if (cxx->hasUserProvidedDefaultConstructor()) {
-                set_nested_unions_unknown(state, prefix, rd, depth);
+                const CXXConstructorDecl* ctor = nullptr;
+                bool multiple_default_ctors = false;
+                for (const CXXConstructorDecl* candidate : cxx->ctors()) {
+                    if (candidate->isDefaultConstructor()) {
+                        if (ctor) multiple_default_ctors = true;
+                        ctor = candidate;
+                    }
+                }
+                if (multiple_default_ctors) {
+                    set_nested_unions_unknown(state, prefix, rd, depth,
+                                              UnionState::possibly_uninitialized());
+                } else {
+                    seed_user_provided_record_constructor(state, prefix, rd, ctor, depth);
+                }
                 return;
             }
             for (const CXXBaseSpecifier& base : cxx->bases()) {

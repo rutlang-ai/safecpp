@@ -8089,6 +8089,44 @@ int reject_nested_opaque_constructor_common_sequence() {
     return h.u.a.x;  // expected-warning {{unproven active union member 'a' on read}}
 }
 
+struct EnclosingCtorA { int x; };
+struct EnclosingCtorB { int x; };
+union EnclosingCtorU {
+    EnclosingCtorA a;
+    EnclosingCtorB b;
+};
+struct EnclosingCtorEndedLifetime {
+    EnclosingCtorU u;
+    EnclosingCtorEndedLifetime() : u{.a = {42}} { u.a.~EnclosingCtorA(); }
+};
+
+int reject_enclosing_constructor_ended_union_lifetime() {
+    EnclosingCtorEndedLifetime h;
+    return h.u.a.x;  // expected-warning {{unproven active union member 'a' on read}}
+}
+
+struct EnclosingCtorEstablished {
+    EnclosingCtorU u;
+    EnclosingCtorEstablished() : u{.a = {42}} {}
+};
+
+int ok_enclosing_constructor_established_common_sequence() {
+    EnclosingCtorEstablished h;
+    return h.u.b.x;
+}
+
+union EnclosingCtorWriteU { int a; float b; };
+struct EnclosingCtorLaterInitializerWrite {
+    EnclosingCtorWriteU u;
+    int n;
+    EnclosingCtorLaterInitializerWrite() : u{.a = 1}, n((u.b = 2.0f, 0)) {}
+};
+
+int reject_enclosing_constructor_later_initializer_write() {
+    EnclosingCtorLaterInitializerWrite h;
+    return h.u.a;  // expected-warning {{unproven active union member 'a' on read}}
+}
+
 union ConstructorAnonymousMemberU {
     union {
         int a;

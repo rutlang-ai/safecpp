@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <strings.h>
@@ -1580,6 +1581,415 @@ int good_std_opt_move_ctor_preserves_src() {
     std::optional<int> opt2(std::move(opt));
     (void)opt2;
     return *opt;
+}
+
+// Erased callables (std::function / move_only_function / FunctionRef / std::ref /
+// custom const-operator() functors / function pointers) capturing escaped optionals.
+struct SimpleFunctionRef {
+    void* obj;
+    void (*fn)(void*);
+
+    template <typename F>
+    explicit SimpleFunctionRef(F& f)
+        : obj(&f), fn([](void* p) { (*static_cast<F*>(p))(); }) {}
+
+    void operator()() const { fn(obj); }
+};
+
+struct OptRefConstFunctor {
+    std::optional<int>& target;
+    void operator()() const { target.reset(); }
+};
+
+struct OptPtrConstFunctor {
+    std::optional<int>* target;
+    void operator()() const { target->reset(); }
+};
+
+struct HolderRefConstFunctor {
+    OptHolder& target;
+    void operator()() const { target.opt.reset(); }
+};
+
+struct HolderPtrConstFunctor {
+    OptHolder* target;
+    void operator()() const { target->opt.reset(); }
+};
+
+struct OptCtorConstFunctor {
+    std::optional<int>& target;
+    explicit OptCtorConstFunctor(std::optional<int>& t) : target(t) {}
+    void operator()() const { target.reset(); }
+};
+
+struct HolderPtrCtorConstFunctor {
+    OptHolder* target;
+    explicit HolderPtrCtorConstFunctor(OptHolder* t) : target(t) {}
+    void operator()() const { target->opt.reset(); }
+};
+
+struct MutOptFunctor {
+    std::optional<int>& target;
+    void operator()() { target.reset(); }
+};
+
+struct ConstOptRefFunctor {
+    const std::optional<int>& target;
+    bool operator()() const { return target.has_value(); }
+};
+
+struct ConstOptPtrFunctor {
+    const std::optional<int>* target;
+    bool operator()() const { return target->has_value(); }
+};
+
+struct ConstOptCtorFunctor {
+    const std::optional<int>& target;
+    explicit ConstOptCtorFunctor(const std::optional<int>& t) : target(t) {}
+    bool operator()() const { return target.has_value(); }
+};
+
+struct ConstExecutor {
+    void invoke(const std::function<void()>& f) const { f(); }
+};
+
+struct ConstHolderViewPtr {
+    const OptHolder* p;
+    const OptHolder& operator*() const { return *p; }
+    const OptHolder* operator->() const { return p; }
+};
+
+void run_std_function(const std::function<void()>& f);
+void noop_free_fn();
+std::optional<int> g_erased_opt;
+std::optional<int>* g_erased_opt_ptr = nullptr;
+void clear_g_erased_opt_ptr();
+
+// Positive cases: erased callables & const operator() functors (must warn)
+int bad_opt_std_function_ref_reset() {
+    std::optional<int> opt;
+    std::function<void()> clear = [&opt] { opt.reset(); };
+    opt.emplace(1);
+    clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_std_function_explicit_call_op() {
+    std::optional<int> opt;
+    std::function<void()> clear;
+    clear = [&opt] { opt.reset(); };
+    opt.emplace(1);
+    clear.operator()();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+#if defined(__cpp_lib_move_only_function) && __cpp_lib_move_only_function >= 202110L
+int bad_opt_move_only_function_reset() {
+    std::optional<int> opt;
+    std::move_only_function<void()> clear = [&opt] { opt.reset(); };
+    opt.emplace(1);
+    clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_move_only_function_const_reset() {
+    std::optional<int> opt;
+    std::move_only_function<void() const> clear = [&opt] { opt.reset(); };
+    opt.emplace(1);
+    clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+#endif
+
+int bad_opt_function_ref_reset() {
+    std::optional<int> opt;
+    auto lam = [&opt] { opt.reset(); };
+    SimpleFunctionRef clear(lam);
+    opt.emplace(1);
+    clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_holder_std_function_ref_reset() {
+    OptHolder h;
+    std::function<void()> clear = [&h] { h.opt.reset(); };
+    h.opt.emplace(1);
+    clear();
+    return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_nested_holder_std_function_ref_reset() {
+    OuterOptHolder oh;
+    std::function<void()> clear = [&oh] { oh.inner.opt.reset(); };
+    oh.inner.opt.emplace(1);
+    clear();
+    return *oh.inner.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+struct OptMemberStdFunction {
+    std::optional<int> opt;
+    int bad_reset() {
+        std::function<void()> clear = [this] { opt.reset(); };
+        opt.emplace(1);
+        clear();
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+};
+
+int bad_expected_std_function_ref_unexpected() {
+    std::expected<int, int> exp = std::unexpected(0);
+    std::function<void()> fail = [&exp] { exp = std::unexpected(9); };
+    exp = 1;
+    fail();
+    return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_cached_bool_std_function_ref_mutate(std::optional<int> opt) {
+    bool ok = false;
+    std::function<void()> mutate = [&ok] { ok = true; };
+    ok = opt.has_value();
+    mutate();
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_global_opt_std_function_reset() {
+    std::function<void()> clear = [] { g_erased_opt.reset(); };
+    g_erased_opt.emplace(1);
+    clear();
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_ref_const_functor_reset() {
+    std::optional<int> opt;
+    OptRefConstFunctor clear{opt};
+    opt.emplace(1);
+    clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_ptr_const_functor_reset() {
+    std::optional<int> opt;
+    OptPtrConstFunctor clear{&opt};
+    opt.emplace(1);
+    clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_holder_ref_const_functor_reset() {
+    OptHolder h;
+    HolderRefConstFunctor clear{h};
+    h.opt.emplace(1);
+    clear();
+    return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_holder_ptr_const_functor_reset() {
+    OptHolder h;
+    HolderPtrConstFunctor clear{&h};
+    h.opt.emplace(1);
+    clear();
+    return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_ctor_const_functor_reset() {
+    std::optional<int> opt;
+    OptCtorConstFunctor clear(opt);
+    opt.emplace(1);
+    clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_holder_ptr_ctor_const_functor_reset() {
+    OptHolder h;
+    HolderPtrCtorConstFunctor clear(&h);
+    h.opt.emplace(1);
+    clear();
+    return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_std_ref_captured_by_value() {
+    std::optional<int> opt;
+    auto r = std::ref(opt);
+    std::function<void()> clear = [r] { r.get().reset(); };
+    opt.emplace(1);
+    clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_holder_std_ref_captured_by_value() {
+    OptHolder h;
+    auto r = std::ref(h);
+    std::function<void()> clear = [r] { r.get().opt.reset(); };
+    h.opt.emplace(1);
+    clear();
+    return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_std_ref_wrapping_mut_functor() {
+    std::optional<int> opt;
+    MutOptFunctor mf{opt};
+    auto clear = std::ref(mf);
+    opt.emplace(1);
+    clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_std_ref_direct_reset() {
+    std::optional<int> opt;
+    auto r = std::ref(opt);
+    opt.emplace(1);
+    r.get().reset();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_std_bind_member_reset() {
+    std::optional<int> opt;
+    auto clear = std::bind(&std::optional<int>::reset, &opt);
+    opt.emplace(1);
+    clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_fn_ptr_via_global_ptr() {
+    std::optional<int> opt;
+    g_erased_opt_ptr = &opt;
+    void (*fp)() = &clear_g_erased_opt_ptr;
+    opt.emplace(1);
+    fp();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_std_function_passed_to_helper() {
+    std::optional<int> opt;
+    std::function<void()> clear = [&opt] { opt.reset(); };
+    opt.emplace(1);
+    run_std_function(clear);
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_std_function_via_std_invoke() {
+    std::optional<int> opt;
+    std::function<void()> clear = [&opt] { opt.reset(); };
+    opt.emplace(1);
+    std::invoke(clear);
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_std_function_via_const_executor() {
+    std::optional<int> opt;
+    std::function<void()> clear = [&opt] { opt.reset(); };
+    opt.emplace(1);
+    ConstExecutor ex;
+    ex.invoke(clear);
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_ptr_param_by_value_in_std_function(std::optional<int>* p) {
+    std::function<void()> clear = [p] { p->reset(); };
+    if (p && p->has_value()) {
+        clear();
+        return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+// Negative cases: unescaped optionals, const captures/functors, pure const operators (must NOT warn)
+int good_unescaped_opt_across_erased_callbacks() {
+    std::optional<int> opt = 1;
+    std::function<void()> noop = [] {};
+    noop();
+    auto lam = [] {};
+    SimpleFunctionRef ref(lam);
+    ref();
+    void (*fp)() = &noop_free_fn;
+    fp();
+    return *opt;
+}
+
+int good_unescaped_sibling_opt_across_std_function() {
+    std::optional<int> escaped;
+    std::optional<int> safe = 2;
+    std::function<void()> clear = [&escaped] { escaped.reset(); };
+    escaped.emplace(1);
+    clear();
+    return *safe;
+}
+
+int good_const_and_by_value_captures_in_std_function() {
+    const std::optional<int> copt = 1;
+    std::function<int()> read_const = [&copt] { return *copt; };
+    (void)read_const();
+
+    std::optional<int> vopt = 2;
+    std::function<bool()> read_val = [vopt] { return vopt.has_value(); };
+    (void)read_val();
+
+    auto cref = std::cref(vopt);
+    std::function<bool()> read_cref = [cref] { return cref.get().has_value(); };
+    (void)read_cref();
+
+    return *copt + *vopt;
+}
+
+int good_const_ref_and_ptr_functors_preserve_opt() {
+    std::optional<int> opt = 1;
+    ConstOptRefFunctor f1{opt};
+    ConstOptPtrFunctor f2{&opt};
+    ConstOptCtorFunctor f3(opt);
+    (void)f1();
+    (void)f2();
+    (void)f3();
+    return *opt;
+}
+
+int good_pure_const_ops_preserve_escaped_opt() {
+    OptHolder h;
+    std::function<void()> clear = [&h] { h.opt.reset(); };
+    h.opt.emplace(1);
+
+    // Copying std::function without invoking it must preserve engagement.
+    std::function<void()> clear_copy = clear;
+    (void)clear_copy;
+
+    // Pure non-mutating const operators (==, !=, const [], ->, *) must preserve engagement.
+    OptHolder other;
+    (void)(h == other);
+    (void)(h != other);
+    const OptHolder& ch = h;
+    (void)ch[0];
+    ConstHolderViewPtr vp{&h};
+    (void)(*vp == other);
+    (void)vp->opt.has_value();
+    (void)(h.opt == std::optional<int>(1));
+    (void)(h.opt != std::optional<int>(2));
+
+    // Repeated non-const dereference of an escaped optional must not self-invalidate.
+    int a = *h.opt;
+    int b = *h.opt;
+    return a + b;
+}
+
+int good_rechecked_after_std_function() {
+    std::optional<int> opt;
+    std::function<void()> clear = [&opt] { opt.reset(); };
+    opt.emplace(1);
+    clear();
+    if (opt.has_value()) {
+        return *opt;
+    }
+    return 0;
+}
+
+int good_const_ref_param_across_std_function(const std::optional<int>& opt,
+                                             const std::function<int(int)>& transform) {
+    if (opt.has_value()) {
+        int x = transform(*opt);
+        return x + *opt;
+    }
+    return 0;
 }
 
 // ============================================================================

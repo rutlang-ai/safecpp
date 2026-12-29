@@ -1780,6 +1780,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
     llvm::DenseSet<const FunctionDecl*> analyzed_functions;
     llvm::DenseSet<const Decl*> visited_lambda_specs;
     llvm::DenseMap<const CXXRecordDecl*, bool> optional_cache;
+    llvm::DenseMap<const CXXRecordDecl*, bool> callable_cache;
     const FunctionDecl* current_opt_fn = nullptr;
 
     void report(SourceLocation loc, SourceRange range, DiagKind kind, llvm::StringRef message) {
@@ -1867,6 +1868,40 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             return is_optional_like_record(rd);
         }
         return false;
+    }
+
+    bool record_has_call_operator(const CXXRecordDecl* def, unsigned depth = 0) {
+        if (!def || depth > 4) return false;
+        if (def->isLambda()) return true;
+        for (const Decl* d : def->decls()) {
+            if (const auto* md = dyn_cast<CXXMethodDecl>(d)) {
+                if (md->getOverloadedOperator() == OO_Call) return true;
+            } else if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(d)) {
+                if (const FunctionDecl* pat = ftd->getTemplatedDecl();
+                    pat && pat->getOverloadedOperator() == OO_Call) {
+                    return true;
+                }
+            }
+        }
+        for (const CXXBaseSpecifier& base : def->bases()) {
+            if (const CXXRecordDecl* base_rd = base.getType()->getAsCXXRecordDecl()) {
+                if (record_has_call_operator(base_rd->getDefinition(), depth + 1)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool is_callable_record(const CXXRecordDecl* rd) {
+        if (!rd) return false;
+        const CXXRecordDecl* def = rd->getDefinition();
+        if (!def) return false;
+        const auto it = callable_cache.find(def);
+        if (it != callable_cache.end()) return it->second;
+        const bool result = record_has_call_operator(def);
+        callable_cache[def] = result;
+        return result;
     }
 
     static const Expr* unwrap_place_identity(const Expr* e) {
@@ -2646,25 +2681,96 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         }
     }
 
-    void handle_mutable_ptr_init_or_assign(const Expr* rhs, OptCfgState& st) {
-        const Expr* target = unwrap_addr_of_expr(rhs);
-        if (!target) return;
-        target = strip_place_casts(target);
-        if (!target) return;
-        if (is_optional_like_type(target->getType())) {
-            if (auto pk = extract_opt_place(target, true, st)) {
+    void record_escaped_mutable_ref(const Expr* init, QualType nr_ty, OptCfgState& st) {
+        if (!init || nr_ty.isNull() || nr_ty.isConstQualified()) return;
+        if (nr_ty->isBooleanType()) {
+            invalidate_escaped_bools_in_expr(init, st, /*mark_escaped=*/true);
+        } else if (is_optional_like_type(nr_ty)) {
+            if (auto pk = extract_opt_place(init, true, st)) {
                 st.escaped_places.insert(*pk);
+            } else {
+                record_escaped_opt_places(init, st);
             }
-        } else if (target->getType()->isBooleanType()) {
-            invalidate_escaped_bools_in_expr(target, st, /*mark_escaped=*/true);
-        } else if (const auto* dre = dyn_cast<DeclRefExpr>(target)) {
-            if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
-                const OptPlaceKey base_pk = st.resolve_place(OptPlaceKey{vd, nullptr, nullptr});
-                for (const auto& entry : st.places) {
-                    if (entry.first.base == base_pk.base &&
-                        (base_pk.field1 == nullptr || entry.first.field1 == base_pk.field1)) {
-                        st.escaped_places.insert(entry.first);
+        } else if (const RecordDecl* rd = nr_ty->getAsRecordDecl()) {
+            if (is_this_object_expr(init)) {
+                if (const auto* cur_md = dyn_cast_or_null<CXXMethodDecl>(current_opt_fn);
+                    cur_md && !cur_md->isConst()) {
+                    record_escaped_opt_fields_of_record(
+                        OptPlaceKey{nullptr, nullptr, nullptr}, rd, st);
+                }
+            } else if (auto pk = extract_opt_place(init, true, st)) {
+                record_escaped_opt_fields_of_record(*pk, rd, st);
+            }
+        } else if (nr_ty->isPointerType()) {
+            const QualType pty = nr_ty->getPointeeType();
+            if (!pty.isConstQualified()) {
+                if (auto pk = extract_opt_place(init, false, st)) {
+                    if (is_optional_like_type(pty)) {
+                        st.escaped_places.insert(*pk);
+                    } else if (const RecordDecl* rd = pty->getAsRecordDecl()) {
+                        record_escaped_opt_fields_of_record(*pk, rd, st);
                     }
+                }
+            }
+        }
+    }
+
+    void handle_mutable_ptr_init_or_assign(const Expr* rhs, OptCfgState& st) {
+        if (!rhs) return;
+        const Expr* clean_rhs = unwrap_place_identity(rhs);
+        if (clean_rhs && isa<CXXThisExpr>(clean_rhs)) {
+            if (const auto* cur_md = dyn_cast_or_null<CXXMethodDecl>(current_opt_fn);
+                cur_md && !cur_md->isConst()) {
+                if (const CXXRecordDecl* parent = cur_md->getParent()) {
+                    record_escaped_opt_fields_of_record(
+                        OptPlaceKey{nullptr, nullptr, nullptr}, parent, st);
+                }
+            }
+            return;
+        }
+        if (const Expr* target = unwrap_addr_of_expr(rhs)) {
+            target = unwrap_place_identity(target);
+            if (!target) return;
+            const QualType tty = target->getType().getNonReferenceType();
+            if (tty.isConstQualified()) return;
+            if (is_optional_like_type(tty)) {
+                if (auto pk = extract_opt_place(target, true, st)) {
+                    st.escaped_places.insert(*pk);
+                }
+            } else if (tty->isBooleanType()) {
+                invalidate_escaped_bools_in_expr(target, st, /*mark_escaped=*/true);
+            } else if (const RecordDecl* rd = tty->getAsRecordDecl()) {
+                if (is_this_object_expr(target)) {
+                    if (const auto* cur_md = dyn_cast_or_null<CXXMethodDecl>(current_opt_fn);
+                        cur_md && !cur_md->isConst()) {
+                        record_escaped_opt_fields_of_record(
+                            OptPlaceKey{nullptr, nullptr, nullptr}, rd, st);
+                    }
+                } else if (auto pk = extract_opt_place(target, true, st)) {
+                    record_escaped_opt_fields_of_record(*pk, rd, st);
+                }
+            } else if (const auto* dre = dyn_cast<DeclRefExpr>(target)) {
+                if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
+                    const OptPlaceKey base_pk =
+                        st.resolve_place(OptPlaceKey{vd, nullptr, nullptr});
+                    for (const auto& entry : st.places) {
+                        if (entry.first.base == base_pk.base &&
+                            (base_pk.field1 == nullptr || entry.first.field1 == base_pk.field1)) {
+                            st.escaped_places.insert(entry.first);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if (clean_rhs && clean_rhs->getType()->isPointerType()) {
+            const QualType pty = clean_rhs->getType()->getPointeeType();
+            if (pty.isConstQualified()) return;
+            if (auto pk = extract_opt_place(clean_rhs, false, st)) {
+                if (is_optional_like_type(pty)) {
+                    st.escaped_places.insert(*pk);
+                } else if (const RecordDecl* rd = pty->getAsRecordDecl()) {
+                    record_escaped_opt_fields_of_record(*pk, rd, st);
                 }
             }
         }
@@ -2685,16 +2791,22 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             return QualType();
         };
 
+        const bool is_copy_or_move_ctor =
+            callee && isa<CXXConstructorDecl>(callee) &&
+            cast<CXXConstructorDecl>(callee)->isCopyOrMoveConstructor();
+
         for (unsigned i = arg_offset; i < args.size(); ++i) {
             const Expr* arg = strip_transparent(args[i]);
             if (!arg) continue;
             const QualType param_ty = get_param_type(i - arg_offset);
 
-            if (const CXXRecordDecl* arg_rd =
-                    arg->getType().getNonReferenceType()->getAsCXXRecordDecl();
-                arg_rd && arg_rd->isLambda()) {
-                st.invalidate_escaped_bools();
-                st.invalidate_escaped_places();
+            if (!is_copy_or_move_ctor) {
+                if (const CXXRecordDecl* arg_rd =
+                        arg->getType().getNonReferenceType()->getAsCXXRecordDecl();
+                    arg_rd && is_callable_record(arg_rd)) {
+                    st.invalidate_escaped_bools();
+                    st.invalidate_escaped_places();
+                }
             }
 
             if (!param_ty.isNull() && param_ty->isReferenceType() &&
@@ -2788,18 +2900,88 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         }
     }
 
+    static bool is_pure_const_comparison_op(const CallExpr* call, const FunctionDecl* callee) {
+        const auto* ocall = dyn_cast<CXXOperatorCallExpr>(call);
+        if (!ocall || !callee) return false;
+        switch (ocall->getOperator()) {
+            case OO_EqualEqual:
+            case OO_ExclaimEqual:
+            case OO_Less:
+            case OO_LessEqual:
+            case OO_Greater:
+            case OO_GreaterEqual:
+            case OO_Spaceship:
+                break;
+            default:
+                return false;
+        }
+        if (const auto* md = dyn_cast<CXXMethodDecl>(callee)) {
+            if (!md->isConst()) return false;
+        }
+        for (const ParmVarDecl* param : callee->parameters()) {
+            const QualType pty = param->getType();
+            if (pty->isReferenceType() && !pty.getNonReferenceType().isConstQualified()) {
+                return false;
+            }
+            if (pty->isPointerType() && !pty->getPointeeType().isConstQualified()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     void apply_opt_call_side_effects(const CallExpr* call, OptCfgState& st) {
         const FunctionDecl* callee = call->getDirectCallee();
 
         if (callee && callee->isInStdNamespace() && callee->getIdentifier()) {
             const llvm::StringRef name = callee->getName();
-            if (name == "move" || name == "forward" || name == "addressof") return;
+            if (name == "move" || name == "forward" || name == "addressof" || name == "cref") {
+                return;
+            }
+            if (name == "ref") {
+                if (call->getNumArgs() == 1 && callee->getNumParams() >= 1) {
+                    const QualType param_ty = callee->getParamDecl(0)->getType();
+                    if (param_ty->isLValueReferenceType() &&
+                        !param_ty.getNonReferenceType().isConstQualified()) {
+                        record_escaped_mutable_ref(call->getArg(0),
+                                                   param_ty.getNonReferenceType(), st);
+                    }
+                }
+                return;
+            }
+            if (name == "bind" || name == "bind_front" || name == "bind_back") {
+                for (const Expr* arg : call->arguments()) {
+                    if (unwrap_addr_of_expr(arg)) {
+                        handle_mutable_ptr_init_or_assign(arg, st);
+                    } else if (const Expr* clean_arg = unwrap_place_identity(arg);
+                               clean_arg && clean_arg->getType()->isPointerType() &&
+                               !clean_arg->getType()->getPointeeType().isConstQualified()) {
+                        handle_mutable_ptr_init_or_assign(clean_arg, st);
+                    }
+                }
+                return;
+            }
+        }
+
+        if (is_pure_const_comparison_op(call, callee)) {
+            return;
         }
 
         if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
             const CXXRecordDecl* rd = mcall->getRecordDecl();
             const CXXMethodDecl* md = mcall->getMethodDecl();
             if (rd && md && is_optional_like_record(rd)) {
+                const OverloadedOperatorKind ook = md->getOverloadedOperator();
+                if (ook == OO_Star || ook == OO_Arrow) {
+                    return;
+                }
+                if (md->getIdentifier()) {
+                    const llvm::StringRef name = md->getName();
+                    if (name == "has_value" || name == "value" || name == "value_or" ||
+                        name == "error") {
+                        return;
+                    }
+                }
                 if (auto pk = extract_optional_member_receiver(mcall, st)) {
                     if (md->getIdentifier()) {
                         const llvm::StringRef name = md->getName();
@@ -2820,10 +3002,6 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                             }
                             return;
                         }
-                        if (name == "has_value" || name == "value" || name == "value_or" ||
-                            name == "error") {
-                            return;
-                        }
                     }
                     if (md->isConst()) return;
                 }
@@ -2834,7 +3012,12 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         }
 
         if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(call)) {
-            if (ocall->getOperator() == OO_Equal && ocall->getNumArgs() == 2) {
+            const OverloadedOperatorKind ook = ocall->getOperator();
+            if ((ook == OO_Star || ook == OO_Arrow) && ocall->getNumArgs() == 1 &&
+                is_optional_like_type(ocall->getArg(0)->getType())) {
+                return;
+            }
+            if (ook == OO_Equal && ocall->getNumArgs() == 2) {
                 const Expr* lhs = ocall->getArg(0);
                 const Expr* rhs = ocall->getArg(1);
                 if (is_optional_like_type(lhs->getType())) {
@@ -2884,7 +3067,10 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
 
         if (callee) {
             if (const auto* md = dyn_cast<CXXMethodDecl>(callee)) {
-                if (md->getParent() && md->getParent()->isLambda()) {
+                const bool is_callable_invoke =
+                    (md->getParent() && md->getParent()->isLambda()) ||
+                    md->getOverloadedOperator() == OO_Call;
+                if (is_callable_invoke) {
                     st.invalidate_escaped_bools();
                     st.invalidate_escaped_places();
                     st.invalidate_globals();
@@ -2894,6 +3080,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             }
         }
         st.invalidate_escaped_bools();
+        st.invalidate_escaped_places();
         st.invalidate_globals();
     }
 
@@ -2935,23 +3122,25 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     const QualType cap_ty = cap_vd->getType();
                     if (cap_ty->isLValueReferenceType() &&
                         !cap_ty.getNonReferenceType().isConstQualified()) {
-                        const QualType nr_ty = cap_ty.getNonReferenceType();
-                        if (nr_ty->isBooleanType()) {
-                            invalidate_escaped_bools_in_expr(ci, st, /*mark_escaped=*/true);
-                        } else if (is_optional_like_type(nr_ty)) {
-                            if (auto pk = extract_opt_place(ci, true, st)) {
-                                st.escaped_places.insert(*pk);
-                            } else {
-                                record_escaped_opt_places(ci, st);
-                            }
-                        } else if (const RecordDecl* rd = nr_ty->getAsRecordDecl()) {
-                            if (auto pk = extract_opt_place(ci, true, st)) {
-                                record_escaped_opt_fields_of_record(*pk, rd, st);
-                            }
-                        }
+                        record_escaped_mutable_ref(ci, cap_ty.getNonReferenceType(), st);
                     } else if (cap_ty->isPointerType() &&
                                !cap_ty->getPointeeType().isConstQualified()) {
                         handle_mutable_ptr_init_or_assign(ci, st);
+                    }
+                    continue;
+                }
+                if (cap.getCaptureKind() == LCK_ByCopy) {
+                    const QualType cv_ty = cv->getType().getNonReferenceType();
+                    if (cv_ty->isPointerType() && !cv_ty->getPointeeType().isConstQualified()) {
+                        const QualType pty = cv_ty->getPointeeType();
+                        const ValueDecl* can_cv = canonical_value_decl(cv);
+                        const OptPlaceKey resolved =
+                            st.resolve_place(OptPlaceKey{can_cv, nullptr, nullptr});
+                        if (is_optional_like_type(pty)) {
+                            st.escaped_places.insert(resolved);
+                        } else if (const RecordDecl* rd = pty->getAsRecordDecl()) {
+                            record_escaped_opt_fields_of_record(resolved, rd, st);
+                        }
                     }
                     continue;
                 }
@@ -3078,7 +3267,20 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 args.push_back(arg);
             }
             if (!is_optional_like_type(ctor->getType())) {
-                apply_opt_arg_escapes(ctor->getConstructor(), nullptr, args, 0, st);
+                const CXXConstructorDecl* cdecl = ctor->getConstructor();
+                if (cdecl) {
+                    for (unsigned i = 0; i < args.size() && i < cdecl->getNumParams(); ++i) {
+                        const QualType param_ty = cdecl->getParamDecl(i)->getType();
+                        if (param_ty->isLValueReferenceType() &&
+                            !param_ty.getNonReferenceType().isConstQualified()) {
+                            record_escaped_mutable_ref(args[i], param_ty.getNonReferenceType(), st);
+                        } else if (param_ty->isPointerType() &&
+                                   !param_ty->getPointeeType().isConstQualified()) {
+                            handle_mutable_ptr_init_or_assign(args[i], st);
+                        }
+                    }
+                }
+                apply_opt_arg_escapes(cdecl, nullptr, args, 0, st);
             }
             return;
         }
@@ -3098,17 +3300,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                             const QualType fty = fd->getType();
                             if (fty->isReferenceType() &&
                                 !fty.getNonReferenceType().isConstQualified()) {
-                                const QualType nr_ty = fty.getNonReferenceType();
-                                if (nr_ty->isBooleanType()) {
-                                    invalidate_escaped_bools_in_expr(init, st,
-                                                                     /*mark_escaped=*/true);
-                                } else if (is_optional_like_type(nr_ty)) {
-                                    if (auto pk = extract_opt_place(init, true, st)) {
-                                        st.escaped_places.insert(*pk);
-                                    } else {
-                                        record_escaped_opt_places(init, st);
-                                    }
-                                }
+                                record_escaped_mutable_ref(init, fty.getNonReferenceType(), st);
                             } else if (fty->isPointerType() &&
                                        !fty->getPointeeType().isConstQualified()) {
                                 handle_mutable_ptr_init_or_assign(init, st);

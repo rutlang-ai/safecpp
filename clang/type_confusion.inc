@@ -6456,9 +6456,18 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (!handled) {
                     PathKey obj_key;
                     const Expr* path_expr = strip_trivial(obj);
-                    while (const auto* comma = dyn_cast_or_null<BinaryOperator>(path_expr)) {
-                        if (comma->getOpcode() != BO_Comma) break;
-                        path_expr = strip_trivial(comma->getRHS());
+                    while (path_expr) {
+                        if (const auto* cast = dyn_cast<ExplicitCastExpr>(path_expr);
+                            is_identity_ref_cast(cast)) {
+                            path_expr = strip_trivial(cast->getSubExpr());
+                            continue;
+                        }
+                        if (const auto* comma = dyn_cast<BinaryOperator>(path_expr);
+                            comma && comma->getOpcode() == BO_Comma) {
+                            path_expr = strip_trivial(comma->getRHS());
+                            continue;
+                        }
+                        break;
                     }
                     const bool pointer_receiver = path_expr && path_expr->getType()->isPointerType();
                     bool address_receiver = false;

@@ -8104,6 +8104,31 @@ int reject_comma_address_whole_destructor(ArrowDtorUnion& u) {
     return u.a.x;  // expected-warning {{read from uninitialized union member 'a'}}
 }
 
+int reject_identity_cast_whole_destructor() {
+    ArrowDtorUnion u{.a = {1}};
+    static_cast<ArrowDtorUnion&>(u).~ArrowDtorUnion();
+    return u.a.x;  // expected-warning {{read from uninitialized union member 'a'}}
+}
+
+int reject_comma_identity_cast_whole_destructor() {
+    ArrowDtorUnion u{.a = {1}};
+    static_cast<ArrowDtorUnion&>((void)0, u).~ArrowDtorUnion();
+    return u.a.x;  // expected-warning {{read from uninitialized union member 'a'}}
+}
+
+int reject_deep_comma_identity_cast_whole_destructor() {
+    ArrowDtorUnion u{.a = {1}};
+    static_cast<ArrowDtorUnion&>(
+        (void)0, ((void)0, ((void)0, ((void)0, ((void)0,
+        ((void)0, ((void)0, ((void)0, ((void)0, u)))))))))
+        .~ArrowDtorUnion();
+    return u.a.x;  // expected-warning {{read from uninitialized union member 'a'}}
+}
+
+int ok_identity_cast_whole_destructor_receiver_control(ArrowDtorUnion& u) {
+    return static_cast<ArrowDtorUnion&>(u).a.x;
+}
+
 int ok_comma_whole_destructor_control() {
     ArrowDtorUnion u{.a = {1}};
     return ((void)0, u.a.x);

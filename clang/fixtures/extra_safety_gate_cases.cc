@@ -4009,6 +4009,606 @@ int good_static_local_opt_preserved_across_pure_std_ops() {
 }
 
 // ============================================================================
+// 8m. Persistent mutable-reference and pointer escapes beyond the current call
+// ============================================================================
+
+void retain_opt_ref(std::optional<int>& o);
+void retain_opt_rref(std::optional<int>&& o);
+void retain_opt_ptr(std::optional<int>* o);
+void retain_opt_ptr_ref(std::optional<int>*& o);
+void retain_opt_ptr_ptr(std::optional<int>** o);
+void retain_exp_ref(std::expected<int, int>& e);
+void retain_holder_ref(OptHolder& h);
+void retain_holder_ptr(OptHolder* h);
+void retain_outer_holder_ref(OuterOptHolder& oh);
+void retain_bool_ref(bool& b);
+void retain_bool_rref(bool&& b);
+void retain_bool_ptr(bool* b);
+void retain_void_ptr(void* p);
+void clear_retained_state();
+void read_const_opt_ref_r10(const std::optional<int>& o);
+void read_const_opt_ptr_r10(const std::optional<int>* o);
+
+struct SelfRetainingHolder {
+    std::optional<int> opt;
+    void retain_self();
+    int bad_retain_this_by_ref() {
+        retain_self_ref(*this);
+        opt.emplace(1);
+        clear_retained_state();
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    int bad_retain_this_by_ptr() {
+        retain_self_ptr(this);
+        opt.emplace(1);
+        clear_retained_state();
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    static void retain_self_ref(SelfRetainingHolder& s);
+    static void retain_self_ptr(SelfRetainingHolder* s);
+};
+
+struct OptRrefRetainerCtor {
+    explicit OptRrefRetainerCtor(std::optional<int>&& o);
+};
+
+// Positive cases (must warn)
+int bad_retain_opt_ref_then_opaque_call() {
+    std::optional<int> value;
+    retain_opt_ref(value);
+    value.emplace(1);
+    clear_retained_state();
+    return *value;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_retain_opt_ref_alias_then_opaque_call() {
+    std::optional<int> value;
+    auto& alias = value;
+    retain_opt_ref(alias);
+    value.emplace(1);
+    clear_retained_state();
+    return *value;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_retain_opt_rref_then_opaque_call() {
+    std::optional<int> value;
+    retain_opt_rref(std::move(value));
+    value.emplace(1);
+    clear_retained_state();
+    return *value;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_retain_opt_rref_ctor_then_opaque_call() {
+    std::optional<int> value;
+    OptRrefRetainerCtor r(std::move(value));
+    (void)r;
+    value.emplace(1);
+    clear_retained_state();
+    return *value;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_retain_opt_ptr_then_opaque_call() {
+    std::optional<int> value;
+    retain_opt_ptr(&value);
+    value.emplace(1);
+    clear_retained_state();
+    return *value;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_retain_opt_addressof_then_opaque_call() {
+    std::optional<int> value;
+    retain_opt_ptr(std::addressof(value));
+    value.emplace(1);
+    clear_retained_state();
+    return *value;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_retain_opt_void_ptr_then_opaque_call() {
+    std::optional<int> value;
+    retain_void_ptr(&value);
+    value.emplace(1);
+    clear_retained_state();
+    return *value;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_retain_opt_ptr_param_then_opaque_call(std::optional<int>* p) {
+    retain_opt_ptr(p);
+    p->emplace(1);
+    clear_retained_state();
+    return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_retain_opt_ptr_ref_then_opaque_call(std::optional<int>* p) {
+    retain_opt_ptr_ref(p);
+    p->emplace(1);
+    clear_retained_state();
+    return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_retain_opt_ptr_ptr_then_opaque_call(std::optional<int>* p) {
+    retain_opt_ptr_ptr(&p);
+    p->emplace(1);
+    clear_retained_state();
+    return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_retain_exp_ref_then_opaque_call() {
+    std::expected<int, int> exp = std::unexpected(0);
+    retain_exp_ref(exp);
+    exp = 7;
+    clear_retained_state();
+    return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_retain_holder_ref_then_opaque_call() {
+    OptHolder h;
+    retain_holder_ref(h);
+    h.opt.emplace(1);
+    clear_retained_state();
+    return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_retain_holder_ptr_then_opaque_call() {
+    OptHolder h;
+    retain_holder_ptr(&h);
+    h.opt.emplace(1);
+    clear_retained_state();
+    return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_retain_nested_holder_ref_then_opaque_call() {
+    OuterOptHolder oh;
+    retain_outer_holder_ref(oh);
+    oh.inner.opt.emplace(1);
+    clear_retained_state();
+    return *oh.inner.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_retain_member_receiver_then_opaque_call() {
+    SelfRetainingHolder h;
+    h.retain_self();
+    h.opt.emplace(1);
+    clear_retained_state();
+    return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_retain_bool_ref_then_opaque_call(std::optional<int> opt) {
+    bool ok = false;
+    retain_bool_ref(ok);
+    ok = opt.has_value();
+    clear_retained_state();
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_retain_bool_rref_then_opaque_call(std::optional<int> opt) {
+    bool ok = false;
+    retain_bool_rref(std::move(ok));
+    ok = opt.has_value();
+    clear_retained_state();
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_retain_bool_ptr_then_opaque_call(std::optional<int> opt) {
+    bool ok = false;
+    retain_bool_ptr(&ok);
+    ok = opt.has_value();
+    clear_retained_state();
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_retain_opt_ref_via_fn_ptr_then_opaque_call() {
+    std::optional<int> value;
+    void (*fp)(std::optional<int>&) = &retain_opt_ref;
+    fp(value);
+    value.emplace(1);
+    clear_retained_state();
+    return *value;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_retain_opt_ref_then_dtor_invalidates() {
+    std::optional<int> value;
+    retain_opt_ref(value);
+    {
+        SideEffectDtorForStatic guard;
+        value.emplace(1);
+        (void)guard;
+    }
+    return *value;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_retain_opt_ref_then_ctor_invalidates() {
+    std::optional<int> value;
+    retain_opt_ref(value);
+    value.emplace(1);
+    ResetGlobalCtor r;
+    (void)r;
+    return *value;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (must NOT warn)
+int good_retain_opt_ref_emplace_without_later_call() {
+    std::optional<int> value;
+    retain_opt_ref(value);
+    value.emplace(1);
+    const std::string s = "pure";
+    (void)s.size();
+    return *value;
+}
+
+int good_const_opt_ref_and_ptr_do_not_escape() {
+    std::optional<int> value;
+    read_const_opt_ref_r10(value);
+    read_const_opt_ptr_r10(&value);
+    value.emplace(1);
+    clear_retained_state();
+    return *value;
+}
+
+int good_const_bool_ref_does_not_escape(std::optional<int> opt) {
+    bool ok = false;
+    read_const_bool_ref(ok);
+    read_const_bool_ptr(&ok);
+    ok = opt.has_value();
+    clear_retained_state();
+    if (ok) {
+        return *opt;
+    }
+    return 0;
+}
+
+int good_swap_does_not_permanently_escape() {
+    std::optional<int> a = 1;
+    std::optional<int> b = 2;
+    a.swap(b);
+    std::swap(a, b);
+    a.emplace(3);
+    b.emplace(4);
+    clear_retained_state();
+    return *a + *b;
+}
+
+int good_default_move_and_assign_do_not_permanently_escape() {
+    OptHolder h1;
+    OptHolder h2(std::move(h1));
+    OptHolder empty;
+    h2 = empty;
+    h1.opt.emplace(1);
+    h2.opt.emplace(2);
+    clear_retained_state();
+    return *h1.opt + *h2.opt;
+}
+
+int good_retain_opt_ref_preserves_unescaped_sibling() {
+    std::optional<int> escaped;
+    std::optional<int> safe;
+    retain_opt_ref(escaped);
+    escaped.emplace(1);
+    safe.emplace(2);
+    clear_retained_state();
+    return *safe;
+}
+
+// ============================================================================
+// 8n. Mutable fields captured or escaped through const this / const refs / ptrs
+// ============================================================================
+
+struct ConstThisMutableBase {
+    mutable std::optional<int> base_mopt;
+    std::optional<int> base_opt;
+};
+
+struct InnerMixedMutable {
+    mutable std::optional<int> mopt;
+    std::optional<int> opt;
+};
+
+struct ConstThisMutableCase;
+void retain_const_mutable_ref(const ConstThisMutableCase& c);
+void retain_const_mutable_ptr(const ConstThisMutableCase* c);
+
+struct ConstMutableRefGuard {
+    const ConstThisMutableCase& target;
+    ~ConstMutableRefGuard();
+};
+
+struct ConstMutableCtorGuard {
+    const ConstThisMutableCase& target;
+    explicit ConstMutableCtorGuard(const ConstThisMutableCase& t) : target(t) {}
+    ~ConstMutableCtorGuard();
+};
+
+struct ConstThisMutableCase : ConstThisMutableBase {
+    mutable std::optional<int> mopt;
+    mutable std::expected<int, int> mexp = std::unexpected(0);
+    mutable OptHolder mholder;
+    InnerMixedMutable inner;
+    std::optional<int> opt;
+
+    void retain_const_self() const;
+
+    // Positive cases (must warn)
+    int bad_lambda_this_mutable_opt() const {
+        auto clear = [this] { mopt.reset(); };
+        mopt.emplace(1);
+        clear();
+        return *mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_lambda_default_ref_mutable_opt() const {
+        auto clear = [&] { mopt.reset(); };
+        mopt.emplace(1);
+        clear();
+        return *mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_lambda_default_copy_this_mutable_opt() const {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-this-capture"
+        auto clear = [=] { mopt.reset(); };
+#pragma clang diagnostic pop
+        mopt.emplace(1);
+        clear();
+        return *mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_lambda_explicit_copy_this_mutable_opt() const {
+        auto clear = [=, this] { mopt.reset(); };
+        mopt.emplace(1);
+        clear();
+        return *mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_lambda_this_mutable_expected() const {
+        auto fail = [this] { mexp = std::unexpected(1); };
+        mexp = 42;
+        fail();
+        return *mexp;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_lambda_this_mutable_holder() const {
+        auto clear = [this] { mholder.opt.reset(); };
+        mholder.opt.emplace(1);
+        clear();
+        return *mholder.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_lambda_this_nested_mutable_field() const {
+        auto clear = [this] { inner.mopt.reset(); };
+        inner.mopt.emplace(1);
+        clear();
+        return *inner.mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_lambda_this_base_mutable_field() const {
+        auto clear = [this] { base_mopt.reset(); };
+        base_mopt.emplace(1);
+        clear();
+        return *base_mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_lambda_init_capture_this_ptr() const {
+        auto clear = [self = this] { self->mopt.reset(); };
+        mopt.emplace(1);
+        clear();
+        return *mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_lambda_init_capture_const_self_ref() const {
+        auto clear = [&self = *this] { self.mopt.reset(); };
+        mopt.emplace(1);
+        clear();
+        return *mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_lambda_init_capture_mutable_field_ptr() const {
+        auto clear = [p = &mopt] { p->reset(); };
+        mopt.emplace(1);
+        clear();
+        return *mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_std_function_this_mutable_opt() const {
+        std::function<void()> clear = [this] { mopt.reset(); };
+        mopt.emplace(1);
+        clear();
+        return *mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_const_ref_alias_this_lambda() const {
+        const auto& self = *this;
+        auto clear = [&self] { self.mopt.reset(); };
+        mopt.emplace(1);
+        clear();
+        return *mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_retain_const_ref_this() const {
+        retain_const_mutable_ref(*this);
+        mopt.emplace(1);
+        clear_retained_state();
+        return *mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_retain_const_ptr_this() const {
+        retain_const_mutable_ptr(this);
+        mopt.emplace(1);
+        clear_retained_state();
+        return *mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_retain_addr_of_mutable_field() const {
+        retain_opt_ptr(&mopt);
+        mopt.emplace(1);
+        clear_retained_state();
+        return *mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_const_aggregate_guard_this() const {
+        {
+            ConstMutableRefGuard guard{*this};
+            mopt.emplace(1);
+            (void)guard;
+        }
+        return *mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_const_ctor_guard_this() const {
+        {
+            ConstMutableCtorGuard guard(*this);
+            mopt.emplace(1);
+            (void)guard;
+        }
+        return *mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_std_cref_this_mutable_opt() const {
+        auto cr = std::cref(*this);
+        auto clear = [cr] { cr.get().mopt.reset(); };
+        mopt.emplace(1);
+        clear();
+        return *mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_lambda_this_invalidates_cached_bool_of_mutable_opt() const {
+        bool ok = false;
+        auto clear = [this] { mopt.reset(); };
+        ok = mopt.has_value();
+        clear();
+        if (ok) {
+            return *mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+        return 0;
+    }
+
+    // Negative cases (must NOT warn)
+    int good_lambda_this_preserves_nonmutable_fields() const {
+        auto clear = [this] { mopt.reset(); };
+        if (opt.has_value() && inner.opt.has_value() && base_opt.has_value()) {
+            clear();
+            return *opt + *inner.opt + *base_opt;
+        }
+        return 0;
+    }
+
+    int good_lambda_star_this_copy_preserves_mutable_opt() const {
+        auto clear_copy = [*this] { mopt.reset(); };
+        mopt.emplace(1);
+        clear_copy();
+        return *mopt;
+    }
+
+    int good_retain_const_ref_preserves_nonmutable_field() const {
+        if (opt.has_value()) {
+            retain_const_mutable_ref(*this);
+            clear_retained_state();
+            return *opt;
+        }
+        return 0;
+    }
+
+    int good_lambda_this_rechecked_mutable_opt() const {
+        auto clear = [this] { mopt.reset(); };
+        mopt.emplace(1);
+        clear();
+        if (mopt.has_value()) {
+            return *mopt;
+        }
+        return 0;
+    }
+
+    int good_lambda_this_pure_std_observer_preserves_mutable_opt() const {
+        auto clear = [this] { mopt.reset(); };
+        (void)clear;
+        mopt.emplace(1);
+        const std::string s = "pure";
+        (void)s.size();
+        return *mopt;
+    }
+};
+
+ConstMutableRefGuard::~ConstMutableRefGuard() {
+    target.mopt.reset();
+}
+
+ConstMutableCtorGuard::~ConstMutableCtorGuard() {
+    target.mopt.reset();
+}
+
+// Positive cases on external const objects/pointers with mutable fields (must warn)
+int bad_const_local_lambda_ref_mutable_field() {
+    const ConstThisMutableCase c{};
+    auto clear = [&c] { c.mopt.reset(); };
+    c.mopt.emplace(1);
+    clear();
+    return *c.mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_const_ptr_param_lambda_copy_mutable_field(const ConstThisMutableCase* p) {
+    auto clear = [p] { p->mopt.reset(); };
+    p->mopt.emplace(1);
+    clear();
+    return *p->mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_const_member_receiver_retains_mutable_field() {
+    ConstThisMutableCase c{};
+    c.retain_const_self();
+    c.mopt.emplace(1);
+    clear_retained_state();
+    return *c.mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative case on external const object with non-mutable field (must NOT warn)
+int good_const_local_lambda_ref_preserves_nonmutable_field(const ConstThisMutableCase& c) {
+    auto clear = [&c] { c.mopt.reset(); };
+    if (c.opt.has_value()) {
+        clear();
+        return *c.opt;
+    }
+    return 0;
+}
+
+// Reference/pointer fields mutated through const this in lambdas
+struct ConstThisRefPtrFields {
+    std::optional<int>& opt_ref;
+    std::optional<int>* opt_ptr;
+    const std::optional<int>& copt_ref;
+    const std::optional<int>* copt_ptr;
+
+    int bad_const_lambda_mutates_opt_ref_field() const {
+        auto clear = [this] { opt_ref.reset(); };
+        opt_ref.emplace(1);
+        clear();
+        return *opt_ref;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int bad_const_lambda_mutates_opt_ptr_field() const {
+        auto clear = [this] { opt_ptr->reset(); };
+        opt_ptr->emplace(1);
+        clear();
+        return **opt_ptr;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+
+    int good_const_lambda_preserves_const_ref_and_ptr_fields() const {
+        auto clear = [this] { opt_ref.reset(); };
+        if (copt_ref.has_value() && copt_ptr->has_value()) {
+            clear();
+            return *copt_ref + **copt_ptr;
+        }
+        return 0;
+    }
+};
+
+// ============================================================================
 // 9a. SAFECPP_OUT_PARAM definite-write check via CFG
 // ============================================================================
 

@@ -6601,6 +6601,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         opts.AddImplicitDtors = true;
         opts.AddTemporaryDtors = true;
         opts.AddInitializers = true;
+        opts.AddStaticInitBranches = true;
         opts.setAlwaysAdd(Stmt::UnaryOperatorClass);
         opts.setAlwaysAdd(Stmt::CallExprClass);
         opts.setAlwaysAdd(Stmt::CXXMemberCallExprClass);

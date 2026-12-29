@@ -776,6 +776,24 @@ unsigned bad_uint_thread_local_initializer(unsigned d) {
     return 1 + bad_uint_thread_local_initializer(next);  // expected-warning {{recursive call to 'bad_uint_thread_local_initializer' has no bounded depth guard or safecpp::recursion_budget descent}}
 }
 
+unsigned bad_uint_static_initializer_side_effect(unsigned d) {
+    if (d == 0) return 0;
+    static unsigned unused = --d;
+    return 1 + bad_uint_static_initializer_side_effect(d);  // expected-warning {{recursive call to 'bad_uint_static_initializer_side_effect' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_uint_thread_local_initializer_side_effect(unsigned d) {
+    if (d == 0) return 0;
+    thread_local unsigned unused = --d;
+    return 1 + bad_uint_thread_local_initializer_side_effect(d);  // expected-warning {{recursive call to 'bad_uint_thread_local_initializer_side_effect' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned ok_uint_automatic_initializer_side_effect(unsigned d) {
+    if (d == 0) return 0;
+    unsigned unused = --d;
+    return 1 + ok_uint_automatic_initializer_side_effect(d);
+}
+
 int ok_int_neg_then_zero(int d) {
     if (d < 0) return 0;
     if (d == 0) return 0;

@@ -4572,11 +4572,20 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         frd && record_contains_union(frd)) {
                         FlowState agg_state;
                         agg_state.unions = agg_unions;
+                        FlowState copy_src_state = state;
+                        const auto* die = dyn_cast<CXXDefaultInitExpr>(fi);
+                        const bool is_default_init = die &&
+                                                     pre.own_ctor_default_inits.count(die) == 0 &&
+                                                     default_expr_depth < 8;
+                        const auto& source_this_unions =
+                            is_default_init ? agg_unions : saved_outer_unions;
+                        copy_src_state.unions.insert(source_this_unions.begin(),
+                                                     source_this_unions.end());
                         PathKey fkey;
                         fkey.root = nullptr;
                         fkey.fields.push_back(fd->getCanonicalDecl());
                         self.seed_union_from_init(agg_state, fkey, fd->getType(), fi, false, false,
-                                                  0, &state);
+                                                  0, &copy_src_state);
                         agg_unions = agg_state.unions;
                     }
                 }

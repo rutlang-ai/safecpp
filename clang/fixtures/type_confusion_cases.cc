@@ -226,6 +226,46 @@ int bad_union_default_member_init_wrong() {
     return u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
 }
 
+union DmiCopyUnion {
+    int a;
+    float b;
+};
+struct DmiCopyGood {
+    DmiCopyUnion u{.a = 42};
+    DmiCopyUnion v = u;
+    int n = v.a;
+};
+constexpr DmiCopyGood dmi_copy_preserves_aggregate_union_facts{};
+static_assert(dmi_copy_preserves_aggregate_union_facts.n == 42);
+
+struct DmiCopyBad {
+    DmiCopyUnion u{.a = 42};
+    DmiCopyUnion v = u;
+    float n = v.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+};
+DmiCopyBad dmi_copy_bad_instance{};
+
+struct DmiCopyEnclosingSource {
+    DmiCopyUnion source;
+    struct Nested {
+        DmiCopyUnion value;
+        DmiCopyUnion copied = value;
+        int n = copied.a;
+    };
+    Nested make() {
+        source.a = 17;
+        return Nested{source};
+    }
+};
+int ok_dmi_copy_preserves_enclosing_source_facts() {
+    DmiCopyEnclosingSource outer{};
+    return outer.make().n;
+}
+int ok_dmi_copy_preserves_named_source_facts() {
+    DmiCopyUnion source{.a = 23};
+    return DmiCopyEnclosingSource::Nested{source}.n;
+}
+
 union NonTrivialU {
     PlacementTarget obj;
     int raw;

@@ -7161,6 +7161,16 @@ void bad_rule_c_unevaluated_builtin_assignment(u8 secret SAFECPP_SENSITIVE) {
     if (out) use_public(5);
 }
 
+void bad_rule_c_unevaluated_builtin_after_nested_lambda(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = secret;
+    auto outer = [] { auto inner = [] {}; (void)inner; };
+    (void)outer;
+    u8 ignored = __builtin_constant_p(out = 0u);
+    (void)ignored;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(7);
+}
+
 void good_rule_c_evaluated_builtin_assignment(u8 secret SAFECPP_SENSITIVE) {
     u8 out = secret;
     u8 ignored = __builtin_expect((out = 0u), 0);

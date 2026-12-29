@@ -8071,6 +8071,9 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         // Save/restore outer function analysis context while analyzing the lambda body
         // and any instantiated specializations of a generic lambda.
         const FunctionDecl* saved_fn = current_fn;
+        // Recursive analysis rebuilds this set for the lambda's function. Move the
+        // outer set aside so its exclusions remain available when CFG traversal resumes.
+        auto saved_unevaluated_builtin_nodes = std::move(unevaluated_builtin_nodes);
         const bool saved_ct = current_fn_is_ct;
         const bool saved_sz = current_fn_is_secure_zero;
         llvm::SmallPtrSet<const Stmt*, 16> saved_loops = loop_zero_assigns;
@@ -8164,6 +8167,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
             if (should_propagate_path(fp)) lambda_tainted_offset_caps[closure].insert(fp);
         }
         current_fn = saved_fn;
+        unevaluated_builtin_nodes = std::move(saved_unevaluated_builtin_nodes);
         current_fn_is_ct = saved_ct;
         current_fn_is_secure_zero = saved_sz;
         loop_zero_assigns = std::move(saved_loops);

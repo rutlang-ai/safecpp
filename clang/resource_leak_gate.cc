@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -130,10 +131,24 @@ struct GuardInfo {
 struct CfgState {
     bool initialized = false;
     llvm::DenseMap<const VarDecl*, ResourceValue> vars;
-    // Direct must-alias link: alias_of[dst] = src when dst was assigned from src on all paths.
+    // Canonical must-alias map: maps each non-root member of an alias group to the minimum
+    // VarDecl* representative of its group. Roots are not present as keys.
     llvm::DenseMap<const VarDecl*, const VarDecl*> alias_of;
     // Boolean guard variable tracking: e.g., bool ok = (fd >= 0); or bool ok = try_acquire(&h);
     llvm::DenseMap<const VarDecl*, GuardInfo> bool_guards;
+    // Pending conditional ownership transfer from fdopen/fdopendir: wrapper -> source fd var.
+    llvm::DenseMap<const VarDecl*, const VarDecl*> adopted_from;
+
+    static bool dense_ptr_maps_equal(
+        const llvm::DenseMap<const VarDecl*, const VarDecl*>& a,
+        const llvm::DenseMap<const VarDecl*, const VarDecl*>& b) {
+        if (a.size() != b.size()) return false;
+        for (const auto& [k, v] : a) {
+            auto it = b.find(k);
+            if (it == b.end() || it->second != v) return false;
+        }
+        return true;
+    }
 
     bool join_from(const CfgState& other) {
         if (!other.initialized) return false;
@@ -142,6 +157,44 @@ struct CfgState {
             return true;
         }
         bool changed = false;
+
+        // Flat-lattice join for pending fdopen/fdopendir adoptions (must run before mutating vars):
+        // A path where the wrapper is strictly Unowned (null) acts as Bottom for that wrapper;
+        // a path where the wrapper is non-Unowned without a matching adoption acts as Top.
+        if (!adopted_from.empty() || !other.adopted_from.empty()) {
+            llvm::SmallPtrSet<const VarDecl*, 4> wrappers;
+            for (const auto& [w, _] : adopted_from) wrappers.insert(w);
+            for (const auto& [w, _] : other.adopted_from) wrappers.insert(w);
+
+            for (const VarDecl* w : wrappers) {
+                const bool this_unowned = (get_var(w).bits == ResourceValue::BitUnowned);
+                const bool other_unowned = (other.get_var(w).bits == ResourceValue::BitUnowned);
+                auto it_this = adopted_from.find(w);
+                auto it_other = other.adopted_from.find(w);
+                const VarDecl* ad_this =
+                    (it_this != adopted_from.end()) ? it_this->second : nullptr;
+                const VarDecl* ad_other =
+                    (it_other != other.adopted_from.end()) ? it_other->second : nullptr;
+
+                const VarDecl* merged_ad = nullptr;
+                if (this_unowned) {
+                    merged_ad = ad_other;
+                } else if (other_unowned) {
+                    merged_ad = ad_this;
+                } else if (ad_this == ad_other) {
+                    merged_ad = ad_this;
+                }
+
+                if (merged_ad != ad_this) {
+                    if (merged_ad) {
+                        adopted_from[w] = merged_ad;
+                    } else {
+                        adopted_from.erase(w);
+                    }
+                    changed = true;
+                }
+            }
+        }
 
         for (const auto& [var, val] : other.vars) {
             auto it = vars.find(var);
@@ -160,17 +213,35 @@ struct CfgState {
             }
         }
 
-        // Intersection join for must-alias links.
-        llvm::SmallVector<const VarDecl*, 4> drop_aliases;
-        for (const auto& [dst, src] : alias_of) {
-            auto it = other.alias_of.find(dst);
-            if (it == other.alias_of.end() || it->second != src) {
-                drop_aliases.push_back(dst);
+        // Intersection join for must-alias equivalence classes.
+        if (!alias_of.empty()) {
+            llvm::SmallPtrSet<const VarDecl*, 8> participants;
+            for (const auto& [member, rep] : alias_of) {
+                participants.insert(member);
+                participants.insert(rep);
             }
-        }
-        for (const VarDecl* dst : drop_aliases) {
-            alias_of.erase(dst);
-            changed = true;
+            llvm::DenseMap<std::pair<const VarDecl*, const VarDecl*>,
+                           llvm::SmallVector<const VarDecl*, 4>>
+                buckets;
+            for (const VarDecl* v : participants) {
+                buckets[{alias_root(v), other.alias_root(v)}].push_back(v);
+            }
+            llvm::DenseMap<const VarDecl*, const VarDecl*> new_aliases;
+            const std::less<const VarDecl*> lt;
+            for (const auto& [key, members] : buckets) {
+                if (members.size() < 2) continue;
+                const VarDecl* new_root = members[0];
+                for (size_t i = 1; i < members.size(); ++i) {
+                    if (lt(members[i], new_root)) new_root = members[i];
+                }
+                for (const VarDecl* m : members) {
+                    if (m != new_root) new_aliases[m] = new_root;
+                }
+            }
+            if (!dense_ptr_maps_equal(new_aliases, alias_of)) {
+                alias_of = std::move(new_aliases);
+                changed = true;
+            }
         }
 
         // Intersection join for boolean guards.
@@ -195,6 +266,31 @@ struct CfgState {
         return it->second;
     }
 
+    const VarDecl* alias_root(const VarDecl* var) const {
+        if (auto it = alias_of.find(var); it != alias_of.end()) {
+            return it->second;
+        }
+        return var;
+    }
+
+    bool are_aliased(const VarDecl* a, const VarDecl* b) const {
+        return a && b && (a == b || alias_root(a) == alias_root(b));
+    }
+
+    void add_alias(const VarDecl* a, const VarDecl* b) {
+        if (!a || !b) return;
+        const VarDecl* ra = alias_root(a);
+        const VarDecl* rb = alias_root(b);
+        if (ra == rb) return;
+        const std::less<const VarDecl*> lt;
+        const VarDecl* new_root = lt(ra, rb) ? ra : rb;
+        const VarDecl* old_root = (new_root == ra) ? rb : ra;
+        alias_of[old_root] = new_root;
+        for (auto& [member, rep] : alias_of) {
+            if (rep == old_root) rep = new_root;
+        }
+    }
+
     void invalidate_guards_for(const VarDecl* target) {
         llvm::SmallVector<const VarDecl*, 4> drop;
         for (const auto& [gv, gi] : bool_guards) {
@@ -203,30 +299,60 @@ struct CfgState {
         for (const VarDecl* gv : drop) bool_guards.erase(gv);
     }
 
-    void break_aliases_for(const VarDecl* var) {
-        alias_of.erase(var);
-        llvm::SmallVector<const VarDecl*, 4> drop;
-        for (const auto& [dst, src] : alias_of) {
-            if (src == var) drop.push_back(dst);
+    void invalidate_adoptions_for(const VarDecl* var) {
+        if (!var || adopted_from.empty()) return;
+        const VarDecl* replacement = nullptr;
+        const std::less<const VarDecl*> lt;
+        for (const VarDecl* m : alias_group(var)) {
+            if (m != var && (!replacement || lt(m, replacement))) {
+                replacement = m;
+            }
         }
-        for (const VarDecl* dst : drop) alias_of.erase(dst);
+        if (auto it = adopted_from.find(var); it != adopted_from.end()) {
+            const VarDecl* src = it->second;
+            adopted_from.erase(it);
+            if (replacement && !adopted_from.count(replacement)) {
+                adopted_from[replacement] = src;
+            }
+        }
+        llvm::SmallVector<const VarDecl*, 4> drop;
+        for (auto& [wrapper, src] : adopted_from) {
+            if (src == var) {
+                if (replacement) {
+                    src = replacement;
+                } else {
+                    drop.push_back(wrapper);
+                }
+            }
+        }
+        for (const VarDecl* w : drop) adopted_from.erase(w);
+    }
+
+    void break_aliases_for(const VarDecl* var) {
+        if (!var) return;
+        if (alias_of.erase(var)) return;
+        llvm::SmallVector<const VarDecl*, 4> children;
+        for (const auto& [member, rep] : alias_of) {
+            if (rep == var) children.push_back(member);
+        }
+        if (children.empty()) return;
+        const std::less<const VarDecl*> lt;
+        const VarDecl* new_root = children[0];
+        for (size_t i = 1; i < children.size(); ++i) {
+            if (lt(children[i], new_root)) new_root = children[i];
+        }
+        alias_of.erase(new_root);
+        for (const VarDecl* child : children) {
+            if (child != new_root) alias_of[child] = new_root;
+        }
     }
 
     llvm::SmallVector<const VarDecl*, 4> alias_group(const VarDecl* var) const {
+        const VarDecl* root = alias_root(var);
         llvm::SmallVector<const VarDecl*, 4> group;
-        llvm::SmallPtrSet<const VarDecl*, 8> seen;
-        llvm::SmallVector<const VarDecl*, 4> stack;
-        stack.push_back(var);
-        seen.insert(var);
-        while (!stack.empty()) {
-            const VarDecl* cur = stack.pop_back_val();
-            group.push_back(cur);
-            if (auto it = alias_of.find(cur); it != alias_of.end()) {
-                if (seen.insert(it->second).second) stack.push_back(it->second);
-            }
-            for (const auto& [dst, src] : alias_of) {
-                if (src == cur && seen.insert(dst).second) stack.push_back(dst);
-            }
+        group.push_back(root);
+        for (const auto& [member, rep] : alias_of) {
+            if (rep == root) group.push_back(member);
         }
         return group;
     }
@@ -409,12 +535,14 @@ bool is_local_tracked_var(const VarDecl* var, const FunctionDecl* current_fn) {
 }
 
 // Built-in POSIX/C acquirer lookup (returns resource kind or empty).
+// Note: dup2/dup3 replace their destination descriptor (arg 1) rather than returning an
+// independently owned descriptor, so they are modeled separately via is_dup_replace_fn().
 llvm::StringRef builtin_acquire_kind(const FunctionDecl* fn) {
     if (!is_global_or_std_ns(fn) || !fn->getIdentifier()) return {};
     const llvm::StringRef name = fn->getName();
     if (name == "open" || name == "openat" || name == "creat" || name == "socket" ||
-        name == "accept" || name == "accept4" || name == "dup" || name == "dup2" ||
-        name == "dup3" || name == "epoll_create" || name == "epoll_create1" ||
+        name == "accept" || name == "accept4" || name == "dup" ||
+        name == "epoll_create" || name == "epoll_create1" ||
         name == "eventfd" || name == "timerfd_create" || name == "signalfd" ||
         name == "memfd_create") {
         return "fd";
@@ -426,6 +554,13 @@ llvm::StringRef builtin_acquire_kind(const FunctionDecl* fn) {
     if (name == "opendir" || name == "fdopendir") return "DIR";
     if (name == "dlopen") return "dl";
     return {};
+}
+
+// Check if `fn` is built-in `dup2` or `dup3` (replaces destination descriptor arg 1).
+bool is_dup_replace_fn(const FunctionDecl* fn) {
+    if (!is_global_or_std_ns(fn) || !fn->getIdentifier()) return false;
+    const llvm::StringRef name = fn->getName();
+    return name == "dup2" || name == "dup3";
 }
 
 // Built-in POSIX/C releaser lookup (returns resource kind for arg 0, or empty).
@@ -694,7 +829,8 @@ private:
         return nullptr;
     }
 
-    // Extract a local variable being checked in a condition, including `(fd = open(...))`.
+    // Extract a local variable being checked in a condition, including `(fd = open(...))`
+    // and `dup2(src, dst)` / `dup3(src, dst, flags)`.
     const VarDecl* extract_checked_var(const Expr* expr, const FunctionDecl* fn) const {
         expr = strip_wrappers(expr);
         if (!expr) return nullptr;
@@ -705,6 +841,14 @@ private:
         if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
             op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
             return extract_local_var(op->getArg(0), fn);
+        }
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            if (is_dup_replace_fn(call->getDirectCallee()) && call->getNumArgs() >= 2) {
+                int64_t cval = 0;
+                if (!eval_int_const(call->getArg(1), cval)) {
+                    return extract_local_var(call->getArg(1), fn);
+                }
+            }
         }
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
             return extract_checked_var(cast_expr->getSubExpr(), fn);
@@ -1018,6 +1162,7 @@ private:
     struct RhsInfo {
         ResourceValue value = ResourceValue::unowned();
         const VarDecl* source_var = nullptr;
+        const VarDecl* adopted_var = nullptr;
         bool has_resource = false;
     };
 
@@ -1033,16 +1178,39 @@ private:
         }
 
         if (const auto* call = dyn_cast<CallExpr>(rhs)) {
-            const llvm::StringRef k = acquire_return_kind(call->getDirectCallee());
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (is_dup_replace_fn(callee) && call->getNumArgs() >= 2) {
+                const Expr* arg1 = call->getArg(1);
+                int64_t cval = 0;
+                if (eval_int_const(arg1, cval)) {
+                    // Duplicating onto stdin/stdout/stderr (0/1/2) does not create an owned handle.
+                    if (cval >= 0 && cval <= 2) return {};
+                    if (cval >= 3) {
+                        return RhsInfo{ResourceValue::open("fd"), nullptr, nullptr, true};
+                    }
+                    return {};
+                }
+                if (const VarDecl* dst_var = extract_local_var(arg1, fn)) {
+                    if (state.vars.count(dst_var)) {
+                        return RhsInfo{state.get_var(dst_var), dst_var, nullptr, true};
+                    }
+                }
+                return {};
+            }
+            const llvm::StringRef k = acquire_return_kind(callee);
             if (!k.empty()) {
-                return RhsInfo{ResourceValue::open(k), nullptr, true};
+                const VarDecl* adopted = nullptr;
+                if (is_fd_taking_wrapper(callee) && call->getNumArgs() >= 1) {
+                    adopted = extract_local_var(call->getArg(0), fn);
+                }
+                return RhsInfo{ResourceValue::open(k), nullptr, adopted, true};
             }
             return {};
         }
 
         if (const VarDecl* src = extract_local_var(rhs, fn)) {
             if (state.vars.count(src)) {
-                return RhsInfo{state.get_var(src), src, true};
+                return RhsInfo{state.get_var(src), src, nullptr, true};
             }
             return {};
         }
@@ -1063,7 +1231,15 @@ private:
             if (!t.has_resource && !f.has_resource) return {};
             ResourceValue merged = t.has_resource ? t.value : ResourceValue::unowned();
             merged.join_from(f.has_resource ? f.value : ResourceValue::unowned());
-            return RhsInfo{merged, nullptr, true};
+            const VarDecl* adopted = nullptr;
+            if (t.adopted_var && !f.has_resource) {
+                adopted = t.adopted_var;
+            } else if (f.adopted_var && !t.has_resource) {
+                adopted = f.adopted_var;
+            } else if (t.adopted_var == f.adopted_var) {
+                adopted = t.adopted_var;
+            }
+            return RhsInfo{merged, nullptr, adopted, true};
         }
 
         if (const auto* bin = dyn_cast<BinaryOperator>(rhs)) {
@@ -1102,20 +1278,22 @@ private:
         // Self-assignment `h = h` is a no-op.
         if (info.source_var == dst) return;
 
+        const bool same_alias = info.source_var && state.are_aliased(dst, info.source_var);
+
         // Check overwrite leak on existing open local variable.
-        if (!is_init && state.get_var(dst).may_be_open()) {
-            // Do not warn if overwriting with an alias of the same handle.
-            bool same_alias = false;
-            if (info.source_var) {
-                for (const VarDecl* m : state.alias_group(dst)) {
-                    if (m == info.source_var) same_alias = true;
-                }
-            }
-            if (!same_alias && diagnose) {
-                emit(assign_loc, DiagKind::Overwrite, kDiagOverwrite, dst->getLocation());
-            }
+        if (!is_init && state.get_var(dst).may_be_open() && !same_alias && diagnose) {
+            emit(assign_loc, DiagKind::Overwrite, kDiagOverwrite, dst->getLocation());
         }
 
+        // Re-assigning from an existing must-alias preserves the handle and its alias group.
+        if (same_alias) {
+            if (info.value.may_be_closed()) {
+                check_use_after_close(info.source_var, assign_loc, state, diagnose);
+            }
+            return;
+        }
+
+        state.invalidate_adoptions_for(dst);
         state.break_aliases_for(dst);
         state.invalidate_guards_for(dst);
 
@@ -1131,10 +1309,21 @@ private:
                 ResourceValue& src_rv = state.vars[info.source_var];
                 src_rv.bits = static_cast<uint8_t>((src_rv.bits & ~ResourceValue::BitOpen) |
                                                    ResourceValue::BitEscaped);
-                state.alias_of[dst] = info.source_var;
+            }
+            // Preserve alias-group membership even when src already transferred Open ownership
+            // to another alias (e.g. `int b = a; int c = a; close(c); close(b);`).
+            const bool track_alias = info.value.bits != ResourceValue::BitUnowned ||
+                                     !info.value.kind.empty() ||
+                                     isa<ParmVarDecl>(info.source_var) ||
+                                     state.alias_group(info.source_var).size() > 1;
+            if (track_alias) {
+                state.add_alias(dst, info.source_var);
             }
         } else if (info.has_resource) {
             state.vars[dst] = info.value;
+            if (info.adopted_var) {
+                state.adopted_from[dst] = info.adopted_var;
+            }
         } else {
             // Resetting to sentinel (-1, nullptr) or any unowned value -> Unowned.
             if (is_init) {
@@ -1303,12 +1492,69 @@ private:
                 }
             }
 
-            // Built-in `fdopen(fd, mode)` / `fdopendir(fd)` escape arg 0 (`fd`).
+            // Built-in `fdopen(fd, mode)` / `fdopendir(fd)` conditionally adopt arg 0 (`fd`):
+            // ownership transfers to the returned wrapper only when it succeeds (non-null).
             if (callee && is_fd_taking_wrapper(callee) && call->getNumArgs() >= 1) {
                 const Expr* arg0 = call->getArg(0);
                 if (const VarDecl* fd_var = extract_local_var(arg0, fn)) {
-                    escape_var(fd_var, arg0->getBeginLoc(), state, diagnose);
+                    check_use_after_close(fd_var, arg0->getBeginLoc(), state, diagnose);
                     handled_arg[0] = true;
+                }
+            }
+
+            // Built-in `dup2(src, dst)` / `dup3(src, dst, flags)` replace destination descriptor
+            // arg 1 (atomically closing any prior fd in dst) rather than returning an independent
+            // handle.
+            if (callee && is_dup_replace_fn(callee) && call->getNumArgs() >= 2) {
+                // Evaluate arg 0 (src) first so dup2(fd, fd) after close(fd) still reports UAC.
+                eval_stmt(call->getArg(0), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false);
+                handled_arg[0] = true;
+
+                const Expr* arg1 = call->getArg(1);
+                int64_t cval = 0;
+                if (eval_int_const(arg1, cval)) {
+                    handled_arg[1] = true;
+                } else if (const VarDecl* dst_var = extract_local_var(arg1, fn)) {
+                    handled_arg[1] = true;
+                    state.invalidate_guards_for(dst_var);
+                    const auto group = state.alias_group(dst_var);
+                    if (isa<ParmVarDecl>(dst_var)) {
+                        for (const VarDecl* m : group) {
+                            auto it = state.vars.find(m);
+                            if (it != state.vars.end() && it->second.may_be_closed()) {
+                                it->second.bits = static_cast<uint8_t>(
+                                    (it->second.bits & ~ResourceValue::BitClosed) |
+                                    ResourceValue::BitUnowned);
+                            }
+                        }
+                    } else {
+                        bool any_open = false;
+                        for (const VarDecl* m : group) {
+                            if (state.get_var(m).may_be_open()) any_open = true;
+                        }
+                        if (any_open) {
+                            for (const VarDecl* m : group) {
+                                auto it = state.vars.find(m);
+                                if (it != state.vars.end()) {
+                                    it->second.bits = static_cast<uint8_t>(
+                                        it->second.bits & ~ResourceValue::BitClosed);
+                                    if (it->second.bits == 0) {
+                                        it->second.bits = ResourceValue::BitEscaped;
+                                    }
+                                    if (it->second.kind.empty()) it->second.kind = "fd";
+                                }
+                            }
+                        } else {
+                            for (const VarDecl* m : group) {
+                                if (m == dst_var) {
+                                    state.vars[m] = ResourceValue::open("fd");
+                                } else {
+                                    state.vars[m] = ResourceValue::escaped("fd");
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1378,6 +1624,7 @@ private:
                                 emit(call->getBeginLoc(), DiagKind::Overwrite, kDiagOverwrite,
                                      vd->getLocation());
                             }
+                            state.invalidate_adoptions_for(vd);
                             state.break_aliases_for(vd);
                             state.invalidate_guards_for(vd);
                             state.vars[vd] = ResourceValue::open(acq_ann);
@@ -1590,6 +1837,7 @@ private:
                 emit(loc, DiagKind::Leak, kDiagLeak, vd->getLocation());
             }
         }
+        state.invalidate_adoptions_for(vd);
         state.break_aliases_for(vd);
         state.invalidate_guards_for(vd);
         state.vars.erase(vd);
@@ -1626,6 +1874,30 @@ private:
                 it->second.refine_valid();
             } else {
                 it->second.refine_invalid();
+            }
+        }
+
+        // Resolve conditional ownership transfer for fdopen/fdopendir wrappers:
+        // on the valid branch (non-null), the source fd transitions to Escaped;
+        // on the invalid branch (null), the source fd retains its Open ownership.
+        llvm::SmallVector<const VarDecl*, 2> adopted_sources;
+        for (const VarDecl* member : group) {
+            if (auto ad_it = edge_state.adopted_from.find(member);
+                ad_it != edge_state.adopted_from.end()) {
+                if (is_valid_branch) {
+                    adopted_sources.push_back(ad_it->second);
+                }
+                edge_state.adopted_from.erase(ad_it);
+            }
+        }
+        for (const VarDecl* src_fd : adopted_sources) {
+            for (const VarDecl* fd_member : edge_state.alias_group(src_fd)) {
+                auto it = edge_state.vars.find(fd_member);
+                if (it != edge_state.vars.end() && it->second.may_be_open()) {
+                    it->second.bits = static_cast<uint8_t>(
+                        (it->second.bits & ~ResourceValue::BitOpen) |
+                        ResourceValue::BitEscaped);
+                }
             }
         }
     }

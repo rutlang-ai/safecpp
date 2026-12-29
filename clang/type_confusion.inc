@@ -1613,7 +1613,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (prefix.root != nullptr) {
                     state.escaped_roots.insert(prefix.root);
                 }
-                set_nested_unions_unknown(state, prefix, rd, depth);
+                // A default member initializer can end a nested union member's
+                // lifetime (for example, by explicitly invoking its destructor).
+                // We cannot reconstruct those effects after aggregate reseeding,
+                // so do not let the generic Unknown state enable universal CIS.
+                set_nested_unions_unknown(state, prefix, rd, depth,
+                                          UnionState::possibly_uninitialized());
             }
         };
         if (const auto* ile = dyn_cast<InitListExpr>(init)) {

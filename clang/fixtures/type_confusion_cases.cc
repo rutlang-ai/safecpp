@@ -266,6 +266,34 @@ int ok_dmi_copy_preserves_named_source_facts() {
     return DmiCopyEnclosingSource::Nested{source}.n;
 }
 
+struct ReseedA {
+    int x;
+};
+struct ReseedB {
+    int x;
+};
+union ReseedUnion {
+    ReseedA a;
+    ReseedB b;
+};
+struct ReseedCisGood {
+    ReseedUnion u{.a = {42}};
+    int n = u.b.x;
+};
+int ok_reseed_keeps_valid_cis() {
+    ReseedCisGood h{};
+    return h.n;
+}
+
+struct ReseedAfterDtorBad {
+    ReseedUnion u{.a = {42}};
+    int n = (u.a.~ReseedA(), 0);
+};
+int bad_reseed_after_dmi_ends_union_lifetime() {
+    ReseedAfterDtorBad h{};
+    return h.u.a.x;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
 union NonTrivialU {
     PlacementTarget obj;
     int raw;

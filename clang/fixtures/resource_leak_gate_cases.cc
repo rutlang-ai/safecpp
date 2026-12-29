@@ -280,6 +280,106 @@ void ok_freopen_replaces_stream() {
     fclose(f);
 }
 
+void ok_freopen_alias_patterns(FILE* param_f) {
+    // Closing original stream after successful freopen closes the reopened alias too.
+    FILE* f1 = fopen("a", "r");
+    if (!f1) return;
+    FILE* r1 = freopen("b", "r", f1);
+    if (!r1) return;
+    fclose(f1);
+
+    // Closing returned stream after successful freopen closes the original alias too.
+    FILE* f2 = fopen("a", "r");
+    if (!f2) return;
+    FILE* r2 = freopen("b", "r", f2);
+    if (!r2) return;
+    fclose(r2);
+
+    // Direct condition check: failure closes f3 (no leak), success keeps f3 open.
+    FILE* f3 = fopen("a", "r");
+    if (!f3) return;
+    if (!freopen("b", "r", f3)) return;
+    fclose(f3);
+
+    // Discarded return value keeps f4 open and owned.
+    FILE* f4 = fopen("a", "r");
+    if (!f4) return;
+    freopen("b", "r", f4);
+    fclose(f4);
+
+    // Chained freopen preserves alias identity back to f5.
+    FILE* f5 = fopen("a", "r");
+    if (!f5) return;
+    FILE* r5a = freopen("b", "r", f5);
+    if (!r5a) return;
+    FILE* r5b = freopen("c", "r", r5a);
+    if (!r5b) return;
+    fclose(f5);
+
+    // Borrowed parameter and global stream redirection do not create local leak obligations.
+    freopen("b", "r", param_f);
+    FILE* rp = freopen("c", "r", param_f);
+    if (!rp) return;
+    freopen("b", "r", g_file);
+
+    // Temporary fopen consumed by freopen and stored into a local stream.
+    FILE* ft = freopen("b", "r", fopen("a", "r"));
+    if (ft) fclose(ft);
+}
+
+void ok_signalfd_reconfig_patterns(int param_sfd, const void* mask1, const void* mask2) {
+    // Discarded reconfiguration of an existing signalfd does not leak.
+    int fd1 = signalfd(-1, mask1, 0);
+    if (fd1 < 0) return;
+    signalfd(fd1, mask2, 0);
+    close(fd1);
+
+    // Self-assigning reconfiguration result back to fd does not report overwrite.
+    int fd2 = signalfd(-1, mask1, 0);
+    if (fd2 < 0) return;
+    fd2 = signalfd(fd2, mask2, 0);
+    if (fd2 >= 0) close(fd2);
+
+    // Separate return variable: close fd on failure, close return var on success.
+    int fd3 = signalfd(-1, mask1, 0);
+    if (fd3 < 0) return;
+    int r3 = signalfd(fd3, mask2, 0);
+    if (r3 < 0) {
+        close(fd3);
+        return;
+    }
+    close(r3);
+
+    // Separate return variable: close original fd on success.
+    int fd4 = signalfd(-1, mask1, 0);
+    if (fd4 < 0) return;
+    int r4 = signalfd(fd4, mask2, 0);
+    if (r4 < 0) {
+        close(fd4);
+        return;
+    }
+    close(fd4);
+
+    // Direct condition check on reconfiguration.
+    int fd5 = signalfd(-1, mask1, 0);
+    if (fd5 < 0) return;
+    if (signalfd(fd5, mask2, 0) < 0) {
+        close(fd5);
+        return;
+    }
+    close(fd5);
+
+    // Reconfiguring a borrowed parameter signalfd does not leak.
+    signalfd(param_sfd, mask1, 0);
+    int rp = signalfd(param_sfd, mask2, 0);
+    if (rp < 0) return;
+
+    // Constant -1 variable still acquires a new signalfd.
+    constexpr int kNewSignalFd = -1;
+    int fd6 = signalfd(kNewSignalFd, mask1, 0);
+    if (fd6 >= 0) close(fd6);
+}
+
 void ok_popen_pclose() {
     FILE* p = popen("ls", "r");
     if (!p) return;
@@ -503,6 +603,55 @@ void ok_dup2_param_dst(int target_fd) {
         return;
     }
     close(src);
+}
+
+void ok_dup2_dup3_failure_preservation(int src) {
+    // Open dst closed on dup2 failure, closed via r or dst on success.
+    int dst1 = open("a", 0);
+    if (dst1 < 0) return;
+    int r1 = dup2(src, dst1);
+    if (r1 < 0) {
+        close(dst1);
+        return;
+    }
+    close(dst1);
+
+    int dst2 = open("b", 0);
+    if (dst2 < 0) return;
+    int r2 = dup3(src, dst2, 0);
+    if (r2 < 0) {
+        close(dst2);
+        return;
+    }
+    close(r2);
+
+    // Direct condition check with open dst closed on failure.
+    int dst3 = open("c", 0);
+    if (dst3 < 0) return;
+    if (dup2(src, dst3) < 0) {
+        close(dst3);
+        return;
+    }
+    close(dst3);
+
+    // Unowned dst stays unowned on failure (no leak), becomes owned on success.
+    int dst4 = 7;
+    int r4 = dup2(src, dst4);
+    if (r4 < 0) return;
+    close(dst4);
+
+    int dst5 = 8;
+    int r5 = dup3(src, dst5, 0);
+    if (r5 < 0) return;
+    close(r5);
+
+    // Previously closed dst stays closed on failure (no leak), reopened on success.
+    int dst6 = open("d", 0);
+    if (dst6 < 0) return;
+    close(dst6);
+    int r6 = dup2(src, dst6);
+    if (r6 < 0) return;
+    close(dst6);
 }
 
 void ok_unevaluated() {
@@ -1004,6 +1153,98 @@ void bad_dup2_leak_non_stdio_const_ret() {
     close(src);
 }  // expected-warning {{resource handle leaked without release}}
 
+void bad_dup2_fail_leaks_open_dst(int src) {
+    int dst = open("a", 0);
+    if (dst < 0) return;
+    int r = dup2(src, dst);
+    if (r < 0) return;  // expected-warning {{resource handle leaked without release}}
+    close(dst);
+}
+
+void bad_dup3_fail_leaks_open_dst(int src) {
+    int dst = open("a", 0);
+    if (dst < 0) return;
+    int r = dup3(src, dst, 0);
+    if (r < 0) return;  // expected-warning {{resource handle leaked without release}}
+    close(dst);
+}
+
+void bad_dup2_fail_ge_zero_leaks_open_dst(int src) {
+    int dst = open("a", 0);
+    if (dst < 0) return;
+    int r = dup2(src, dst);
+    if (r >= 0) {
+        close(r);
+    }
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_dup2_direct_cond_fail_leaks_open_dst(int src) {
+    int dst = open("a", 0);
+    if (dst < 0) return;
+    if (dup2(src, dst) < 0) return;  // expected-warning {{resource handle leaked without release}}
+    close(dst);
+}
+
+void bad_dup2_assign_in_cond_fail_leaks_open_dst(int src) {
+    int dst = open("a", 0);
+    if (dst < 0) return;
+    int r = -1;
+    if ((r = dup2(src, dst)) < 0) return;  // expected-warning {{resource handle leaked without release}}
+    close(r);
+}
+
+void bad_dup2_fail_close_ret_still_leaks_dst(int src) {
+    int dst = open("a", 0);
+    if (dst < 0) return;
+    int r = dup2(src, dst);
+    if (r < 0) {
+        close(r);
+        return;  // expected-warning {{resource handle leaked without release}}
+    }
+    close(r);
+}
+
+void bad_signalfd_neg1_leak(const void* mask) {
+    int fd = signalfd(-1, mask, 0);
+    if (fd < 0) return;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_signalfd_neg1_discarded(const void* mask) {
+    signalfd(-1, mask, 0);  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_signalfd_reconfig_discarded_still_leaks_fd(const void* mask1, const void* mask2) {
+    int fd = signalfd(-1, mask1, 0);
+    if (fd < 0) return;
+    signalfd(fd, mask2, 0);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_signalfd_reconfig_fail_leaks_fd(const void* mask1, const void* mask2) {
+    int fd = signalfd(-1, mask1, 0);
+    if (fd < 0) return;
+    int r = signalfd(fd, mask2, 0);
+    if (r < 0) return;  // expected-warning {{resource handle leaked without release}}
+    close(fd);
+}
+
+void bad_signalfd_reconfig_direct_cond_fail_leaks_fd(const void* mask1, const void* mask2) {
+    int fd = signalfd(-1, mask1, 0);
+    if (fd < 0) return;
+    if (signalfd(fd, mask2, 0) < 0) return;  // expected-warning {{resource handle leaked without release}}
+    close(fd);
+}
+
+void bad_freopen_leak() {
+    FILE* f = fopen("a", "r");
+    if (!f) return;
+    FILE* reopened = freopen("b", "r", f);
+    if (!reopened) return;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_freopen_discarded_temp_leak() {
+    freopen("b", "r", fopen("a", "r"));  // expected-warning {{resource handle leaked without release}}
+}
+
 void bad_inner_scope_alias_leak_outer() {
     int fd = open("a", 0);
     if (fd < 0) return;
@@ -1135,6 +1376,13 @@ void bad_overwrite_sentinel_via_local_ref() {
     ref = -1;  // expected-warning {{overwriting open resource handle leaks previous resource}}
 }
 
+void bad_overwrite_signalfd_neg1(const void* mask) {
+    int fd = signalfd(-1, mask, 0);
+    if (fd < 0) return;
+    fd = signalfd(-1, mask, 0);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    if (fd >= 0) close(fd);
+}
+
 // ============================================================================
 // 6. Double release/close ("double release/close of resource handle")
 // ============================================================================
@@ -1249,6 +1497,81 @@ void bad_double_close_dup3_ret_and_dst() {
     close(r);  // expected-warning {{double release/close of resource handle}}
 }
 
+void bad_double_close_dup2_fail_closed_dst(int src) {
+    int dst = open("a", 0);
+    if (dst < 0) return;
+    close(dst);
+    int r = dup2(src, dst);
+    if (r < 0) {
+        close(dst);  // expected-warning {{double release/close of resource handle}}
+        return;
+    }
+    close(r);
+}
+
+void bad_double_close_signalfd_reconfig(const void* mask1, const void* mask2) {
+    int fd = signalfd(-1, mask1, 0);
+    if (fd < 0) return;
+    int r = signalfd(fd, mask2, 0);
+    if (r < 0) {
+        close(fd);
+        return;
+    }
+    close(r);
+    close(fd);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_freopen_orig_and_ret() {
+    FILE* f = fopen("a", "r");
+    if (!f) return;
+    FILE* reopened = freopen("b", "r", f);
+    if (!reopened) return;
+    fclose(f);
+    fclose(reopened);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_freopen_ret_and_orig() {
+    FILE* f = fopen("a", "r");
+    if (!f) return;
+    FILE* reopened = freopen("b", "r", f);
+    if (!reopened) return;
+    fclose(reopened);
+    fclose(f);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_freopen_fail_orig() {
+    FILE* f = fopen("a", "r");
+    if (!f) return;
+    FILE* reopened = freopen("b", "r", f);
+    if (!reopened) {
+        fclose(f);  // expected-warning {{double release/close of resource handle}}
+        return;
+    }
+    fclose(reopened);
+}
+
+void bad_double_close_freopen_direct_cond_fail() {
+    FILE* f = fopen("a", "r");
+    if (!f) return;
+    if (!freopen("b", "r", f)) {
+        fclose(f);  // expected-warning {{double release/close of resource handle}}
+        return;
+    }
+    fclose(f);
+}
+
+void bad_double_close_freopen_self_assign_alias_fail() {
+    FILE* f = fopen("a", "r");
+    if (!f) return;
+    FILE* alias = f;
+    f = freopen("b", "r", f);
+    if (!f) {
+        fclose(alias);  // expected-warning {{double release/close of resource handle}}
+        return;
+    }
+    fclose(alias);
+}
+
 void bad_double_close_param(int fd) {
     close(fd);
     close(fd);  // expected-warning {{double release/close of resource handle}}
@@ -1331,6 +1654,14 @@ void bad_mismatch_custom() {
     GpuHandle* g = acquire_gpu();
     if (!g) return;
     release_audio(g);  // expected-warning {{resource handle released with mismatched releaser}}
+}
+
+void bad_mismatch_freopen_popen() {
+    FILE* p = popen("ls", "r");
+    if (!p) return;
+    FILE* r = freopen("b", "r", p);  // expected-warning {{resource handle released with mismatched releaser}}
+    if (!r) return;
+    fclose(r);
 }
 
 // ============================================================================
@@ -1454,6 +1785,54 @@ void bad_uac_dup2_ret_after_close_dst() {
     close(dst);
     char buf[4];
     (void)read(r, buf, sizeof(buf));  // expected-warning {{use of resource handle after close/release}}
+}
+
+void bad_uac_dup2_fail_closed_dst(int src) {
+    int dst = open("a", 0);
+    if (dst < 0) return;
+    close(dst);
+    int r = dup2(src, dst);
+    if (r < 0) {
+        char buf[4];
+        (void)read(dst, buf, sizeof(buf));  // expected-warning {{use of resource handle after close/release}}
+        return;
+    }
+    close(r);
+}
+
+void bad_uac_signalfd_reconfig(const void* mask) {
+    int fd1 = signalfd(-1, mask, 0);
+    if (fd1 >= 0) {
+        close(fd1);
+        signalfd(fd1, mask, 0);  // expected-warning {{use of resource handle after close/release}}
+    }
+
+    int fd2 = signalfd(-1, mask, 0);
+    if (fd2 >= 0) {
+        close(fd2);
+        int r = signalfd(fd2, mask, 0);  // expected-warning {{use of resource handle after close/release}}
+        if (r >= 0) close(r);
+    }
+}
+
+void bad_uac_freopen_patterns() {
+    FILE* f1 = fopen("a", "r");
+    if (!f1) return;
+    FILE* r1 = freopen("b", "r", f1);
+    if (!r1) {
+        (void)fgetc(f1);  // expected-warning {{use of resource handle after close/release}}
+        return;
+    }
+    fclose(f1);
+    (void)fgetc(r1);  // expected-warning {{use of resource handle after close/release}}
+}
+
+void bad_uac_freopen_closed_stream() {
+    FILE* f = fopen("a", "r");
+    if (!f) return;
+    fclose(f);
+    FILE* r = freopen("b", "r", f);  // expected-warning {{use of resource handle after close/release}}
+    if (r) fclose(r);
 }
 
 void bad_uac_close_ref_read_fd() {

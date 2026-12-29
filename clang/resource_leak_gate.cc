@@ -15,6 +15,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -121,11 +122,55 @@ struct ResourceValue {
 struct GuardInfo {
     const VarDecl* target = nullptr;
     bool true_means_valid = true;
+    bool from_direct_call = false;
 
     bool operator==(const GuardInfo& other) const {
-        return target == other.target && true_means_valid == other.true_means_valid;
+        return target == other.target && true_means_valid == other.true_means_valid &&
+               from_direct_call == other.from_direct_call;
     }
     bool operator!=(const GuardInfo& other) const { return !(*this == other); }
+};
+
+enum class RebindFailureAction : uint8_t {
+    RestoreTarget,  // dup2/dup3, signalfd(existing_fd): failure preserves pre-call target state
+    CloseTarget,    // freopen: failure closes the original stream (and all its prior aliases)
+};
+
+struct PendingRebindInfo {
+    const VarDecl* target = nullptr;
+    RebindFailureAction on_failure = RebindFailureAction::RestoreTarget;
+    // Canonical (pointer-sorted) pre-call ResourceValue for each var in target's alias group.
+    llvm::SmallVector<std::pair<const VarDecl*, ResourceValue>, 4> saved_states;
+    // True when keyed on `target` itself for a direct call in a condition
+    // (e.g. `if (dup2(src, dst) < 0)` or `if (!freopen(..., f))`).
+    bool direct_call = false;
+    // True when the return value overwrote a member of `target`'s own alias group
+    // (e.g. `dst = dup2(src, dst)` or `f = freopen(..., f)`).
+    bool overwrites_member = false;
+
+    bool has_saved_var(const VarDecl* v) const {
+        for (const auto& [sv, _] : saved_states) {
+            if (sv == v) return true;
+        }
+        return false;
+    }
+
+    bool operator==(const PendingRebindInfo& other) const {
+        if (target != other.target || on_failure != other.on_failure ||
+            direct_call != other.direct_call || overwrites_member != other.overwrites_member ||
+            saved_states.size() != other.saved_states.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < saved_states.size(); ++i) {
+            if (saved_states[i].first != other.saved_states[i].first ||
+                saved_states[i].second.bits != other.saved_states[i].second.bits ||
+                saved_states[i].second.kind != other.saved_states[i].second.kind) {
+                return false;
+            }
+        }
+        return true;
+    }
+    bool operator!=(const PendingRebindInfo& other) const { return !(*this == other); }
 };
 
 struct CfgState {
@@ -138,6 +183,8 @@ struct CfgState {
     llvm::DenseMap<const VarDecl*, GuardInfo> bool_guards;
     // Pending conditional ownership transfer from fdopen/fdopendir: wrapper -> source fd var.
     llvm::DenseMap<const VarDecl*, const VarDecl*> adopted_from;
+    // Pending conditional rebind/alias results (dup2/dup3, signalfd reconfig, freopen).
+    llvm::DenseMap<const VarDecl*, PendingRebindInfo> pending_rebinds;
 
     static bool dense_ptr_maps_equal(
         const llvm::DenseMap<const VarDecl*, const VarDecl*>& a,
@@ -257,6 +304,19 @@ struct CfgState {
             changed = true;
         }
 
+        // Intersection join for pending conditional rebinds.
+        llvm::SmallVector<const VarDecl*, 4> drop_rebinds;
+        for (const auto& [rv, ri] : pending_rebinds) {
+            auto it = other.pending_rebinds.find(rv);
+            if (it == other.pending_rebinds.end() || it->second != ri) {
+                drop_rebinds.push_back(rv);
+            }
+        }
+        for (const VarDecl* rv : drop_rebinds) {
+            pending_rebinds.erase(rv);
+            changed = true;
+        }
+
         return changed;
     }
 
@@ -297,6 +357,17 @@ struct CfgState {
             if (gi.target == target) drop.push_back(gv);
         }
         for (const VarDecl* gv : drop) bool_guards.erase(gv);
+    }
+
+    void invalidate_pending_rebinds_for(const VarDecl* var) {
+        if (!var || pending_rebinds.empty()) return;
+        llvm::SmallVector<const VarDecl*, 4> drop;
+        for (const auto& [k, info] : pending_rebinds) {
+            if (k == var || info.target == var || info.has_saved_var(var)) {
+                drop.push_back(k);
+            }
+        }
+        for (const VarDecl* k : drop) pending_rebinds.erase(k);
     }
 
     void invalidate_adoptions_for(const VarDecl* var) {
@@ -671,20 +742,34 @@ bool is_escaping_lhs(const Expr* lhs, const FunctionDecl* fn) {
     return false;
 }
 
+bool eval_int_const_expr(const Expr* expr, ASTContext& ctx, int64_t& out) {
+    if (!expr) return false;
+    expr = expr->IgnoreParenImpCasts();
+    Expr::EvalResult res;
+    if (expr->EvaluateAsInt(res, ctx)) {
+        const llvm::APSInt val = res.Val.getInt();
+        if (val.isSignedIntN(64)) {
+            out = val.getSExtValue();
+            return true;
+        }
+    }
+    return false;
+}
+
 // Built-in POSIX/C acquirer lookup (returns resource kind or empty).
-// Note: dup2/dup3 replace their destination descriptor (arg 1) rather than returning an
-// independently owned descriptor, so they are modeled separately via is_dup_replace_fn().
+// Note: dup2/dup3, signalfd, and freopen are handled separately because their ownership
+// semantics depend on their descriptor/stream arguments.
 llvm::StringRef builtin_acquire_kind(const FunctionDecl* fn) {
     if (!is_global_or_std_ns(fn) || !fn->getIdentifier()) return {};
     const llvm::StringRef name = fn->getName();
     if (name == "open" || name == "openat" || name == "creat" || name == "socket" ||
         name == "accept" || name == "accept4" || name == "dup" ||
         name == "epoll_create" || name == "epoll_create1" ||
-        name == "eventfd" || name == "timerfd_create" || name == "signalfd" ||
+        name == "eventfd" || name == "timerfd_create" ||
         name == "memfd_create") {
         return "fd";
     }
-    if (name == "fopen" || name == "fdopen" || name == "freopen" || name == "tmpfile") {
+    if (name == "fopen" || name == "fdopen" || name == "tmpfile") {
         return "FILE";
     }
     if (name == "popen") return "POPEN";
@@ -700,6 +785,22 @@ bool is_dup_replace_fn(const FunctionDecl* fn) {
     return name == "dup2" || name == "dup3";
 }
 
+bool is_signalfd_fn(const FunctionDecl* fn) {
+    return is_global_or_std_ns(fn) && fn->getIdentifier() && fn->getName() == "signalfd";
+}
+
+// `signalfd(-1, mask, flags)` creates a new descriptor; any other arg 0 reconfigures it.
+bool is_signalfd_acquire_call(const CallExpr* call, ASTContext& ctx) {
+    if (!call || call->getNumArgs() < 1 || !is_signalfd_fn(call->getDirectCallee())) return false;
+    int64_t cval = 0;
+    return eval_int_const_expr(call->getArg(0), ctx, cval) && cval == -1;
+}
+
+bool is_signalfd_reconfig_call(const CallExpr* call, ASTContext& ctx) {
+    if (!call || call->getNumArgs() < 1 || !is_signalfd_fn(call->getDirectCallee())) return false;
+    return !is_signalfd_acquire_call(call, ctx);
+}
+
 // Built-in POSIX/C releaser lookup (returns resource kind for arg 0, or empty).
 llvm::StringRef builtin_release_kind(const FunctionDecl* fn) {
     if (!is_global_or_std_ns(fn) || !fn->getIdentifier()) return {};
@@ -712,11 +813,14 @@ llvm::StringRef builtin_release_kind(const FunctionDecl* fn) {
     return {};
 }
 
-// Returns resource kind acquired by calling `fn` (return value), or empty.
-llvm::StringRef acquire_return_kind(const FunctionDecl* fn) {
+// Returns resource kind acquired by calling `call` (return value), or empty.
+llvm::StringRef acquire_return_kind(const CallExpr* call, ASTContext& ctx) {
+    if (!call) return {};
+    const FunctionDecl* fn = call->getDirectCallee();
     if (!fn) return {};
     const llvm::StringRef ann = find_fn_annotation(fn, kAcquirePrefix);
     if (!ann.empty()) return ann;
+    if (is_signalfd_acquire_call(call, ctx)) return "fd";
     return builtin_acquire_kind(fn);
 }
 
@@ -740,6 +844,7 @@ unsigned call_arg_offset(const CallExpr* call, const FunctionDecl* callee) {
 
 // Pre-collect acquirer CallExprs whose return value is consumed (not discarded).
 class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCollector> {
+    ASTContext& context;
     llvm::DenseSet<const CallExpr*>& consumed;
     const llvm::DenseSet<const Stmt*>& unevaluated;
 
@@ -747,7 +852,8 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
         expr = strip_wrappers(expr);
         if (!expr) return;
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
-            if (!acquire_return_kind(call->getDirectCallee()).empty()) {
+            if (!acquire_return_kind(call, context).empty() ||
+                is_freopen_fn(call->getDirectCallee())) {
                 consumed.insert(call);
             }
             return;
@@ -782,9 +888,10 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
     }
 
 public:
-    ConsumedAcquirerCollector(llvm::DenseSet<const CallExpr*>& consumed,
+    ConsumedAcquirerCollector(ASTContext& context,
+                              llvm::DenseSet<const CallExpr*>& consumed,
                               const llvm::DenseSet<const Stmt*>& unevaluated)
-        : consumed(consumed), unevaluated(unevaluated) {}
+        : context(context), consumed(consumed), unevaluated(unevaluated) {}
 
     bool TraverseLambdaExpr(LambdaExpr* lam) {
         if (!lam) return true;
@@ -1054,9 +1161,11 @@ private:
         return nullptr;
     }
 
-    // Extract a local variable being checked in a condition, including `(fd = open(...))`
-    // and `dup2(src, dst)` / `dup3(src, dst, flags)`.
-    const VarDecl* extract_checked_var(const Expr* expr, const FunctionDecl* fn) const {
+    // Extract a local variable being checked in a condition, including `(fd = open(...))`,
+    // `dup2(src, dst)` / `dup3(src, dst, flags)`, `signalfd(fd, ...)`, and `freopen(..., f)`.
+    const VarDecl* extract_checked_var(const Expr* expr,
+                                       const FunctionDecl* fn,
+                                       bool* from_direct_call = nullptr) const {
         expr = strip_wrappers(expr);
         if (!expr) return nullptr;
         if (const auto* vd = extract_local_var(expr, fn)) return vd;
@@ -1068,15 +1177,25 @@ private:
             return extract_local_var(op->getArg(0), fn);
         }
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
-            if (is_dup_replace_fn(call->getDirectCallee()) && call->getNumArgs() >= 2) {
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (is_dup_replace_fn(callee) && call->getNumArgs() >= 2) {
                 int64_t cval = 0;
                 if (!eval_int_const(call->getArg(1), cval)) {
+                    if (from_direct_call) *from_direct_call = true;
                     return extract_local_var(call->getArg(1), fn);
                 }
             }
+            if (is_signalfd_reconfig_call(call, context)) {
+                if (from_direct_call) *from_direct_call = true;
+                return extract_local_var(call->getArg(0), fn);
+            }
+            if (is_freopen_fn(callee) && call->getNumArgs() >= 3) {
+                if (from_direct_call) *from_direct_call = true;
+                return extract_local_var(call->getArg(2), fn);
+            }
         }
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            return extract_checked_var(cast_expr->getSubExpr(), fn);
+            return extract_checked_var(cast_expr->getSubExpr(), fn, from_direct_call);
         }
         return nullptr;
     }
@@ -1090,17 +1209,7 @@ private:
     }
 
     bool eval_int_const(const Expr* expr, int64_t& out) const {
-        if (!expr) return false;
-        expr = expr->IgnoreParenImpCasts();
-        Expr::EvalResult res;
-        if (expr->EvaluateAsInt(res, context)) {
-            const llvm::APSInt val = res.Val.getInt();
-            if (val.isSignedIntN(64)) {
-                out = val.getSExtValue();
-                return true;
-            }
-        }
-        return false;
+        return eval_int_const_expr(expr, context, out);
     }
 
     bool is_fd_kind(const VarDecl* var, const CfgState& state) const {
@@ -1141,11 +1250,14 @@ private:
         if (!cond) return false;
 
         // Direct variable: `if (f)` / `if (!f)` or `if (ok)` (bool guard var).
-        if (const VarDecl* vd = extract_checked_var(cond, fn)) {
-            if (auto it = state.bool_guards.find(vd); it != state.bool_guards.end()) {
-                out = it->second;
-                if (negate) out.true_means_valid = !out.true_means_valid;
-                return true;
+        bool direct_call = false;
+        if (const VarDecl* vd = extract_checked_var(cond, fn, &direct_call)) {
+            if (!direct_call) {
+                if (auto it = state.bool_guards.find(vd); it != state.bool_guards.end()) {
+                    out = it->second;
+                    if (negate) out.true_means_valid = !out.true_means_valid;
+                    return true;
+                }
             }
             // Pointer types (or non-fd custom handles) use truthiness for validity.
             if (vd->getType()->isPointerType() ||
@@ -1153,7 +1265,7 @@ private:
                 // For `int` fd, `if (fd)` is NOT a valid failure check because 0 (stdin) is valid.
                 if (vd->getType()->isIntegerType() && !state.vars.count(vd)) return false;
                 if (is_fd_kind(vd, state)) return false;
-                out = GuardInfo{vd, !negate};
+                out = GuardInfo{vd, !negate, direct_call};
                 return true;
             }
             return false;
@@ -1169,7 +1281,7 @@ private:
                     if (!find_param_annotation(callee, p, kAcquirePrefix).empty()) {
                         if (const VarDecl* vd = extract_out_param_var(
                                 call->getArg(p + offset), callee->getParamDecl(p), fn)) {
-                            out = GuardInfo{vd, !negate};
+                            out = GuardInfo{vd, !negate, false};
                             return true;
                         }
                     }
@@ -1184,11 +1296,13 @@ private:
             const Expr* lhs = bin->getLHS();
             const Expr* rhs = bin->getRHS();
 
-            const VarDecl* vd = extract_checked_var(lhs, fn);
+            bool cmp_direct_call = false;
+            const VarDecl* vd = extract_checked_var(lhs, fn, &cmp_direct_call);
             const Expr* other = rhs;
             BinaryOperatorKind norm_op = op;
             if (!vd) {
-                vd = extract_checked_var(rhs, fn);
+                cmp_direct_call = false;
+                vd = extract_checked_var(rhs, fn, &cmp_direct_call);
                 other = lhs;
                 switch (op) {
                     case BO_LT: norm_op = BO_GT; break;
@@ -1245,7 +1359,7 @@ private:
             }
 
             if (matched) {
-                out = GuardInfo{vd, negate ? !true_is_valid : true_is_valid};
+                out = GuardInfo{vd, negate ? !true_is_valid : true_is_valid, cmp_direct_call};
                 return true;
             }
         }
@@ -1269,6 +1383,7 @@ private:
         check_use_after_close(var, loc, state, diagnose);
         const auto group = state.alias_group(var);
         for (const VarDecl* member : group) {
+            state.invalidate_pending_rebinds_for(member);
             auto it = state.vars.find(member);
             if (it != state.vars.end() && it->second.may_be_open()) {
                 it->second.bits = static_cast<uint8_t>(
@@ -1363,6 +1478,7 @@ private:
         }
 
         for (const VarDecl* member : group) {
+            state.invalidate_pending_rebinds_for(member);
             ResourceValue& rv = state.vars[member];
             if (any_open || rv.may_be_open()) {
                 rv.bits = static_cast<uint8_t>((rv.bits & ~ResourceValue::BitOpen) |
@@ -1379,12 +1495,24 @@ private:
         }
     }
 
+    llvm::SmallVector<std::pair<const VarDecl*, ResourceValue>, 4> capture_group_states(
+        const VarDecl* var, const CfgState& state) const {
+        llvm::SmallVector<std::pair<const VarDecl*, ResourceValue>, 4> saved;
+        auto group = state.alias_group(var);
+        std::sort(group.begin(), group.end(), std::less<const VarDecl*>{});
+        for (const VarDecl* m : group) {
+            saved.push_back({m, state.get_var(m)});
+        }
+        return saved;
+    }
+
     // Compute the ResourceValue produced by an RHS expression (without re-running CFG side effects).
     struct RhsInfo {
         ResourceValue value = ResourceValue::unowned();
         const VarDecl* source_var = nullptr;
         const VarDecl* adopted_var = nullptr;
         bool has_resource = false;
+        bool from_rebind_call = false;
     };
 
     RhsInfo compute_rhs(const Expr* rhs, const FunctionDecl* fn, const CfgState& state) const {
@@ -1407,31 +1535,56 @@ private:
                     // Duplicating onto stdin/stdout/stderr (0/1/2) does not create an owned handle.
                     if (cval >= 0 && cval <= 2) return {};
                     if (cval >= 3) {
-                        return RhsInfo{ResourceValue::open("fd"), nullptr, nullptr, true};
+                        return RhsInfo{ResourceValue::open("fd"), nullptr, nullptr, true, false};
                     }
                     return {};
                 }
                 if (const VarDecl* dst_var = extract_local_var(arg1, fn)) {
                     if (state.vars.count(dst_var)) {
-                        return RhsInfo{state.get_var(dst_var), dst_var, nullptr, true};
+                        return RhsInfo{state.get_var(dst_var), dst_var, nullptr, true, true};
                     }
                 }
                 return {};
             }
-            const llvm::StringRef k = acquire_return_kind(callee);
+            if (is_signalfd_reconfig_call(call, context)) {
+                if (const VarDecl* fd_var = extract_local_var(call->getArg(0), fn)) {
+                    if (state.vars.count(fd_var)) {
+                        const ResourceValue rv = state.get_var(fd_var);
+                        if (rv.bits == ResourceValue::BitClosed) return {};
+                        return RhsInfo{rv, fd_var, nullptr, true, true};
+                    }
+                }
+                return {};
+            }
+            if (is_freopen_fn(callee) && call->getNumArgs() >= 3) {
+                const Expr* arg2 = call->getArg(2);
+                if (const VarDecl* stream_var = extract_local_var(arg2, fn)) {
+                    if (state.vars.count(stream_var)) {
+                        const ResourceValue rv = state.get_var(stream_var);
+                        if (rv.bits == ResourceValue::BitClosed) return {};
+                        return RhsInfo{rv, stream_var, nullptr, true, true};
+                    }
+                    return {};
+                }
+                if (compute_rhs(arg2, fn, state).has_resource) {
+                    return RhsInfo{ResourceValue::open("FILE"), nullptr, nullptr, true, false};
+                }
+                return {};
+            }
+            const llvm::StringRef k = acquire_return_kind(call, context);
             if (!k.empty()) {
                 const VarDecl* adopted = nullptr;
                 if (is_fd_taking_wrapper(callee) && call->getNumArgs() >= 1) {
                     adopted = extract_local_var(call->getArg(0), fn);
                 }
-                return RhsInfo{ResourceValue::open(k), nullptr, adopted, true};
+                return RhsInfo{ResourceValue::open(k), nullptr, adopted, true, false};
             }
             return {};
         }
 
         if (const VarDecl* src = extract_local_var(rhs, fn)) {
             if (state.vars.count(src)) {
-                return RhsInfo{state.get_var(src), src, nullptr, true};
+                return RhsInfo{state.get_var(src), src, nullptr, true, false};
             }
             return {};
         }
@@ -1529,8 +1682,37 @@ private:
 
         const RhsInfo info = compute_rhs(rhs, fn, state);
 
-        // Self-assignment `h = h` is a no-op.
-        if (info.source_var == dst) return;
+        // Extract any pending conditional rebind from a direct rebind call on RHS
+        // (dup2/dup3, signalfd reconfig, freopen) or from copying a pending return var.
+        bool has_rebind = false;
+        PendingRebindInfo rebind_info;
+        if (info.source_var) {
+            if (info.from_rebind_call) {
+                if (auto it = state.pending_rebinds.find(info.source_var);
+                    it != state.pending_rebinds.end() && it->second.direct_call) {
+                    rebind_info = it->second;
+                    state.pending_rebinds.erase(it);
+                    rebind_info.direct_call = false;
+                    has_rebind = true;
+                }
+            } else {
+                if (auto it = state.pending_rebinds.find(info.source_var);
+                    it != state.pending_rebinds.end() && !it->second.direct_call) {
+                    rebind_info = it->second;
+                    has_rebind = true;
+                }
+            }
+        }
+
+        // Self-assignment `h = h` (or `dst = dup2(src, dst)`, `fd = signalfd(fd, ...)`,
+        // `f = freopen(..., f)`).
+        if (info.source_var == dst) {
+            if (has_rebind && info.from_rebind_call) {
+                rebind_info.overwrites_member = true;
+                state.pending_rebinds[dst] = std::move(rebind_info);
+            }
+            return;
+        }
 
         const bool same_alias = info.source_var && state.are_aliased(dst, info.source_var);
 
@@ -1545,19 +1727,24 @@ private:
 
         // Re-assigning from an existing must-alias preserves the handle and its alias group.
         if (same_alias) {
-            if (info.value.may_be_closed()) {
+            if (!info.from_rebind_call && info.value.may_be_closed()) {
                 check_use_after_close(info.source_var, assign_loc, state, diagnose);
+            }
+            if (has_rebind && info.from_rebind_call) {
+                rebind_info.overwrites_member = true;
+                state.pending_rebinds[dst] = std::move(rebind_info);
             }
             return;
         }
 
         state.invalidate_adoptions_for(dst);
+        state.invalidate_pending_rebinds_for(dst);
         state.break_aliases_for(dst);
         state.invalidate_guards_for(dst);
 
         if (info.source_var) {
             // Local-to-local transfer: dst receives src's resource state.
-            if (info.value.may_be_closed()) {
+            if (!info.from_rebind_call && info.value.may_be_closed()) {
                 check_use_after_close(info.source_var, assign_loc, state, diagnose);
             }
             state.vars[dst] = info.value;
@@ -1578,9 +1765,13 @@ private:
             const bool track_alias = info.value.bits != ResourceValue::BitUnowned ||
                                      !info.value.kind.empty() ||
                                      isa<ParmVarDecl>(info.source_var) ||
-                                     state.alias_group(info.source_var).size() > 1;
+                                     state.alias_group(info.source_var).size() > 1 ||
+                                     has_rebind;
             if (track_alias) {
                 state.add_alias(dst, info.source_var);
+            }
+            if (has_rebind) {
+                state.pending_rebinds[dst] = std::move(rebind_info);
             }
         } else if (info.has_resource) {
             state.vars[dst] = info.value;
@@ -1782,8 +1973,7 @@ private:
             }
 
             // Built-in `dup2(src, dst)` / `dup3(src, dst, flags)` replace destination descriptor
-            // arg 1 (atomically closing any prior fd in dst) rather than returning an independent
-            // handle.
+            // arg 1 on success (atomically closing any prior fd in dst) and preserve dst on failure.
             if (callee && is_dup_replace_fn(callee) && call->getNumArgs() >= 2) {
                 // Evaluate arg 0 (src) first so dup2(fd, fd) after close(fd) still reports UAC.
                 eval_stmt(call->getArg(0), fn, state, diagnose, cfg_stmts, unevaluated,
@@ -1796,15 +1986,20 @@ private:
                     handled_arg[1] = true;
                 } else if (const VarDecl* dst_var = extract_local_var(arg1, fn)) {
                     handled_arg[1] = true;
+                    const auto saved = capture_group_states(dst_var, state);
                     state.invalidate_guards_for(dst_var);
+                    state.invalidate_pending_rebinds_for(dst_var);
                     const auto group = state.alias_group(dst_var);
                     if (isa<ParmVarDecl>(dst_var)) {
                         for (const VarDecl* m : group) {
                             auto it = state.vars.find(m);
-                            if (it != state.vars.end() && it->second.may_be_closed()) {
-                                it->second.bits = static_cast<uint8_t>(
-                                    (it->second.bits & ~ResourceValue::BitClosed) |
-                                    ResourceValue::BitUnowned);
+                            if (it != state.vars.end()) {
+                                if (it->second.may_be_closed()) {
+                                    it->second.bits = static_cast<uint8_t>(
+                                        (it->second.bits & ~ResourceValue::BitClosed) |
+                                        ResourceValue::BitUnowned);
+                                }
+                                if (it->second.kind.empty()) it->second.kind = "fd";
                             }
                         }
                     } else {
@@ -1834,13 +2029,41 @@ private:
                             }
                         }
                     }
+                    state.pending_rebinds[dst_var] = PendingRebindInfo{
+                        dst_var, RebindFailureAction::RestoreTarget, saved,
+                        /*direct_call=*/true, /*overwrites_member=*/false};
                 }
             }
 
-            // Built-in `freopen(path, mode, stream)` consumes arg 2 (`stream`, must be FILE).
+            // Built-in `signalfd(existing_fd, mask, flags)` reconfigures arg 0 in place and
+            // returns the same descriptor on success, preserving arg 0 on failure.
+            if (callee && is_signalfd_reconfig_call(call, context)) {
+                const Expr* arg0 = call->getArg(0);
+                if (const VarDecl* fd_var = extract_local_var(arg0, fn)) {
+                    handled_arg[0] = true;
+                    check_use_after_close(fd_var, arg0->getBeginLoc(), state, diagnose);
+                    if (state.get_var(fd_var).bits != ResourceValue::BitClosed) {
+                        const auto saved = capture_group_states(fd_var, state);
+                        state.invalidate_pending_rebinds_for(fd_var);
+                        for (const VarDecl* m : state.alias_group(fd_var)) {
+                            auto it = state.vars.find(m);
+                            if (it != state.vars.end() && it->second.kind.empty()) {
+                                it->second.kind = "fd";
+                            }
+                        }
+                        state.pending_rebinds[fd_var] = PendingRebindInfo{
+                            fd_var, RebindFailureAction::RestoreTarget, saved,
+                            /*direct_call=*/true, /*overwrites_member=*/false};
+                    }
+                }
+            }
+
+            // Built-in `freopen(path, mode, stream)` reopens arg 2 (`stream`, must be FILE) in
+            // place, returning `stream` on success and closing `stream` on failure.
             if (callee && is_freopen_fn(callee) && call->getNumArgs() >= 3) {
                 const Expr* arg2 = call->getArg(2);
                 if (const VarDecl* stream_var = extract_local_var(arg2, fn)) {
+                    handled_arg[2] = true;
                     const ResourceValue rv = state.get_var(stream_var);
                     if (rv.may_be_closed()) {
                         check_use_after_close(stream_var, arg2->getBeginLoc(), state, diagnose);
@@ -1850,16 +2073,26 @@ private:
                                  stream_var->getLocation());
                         }
                     }
-                    // Ownership of old stream is consumed by freopen.
-                    for (const VarDecl* m : state.alias_group(stream_var)) {
-                        auto it = state.vars.find(m);
-                        if (it != state.vars.end() && it->second.may_be_open()) {
-                            it->second.bits = static_cast<uint8_t>(
-                                (it->second.bits & ~ResourceValue::BitOpen) |
-                                ResourceValue::BitEscaped);
+                    if (rv.bits != ResourceValue::BitClosed) {
+                        const auto saved = capture_group_states(stream_var, state);
+                        state.invalidate_guards_for(stream_var);
+                        state.invalidate_pending_rebinds_for(stream_var);
+                        for (const VarDecl* m : state.alias_group(stream_var)) {
+                            auto it = state.vars.find(m);
+                            if (it != state.vars.end()) {
+                                if (it->second.may_be_open() && it->second.may_be_closed()) {
+                                    it->second.bits = static_cast<uint8_t>(
+                                        it->second.bits & ~ResourceValue::BitClosed);
+                                }
+                                if (!it->second.kind.empty() || it->second.may_be_open()) {
+                                    it->second.kind = "FILE";
+                                }
+                            }
                         }
+                        state.pending_rebinds[stream_var] = PendingRebindInfo{
+                            stream_var, RebindFailureAction::CloseTarget, saved,
+                            /*direct_call=*/true, /*overwrites_member=*/false};
                     }
-                    handled_arg[2] = true;
                 }
             }
 
@@ -1905,6 +2138,7 @@ private:
                                      vd->getLocation());
                             }
                             state.invalidate_adoptions_for(vd);
+                            state.invalidate_pending_rebinds_for(vd);
                             state.break_aliases_for(vd);
                             state.invalidate_guards_for(vd);
                             state.vars[vd] = ResourceValue::open(acq_ann);
@@ -1929,7 +2163,13 @@ private:
             }
 
             // Check discarded return value of an acquirer call.
-            if (callee && !acquire_return_kind(callee).empty() && !consumed_calls.count(call)) {
+            const bool is_discarded_freopen_temp =
+                callee && is_freopen_fn(callee) && call->getNumArgs() >= 3 &&
+                !extract_local_var(call->getArg(2), fn) &&
+                compute_rhs(call->getArg(2), fn, state).has_resource;
+            if (callee &&
+                (!acquire_return_kind(call, context).empty() || is_discarded_freopen_temp) &&
+                !consumed_calls.count(call)) {
                 if (diagnose) {
                     emit(call->getBeginLoc(), DiagKind::Leak, kDiagLeak, call->getBeginLoc());
                 }
@@ -2122,6 +2362,7 @@ private:
             }
         }
         state.invalidate_adoptions_for(vd);
+        state.invalidate_pending_rebinds_for(vd);
         state.break_aliases_for(vd);
         state.invalidate_guards_for(vd);
         state.vars.erase(vd);
@@ -2151,6 +2392,76 @@ private:
         const bool is_valid_branch = (branch_is_true == guard.true_means_valid);
 
         const auto group = edge_state.alias_group(guard.target);
+
+        // Handle pending conditional rebind (dup2/dup3, signalfd reconfig, freopen) BEFORE
+        // normal alias-group refinement, because on failure the return variable does NOT
+        // alias the target variable.
+        if (auto rb_it = edge_state.pending_rebinds.find(guard.target);
+            rb_it != edge_state.pending_rebinds.end() &&
+            (!rb_it->second.direct_call || guard.from_direct_call)) {
+            const PendingRebindInfo info = rb_it->second;
+            for (const VarDecl* m : group) {
+                edge_state.pending_rebinds.erase(m);
+            }
+            edge_state.pending_rebinds.erase(guard.target);
+
+            if (!is_valid_branch) {
+                if (!info.direct_call) {
+                    llvm::SmallVector<const VarDecl*, 4> ret_vars;
+                    for (const VarDecl* m : group) {
+                        if (!info.has_saved_var(m) ||
+                            (info.overwrites_member && m == guard.target)) {
+                            ret_vars.push_back(m);
+                        }
+                    }
+                    for (const VarDecl* rv_var : ret_vars) {
+                        edge_state.break_aliases_for(rv_var);
+                        edge_state.invalidate_guards_for(rv_var);
+                        if (edge_state.vars.count(rv_var)) {
+                            edge_state.vars[rv_var] = ResourceValue::unowned();
+                        }
+                    }
+                }
+
+                if (info.on_failure == RebindFailureAction::RestoreTarget) {
+                    bool lost_open = false;
+                    std::string lost_kind;
+                    const VarDecl* surviving_target = nullptr;
+                    for (const auto& [sv, saved_rv] : info.saved_states) {
+                        if (!info.direct_call && info.overwrites_member && sv == guard.target) {
+                            if (saved_rv.may_be_open()) {
+                                lost_open = true;
+                                lost_kind = saved_rv.kind;
+                            }
+                            continue;
+                        }
+                        if (edge_state.vars.count(sv)) {
+                            edge_state.vars[sv] = saved_rv;
+                            if (!surviving_target) surviving_target = sv;
+                        }
+                    }
+                    if (lost_open && surviving_target) {
+                        ResourceValue& dst_rv = edge_state.vars[surviving_target];
+                        dst_rv.bits = static_cast<uint8_t>(dst_rv.bits | ResourceValue::BitOpen);
+                        if (!lost_kind.empty() && dst_rv.kind.empty()) {
+                            dst_rv.kind = lost_kind;
+                        }
+                    }
+                } else {
+                    for (const auto& [sv, _] : info.saved_states) {
+                        if (!info.direct_call && info.overwrites_member && sv == guard.target) {
+                            continue;
+                        }
+                        if (edge_state.vars.count(sv)) {
+                            edge_state.vars[sv] = ResourceValue::closed("FILE");
+                            edge_state.invalidate_guards_for(sv);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
         for (const VarDecl* member : group) {
             auto it = edge_state.vars.find(member);
             if (it == edge_state.vars.end()) continue;
@@ -2194,7 +2505,7 @@ private:
         UnevaluatedStmtCollector(unevaluated).TraverseStmt(body);
 
         llvm::DenseSet<const CallExpr*> consumed_calls;
-        ConsumedAcquirerCollector(consumed_calls, unevaluated).TraverseStmt(body);
+        ConsumedAcquirerCollector(context, consumed_calls, unevaluated).TraverseStmt(body);
         llvm::DenseSet<const Stmt*> escaped_cond_exprs;
         EscapedCondBranchCollector(fn, escaped_cond_exprs, unevaluated).TraverseStmt(body);
         struct EscapedCondGuard {
@@ -2213,7 +2524,8 @@ private:
                 if (const Expr* e = init ? init->getInit() : nullptr) {
                     const Expr* stripped = strip_wrappers(e);
                     if (const auto* call = dyn_cast_or_null<CallExpr>(stripped)) {
-                        if (!acquire_return_kind(call->getDirectCallee()).empty()) {
+                        if (!acquire_return_kind(call, context).empty() ||
+                            is_freopen_fn(call->getDirectCallee())) {
                             consumed_calls.insert(call);
                         }
                     }

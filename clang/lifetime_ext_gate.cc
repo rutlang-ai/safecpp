@@ -177,6 +177,31 @@ struct ContainerKey {
     }
 };
 
+// True iff `ck` represents function-local storage (a local variable or by-value
+// parameter, or a direct value subobject/element thereof) destroyed when the
+// current function returns. A `ContainerKey` whose `base` is a pointer or
+// reference `VarDecl` represents that pointer's pointee (`*p`) or reference's
+// referent — i.e., caller-owned or external storage, not the stack slot of the
+// pointer/reference variable itself. Crossing a pointer/reference field or an
+// indirect (pointer-valued) element likewise leaves the local object's storage.
+bool is_local_storage_container_key(const ContainerKey& ck) {
+    const auto* vd = dyn_cast_or_null<VarDecl>(ck.base);
+    if (!vd || !vd->hasLocalStorage()) return false;
+    const QualType vty = vd->getType();
+    if (vty.isNull() || vty->isReferenceType() || vty->isPointerType()) return false;
+    for (const ContainerStep& step : ck.steps) {
+        if (step.kind == ContainerStep::Kind::Field) {
+            const QualType fty = step.field ? step.field->getType() : QualType();
+            if (!fty.isNull() && (fty->isPointerType() || fty->isReferenceType())) {
+                return false;
+            }
+        } else if (step.is_indirect) {
+            return false;
+        }
+    }
+    return true;
+}
+
 enum class InvalidationKind : uint8_t {
     None = 0,
     IteratorsOnly = 1,
@@ -2380,11 +2405,9 @@ private:
         TrackedKeySet ptr_info;
         extract_container_ptr_keys(ptr_expr, st, ptr_info);
         for (const ContainerKey& ck : ptr_info.keys) {
-            if (ck.is_plain_var()) {
+            if (ck.is_plain_var() && is_local_storage_container_key(ck)) {
                 if (const auto* target = dyn_cast<VarDecl>(ck.base)) {
-                    if (target->hasLocalStorage() && !target->getType()->isReferenceType()) {
-                        add_unique_value(res.vars, canonical_value_decl(target));
-                    }
+                    add_unique_value(res.vars, canonical_value_decl(target));
                 }
             }
         }
@@ -2417,7 +2440,8 @@ private:
             const ValueDecl* cvd = canonical_value_decl(dre->getDecl());
             if (!cvd) return res;
             if (const auto* vd = dyn_cast<VarDecl>(cvd)) {
-                if (vd->hasLocalStorage() && !vd->getType()->isReferenceType()) {
+                if (vd->hasLocalStorage() && !vd->getType()->isReferenceType() &&
+                    !vd->getType()->isPointerType()) {
                     res.vars.push_back(cvd);
                     res.is_must_alias = true;
                     return res;
@@ -2426,12 +2450,9 @@ private:
                     const auto rit = st.container_refs.find(cvd);
                     if (rit != st.container_refs.end() && !rit->second.keys.empty()) {
                         for (const ContainerKey& ck : rit->second.keys) {
-                            if (ck.is_plain_var()) {
+                            if (ck.is_plain_var() && is_local_storage_container_key(ck)) {
                                 if (const auto* target = dyn_cast<VarDecl>(ck.base)) {
-                                    if (target->hasLocalStorage() &&
-                                        !target->getType()->isReferenceType()) {
-                                        add_unique_value(res.vars, canonical_value_decl(target));
-                                    }
+                                    add_unique_value(res.vars, canonical_value_decl(target));
                                 }
                             }
                         }
@@ -3710,7 +3731,10 @@ private:
         return false;
     }
 
-    bool expr_refers_to_local_storage(const Expr* e, unsigned depth = 0) const {
+    bool expr_refers_to_local_storage(const Expr* e,
+                                      const CfgState& st,
+                                      unsigned depth = 0,
+                                      bool allow_state = true) const {
         if (!e || depth > 8) return false;
         e = strip_place_casts(e);
         if (!e) return false;
@@ -3719,34 +3743,56 @@ private:
             const auto* vd = dyn_cast_or_null<VarDecl>(dre->getDecl());
             if (!vd || !vd->hasLocalStorage()) return false;
             if (!vd->getType()->isReferenceType()) return true;
-            if (!isa<ParmVarDecl>(vd) && vd->getInit()) {
-                return expr_refers_to_local_storage(vd->getInit(), depth + 1);
+            if (isa<ParmVarDecl>(vd)) return false;
+            if (allow_state) {
+                const ValueDecl* cvd = canonical_value_decl(vd);
+                const auto rit = st.container_refs.find(cvd);
+                if (rit != st.container_refs.end() && !rit->second.keys.empty()) {
+                    return origin_list_has_local_storage(rit->second.keys);
+                }
+                const auto ait = st.aliases.find(cvd);
+                if (ait != st.aliases.end() && !ait->second.origins.empty()) {
+                    return origin_list_has_local_storage(ait->second.origins);
+                }
+            }
+            if (vd->getInit()) {
+                return expr_refers_to_local_storage(vd->getInit(), st, depth + 1,
+                                                    /*allow_state=*/false);
             }
             return false;
         }
         if (const auto* me = dyn_cast<MemberExpr>(e)) {
-            if (me->isArrow()) return false;
-            return expr_refers_to_local_storage(me->getBase(), depth + 1);
+            if (const auto* fd = dyn_cast_or_null<FieldDecl>(me->getMemberDecl())) {
+                if (fd->getType()->isReferenceType()) return false;
+            }
+            if (me->isArrow()) {
+                return allow_state && expr_borrows_local_storage(me->getBase(), st, depth + 1);
+            }
+            return expr_refers_to_local_storage(me->getBase(), st, depth + 1, allow_state);
         }
-        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
-            if (const Expr* arr_base = unwrap_array_decay(ase->getBase())) {
-                return expr_refers_to_local_storage(arr_base, depth + 1);
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_Deref) {
+                return allow_state && expr_borrows_local_storage(uo->getSubExpr(), st, depth + 1);
             }
             return false;
         }
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+            if (const Expr* arr_base = unwrap_array_decay(ase->getBase())) {
+                return expr_refers_to_local_storage(arr_base, st, depth + 1, allow_state);
+            }
+            return allow_state && expr_borrows_local_storage(ase->getBase(), st, depth + 1);
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
-            return expr_refers_to_local_storage(cond->getTrueExpr(), depth + 1) ||
-                   expr_refers_to_local_storage(cond->getFalseExpr(), depth + 1);
+            return expr_refers_to_local_storage(cond->getTrueExpr(), st, depth + 1, allow_state) ||
+                   expr_refers_to_local_storage(cond->getFalseExpr(), st, depth + 1, allow_state);
         }
         return false;
     }
 
     static bool origin_list_has_local_storage(const ContainerKeyList& origins) {
         for (const ContainerKey& ck : origins) {
-            if (const auto* vd = dyn_cast_or_null<VarDecl>(ck.base)) {
-                if (vd->hasLocalStorage() && !vd->getType()->isReferenceType()) {
-                    return true;
-                }
+            if (is_local_storage_container_key(ck)) {
+                return true;
             }
         }
         return false;
@@ -3774,15 +3820,7 @@ private:
     }
 
     static bool is_escaping_container_key(const ContainerKey& ck) {
-        if (!ck.base) return true;  // `this` (member field of current object)
-        const auto* vd = dyn_cast<VarDecl>(ck.base);
-        if (!vd) return true;
-        if (vd->hasGlobalStorage()) return true;  // global or static local
-        if (isa<ParmVarDecl>(vd)) {
-            const QualType pty = vd->getType();
-            if (pty->isReferenceType() || pty->isPointerType()) return true;
-        }
-        return false;
+        return !is_local_storage_container_key(ck);
     }
 
     CallbackVarTargets resolve_callback_ptr_targets(const Expr* ptr_expr,
@@ -4032,23 +4070,25 @@ private:
 
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
             if (uo->getOpcode() == UO_AddrOf) {
-                return expr_refers_to_local_storage(uo->getSubExpr());
-            }
-            if (uo->getOpcode() == UO_Deref) {
+                if (expr_refers_to_local_storage(uo->getSubExpr(), st, depth + 1)) return true;
+            } else if (uo->getOpcode() == UO_Deref) {
                 const CallbackVarTargets targets =
                     resolve_callback_ptr_targets(uo->getSubExpr(), st);
                 for (const VarDecl* v : targets.vars) {
                     if (st.local_borrows.count(v)) return true;
                 }
+                return false;
+            } else {
+                return false;
             }
-            return false;
         }
 
         if (const auto* cast = dyn_cast<CastExpr>(e)) {
             if (cast->getCastKind() == CK_ArrayToPointerDecay) {
-                return expr_refers_to_local_storage(cast->getSubExpr());
+                if (expr_refers_to_local_storage(cast->getSubExpr(), st, depth + 1)) return true;
+            } else {
+                return expr_borrows_local_storage(cast->getSubExpr(), st, depth + 1);
             }
-            return expr_borrows_local_storage(cast->getSubExpr(), st, depth + 1);
         }
 
         if (const auto* fcast = dyn_cast<CXXFunctionalCastExpr>(e)) {
@@ -4073,7 +4113,9 @@ private:
                           callee->getName() == "cref")) ||
                         callee->getBuiltinID() == Builtin::BI__builtin_addressof;
                     if (is_ref_or_addr) {
-                        return expr_refers_to_local_storage(call->getArg(0));
+                        if (expr_refers_to_local_storage(call->getArg(0), st, depth + 1)) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -4100,7 +4142,7 @@ private:
 
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
             if (is_std_reference_wrapper_type(ty) && ctor->getNumArgs() == 1 &&
-                expr_refers_to_local_storage(ctor->getArg(0))) {
+                expr_refers_to_local_storage(ctor->getArg(0), st, depth + 1)) {
                 return true;
             }
             for (const Expr* arg : ctor->arguments()) {
@@ -4134,7 +4176,7 @@ private:
                     const auto rit = st.container_refs.find(vd);
                     if (rit != st.container_refs.end()) {
                         for (const ContainerKey& ck : rit->second.keys) {
-                            if (ck.is_plain_var() && ck.base &&
+                            if (ck.is_plain_var() && is_local_storage_container_key(ck) &&
                                 (st.ref_lambdas.count(ck.base) ||
                                  st.local_borrows.count(ck.base))) {
                                 return true;

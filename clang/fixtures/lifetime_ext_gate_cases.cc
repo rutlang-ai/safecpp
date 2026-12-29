@@ -9029,4 +9029,188 @@ int ok_tuple_elem_data_ptr_ref_rebind_old_origin(std::vector<int>& a, std::vecto
     return *result.first;
 }
 
+// ============================================================================
+// Round-19 regressions (PRRT_kwDOWaTJHM7KNpb5):
+//   Distinguish pointer/reference-parameter pointees (caller-owned storage)
+//   from function-local storage (local variables, by-value parameters, address
+//   of the pointer parameter itself, or pointer parameters rebound to locals).
+// ============================================================================
+
+struct Item {
+    int value;
+};
+
+struct OuterItem {
+    Item inner;
+};
+
+struct [[clang::annotate("safecpp.borrow_guard")]] VecPtrHolder {
+    std::vector<int>* vec_ptr;
+};
+
+std::vector<int>* get_external_vec_ptr();
+
+// --- Negative (caller-owned / external storage: must NOT warn) ---
+
+auto ok_capture_ptr_param_by_value(Item* p) {
+    return [p] { return p->value; };
+}
+
+auto ok_capture_const_ptr_param_by_value(const Item* p) {
+    return [p] { return p->value; };
+}
+
+auto ok_capture_vec_ptr_param_by_value(std::vector<int>* v) {
+    return [v] { return v->size(); };
+}
+
+auto ok_capture_member_ptr_from_ptr_param(Item* p) {
+    int* q = &p->value;
+    return [q] { return *q; };
+}
+
+auto ok_capture_subobject_record_ptr_from_ptr_param(OuterItem* p) {
+    Item* q = &p->inner;
+    return [q] { return q->value; };
+}
+
+auto ok_capture_iter_from_vec_ptr_param(std::vector<int>* v) {
+    auto it = v->begin();
+    return [it] { return *it; };
+}
+
+auto ok_capture_iter_from_vec_ref_param(std::vector<int>& v) {
+    auto it = v.begin();
+    return [it] { return *it; };
+}
+
+auto ok_capture_elem_ptr_from_vec_ptr_param(std::vector<int>* v) {
+    int* q = &(*v)[0];
+    return [q] { return *q; };
+}
+
+auto ok_capture_sv_from_string_ptr_param(std::string* s) {
+    std::string_view sv = *s;
+    return [sv] { return sv; };
+}
+
+auto ok_capture_sv_from_string_ref_param(std::string& s) {
+    std::string_view sv = s;
+    return [sv] { return sv; };
+}
+
+auto ok_capture_copied_ptr_param(Item* p) {
+    Item* q = p;
+    return [q] { return q->value; };
+}
+
+auto ok_capture_ptr_param_rebound_back_to_external(Item* p, Item* ext) {
+    Item local{1};
+    p = &local;
+    p = ext;
+    return [p] { return p->value; };
+}
+
+auto ok_capture_iter_from_vec_ptr_param_before_rebind(std::vector<int>* v) {
+    auto it = v->begin();
+    std::vector<int> local_v;
+    v = &local_v;
+    return [it] { return *it; };
+}
+
+auto ok_capture_iter_from_local_external_vec_ptr() {
+    std::vector<int>* v = get_external_vec_ptr();
+    auto it = v->begin();
+    return [it] { return *it; };
+}
+
+auto ok_capture_iter_through_ptr_field_of_by_value_holder(VecPtrHolder h) {
+    auto it = h.vec_ptr->begin();
+    return [it] { return *it; };
+}
+
+auto ok_capture_ptr_to_ref_param(Item& r) {
+    Item* p = &r;
+    return [p] { return p->value; };
+}
+
+auto ok_capture_member_ptr_from_ref_param(Item& r) {
+    int* q = &r.value;
+    return [q] { return *q; };
+}
+
+auto ok_capture_ref_param_local_ref_alias_before_ptr_rebind(Item* p) {
+    Item local{1};
+    Item& r = *p;
+    p = &local;
+    int* q = &r.value;
+    return [q] { return *q; };
+}
+
+auto ok_capture_by_val_vec_ref_bound_to_ptr_param_before_rebind(std::vector<int>* v) {
+    std::vector<int> local_v;
+    std::vector<int>& r = *v;
+    v = &local_v;
+    return [r] { return r.size(); };
+}
+
+// --- Positive (borrows function-local storage: MUST warn) ---
+
+auto bad_capture_member_ptr_from_by_value_param(Item x) {
+    int* q = &x.value;
+    return [q] { return *q; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_capture_ptr_to_by_value_param(Item x) {
+    Item* q = &x;
+    return [q] { return q->value; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_capture_ptr_param_reassigned_to_local(Item* p) {
+    Item local{1};
+    p = &local;
+    return [p] { return p->value; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_capture_ptr_param_branch_reassigned_to_local(Item* p, bool cond) {
+    Item local{1};
+    if (cond) {
+        p = &local;
+    }
+    return [p] { return p->value; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_capture_member_ptr_after_ptr_param_reassigned_to_local(Item* p) {
+    Item local{1};
+    p = &local;
+    int* q = &p->value;
+    return [q] { return *q; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_capture_addr_of_ptr_param_itself(Item* p) {
+    Item** pp = &p;
+    return [pp] { return (*pp)->value; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_capture_iter_from_by_value_vec_param(std::vector<int> v) {
+    auto it = v.begin();
+    return [it] { return *it; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_capture_elem_ptr_init_capture_from_by_value_vec_param(std::vector<int> v) {
+    return [q = &v[0]] { return *q; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_capture_sv_from_by_value_string_param(std::string s) {
+    std::string_view sv = s;
+    return [sv] { return sv; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_capture_iter_after_vec_ptr_param_reassigned_to_local(std::vector<int>* v) {
+    std::vector<int> local_v;
+    v = &local_v;
+    auto it = v->begin();
+    return [it] { return *it; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
 }  // namespace lifetime_ext_tests

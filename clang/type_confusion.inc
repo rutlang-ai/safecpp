@@ -5039,11 +5039,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (!vd) continue;
                 if (vd->isStaticLocal()) {
                     if (diagnose && !suppress_nested && vd->hasInit()) {
-                        FlowState empty_state;
+                        FlowState init_state = state;
                         llvm::DenseSet<const Stmt*> empty_cfg;
-                        StmtFlow init_flow(self, fn, empty_state, /*diagnose=*/true, empty_cfg, pre,
+                        StmtFlow init_flow(self, fn, init_state, /*diagnose=*/true, empty_cfg, pre,
                                            vd->getInit());
                         init_flow.TraverseStmt(vd->getInit());
+                        init_flow.process_reference_binding(vd->getInit(),
+                                                            vd->getType().getCanonicalType());
                     }
                     continue;
                 }

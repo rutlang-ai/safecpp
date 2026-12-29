@@ -7670,6 +7670,18 @@ int trivial_whole_destructor_preserves_local_control() {
 }
 
 union NamespacePrefixU { int a; float b; };
+union StaticLocalReferenceU { int a; float b; };
+StaticLocalReferenceU static_local_reference_global;
+int static_local_reference_ok() {
+    static_local_reference_global.a = 1;
+    static const int& ref = static_local_reference_global.a;
+    return ref;
+}
+float static_local_reference_bad() {
+    static_local_reference_global.a = 1;
+    static const float& ref = static_local_reference_global.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return ref;
+}
 struct NamespacePrefixH { NamespacePrefixU u; int n; };
 constexpr NamespacePrefixH namespace_prefix_ok{{.a = 42}, namespace_prefix_ok.u.a};
 static_assert(namespace_prefix_ok.n == 42);

@@ -1401,7 +1401,7 @@ int bad_user_union_copy_ctor() {
     UserCopyUnion x;
     x.a = 1;
     UserCopyUnion y(x);
-    return y.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+    return y.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
 }
 
 int ok_default_union_copy_ctor() {
@@ -1409,6 +1409,42 @@ int ok_default_union_copy_ctor() {
     x.a = 1;
     RawPair y(x);
     return y.a;
+}
+
+union UserEmptyCopyUnion {
+    int a;
+    float b;
+    UserEmptyCopyUnion() = default;
+    UserEmptyCopyUnion(const UserEmptyCopyUnion&) noexcept {}
+    UserEmptyCopyUnion(UserEmptyCopyUnion&&) noexcept {}
+};
+
+int bad_user_empty_union_copy_ctor() {
+    UserEmptyCopyUnion src;
+    src.a = 1;
+    UserEmptyCopyUnion dst(src);
+    return dst.a;  // expected-warning {{[type] read from uninitialized union member 'a'}}
+}
+
+int bad_user_empty_union_move_ctor() {
+    UserEmptyCopyUnion src;
+    src.a = 1;
+    UserEmptyCopyUnion dst(static_cast<UserEmptyCopyUnion&&>(src));
+    return dst.a;  // expected-warning {{[type] read from uninitialized union member 'a'}}
+}
+
+union UserInitializedCopyUnion {
+    int a;
+    float b;
+    UserInitializedCopyUnion() = default;
+    UserInitializedCopyUnion(const UserInitializedCopyUnion&) noexcept : a(42) {}
+};
+
+int ok_user_initialized_union_copy_ctor() {
+    UserInitializedCopyUnion src;
+    src.b = 1.0f;
+    UserInitializedCopyUnion dst(src);
+    return dst.a;
 }
 
 // Codex P2 regression 14: identity-preserving reference casts unwrap to union member reads

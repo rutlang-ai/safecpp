@@ -1727,9 +1727,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 return;
             }
             if (const auto* ce = dyn_cast<CXXConstructExpr>(init)) {
-                if (ce->getNumArgs() == 0 ||
-                    (ce->getConstructor()->isUserProvided() &&
-                     !ce->getConstructor()->isCopyOrMoveConstructor())) {
+                if (ce->getNumArgs() == 0 || ce->getConstructor()->isUserProvided()) {
                     if (!ce->getConstructor()->isUserProvided()) {
                         if (const FieldDecl* df =
                                 default_union_active_field(rd, ce->requiresZeroInitialization())) {

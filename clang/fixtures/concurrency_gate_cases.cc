@@ -5585,4 +5585,176 @@ void test_r16_agg_stack_escape_ok() {
     }
 }
 
+// ============================================================================
+// Round 17 regressions:
+//   1. Transfer moved guard ownership to temporary unique_lock / shared_lock
+//   2. Exclude compile-time-only if consteval / consteval edges in mutex CFG
+// ============================================================================
+
+void test_r17_moved_temp_comma_double_lock_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    (std::unique_lock<std::mutex>(std::move(g)), m.lock()); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r17_moved_temp_release_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    (std::unique_lock<std::mutex>(std::move(g)).release(), 0);
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r17_moved_temp_try_lock_comma_double_lock_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m, std::try_to_lock);
+    (std::unique_lock<std::mutex>(std::move(g)), m.lock()); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r17_moved_temp_defer_comma_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m, std::defer_lock);
+    (std::unique_lock<std::mutex>(std::move(g)), m.lock());
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r17_moved_temp_cond_disassociated_release_leak_bad(std::mutex& m, bool cond) {
+    std::unique_lock<std::mutex> g(m);
+    if (cond) {
+        (void)g.release();
+    }
+    (std::unique_lock<std::mutex>(std::move(g)), 0);
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r17_moved_temp_ternary_false_release_leak_bad(std::mutex& m, bool cond) {
+    std::unique_lock<std::mutex> g(m);
+    int x = cond ? (std::unique_lock<std::mutex>(std::move(g)), 1)
+                 : ((void)g.release(), 2);
+    (void)x;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r17_moved_temp_ternary_true_release_leak_bad(std::mutex& m, bool cond) {
+    std::unique_lock<std::mutex> g(m);
+    int x = cond ? (std::unique_lock<std::mutex>(std::move(g)).release(), 1)
+                 : 2;
+    (void)x;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r17_moved_temp_unnamed_no_double_or_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    std::unique_lock<std::mutex>(std::move(g)); // expected-warning {{unnamed temporary lock guard is immediately destroyed}}
+    m.lock();
+    m.unlock();
+}
+
+void test_r17_moved_temp_clean_ok(std::mutex& m, std::recursive_mutex& rm, bool cond) {
+    {
+        std::unique_lock<std::mutex> g(m);
+        (std::unique_lock<std::mutex>(std::move(g)), r15_use_under_lock());
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m);
+        (std::unique_lock<std::mutex>(std::move(g)).unlock(), m.lock());
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m);
+        std::unique_lock<std::mutex>(std::move(g)).release()->unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m, std::defer_lock);
+        (std::unique_lock<std::mutex>(std::move(g)), m.lock());
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m);
+        g.unlock();
+        (std::unique_lock<std::mutex>(std::move(g)), m.lock());
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::recursive_mutex> g(rm);
+        (std::unique_lock<std::recursive_mutex>(std::move(g)), rm.lock());
+        rm.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m);
+        int x = cond ? (std::unique_lock<std::mutex>(std::move(g)), 1) : 2;
+        (void)x;
+    }
+    {
+        std::unique_lock<std::mutex> g(m);
+        int x = cond ? (std::unique_lock<std::mutex>(std::move(g)), 1)
+                     : (g.unlock(), 2);
+        (void)x;
+        m.lock();
+        m.unlock();
+    }
+}
+
+void test_r17_consteval_mutex_branches_ok(std::mutex& m) {
+    if consteval {
+        m.lock();
+    }
+    if !consteval {
+        m.lock();
+        m.unlock();
+    } else {
+        m.lock();
+    }
+    m.lock();
+    if consteval {
+        m.lock();
+    }
+    m.unlock();
+    if constexpr (false) {
+        m.lock();
+    }
+}
+
+constexpr void test_r17_constexpr_fn_consteval_mutex_ok(std::mutex& m) {
+    if consteval {
+        m.lock();
+    } else {
+        m.lock();
+        m.unlock();
+    }
+}
+
+constexpr void test_r17_constexpr_fn_not_consteval_unlock_ok(std::mutex& m) {
+    m.lock();
+    if !consteval {
+        m.unlock();
+    }
+}
+
+consteval void test_r17_consteval_fn_mutex_ok(std::mutex& m) {
+    m.lock();
+}
+
+void test_r17_if_consteval_else_leak_bad(std::mutex& m) {
+    if consteval {
+    } else {
+        m.lock();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r17_if_not_consteval_then_leak_bad(std::mutex& m) {
+    if !consteval {
+        m.lock();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+constexpr void test_r17_constexpr_fn_if_consteval_else_leak_bad(std::mutex& m) {
+    if consteval {
+    } else {
+        m.lock();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+constexpr void test_r17_constexpr_fn_if_not_consteval_double_bad(std::mutex& m) {
+    m.lock();
+    if !consteval {
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    }
+    m.unlock();
+}
+
 #pragma clang diagnostic pop

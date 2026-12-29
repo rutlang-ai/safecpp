@@ -22,6 +22,7 @@
 #include "safecpp/semantic_int.h"
 #include "safecpp/sensitive_context.h"
 #include "safecpp/shard_affinity.h"
+#include "safecpp/stack_safety.h"
 #include "safecpp/trap.h"
 #include "safecpp/validated_view.h"
 
@@ -139,7 +140,16 @@ extern "C" int safecpp_freestanding_exercise(safecpp::u8 (&buf)[32]) noexcept {
     safecpp::u8 wipe_buf[4]{1, 2, 3, 4};
     safecpp::secure_zero(wipe_buf, sizeof(wipe_buf));
     if (!safecpp::constant_time_is_zero(wipe_buf)) return -27;
-
+    // recursion_budget + recursion_guard
+    auto rbud = safecpp::recursion_budget<8>::root();
+    safecpp::recursion_budget<8> rnext;
+    if (!rbud.try_descend(&rnext) || rnext.remaining() != 7) return -25;
+    safecpp::u32 rdepth = 0;
+    {
+        auto rguard = safecpp::recursion_guard::try_enter(&rdepth, 2);
+        if (!rguard || rdepth != 1) return -26;
+    }
+    if (rdepth != 0) return -27;
     return static_cast<int>(out[0] + obj->x);
 }
 

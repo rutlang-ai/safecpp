@@ -21,6 +21,7 @@ HEADER_VIOLATIONS = r'''#pragma once
 #include "safecpp/non_null.h"
 #include "safecpp/shard_affinity.h"
 #include "safecpp/sensitive_context.h"
+#include "safecpp/stack_safety.h"
 
 extern "C" void* memcpy(void*, const void*, unsigned long);
 extern "C" int memcmp(const void*, const void*, unsigned long);
@@ -87,6 +88,10 @@ inline int hdr_null_bad(int* raw) {
 inline int hdr_crypto_bad(const safecpp::u8* key SAFECPP_SENSITIVE, const safecpp::u8* tag) {
     return memcmp(key, tag, 16);
 }
+
+inline void* hdr_stack_bad(unsigned long n) {
+    return __builtin_alloca(n);
+}
 '''
 
 
@@ -132,7 +137,8 @@ class HeadersMacrosAndPch(unittest.TestCase):
             'safecpp/cfg', 'safecpp/borrow', 'safecpp/pointer',
             'safecpp/heap', 'safecpp/allocator', 'safecpp/init',
             'safecpp/reset', 'safecpp/lifetime', 'safecpp/shard',
-            'safecpp/sensitive', 'safecpp/cstring', 'safecpp/null', 'safecpp/crypto',
+            'safecpp/sensitive', 'safecpp/cstring', 'safecpp/null',
+            'safecpp/crypto', 'safecpp/stack',
         }
         seen_rules = {r['ruleId'] for r in results}
         self.assertEqual(seen_rules, expected_rules, f'missing={expected_rules - seen_rules}')
@@ -147,6 +153,7 @@ class HeadersMacrosAndPch(unittest.TestCase):
 #include "safecpp/linear_type.h"
 #include "safecpp/non_null.h"
 #include "safecpp/sensitive_context.h"
+#include "safecpp/stack_safety.h"
 
 struct SAFECPP_SLOT SAFECPP_OWNER_KIND(Session) SessionBuf {
     SAFECPP_VIEW_REGION(head) SAFECPP_NONNULL const char* head() const;
@@ -222,6 +229,7 @@ void bad_retain() {
 #include "safecpp/linear_type.h"
 #include "safecpp/non_null.h"
 #include "safecpp/sensitive_context.h"
+#include "safecpp/stack_safety.h"
 #include "safecpp/shard_affinity.h"
 
 struct SAFECPP_SLOT PchSlot {

@@ -23,6 +23,7 @@ MULTI_GATE_TU = r'''
 #include "safecpp/cstring_view.h"
 #include "safecpp/crypto_safety.h"
 #include "safecpp/non_null.h"
+#include "safecpp/stack_safety.h"
 #include "safecpp/shard_affinity.h"
 #include "safecpp/sensitive_context.h"
 
@@ -187,6 +188,17 @@ bool test_crypto(const safecpp::u8* key SAFECPP_SENSITIVE, const safecpp::u8* ta
     return memcmp(key, tag, 16) == 0;
 #else
     return safecpp::constant_time_equal(key, tag, 16);
+#endif
+}
+
+int test_stack(int n, safecpp::recursion_budget<16> b) {
+#ifdef VIOLATE_STACK
+    if (n > 0) return test_stack(n, b);
+    return 0;
+#else
+    safecpp::recursion_budget<16> next;
+    if (!b.try_descend(&next)) return n;
+    return test_stack(n, next);
 #endif
 }
 '''
@@ -425,6 +437,71 @@ class LlvmUpgradeMatrix(unittest.TestCase):
                          f'expected rc={expected_status}, got {res.returncode}\nSTDERR:\n{res.stderr}')
         return res.stderr
 
+    def test_member_pointer_base_to_derived_conversions_keep_call_targets(self):
+        cases = {
+            'implicit': r'''
+struct D;
+struct B { void recurse(); void leaf(); void control(); };
+struct D : B {};
+void B::recurse() {
+    char frame[4096]{};
+    void (D::*const target)() = &B::recurse;
+    D d;
+    (d.*target)();
+    (void)frame;
+}
+void B::control() {
+    void (D::*const target)() = &B::leaf;
+    D d;
+    (d.*target)();
+}
+void B::leaf() {}
+''',
+            'explicit_base_to_derived': r'''
+struct D;
+struct B { void recurse(); void leaf(); void control(); };
+struct D : B {};
+void B::recurse() {
+    char frame[4096]{};
+    void (D::*const target)() = static_cast<void (D::*)()>(&B::recurse);
+    D d;
+    (d.*target)();
+    (void)frame;
+}
+void B::control() {
+    void (D::*const target)() = &B::leaf;
+    D d;
+    (d.*target)();
+}
+void B::leaf() {}
+''',
+            'explicit_derived_to_base': r'''
+struct B { void leaf(); void control(); };
+struct D : B { void recurse(); };
+void D::recurse() {
+    char frame[4096]{};
+    void (B::*const target)() = static_cast<void (B::*)()>(&D::recurse);
+    D d;
+    (d.*target)();
+    (void)frame;
+}
+void B::control() {
+    void (B::*const target)() = &B::leaf;
+    D d;
+    (d.*target)();
+}
+void B::leaf() {}
+''',
+        }
+        for label, body in cases.items():
+            with self.subTest(conversion=label):
+                src = self.root / f'member_pointer_{label}.cc'
+                src.write_text(body)
+                out = self.run_cli(1, '--checks', 'stack', src, '--', '-std=c++23')
+                self.assertIn("recursive call to 'recurse'", out, out)
+                self.assertIn("4096 bytes) in recursive function 'recurse' exceeds recursive stack frame limit", out, out)
+                self.assertNotIn("recursive call to 'control'", out)
+
     def test_compiler_flag_matrix_clean_and_all_violations(self):
         src = self.root / 'multi_gate.cc'
         src.write_text(MULTI_GATE_TU)
@@ -432,13 +509,15 @@ class LlvmUpgradeMatrix(unittest.TestCase):
             '-DVIOLATE_CFG', '-DVIOLATE_BORROW', '-DVIOLATE_POINTER',
             '-DVIOLATE_HEAP', '-DVIOLATE_ALLOCATOR', '-DVIOLATE_INIT',
             '-DVIOLATE_RESET', '-DVIOLATE_LIFETIME', '-DVIOLATE_SHARD',
-            '-DVIOLATE_SENSITIVE', '-DVIOLATE_CSTRING', '-DVIOLATE_NULL', '-DVIOLATE_CRYPTO',
+            '-DVIOLATE_SENSITIVE', '-DVIOLATE_CSTRING', '-DVIOLATE_NULL',
+            '-DVIOLATE_CRYPTO', '-DVIOLATE_STACK',
         ]
         expected_rules = {
             'safecpp/cfg', 'safecpp/borrow', 'safecpp/pointer',
             'safecpp/heap', 'safecpp/allocator', 'safecpp/init',
             'safecpp/reset', 'safecpp/lifetime', 'safecpp/shard',
-            'safecpp/sensitive', 'safecpp/cstring', 'safecpp/null', 'safecpp/crypto',
+            'safecpp/sensitive', 'safecpp/cstring', 'safecpp/null',
+            'safecpp/crypto', 'safecpp/stack',
         }
         flag_matrix = [
             ('cxx14', ['-std=c++14']),

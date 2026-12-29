@@ -95,6 +95,10 @@ PAIRS = {
         'bool eq(const safecpp::u8* key SAFECPP_SENSITIVE, const safecpp::u8* tag){ return @; }',
         "safecpp::constant_time_equal(key, tag, 16)", "memcmp(key, tag, 16) == 0",
         "non-constant-time comparison 'memcmp' on sensitive data"),
+    "uaf-stack-gate": (
+        '#include "safecpp/stack_safety.h"\n'
+        'int walk(int d){ if(d<=0) return 0; return walk(@); }',
+        "d-1", "d", "recursive call to 'walk' passes unchanged depth parameter 'd'"),
 }
 
 

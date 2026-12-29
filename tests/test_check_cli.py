@@ -1134,6 +1134,93 @@ void test_adopt_release_leak_bad(std::mutex& m) {
         self.assertIn('concurrency=1', out_rel)
         self.assertIn('mutex locked without matching unlock on exit path', out_rel)
 
+        # 6) Real <thread> detach CFG tracking and signal-handler constructor initializers.
+        r4_src = self.root / 'round4_real.cc'
+        r4_src.write_text('''#include "safecpp/concurrency.h"
+#include <cstdio>
+#include <thread>
+#include <utility>
+
+void test_thread_reuse_ok(bool cond) {
+    int x = 0;
+    std::thread t([&x]() { (void)x; });
+    t.join();
+    t = std::thread([]() {});
+    t.detach();
+
+    std::thread t2([&x]() { (void)x; });
+    std::thread t3 = std::move(t2);
+    if (cond) {
+        t3.join();
+    } else {
+        t3.join();
+    }
+    t2 = std::thread([]() {});
+    t2.detach();
+}
+
+struct SafeInit {
+    int n;
+    SafeInit() : n(1) {}
+};
+
+SAFECPP_SIGNAL_HANDLER void sig_ctor_ok(int) {
+    SafeInit s;
+    (void)s;
+}
+
+#ifdef TEST_BAD_THREAD_REUSE_SECOND
+void test_thread_reuse_second_bad() {
+    int x = 0;
+    std::thread t([&x]() { (void)x; });
+    t.join();
+    t = std::thread([&x]() { (void)x; });
+    t.detach();
+}
+#endif
+
+#ifdef TEST_BAD_THREAD_BRANCH
+void test_thread_branch_bad(bool cond) {
+    int x = 0;
+    std::thread t([&x]() { (void)x; });
+    if (cond) {
+        t.join();
+        t = std::thread([]() {});
+    }
+    t.detach();
+}
+#endif
+
+#ifdef TEST_BAD_SIG_CTOR_INIT
+struct UnsafeInit {
+    int n;
+    UnsafeInit() : n(std::puts("unsafe")) {}
+};
+struct UnsafeDefaultInit {
+    int n = std::puts("unsafe");
+};
+SAFECPP_SIGNAL_HANDLER void sig_ctor_bad(int) {
+    UnsafeInit a;
+    UnsafeDefaultInit b;
+    (void)a;
+    (void)b;
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r4_src)
+        out_r4_t1 = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                 r4_src, '--', '-DTEST_BAD_THREAD_REUSE_SECOND')
+        self.assertIn('concurrency=1', out_r4_t1)
+        self.assertIn('stack address or local reference passed across thread boundary', out_r4_t1)
+        out_r4_t2 = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                 r4_src, '--', '-DTEST_BAD_THREAD_BRANCH')
+        self.assertIn('concurrency=1', out_r4_t2)
+        self.assertIn('stack address or local reference passed across thread boundary', out_r4_t2)
+        out_r4_sig = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                  r4_src, '--', '-DTEST_BAD_SIG_CTOR_INIT')
+        self.assertIn('concurrency=2', out_r4_sig)
+        self.assertIn('call to non-async-signal-safe operation inside signal handler', out_r4_sig)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

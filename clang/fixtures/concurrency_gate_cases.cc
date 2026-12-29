@@ -69,6 +69,9 @@ struct shared_ptr {
     explicit shared_ptr(T* p) : ptr(p) {}
 };
 
+template <typename T>
+void swap(T&, T&) noexcept {}
+
 struct thread {
     thread() noexcept = default;
     thread(const thread&) = delete;
@@ -76,8 +79,10 @@ struct thread {
     thread& operator=(thread&&) noexcept = default;
     template <typename F, typename... Args>
     explicit thread(F&&, Args&&...) {}
+    bool joinable() const noexcept { return true; }
     void join() {}
     void detach() {}
+    void swap(thread&) noexcept {}
 };
 
 struct jthread {
@@ -614,6 +619,157 @@ void test_send_sync_stack_negative(int* param_ptr) {
     custom_spawn_int_ref(heap_box->field);
 }
 
+struct ThreadMemberHost {
+    std::thread worker;
+
+    void reuse_ok() {
+        int local_x = 0;
+        worker = std::thread([&local_x]() { (void)local_x; });
+        worker.join();
+        worker = std::thread([]() {});
+        worker.detach();
+    }
+
+    void reuse_bad() {
+        int local_x = 0;
+        worker = std::thread([&local_x]() { (void)local_x; });
+        worker.join();
+        worker = std::thread([&local_x]() { (void)local_x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        worker.detach();
+    }
+};
+
+void test_thread_detach_cfg_positive(bool cond) {
+    int x = 0;
+
+    // Reused thread: first joined (safe), second detached with stack capture (unsafe).
+    std::thread t_reused([&x]() { (void)x; });
+    t_reused.join();
+    t_reused = std::thread([&x]() { (void)x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    t_reused.detach();
+
+    // First detached (unsafe), then reassigned and joined (safe).
+    std::thread t_detach_first([&x]() { (void)x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    t_detach_first.detach();
+    t_detach_first = std::thread([&x]() { (void)x; });
+    t_detach_first.join();
+
+    // Move construction and move assignment propagate construction to the detached variable.
+    std::thread t_src1([&x]() { (void)x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread t_dst1 = std::move(t_src1);
+    t_dst1.detach();
+
+    std::thread t_src2([&x]() { (void)x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread t_dst2;
+    t_dst2 = std::move(t_src2);
+    t_dst2.detach();
+
+    // Branch where only one path joins+reassigns: original construction still reaches detach.
+    std::thread t_partial([&x]() { (void)x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    if (cond) {
+        t_partial.join();
+        t_partial = std::thread([]() {});
+    }
+    t_partial.detach();
+
+    // Merge of two branches assigning stack-capturing threads before detach.
+    std::thread t_merge;
+    if (cond) {
+        t_merge = std::thread([&x]() { (void)x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    } else {
+        t_merge = std::thread([&x]() { (void)x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    t_merge.detach();
+
+    // Detached on only one branch.
+    std::thread t_one_side([&x]() { (void)x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    if (cond) {
+        t_one_side.join();
+    } else {
+        t_one_side.detach();
+    }
+
+    // Swapped thread reaches detach through the other variable.
+    std::thread t_sw1([&x]() { (void)x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread t_sw2([]() {});
+    t_sw1.swap(t_sw2);
+    t_sw1.join();
+    t_sw2.detach();
+
+    // Chained assignment directly detached.
+    std::thread t_chain;
+    (t_chain = std::thread([&x]() { (void)x; })).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Conditional operator producing a detached thread.
+    std::thread t_tern = cond ? std::thread([&x]() { (void)x; }) : std::thread([]() {}); // expected-warning {{stack address or local reference passed across thread boundary}}
+    t_tern.detach();
+
+    // Local reference alias to std::thread detached.
+    std::thread t_ref_bad([&x]() { (void)x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread& r_bad = t_ref_bad;
+    r_bad.detach();
+}
+
+void test_thread_detach_cfg_negative(bool cond) {
+    int x = 0;
+
+    // Joined thread reused for a safe detached thread must NOT warn on the first lambda.
+    std::thread t([&x]() { (void)x; });
+    t.join();
+    t = std::thread([]() {});
+    t.detach();
+
+    // Both branches join before reassigning and detaching.
+    std::thread t_both([&x]() { (void)x; });
+    if (cond) {
+        t_both.join();
+    } else {
+        t_both.join();
+    }
+    t_both = std::thread([]() {});
+    t_both.detach();
+
+    // Moved-out thread joined via new owner; original variable reused for safe detached thread.
+    std::thread t_orig([&x]() { (void)x; });
+    std::thread t_owner = std::move(t_orig);
+    t_owner.join();
+    t_orig = std::thread([]() {});
+    t_orig.detach();
+
+    // Swapped: stack-capturing thread is joined, safe thread is detached.
+    std::thread t_sw_ok1([&x]() { (void)x; });
+    std::thread t_sw_ok2([]() {});
+    std::swap(t_sw_ok1, t_sw_ok2);
+    t_sw_ok2.join();
+    t_sw_ok1.detach();
+
+    // Loop reusing a thread variable: stack-capturing iteration joins, other detaches safely.
+    std::thread t_loop;
+    for (int i = 0; i < 2; ++i) {
+        if (i == 0) {
+            t_loop = std::thread([&x]() { (void)x; });
+            t_loop.join();
+        } else {
+            t_loop = std::thread([]() {});
+            t_loop.detach();
+        }
+    }
+
+    // Joined before conditional detach guard.
+    std::thread t_guard([&x]() { (void)x; });
+    t_guard.join();
+    if (t_guard.joinable()) {
+        t_guard.detach();
+    }
+
+    // Joined and reassigned through a local reference alias before detach.
+    std::thread t_ref_ok([&x]() { (void)x; });
+    std::thread& r_ok = t_ref_ok;
+    r_ok.join();
+    r_ok = std::thread([]() {});
+    r_ok.detach();
+}
+
 struct SAFECPP_NOT_SEND NotSendDeleter {
     void operator()(int* p) const { delete p; }
 };
@@ -892,6 +1048,167 @@ SAFECPP_SIGNAL_HANDLER void signal_handler_implicit_dtor_ok(int) {
     SafeOuterCleanup soc;
     (void)SafeOuterCleanup{};
     helper_with_safe_dtor();
+}
+
+struct CtorMemberInitUnsafe {
+    int n;
+    CtorMemberInitUnsafe() : n(puts("unsafe")) {}
+};
+
+struct CtorOutOfLineUnsafe {
+    int n;
+    CtorOutOfLineUnsafe();
+};
+
+struct SafeBaseInit {
+    int v;
+    SafeBaseInit(int x) : v(x) {}
+};
+
+struct CtorBaseArgUnsafe : SafeBaseInit {
+    CtorBaseArgUnsafe() : SafeBaseInit(puts("unsafe")) {}
+};
+
+struct DerivedExplicitBaseUnsafe : CtorMemberInitUnsafe {
+    DerivedExplicitBaseUnsafe() : CtorMemberInitUnsafe() {}
+};
+
+struct DerivedImplicitBaseUnsafe : CtorMemberInitUnsafe {};
+
+struct OuterMemberCtorUnsafe {
+    CtorMemberInitUnsafe inner;
+};
+
+struct DelegTargetUnsafe {
+    DelegTargetUnsafe(int) { puts("unsafe"); }
+    DelegTargetUnsafe() : DelegTargetUnsafe(1) {}
+};
+
+struct DelegArgUnsafe {
+    int n;
+    DelegArgUnsafe(int x) : n(x) {}
+    DelegArgUnsafe() : DelegArgUnsafe(puts("unsafe")) {}
+};
+
+struct InheritedBaseUnsafe {
+    int n;
+    InheritedBaseUnsafe(int x) : n(x + puts("unsafe")) {}
+};
+
+struct InheritedCtorUnsafe : InheritedBaseUnsafe {
+    using InheritedBaseUnsafe::InheritedBaseUnsafe;
+};
+
+struct DefaultInitImplicitUnsafe {
+    int n = puts("unsafe");
+};
+
+struct DefaultInitUserCtorUnsafe {
+    int n = puts("unsafe");
+    DefaultInitUserCtorUnsafe() {}
+};
+
+struct DefaultInitDefaultedUnsafe {
+    int n = puts("unsafe");
+    DefaultInitDefaultedUnsafe() = default;
+};
+
+struct AggDefaultInitUnsafe {
+    int a = puts("unsafe");
+    int b;
+};
+
+struct CtorInitTempDtorUnsafe {
+    int n;
+    CtorInitTempDtorUnsafe() : n(((void)UnsafeCleanup{}, 1)) {}
+};
+
+void helper_ctor_init_unsafe() {
+    CtorMemberInitUnsafe i;
+    (void)i;
+}
+
+void helper_unsafe_default_arg(int n = puts("unsafe")) {
+    (void)n;
+}
+
+struct CtorMemberInitSafe {
+    int n;
+    CtorMemberInitSafe() : n(1) {}
+};
+
+struct DerivedSafeInit : CtorMemberInitSafe {
+    DerivedSafeInit() : CtorMemberInitSafe() {}
+};
+
+struct DelegSafe {
+    int n;
+    DelegSafe(int x) : n(x) {}
+    DelegSafe() : DelegSafe(1) {}
+};
+
+struct DefaultInitSafe {
+    int n = 42;
+};
+
+struct DefaultInitUserCtorSafe {
+    int n = 42;
+    DefaultInitUserCtorSafe() {}
+};
+
+struct OverrideDefaultInitSafe {
+    int n = puts("unsafe");
+    OverrideDefaultInitSafe() : n(1) {}
+};
+
+struct AggDefaultInitSafe {
+    int a = 1;
+    int b;
+};
+
+void helper_safe_default_arg(int n = 7) {
+    (void)n;
+}
+
+SAFECPP_SIGNAL_HANDLER void signal_handler_ctor_init_bad(int) {
+    CtorMemberInitUnsafe c1; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)CtorMemberInitUnsafe{}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    CtorOutOfLineUnsafe c2; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    CtorBaseArgUnsafe c3; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    DerivedExplicitBaseUnsafe c4; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    DerivedImplicitBaseUnsafe c5; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    OuterMemberCtorUnsafe c6; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    DelegTargetUnsafe c7; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    DelegArgUnsafe c8; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    InheritedCtorUnsafe c9(1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    DefaultInitImplicitUnsafe c10; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    DefaultInitUserCtorUnsafe c11; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    DefaultInitDefaultedUnsafe c12; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    AggDefaultInitUnsafe c13{.b = 1}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    AggDefaultInitUnsafe c14{}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    CtorMemberInitUnsafe c15[2] = {}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    CtorInitTempDtorUnsafe c16; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    helper_ctor_init_unsafe(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    helper_unsafe_default_arg(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)c1; (void)c2; (void)c3; (void)c4; (void)c5; (void)c6; (void)c7; (void)c8;
+    (void)c9; (void)c10; (void)c11; (void)c12; (void)c13; (void)c14; (void)c15; (void)c16;
+}
+
+// Out-of-line constructor defined after the signal handler.
+CtorOutOfLineUnsafe::CtorOutOfLineUnsafe() : n(puts("unsafe")) {}
+
+SAFECPP_SIGNAL_HANDLER void signal_handler_ctor_init_ok(int) {
+    CtorMemberInitSafe s1;
+    DerivedSafeInit s2;
+    DelegSafe s3;
+    DefaultInitSafe s4;
+    DefaultInitUserCtorSafe s5;
+    OverrideDefaultInitSafe s6;
+    AggDefaultInitSafe s7{.b = 2};
+    AggDefaultInitUnsafe s8{1, 2};
+    helper_safe_default_arg();
+    helper_unsafe_default_arg(1);
+    (void)s1; (void)s2; (void)s3; (void)s4; (void)s5; (void)s6; (void)s7; (void)s8;
 }
 
 // ===========================================================================

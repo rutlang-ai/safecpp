@@ -614,8 +614,37 @@ bool param_is_explicit_lvalue_ref(const FunctionDecl* fn, unsigned idx) {
     return true;
 }
 
-// Scan a function body to find std::thread objects on which .detach() is called.
-class DetachedThreadCollector : public RecursiveASTVisitor<DetachedThreadCollector> {
+bool is_std_thread_type(QualType ty) {
+    if (ty.isNull()) return false;
+    const CXXRecordDecl* rd = ty.getNonReferenceType()->getAsCXXRecordDecl();
+    return is_std_record_named(rd, "thread");
+}
+
+// Fast pre-check to skip CFG construction when a function never calls std::thread::detach().
+class ThreadDetachDetector : public RecursiveASTVisitor<ThreadDetachDetector> {
+    bool found = false;
+
+public:
+    // Do not cross into nested lambdas or local classes; they are scanned as
+    // separate FunctionDecls.
+    bool TraverseLambdaExpr(LambdaExpr*) { return true; }
+    bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
+
+    bool VisitCXXMemberCallExpr(const CXXMemberCallExpr* call) {
+        const CXXMethodDecl* md = call->getMethodDecl();
+        if (!md || !md->getIdentifier() || md->getName() != "detach") return true;
+        if (is_std_record_named(md->getParent(), "thread")) {
+            found = true;
+            return false;
+        }
+        return true;
+    }
+
+    bool has_thread_detach() const { return found; }
+};
+
+// Fallback collector used only if CFG construction fails or exceeds the block cap.
+class DetachedThreadFallbackCollector : public RecursiveASTVisitor<DetachedThreadFallbackCollector> {
     llvm::SmallPtrSet<const VarDecl*, 8> detached_vars;
     llvm::SmallPtrSetImpl<const CXXConstructExpr*>& detached_ctors;
     llvm::DenseMap<const VarDecl*, llvm::SmallVector<const CXXConstructExpr*, 2>> var_ctors;
@@ -635,7 +664,7 @@ class DetachedThreadCollector : public RecursiveASTVisitor<DetachedThreadCollect
                     e = ctor->getArg(0);
                     continue;
                 }
-                return ctor;
+                return ctor->getNumArgs() > 0 ? ctor : nullptr;
             }
             break;
         }
@@ -643,12 +672,10 @@ class DetachedThreadCollector : public RecursiveASTVisitor<DetachedThreadCollect
     }
 
 public:
-    explicit DetachedThreadCollector(
+    explicit DetachedThreadFallbackCollector(
         llvm::SmallPtrSetImpl<const CXXConstructExpr*>& detached_ctors)
         : detached_ctors(detached_ctors) {}
 
-    // Do not cross into nested lambdas or local classes; they are scanned as
-    // separate FunctionDecls.
     bool TraverseLambdaExpr(LambdaExpr*) { return true; }
     bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
 
@@ -1253,6 +1280,215 @@ bool extract_try_lock_guard(
 }
 
 // ---------------------------------------------------------------------------
+// Check (a): CFG reaching-constructions helpers for std::thread::detach()
+// ---------------------------------------------------------------------------
+
+struct ThreadCfgState {
+    bool initialized = false;
+    std::map<MutexKey, llvm::SmallPtrSet<const CXXConstructExpr*, 4>> var_ctors;
+
+    bool join_from(const ThreadCfgState& other) {
+        if (!other.initialized) return false;
+        if (!initialized) {
+            *this = other;
+            return true;
+        }
+        bool changed = false;
+        for (const auto& [k, ctors] : other.var_ctors) {
+            if (ctors.empty()) continue;
+            auto& dst = var_ctors[k];
+            for (const CXXConstructExpr* c : ctors) {
+                if (dst.insert(c).second) {
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+};
+
+struct ThreadRhsInfo {
+    llvm::SmallPtrSet<const CXXConstructExpr*, 4> ctors;
+    llvm::SmallVector<MutexKey, 2> definite_keys;
+};
+
+void record_thread_rhs_ctors(const Expr* e,
+                             llvm::DenseSet<const CXXConstructExpr*>& out,
+                             unsigned depth = 0) {
+    if (!e || depth > 16) return;
+    e = strip_wrappers(e);
+    if (!e) return;
+    if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
+        record_thread_rhs_ctors(fce->getSubExpr(), out, depth + 1);
+        return;
+    }
+    if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+        if (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref) {
+            record_thread_rhs_ctors(uo->getSubExpr(), out, depth + 1);
+        }
+        return;
+    }
+    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(e)) {
+        if (op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
+            is_std_thread_type(op->getArg(0)->getType())) {
+            record_thread_rhs_ctors(op->getArg(1), out, depth + 1);
+        }
+        return;
+    }
+    if (const auto* call = dyn_cast<CallExpr>(e)) {
+        if (const FunctionDecl* fn = call->getDirectCallee();
+            fn && fn->getIdentifier() && fn->getName() == "move" &&
+            is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
+            record_thread_rhs_ctors(call->getArg(0), out, depth + 1);
+        }
+        return;
+    }
+    if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+        record_thread_rhs_ctors(co->getTrueExpr(), out, depth + 1);
+        record_thread_rhs_ctors(co->getFalseExpr(), out, depth + 1);
+        return;
+    }
+    if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+        if (bo->getOpcode() == BO_Comma) {
+            record_thread_rhs_ctors(bo->getRHS(), out, depth + 1);
+        }
+        return;
+    }
+    if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+        const CXXConstructorDecl* cd = ctor->getConstructor();
+        if (!cd || !is_std_record_named(cd->getParent(), "thread")) return;
+        out.insert(ctor);
+        if (cd->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
+            record_thread_rhs_ctors(ctor->getArg(0), out, depth + 1);
+        }
+    }
+}
+
+void extract_thread_rhs(const Expr* e,
+                        const ThreadCfgState& state,
+                        ThreadRhsInfo& out,
+                        bool is_conditional = false,
+                        unsigned depth = 0) {
+    if (!e || depth > 16) return;
+    e = strip_wrappers(e);
+    if (!e) return;
+    if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
+        extract_thread_rhs(fce->getSubExpr(), state, out, is_conditional, depth + 1);
+        return;
+    }
+    if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+        if (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref) {
+            extract_thread_rhs(uo->getSubExpr(), state, out, is_conditional, depth + 1);
+        }
+        return;
+    }
+    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(e)) {
+        if (op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
+            is_std_thread_type(op->getArg(0)->getType())) {
+            extract_thread_rhs(op->getArg(0), state, out, is_conditional, depth + 1);
+        }
+        return;
+    }
+    if (const auto* call = dyn_cast<CallExpr>(e)) {
+        if (const FunctionDecl* fn = call->getDirectCallee();
+            fn && fn->getIdentifier() && fn->getName() == "move" &&
+            is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
+            extract_thread_rhs(call->getArg(0), state, out, is_conditional, depth + 1);
+        }
+        return;
+    }
+    if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+        extract_thread_rhs(co->getTrueExpr(), state, out, /*is_conditional=*/true, depth + 1);
+        extract_thread_rhs(co->getFalseExpr(), state, out, /*is_conditional=*/true, depth + 1);
+        return;
+    }
+    if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+        if (bo->getOpcode() == BO_Comma) {
+            extract_thread_rhs(bo->getRHS(), state, out, is_conditional, depth + 1);
+        }
+        return;
+    }
+    if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+        const CXXConstructorDecl* cd = ctor->getConstructor();
+        if (!cd || !is_std_record_named(cd->getParent(), "thread")) return;
+        if (cd->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
+            extract_thread_rhs(ctor->getArg(0), state, out, is_conditional, depth + 1);
+        } else if (ctor->getNumArgs() > 0) {
+            out.ctors.insert(ctor);
+        }
+        return;
+    }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+            vd && !isa<ParmVarDecl>(vd) && vd->getType()->isReferenceType() && vd->hasInit() &&
+            is_std_thread_type(vd->getType())) {
+            extract_thread_rhs(vd->getInit(), state, out, is_conditional, depth + 1);
+            return;
+        }
+    }
+    MutexKey key = extract_mutex_key(e);
+    if (key.is_valid()) {
+        if (auto it = state.var_ctors.find(key); it != state.var_ctors.end()) {
+            for (const CXXConstructExpr* c : it->second) {
+                out.ctors.insert(c);
+            }
+        }
+        if (!is_conditional) {
+            out.definite_keys.push_back(std::move(key));
+        }
+    }
+}
+
+MutexKey extract_thread_lhs_key(const Expr* e, unsigned depth = 0) {
+    if (!e || depth > 16) return {};
+    e = strip_wrappers(e);
+    if (!e) return {};
+    if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+        if (bo->getOpcode() == BO_Comma) {
+            return extract_thread_lhs_key(bo->getRHS(), depth + 1);
+        }
+    }
+    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(e)) {
+        if (op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
+            is_std_thread_type(op->getArg(0)->getType())) {
+            return extract_thread_lhs_key(op->getArg(0), depth + 1);
+        }
+    }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+            vd && !isa<ParmVarDecl>(vd) && vd->getType()->isReferenceType() && vd->hasInit() &&
+            is_std_thread_type(vd->getType())) {
+            return extract_thread_lhs_key(vd->getInit(), depth + 1);
+        }
+    }
+    return extract_mutex_key(e);
+}
+
+void swap_thread_keys(ThreadCfgState& state, const MutexKey& k1, const MutexKey& k2) {
+    if (k1.is_valid() && k2.is_valid()) {
+        if (k1 == k2) return;
+        auto it1 = state.var_ctors.find(k1);
+        auto it2 = state.var_ctors.find(k2);
+        llvm::SmallPtrSet<const CXXConstructExpr*, 4> v1;
+        llvm::SmallPtrSet<const CXXConstructExpr*, 4> v2;
+        if (it1 != state.var_ctors.end()) {
+            v1 = std::move(it1->second);
+            state.var_ctors.erase(it1);
+        }
+        if (it2 != state.var_ctors.end()) {
+            v2 = std::move(it2->second);
+            state.var_ctors.erase(it2);
+        }
+        if (!v2.empty()) state.var_ctors[k1] = std::move(v2);
+        if (!v1.empty()) state.var_ctors[k2] = std::move(v1);
+    } else if (k1.is_valid()) {
+        state.var_ctors.erase(k1);
+    } else if (k2.is_valid()) {
+        state.var_ctors.erase(k2);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Main visitor
 // ---------------------------------------------------------------------------
 
@@ -1262,6 +1498,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     llvm::DenseSet<std::pair<unsigned, unsigned>> reported;
     llvm::SmallPtrSet<const CXXConstructExpr*, 16> detached_thread_ctors;
     llvm::SmallPtrSet<const FunctionDecl*, 32> signal_handlers;
+    llvm::DenseSet<const FunctionDecl*> analyzed_thread_cfg_fns;
     llvm::DenseSet<const FunctionDecl*> analyzed_cfg_fns;
     llvm::DenseSet<const FunctionDecl*> visited_lambda_specs;
 
@@ -1563,16 +1800,22 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             llvm::SmallPtrSetImpl<const FunctionDecl*>& active) {
         if (!fn || depth > 4) return false;
         const FunctionDecl* def = fn->getDefinition();
-        if (!def || !def->hasBody()) return false;
+        if (!def) return false;
+        const auto* ctor_def = dyn_cast<CXXConstructorDecl>(def);
+        const bool has_ctor_inits = ctor_def && ctor_def->getNumCtorInitializers() > 0;
+        if (!def->hasBody() && !has_ctor_inits) return false;
         if (!active.insert(def).second) return false;
 
         struct BodyScanner : public RecursiveASTVisitor<BodyScanner> {
             ConcurrencyGateVisitor& owner;
             unsigned depth;
+            bool use_root_loc;
             SourceLocation root_loc;
             SourceRange root_range;
             llvm::SmallPtrSetImpl<const FunctionDecl*>& active;
             llvm::SmallPtrSet<const Expr*, 8> handled_temps;
+            llvm::SmallPtrSet<const FieldDecl*, 8> active_default_inits;
+            llvm::SmallPtrSet<const VarDecl*, 8> active_default_args;
             bool found_unsafe = false;
 
             BodyScanner(ConcurrencyGateVisitor& owner,
@@ -1582,6 +1825,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         llvm::SmallPtrSetImpl<const FunctionDecl*>& active)
                 : owner(owner),
                   depth(depth),
+                  use_root_loc(depth > 0),
                   root_loc(root_loc),
                   root_range(root_range),
                   active(active) {}
@@ -1590,9 +1834,119 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             bool TraverseLambdaExpr(LambdaExpr*) { return true; }
             bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
 
+            // Traverse the semantic form of InitListExpr (plus any array filler) so
+            // omitted fields' CXXDefaultInitExpr and implicit CXXConstructExpr are
+            // inspected alongside explicitly written initializers.
+            bool TraverseInitListExpr(InitListExpr* ile) {
+                if (!ile) return true;
+                InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+                if (!sem) {
+                    return RecursiveASTVisitor<BodyScanner>::TraverseInitListExpr(ile);
+                }
+                if (!RecursiveASTVisitor<BodyScanner>::TraverseSynOrSemInitListExpr(sem)) {
+                    return false;
+                }
+                if (Expr* filler = sem->getArrayFiller()) {
+                    const bool prev_use_root = use_root_loc;
+                    const SourceLocation prev_loc = root_loc;
+                    const SourceRange prev_range = root_range;
+                    const bool prev_found = found_unsafe;
+                    if (!use_root_loc) {
+                        use_root_loc = true;
+                        if (ile->getBeginLoc().isValid()) {
+                            root_loc = ile->getBeginLoc();
+                            root_range = ile->getSourceRange();
+                        }
+                        found_unsafe = false;
+                    }
+                    const bool cont = TraverseStmt(filler);
+                    const bool sub_found = found_unsafe;
+                    if (!prev_use_root) {
+                        use_root_loc = false;
+                        root_loc = prev_loc;
+                        root_range = prev_range;
+                        found_unsafe = prev_found || sub_found;
+                    }
+                    return prev_use_root ? cont : true;
+                }
+                return true;
+            }
+
+            // RecursiveASTVisitor does not traverse CXXDefaultInitExpr::getExpr() by
+            // default; descend into it while attributing any depth-0 finding to the
+            // initialization site inside the signal handler.
+            bool TraverseCXXDefaultInitExpr(CXXDefaultInitExpr* die) {
+                if (!die) return true;
+                const Expr* sub = die->getExpr();
+                if (!sub) return true;
+                const FieldDecl* field = die->getField();
+                if (field && !active_default_inits.insert(field->getCanonicalDecl()).second) {
+                    return true;
+                }
+                const bool prev_use_root = use_root_loc;
+                const SourceLocation prev_loc = root_loc;
+                const SourceRange prev_range = root_range;
+                const bool prev_found = found_unsafe;
+                if (!use_root_loc) {
+                    use_root_loc = true;
+                    if (die->getBeginLoc().isValid()) {
+                        root_loc = die->getBeginLoc();
+                        root_range = die->getSourceRange();
+                    }
+                    found_unsafe = false;
+                }
+                const bool cont = TraverseStmt(const_cast<Expr*>(sub));
+                const bool sub_found = found_unsafe;
+                if (!prev_use_root) {
+                    use_root_loc = false;
+                    root_loc = prev_loc;
+                    root_range = prev_range;
+                    found_unsafe = prev_found || sub_found;
+                }
+                if (field) {
+                    active_default_inits.erase(field->getCanonicalDecl());
+                }
+                return prev_use_root ? cont : true;
+            }
+
+            // Likewise descend into default argument expressions evaluated at call sites.
+            bool TraverseCXXDefaultArgExpr(CXXDefaultArgExpr* dae) {
+                if (!dae) return true;
+                const Expr* sub = dae->getExpr();
+                if (!sub) return true;
+                const ParmVarDecl* param = dae->getParam();
+                if (param && !active_default_args.insert(param->getCanonicalDecl()).second) {
+                    return true;
+                }
+                const bool prev_use_root = use_root_loc;
+                const SourceLocation prev_loc = root_loc;
+                const SourceRange prev_range = root_range;
+                const bool prev_found = found_unsafe;
+                if (!use_root_loc) {
+                    use_root_loc = true;
+                    if (dae->getUsedLocation().isValid()) {
+                        root_loc = dae->getUsedLocation();
+                        root_range = dae->getSourceRange();
+                    }
+                    found_unsafe = false;
+                }
+                const bool cont = TraverseStmt(const_cast<Expr*>(sub));
+                const bool sub_found = found_unsafe;
+                if (!prev_use_root) {
+                    use_root_loc = false;
+                    root_loc = prev_loc;
+                    root_range = prev_range;
+                    found_unsafe = prev_found || sub_found;
+                }
+                if (param) {
+                    active_default_args.erase(param->getCanonicalDecl());
+                }
+                return prev_use_root ? cont : true;
+            }
+
             bool report_unsafe(SourceLocation loc, SourceRange range) {
                 found_unsafe = true;
-                if (depth == 0) {
+                if (!use_root_loc) {
                     owner.report(loc, range, DiagKind::SignalUnsafe, kDiagSignalUnsafe);
                     return true;
                 }
@@ -1625,12 +1979,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
 
             bool check_dtor_for_type(QualType ty, SourceLocation loc, SourceRange range) {
-                const SourceLocation rloc = depth == 0 ? loc : root_loc;
-                const SourceRange rrange = depth == 0 ? range : root_range;
+                const SourceLocation rloc = use_root_loc ? root_loc : loc;
+                const SourceRange rrange = use_root_loc ? root_range : range;
                 llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited_records;
                 if (owner.scan_type_destructor(ty, depth, rloc, rrange, active, visited_records)) {
                     found_unsafe = true;
-                    if (depth > 0) return false;
+                    if (use_root_loc) return false;
                 }
                 return true;
             }
@@ -1697,11 +2051,26 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                 }
                 if (depth < 4) {
-                    const SourceLocation rloc = depth == 0 ? ctor->getBeginLoc() : root_loc;
-                    const SourceRange rrange = depth == 0 ? ctor->getSourceRange() : root_range;
+                    const SourceLocation rloc = use_root_loc ? root_loc : ctor->getBeginLoc();
+                    const SourceRange rrange = use_root_loc ? root_range : ctor->getSourceRange();
                     if (owner.scan_signal_callee(cd, depth + 1, rloc, rrange, active)) {
                         found_unsafe = true;
-                        if (depth > 0) return false;
+                        if (use_root_loc) return false;
+                    }
+                }
+                return true;
+            }
+
+            bool VisitCXXInheritedCtorInitExpr(const CXXInheritedCtorInitExpr* icie) {
+                if (!icie) return true;
+                const CXXConstructorDecl* cd = icie->getConstructor();
+                if (!cd) return true;
+                if (depth < 4) {
+                    const SourceLocation rloc = use_root_loc ? root_loc : icie->getLocation();
+                    const SourceRange rrange = use_root_loc ? root_range : icie->getSourceRange();
+                    if (owner.scan_signal_callee(cd, depth + 1, rloc, rrange, active)) {
+                        found_unsafe = true;
+                        if (use_root_loc) return false;
                     }
                 }
                 return true;
@@ -1734,11 +2103,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
                 // Recurse into direct callees in the same TU up to depth 4.
                 if (depth < 4) {
-                    const SourceLocation rloc = depth == 0 ? call->getExprLoc() : root_loc;
-                    const SourceRange rrange = depth == 0 ? call->getSourceRange() : root_range;
+                    const SourceLocation rloc = use_root_loc ? root_loc : call->getExprLoc();
+                    const SourceRange rrange = use_root_loc ? root_range : call->getSourceRange();
                     if (owner.scan_signal_callee(callee, depth + 1, rloc, rrange, active)) {
                         found_unsafe = true;
-                        if (depth > 0) return false;
+                        if (use_root_loc) return false;
                     }
                 }
                 return true;
@@ -1746,7 +2115,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         };
 
         BodyScanner scanner(*this, depth, root_loc, root_range, active);
-        scanner.TraverseStmt(def->getBody());
+        if (ctor_def) {
+            for (const CXXCtorInitializer* init : ctor_def->inits()) {
+                if (!init) continue;
+                if (const Expr* init_expr = init->getInit()) {
+                    scanner.TraverseStmt(const_cast<Expr*>(init_expr));
+                    if (scanner.found_unsafe && depth > 0) break;
+                }
+            }
+        }
+        if ((!scanner.found_unsafe || depth == 0) && def->hasBody()) {
+            scanner.TraverseStmt(def->getBody());
+        }
         if (!scanner.found_unsafe && depth > 0) {
             for (const ParmVarDecl* param : def->parameters()) {
                 if (!param || param->getType()->isReferenceType()) continue;
@@ -2298,6 +2678,398 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Check (a.2) implementation: CFG reaching-constructions for std::thread::detach()
+    // -----------------------------------------------------------------------
+
+    void eval_thread_stmt(const Stmt* s,
+                          ThreadCfgState& state,
+                          const llvm::DenseSet<const CXXConstructExpr*>& handled_ctors,
+                          bool collect,
+                          const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                          bool is_top) {
+        if (!s) return;
+        if (!is_top && cfg_stmts.count(s)) return;
+        if (isa<LambdaExpr>(s) || isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) ||
+            isa<CXXTypeidExpr>(s)) {
+            return;
+        }
+
+        if (const auto* ds = dyn_cast<DeclStmt>(s)) {
+            for (const Decl* d : ds->decls()) {
+                const auto* vd = dyn_cast<VarDecl>(d);
+                if (!vd) continue;
+                const Expr* init = vd->getInit();
+                if (init) {
+                    eval_thread_stmt(init, state, handled_ctors, collect, cfg_stmts, false);
+                }
+                if (vd->getType()->isReferenceType()) continue;
+                if (is_std_thread_type(vd->getType())) {
+                    MutexKey key;
+                    key.base_var = vd->getCanonicalDecl();
+                    if (!init) {
+                        state.var_ctors.erase(key);
+                        continue;
+                    }
+                    ThreadRhsInfo rhs;
+                    extract_thread_rhs(init, state, rhs);
+                    for (const MutexKey& moved : rhs.definite_keys) {
+                        state.var_ctors.erase(moved);
+                    }
+                    if (!rhs.ctors.empty()) {
+                        state.var_ctors[key] = std::move(rhs.ctors);
+                    } else {
+                        state.var_ctors.erase(key);
+                    }
+                } else if (init) {
+                    // Handle aggregate initialization of structs containing std::thread fields.
+                    const Expr* stripped = strip_wrappers(init);
+                    if (const auto* ile = dyn_cast_or_null<InitListExpr>(stripped)) {
+                        const InitListExpr* sem =
+                            ile->isSemanticForm() ? ile : ile->getSemanticForm();
+                        if (sem) {
+                            if (const RecordDecl* rd = sem->getType()->getAsRecordDecl();
+                                rd && !rd->isUnion()) {
+                                unsigned idx = 0;
+                                for (const FieldDecl* fd : rd->fields()) {
+                                    if (idx >= sem->getNumInits()) break;
+                                    if (is_std_thread_type(fd->getType()) &&
+                                        !fd->getType()->isReferenceType()) {
+                                        MutexKey fkey;
+                                        fkey.base_var = vd->getCanonicalDecl();
+                                        fkey.fields.push_back(fd->getCanonicalDecl());
+                                        ThreadRhsInfo rhs;
+                                        extract_thread_rhs(sem->getInit(idx), state, rhs);
+                                        for (const MutexKey& moved : rhs.definite_keys) {
+                                            state.var_ctors.erase(moved);
+                                        }
+                                        if (!rhs.ctors.empty()) {
+                                            state.var_ctors[fkey] = std::move(rhs.ctors);
+                                        } else {
+                                            state.var_ctors.erase(fkey);
+                                        }
+                                    }
+                                    ++idx;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(s);
+            op && op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
+            is_std_thread_type(op->getArg(0)->getType())) {
+            eval_thread_stmt(op->getArg(1), state, handled_ctors, collect, cfg_stmts, false);
+            eval_thread_stmt(op->getArg(0), state, handled_ctors, collect, cfg_stmts, false);
+            MutexKey lhs_key = extract_thread_lhs_key(op->getArg(0));
+            ThreadRhsInfo rhs;
+            extract_thread_rhs(op->getArg(1), state, rhs);
+            for (const MutexKey& moved : rhs.definite_keys) {
+                state.var_ctors.erase(moved);
+            }
+            if (lhs_key.is_valid()) {
+                if (!rhs.ctors.empty()) {
+                    state.var_ctors[lhs_key] = std::move(rhs.ctors);
+                } else {
+                    state.var_ctors.erase(lhs_key);
+                }
+            }
+            return;
+        }
+
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
+            for (const Expr* a : ctor->arguments()) {
+                eval_thread_stmt(a, state, handled_ctors, collect, cfg_stmts, false);
+            }
+            if (handled_ctors.count(ctor)) return;
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            if (cd && cd->isMoveConstructor() &&
+                is_std_record_named(cd->getParent(), "thread") && ctor->getNumArgs() == 1) {
+                ThreadRhsInfo rhs;
+                extract_thread_rhs(ctor->getArg(0), state, rhs);
+                for (const MutexKey& moved : rhs.definite_keys) {
+                    state.var_ctors.erase(moved);
+                }
+            }
+            return;
+        }
+
+        if (const auto* mce = dyn_cast<CXXMemberCallExpr>(s)) {
+            eval_thread_stmt(mce->getImplicitObjectArgument(), state, handled_ctors, collect,
+                             cfg_stmts, false);
+            for (const Expr* a : mce->arguments()) {
+                eval_thread_stmt(a, state, handled_ctors, collect, cfg_stmts, false);
+            }
+            const CXXMethodDecl* md = mce->getMethodDecl();
+            if (md && md->getIdentifier() && is_std_record_named(md->getParent(), "thread")) {
+                const llvm::StringRef name = md->getName();
+                if (name == "detach") {
+                    ThreadRhsInfo obj;
+                    extract_thread_rhs(mce->getImplicitObjectArgument(), state, obj);
+                    if (collect) {
+                        for (const CXXConstructExpr* c : obj.ctors) {
+                            detached_thread_ctors.insert(c);
+                        }
+                    }
+                    for (const MutexKey& k : obj.definite_keys) {
+                        state.var_ctors.erase(k);
+                    }
+                } else if (name == "join") {
+                    ThreadRhsInfo obj;
+                    extract_thread_rhs(mce->getImplicitObjectArgument(), state, obj);
+                    for (const MutexKey& k : obj.definite_keys) {
+                        state.var_ctors.erase(k);
+                    }
+                } else if (name == "swap" && mce->getNumArgs() == 1) {
+                    MutexKey k1 = extract_thread_lhs_key(mce->getImplicitObjectArgument());
+                    MutexKey k2 = extract_thread_lhs_key(mce->getArg(0));
+                    swap_thread_keys(state, k1, k2);
+                }
+            }
+            return;
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(s)) {
+            eval_thread_stmt(call->getCallee(), state, handled_ctors, collect, cfg_stmts, false);
+            for (const Expr* a : call->arguments()) {
+                eval_thread_stmt(a, state, handled_ctors, collect, cfg_stmts, false);
+            }
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (callee && callee->getIdentifier() && callee->getName() == "swap" &&
+                is_in_std_namespace(callee->getDeclContext()) && call->getNumArgs() == 2 &&
+                is_std_thread_type(call->getArg(0)->getType()) &&
+                is_std_thread_type(call->getArg(1)->getType())) {
+                MutexKey k1 = extract_thread_lhs_key(call->getArg(0));
+                MutexKey k2 = extract_thread_lhs_key(call->getArg(1));
+                swap_thread_keys(state, k1, k2);
+            }
+            return;
+        }
+
+        for (const Stmt* child : s->children()) {
+            if (child) {
+                eval_thread_stmt(child, state, handled_ctors, collect, cfg_stmts, false);
+            }
+        }
+    }
+
+    void eval_thread_cfg_elem(const CFGElement& elem,
+                              ThreadCfgState& cur,
+                              const llvm::DenseSet<const CXXConstructExpr*>& handled_ctors,
+                              bool collect,
+                              const llvm::DenseSet<const Stmt*>& cfg_stmts) {
+        if (const auto cs = elem.getAs<CFGStmt>()) {
+            eval_thread_stmt(cs->getStmt(), cur, handled_ctors, collect, cfg_stmts, true);
+        } else if (const auto init_elem = elem.getAs<CFGInitializer>()) {
+            if (const CXXCtorInitializer* ci = init_elem->getInitializer()) {
+                if (const Expr* init_expr = ci->getInit()) {
+                    eval_thread_stmt(init_expr, cur, handled_ctors, collect, cfg_stmts, false);
+                    if (const FieldDecl* fd = ci->getMember();
+                        fd && is_std_thread_type(fd->getType()) &&
+                        !fd->getType()->isReferenceType()) {
+                        MutexKey fkey;
+                        fkey.base_this = true;
+                        fkey.fields.push_back(fd->getCanonicalDecl());
+                        ThreadRhsInfo rhs;
+                        extract_thread_rhs(init_expr, cur, rhs);
+                        for (const MutexKey& moved : rhs.definite_keys) {
+                            cur.var_ctors.erase(moved);
+                        }
+                        if (!rhs.ctors.empty()) {
+                            cur.var_ctors[fkey] = std::move(rhs.ctors);
+                        } else {
+                            cur.var_ctors.erase(fkey);
+                        }
+                    }
+                }
+            }
+        } else if (const auto dtor = elem.getAs<CFGAutomaticObjDtor>()) {
+            if (const VarDecl* vd = dtor->getVarDecl()) {
+                const VarDecl* canon = vd->getCanonicalDecl();
+                for (auto it = cur.var_ctors.begin(); it != cur.var_ctors.end();) {
+                    if (it->first.base_var == canon) {
+                        it = cur.var_ctors.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+        }
+    }
+
+    void analyze_thread_detach_cfg(const FunctionDecl* fn) {
+        if (!fn || !fn->doesThisDeclarationHaveABody() || fn->isDependentContext()) return;
+        if (!analyzed_thread_cfg_fns.insert(fn).second) return;
+        Stmt* body = fn->getBody();
+        if (!body) return;
+        if (!safecpp_plugin::is_in_scope(context, checkout, fn->getLocation())) return;
+
+        ThreadDetachDetector detector;
+        if (const auto* ctor_fn = dyn_cast<CXXConstructorDecl>(fn)) {
+            for (const CXXCtorInitializer* ci : ctor_fn->inits()) {
+                if (ci && ci->getInit()) {
+                    detector.TraverseStmt(const_cast<Expr*>(ci->getInit()));
+                }
+            }
+        }
+        detector.TraverseStmt(body);
+        if (!detector.has_thread_detach()) return;
+
+        CFG::BuildOptions opts;
+        opts.AddImplicitDtors = true;
+        opts.AddTemporaryDtors = false;
+        opts.AddLifetime = false;
+        opts.AddInitializers = isa<CXXConstructorDecl>(fn);
+
+        const std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, body, &context, opts);
+        if (!cfg || cfg->getNumBlockIDs() == 0 || cfg->getNumBlockIDs() > 4096) {
+            DetachedThreadFallbackCollector fallback(detached_thread_ctors);
+            fallback.TraverseStmt(body);
+            fallback.finalize();
+            return;
+        }
+        const unsigned num_blocks = cfg->getNumBlockIDs();
+
+        // Compute reachable blocks from CFG entry.
+        llvm::BitVector reachable(num_blocks, false);
+        llvm::SmallVector<const CFGBlock*, 64> stack;
+        stack.push_back(&cfg->getEntry());
+        reachable.set(cfg->getEntry().getBlockID());
+        while (!stack.empty()) {
+            const CFGBlock* b = stack.pop_back_val();
+            for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                const CFGBlock* s = succ.getReachableBlock();
+                if (s && !reachable.test(s->getBlockID())) {
+                    reachable.set(s->getBlockID());
+                    stack.push_back(s);
+                }
+            }
+        }
+
+        llvm::DenseSet<const Stmt*> cfg_stmts;
+        llvm::DenseSet<const CXXConstructExpr*> handled_ctors;
+        for (const CFGBlock* b : *cfg) {
+            if (!b || !reachable.test(b->getBlockID())) continue;
+            for (const CFGElement& elem : *b) {
+                if (const auto cs = elem.getAs<CFGStmt>()) {
+                    const Stmt* st = cs->getStmt();
+                    cfg_stmts.insert(st);
+                    if (const auto* ds = dyn_cast<DeclStmt>(st)) {
+                        for (const Decl* d : ds->decls()) {
+                            const auto* vd = dyn_cast<VarDecl>(d);
+                            if (!vd || !vd->getInit() || vd->getType()->isReferenceType()) continue;
+                            if (is_std_thread_type(vd->getType())) {
+                                record_thread_rhs_ctors(vd->getInit(), handled_ctors);
+                            } else if (const auto* ile = dyn_cast_or_null<InitListExpr>(
+                                           strip_wrappers(vd->getInit()))) {
+                                const InitListExpr* sem =
+                                    ile->isSemanticForm() ? ile : ile->getSemanticForm();
+                                if (sem) {
+                                    if (const RecordDecl* rd = sem->getType()->getAsRecordDecl();
+                                        rd && !rd->isUnion()) {
+                                        unsigned idx = 0;
+                                        for (const FieldDecl* fd : rd->fields()) {
+                                            if (idx >= sem->getNumInits()) break;
+                                            if (is_std_thread_type(fd->getType()) &&
+                                                !fd->getType()->isReferenceType()) {
+                                                record_thread_rhs_ctors(sem->getInit(idx),
+                                                                        handled_ctors);
+                                            }
+                                            ++idx;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if (const auto* op = dyn_cast<CXXOperatorCallExpr>(st);
+                               op && op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
+                               is_std_thread_type(op->getArg(0)->getType())) {
+                        record_thread_rhs_ctors(op->getArg(1), handled_ctors);
+                    } else if (const auto* mce = dyn_cast<CXXMemberCallExpr>(st)) {
+                        const CXXMethodDecl* md = mce->getMethodDecl();
+                        if (md && md->getIdentifier() && md->getName() == "detach" &&
+                            is_std_record_named(md->getParent(), "thread")) {
+                            record_thread_rhs_ctors(mce->getImplicitObjectArgument(),
+                                                    handled_ctors);
+                        }
+                    }
+                } else if (const auto init_elem = elem.getAs<CFGInitializer>()) {
+                    if (const CXXCtorInitializer* ci = init_elem->getInitializer()) {
+                        if (const FieldDecl* fd = ci->getMember();
+                            fd && ci->getInit() && is_std_thread_type(fd->getType()) &&
+                            !fd->getType()->isReferenceType()) {
+                            record_thread_rhs_ctors(ci->getInit(), handled_ctors);
+                        }
+                    }
+                }
+            }
+        }
+
+        std::vector<ThreadCfgState> in_states(num_blocks);
+        const unsigned entry_bid = cfg->getEntry().getBlockID();
+        in_states[entry_bid].initialized = true;
+
+        llvm::BitVector in_worklist(num_blocks, false);
+        std::deque<const CFGBlock*> worklist;
+        worklist.push_back(&cfg->getEntry());
+        in_worklist.set(entry_bid);
+
+        const unsigned max_steps = num_blocks * 16 + 64;
+        unsigned steps = 0;
+        while (!worklist.empty() && steps < max_steps) {
+            ++steps;
+            const CFGBlock* b = worklist.front();
+            worklist.pop_front();
+            const unsigned bid = b->getBlockID();
+            in_worklist.reset(bid);
+            if (!in_states[bid].initialized) continue;
+
+            ThreadCfgState cur = in_states[bid];
+            for (const CFGElement& elem : *b) {
+                eval_thread_cfg_elem(elem, cur, handled_ctors, /*collect=*/false, cfg_stmts);
+            }
+            if (const Stmt* tc = b->getTerminatorCondition()) {
+                if (!cfg_stmts.count(tc)) {
+                    eval_thread_stmt(tc, cur, handled_ctors, /*collect=*/false, cfg_stmts, true);
+                }
+            }
+
+            if (!b->hasNoReturnElement()) {
+                for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                    const CFGBlock* s = succ.getReachableBlock();
+                    if (s && reachable.test(s->getBlockID())) {
+                        const unsigned sid = s->getBlockID();
+                        if (in_states[sid].join_from(cur)) {
+                            if (!in_worklist.test(sid)) {
+                                in_worklist.set(sid);
+                                worklist.push_back(s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Collection pass over converged states.
+        for (const CFGBlock* b : *cfg) {
+            if (!b || !reachable.test(b->getBlockID())) continue;
+            if (!in_states[b->getBlockID()].initialized) continue;
+
+            ThreadCfgState cur = in_states[b->getBlockID()];
+            for (const CFGElement& elem : *b) {
+                eval_thread_cfg_elem(elem, cur, handled_ctors, /*collect=*/true, cfg_stmts);
+            }
+            if (const Stmt* tc = b->getTerminatorCondition()) {
+                if (!cfg_stmts.count(tc)) {
+                    eval_thread_stmt(tc, cur, handled_ctors, /*collect=*/true, cfg_stmts, true);
+                }
+            }
+        }
+    }
+
 public:
     static constexpr llvm::StringLiteral gate_name = "concurrency";
     safecpp_plugin::GateWarnings warnings;
@@ -2314,10 +3086,8 @@ public:
                                                        : fn->getCanonicalDecl());
         }
         if (fn->doesThisDeclarationHaveABody() && !fn->isDependentContext()) {
-            // Pre-scan for detached std::thread objects before visiting body.
-            DetachedThreadCollector collector(detached_thread_ctors);
-            collector.TraverseStmt(fn->getBody());
-            collector.finalize();
+            // Pre-scan via CFG reaching-constructions for detached std::thread objects.
+            analyze_thread_detach_cfg(fn);
 
             // Run CFG mutex check on this function.
             analyze_mutex_cfg(fn);

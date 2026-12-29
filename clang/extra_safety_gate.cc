@@ -1,0 +1,2761 @@
+#include "gate_common.h"
+
+#include "clang/AST/ASTContext.h"
+#include "clang/AST/Attr.h"
+#include "clang/AST/Decl.h"
+#include "clang/AST/DeclCXX.h"
+#include "clang/AST/DeclTemplate.h"
+#include "clang/AST/Expr.h"
+#include "clang/AST/ExprCXX.h"
+#include "clang/AST/RecordLayout.h"
+#include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/AST/Stmt.h"
+#include "clang/AST/StmtCXX.h"
+#include "clang/AST/Type.h"
+#include "clang/Analysis/CFG.h"
+#include "clang/Basic/Builtins.h"
+#include "clang/Basic/Diagnostic.h"
+#include "clang/Basic/SourceManager.h"
+#include "clang/Frontend/FrontendPluginRegistry.h"
+#include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace clang;
+
+enum DiagKind : unsigned {
+    kConstCast = 1,
+    kObjectSlicing = 2,
+    kPolymorphicNonVirtualDtor = 3,
+    kUnboundedScanf = 4,
+    kWeakPrng = 5,
+    kVariadicDef = 6,
+    kMemcpyIdentical = 7,
+    kMemsetZeroLength = 8,
+    kOptionalUnwrap = 9,
+    kOutParamUninit = 10,
+    kPaddingLeak = 11,
+};
+
+constexpr llvm::StringLiteral kWarnConstCast =
+    "const_cast removes cv-qualification and risks undefined behavior";
+constexpr llvm::StringLiteral kWarnObjectSlicing =
+    "object slicing drops derived subobject when copying or assigning by value";
+constexpr llvm::StringLiteral kWarnPolymorphicNonVirtualDtor =
+    "deleting polymorphic object through class without virtual destructor";
+constexpr llvm::StringLiteral kWarnUnboundedScanf =
+    "unbounded string specifier in scanf-family function";
+constexpr llvm::StringLiteral kWarnWeakPrng =
+    "call to weak PRNG; use a cryptographically secure RNG";
+constexpr llvm::StringLiteral kWarnVariadicDef =
+    "C-style variadic function bypasses type safety; use variadic templates";
+constexpr llvm::StringLiteral kWarnMemcpyIdentical =
+    "memcpy with identical source and destination; use memmove";
+constexpr llvm::StringLiteral kWarnMemsetZeroLength =
+    "memset called with zero length (arguments may be transposed)";
+constexpr llvm::StringLiteral kWarnOptionalUnwrap =
+    "unchecked dereference of optional/expected value";
+constexpr llvm::StringLiteral kWarnOutParamUninit =
+    "SAFECPP_OUT_PARAM parameter may be left uninitialized on return";
+constexpr llvm::StringLiteral kWarnPaddingLeak =
+    "raw byte operation on struct with padding bytes may leak uninitialized memory";
+
+// ============================================================================
+// Shared AST Helpers
+// ============================================================================
+
+bool is_global_or_std_context(const DeclContext* dc) {
+    while (dc) {
+        if (dc->isTranslationUnit()) return true;
+        if (const auto* ls = dyn_cast<LinkageSpecDecl>(dc)) {
+            dc = ls->getParent();
+            continue;
+        }
+        if (const auto* ns = dyn_cast<NamespaceDecl>(dc)) {
+            if (ns->isStdNamespace() || ns->isInline()) {
+                dc = ns->getParent();
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool is_global_or_std_free_function(const FunctionDecl* fn) {
+    if (!fn || isa<CXXMethodDecl>(fn)) return false;
+    return is_global_or_std_context(fn->getDeclContext());
+}
+
+// Collect all statements inside unevaluated contexts so CFG evaluation ignores them.
+class UnevaluatedStmtCollector : public RecursiveASTVisitor<UnevaluatedStmtCollector> {
+    llvm::DenseSet<const Stmt*>& out;
+    bool in_unevaluated = false;
+
+    void mark_subtree(Stmt* s) {
+        if (!s) return;
+        const bool prev = in_unevaluated;
+        in_unevaluated = true;
+        RecursiveASTVisitor<UnevaluatedStmtCollector>::TraverseStmt(s);
+        in_unevaluated = prev;
+    }
+
+public:
+    explicit UnevaluatedStmtCollector(llvm::DenseSet<const Stmt*>& out) : out(out) {}
+
+    bool TraverseStmt(Stmt* s) {
+        if (!s) return true;
+        if (in_unevaluated) {
+            out.insert(s);
+            return RecursiveASTVisitor::TraverseStmt(s);
+        }
+        if (auto* uett = dyn_cast<UnaryExprOrTypeTraitExpr>(s)) {
+            if (!uett->isArgumentType()) mark_subtree(uett->getArgumentExpr());
+            return true;
+        }
+        if (auto* ne = dyn_cast<CXXNoexceptExpr>(s)) {
+            mark_subtree(ne->getOperand());
+            return true;
+        }
+        if (auto* re = dyn_cast<RequiresExpr>(s)) {
+            mark_subtree(re);
+            return true;
+        }
+        if (auto* ti = dyn_cast<CXXTypeidExpr>(s)) {
+            if (!ti->isTypeOperand() && !ti->isPotentiallyEvaluated()) {
+                mark_subtree(ti->getExprOperand());
+                return true;
+            }
+        }
+        if (auto* lam = dyn_cast<LambdaExpr>(s)) {
+            for (Expr* ci : lam->capture_inits()) {
+                TraverseStmt(ci);
+            }
+            return true;
+        }
+        return RecursiveASTVisitor::TraverseStmt(s);
+    }
+};
+
+// ============================================================================
+// Check 2 Helpers: Object Slicing
+// ============================================================================
+
+bool has_derived_to_base_conversion(const Expr* expr, unsigned depth = 0) {
+    if (!expr || depth > 16) return false;
+    if (const auto* cast = dyn_cast<CastExpr>(expr)) {
+        const CastKind ck = cast->getCastKind();
+        if (ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase) {
+            return true;
+        }
+        if (ck == CK_NoOp) {
+            return has_derived_to_base_conversion(cast->getSubExpr(), depth + 1);
+        }
+        return false;
+    }
+    if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(expr)) {
+        return has_derived_to_base_conversion(mte->getSubExpr(), depth + 1);
+    }
+    if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(expr)) {
+        return has_derived_to_base_conversion(bte->getSubExpr(), depth + 1);
+    }
+    if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr)) {
+        return has_derived_to_base_conversion(cleanups->getSubExpr(), depth + 1);
+    }
+    if (const auto* paren = dyn_cast<ParenExpr>(expr)) {
+        return has_derived_to_base_conversion(paren->getSubExpr(), depth + 1);
+    }
+    return false;
+}
+
+bool is_this_or_base_of_this(const Expr* expr, unsigned depth = 0) {
+    if (!expr || depth > 16) return false;
+    if (isa<CXXThisExpr>(expr)) return true;
+    if (const auto* paren = dyn_cast<ParenExpr>(expr)) {
+        return is_this_or_base_of_this(paren->getSubExpr(), depth + 1);
+    }
+    if (const auto* cast = dyn_cast<CastExpr>(expr)) {
+        const CastKind ck = cast->getCastKind();
+        if (ck == CK_NoOp || ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase) {
+            return is_this_or_base_of_this(cast->getSubExpr(), depth + 1);
+        }
+        return false;
+    }
+    if (const auto* uo = dyn_cast<UnaryOperator>(expr)) {
+        if (uo->getOpcode() == UO_Deref) {
+            return is_this_or_base_of_this(uo->getSubExpr(), depth + 1);
+        }
+    }
+    return false;
+}
+
+// ============================================================================
+// Checks 4, 5, 7 Helpers: scanf, Weak PRNG, memcpy identical / memset(dst, nz, 0)
+// ============================================================================
+
+bool is_weak_prng(llvm::StringRef name) {
+    return name == "rand" || name == "srand" || name == "random" || name == "srandom";
+}
+
+std::optional<unsigned> scanf_format_arg_index(llvm::StringRef name) {
+    if (name == "scanf" || name == "vscanf") return 0;
+    if (name == "fscanf" || name == "sscanf" || name == "vfscanf" || name == "vsscanf") return 1;
+    return std::nullopt;
+}
+
+bool extract_format_literals(const Expr* expr,
+                             llvm::SmallVectorImpl<const StringLiteral*>& out,
+                             unsigned depth = 0) {
+    if (!expr || depth > 16) return false;
+    expr = expr->IgnoreParenImpCasts();
+    if (const auto* lit = dyn_cast<StringLiteral>(expr)) {
+        out.push_back(lit);
+        return true;
+    }
+    if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+        return extract_format_literals(cond->getTrueExpr(), out, depth + 1) &&
+               extract_format_literals(cond->getFalseExpr(), out, depth + 1);
+    }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(expr)) {
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+            if (vd->isConstexpr()) {
+                if (const Expr* init = vd->getAnyInitializer()) {
+                    return extract_format_literals(init, out, depth + 1);
+                }
+            }
+        }
+        return false;
+    }
+    if (const auto* me = dyn_cast<MemberExpr>(expr)) {
+        if (const auto* vd = dyn_cast<VarDecl>(me->getMemberDecl())) {
+            if (vd->isConstexpr()) {
+                if (const Expr* init = vd->getAnyInitializer()) {
+                    return extract_format_literals(init, out, depth + 1);
+                }
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+bool has_unbounded_scanf_specifier(llvm::StringRef fmt) {
+    const size_t n = fmt.size();
+    size_t i = 0;
+    while (i < n) {
+        if (fmt[i] != '%') {
+            ++i;
+            continue;
+        }
+        ++i;
+        if (i >= n) break;
+        if (fmt[i] == '%') {
+            ++i;
+            continue;
+        }
+
+        bool suppressed = false;
+        bool has_width = false;
+
+        // Optional POSIX positional argument: digits followed by '$'
+        {
+            size_t j = i;
+            while (j < n && std::isdigit(static_cast<unsigned char>(fmt[j]))) ++j;
+            if (j > i && j < n && fmt[j] == '$') {
+                i = j + 1;
+            }
+        }
+
+        // Optional assignment-suppression '*'
+        if (i < n && fmt[i] == '*') {
+            suppressed = true;
+            ++i;
+        }
+
+        // Optional maximum field width
+        if (i < n && std::isdigit(static_cast<unsigned char>(fmt[i]))) {
+            bool any_nonzero = false;
+            while (i < n && std::isdigit(static_cast<unsigned char>(fmt[i]))) {
+                if (fmt[i] != '0') any_nonzero = true;
+                ++i;
+            }
+            if (any_nonzero) has_width = true;
+        }
+
+        // Optional length modifiers: hh, h, ll, l, j, z, t, L, q
+        if (i < n) {
+            const char c = fmt[i];
+            if (c == 'h' || c == 'l') {
+                ++i;
+                if (i < n && fmt[i] == c) ++i;
+            } else if (c == 'j' || c == 'z' || c == 't' || c == 'L' || c == 'q') {
+                ++i;
+            }
+        }
+
+        if (i >= n) break;
+        const char spec = fmt[i];
+        if (spec == 's' || spec == 'S') {
+            if (!suppressed && !has_width) return true;
+            ++i;
+        } else if (spec == '[') {
+            if (!suppressed && !has_width) return true;
+            ++i;
+            if (i < n && fmt[i] == '^') ++i;
+            if (i < n && fmt[i] == ']') ++i;
+            while (i < n && fmt[i] != ']') ++i;
+            if (i < n && fmt[i] == ']') ++i;
+        } else {
+            ++i;
+        }
+    }
+    return false;
+}
+
+struct AccessPath {
+    const VarDecl* base_var = nullptr;
+    bool base_this = false;
+    bool addr_of = false;
+    llvm::SmallVector<std::pair<const ValueDecl*, bool>, 4> members;
+
+    bool is_valid() const { return base_var != nullptr || base_this; }
+
+    bool operator==(const AccessPath& other) const {
+        return is_valid() && other.is_valid() && base_var == other.base_var &&
+               base_this == other.base_this && addr_of == other.addr_of &&
+               members == other.members;
+    }
+};
+
+AccessPath extract_access_path(const Expr* expr) {
+    AccessPath path;
+    if (!expr) return path;
+    expr = expr->IgnoreParenImpCasts();
+    if (const auto* uo = dyn_cast<UnaryOperator>(expr)) {
+        if (uo->getOpcode() == UO_AddrOf) {
+            path.addr_of = true;
+            expr = uo->getSubExpr()->IgnoreParenImpCasts();
+        }
+    }
+    while (const auto* me = dyn_cast<MemberExpr>(expr)) {
+        const ValueDecl* member = me->getMemberDecl();
+        if (!member) return {};
+        path.members.emplace_back(cast<ValueDecl>(member->getCanonicalDecl()), me->isArrow());
+        expr = me->getBase()->IgnoreParenImpCasts();
+    }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(expr)) {
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+            path.base_var = vd->getCanonicalDecl();
+            return path;
+        }
+        return {};
+    }
+    if (isa<CXXThisExpr>(expr)) {
+        path.base_this = true;
+        return path;
+    }
+    return {};
+}
+
+bool is_from_template_parm(const Expr* e) {
+    while (e) {
+        if (isa<SubstNonTypeTemplateParmExpr>(e)) return true;
+        if (const auto* p = dyn_cast<ParenExpr>(e)) {
+            e = p->getSubExpr();
+            continue;
+        }
+        if (const auto* ice = dyn_cast<ImplicitCastExpr>(e)) {
+            e = ice->getSubExpr();
+            continue;
+        }
+        if (const auto* ce = dyn_cast<ConstantExpr>(e)) {
+            e = ce->getSubExpr();
+            continue;
+        }
+        break;
+    }
+    return false;
+}
+
+// ============================================================================
+// Check 8 Helpers: CFG Optional/Expected Engagement Analysis
+// ============================================================================
+
+// 4-element engagement lattice:
+//   Unknown (0b00) < {Empty (0b01), Engaged (0b10)} < MaybeEmpty (0b11)
+// Join is bitwise OR, guaranteeing finite height (2) and monotone convergence.
+enum class EngageState : uint8_t {
+    Unknown = 0,
+    Empty = 1,
+    Engaged = 2,
+    MaybeEmpty = 3,
+};
+
+inline EngageState join_engage(EngageState a, EngageState b) {
+    return static_cast<EngageState>(static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
+}
+
+struct OptPlaceKey {
+    const ValueDecl* base = nullptr;  // nullptr represents `this`
+    const FieldDecl* field1 = nullptr;
+    const FieldDecl* field2 = nullptr;
+
+    bool operator==(const OptPlaceKey& o) const {
+        return base == o.base && field1 == o.field1 && field2 == o.field2;
+    }
+    bool operator!=(const OptPlaceKey& o) const { return !(*this == o); }
+};
+
+}  // namespace
+
+namespace llvm {
+template <>
+struct DenseMapInfo<OptPlaceKey> {
+    static inline OptPlaceKey getEmptyKey() {
+        return OptPlaceKey{reinterpret_cast<const clang::ValueDecl*>(~uintptr_t{0}),
+                           nullptr,
+                           nullptr};
+    }
+    static inline OptPlaceKey getTombstoneKey() {
+        return OptPlaceKey{reinterpret_cast<const clang::ValueDecl*>(~uintptr_t{1}),
+                           nullptr,
+                           nullptr};
+    }
+    static unsigned getHashValue(const OptPlaceKey& k) {
+        uintptr_t h = reinterpret_cast<uintptr_t>(k.base);
+        h = (h * 1315423911u) ^ reinterpret_cast<uintptr_t>(k.field1);
+        h = (h * 1315423911u) ^ reinterpret_cast<uintptr_t>(k.field2);
+        return static_cast<unsigned>(h ^ (h >> 32));
+    }
+    static bool isEqual(const OptPlaceKey& a, const OptPlaceKey& b) { return a == b; }
+};
+}  // namespace llvm
+
+namespace {
+
+struct OptBoolPredicate {
+    OptPlaceKey target;
+    bool engaged_when_true = true;
+
+    bool operator==(const OptBoolPredicate& o) const {
+        return target == o.target && engaged_when_true == o.engaged_when_true;
+    }
+    bool operator!=(const OptBoolPredicate& o) const { return !(*this == o); }
+};
+
+const ValueDecl* canonical_value_decl(const ValueDecl* d) {
+    if (!d) return nullptr;
+    return dyn_cast<ValueDecl>(d->getCanonicalDecl());
+}
+
+const FieldDecl* canonical_field_decl(const FieldDecl* f) {
+    if (!f) return nullptr;
+    return cast<FieldDecl>(f->getCanonicalDecl());
+}
+
+struct OptCfgState {
+    bool initialized = false;
+    bool terminated = false;
+    llvm::DenseMap<OptPlaceKey, EngageState> places;
+    llvm::DenseMap<const ValueDecl*, OptBoolPredicate> bool_facts;
+
+    EngageState lookup(const OptPlaceKey& k) const {
+        const auto it = places.find(k);
+        if (it != places.end()) return it->second;
+        return EngageState::MaybeEmpty;
+    }
+
+    void set_place(const OptPlaceKey& k, EngageState es) {
+        places[k] = es;
+        llvm::SmallVector<const ValueDecl*, 4> stale;
+        for (const auto& entry : bool_facts) {
+            const OptPlaceKey& t = entry.second.target;
+            if (t == k || (k.field1 == nullptr && t.base == k.base && t.field1 != nullptr)) {
+                stale.push_back(entry.first);
+            }
+        }
+        for (const ValueDecl* bv : stale) bool_facts.erase(bv);
+    }
+
+    void invalidate_fields_of(const ValueDecl* base) {
+        llvm::SmallVector<OptPlaceKey, 8> to_invalidate;
+        for (const auto& entry : places) {
+            if (entry.first.base == base) {
+                to_invalidate.push_back(entry.first);
+            }
+        }
+        for (const OptPlaceKey& pk : to_invalidate) {
+            set_place(pk, EngageState::MaybeEmpty);
+        }
+        llvm::SmallVector<const ValueDecl*, 4> stale;
+        for (const auto& entry : bool_facts) {
+            if (entry.second.target.base == base) {
+                stale.push_back(entry.first);
+            }
+        }
+        for (const ValueDecl* bv : stale) bool_facts.erase(bv);
+    }
+
+    void invalidate_globals() {
+        llvm::SmallVector<OptPlaceKey, 8> to_invalidate;
+        for (const auto& entry : places) {
+            if (const auto* vd = dyn_cast_or_null<VarDecl>(entry.first.base)) {
+                if (vd->hasGlobalStorage() && !vd->isStaticLocal()) {
+                    to_invalidate.push_back(entry.first);
+                }
+            }
+        }
+        for (const OptPlaceKey& pk : to_invalidate) {
+            set_place(pk, EngageState::MaybeEmpty);
+        }
+    }
+
+    bool join_from(const OptCfgState& other) {
+        if (!initialized) {
+            initialized = true;
+            terminated = false;
+            places = other.places;
+            bool_facts = other.bool_facts;
+            return true;
+        }
+        bool changed = false;
+        for (auto& entry : places) {
+            const EngageState ov = other.lookup(entry.first);
+            const EngageState joined = join_engage(entry.second, ov);
+            if (joined != entry.second) {
+                entry.second = joined;
+                changed = true;
+            }
+        }
+        for (const auto& entry : other.places) {
+            if (places.count(entry.first)) continue;
+            const EngageState joined = join_engage(EngageState::MaybeEmpty, entry.second);
+            if (joined != EngageState::MaybeEmpty) {
+                places[entry.first] = joined;
+                changed = true;
+            }
+        }
+        llvm::SmallVector<const ValueDecl*, 4> drop_facts;
+        for (const auto& entry : bool_facts) {
+            const auto oit = other.bool_facts.find(entry.first);
+            if (oit == other.bool_facts.end() || oit->second != entry.second) {
+                drop_facts.push_back(entry.first);
+            }
+        }
+        for (const ValueDecl* bv : drop_facts) {
+            bool_facts.erase(bv);
+            changed = true;
+        }
+        return changed;
+    }
+};
+
+bool is_nullopt_or_unexpected_type(QualType qt) {
+    qt = qt.getNonReferenceType();
+    const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
+    if (!rd || !rd->getIdentifier()) return false;
+    const llvm::StringRef name = rd->getName();
+    return name.contains_insensitive("nullopt") || name.contains_insensitive("unexpect");
+}
+
+bool is_noreturn_call(const CallExpr* call) {
+    if (!call) return false;
+    if (const FunctionDecl* callee = call->getDirectCallee()) {
+        if (callee->isNoReturn()) return true;
+        const unsigned bid = callee->getBuiltinID();
+        if (bid == Builtin::BI__builtin_trap || bid == Builtin::BI__builtin_unreachable) {
+            return true;
+        }
+    }
+    if (const Expr* callee_expr = call->getCallee()) {
+        QualType qt = callee_expr->getType();
+        if (const auto* pt = qt->getAs<PointerType>()) qt = pt->getPointeeType();
+        if (const auto* ft = qt->getAs<FunctionType>()) {
+            if (ft->getNoReturnAttr()) return true;
+        }
+    }
+    return false;
+}
+
+bool is_conditional_terminator(const Stmt* term) {
+    if (!term) return false;
+    if (isa<IfStmt>(term) || isa<WhileStmt>(term) || isa<ForStmt>(term) || isa<DoStmt>(term) ||
+        isa<ConditionalOperator>(term) || isa<BinaryConditionalOperator>(term)) {
+        return true;
+    }
+    if (const auto* bo = dyn_cast<BinaryOperator>(term)) {
+        return bo->getOpcode() == BO_LAnd || bo->getOpcode() == BO_LOr;
+    }
+    return false;
+}
+
+const Expr* strip_transparent(const Expr* e) {
+    while (e) {
+        if (const auto* p = dyn_cast<ParenExpr>(e)) {
+            e = p->getSubExpr();
+        } else if (const auto* c = dyn_cast<ExprWithCleanups>(e)) {
+            e = c->getSubExpr();
+        } else if (const auto* m = dyn_cast<MaterializeTemporaryExpr>(e)) {
+            e = m->getSubExpr();
+        } else if (const auto* b = dyn_cast<CXXBindTemporaryExpr>(e)) {
+            e = b->getSubExpr();
+        } else if (const auto* ce = dyn_cast<ConstantExpr>(e)) {
+            e = ce->getSubExpr();
+        } else if (const auto* s = dyn_cast<SubstNonTypeTemplateParmExpr>(e)) {
+            e = s->getReplacement();
+        } else if (const auto* ove = dyn_cast<OpaqueValueExpr>(e)) {
+            if (!ove->getSourceExpr()) break;
+            e = ove->getSourceExpr();
+        } else if (const auto* da = dyn_cast<CXXDefaultArgExpr>(e)) {
+            e = da->getExpr();
+        } else if (const auto* rbo = dyn_cast<CXXRewrittenBinaryOperator>(e)) {
+            e = rbo->getSemanticForm();
+        } else {
+            break;
+        }
+    }
+    return e;
+}
+
+const Expr* strip_place_casts(const Expr* e) {
+    while (e) {
+        e = strip_transparent(e);
+        if (!e) break;
+        if (const auto* ice = dyn_cast<ImplicitCastExpr>(e)) {
+            switch (ice->getCastKind()) {
+                case CK_LValueToRValue:
+                case CK_NoOp:
+                case CK_DerivedToBase:
+                case CK_UncheckedDerivedToBase:
+                case CK_BaseToDerived:
+                case CK_BitCast:
+                case CK_PointerToBoolean:
+                case CK_IntegralToBoolean:
+                case CK_AddressSpaceConversion:
+                    e = ice->getSubExpr();
+                    continue;
+                default:
+                    break;
+            }
+        }
+        break;
+    }
+    return e;
+}
+
+std::optional<bool> extract_bool_literal(const Expr* e) {
+    e = strip_transparent(e);
+    while (const auto* ice = dyn_cast_or_null<ImplicitCastExpr>(e)) {
+        if (ice->getCastKind() == CK_IntegralCast || ice->getCastKind() == CK_NoOp ||
+            ice->getCastKind() == CK_LValueToRValue) {
+            e = strip_transparent(ice->getSubExpr());
+        } else {
+            break;
+        }
+    }
+    if (const auto* lit = dyn_cast_or_null<CXXBoolLiteralExpr>(e)) {
+        return lit->getValue();
+    }
+    return std::nullopt;
+}
+
+const Expr* strip_bool_promotion(const Expr* e) {
+    e = strip_transparent(e);
+    if (const auto* ice = dyn_cast_or_null<ImplicitCastExpr>(e)) {
+        if (ice->getCastKind() == CK_IntegralCast &&
+            ice->getSubExpr()->getType()->isBooleanType()) {
+            return strip_transparent(ice->getSubExpr());
+        }
+    }
+    return e;
+}
+
+// ============================================================================
+// Check 9a Helpers: SAFECPP_OUT_PARAM Definite-Write CFG Analyzer
+// ============================================================================
+
+enum class OutInitState : uint8_t {
+    Uninit = 0,
+    MaybeUninit = 1,
+    Init = 2,
+};
+
+OutInitState join_out_init(OutInitState a, OutInitState b) {
+    if (a == b) return a;
+    return OutInitState::MaybeUninit;
+}
+
+bool has_out_param_annotation(const FunctionDecl* fn, unsigned param_idx) {
+    if (!fn || param_idx >= fn->getNumParams()) return false;
+    if (safecpp_plugin::has_annotation(fn->getParamDecl(param_idx), "safecpp.out_param")) {
+        return true;
+    }
+    for (const FunctionDecl* redecl : fn->redecls()) {
+        if (param_idx < redecl->getNumParams() &&
+            safecpp_plugin::has_annotation(redecl->getParamDecl(param_idx), "safecpp.out_param")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_known_false_return_expr(ASTContext& context, const Expr* expr) {
+    if (!expr) return false;
+    expr = expr->IgnoreParenImpCasts();
+    if (const auto* b = dyn_cast<CXXBoolLiteralExpr>(expr)) {
+        return !b->getValue();
+    }
+    if (!expr->isValueDependent()) {
+        bool result = false;
+        if (expr->EvaluateAsBooleanCondition(result, context)) {
+            return !result;
+        }
+    }
+    return false;
+}
+
+class OutParamAnalyzer {
+    ASTContext& context;
+    const FunctionDecl* fn;
+    std::function<void(SourceLocation, SourceRange, DiagKind, llvm::StringRef)> report_fn;
+
+    bool fn_returns_void = false;
+    bool fn_returns_bool = false;
+    llvm::SmallVector<const ParmVarDecl*, 4> out_params;
+    llvm::DenseMap<const ParmVarDecl*, unsigned> out_param_to_idx;
+
+    struct CfgState {
+        bool visited = false;
+        llvm::SmallVector<OutInitState, 4> out_params;
+
+        bool join_from(const CfgState& other) {
+            if (!other.visited) return false;
+            if (!visited) {
+                *this = other;
+                return true;
+            }
+            bool changed = false;
+            for (size_t i = 0; i < out_params.size(); ++i) {
+                const OutInitState next = join_out_init(out_params[i], other.out_params[i]);
+                if (next != out_params[i]) {
+                    out_params[i] = next;
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+    };
+
+    static const Expr* strip_lvalue_wrappers(const Expr* e) {
+        while (e) {
+            e = e->IgnoreParens();
+            if (const auto* cast = dyn_cast<ImplicitCastExpr>(e)) {
+                const CastKind ck = cast->getCastKind();
+                if (ck == CK_NoOp || ck == CK_ArrayToPointerDecay) {
+                    e = cast->getSubExpr();
+                    continue;
+                }
+            }
+            if (const auto* clean = dyn_cast<ExprWithCleanups>(e)) {
+                e = clean->getSubExpr();
+                continue;
+            }
+            break;
+        }
+        return e;
+    }
+
+    static const Expr* strip_ptr_casts(const Expr* e) {
+        while (e) {
+            e = e->IgnoreParens();
+            if (const auto* cast = dyn_cast<CastExpr>(e)) {
+                e = cast->getSubExpr();
+                continue;
+            }
+            if (const auto* clean = dyn_cast<ExprWithCleanups>(e)) {
+                e = clean->getSubExpr();
+                continue;
+            }
+            break;
+        }
+        return e;
+    }
+
+    const ParmVarDecl* match_out_param_lvalue(const Expr* expr) const {
+        const Expr* cur = strip_lvalue_wrappers(expr);
+        while (cur) {
+            if (const auto* dre = dyn_cast<DeclRefExpr>(cur)) {
+                if (const auto* p = dyn_cast<ParmVarDecl>(dre->getDecl())) {
+                    if (out_param_to_idx.count(p) && p->getType()->isLValueReferenceType()) {
+                        return p;
+                    }
+                }
+                return nullptr;
+            }
+            if (const auto* uo = dyn_cast<UnaryOperator>(cur); uo && uo->getOpcode() == UO_Deref) {
+                const Expr* ptr = strip_ptr_casts(uo->getSubExpr());
+                if (const auto* dre = dyn_cast<DeclRefExpr>(ptr)) {
+                    if (const auto* p = dyn_cast<ParmVarDecl>(dre->getDecl())) {
+                        if (out_param_to_idx.count(p) && p->getType()->isPointerType()) {
+                            return p;
+                        }
+                    }
+                }
+                return nullptr;
+            }
+            if (const auto* ase = dyn_cast<ArraySubscriptExpr>(cur)) {
+                const Expr* base = strip_ptr_casts(ase->getBase());
+                if (const auto* dre = dyn_cast<DeclRefExpr>(base)) {
+                    if (const auto* p = dyn_cast<ParmVarDecl>(dre->getDecl())) {
+                        if (out_param_to_idx.count(p)) return p;
+                    }
+                }
+                cur = strip_lvalue_wrappers(ase->getBase());
+                continue;
+            }
+            if (const auto* me = dyn_cast<MemberExpr>(cur)) {
+                if (me->isArrow()) {
+                    const Expr* base = strip_ptr_casts(me->getBase());
+                    if (const auto* dre = dyn_cast<DeclRefExpr>(base)) {
+                        if (const auto* p = dyn_cast<ParmVarDecl>(dre->getDecl())) {
+                            if (out_param_to_idx.count(p) && p->getType()->isPointerType()) {
+                                return p;
+                            }
+                        }
+                    }
+                    return nullptr;
+                }
+                cur = strip_lvalue_wrappers(me->getBase());
+                continue;
+            }
+            break;
+        }
+        return nullptr;
+    }
+
+    const ParmVarDecl* match_out_param_ptr(const Expr* expr) const {
+        const Expr* cur = strip_ptr_casts(expr);
+        if (!cur) return nullptr;
+
+        if (const auto* call = dyn_cast<CallExpr>(cur)) {
+            if (const FunctionDecl* callee = call->getDirectCallee()) {
+                if (callee->isInStdNamespace() && callee->getIdentifier() &&
+                    callee->getName() == "addressof" && call->getNumArgs() == 1) {
+                    return match_out_param_lvalue(call->getArg(0));
+                }
+            }
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(cur); uo && uo->getOpcode() == UO_AddrOf) {
+            return match_out_param_lvalue(uo->getSubExpr());
+        }
+        if (const auto* dre = dyn_cast<DeclRefExpr>(cur)) {
+            if (const auto* p = dyn_cast<ParmVarDecl>(dre->getDecl())) {
+                if (out_param_to_idx.count(p) && p->getType()->isPointerType()) {
+                    return p;
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    void mark_lvalue_written(CfgState& state, const Expr* lhs) const {
+        if (const ParmVarDecl* op = match_out_param_lvalue(lhs)) {
+            state.out_params[out_param_to_idx.lookup(op)] = OutInitState::Init;
+        }
+    }
+
+    void mark_ptr_written(CfgState& state, const Expr* ptr) const {
+        if (const ParmVarDecl* op = match_out_param_ptr(ptr)) {
+            state.out_params[out_param_to_idx.lookup(op)] = OutInitState::Init;
+        }
+    }
+
+    void handle_call_args(const FunctionDecl* callee,
+                          const FunctionProtoType* proto,
+                          llvm::ArrayRef<const Expr*> args,
+                          CfgState& state) const {
+        if (callee && callee->isInStdNamespace() && callee->getIdentifier()) {
+            const llvm::StringRef n = callee->getName();
+            if (n == "move" || n == "forward" || n == "addressof") return;
+        }
+
+        if (callee && callee->getIdentifier() && is_global_or_std_free_function(callee)) {
+            const llvm::StringRef name = callee->getName();
+            if (name == "memset" || name == "__builtin_memset" || name == "bzero" ||
+                name == "__builtin_bzero" || name == "memcpy" || name == "__builtin_memcpy" ||
+                name == "memmove" || name == "__builtin_memmove") {
+                if (!args.empty()) {
+                    mark_ptr_written(state, args[0]);
+                }
+                return;
+            }
+            if (name == "memcmp" || name == "__builtin_memcmp") {
+                return;
+            }
+        }
+
+        auto get_param_type = [&](unsigned i) -> QualType {
+            if (callee && i < callee->getNumParams()) {
+                return callee->getParamDecl(i)->getType();
+            }
+            if (proto && i < proto->getNumParams()) {
+                return proto->getParamType(i);
+            }
+            return QualType();
+        };
+
+        for (unsigned i = 0; i < args.size(); ++i) {
+            const Expr* arg = args[i];
+            if (!arg) continue;
+            const QualType pt = get_param_type(i);
+            if (!pt.isNull()) {
+                const QualType can_pt = pt.getCanonicalType();
+                if (can_pt->isLValueReferenceType() &&
+                    !can_pt.getNonReferenceType().isConstQualified()) {
+                    mark_lvalue_written(state, arg);
+                } else if (can_pt->isPointerType() &&
+                           !can_pt->getPointeeType().isConstQualified()) {
+                    mark_ptr_written(state, arg);
+                }
+            } else {
+                const QualType at = arg->getType().getCanonicalType();
+                if (at->isPointerType() && !at->getPointeeType().isConstQualified()) {
+                    mark_ptr_written(state, arg);
+                }
+            }
+        }
+    }
+
+    void eval_stmt(const Stmt* stmt,
+                   CfgState& state,
+                   bool emit_diag,
+                   const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                   const llvm::DenseSet<const Stmt*>& unevaluated,
+                   bool is_top_cfg_stmt) const {
+        if (!stmt || unevaluated.count(stmt)) return;
+        if (!is_top_cfg_stmt && cfg_stmts.count(stmt)) return;
+
+        if (const auto* ds = dyn_cast<DeclStmt>(stmt)) {
+            for (const Decl* d : ds->decls()) {
+                const auto* var = dyn_cast<VarDecl>(d);
+                if (!var) continue;
+                if (const Expr* init = var->getInit()) {
+                    eval_stmt(init, state, emit_diag, cfg_stmts, unevaluated, false);
+                    const QualType vt = var->getType().getCanonicalType();
+                    if (vt->isLValueReferenceType() &&
+                        !vt.getNonReferenceType().isConstQualified()) {
+                        mark_lvalue_written(state, init);
+                    } else if (vt->isPointerType() &&
+                               !vt->getPointeeType().isConstQualified()) {
+                        mark_ptr_written(state, init);
+                    }
+                }
+            }
+            return;
+        }
+
+        if (const auto* bop = dyn_cast<BinaryOperator>(stmt)) {
+            if (bop->getOpcode() == BO_Assign) {
+                eval_stmt(bop->getRHS(), state, emit_diag, cfg_stmts, unevaluated, false);
+                eval_stmt(bop->getLHS(), state, emit_diag, cfg_stmts, unevaluated, false);
+                mark_lvalue_written(state, bop->getLHS());
+                const QualType lt = bop->getLHS()->getType().getCanonicalType();
+                if (lt->isPointerType() && !lt->getPointeeType().isConstQualified()) {
+                    mark_ptr_written(state, bop->getRHS());
+                }
+                return;
+            }
+            if (bop->isCompoundAssignmentOp()) {
+                eval_stmt(bop->getRHS(), state, emit_diag, cfg_stmts, unevaluated, false);
+                eval_stmt(bop->getLHS(), state, emit_diag, cfg_stmts, unevaluated, false);
+                mark_lvalue_written(state, bop->getLHS());
+                return;
+            }
+            eval_stmt(bop->getLHS(), state, emit_diag, cfg_stmts, unevaluated, false);
+            eval_stmt(bop->getRHS(), state, emit_diag, cfg_stmts, unevaluated, false);
+            return;
+        }
+
+        if (const auto* uo = dyn_cast<UnaryOperator>(stmt)) {
+            eval_stmt(uo->getSubExpr(), state, emit_diag, cfg_stmts, unevaluated, false);
+            if (uo->isIncrementDecrementOp()) {
+                mark_lvalue_written(state, uo->getSubExpr());
+            }
+            return;
+        }
+
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(stmt)) {
+            if (op->getOperator() == OO_Equal && op->getNumArgs() == 2) {
+                eval_stmt(op->getArg(1), state, emit_diag, cfg_stmts, unevaluated, false);
+                eval_stmt(op->getArg(0), state, emit_diag, cfg_stmts, unevaluated, false);
+                mark_lvalue_written(state, op->getArg(0));
+                return;
+            }
+        }
+
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(stmt)) {
+            const Expr* obj = mcall->getImplicitObjectArgument();
+            eval_stmt(obj, state, emit_diag, cfg_stmts, unevaluated, false);
+            llvm::SmallVector<const Expr*, 8> args;
+            for (const Expr* arg : mcall->arguments()) {
+                eval_stmt(arg, state, emit_diag, cfg_stmts, unevaluated, false);
+                args.push_back(arg);
+            }
+            const CXXMethodDecl* method = mcall->getMethodDecl();
+            handle_call_args(method, nullptr, args, state);
+            if (obj && method && !method->isConst()) {
+                mark_lvalue_written(state, obj);
+                mark_ptr_written(state, obj);
+            }
+            return;
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(stmt)) {
+            eval_stmt(call->getCallee(), state, emit_diag, cfg_stmts, unevaluated, false);
+            llvm::SmallVector<const Expr*, 8> args;
+            for (const Expr* arg : call->arguments()) {
+                eval_stmt(arg, state, emit_diag, cfg_stmts, unevaluated, false);
+                args.push_back(arg);
+            }
+            const FunctionDecl* callee = call->getDirectCallee();
+            const FunctionProtoType* proto = nullptr;
+            if (!callee && call->getCallee()) {
+                QualType ct = call->getCallee()->getType().getCanonicalType();
+                if (ct->isPointerType()) ct = ct->getPointeeType().getCanonicalType();
+                proto = dyn_cast<FunctionProtoType>(ct.getTypePtr());
+            }
+            handle_call_args(callee, proto, args, state);
+            return;
+        }
+
+        if (const auto* ce = dyn_cast<CXXConstructExpr>(stmt)) {
+            llvm::SmallVector<const Expr*, 8> args;
+            for (const Expr* arg : ce->arguments()) {
+                eval_stmt(arg, state, emit_diag, cfg_stmts, unevaluated, false);
+                args.push_back(arg);
+            }
+            handle_call_args(ce->getConstructor(), nullptr, args, state);
+            return;
+        }
+
+        if (const auto* lam = dyn_cast<LambdaExpr>(stmt)) {
+            for (const Expr* ci : lam->capture_inits()) {
+                eval_stmt(ci, state, emit_diag, cfg_stmts, unevaluated, false);
+            }
+            return;
+        }
+
+        if (const auto* ret = dyn_cast<ReturnStmt>(stmt)) {
+            if (const Expr* rv = ret->getRetValue()) {
+                eval_stmt(rv, state, emit_diag, cfg_stmts, unevaluated, false);
+            }
+            if (emit_diag) {
+                bool require_written = fn_returns_void;
+                if (fn_returns_bool) {
+                    require_written = !is_known_false_return_expr(context, ret->getRetValue());
+                }
+                if (require_written) {
+                    for (unsigned i = 0; i < out_params.size(); ++i) {
+                        if (state.out_params[i] != OutInitState::Init) {
+                            report_fn(ret->getReturnLoc(),
+                                      ret->getSourceRange(),
+                                      kOutParamUninit,
+                                      kWarnOutParamUninit);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        for (const Stmt* child : stmt->children()) {
+            if (child) {
+                eval_stmt(child, state, emit_diag, cfg_stmts, unevaluated, false);
+            }
+        }
+    }
+
+public:
+    OutParamAnalyzer(
+        ASTContext& context,
+        const FunctionDecl* fn,
+        std::function<void(SourceLocation, SourceRange, DiagKind, llvm::StringRef)> report_fn)
+        : context(context), fn(fn), report_fn(std::move(report_fn)) {}
+
+    void run(const llvm::DenseSet<const Stmt*>& unevaluated) {
+        const QualType ret_ty = fn->getReturnType();
+        fn_returns_void = ret_ty->isVoidType();
+        fn_returns_bool = ret_ty->isBooleanType();
+        if (!fn_returns_void && !fn_returns_bool) return;
+
+        for (unsigned i = 0; i < fn->getNumParams(); ++i) {
+            if (!has_out_param_annotation(fn, i)) continue;
+            const ParmVarDecl* param = fn->getParamDecl(i);
+            const unsigned idx = static_cast<unsigned>(out_params.size());
+            out_params.push_back(param);
+            out_param_to_idx[param] = idx;
+        }
+        if (out_params.empty()) return;
+
+        Stmt* body = fn->getBody();
+        if (!body) return;
+
+        CFG::BuildOptions opts;
+        opts.AddImplicitDtors = false;
+        opts.AddTemporaryDtors = false;
+        const std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, body, &context, opts);
+        if (!cfg) return;
+
+        const unsigned num_blocks = cfg->getNumBlockIDs();
+        if (num_blocks == 0 || num_blocks > 4096) return;
+
+        llvm::BitVector reachable(num_blocks, false);
+        llvm::SmallVector<const CFGBlock*, 64> stack;
+        const unsigned entry_bid = cfg->getEntry().getBlockID();
+        stack.push_back(&cfg->getEntry());
+        reachable.set(entry_bid);
+        while (!stack.empty()) {
+            const CFGBlock* b = stack.pop_back_val();
+            if (b->hasNoReturnElement()) continue;
+            for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                const CFGBlock* s = succ.getReachableBlock();
+                if (s && !reachable.test(s->getBlockID())) {
+                    reachable.set(s->getBlockID());
+                    stack.push_back(s);
+                }
+            }
+        }
+
+        llvm::DenseSet<const Stmt*> cfg_stmts;
+        for (const CFGBlock* b : *cfg) {
+            if (!b || !reachable.test(b->getBlockID())) continue;
+            for (const CFGElement& elem : *b) {
+                if (const auto cs = elem.getAs<CFGStmt>()) {
+                    cfg_stmts.insert(cs->getStmt());
+                }
+            }
+        }
+
+        std::vector<CfgState> in_states(num_blocks);
+        std::vector<CfgState> out_states(num_blocks);
+        in_states[entry_bid].visited = true;
+        in_states[entry_bid].out_params.assign(out_params.size(), OutInitState::Uninit);
+
+        llvm::BitVector in_worklist(num_blocks, false);
+        std::deque<const CFGBlock*> worklist;
+        worklist.push_back(&cfg->getEntry());
+        in_worklist.set(entry_bid);
+
+        const unsigned max_steps = num_blocks * 16 + 64;
+        unsigned steps = 0;
+        while (!worklist.empty() && steps < max_steps) {
+            ++steps;
+            const CFGBlock* b = worklist.front();
+            worklist.pop_front();
+            const unsigned bid = b->getBlockID();
+            in_worklist.reset(bid);
+            if (!in_states[bid].visited) continue;
+
+            CfgState cur = in_states[bid];
+            for (const CFGElement& elem : *b) {
+                if (const auto cs = elem.getAs<CFGStmt>()) {
+                    eval_stmt(cs->getStmt(), cur, false, cfg_stmts, unevaluated, true);
+                }
+            }
+            out_states[bid] = std::move(cur);
+
+            if (b->hasNoReturnElement()) continue;
+            for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                const CFGBlock* s = succ.getReachableBlock();
+                if (!s || !reachable.test(s->getBlockID())) continue;
+                const unsigned sid = s->getBlockID();
+                if (in_states[sid].join_from(out_states[bid])) {
+                    if (!in_worklist.test(sid)) {
+                        in_worklist.set(sid);
+                        worklist.push_back(s);
+                    }
+                }
+            }
+        }
+
+        for (const CFGBlock* b : *cfg) {
+            if (!b || !reachable.test(b->getBlockID())) continue;
+            const unsigned bid = b->getBlockID();
+            if (!in_states[bid].visited) continue;
+
+            CfgState cur = in_states[bid];
+            for (const CFGElement& elem : *b) {
+                if (const auto cs = elem.getAs<CFGStmt>()) {
+                    eval_stmt(cs->getStmt(), cur, true, cfg_stmts, unevaluated, true);
+                }
+            }
+        }
+
+        // Check implicit fallthrough at end of a `void` function.
+        const unsigned exit_bid = cfg->getExit().getBlockID();
+        if (fn_returns_void && reachable.test(exit_bid)) {
+            for (const CFGBlock::AdjacentBlock& pred : cfg->getExit().preds()) {
+                const CFGBlock* pb = pred.getReachableBlock();
+                if (!pb || !reachable.test(pb->getBlockID()) || pb->hasNoReturnElement()) continue;
+                const unsigned pbid = pb->getBlockID();
+                if (!out_states[pbid].visited) continue;
+
+                bool ends_in_return_or_throw = false;
+                if (!pb->empty()) {
+                    if (const auto cs = pb->back().getAs<CFGStmt>()) {
+                        ends_in_return_or_throw =
+                            isa<ReturnStmt>(cs->getStmt()) || isa<CXXThrowExpr>(cs->getStmt());
+                    }
+                }
+                if (ends_in_return_or_throw) continue;
+
+                for (unsigned i = 0; i < out_params.size(); ++i) {
+                    if (out_states[pbid].out_params[i] != OutInitState::Init) {
+                        report_fn(fn->getLocation(),
+                                  fn->getSourceRange(),
+                                  kOutParamUninit,
+                                  kWarnOutParamUninit);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+};
+
+// ============================================================================
+// Check 9b Helpers: Struct Padding Leak Detection
+// ============================================================================
+
+bool is_raw_byte_or_void_ptr(QualType qt) {
+    if (qt.isNull()) return false;
+    qt = qt.getCanonicalType();
+    if (!qt->isPointerType()) return false;
+    const QualType p = qt->getPointeeType().getCanonicalType().getUnqualifiedType();
+    if (p->isVoidType()) return true;
+    if (p->isCharType()) return true;
+    if (const auto* ed = p->getAsEnumDecl()) {
+        if (ed->getName() == "byte" && ed->isInStdNamespace()) return true;
+    }
+    return false;
+}
+
+bool collect_value_bits(ASTContext& context,
+                        const RecordDecl* rd,
+                        uint64_t base_bit_offset,
+                        llvm::SmallVectorImpl<std::pair<uint64_t, uint64_t>>& intervals,
+                        unsigned depth = 0) {
+    if (depth > 16) return false;
+    rd = rd->getDefinition();
+    if (!rd || !rd->isCompleteDefinition() || rd->isInvalidDecl() || rd->isDependentContext()) {
+        return false;
+    }
+
+    const ASTRecordLayout& layout = context.getASTRecordLayout(rd);
+    const uint64_t total_bits = static_cast<uint64_t>(context.toBits(layout.getSize()));
+
+    if (rd->isUnion()) {
+        uint64_t max_member_bits = 0;
+        for (const FieldDecl* f : rd->fields()) {
+            if (f->isUnnamedBitField()) continue;
+            const QualType ft = f->getType().getCanonicalType();
+            if (ft->isIncompleteType()) continue;
+            const uint64_t fbits = f->isBitField() ? f->getBitWidthValue() : context.getTypeSize(ft);
+            max_member_bits = std::max(max_member_bits, fbits);
+        }
+        if (max_member_bits > 0) {
+            intervals.push_back({base_bit_offset, base_bit_offset + max_member_bits});
+        }
+        return max_member_bits < total_bits;
+    }
+
+    if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+        if (cxx->isEmpty()) return false;
+        if (layout.hasOwnVFPtr()) {
+            const uint64_t ptr_bits = context.getTypeSize(context.VoidPtrTy);
+            intervals.push_back({base_bit_offset, base_bit_offset + ptr_bits});
+        }
+        for (const CXXBaseSpecifier& base : cxx->bases()) {
+            const CXXRecordDecl* base_rd = base.getType()->getAsCXXRecordDecl();
+            if (!base_rd) continue;
+            base_rd = base_rd->getDefinition();
+            if (!base_rd || !base_rd->isCompleteDefinition() || base_rd->isEmpty()) continue;
+            const CharUnits boff = base.isVirtual() ? layout.getVBaseClassOffset(base_rd)
+                                                    : layout.getBaseClassOffset(base_rd);
+            const uint64_t base_bits =
+                base_bit_offset + static_cast<uint64_t>(context.toBits(boff));
+            if (collect_value_bits(context, base_rd, base_bits, intervals, depth + 1)) {
+                return true;
+            }
+        }
+    }
+
+    for (const FieldDecl* f : rd->fields()) {
+        if (f->isUnnamedBitField()) continue;
+        const uint64_t foff = base_bit_offset + layout.getFieldOffset(f->getFieldIndex());
+        if (f->isBitField()) {
+            const uint64_t bw = f->getBitWidthValue();
+            if (bw > 0) {
+                intervals.push_back({foff, foff + bw});
+            }
+            continue;
+        }
+
+        const QualType ft = f->getType().getCanonicalType();
+        if (ft->isIncompleteType()) continue;
+
+        uint64_t count = 1;
+        QualType elem = ft;
+        while (const auto* arr = context.getAsConstantArrayType(elem)) {
+            count *= arr->getZExtSize();
+            elem = arr->getElementType().getCanonicalType();
+        }
+        if (count == 0 || elem->isIncompleteType()) continue;
+
+        if (const RecordDecl* sub_rd = elem->getAsRecordDecl()) {
+            sub_rd = sub_rd->getDefinition();
+            if (!sub_rd || !sub_rd->isCompleteDefinition() || sub_rd->isInvalidDecl()) {
+                const uint64_t fbits = context.getTypeSize(ft);
+                intervals.push_back({foff, foff + fbits});
+                continue;
+            }
+            if (const auto* sub_cxx = dyn_cast<CXXRecordDecl>(sub_rd);
+                sub_cxx && sub_cxx->isEmpty()) {
+                continue;
+            }
+            const uint64_t elem_bits = context.getTypeSize(elem);
+            if (count <= 64) {
+                for (uint64_t i = 0; i < count; ++i) {
+                    if (collect_value_bits(context, sub_rd, foff + i * elem_bits, intervals,
+                                           depth + 1)) {
+                        return true;
+                    }
+                }
+            } else {
+                llvm::SmallVector<std::pair<uint64_t, uint64_t>, 16> elem_intervals;
+                if (collect_value_bits(context, sub_rd, 0, elem_intervals, depth + 1)) {
+                    return true;
+                }
+                std::sort(elem_intervals.begin(), elem_intervals.end());
+                uint64_t cov = 0;
+                for (auto [s, e] : elem_intervals) {
+                    if (s > cov) return true;
+                    cov = std::max(cov, e);
+                }
+                if (cov < elem_bits) return true;
+                intervals.push_back({foff, foff + count * elem_bits});
+            }
+        } else {
+            const uint64_t fbits = context.getTypeSize(ft);
+            intervals.push_back({foff, foff + fbits});
+        }
+    }
+
+    return false;
+}
+
+bool record_has_padding_bytes(ASTContext& context, const RecordDecl* rd) {
+    if (!rd) return false;
+    rd = rd->getDefinition();
+    if (!rd || !rd->isCompleteDefinition() || rd->isInvalidDecl() || rd->isDependentContext()) {
+        return false;
+    }
+    if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd); cxx && cxx->isEmpty()) {
+        return false;
+    }
+
+    const ASTRecordLayout& layout = context.getASTRecordLayout(rd);
+    const uint64_t total_bits = static_cast<uint64_t>(context.toBits(layout.getSize()));
+    if (total_bits == 0) return false;
+
+    llvm::SmallVector<std::pair<uint64_t, uint64_t>, 32> intervals;
+    if (collect_value_bits(context, rd, 0, intervals)) {
+        return true;
+    }
+    if (intervals.empty()) return false;
+
+    std::sort(intervals.begin(), intervals.end());
+    uint64_t covered = 0;
+    for (auto [start, end] : intervals) {
+        if (start > covered) return true;
+        if (end > covered) covered = end;
+    }
+    return covered < total_bits;
+}
+
+const RecordDecl* unwrap_raw_byte_ptr_to_record(ASTContext& context, const Expr* arg) {
+    if (!arg) return nullptr;
+    const Expr* cur = arg->IgnoreParens();
+    unsigned depth = 0;
+    while (cur && depth++ < 16) {
+        const QualType qt = cur->getType().getCanonicalType();
+        if (qt->isPointerType()) {
+            const QualType pointee = qt->getPointeeType().getCanonicalType();
+            if (const RecordDecl* rd = pointee->getAsRecordDecl()) {
+                return rd;
+            }
+        } else if (const auto* arr = context.getAsConstantArrayType(qt)) {
+            QualType elem = arr->getElementType().getCanonicalType();
+            while (const auto* inner = context.getAsConstantArrayType(elem)) {
+                elem = inner->getElementType().getCanonicalType();
+            }
+            if (const RecordDecl* rd = elem->getAsRecordDecl()) {
+                return rd;
+            }
+        }
+
+        if (const auto* cast = dyn_cast<CastExpr>(cur)) {
+            const CastKind ck = cast->getCastKind();
+            if (is_raw_byte_or_void_ptr(cur->getType()) || ck == CK_NoOp ||
+                ck == CK_LValueToRValue || ck == CK_ArrayToPointerDecay) {
+                cur = cast->getSubExpr()->IgnoreParens();
+                continue;
+            }
+            break;
+        }
+        if (const auto* clean = dyn_cast<ExprWithCleanups>(cur)) {
+            cur = clean->getSubExpr()->IgnoreParens();
+            continue;
+        }
+        if (const auto* dre = dyn_cast<DeclRefExpr>(cur)) {
+            if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                if (vd->hasInit() && vd->getType().isConstQualified() &&
+                    is_raw_byte_or_void_ptr(vd->getType())) {
+                    cur = vd->getInit()->IgnoreParens();
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    return nullptr;
+}
+
+// ============================================================================
+// Unified Incremental Extra-Safety Visitor
+// ============================================================================
+
+class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor> {
+    ASTContext& context;
+    std::string checkout;
+    llvm::DenseSet<std::pair<unsigned, unsigned>> reported;
+    llvm::DenseSet<const FunctionDecl*> analyzed_functions;
+    llvm::DenseSet<const Decl*> visited_lambda_specs;
+    llvm::DenseMap<const CXXRecordDecl*, bool> optional_cache;
+
+    void report(SourceLocation loc, SourceRange range, DiagKind kind, llvm::StringRef message) {
+        if (loc.isInvalid()) return;
+        const auto& sm = context.getSourceManager();
+        const SourceLocation exp_loc = sm.getExpansionLoc(loc);
+        if (!safecpp_plugin::is_in_scope(context, checkout, exp_loc)) return;
+        if (!reported.insert({exp_loc.getRawEncoding(), static_cast<unsigned>(kind)}).second) {
+            return;
+        }
+        const CharSourceRange exp_range =
+            range.isValid() ? sm.getExpansionRange(range) : CharSourceRange();
+        warnings.report(context, exp_loc, message, exp_range);
+    }
+
+    // --- Check 4 helper ---
+    void check_scanf_format_arg(const CallExpr* call, unsigned arg_idx) {
+        if (arg_idx >= call->getNumArgs()) return;
+        const Expr* fmt_arg = call->getArg(arg_idx);
+        if (!fmt_arg || fmt_arg->isTypeDependent() || fmt_arg->isValueDependent()) return;
+
+        llvm::SmallVector<const StringLiteral*, 4> literals;
+        if (!extract_format_literals(fmt_arg, literals)) return;
+
+        for (const StringLiteral* lit : literals) {
+            if (lit->getCharByteWidth() != 1) continue;
+            if (has_unbounded_scanf_specifier(lit->getString())) {
+                report(call->getExprLoc(),
+                       call->getSourceRange(),
+                       kUnboundedScanf,
+                       kWarnUnboundedScanf);
+                return;
+            }
+        }
+    }
+
+    // --- Check 8 helpers (optional / expected CFG) ---
+    bool record_has_optional_methods(const CXXRecordDecl* def,
+                                     bool& has_has_value,
+                                     bool& has_deref_or_value) {
+        if (!def) return false;
+        for (const CXXMethodDecl* m : def->methods()) {
+            if (!m) continue;
+            const OverloadedOperatorKind ook = m->getOverloadedOperator();
+            if (ook == OO_Star || ook == OO_Arrow) {
+                has_deref_or_value = true;
+            } else if (m->getIdentifier()) {
+                const llvm::StringRef name = m->getName();
+                if (name == "has_value" && m->getMinRequiredArguments() == 0) {
+                    has_has_value = true;
+                } else if (name == "value" && m->getMinRequiredArguments() == 0) {
+                    has_deref_or_value = true;
+                }
+            }
+        }
+        if (has_has_value && has_deref_or_value) return true;
+        for (const CXXBaseSpecifier& base : def->bases()) {
+            if (const CXXRecordDecl* base_rd = base.getType()->getAsCXXRecordDecl()) {
+                if (record_has_optional_methods(base_rd->getDefinition(),
+                                                has_has_value,
+                                                has_deref_or_value)) {
+                    return true;
+                }
+            }
+        }
+        return has_has_value && has_deref_or_value;
+    }
+
+    bool is_optional_like_record(const CXXRecordDecl* rd) {
+        if (!rd) return false;
+        const CXXRecordDecl* def = rd->getDefinition();
+        if (!def) return false;
+        const auto it = optional_cache.find(def);
+        if (it != optional_cache.end()) return it->second;
+        bool has_has_value = false;
+        bool has_deref_or_value = false;
+        const bool result = record_has_optional_methods(def, has_has_value, has_deref_or_value);
+        optional_cache[def] = result;
+        return result;
+    }
+
+    bool is_optional_like_type(QualType qt) {
+        qt = qt.getNonReferenceType();
+        if (const CXXRecordDecl* rd = qt->getAsCXXRecordDecl()) {
+            return is_optional_like_record(rd);
+        }
+        return false;
+    }
+
+    std::optional<OptPlaceKey> extract_opt_place(const Expr* e, bool allow_deref) {
+        e = strip_place_casts(e);
+        if (!e) return std::nullopt;
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Assign) {
+                return extract_opt_place(bo->getLHS(), allow_deref);
+            }
+            return std::nullopt;
+        }
+
+        if (allow_deref) {
+            if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+                if (uo->getOpcode() == UO_Deref) {
+                    return extract_opt_place(uo->getSubExpr(), false);
+                }
+            }
+        }
+
+        if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+            if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
+                return OptPlaceKey{vd, nullptr, nullptr};
+            }
+            return std::nullopt;
+        }
+
+        if (const auto* me = dyn_cast<MemberExpr>(e)) {
+            const auto* fd = dyn_cast_or_null<FieldDecl>(me->getMemberDecl());
+            if (!fd) return std::nullopt;
+            fd = canonical_field_decl(fd);
+            const Expr* base = strip_place_casts(me->getBase());
+            if (!base) return std::nullopt;
+            if (isa<CXXThisExpr>(base)) {
+                return OptPlaceKey{nullptr, fd, nullptr};
+            }
+            if (const auto* base_dre = dyn_cast<DeclRefExpr>(base)) {
+                if (const ValueDecl* vd = canonical_value_decl(base_dre->getDecl())) {
+                    return OptPlaceKey{vd, fd, nullptr};
+                }
+            }
+            if (const auto* inner_me = dyn_cast<MemberExpr>(base)) {
+                const auto* fd1 = dyn_cast_or_null<FieldDecl>(inner_me->getMemberDecl());
+                if (!fd1) return std::nullopt;
+                fd1 = canonical_field_decl(fd1);
+                const Expr* inner_base = strip_place_casts(inner_me->getBase());
+                if (inner_base && isa<CXXThisExpr>(inner_base)) {
+                    return OptPlaceKey{nullptr, fd1, fd};
+                }
+                if (const auto* inner_dre = dyn_cast_or_null<DeclRefExpr>(inner_base)) {
+                    if (const ValueDecl* vd = canonical_value_decl(inner_dre->getDecl())) {
+                        return OptPlaceKey{vd, fd1, fd};
+                    }
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::optional<OptPlaceKey> extract_optional_member_receiver(const CXXMemberCallExpr* mcall) {
+        if (!mcall) return std::nullopt;
+        const Expr* callee = strip_transparent(mcall->getCallee());
+        const auto* me = dyn_cast_or_null<MemberExpr>(callee);
+        if (!me) return std::nullopt;
+        const Expr* base = me->getBase();
+        if (!base) return std::nullopt;
+        if (me->isArrow()) {
+            return extract_opt_place(base, false);
+        }
+        return extract_opt_place(base, true);
+    }
+
+    EngageState eval_optional_member_receiver(const CXXMemberCallExpr* mcall,
+                                              const OptCfgState& st) {
+        if (!mcall) return EngageState::MaybeEmpty;
+        if (auto key = extract_optional_member_receiver(mcall)) {
+            return st.lookup(*key);
+        }
+        const Expr* obj = mcall->getImplicitObjectArgument();
+        if (!obj || obj->getType()->isPointerType()) return EngageState::MaybeEmpty;
+        return eval_engagement(obj, st);
+    }
+
+    bool constrain_opt_place(const OptPlaceKey& k, EngageState target, OptCfgState& st) {
+        const EngageState cur = st.lookup(k);
+        if (cur == EngageState::Empty && target == EngageState::Engaged) return false;
+        if (cur == EngageState::Engaged && target == EngageState::Empty) return false;
+        st.places[k] = target;
+        return true;
+    }
+
+    std::optional<OptBoolPredicate> extract_opt_bool_predicate(const Expr* e) {
+        e = strip_bool_promotion(e);
+        if (!e) return std::nullopt;
+
+        if (const auto* cast = dyn_cast<CastExpr>(e)) {
+            switch (cast->getCastKind()) {
+                case CK_NoOp:
+                case CK_LValueToRValue:
+                case CK_UserDefinedConversion:
+                    return extract_opt_bool_predicate(cast->getSubExpr());
+                default:
+                    return std::nullopt;
+            }
+        }
+
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_LNot) {
+                if (auto inner = extract_opt_bool_predicate(uo->getSubExpr())) {
+                    inner->engaged_when_true = !inner->engaged_when_true;
+                    return inner;
+                }
+            }
+            return std::nullopt;
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            const BinaryOperatorKind op = bo->getOpcode();
+            if (op == BO_EQ || op == BO_NE) {
+                const Expr* lhs = strip_bool_promotion(bo->getLHS());
+                const Expr* rhs = strip_bool_promotion(bo->getRHS());
+                if (auto lit = extract_bool_literal(rhs)) {
+                    if (auto inner = extract_opt_bool_predicate(lhs)) {
+                        const bool same = (op == BO_EQ) ? *lit : !*lit;
+                        if (!same) inner->engaged_when_true = !inner->engaged_when_true;
+                        return inner;
+                    }
+                }
+                if (auto lit = extract_bool_literal(lhs)) {
+                    if (auto inner = extract_opt_bool_predicate(rhs)) {
+                        const bool same = (op == BO_EQ) ? *lit : !*lit;
+                        if (!same) inner->engaged_when_true = !inner->engaged_when_true;
+                        return inner;
+                    }
+                }
+            }
+            return std::nullopt;
+        }
+
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
+            if (const CXXRecordDecl* rd = mcall->getRecordDecl()) {
+                if (is_optional_like_record(rd)) {
+                    if (const CXXMethodDecl* md = mcall->getMethodDecl()) {
+                        const bool is_has_value =
+                            md->getIdentifier() && md->getName() == "has_value" &&
+                            mcall->getNumArgs() == 0;
+                        const bool is_bool_conv =
+                            isa<CXXConversionDecl>(md) && md->getReturnType()->isBooleanType();
+                        if (is_has_value || is_bool_conv) {
+                            if (auto pk = extract_optional_member_receiver(mcall)) {
+                                return OptBoolPredicate{*pk, true};
+                            }
+                        }
+                    }
+                }
+            }
+            return std::nullopt;
+        }
+
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            const OverloadedOperatorKind ook = ocall->getOperator();
+            if (ook == OO_Exclaim && ocall->getNumArgs() == 1) {
+                if (is_optional_like_type(ocall->getArg(0)->getType())) {
+                    if (auto pk = extract_opt_place(ocall->getArg(0), true)) {
+                        return OptBoolPredicate{*pk, false};
+                    }
+                }
+            } else if ((ook == OO_EqualEqual || ook == OO_ExclaimEqual) &&
+                       ocall->getNumArgs() == 2) {
+                const Expr* a0 = ocall->getArg(0);
+                const Expr* a1 = ocall->getArg(1);
+                if (is_optional_like_type(a0->getType()) &&
+                    is_nullopt_or_unexpected_type(a1->getType())) {
+                    if (auto pk = extract_opt_place(a0, true)) {
+                        return OptBoolPredicate{*pk, ook == OO_ExclaimEqual};
+                    }
+                }
+                if (is_optional_like_type(a1->getType()) &&
+                    is_nullopt_or_unexpected_type(a0->getType())) {
+                    if (auto pk = extract_opt_place(a1, true)) {
+                        return OptBoolPredicate{*pk, ook == OO_ExclaimEqual};
+                    }
+                }
+            }
+            return std::nullopt;
+        }
+
+        return std::nullopt;
+    }
+
+    bool refine_opt_condition(const Expr* cond, bool truth, OptCfgState& st) {
+        cond = strip_bool_promotion(cond);
+        if (!cond) return true;
+
+        if (const auto* cast = dyn_cast<CastExpr>(cond)) {
+            switch (cast->getCastKind()) {
+                case CK_LValueToRValue:
+                case CK_NoOp:
+                case CK_IntegralToBoolean:
+                case CK_UserDefinedConversion:
+                    return refine_opt_condition(cast->getSubExpr(), truth, st);
+                default:
+                    break;
+            }
+        }
+
+        if (const auto* lit = dyn_cast<CXXBoolLiteralExpr>(cond)) {
+            return lit->getValue() == truth;
+        }
+
+        if (const auto* uo = dyn_cast<UnaryOperator>(cond)) {
+            if (uo->getOpcode() == UO_LNot) {
+                return refine_opt_condition(uo->getSubExpr(), !truth, st);
+            }
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(cond)) {
+            const BinaryOperatorKind op = bo->getOpcode();
+            if (op == BO_LAnd) {
+                if (truth) {
+                    return refine_opt_condition(bo->getLHS(), true, st) &&
+                           refine_opt_condition(bo->getRHS(), true, st);
+                }
+                OptCfgState tmp = st;
+                if (!refine_opt_condition(bo->getLHS(), false, tmp)) {
+                    return refine_opt_condition(bo->getRHS(), false, st);
+                }
+                return true;
+            }
+            if (op == BO_LOr) {
+                if (!truth) {
+                    return refine_opt_condition(bo->getLHS(), false, st) &&
+                           refine_opt_condition(bo->getRHS(), false, st);
+                }
+                OptCfgState tmp = st;
+                if (!refine_opt_condition(bo->getLHS(), true, tmp)) {
+                    return refine_opt_condition(bo->getRHS(), true, st);
+                }
+                return true;
+            }
+            if (op == BO_EQ || op == BO_NE) {
+                const bool eq_holds = (op == BO_EQ) ? truth : !truth;
+                const Expr* lhs = strip_bool_promotion(bo->getLHS());
+                const Expr* rhs = strip_bool_promotion(bo->getRHS());
+                if (auto lit = extract_bool_literal(rhs)) {
+                    return refine_opt_condition(lhs, eq_holds ? *lit : !*lit, st);
+                }
+                if (auto lit = extract_bool_literal(lhs)) {
+                    return refine_opt_condition(rhs, eq_holds ? *lit : !*lit, st);
+                }
+                return true;
+            }
+            if (op == BO_Assign) {
+                return refine_opt_condition(bo->getLHS(), truth, st);
+            }
+        }
+
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(cond)) {
+            const OverloadedOperatorKind ook = ocall->getOperator();
+            if (ook == OO_Exclaim && ocall->getNumArgs() == 1) {
+                return refine_opt_condition(ocall->getArg(0), !truth, st);
+            }
+            if ((ook == OO_EqualEqual || ook == OO_ExclaimEqual) && ocall->getNumArgs() == 2) {
+                const bool eq_holds = (ook == OO_EqualEqual) ? truth : !truth;
+                const Expr* a0 = ocall->getArg(0);
+                const Expr* a1 = ocall->getArg(1);
+                if (is_optional_like_type(a0->getType()) &&
+                    is_nullopt_or_unexpected_type(a1->getType())) {
+                    if (auto pk = extract_opt_place(a0, true)) {
+                        return constrain_opt_place(
+                            *pk, eq_holds ? EngageState::Empty : EngageState::Engaged, st);
+                    }
+                } else if (is_optional_like_type(a1->getType()) &&
+                           is_nullopt_or_unexpected_type(a0->getType())) {
+                    if (auto pk = extract_opt_place(a1, true)) {
+                        return constrain_opt_place(
+                            *pk, eq_holds ? EngageState::Empty : EngageState::Engaged, st);
+                    }
+                }
+                return true;
+            }
+        }
+
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(cond)) {
+            if (const CXXRecordDecl* rd = mcall->getRecordDecl()) {
+                if (is_optional_like_record(rd)) {
+                    if (const CXXMethodDecl* md = mcall->getMethodDecl()) {
+                        const bool is_has_value =
+                            md->getIdentifier() && md->getName() == "has_value" &&
+                            mcall->getNumArgs() == 0;
+                        const bool is_bool_conv =
+                            isa<CXXConversionDecl>(md) && md->getReturnType()->isBooleanType();
+                        if (is_has_value || is_bool_conv) {
+                            if (auto pk = extract_optional_member_receiver(mcall)) {
+                                return constrain_opt_place(
+                                    *pk, truth ? EngageState::Engaged : EngageState::Empty, st);
+                            }
+                            const EngageState es = eval_optional_member_receiver(mcall, st);
+                            if (es == EngageState::Empty && truth) return false;
+                            if (es == EngageState::Engaged && !truth) return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        if (is_optional_like_type(cond->getType())) {
+            if (auto pk = extract_opt_place(cond, true)) {
+                return constrain_opt_place(
+                    *pk, truth ? EngageState::Engaged : EngageState::Empty, st);
+            }
+            const EngageState es = eval_engagement(cond, st);
+            if (es == EngageState::Empty && truth) return false;
+            if (es == EngageState::Engaged && !truth) return false;
+            return true;
+        }
+
+        if (const auto* dre = dyn_cast<DeclRefExpr>(cond)) {
+            if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
+                const auto it = st.bool_facts.find(vd);
+                if (it != st.bool_facts.end()) {
+                    const OptBoolPredicate pred = it->second;
+                    const bool want_engaged =
+                        truth ? pred.engaged_when_true : !pred.engaged_when_true;
+                    return constrain_opt_place(
+                        pred.target, want_engaged ? EngageState::Engaged : EngageState::Empty, st);
+                }
+            }
+        }
+
+        return true;
+    }
+
+    EngageState eval_optional_construct(const CXXConstructExpr* ctor, const OptCfgState& st) {
+        unsigned explicit_args = 0;
+        const Expr* first_arg = nullptr;
+        for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+            const Expr* arg = ctor->getArg(i);
+            if (isa<CXXDefaultArgExpr>(arg)) continue;
+            if (!first_arg) first_arg = arg;
+            ++explicit_args;
+        }
+        if (explicit_args == 0) return EngageState::Empty;
+        if (first_arg && is_nullopt_or_unexpected_type(first_arg->getType())) {
+            return EngageState::Empty;
+        }
+        if (explicit_args == 1 && first_arg && is_optional_like_type(first_arg->getType())) {
+            return eval_engagement(first_arg, st);
+        }
+        return EngageState::Engaged;
+    }
+
+    EngageState eval_engagement(const Expr* e, const OptCfgState& st) {
+        e = strip_transparent(e);
+        if (!e) return EngageState::MaybeEmpty;
+
+        if (const auto* cast = dyn_cast<CastExpr>(e)) {
+            return eval_engagement(cast->getSubExpr(), st);
+        }
+
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_Deref && is_optional_like_type(uo->getType())) {
+                if (auto pk = extract_opt_place(uo, true)) {
+                    return st.lookup(*pk);
+                }
+            }
+            return EngageState::MaybeEmpty;
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Assign || bo->getOpcode() == BO_Comma) {
+                return eval_engagement(bo->getRHS(), st);
+            }
+            return EngageState::MaybeEmpty;
+        }
+
+        if (const auto* cond_op = dyn_cast<ConditionalOperator>(e)) {
+            OptCfgState st_true = st;
+            OptCfgState st_false = st;
+            const bool can_true = refine_opt_condition(cond_op->getCond(), true, st_true);
+            const bool can_false = refine_opt_condition(cond_op->getCond(), false, st_false);
+            if (can_true && !can_false) {
+                return eval_engagement(cond_op->getTrueExpr(), st_true);
+            }
+            if (!can_true && can_false) {
+                return eval_engagement(cond_op->getFalseExpr(), st_false);
+            }
+            if (can_true && can_false) {
+                return join_engage(eval_engagement(cond_op->getTrueExpr(), st_true),
+                                   eval_engagement(cond_op->getFalseExpr(), st_false));
+            }
+            return EngageState::Unknown;
+        }
+
+        if (const auto* bco = dyn_cast<BinaryConditionalOperator>(e)) {
+            OptCfgState st_true = st;
+            OptCfgState st_false = st;
+            const bool can_true = refine_opt_condition(bco->getCommon(), true, st_true);
+            const bool can_false = refine_opt_condition(bco->getCommon(), false, st_false);
+            if (can_true && !can_false) {
+                return eval_engagement(bco->getCommon(), st_true);
+            }
+            if (!can_true && can_false) {
+                return eval_engagement(bco->getFalseExpr(), st_false);
+            }
+            if (can_true && can_false) {
+                return join_engage(eval_engagement(bco->getCommon(), st_true),
+                                   eval_engagement(bco->getFalseExpr(), st_false));
+            }
+            return EngageState::Unknown;
+        }
+
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+            if (is_optional_like_type(ctor->getType())) {
+                return eval_optional_construct(ctor, st);
+            }
+            return EngageState::MaybeEmpty;
+        }
+
+        if (const auto* ile = dyn_cast<InitListExpr>(e)) {
+            if (is_optional_like_type(ile->getType())) {
+                if (ile->getNumInits() == 0) return EngageState::Empty;
+                if (ile->getNumInits() == 1) {
+                    const Expr* init0 = ile->getInit(0);
+                    if (is_nullopt_or_unexpected_type(init0->getType())) return EngageState::Empty;
+                    if (is_optional_like_type(init0->getType())) {
+                        return eval_engagement(init0, st);
+                    }
+                    return EngageState::Engaged;
+                }
+                return EngageState::Engaged;
+            }
+            return EngageState::MaybeEmpty;
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (const FunctionDecl* callee = call->getDirectCallee()) {
+                if (callee->isInStdNamespace() && callee->getIdentifier()) {
+                    const llvm::StringRef name = callee->getName();
+                    if ((name == "move" || name == "forward") && call->getNumArgs() == 1) {
+                        return eval_engagement(call->getArg(0), st);
+                    }
+                    if (name == "make_optional") {
+                        return EngageState::Engaged;
+                    }
+                }
+            }
+            return EngageState::MaybeEmpty;
+        }
+
+        if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+            if (is_optional_like_type(dre->getType())) {
+                if (auto pk = extract_opt_place(dre, true)) {
+                    return st.lookup(*pk);
+                }
+            }
+            return EngageState::MaybeEmpty;
+        }
+
+        if (const auto* me = dyn_cast<MemberExpr>(e)) {
+            if (is_optional_like_type(me->getType())) {
+                if (auto pk = extract_opt_place(me, true)) {
+                    return st.lookup(*pk);
+                }
+            }
+            return EngageState::MaybeEmpty;
+        }
+
+        if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
+            return eval_engagement(fce->getSubExpr(), st);
+        }
+
+        return EngageState::MaybeEmpty;
+    }
+
+    void check_optional_unwrap(EngageState es, SourceLocation loc, SourceRange range) {
+        if (es == EngageState::Engaged) return;
+        report(loc, range, kOptionalUnwrap, kWarnOptionalUnwrap);
+    }
+
+    void apply_opt_call_side_effects(const CallExpr* call, OptCfgState& st) {
+        const FunctionDecl* callee = call->getDirectCallee();
+
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+            const CXXRecordDecl* rd = mcall->getRecordDecl();
+            const CXXMethodDecl* md = mcall->getMethodDecl();
+            if (rd && md && is_optional_like_record(rd)) {
+                if (auto pk = extract_optional_member_receiver(mcall)) {
+                    if (md->getIdentifier()) {
+                        const llvm::StringRef name = md->getName();
+                        if (name == "reset") {
+                            st.set_place(*pk, EngageState::Empty);
+                            return;
+                        }
+                        if (name == "emplace") {
+                            st.set_place(*pk, EngageState::Engaged);
+                            return;
+                        }
+                        if (name == "swap") {
+                            st.set_place(*pk, EngageState::MaybeEmpty);
+                            if (call->getNumArgs() == 1) {
+                                if (auto other = extract_opt_place(call->getArg(0), true)) {
+                                    st.set_place(*other, EngageState::MaybeEmpty);
+                                }
+                            }
+                            return;
+                        }
+                        if (name == "has_value" || name == "value" || name == "value_or" ||
+                            name == "error") {
+                            return;
+                        }
+                    }
+                    if (md->isConst()) return;
+                }
+            }
+            if (md && !md->isConst()) {
+                const Expr* obj = strip_place_casts(mcall->getImplicitObjectArgument());
+                if (obj) {
+                    if (isa<CXXThisExpr>(obj)) {
+                        st.invalidate_fields_of(nullptr);
+                    } else if (const auto* dre = dyn_cast<DeclRefExpr>(obj)) {
+                        if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
+                            st.invalidate_fields_of(vd);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(call)) {
+            if (ocall->getOperator() == OO_Equal && ocall->getNumArgs() == 2) {
+                const Expr* lhs = ocall->getArg(0);
+                const Expr* rhs = ocall->getArg(1);
+                if (is_optional_like_type(lhs->getType())) {
+                    if (auto pk = extract_opt_place(lhs, true)) {
+                        EngageState rhs_state = EngageState::MaybeEmpty;
+                        if (is_nullopt_or_unexpected_type(rhs->getType())) {
+                            rhs_state = EngageState::Empty;
+                        } else if (is_optional_like_type(rhs->getType())) {
+                            rhs_state = eval_engagement(rhs, st);
+                        } else {
+                            rhs_state = EngageState::Engaged;
+                        }
+                        st.set_place(*pk, rhs_state);
+                        return;
+                    }
+                }
+            }
+        }
+
+        unsigned arg_offset = 0;
+        if (isa<CXXOperatorCallExpr>(call) && callee && isa<CXXMethodDecl>(callee)) {
+            arg_offset = 1;
+        }
+        for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
+            const Expr* arg = strip_transparent(call->getArg(i));
+            if (!arg) continue;
+            const ParmVarDecl* param =
+                (callee && (i - arg_offset) < callee->getNumParams())
+                    ? callee->getParamDecl(i - arg_offset)
+                    : nullptr;
+
+            if (param && param->getType()->isLValueReferenceType() &&
+                !param->getType().getNonReferenceType().isConstQualified()) {
+                const QualType ref_ty = param->getType().getNonReferenceType();
+                if (is_optional_like_type(ref_ty)) {
+                    if (auto pk = extract_opt_place(arg, true)) {
+                        st.set_place(*pk, EngageState::MaybeEmpty);
+                    }
+                } else if (const auto* dre = dyn_cast<DeclRefExpr>(strip_place_casts(arg))) {
+                    if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
+                        st.invalidate_fields_of(vd);
+                    }
+                }
+            }
+
+            const Expr* arg_unwrapped = strip_place_casts(arg);
+            if (const auto* uo = dyn_cast_or_null<UnaryOperator>(arg_unwrapped)) {
+                if (uo->getOpcode() == UO_AddrOf) {
+                    const bool param_const =
+                        param && param->getType()->isPointerType() &&
+                        param->getType()->getPointeeType().isConstQualified();
+                    if (!param_const) {
+                        const Expr* target = uo->getSubExpr();
+                        if (is_optional_like_type(target->getType())) {
+                            if (auto pk = extract_opt_place(target, true)) {
+                                st.set_place(*pk, EngageState::MaybeEmpty);
+                            }
+                        } else if (const auto* dre =
+                                       dyn_cast_or_null<DeclRefExpr>(strip_place_casts(target))) {
+                            if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
+                                st.invalidate_fields_of(vd);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (callee) {
+            if (callee->isInStdNamespace() && callee->getIdentifier()) {
+                const llvm::StringRef name = callee->getName();
+                if (name == "move" || name == "forward" || name == "addressof") return;
+            }
+            if (const auto* md = dyn_cast<CXXMethodDecl>(callee)) {
+                if (md->isConst()) return;
+            }
+        }
+        st.invalidate_globals();
+    }
+
+    void check_and_transfer_opt(const Stmt* s,
+                                OptCfgState& st,
+                                bool emit_diags,
+                                const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                                const llvm::DenseSet<const Stmt*>& unevaluated_stmts,
+                                bool is_root) {
+        if (!s || st.terminated) return;
+        if (unevaluated_stmts.count(s)) return;
+        if (!is_root && cfg_stmts.count(s)) return;
+
+        if (const auto* lam = dyn_cast<LambdaExpr>(s)) {
+            for (const Expr* ci : lam->capture_inits()) {
+                check_and_transfer_opt(ci, st, emit_diags, cfg_stmts, unevaluated_stmts, false);
+            }
+            return;
+        }
+
+        if (const auto* thr = dyn_cast<CXXThrowExpr>(s)) {
+            if (const Expr* sub = thr->getSubExpr()) {
+                check_and_transfer_opt(sub, st, emit_diags, cfg_stmts, unevaluated_stmts, false);
+            }
+            st.terminated = true;
+            return;
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(s)) {
+            if (bo->getOpcode() == BO_LAnd || bo->getOpcode() == BO_LOr ||
+                bo->getOpcode() == BO_Comma) {
+                check_and_transfer_opt(bo->getLHS(), st, emit_diags, cfg_stmts, unevaluated_stmts,
+                                       false);
+                check_and_transfer_opt(bo->getRHS(), st, emit_diags, cfg_stmts, unevaluated_stmts,
+                                       false);
+                return;
+            }
+            if (bo->getOpcode() == BO_Assign) {
+                check_and_transfer_opt(bo->getLHS(), st, emit_diags, cfg_stmts, unevaluated_stmts,
+                                       false);
+                check_and_transfer_opt(bo->getRHS(), st, emit_diags, cfg_stmts, unevaluated_stmts,
+                                       false);
+                if (st.terminated) return;
+                const Expr* lhs = bo->getLHS();
+                const Expr* rhs = bo->getRHS();
+                if (is_optional_like_type(lhs->getType())) {
+                    const EngageState rhs_es = eval_engagement(rhs, st);
+                    if (auto pk = extract_opt_place(lhs, true)) {
+                        st.set_place(*pk, rhs_es);
+                    }
+                } else if (lhs->getType()->isPointerType()) {
+                    if (auto pk = extract_opt_place(lhs, false)) {
+                        if (pk->field1 == nullptr) {
+                            st.invalidate_fields_of(pk->base);
+                        }
+                    }
+                } else if (lhs->getType()->isBooleanType()) {
+                    if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(strip_place_casts(lhs))) {
+                        if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
+                            if (auto pred = extract_opt_bool_predicate(rhs)) {
+                                st.bool_facts[vd] = *pred;
+                            } else {
+                                st.bool_facts.erase(vd);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
+        if (const auto* cond_op = dyn_cast<ConditionalOperator>(s)) {
+            check_and_transfer_opt(cond_op->getCond(), st, emit_diags, cfg_stmts,
+                                   unevaluated_stmts, false);
+            check_and_transfer_opt(cond_op->getTrueExpr(), st, emit_diags, cfg_stmts,
+                                   unevaluated_stmts, false);
+            check_and_transfer_opt(cond_op->getFalseExpr(), st, emit_diags, cfg_stmts,
+                                   unevaluated_stmts, false);
+            return;
+        }
+
+        if (const auto* bco = dyn_cast<BinaryConditionalOperator>(s)) {
+            check_and_transfer_opt(bco->getCommon(), st, emit_diags, cfg_stmts, unevaluated_stmts,
+                                   false);
+            check_and_transfer_opt(bco->getFalseExpr(), st, emit_diags, cfg_stmts,
+                                   unevaluated_stmts, false);
+            return;
+        }
+
+        if (const auto* ds = dyn_cast<DeclStmt>(s)) {
+            for (const Decl* d : ds->decls()) {
+                const auto* vd = dyn_cast<VarDecl>(d);
+                if (!vd) continue;
+                const Expr* init = vd->getInit();
+                if (init) {
+                    check_and_transfer_opt(init, st, emit_diags, cfg_stmts, unevaluated_stmts,
+                                           false);
+                    if (st.terminated) return;
+                }
+                const ValueDecl* cvd = canonical_value_decl(vd);
+                const QualType vty = vd->getType().getNonReferenceType();
+                if (is_optional_like_type(vty)) {
+                    const EngageState init_es =
+                        init ? eval_engagement(init, st) : EngageState::Empty;
+                    st.set_place(OptPlaceKey{cvd, nullptr, nullptr}, init_es);
+                } else if (vty->isBooleanType() && init) {
+                    if (auto pred = extract_opt_bool_predicate(init)) {
+                        st.bool_facts[cvd] = *pred;
+                    } else {
+                        st.bool_facts.erase(cvd);
+                    }
+                }
+            }
+            return;
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(s)) {
+            check_and_transfer_opt(call->getCallee(), st, emit_diags, cfg_stmts, unevaluated_stmts,
+                                   false);
+            for (const Expr* arg : call->arguments()) {
+                check_and_transfer_opt(arg, st, emit_diags, cfg_stmts, unevaluated_stmts, false);
+            }
+            if (st.terminated) return;
+
+            if (emit_diags) {
+                if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(call)) {
+                    const OverloadedOperatorKind ook = ocall->getOperator();
+                    if ((ook == OO_Star || ook == OO_Arrow) && ocall->getNumArgs() == 1) {
+                        const Expr* recv = ocall->getArg(0);
+                        if (is_optional_like_type(recv->getType())) {
+                            const EngageState es = eval_engagement(recv, st);
+                            check_optional_unwrap(es, ocall->getOperatorLoc(),
+                                                  ocall->getSourceRange());
+                        }
+                    }
+                }
+
+                if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                    const CXXRecordDecl* rd = mcall->getRecordDecl();
+                    const CXXMethodDecl* md = mcall->getMethodDecl();
+                    if (rd && md && is_optional_like_record(rd) && md->getIdentifier() &&
+                        md->getName() == "value" && mcall->getNumArgs() == 0) {
+                        const EngageState es = eval_optional_member_receiver(mcall, st);
+                        check_optional_unwrap(es, mcall->getExprLoc(), mcall->getSourceRange());
+                    }
+                }
+            }
+
+            if (is_noreturn_call(call)) {
+                st.terminated = true;
+                return;
+            }
+
+            apply_opt_call_side_effects(call, st);
+            return;
+        }
+
+        for (const Stmt* child : s->children()) {
+            if (child) {
+                check_and_transfer_opt(child, st, emit_diags, cfg_stmts, unevaluated_stmts, false);
+            }
+        }
+    }
+
+    void process_opt_block_elements(const CFGBlock* b,
+                                    OptCfgState& cur,
+                                    bool emit_diags,
+                                    const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                                    const llvm::DenseSet<const Stmt*>& unevaluated_stmts) {
+        for (const CFGElement& elem : *b) {
+            if (cur.terminated) break;
+            if (const auto cfg_init = elem.getAs<CFGInitializer>()) {
+                if (const CXXCtorInitializer* init = cfg_init->getInitializer()) {
+                    if (const Expr* init_expr = init->getInit()) {
+                        if (!unevaluated_stmts.count(init_expr)) {
+                            check_and_transfer_opt(init_expr, cur, emit_diags, cfg_stmts,
+                                                   unevaluated_stmts, true);
+                            if (!cur.terminated && init->isMemberInitializer()) {
+                                if (const FieldDecl* fd = init->getMember()) {
+                                    const QualType fty = fd->getType().getNonReferenceType();
+                                    if (is_optional_like_type(fty)) {
+                                        cur.set_place(
+                                            OptPlaceKey{nullptr, canonical_field_decl(fd), nullptr},
+                                            eval_engagement(init_expr, cur));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (const auto cfg_stmt = elem.getAs<CFGStmt>()) {
+                const Stmt* cfg_s = cfg_stmt->getStmt();
+                if (!unevaluated_stmts.count(cfg_s)) {
+                    check_and_transfer_opt(cfg_s, cur, emit_diags, cfg_stmts, unevaluated_stmts,
+                                           true);
+                }
+            }
+        }
+        if (!cur.terminated) {
+            if (const Stmt* term = b->getTerminatorCondition()) {
+                if (!cfg_stmts.count(term) && !unevaluated_stmts.count(term)) {
+                    check_and_transfer_opt(term, cur, emit_diags, cfg_stmts, unevaluated_stmts,
+                                           true);
+                }
+            }
+        }
+    }
+
+    void analyze_optional_cfg(const FunctionDecl* fn,
+                              Stmt* body,
+                              const llvm::DenseSet<const Stmt*>& unevaluated_stmts) {
+        CFG::BuildOptions opts;
+        opts.AddImplicitDtors = false;
+        opts.AddTemporaryDtors = false;
+        opts.AddInitializers = true;
+        const std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, body, &context, opts);
+        if (!cfg) return;
+
+        const unsigned num_blocks = cfg->getNumBlockIDs();
+        if (num_blocks == 0 || num_blocks > 4096) return;
+
+        llvm::BitVector reachable(num_blocks, false);
+        llvm::SmallVector<const CFGBlock*, 64> stack;
+        stack.push_back(&cfg->getEntry());
+        reachable.set(cfg->getEntry().getBlockID());
+        while (!stack.empty()) {
+            const CFGBlock* b = stack.pop_back_val();
+            for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                const CFGBlock* s = succ.getReachableBlock();
+                if (s && !reachable.test(s->getBlockID())) {
+                    reachable.set(s->getBlockID());
+                    stack.push_back(s);
+                }
+            }
+        }
+
+        llvm::DenseSet<const Stmt*> cfg_stmts;
+        for (const CFGBlock* b : *cfg) {
+            if (!b || !reachable.test(b->getBlockID())) continue;
+            for (const CFGElement& elem : *b) {
+                if (const auto cfg_stmt = elem.getAs<CFGStmt>()) {
+                    cfg_stmts.insert(cfg_stmt->getStmt());
+                }
+            }
+        }
+
+        std::vector<OptCfgState> in_states(num_blocks);
+        const unsigned entry_bid = cfg->getEntry().getBlockID();
+        in_states[entry_bid].initialized = true;
+
+        for (unsigned i = 0; i < fn->getNumParams(); ++i) {
+            const ParmVarDecl* param = fn->getParamDecl(i);
+            if (!param) continue;
+            const QualType pty = param->getType().getNonReferenceType();
+            if (is_optional_like_type(pty)) {
+                in_states[entry_bid].places[OptPlaceKey{canonical_value_decl(param), nullptr,
+                                                        nullptr}] = EngageState::MaybeEmpty;
+            }
+        }
+
+        llvm::BitVector in_worklist(num_blocks, false);
+        std::deque<const CFGBlock*> worklist;
+        worklist.push_back(&cfg->getEntry());
+        in_worklist.set(entry_bid);
+
+        const unsigned max_steps = num_blocks * 16 + 64;
+        unsigned steps = 0;
+        while (!worklist.empty() && steps < max_steps) {
+            ++steps;
+            const CFGBlock* b = worklist.front();
+            worklist.pop_front();
+            const unsigned bid = b->getBlockID();
+            in_worklist.reset(bid);
+            if (!in_states[bid].initialized) continue;
+
+            OptCfgState cur = in_states[bid];
+            cur.terminated = false;
+            process_opt_block_elements(b, cur, false, cfg_stmts, unevaluated_stmts);
+            if (cur.terminated) continue;
+
+            const Stmt* term_stmt = b->getTerminatorStmt();
+            const Expr* term_cond = dyn_cast_or_null<Expr>(b->getTerminatorCondition());
+            const bool cond_branch =
+                is_conditional_terminator(term_stmt) && term_cond && b->succ_size() == 2;
+
+            unsigned succ_idx = 0;
+            for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                const unsigned idx = succ_idx++;
+                const CFGBlock* s = succ.getReachableBlock();
+                if (!s || !reachable.test(s->getBlockID())) continue;
+
+                OptCfgState edge_state = cur;
+                if (cond_branch) {
+                    const bool branch_truth = (idx == 0);
+                    if (!refine_opt_condition(term_cond, branch_truth, edge_state)) {
+                        continue;
+                    }
+                }
+
+                const unsigned sid = s->getBlockID();
+                if (in_states[sid].join_from(edge_state)) {
+                    if (!in_worklist.test(sid)) {
+                        in_worklist.set(sid);
+                        worklist.push_back(s);
+                    }
+                }
+            }
+        }
+
+        for (const CFGBlock* b : *cfg) {
+            if (!b || !reachable.test(b->getBlockID())) continue;
+            if (!in_states[b->getBlockID()].initialized) continue;
+            OptCfgState cur = in_states[b->getBlockID()];
+            cur.terminated = false;
+            process_opt_block_elements(b, cur, true, cfg_stmts, unevaluated_stmts);
+        }
+    }
+
+    void analyze_function_cfg(const FunctionDecl* fn) {
+        if (!fn || !fn->doesThisDeclarationHaveABody() || fn->isDependentContext() ||
+            fn->isDefaulted()) {
+            return;
+        }
+        if (!analyzed_functions.insert(fn).second) return;
+        if (!safecpp_plugin::is_in_scope(context, checkout, fn->getLocation())) return;
+
+        Stmt* body = fn->getBody();
+        if (!body) return;
+
+        llvm::DenseSet<const Stmt*> unevaluated_stmts;
+        UnevaluatedStmtCollector(unevaluated_stmts).TraverseStmt(body);
+
+        // Check 8: Optional/expected CFG engagement analysis.
+        analyze_optional_cfg(fn, body, unevaluated_stmts);
+
+        // Check 9a: SAFECPP_OUT_PARAM definite-write CFG analysis.
+        OutParamAnalyzer out_analyzer(
+            context,
+            fn,
+            [this](SourceLocation loc, SourceRange range, DiagKind kind, llvm::StringRef msg) {
+                report(loc, range, kind, msg);
+            });
+        out_analyzer.run(unevaluated_stmts);
+    }
+
+public:
+    static constexpr llvm::StringLiteral gate_name = "extra";
+    safecpp_plugin::GateWarnings warnings;
+
+    ExtraSafetyGateVisitor(ASTContext& context, std::string checkout)
+        : context(context), checkout(std::move(checkout)) {}
+
+    bool shouldVisitTemplateInstantiations() const { return true; }
+
+    // Check 1: Ban const_cast.
+    bool VisitCXXConstCastExpr(const CXXConstCastExpr* expr) {
+        if (!expr) return true;
+        report(expr->getOperatorLoc(), expr->getSourceRange(), kConstCast, kWarnConstCast);
+        return true;
+    }
+
+    // Check 2a: Object slicing via copy/move constructor.
+    bool VisitCXXConstructExpr(const CXXConstructExpr* expr) {
+        if (!expr || expr->isTypeDependent() || expr->isValueDependent()) return true;
+        if (expr->getConstructionKind() != CXXConstructionKind::Complete) return true;
+
+        const CXXConstructorDecl* ctor = expr->getConstructor();
+        if (!ctor || !ctor->isCopyOrMoveConstructor()) return true;
+        if (expr->getNumArgs() < 1) return true;
+
+        if (has_derived_to_base_conversion(expr->getArg(0))) {
+            report(expr->getExprLoc(), expr->getSourceRange(), kObjectSlicing, kWarnObjectSlicing);
+        }
+        return true;
+    }
+
+    // Check 2b: Object slicing via copy/move assignment operator (`b = d`).
+    bool VisitCXXOperatorCallExpr(const CXXOperatorCallExpr* expr) {
+        if (!expr || expr->isTypeDependent() || expr->isValueDependent()) return true;
+        if (expr->getOperator() != OO_Equal || expr->getNumArgs() < 2) return true;
+
+        const auto* method = dyn_cast_or_null<CXXMethodDecl>(expr->getDirectCallee());
+        if (!method ||
+            (!method->isCopyAssignmentOperator() && !method->isMoveAssignmentOperator())) {
+            return true;
+        }
+        if (is_this_or_base_of_this(expr->getArg(0))) return true;
+
+        if (has_derived_to_base_conversion(expr->getArg(1))) {
+            report(expr->getOperatorLoc(),
+                   expr->getSourceRange(),
+                   kObjectSlicing,
+                   kWarnObjectSlicing);
+        }
+        return true;
+    }
+
+    // Check 2c: Object slicing via explicit assignment call (`b.operator=(d)`).
+    bool VisitCXXMemberCallExpr(const CXXMemberCallExpr* expr) {
+        if (!expr || expr->isTypeDependent() || expr->isValueDependent()) return true;
+        if (expr->getNumArgs() < 1) return true;
+
+        const CXXMethodDecl* method = expr->getMethodDecl();
+        if (!method ||
+            (!method->isCopyAssignmentOperator() && !method->isMoveAssignmentOperator())) {
+            return true;
+        }
+        if (is_this_or_base_of_this(expr->getImplicitObjectArgument())) return true;
+
+        if (has_derived_to_base_conversion(expr->getArg(0))) {
+            report(expr->getExprLoc(), expr->getSourceRange(), kObjectSlicing, kWarnObjectSlicing);
+        }
+        return true;
+    }
+
+    // Check 3: Deleting polymorphic object through class without virtual destructor.
+    bool VisitCXXDeleteExpr(const CXXDeleteExpr* expr) {
+        if (!expr || expr->isTypeDependent() || expr->isValueDependent()) return true;
+        const QualType destroyed_ty = expr->getDestroyedType();
+        if (destroyed_ty.isNull() || destroyed_ty->isDependentType()) return true;
+
+        const CXXRecordDecl* rd = destroyed_ty->getAsCXXRecordDecl();
+        if (!rd || !rd->hasDefinition() || !rd->isCompleteDefinition() || rd->isInvalidDecl()) {
+            return true;
+        }
+        if (!rd->isPolymorphic()) return true;
+        if (rd->hasAttr<FinalAttr>()) return true;
+
+        const CXXDestructorDecl* dtor = rd->getDestructor();
+        if (!dtor || !dtor->isVirtual()) {
+            report(expr->getExprLoc(),
+                   expr->getSourceRange(),
+                   kPolymorphicNonVirtualDtor,
+                   kWarnPolymorphicNonVirtualDtor);
+        }
+        return true;
+    }
+
+    // Checks 4, 5, 7, 9b: Call-based checks.
+    bool VisitCallExpr(const CallExpr* call) {
+        if (!call || call->isTypeDependent() || call->isValueDependent()) return true;
+        const FunctionDecl* fn = call->getDirectCallee();
+        if (!fn) return true;
+
+        // Check 4a: FormatAttr scanf functions/methods.
+        for (const auto* attr : fn->specific_attrs<FormatAttr>()) {
+            const llvm::StringRef arch = attr->getType() ? attr->getType()->getName() : "";
+            if (arch != "scanf" && arch != "__scanf__") continue;
+            const unsigned raw_idx = attr->getFormatIdx();
+            unsigned arg_idx = 0;
+            if (const auto* md = dyn_cast<CXXMethodDecl>(fn);
+                md && md->isInstance() && isa<CXXMemberCallExpr>(call)) {
+                if (raw_idx < 2) continue;
+                arg_idx = raw_idx - 2;
+            } else {
+                if (raw_idx < 1) continue;
+                arg_idx = raw_idx - 1;
+            }
+            check_scanf_format_arg(call, arg_idx);
+        }
+
+        if (!fn->getIdentifier() || !is_global_or_std_free_function(fn)) return true;
+
+        const llvm::StringRef name = fn->getName();
+
+        // Check 4b: Global/std scanf-family functions.
+        if (const auto fmt_idx = scanf_format_arg_index(name)) {
+            check_scanf_format_arg(call, *fmt_idx);
+        }
+
+        // Check 5: Weak PRNG.
+        if (is_weak_prng(name)) {
+            report(call->getExprLoc(), call->getSourceRange(), kWeakPrng, kWarnWeakPrng);
+        }
+
+        // Check 7a: memcpy with identical src and dst.
+        if ((name == "memcpy" || name == "__builtin_memcpy") && call->getNumArgs() >= 3) {
+            const AccessPath dst_path = extract_access_path(call->getArg(0));
+            const AccessPath src_path = extract_access_path(call->getArg(1));
+            if (dst_path == src_path) {
+                report(call->getExprLoc(),
+                       call->getSourceRange(),
+                       kMemcpyIdentical,
+                       kWarnMemcpyIdentical);
+            }
+        }
+
+        // Check 7b: Transposed memset(dst, nonzero, 0).
+        if ((name == "memset" || name == "__builtin_memset") && call->getNumArgs() >= 3) {
+            const Expr* val_arg = call->getArg(1);
+            const Expr* len_arg = call->getArg(2);
+            if (val_arg && len_arg && !val_arg->isValueDependent() &&
+                !len_arg->isValueDependent() && !val_arg->isTypeDependent() &&
+                !len_arg->isTypeDependent() && !is_from_template_parm(len_arg)) {
+                if (const auto len_val = len_arg->getIntegerConstantExpr(context)) {
+                    if (len_val->isZero()) {
+                        const auto val_int = val_arg->getIntegerConstantExpr(context);
+                        if (!val_int || !val_int->isZero()) {
+                            report(call->getExprLoc(),
+                                   call->getSourceRange(),
+                                   kMemsetZeroLength,
+                                   kWarnMemsetZeroLength);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Check 9b: Raw byte operation on struct with padding bytes.
+        llvm::SmallVector<unsigned, 2> pad_arg_indices;
+        if (name == "memcpy" || name == "__builtin_memcpy" || name == "memmove" ||
+            name == "__builtin_memmove" || name == "write" || name == "send" ||
+            name == "sendto") {
+            if (call->getNumArgs() >= 2) pad_arg_indices.push_back(1);
+        } else if (name == "memcmp" || name == "__builtin_memcmp") {
+            if (call->getNumArgs() >= 2) {
+                pad_arg_indices.push_back(0);
+                pad_arg_indices.push_back(1);
+            }
+        } else if (name == "fwrite") {
+            if (call->getNumArgs() >= 1) pad_arg_indices.push_back(0);
+        }
+        for (unsigned idx : pad_arg_indices) {
+            const RecordDecl* rd = unwrap_raw_byte_ptr_to_record(context, call->getArg(idx));
+            if (rd && record_has_padding_bytes(context, rd)) {
+                report(call->getExprLoc(), call->getSourceRange(), kPaddingLeak, kWarnPaddingLeak);
+                break;
+            }
+        }
+
+        return true;
+    }
+
+    static bool is_safecpp_internal_trap(const FunctionDecl* decl) {
+        if (!decl || !decl->getIdentifier() || decl->getName() != "log_and_trap") return false;
+        const auto* ns_detail = dyn_cast_or_null<NamespaceDecl>(decl->getDeclContext());
+        if (!ns_detail || !ns_detail->getIdentifier() || ns_detail->getName() != "detail") {
+            return false;
+        }
+        const auto* ns_safecpp = dyn_cast_or_null<NamespaceDecl>(ns_detail->getParent());
+        return ns_safecpp && ns_safecpp->getIdentifier() && ns_safecpp->getName() == "safecpp";
+    }
+
+    // Check 6 (functions/methods) + Checks 8 & 9a (CFG per function).
+    bool VisitFunctionDecl(const FunctionDecl* decl) {
+        if (!decl) return true;
+        if (!decl->isImplicit() && decl->isVariadic() && decl->doesThisDeclarationHaveABody() &&
+            !is_safecpp_internal_trap(decl)) {
+            bool is_lambda_op = false;
+            if (const auto* md = dyn_cast<CXXMethodDecl>(decl)) {
+                if (md->getParent() && md->getParent()->isLambda()) {
+                    is_lambda_op = true;
+                }
+            }
+            if (!is_lambda_op) {
+                report(decl->getLocation(),
+                       decl->getNameInfo().getSourceRange(),
+                       kVariadicDef,
+                       kWarnVariadicDef);
+            }
+        }
+        analyze_function_cfg(decl);
+        return true;
+    }
+
+    // Check 6 (variadic lambdas) + generic lambda traversal + non-generic lambda CFG.
+    bool VisitLambdaExpr(const LambdaExpr* lambda) {
+        if (!lambda) return true;
+        if (const CXXMethodDecl* op = lambda->getCallOperator()) {
+            if (op->isVariadic()) {
+                report(lambda->getBeginLoc(),
+                       lambda->getIntroducerRange(),
+                       kVariadicDef,
+                       kWarnVariadicDef);
+            }
+            if (!op->isDependentContext()) {
+                analyze_function_cfg(op);
+            }
+        }
+        const FunctionTemplateDecl* tmpl = lambda->getDependentCallOperator();
+        if (!tmpl) {
+            if (const CXXMethodDecl* op = lambda->getCallOperator()) {
+                tmpl = op->getDescribedFunctionTemplate();
+            }
+        }
+        if (tmpl) {
+            for (FunctionDecl* spec : tmpl->specializations()) {
+                if (!spec || !spec->doesThisDeclarationHaveABody()) continue;
+                if (!visited_lambda_specs.insert(spec->getCanonicalDecl()).second) continue;
+                TraverseDecl(spec);
+            }
+        }
+        return true;
+    }
+};
+
+using ExtraSafetyGateAction = safecpp_plugin::GateAction<ExtraSafetyGateVisitor>;
+
+static FrontendPluginRegistry::Add<ExtraSafetyGateAction> safecpp_extra_safety_gate_registration(
+    "safecpp-extra-safety-gate",
+    "Detect const_cast, object slicing, non-virtual polymorphic delete, unbounded scanf, "
+    "weak PRNG, C-style variadic functions, memcpy/memset bugs, unchecked optional/expected "
+    "unwraps, SAFECPP_OUT_PARAM misses, and struct padding leaks");
+
+}  // namespace

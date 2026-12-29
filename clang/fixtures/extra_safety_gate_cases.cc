@@ -1,0 +1,1027 @@
+#pragma clang diagnostic ignored "-Wmemset-transposed-args"
+#pragma clang diagnostic ignored "-Wformat-security"
+
+#include "safecpp/linear_type.h"
+#include "safecpp/trap.h"
+
+#include <cstdarg>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <optional>
+#include <utility>
+
+extern "C" {
+using ssize_t = long;
+using socklen_t = unsigned int;
+struct sockaddr;
+
+int scanf(const char*, ...);
+int fscanf(std::FILE*, const char*, ...);
+int sscanf(const char*, const char*, ...);
+int vscanf(const char*, va_list);
+int vfscanf(std::FILE*, const char*, va_list);
+int vsscanf(const char*, const char*, va_list);
+
+int rand();
+void srand(unsigned);
+long random();
+void srandom(unsigned);
+
+ssize_t write(int fd, const void* buf, size_t count);
+ssize_t send(int sockfd, const void* buf, size_t len, int flags);
+ssize_t sendto(int sockfd,
+               const void* buf,
+               size_t len,
+               int flags,
+               const struct sockaddr* dest_addr,
+               socklen_t addrlen);
+}
+
+namespace std {
+using ::rand;
+using ::srand;
+using ::scanf;
+using ::sscanf;
+}  // namespace std
+
+namespace custom_safe {
+inline int rand() { return 42; }
+inline void memcpy(void*, const void*, size_t) {}
+inline void memset(void*, int, size_t) {}
+}  // namespace custom_safe
+
+struct SafeHelper {
+    int rand() { return 7; }
+    void memcpy(void*, const void*, size_t) {}
+    void memset(void*, int, size_t) {}
+};
+
+void custom_fmt_scan(const char* fmt, ...) __attribute__((format(scanf, 1, 2)));
+struct CustomScanner {
+    void scan(const char* fmt, ...) __attribute__((format(scanf, 2, 3)));
+};
+
+[[noreturn]] void fatal_trap(const char* msg);
+void fill_int_ptr(int* out);
+
+// ============================================================================
+// 1. const_cast ban
+// ============================================================================
+
+template <typename T>
+T* templated_const_cast(const T* p) {
+    return const_cast<T*>(p);  // expected-warning {{const_cast removes cv-qualification and risks undefined behavior}}
+}
+
+void test_const_cast() {
+    int x = 1;
+    const int cx = 2;
+    volatile int vx = 3;
+
+    int* p1 = const_cast<int*>(&cx);  // expected-warning {{const_cast removes cv-qualification and risks undefined behavior}}
+    int& r1 = const_cast<int&>(cx);  // expected-warning {{const_cast removes cv-qualification and risks undefined behavior}}
+    int* p2 = const_cast<int*>(&vx);  // expected-warning {{const_cast removes cv-qualification and risks undefined behavior}}
+
+    // Multiple instantiations of the same template deduplicate to one warning.
+    (void)templated_const_cast(&cx);
+    (void)templated_const_cast(&x);
+
+    // Safe: adding const via implicit conversion or static_cast.
+    const int* safe_cp1 = &x;
+    const int* safe_cp2 = static_cast<const int*>(&x);
+    (void)p1;
+    (void)r1;
+    (void)p2;
+    (void)safe_cp1;
+    (void)safe_cp2;
+}
+
+// ============================================================================
+// 2. Object slicing on value copy/assign/param/return
+// ============================================================================
+
+struct SliceBase {
+    int a = 0;
+    SliceBase() = default;
+    SliceBase(const SliceBase&) = default;
+    SliceBase(SliceBase&&) = default;
+    SliceBase& operator=(const SliceBase&) = default;
+    SliceBase& operator=(SliceBase&&) = default;
+    virtual ~SliceBase() = default;
+};
+
+struct SliceDerived : SliceBase {
+    int b = 1;
+    SliceDerived() = default;
+    // Delegating to base subobject copy/move operations must NOT warn.
+    SliceDerived(const SliceDerived& other) : SliceBase(other), b(other.b) {}
+    SliceDerived(SliceDerived&& other) noexcept
+        : SliceBase(static_cast<SliceDerived&&>(other)), b(other.b) {}
+    SliceDerived& operator=(const SliceDerived& other) {
+        SliceBase::operator=(other);
+        b = other.b;
+        return *this;
+    }
+    SliceDerived& operator=(SliceDerived&& other) noexcept {
+        static_cast<SliceBase&>(*this) = static_cast<SliceDerived&&>(other);
+        b = other.b;
+        return *this;
+    }
+};
+
+struct SliceGrandDerived : SliceDerived {
+    int c = 2;
+};
+
+struct SliceImplicitDerived : SliceBase {
+    int extra = 3;
+};
+
+void take_base_by_value(SliceBase b) { (void)b; }
+void take_base_by_ref(const SliceBase& b) { (void)b; }
+
+SliceBase return_sliced_local() {
+    SliceDerived d;
+    return d;  // expected-warning {{object slicing drops derived subobject when copying or assigning by value}}
+}
+
+SliceBase return_sliced_temp() {
+    return SliceDerived{};  // expected-warning {{object slicing drops derived subobject when copying or assigning by value}}
+}
+
+SliceBase return_base_ok() {
+    SliceBase b;
+    return b;
+}
+
+struct SliceMemberHolder {
+    SliceBase member;
+    explicit SliceMemberHolder(const SliceDerived& d)
+        : member(d) {}  // expected-warning {{object slicing drops derived subobject when copying or assigning by value}}
+    explicit SliceMemberHolder(const SliceBase& b) : member(b) {}
+};
+
+void test_object_slicing() {
+    SliceBase b1;
+    SliceDerived d1;
+    SliceDerived d2;
+    SliceGrandDerived gd;
+
+    // Bad: copy/move init slicing.
+    SliceBase s1 = d1;  // expected-warning {{object slicing drops derived subobject when copying or assigning by value}}
+    SliceBase s2(d1);  // expected-warning {{object slicing drops derived subobject when copying or assigning by value}}
+    SliceBase s3{d1};  // expected-warning {{object slicing drops derived subobject when copying or assigning by value}}
+    SliceBase s4 = static_cast<SliceDerived&&>(d1);  // expected-warning {{object slicing drops derived subobject when copying or assigning by value}}
+    SliceBase s5 = gd;  // expected-warning {{object slicing drops derived subobject when copying or assigning by value}}
+
+    // Bad: copy/move assignment slicing.
+    b1 = d1;  // expected-warning {{object slicing drops derived subobject when copying or assigning by value}}
+    b1 = SliceDerived{};  // expected-warning {{object slicing drops derived subobject when copying or assigning by value}}
+    b1.operator=(d2);  // expected-warning {{object slicing drops derived subobject when copying or assigning by value}}
+
+    // Bad: assigning derived through base reference slices.
+    SliceBase& bref = d1;
+    bref = d2;  // expected-warning {{object slicing drops derived subobject when copying or assigning by value}}
+
+    // Bad: passing derived by value to base parameter.
+    take_base_by_value(d1);  // expected-warning {{object slicing drops derived subobject when copying or assigning by value}}
+    take_base_by_value(SliceDerived{});  // expected-warning {{object slicing drops derived subobject when copying or assigning by value}}
+
+    // Safe: base-to-base, derived-to-derived, reference/pointer binding.
+    SliceBase ok_b1 = b1;
+    SliceBase ok_b2(b1);
+    ok_b2 = ok_b1;
+    SliceDerived ok_d1 = d1;
+    ok_d1 = d2;
+    SliceImplicitDerived imp1;
+    SliceImplicitDerived imp2 = imp1;
+    imp2 = imp1;
+    SliceImplicitDerived imp3 = static_cast<SliceImplicitDerived&&>(imp1);
+    imp3 = static_cast<SliceImplicitDerived&&>(imp2);
+    SliceBase& ok_ref = d1;
+    const SliceBase& ok_cref = d1;
+    SliceBase* ok_ptr = &d1;
+    take_base_by_value(b1);
+    take_base_by_ref(d1);
+    take_base_by_ref(gd);
+
+    (void)s1; (void)s2; (void)s3; (void)s4; (void)s5;
+    (void)ok_b1; (void)ok_b2; (void)ok_d1;
+    (void)ok_ref; (void)ok_cref; (void)ok_ptr;
+}
+
+// ============================================================================
+// 3. Deleting polymorphic object through class without virtual destructor
+// ============================================================================
+
+struct PolyBad {
+    virtual void run();
+    ~PolyBad();
+};
+
+struct PolyAbstractBad {
+    virtual void run() = 0;
+    ~PolyAbstractBad();
+};
+
+struct PolyDerivedBad : PolyBad {
+    int extra;
+};
+
+struct PolyFinal final : PolyBad {
+    int extra;
+};
+
+struct PolyGood {
+    virtual void run();
+    virtual ~PolyGood();
+};
+
+struct PolyDerivedGood : PolyGood {
+    ~PolyDerivedGood();
+};
+
+struct NonPoly {
+    int x;
+    ~NonPoly();
+};
+
+void test_polymorphic_delete(PolyBad* pb,
+                             PolyAbstractBad* pab,
+                             PolyDerivedBad* pdb,
+                             PolyFinal* pf,
+                             PolyGood* pg,
+                             PolyDerivedGood* pdg,
+                             NonPoly* np) {
+    delete pb;   // expected-warning {{deleting polymorphic object through class without virtual destructor}}
+    delete pab;  // expected-warning {{deleting polymorphic object through class without virtual destructor}}
+    delete pdb;  // expected-warning {{deleting polymorphic object through class without virtual destructor}}
+
+    const PolyBad* cpb = pb;
+    delete cpb;  // expected-warning {{deleting polymorphic object through class without virtual destructor}}
+
+    // Safe: final class, virtual destructor, inherited virtual destructor, non-polymorphic.
+    delete pf;
+    delete pg;
+    delete pdg;
+    delete np;
+}
+
+// ============================================================================
+// 4. Unbounded %s / %[ in scanf-family functions
+// ============================================================================
+
+void test_scanf_family(std::FILE* f,
+                       const char* input,
+                       const char* dyn_fmt,
+                       char* buf,
+                       wchar_t* wbuf,
+                       int* out_int,
+                       va_list ap,
+                       bool flag,
+                       CustomScanner& cs) {
+    // Positive: unbounded %s, %ls, %[, positional, ternary, constexpr, custom FormatAttr.
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    scanf("%s", buf);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    fscanf(f, "%ls", wbuf);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    sscanf(input, "%[a-z]", buf);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    sscanf(input, "%[^,\n]", buf);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    vscanf("%d %s", ap);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    vfscanf(f, "%[]a]", ap);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    vsscanf(input, "%1$s", ap);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::scanf("%*d %s", buf);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, "%10d %s", out_int, buf);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    custom_fmt_scan("%s", buf);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    cs.scan("%[0-9]", buf);
+
+    constexpr const char* kBadScan = "%s";
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    scanf(kBadScan, buf);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    scanf(flag ? "%31s" : "%s", buf);
+
+    // Negative: bounded width, %%, %*s, %*[...], non-string specifiers, dynamic format (handled by cstring / -Werror=format-security).
+    scanf("%31s", buf);
+    fscanf(f, "%31ls", wbuf);
+    sscanf(input, "%31[a-z]", buf);
+    sscanf(input, "%10[]a]", buf);
+    scanf("%%s %d", out_int);
+    scanf("%*s %d", out_int);
+    scanf("%*ls %d", out_int);
+    sscanf(input, "%*[^%]%d", out_int);
+    scanf("%1$15s", buf);
+    custom_fmt_scan("%31s", buf);
+    cs.scan("%31[0-9]", buf);
+    constexpr const char* kSafeScan = "%31s";
+    scanf(kSafeScan, buf);
+    scanf(flag ? "%15s" : "%31s", buf);
+    scanf(dyn_fmt, buf);
+}
+
+// ============================================================================
+// 5. Weak PRNG
+// ============================================================================
+
+void test_weak_prng() {
+    // expected-warning@+1 {{call to weak PRNG; use a cryptographically secure RNG}}
+    (void)rand();
+    // expected-warning@+1 {{call to weak PRNG; use a cryptographically secure RNG}}
+    (void)std::rand();
+    // expected-warning@+1 {{call to weak PRNG; use a cryptographically secure RNG}}
+    srand(1);
+    // expected-warning@+1 {{call to weak PRNG; use a cryptographically secure RNG}}
+    std::srand(1);
+    // expected-warning@+1 {{call to weak PRNG; use a cryptographically secure RNG}}
+    (void)random();
+    // expected-warning@+1 {{call to weak PRNG; use a cryptographically secure RNG}}
+    srandom(1);
+
+    // Negative: custom namespace and member functions.
+    (void)custom_safe::rand();
+    SafeHelper h;
+    (void)h.rand();
+}
+
+// ============================================================================
+// 6. User-defined C-style variadic function definitions
+// ============================================================================
+
+void decl_only_variadic(int, ...);
+void deleted_variadic(...) = delete;
+
+// expected-warning@+1 {{C-style variadic function bypasses type safety; use variadic templates}}
+void bad_variadic_fn(int count, ...) {
+    (void)count;
+}
+
+struct VariadicMethods {
+    void decl_only_method(int, ...);
+    // expected-warning@+1 {{C-style variadic function bypasses type safety; use variadic templates}}
+    void bad_variadic_method(int count, ...) {
+        (void)count;
+    }
+};
+
+template <typename... Args>
+int good_variadic_template(Args... args) {
+    return static_cast<int>(sizeof...(args));
+}
+
+void test_variadic_functions() {
+    (void)good_variadic_template(1, 2, 3);
+    // expected-warning@+1 {{C-style variadic function bypasses type safety; use variadic templates}}
+    auto bad_lambda = [](int x, ...) { return x; };
+    (void)bad_lambda(1, 2);
+}
+
+// ============================================================================
+// 7. memcpy identical src/dst & transposed memset(dst, nonzero, 0)
+// ============================================================================
+
+struct UnpaddedPair {
+    int a;
+    int b;
+};
+
+struct BufHolder {
+    int buf[8];
+    UnpaddedPair pair;
+
+    void bad_this_memcpy() {
+        // expected-warning@+1 {{memcpy with identical source and destination; use memmove}}
+        std::memcpy(this->buf, buf, sizeof(buf));
+    }
+};
+
+template <size_t N>
+void template_memset(char* dst, int ch) {
+    std::memset(dst, ch, N);
+}
+
+void test_memcpy_and_memset(int* dst_i, int* src_i, BufHolder* hp, size_t n) {
+    // 7a. memcpy with identical src & dst
+    // expected-warning@+1 {{memcpy with identical source and destination; use memmove}}
+    std::memcpy(dst_i, dst_i, sizeof(*dst_i));
+    UnpaddedPair local_pair{};
+    // expected-warning@+1 {{memcpy with identical source and destination; use memmove}}
+    std::memcpy(&local_pair, &local_pair, sizeof(local_pair));
+    BufHolder h{};
+    // expected-warning@+1 {{memcpy with identical source and destination; use memmove}}
+    std::memcpy(h.buf, h.buf, sizeof(h.buf));
+    // expected-warning@+1 {{memcpy with identical source and destination; use memmove}}
+    std::memcpy(&hp->pair, &hp->pair, sizeof(hp->pair));
+    h.bad_this_memcpy();
+
+    // Negative for 7a: memmove identical, memcpy distinct, custom helpers.
+    std::memmove(dst_i, dst_i, sizeof(*dst_i));
+    std::memmove(&local_pair, &local_pair, sizeof(local_pair));
+    std::memcpy(dst_i, src_i, sizeof(*dst_i));
+    BufHolder h2{};
+    std::memcpy(h.buf, h2.buf, sizeof(h.buf));
+    custom_safe::memcpy(dst_i, dst_i, sizeof(*dst_i));
+    SafeHelper sh;
+    sh.memcpy(dst_i, dst_i, sizeof(*dst_i));
+
+    // 7b. transposed memset(dst, nonzero, 0)
+    char arr[32];
+    // expected-warning@+1 {{memset called with zero length (arguments may be transposed)}}
+    std::memset(arr, sizeof(arr), 0);
+    // expected-warning@+1 {{memset called with zero length (arguments may be transposed)}}
+    std::memset(arr, 0xFF, 0);
+    // expected-warning@+1 {{memset called with zero length (arguments may be transposed)}}
+    std::memset(arr, static_cast<int>(n), 0);
+
+    // Negative for 7b: memset(dst, 0, 0), normal nonzero len, template N=0, custom helpers.
+    std::memset(arr, 0, 0);
+    std::memset(arr, 0, sizeof(arr));
+    std::memset(arr, 0xFF, sizeof(arr));
+    std::memset(arr, 0, n);
+    template_memset<0>(arr, 0xFF);
+    custom_safe::memset(arr, 0xFF, 0);
+    sh.memset(arr, 0xFF, 0);
+}
+
+// ============================================================================
+// 8. Unchecked std::optional / std::expected / optional-like dereference
+// ============================================================================
+
+struct OptPoint {
+    int x = 0;
+    int y = 0;
+};
+
+struct NulloptT {};
+inline constexpr NulloptT kNullopt{};
+
+template <typename T>
+class TestOptional {
+    T val_{};
+    bool engaged_ = false;
+
+public:
+    constexpr TestOptional() noexcept = default;
+    constexpr TestOptional(NulloptT) noexcept : engaged_(false) {}
+    constexpr TestOptional(T v) noexcept : val_(v), engaged_(true) {}
+
+    constexpr bool has_value() const noexcept { return engaged_; }
+    constexpr explicit operator bool() const noexcept { return engaged_; }
+
+    constexpr T& operator*() noexcept { return val_; }
+    constexpr const T& operator*() const noexcept { return val_; }
+    constexpr T* operator->() noexcept { return &val_; }
+    constexpr const T* operator->() const noexcept { return &val_; }
+    constexpr T& value() noexcept { return val_; }
+    constexpr const T& value() const noexcept { return val_; }
+    constexpr T value_or(T fallback) const noexcept { return engaged_ ? val_ : fallback; }
+
+    constexpr void reset() noexcept { engaged_ = false; }
+    constexpr void emplace(T v) noexcept {
+        val_ = v;
+        engaged_ = true;
+    }
+
+    friend constexpr bool operator==(const TestOptional& o, NulloptT) noexcept {
+        return !o.engaged_;
+    }
+};
+
+template <typename E>
+struct TestUnexpected {
+    E err;
+};
+
+template <typename T, typename E>
+class TestExpected {
+    T val_{};
+    E err_{};
+    bool ok_ = false;
+
+public:
+    constexpr TestExpected() noexcept = default;
+    constexpr TestExpected(T v) noexcept : val_(v), ok_(true) {}
+    constexpr TestExpected(TestUnexpected<E> u) noexcept : err_(u.err), ok_(false) {}
+
+    constexpr bool has_value() const noexcept { return ok_; }
+    constexpr explicit operator bool() const noexcept { return ok_; }
+    constexpr T& operator*() noexcept { return val_; }
+    constexpr const T& operator*() const noexcept { return val_; }
+    constexpr T* operator->() noexcept { return &val_; }
+    constexpr const T* operator->() const noexcept { return &val_; }
+    constexpr T& value() noexcept { return val_; }
+    constexpr const T& value() const noexcept { return val_; }
+    constexpr E error() const noexcept { return err_; }
+};
+
+TestOptional<int> maybe_optional();
+std::optional<int> maybe_std_optional();
+void clear_opt_ref(TestOptional<int>& o);
+
+// Positive cases (must warn)
+int bad_opt_star(TestOptional<int> opt) {
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_arrow(TestOptional<OptPoint> opt) {
+    return opt->x;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_value(TestOptional<int> opt) {
+    return opt.value();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_std_opt_star(std::optional<int> opt) {
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_std_opt_arrow(std::optional<OptPoint> opt) {
+    return opt->x;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_std_opt_value(std::optional<int> opt) {
+    return opt.value();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_default_constructed() {
+    std::optional<int> opt;
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_after_reset(std::optional<int> opt) {
+    if (opt.has_value()) {
+        opt.reset();
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_opt_after_nullopt_assign(std::optional<int> opt) {
+    if (opt.has_value()) {
+        opt = std::nullopt;
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_opt_else_branch(TestOptional<int> opt) {
+    if (opt.has_value()) {
+        return *opt;
+    } else {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+}
+
+int bad_opt_temp() {
+    return *maybe_optional();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_std_opt_temp() {
+    return *maybe_std_optional();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_ptr_only_ptr_checked(TestOptional<int>* op) {
+    if (!op) return 0;
+    return op->value();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_invalidated_by_ref(TestOptional<int> opt) {
+    if (opt.has_value()) {
+        clear_opt_ref(opt);
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_expected_unchecked(TestExpected<OptPoint, int> exp) {
+    return exp->x;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_expected_unexpected_ctor() {
+    TestExpected<int, int> exp(TestUnexpected<int>{-1});
+    return exp.value();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (must NOT warn)
+int good_opt_checks(TestOptional<int> opt,
+                    TestOptional<OptPoint> popt,
+                    TestOptional<int>* op,
+                    TestExpected<OptPoint, int> exp,
+                    std::optional<int> sopt,
+                    std::optional<OptPoint> spopt) {
+    int sum = 0;
+    if (opt.has_value()) {
+        sum += *opt;
+        sum += opt.value();
+    }
+    if (opt) {
+        sum += *opt;
+    }
+    if (opt != kNullopt) {
+        sum += *opt;
+    }
+    if (opt && *opt > 0) {
+        sum += *opt;
+    }
+    if (!opt || *opt > 0) {
+        sum += 1;
+    }
+    sum += opt.has_value() ? *opt : 0;
+    sum += opt.value_or(5);
+
+    if (popt.has_value()) {
+        sum += popt->x;
+    }
+
+    TestOptional<int> engaged(42);
+    sum += *engaged;
+
+    TestOptional<int> emplaced;
+    emplaced.emplace(9);
+    sum += emplaced.value();
+
+    TestOptional<int> assigned;
+    assigned = 11;
+    sum += *assigned;
+
+    if (opt.has_value() == false) {
+        return sum;
+    }
+    sum += opt.value();
+
+    bool has = opt.has_value();
+    if (has) {
+        sum += opt.value();
+    }
+
+    if (op && op->has_value()) {
+        sum += op->value();
+    }
+
+    if (exp.has_value()) {
+        sum += exp->x + (*exp).y + exp.value().x;
+    } else {
+        sum += exp.error();
+    }
+
+    // Real std::optional checks
+    if (sopt.has_value()) {
+        sum += *sopt + sopt.value();
+    }
+    if (sopt != std::nullopt) {
+        sum += *sopt;
+    }
+    if (spopt) {
+        sum += spopt->x;
+    }
+    std::optional<int> s_engaged(7);
+    sum += *s_engaged;
+    auto s_made = std::make_optional(13);
+    sum += *s_made;
+
+    // [[noreturn]] path prunes empty branch
+    if (!sopt.has_value()) {
+        fatal_trap("empty std::optional");
+    }
+    sum += *sopt;
+
+    if (!opt.has_value()) {
+        SAFECPP_TRAP("empty optional");
+    }
+    sum += *opt;
+
+    // Unevaluated operand must not warn
+    sum += static_cast<int>(sizeof(*maybe_optional()));
+    return sum;
+}
+
+// ============================================================================
+// 9a. SAFECPP_OUT_PARAM definite-write check via CFG
+// ============================================================================
+
+// Positive cases (must warn)
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_never_written(SAFECPP_OUT_PARAM int* out) {
+    (void)out;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_partial_branch(bool cond, SAFECPP_OUT_PARAM int* out) {
+    if (cond) {
+        *out = 1;
+    }
+}
+
+void out_void_early_return(bool cond, SAFECPP_OUT_PARAM int* out) {
+    if (cond) {
+        // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+        return;
+    }
+    *out = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_ref_unwritten(bool cond, SAFECPP_OUT_PARAM int& out) {
+    if (cond) {
+        out = 10;
+    }
+}
+
+// Rebinding pointer itself does NOT write to caller's out-parameter.
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_rebind_ptr_not_write(SAFECPP_OUT_PARAM int* out) {
+    int local = 5;
+    out = &local;
+    (void)out;
+}
+
+bool out_bool_returns_true_unwritten(bool cond, SAFECPP_OUT_PARAM int* out) {
+    if (!cond) {
+        return false;
+    }
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return true;
+}
+
+bool out_bool_returns_non_false_expr_unwritten(bool cond, SAFECPP_OUT_PARAM int* out) {
+    if (cond) {
+        *out = 1;
+    }
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return cond;
+}
+
+bool out_bool_ref_returns_true_unwritten(bool cond, SAFECPP_OUT_PARAM int& out) {
+    if (cond) {
+        // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+        return true;
+    }
+    out = 99;
+    return true;
+}
+
+// Forward-declared annotation must still be enforced at out-of-line definition.
+void out_forward_declared(bool cond, SAFECPP_OUT_PARAM int* out);
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_forward_declared(bool cond, int* out) {
+    if (cond) *out = 1;
+}
+
+// Negative cases (must NOT warn)
+
+void out_void_always_written(bool cond, SAFECPP_OUT_PARAM int* out) {
+    if (cond) {
+        *out = 1;
+    } else {
+        *out = 2;
+    }
+}
+
+void out_void_ref_always_written(bool cond, SAFECPP_OUT_PARAM int& out) {
+    if (cond) {
+        out = 1;
+        return;
+    }
+    out = 2;
+}
+
+void out_void_delegated_helper(SAFECPP_OUT_PARAM int* out) {
+    fill_int_ptr(out);
+}
+
+void out_void_memset(SAFECPP_OUT_PARAM UnpaddedPair* out) {
+    std::memset(out, 0, sizeof(*out));
+}
+
+void out_void_member_arrow(SAFECPP_OUT_PARAM UnpaddedPair* out) {
+    out->a = 1;
+    out->b = 2;
+}
+
+bool out_bool_false_allowed_unwritten(bool cond, SAFECPP_OUT_PARAM int* out) {
+    if (!cond) {
+        return false;
+    }
+    *out = 42;
+    return true;
+}
+
+bool out_bool_ref_false_allowed(bool cond, SAFECPP_OUT_PARAM int& out) {
+    if (!cond) {
+        return false;
+    }
+    out = 7;
+    return true;
+}
+
+bool out_bool_delegate_in_return(SAFECPP_OUT_PARAM int* out) {
+    return (fill_int_ptr(out), true);
+}
+
+void out_void_noreturn_trap_ok(bool cond, SAFECPP_OUT_PARAM int* out) {
+    if (!cond) fatal_trap("bad");
+    *out = 5;
+}
+
+bool out_bool_noreturn_trap_ok(bool cond, SAFECPP_OUT_PARAM int* out) {
+    if (!cond) fatal_trap("bad");
+    *out = 5;
+    return true;
+}
+
+// ============================================================================
+// 9b. Raw byte operations on structs with padding bytes
+// ============================================================================
+
+struct PaddedInternal {
+    char c;
+    int x;
+};
+
+struct PaddedTrailing {
+    int x;
+    char c;
+};
+
+struct PaddedWithDouble {
+    int a;
+    double d;
+};
+
+struct NestedPadded {
+    PaddedInternal inner;
+    int tail;
+};
+
+struct BitfieldPadded {
+    uint32_t a : 10;
+    uint32_t b : 10;
+};
+
+struct UnpaddedDoubleAndI64 {
+    double d;
+    int64_t x;
+};
+
+struct UnpaddedTwoIntsAndDouble {
+    int a;
+    int b;
+    double d;
+};
+
+struct __attribute__((packed)) PackedStruct {
+    char c;
+    double d;
+};
+
+struct BitfieldTight {
+    uint32_t a : 16;
+    uint32_t b : 16;
+};
+
+void padding_leak_positive(int fd, std::FILE* fp) {
+    PaddedInternal s{1, 2};
+    PaddedInternal s2{1, 2};
+    PaddedTrailing t{10, 'a'};
+    PaddedWithDouble d{1, 2.5};
+    NestedPadded n{{'z', 3}, 4};
+    BitfieldPadded bf{1, 2};
+    UnpaddedPair ui{1, 2};
+    char buf[64]{};
+
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &s, sizeof(s));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memmove(buf, &s, sizeof(s));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)std::memcmp(&s, &s2, sizeof(s));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)write(fd, &s, sizeof(s));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)send(fd, &s, sizeof(s), 0);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)sendto(fd, &s, sizeof(s), 0, nullptr, 0);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)std::fwrite(&s, sizeof(s), 1, fp);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)write(fd, static_cast<const void*>(&t), sizeof(t));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)write(fd, reinterpret_cast<const char*>(&d), sizeof(d));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)send(fd, reinterpret_cast<const unsigned char*>(&n), sizeof(n), 0);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const std::byte*>(&bf), sizeof(bf));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)std::memcmp(&ui, &t, sizeof(ui));
+}
+
+void padding_leak_negative(int fd, std::FILE* fp) {
+    UnpaddedPair ui{1, 2};
+    UnpaddedDoubleAndI64 ud1{1.5, 42};
+    UnpaddedTwoIntsAndDouble ud2{1, 2, 3.5};
+    PackedStruct pk{'x', 9.0};
+    BitfieldTight bft{1, 2};
+    PaddedInternal dst{};
+    char raw_buf[64]{};
+
+    std::memcpy(raw_buf, &ui, sizeof(ui));
+    std::memcpy(raw_buf, &ud1, sizeof(ud1));
+    std::memcpy(raw_buf, reinterpret_cast<const char*>(&ud2), sizeof(ud2));
+    std::memmove(raw_buf, reinterpret_cast<const std::byte*>(&ud1), sizeof(ud1));
+    (void)std::memcmp(&ud1, &ud1, sizeof(ud1));
+    (void)write(fd, &pk, sizeof(pk));
+    (void)send(fd, reinterpret_cast<const unsigned char*>(&bft), sizeof(bft), 0);
+    (void)std::fwrite(&ud2, sizeof(ud2), 1, fp);
+
+    // Deserializing INTO a padded struct is not a leak.
+    std::memcpy(&dst, raw_buf, sizeof(dst));
+    // Copying a single non-padded scalar field is not a leak.
+    std::memcpy(raw_buf, &dst.x, sizeof(dst.x));
+}
+
+// ============================================================================
+// 10. Templates, lambdas, and generic lambdas across checks
+// ============================================================================
+
+template <typename T>
+T bad_template_opt(std::optional<T> opt) {
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+template <typename T>
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_template_out_param(bool cond, SAFECPP_OUT_PARAM T* out) {
+    if (cond) *out = T{};
+}
+
+void test_templates_and_generic_lambdas(PolyBad* pb, PolyGood* pg, std::optional<int> opt) {
+    const int cx = 2;
+    SliceBase base_obj;
+    SliceDerived derived_obj;
+
+    (void)bad_template_opt(opt);
+    int tmp = 0;
+    bad_template_out_param(true, &tmp);
+
+    auto glam_const = [](const auto* p) {
+        return const_cast<int*>(p);  // expected-warning {{const_cast removes cv-qualification and risks undefined behavior}}
+    };
+    (void)glam_const(&cx);
+
+    auto glam_delete = [](auto* p) {
+        delete p;  // expected-warning {{deleting polymorphic object through class without virtual destructor}}
+    };
+    glam_delete(pb);
+    glam_delete(pg);
+
+    auto glam_slice = [](auto obj) {
+        SliceBase b = obj;  // expected-warning {{object slicing drops derived subobject when copying or assigning by value}}
+        return b.a;
+    };
+    (void)glam_slice(base_obj);
+    (void)glam_slice(derived_obj);
+
+    auto glam_safe_slice = [](auto obj) {
+        SliceBase b = obj;
+        return b.a;
+    };
+    (void)glam_safe_slice(base_obj);
+
+    auto lam_opt_bad = [](std::optional<int> o) {
+        return o.value();  // expected-warning {{unchecked dereference of optional/expected value}}
+    };
+    (void)lam_opt_bad(opt);
+
+    auto glam_opt_bad = [](auto o) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    };
+    (void)glam_opt_bad(opt);
+
+    auto glam_opt_good = [](auto o) {
+        return o.has_value() ? *o : 0;
+    };
+    (void)glam_opt_good(opt);
+
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    auto lam_out_bad = [](bool c, SAFECPP_OUT_PARAM int* out) {
+        if (c) *out = 1;
+    };
+    lam_out_bad(true, &tmp);
+
+    auto lam_out_good = [](bool c, SAFECPP_OUT_PARAM int* out) {
+        if (!c) fatal_trap("bad");
+        *out = 1;
+    };
+    lam_out_good(true, &tmp);
+}

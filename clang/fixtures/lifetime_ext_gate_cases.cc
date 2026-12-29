@@ -849,7 +849,7 @@ public:
         o.ptr_ = nullptr;
         return *this;
     }
-    void reset(T* p = nullptr) { ptr_ = p; }
+    void reset(T* p = nullptr) noexcept { ptr_ = p; }
     void swap(unique_ptr& o) noexcept {
         T* p = ptr_;
         ptr_ = o.ptr_;
@@ -8296,6 +8296,737 @@ void ok_member_swap_pair_string_view_elems_old_origin(std::string& s1, std::stri
     x.first.swap(y.first);
     s1.clear();
     use_sv(x.first);
+}
+
+// =========================================================================
+// Round-18 regressions:
+//   (1) Preserve pre-reset move state on exceptional call edges
+//   (2) Retain tuple-element identity when binding alias references/pointers
+// =========================================================================
+
+// --- (1) Exceptional edges preserving pre-restoration move state ---
+
+void fill_unique_throwing([[clang::annotate("safecpp.out_param")]] std::unique_ptr<int>& out);
+void fill_unique_ptr_throwing([[clang::annotate("safecpp.out_param")]] std::unique_ptr<int>* out);
+bool fill_unique_throwing_bool([[clang::annotate("safecpp.out_param")]] std::unique_ptr<int>& out);
+void fill_unique_from_moved([[clang::annotate("safecpp.out_param")]] std::unique_ptr<int>& out,
+                            std::unique_ptr<int>&& src);
+void fill_unique_noexcept([[clang::annotate("safecpp.out_param")]] std::unique_ptr<int>& out) noexcept;
+std::unique_ptr<int> make_unique_throwing();
+
+struct ThrowingOutFiller {
+    void fill([[clang::annotate("safecpp.out_param")]] std::unique_ptr<int>& out) const;
+    void fill_noexcept([[clang::annotate("safecpp.out_param")]] std::unique_ptr<int>& out) const noexcept;
+    void operator()([[clang::annotate("safecpp.out_param")]] std::unique_ptr<int>& out) const;
+};
+
+struct ThrowingResettable {
+    int val = 0;
+    ThrowingResettable() = default;
+    ThrowingResettable(const ThrowingResettable&) = default;
+    ThrowingResettable(ThrowingResettable&& o) noexcept : val(o.val) { o.val = 0; }
+    ThrowingResettable& operator=(const ThrowingResettable&) { return *this; }
+    ThrowingResettable& operator=(ThrowingResettable&& o) {
+        val = o.val;
+        o.val = 0;
+        return *this;
+    }
+    void reset(int v) { val = v; }
+    int get() const { return val; }
+};
+
+struct NoexceptResettable {
+    int val = 0;
+    NoexceptResettable() = default;
+    NoexceptResettable(const NoexceptResettable&) = default;
+    NoexceptResettable(NoexceptResettable&& o) noexcept : val(o.val) { o.val = 0; }
+    void reset(int v) noexcept { val = v; }
+    int get() const { return val; }
+};
+
+void swap(ThrowingResettable& a, ThrowingResettable& b);
+
+void bad_eh_out_param_throwing_restores_moved() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::move(p);
+    (void)q;
+    try {
+        fill_unique_throwing(p);
+    } catch (...) {
+        use_int(*p); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_out_param_ptr_throwing_restores_moved() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::move(p);
+    (void)q;
+    try {
+        fill_unique_ptr_throwing(&p);
+    } catch (...) {
+        use_int(*p); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_member_out_param_throwing_restores_moved(const ThrowingOutFiller& f) {
+    auto p = std::make_unique<int>(1);
+    auto q = std::move(p);
+    (void)q;
+    try {
+        f.fill(p);
+    } catch (...) {
+        use_int(*p); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_operator_out_param_throwing_restores_moved(const ThrowingOutFiller& f) {
+    auto p = std::make_unique<int>(1);
+    auto q = std::move(p);
+    (void)q;
+    try {
+        f(p);
+    } catch (...) {
+        use_int(*p); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_out_param_throwing_in_if_cond() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::move(p);
+    (void)q;
+    try {
+        if (fill_unique_throwing_bool(p)) {
+            use_int(*p);
+        }
+    } catch (...) {
+        use_int(*p); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_move_then_out_param_throwing_in_same_try() {
+    auto p = std::make_unique<int>(1);
+    try {
+        auto q = std::move(p);
+        (void)q;
+        fill_unique_throwing(p);
+    } catch (...) {
+        use_int(*p); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_out_param_throwing_and_consumes_move_arg() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::make_unique<int>(2);
+    auto tmp = std::move(p);
+    (void)tmp;
+    try {
+        fill_unique_from_moved(p, std::move(q));
+    } catch (...) {
+        use_int(*p); // expected-warning {{use of object after std::move}}
+        use_int(*q); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_container_invalidation_before_throwing_out_param(std::vector<int>& v) {
+    auto it = v.begin();
+    auto p = std::make_unique<int>(1);
+    auto q = std::move(p);
+    (void)q;
+    try {
+        v.clear();
+        fill_unique_throwing(p);
+    } catch (...) {
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+        use_int(*p); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_assign_from_throwing_factory() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::move(p);
+    (void)q;
+    try {
+        p = make_unique_throwing();
+    } catch (...) {
+        use_int(*p); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_throwing_copy_assign_restores_moved(const std::string& other) {
+    std::string s("hello");
+    auto q = std::move(s);
+    (void)q;
+    try {
+        s = other;
+    } catch (...) {
+        use_cstr(s.c_str()); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_throwing_assign_method_restores_moved() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto q = std::move(v);
+    (void)q;
+    try {
+        v.assign(4, 1);
+    } catch (...) {
+        use_int(v[0]); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_throwing_reset_method_restores_moved() {
+    ThrowingResettable r;
+    auto q = std::move(r);
+    (void)q;
+    try {
+        r.reset(42);
+    } catch (...) {
+        use_int(r.get()); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_throwing_swap_preserves_pre_and_post_move() {
+    ThrowingResettable a;
+    ThrowingResettable b;
+    auto q = std::move(a);
+    (void)q;
+    try {
+        swap(a, b);
+    } catch (...) {
+        use_int(a.get()); // expected-warning {{use of object after std::move}}
+        use_int(b.get()); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_throwing_exchange_restores_moved() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::move(p);
+    (void)q;
+    try {
+        auto old = std::exchange(p, std::make_unique<int>(2)); // expected-warning {{use of object after std::move}}
+        (void)old;
+    } catch (...) {
+        use_int(*p); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_nested_try_out_param_throwing() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::move(p);
+    (void)q;
+    try {
+        try {
+            fill_unique_throwing(p);
+        } catch (int) {
+            return;
+        }
+    } catch (...) {
+        use_int(*p); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void ok_eh_normal_path_after_throwing_out_param() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::move(p);
+    (void)q;
+    try {
+        fill_unique_throwing(p);
+    } catch (...) {
+        return;
+    }
+    use_int(*p);
+}
+
+void ok_eh_normal_path_after_throwing_assign(const std::string& other) {
+    std::string s("hello");
+    auto q = std::move(s);
+    (void)q;
+    try {
+        s = other;
+    } catch (...) {
+        return;
+    }
+    use_cstr(s.c_str());
+}
+
+void ok_eh_noexcept_out_param_then_may_throw() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::move(p);
+    (void)q;
+    try {
+        fill_unique_noexcept(p);
+        may_throw();
+    } catch (...) {
+        use_int(*p);
+    }
+}
+
+void ok_eh_noexcept_out_param_then_throw() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::move(p);
+    (void)q;
+    try {
+        fill_unique_noexcept(p);
+        throw 1;
+    } catch (...) {
+        use_int(*p);
+    }
+}
+
+void ok_eh_noexcept_member_out_param_then_may_throw(const ThrowingOutFiller& f) {
+    auto p = std::make_unique<int>(1);
+    auto q = std::move(p);
+    (void)q;
+    try {
+        f.fill_noexcept(p);
+        may_throw();
+    } catch (...) {
+        use_int(*p);
+    }
+}
+
+void ok_eh_noexcept_reset_then_may_throw() {
+    NoexceptResettable r;
+    auto q = std::move(r);
+    (void)q;
+    try {
+        r.reset(42);
+        may_throw();
+    } catch (...) {
+        use_int(r.get());
+    }
+}
+
+void ok_eh_noexcept_out_param_p_before_throwing_out_param_q() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::make_unique<int>(2);
+    auto tp = std::move(p);
+    auto tq = std::move(q);
+    (void)tp;
+    (void)tq;
+    try {
+        fill_unique_noexcept(p);
+        fill_unique_throwing(q);
+    } catch (...) {
+        use_int(*p);
+        use_int(*q); // expected-warning {{use of object after std::move}}
+    }
+}
+
+// --- (2) Tuple-element reference and pointer identity ---
+
+int bad_tuple_elem_ref_rebind_invalidated(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& it = result.first;
+    it = b.begin();
+    b.clear();
+    return *result.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_tuple_elem_ref_rebind_survives_old_origin(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& it = result.first;
+    it = b.begin();
+    a.clear();
+    return *result.first;
+}
+
+int bad_tuple_elem_ref_reverse_mutate_invalidated(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& it = result.first;
+    result.first = b.begin();
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_tuple_elem_ref_reverse_mutate_survives_old_origin(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& it = result.first;
+    result.first = b.begin();
+    a.clear();
+    return *it;
+}
+
+int bad_tuple_elem_ref_original_origin_invalidated(std::vector<int>& a) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& it = result.first;
+    a.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_tuple_elem_ref_overwrite_after_clear(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    a.clear();
+    auto& it = result.first;
+    it = b.begin();
+    return *result.first;
+}
+
+int bad_tuple_elem_ref_bind_after_clear_and_read(std::vector<int>& a) {
+    auto result = std::make_pair(a.begin(), true);
+    a.clear();
+    auto& it = result.first;
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tuple_elem_ref_whole_pair_reassign(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& it = result.first;
+    result = std::make_pair(b.begin(), false);
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_tuple_elem_ref_whole_pair_reassign_old_origin(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& it = result.first;
+    result = std::make_pair(b.begin(), false);
+    a.clear();
+    return *it;
+}
+
+int bad_tuple_elem_ref_whole_pair_swap(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    auto& it = x.first;
+    std::swap(x, y);
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_tuple_elem_ref_whole_pair_swap_old_origin(std::vector<int>& a, std::vector<int>& b) {
+    auto x = std::make_pair(a.begin(), true);
+    auto y = std::make_pair(b.begin(), true);
+    auto& it = x.first;
+    std::swap(x, y);
+    a.clear();
+    return *it;
+}
+
+int bad_tuple_elem_ref_default_pair(std::vector<int>& b) {
+    std::pair<std::vector<int>::iterator, bool> result{};
+    auto& it = result.first;
+    it = b.begin();
+    b.clear();
+    return *result.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tuple_elem_ref_std_get_rebind(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& it = std::get<0>(result);
+    it = b.begin();
+    b.clear();
+    return *result.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_tuple_elem_ref_std_get_rebind_old_origin(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& it = std::get<0>(result);
+    it = b.begin();
+    a.clear();
+    return *result.first;
+}
+
+int ok_tuple_elem_ref_std_get_overwrite_after_clear(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    a.clear();
+    auto& it = std::get<0>(result);
+    it = b.begin();
+    return *std::get<0>(result);
+}
+
+int bad_tuple_pair_ref_std_get_rebind(std::vector<int>& a, std::vector<int>& b) {
+    std::tuple_pair<std::vector<int>::iterator, bool> result{a.begin(), true};
+    auto& it = std::get<0>(result);
+    it = b.begin();
+    b.clear();
+    return *std::get<0>(result); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tuple_elem_ptr_rebind_invalidated(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto* pit = &result.first;
+    *pit = b.begin();
+    b.clear();
+    return *result.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_tuple_elem_ptr_rebind_survives_old_origin(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto* pit = &result.first;
+    *pit = b.begin();
+    a.clear();
+    return *result.first;
+}
+
+int bad_tuple_elem_ptr_reverse_mutate_invalidated(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto* pit = &result.first;
+    result.first = b.begin();
+    b.clear();
+    return **pit; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_tuple_elem_ptr_reverse_mutate_survives_old_origin(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto* pit = &result.first;
+    result.first = b.begin();
+    a.clear();
+    return **pit;
+}
+
+int bad_tuple_elem_ptr_std_get_rebind(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto* pit = &std::get<0>(result);
+    *pit = b.begin();
+    b.clear();
+    return *result.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_tuple_elem_ptr_overwrite_after_clear(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    a.clear();
+    auto* pit = &std::get<0>(result);
+    *pit = b.begin();
+    return *result.first;
+}
+
+void bad_tuple_elem_ptr_string_view_arrow(std::string& s1, std::string& s2) {
+    auto p = std::make_pair(std::string_view(s1), 1);
+    auto* psv = &p.first;
+    p.first = std::string_view(s2);
+    s2.clear();
+    use_int(static_cast<int>(psv->size())); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tuple_elem_ref_swap_updates_pair(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& it = result.first;
+    auto other = b.begin();
+    std::swap(it, other);
+    b.clear();
+    return *result.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_tuple_elem_ref_swap_survives_old_origin(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& it = result.first;
+    auto other = b.begin();
+    std::swap(it, other);
+    a.clear();
+    return *result.first;
+}
+
+int bad_tuple_elem_ref_swap_transfers_to_other(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& it = result.first;
+    auto other = b.begin();
+    std::swap(it, other);
+    a.clear();
+    return *other; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tuple_elem_ptr_swap_updates_pair(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto* pit = &result.first;
+    auto other = b.begin();
+    std::swap(*pit, other);
+    b.clear();
+    return *result.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tuple_elem_ref_exchange_updates_pair(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& it = result.first;
+    auto old = std::exchange(it, b.begin());
+    (void)old;
+    b.clear();
+    return *result.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_tuple_elem_ref_exchange_survives_old_origin(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& it = result.first;
+    auto old = std::exchange(it, b.begin());
+    (void)old;
+    a.clear();
+    return *result.first;
+}
+
+int bad_tuple_elem_ref_exchange_old_invalidated(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& it = result.first;
+    auto old = std::exchange(it, b.begin());
+    a.clear();
+    return *old; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tuple_elem_cond_ref_may_alias(std::vector<int>& a,
+                                      std::vector<int>& b,
+                                      std::vector<int>& c,
+                                      bool cond) {
+    auto r1 = std::make_pair(a.begin(), true);
+    auto r2 = std::make_pair(b.begin(), true);
+    auto& it = cond ? r1.first : r2.first;
+    it = c.begin();
+    c.clear();
+    return *r1.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tuple_elem_cond_ref_keeps_old_origin(std::vector<int>& a,
+                                             std::vector<int>& b,
+                                             std::vector<int>& c,
+                                             bool cond) {
+    auto r1 = std::make_pair(a.begin(), true);
+    auto r2 = std::make_pair(b.begin(), true);
+    auto& it = cond ? r1.first : r2.first;
+    it = c.begin();
+    a.clear();
+    return *r1.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_structured_binding_ref_rebind_invalidated(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& [it, ok] = result;
+    (void)ok;
+    it = b.begin();
+    b.clear();
+    return *result.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_structured_binding_ref_rebind_survives_old_origin(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& [it, ok] = result;
+    (void)ok;
+    it = b.begin();
+    a.clear();
+    return *result.first;
+}
+
+int bad_structured_binding_ref_reverse_mutate(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& [it, ok] = result;
+    (void)ok;
+    result.first = b.begin();
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_structured_binding_ref_reverse_mutate_old_origin(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& [it, ok] = result;
+    (void)ok;
+    result.first = b.begin();
+    a.clear();
+    return *it;
+}
+
+int bad_structured_binding_ref_ptr_and_swap(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& [it, ok] = result;
+    (void)ok;
+    auto* pit = &it;
+    *pit = b.begin();
+    b.clear();
+    return *result.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_structured_binding_by_value_stays_independent(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto [it, ok] = result;
+    (void)ok;
+    it = b.begin();
+    b.clear();
+    return *result.first;
+}
+
+int ok_tuple_elem_by_value_copy_stays_independent(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto it = result.first;
+    it = b.begin();
+    b.clear();
+    return *result.first;
+}
+
+struct ThrowingOutCtor {
+    explicit ThrowingOutCtor([[clang::annotate("safecpp.out_param")]] std::unique_ptr<int>& out);
+};
+
+void bad_eh_throwing_move_assign_preserves_both_states() {
+    ThrowingResettable a;
+    ThrowingResettable b;
+    auto tmp = std::move(a);
+    (void)tmp;
+    try {
+        a = std::move(b);
+    } catch (...) {
+        use_int(a.get()); // expected-warning {{use of object after std::move}}
+        use_int(b.get()); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_throwing_out_ctor_before_may_throw() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::move(p);
+    (void)q;
+    try {
+        ThrowingOutCtor c(p);
+        (void)c;
+        may_throw();
+    } catch (...) {
+        use_int(*p); // expected-warning {{use of object after std::move}}
+    }
+}
+
+int bad_tuple_elem_ref_branch_rebind(std::vector<int>& a, std::vector<int>& b, bool cond) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& it = result.first;
+    if (cond) {
+        it = b.begin();
+    }
+    b.clear();
+    return *result.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tuple_elem_ptr_branch_retarget(std::vector<int>& a,
+                                       std::vector<int>& b,
+                                       std::vector<int>& c,
+                                       bool cond) {
+    auto r1 = std::make_pair(a.begin(), true);
+    auto r2 = std::make_pair(b.begin(), true);
+    auto* pit = &r1.first;
+    if (cond) {
+        pit = &r2.first;
+    }
+    *pit = c.begin();
+    c.clear();
+    return *r1.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_copy_from_tuple_elem_ref_keeps_old_origin(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.begin(), true);
+    auto& it = result.first;
+    auto copy = it;
+    it = b.begin();
+    a.clear();
+    return *copy; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tuple_elem_data_ptr_ref_rebind(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.data(), true);
+    auto& ptr = result.first;
+    ptr = b.data();
+    b.clear();
+    return *result.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_tuple_elem_data_ptr_ref_rebind_old_origin(std::vector<int>& a, std::vector<int>& b) {
+    auto result = std::make_pair(a.data(), true);
+    auto& ptr = result.first;
+    ptr = b.data();
+    a.clear();
+    return *result.first;
 }
 
 }  // namespace lifetime_ext_tests

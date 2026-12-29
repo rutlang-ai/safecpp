@@ -1002,6 +1002,16 @@ bool is_nothrow_call_expr(const CallExpr* call) {
     return false;
 }
 
+bool is_nothrow_ctor_expr(const CXXConstructExpr* ctor) {
+    if (!ctor) return false;
+    const CXXConstructorDecl* cd = ctor->getConstructor();
+    if (!cd) return false;
+    if (const auto* fpt = cd->getType()->getAs<FunctionProtoType>()) {
+        return fpt->isNothrow();
+    }
+    return false;
+}
+
 // Clang's CFGBuilder checks isNothrow() via CallExpr::getCallee()->getType(), which is
 // BoundMember for CXXMemberCallExpr and therefore adds an EH edge even for `noexcept`
 // member calls. Filter those spurious EH edges into try-dispatch blocks.
@@ -1158,16 +1168,36 @@ inline bool add_tuple_elem_alias(TupleElementAliasList& out,
     return true;
 }
 
+struct AliasTarget {
+    const ValueDecl* var = nullptr;
+    std::optional<unsigned> tuple_index;
+
+    bool operator==(const AliasTarget& other) const {
+        return var == other.var && tuple_index == other.tuple_index;
+    }
+
+    bool is_tuple_elem() const { return tuple_index.has_value(); }
+};
+
+inline bool add_unique_alias_target(llvm::SmallVectorImpl<AliasTarget>& out,
+                                    const AliasTarget& target) {
+    for (const AliasTarget& existing : out) {
+        if (existing == target) return false;
+    }
+    out.push_back(target);
+    return true;
+}
+
 struct AliasVarTargetSet {
-    llvm::SmallVector<const ValueDecl*, 2> vars;
+    llvm::SmallVector<AliasTarget, 2> targets;
     // True if on at least one CFG path or ternary arm this alias may refer to an
-    // untracked/unknown variable (or nullptr), so rebinds must be weak updates.
+    // untracked/unknown variable or tuple element (or nullptr), so rebinds must be weak updates.
     bool may_be_unknown = false;
 
     bool join_from(const AliasVarTargetSet& other) {
         bool changed = false;
-        for (const ValueDecl* vd : other.vars) {
-            if (add_unique_value(vars, vd)) changed = true;
+        for (const AliasTarget& t : other.targets) {
+            if (add_unique_alias_target(targets, t)) changed = true;
         }
         if (other.may_be_unknown && !may_be_unknown) {
             may_be_unknown = true;
@@ -2174,11 +2204,10 @@ private:
 
         if (!recv_ty.isNull() && recv_ty->isPointerType() && !recv_ty->isFunctionPointerType()) {
             const AliasVarTargets ptr_targets = resolve_alias_var_ptr_targets(recv, st);
-            if (!ptr_targets.vars.empty()) {
-                for (const ValueDecl* tvd : ptr_targets.vars) {
-                    const auto ait = st.aliases.find(tvd);
-                    if (ait != st.aliases.end()) {
-                        for (const ContainerKey& ck : ait->second.origins) {
+            if (!ptr_targets.targets.empty()) {
+                for (const AliasTarget& target : ptr_targets.targets) {
+                    if (const AliasInfo* info = lookup_alias_target(target, st)) {
+                        for (const ContainerKey& ck : info->origins) {
                             add_unique_container_key(out, ck);
                         }
                     }
@@ -2217,8 +2246,39 @@ private:
         unsigned index = 0;
         const Expr* base_expr = nullptr;
         bool is_arrow = false;
+        bool elem_is_ref = false;
         QualType elem_type;
     };
+
+    static const AliasInfo* lookup_alias_target(const AliasTarget& target, const CfgState& st) {
+        if (!target.var) return nullptr;
+        if (!target.tuple_index) {
+            const auto it = st.aliases.find(target.var);
+            return it != st.aliases.end() ? &it->second : nullptr;
+        }
+        const auto tit = st.tuple_elem_aliases.find(target.var);
+        if (tit == st.tuple_elem_aliases.end()) return nullptr;
+        for (const TupleElementAlias& elem : tit->second) {
+            if (elem.index == *target.tuple_index) return &elem.info;
+        }
+        return nullptr;
+    }
+
+    static bool is_trackable_tuple_elem_alias(const TupleElemAccess& access, const CfgState& st) {
+        if (access.targets.vars.empty() || access.elem_is_ref) return false;
+        const QualType qt = access.elem_type;
+        if (!qt.isNull()) {
+            const QualType canon = qt.getNonReferenceType().getCanonicalType();
+            if (is_non_owning_view_type(qt) || is_iterator_like_type(qt) ||
+                (canon->isPointerType() && !canon->isFunctionPointerType())) {
+                return true;
+            }
+        }
+        for (const ValueDecl* tvd : access.targets.vars) {
+            if (lookup_alias_target(AliasTarget{tvd, access.index}, st)) return true;
+        }
+        return false;
+    }
 
     static std::optional<unsigned> extract_member_tuple_index(const MemberExpr* me) {
         if (!me) return std::nullopt;
@@ -2431,6 +2491,7 @@ private:
             access.index = *fidx;
             access.base_expr = me->getBase();
             access.is_arrow = me->isArrow();
+            access.elem_is_ref = fd->getType()->isReferenceType();
             access.elem_type = fd->getType().getNonReferenceType();
             return access;
         }
@@ -2445,6 +2506,7 @@ private:
             access.index = *idx;
             access.base_expr = call->getArg(0);
             access.is_arrow = false;
+            access.elem_is_ref = std_get_element_is_reference(call->getArg(0), *idx);
             access.elem_type = call->getType().getNonReferenceType();
             return access;
         }
@@ -2537,11 +2599,10 @@ private:
                     }
                     const AliasVarTargets ptr_targets =
                         resolve_alias_var_ptr_targets(uo->getSubExpr(), st);
-                    if (!ptr_targets.vars.empty()) {
-                        for (const ValueDecl* tvd : ptr_targets.vars) {
-                            const auto ait = st.aliases.find(tvd);
-                            if (ait != st.aliases.end()) {
-                                for (const ContainerKey& ck : ait->second.origins) {
+                    if (!ptr_targets.targets.empty()) {
+                        for (const AliasTarget& target : ptr_targets.targets) {
+                            if (const AliasInfo* info = lookup_alias_target(target, st)) {
+                                for (const ContainerKey& ck : info->origins) {
                                     add_unique_container_key(out, ck);
                                 }
                             }
@@ -2558,7 +2619,7 @@ private:
                     return;
                 }
                 case UO_AddrOf:
-                    if (!resolve_alias_var_targets(uo->getSubExpr(), st).vars.empty()) {
+                    if (!resolve_alias_var_targets(uo->getSubExpr(), st).targets.empty()) {
                         return;
                     }
                     extract_alias_origins(uo->getSubExpr(), st, out, false,
@@ -2591,11 +2652,10 @@ private:
             }
             const AliasVarTargets ptr_targets =
                 resolve_alias_var_ptr_targets(ase->getBase(), st);
-            if (!ptr_targets.vars.empty()) {
-                for (const ValueDecl* tvd : ptr_targets.vars) {
-                    const auto ait = st.aliases.find(tvd);
-                    if (ait != st.aliases.end()) {
-                        for (const ContainerKey& ck : ait->second.origins) {
+            if (!ptr_targets.targets.empty()) {
+                for (const AliasTarget& target : ptr_targets.targets) {
+                    if (const AliasInfo* info = lookup_alias_target(target, st)) {
+                        for (const ContainerKey& ck : info->origins) {
                             add_unique_container_key(out, ck);
                         }
                     }
@@ -2693,7 +2753,7 @@ private:
                          callee->getName() == "addressof") ||
                         callee->getBuiltinID() == Builtin::BI__builtin_addressof;
                     if (is_addressof) {
-                        if (!resolve_alias_var_targets(call->getArg(0), st).vars.empty()) {
+                        if (!resolve_alias_var_targets(call->getArg(0), st).targets.empty()) {
                             return;
                         }
                         extract_alias_origins(call->getArg(0), st, out, false,
@@ -2783,10 +2843,9 @@ private:
             }
             const auto arit = st.alias_refs.find(vd);
             if (arit != st.alias_refs.end()) {
-                for (const ValueDecl* tvd : arit->second.vars) {
-                    const auto tait = st.aliases.find(tvd);
-                    if (tait != st.aliases.end()) {
-                        for (const ContainerKey& ck : tait->second.origins) {
+                for (const AliasTarget& target : arit->second.targets) {
+                    if (const AliasInfo* info = lookup_alias_target(target, st)) {
+                        for (const ContainerKey& ck : info->origins) {
                             add_unique_container_key(out, ck);
                         }
                     }
@@ -3266,9 +3325,10 @@ private:
                 if (it != st.aliases.end() && it->second.is_iterator) return true;
                 const auto arit = st.alias_refs.find(vd);
                 if (arit != st.alias_refs.end()) {
-                    for (const ValueDecl* tvd : arit->second.vars) {
-                        const auto tait = st.aliases.find(tvd);
-                        if (tait != st.aliases.end() && tait->second.is_iterator) return true;
+                    for (const AliasTarget& target : arit->second.targets) {
+                        if (const AliasInfo* info = lookup_alias_target(target, st)) {
+                            if (info->is_iterator) return true;
+                        }
                     }
                 }
             }
@@ -3282,9 +3342,20 @@ private:
             if (op == UO_Deref) {
                 const AliasVarTargets ptr_targets =
                     resolve_alias_var_ptr_targets(uo->getSubExpr(), st);
-                for (const ValueDecl* tvd : ptr_targets.vars) {
-                    const auto ait = st.aliases.find(tvd);
-                    if (ait != st.aliases.end() && ait->second.is_iterator) return true;
+                for (const AliasTarget& target : ptr_targets.targets) {
+                    if (const AliasInfo* info = lookup_alias_target(target, st)) {
+                        if (info->is_iterator) return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+            const AliasVarTargets ptr_targets =
+                resolve_alias_var_ptr_targets(ase->getBase(), st);
+            for (const AliasTarget& target : ptr_targets.targets) {
+                if (const AliasInfo* info = lookup_alias_target(target, st)) {
+                    if (info->is_iterator) return true;
                 }
             }
             return false;
@@ -3372,9 +3443,10 @@ private:
                 if (ait != st.aliases.end() && ait->second.invalidated) return true;
                 const auto arit = st.alias_refs.find(vd);
                 if (arit != st.alias_refs.end()) {
-                    for (const ValueDecl* tvd : arit->second.vars) {
-                        const auto tait = st.aliases.find(tvd);
-                        if (tait != st.aliases.end() && tait->second.invalidated) return true;
+                    for (const AliasTarget& target : arit->second.targets) {
+                        if (const AliasInfo* info = lookup_alias_target(target, st)) {
+                            if (info->invalidated) return true;
+                        }
                     }
                 }
             }
@@ -3385,9 +3457,10 @@ private:
                 case UO_Deref: {
                     const AliasVarTargets ptr_targets =
                         resolve_alias_var_ptr_targets(uo->getSubExpr(), st);
-                    for (const ValueDecl* tvd : ptr_targets.vars) {
-                        const auto ait = st.aliases.find(tvd);
-                        if (ait != st.aliases.end() && ait->second.invalidated) return true;
+                    for (const AliasTarget& target : ptr_targets.targets) {
+                        if (const AliasInfo* info = lookup_alias_target(target, st)) {
+                            if (info->invalidated) return true;
+                        }
                     }
                     return false;
                 }
@@ -3403,9 +3476,10 @@ private:
         if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
             const AliasVarTargets ptr_targets =
                 resolve_alias_var_ptr_targets(ase->getBase(), st);
-            for (const ValueDecl* tvd : ptr_targets.vars) {
-                const auto ait = st.aliases.find(tvd);
-                if (ait != st.aliases.end() && ait->second.invalidated) return true;
+            for (const AliasTarget& target : ptr_targets.targets) {
+                if (const AliasInfo* info = lookup_alias_target(target, st)) {
+                    if (info->invalidated) return true;
+                }
             }
             return false;
         }
@@ -3732,16 +3806,18 @@ private:
         // a local pointer/view/iterator tracked in `local_borrows`).
         AliasVarTargetSet alias_ptr_info;
         extract_alias_var_ptr_targets(ptr_expr, st, alias_ptr_info);
-        if (!alias_ptr_info.vars.empty()) {
-            for (const ValueDecl* v : alias_ptr_info.vars) {
-                if (const auto* vd = dyn_cast<VarDecl>(v)) {
-                    if (is_trackable_callback_var(vd)) {
-                        add_unique_var(res.vars, canonical_var_decl(vd));
-                        continue;
+        if (!alias_ptr_info.targets.empty()) {
+            for (const AliasTarget& target : alias_ptr_info.targets) {
+                if (!target.is_tuple_elem()) {
+                    if (const auto* vd = dyn_cast<VarDecl>(target.var)) {
+                        if (is_trackable_callback_var(vd)) {
+                            add_unique_var(res.vars, canonical_var_decl(vd));
+                            continue;
+                        }
                     }
                 }
                 res.may_be_unknown = true;
-                res.may_escape = true;
+                if (!target.is_tuple_elem()) res.may_escape = true;
             }
             if (alias_ptr_info.may_be_unknown) {
                 res.may_be_unknown = true;
@@ -3823,16 +3899,18 @@ private:
                 }
                 if (vd->getType()->isReferenceType()) {
                     const auto ait = st.alias_refs.find(cvd);
-                    if (ait != st.alias_refs.end() && !ait->second.vars.empty()) {
-                        for (const ValueDecl* v : ait->second.vars) {
-                            if (const auto* target = dyn_cast<VarDecl>(v)) {
-                                if (is_trackable_callback_var(target)) {
-                                    add_unique_var(res.vars, canonical_var_decl(target));
-                                    continue;
+                    if (ait != st.alias_refs.end() && !ait->second.targets.empty()) {
+                        for (const AliasTarget& t : ait->second.targets) {
+                            if (!t.is_tuple_elem()) {
+                                if (const auto* target = dyn_cast<VarDecl>(t.var)) {
+                                    if (is_trackable_callback_var(target)) {
+                                        add_unique_var(res.vars, canonical_var_decl(target));
+                                        continue;
+                                    }
                                 }
                             }
                             res.may_be_unknown = true;
-                            res.may_escape = true;
+                            if (!t.is_tuple_elem()) res.may_escape = true;
                         }
                         if (ait->second.may_be_unknown) {
                             res.may_be_unknown = true;
@@ -4065,9 +4143,14 @@ private:
                     }
                     const auto ait = st.alias_refs.find(vd);
                     if (ait != st.alias_refs.end()) {
-                        for (const ValueDecl* target : ait->second.vars) {
-                            if (st.ref_lambdas.count(target) || st.local_borrows.count(target)) {
+                        for (const AliasTarget& target : ait->second.targets) {
+                            if (!target.is_tuple_elem() &&
+                                (st.ref_lambdas.count(target.var) ||
+                                 st.local_borrows.count(target.var))) {
                                 return true;
+                            }
+                            if (const AliasInfo* info = lookup_alias_target(target, st)) {
+                                if (origin_list_has_local_storage(info->origins)) return true;
                             }
                         }
                     }
@@ -4243,7 +4326,7 @@ private:
     };
 
     struct AliasVarTargets {
-        llvm::SmallVector<const ValueDecl*, 2> vars;
+        llvm::SmallVector<AliasTarget, 2> targets;
         bool is_must_alias = false;
         bool is_direct_or_ref = false;
     };
@@ -4305,6 +4388,33 @@ private:
                 extract_alias_var_targets(call->getArg(0), st, out);
                 return;
             }
+            if (const std::optional<TupleElemAccess> access = extract_tuple_elem_access(call, st)) {
+                if (is_trackable_tuple_elem_alias(*access, st)) {
+                    for (const ValueDecl* tvd : access->targets.vars) {
+                        add_unique_alias_target(out.targets, AliasTarget{tvd, access->index});
+                    }
+                    if (access->targets.may_be_unknown) {
+                        out.may_be_unknown = true;
+                    }
+                    return;
+                }
+            }
+            out.may_be_unknown = true;
+            return;
+        }
+
+        if (const auto* me = dyn_cast<MemberExpr>(e)) {
+            if (const std::optional<TupleElemAccess> access = extract_tuple_elem_access(me, st)) {
+                if (is_trackable_tuple_elem_alias(*access, st)) {
+                    for (const ValueDecl* tvd : access->targets.vars) {
+                        add_unique_alias_target(out.targets, AliasTarget{tvd, access->index});
+                    }
+                    if (access->targets.may_be_unknown) {
+                        out.may_be_unknown = true;
+                    }
+                    return;
+                }
+            }
             out.may_be_unknown = true;
             return;
         }
@@ -4316,16 +4426,14 @@ private:
                 return;
             }
             if (is_trackable_alias_decl(cvd, st)) {
-                add_unique_value(out.vars, cvd);
+                add_unique_alias_target(out.targets, AliasTarget{cvd, std::nullopt});
                 return;
             }
-            if (const auto* vd = dyn_cast<VarDecl>(cvd)) {
-                if (vd->getType()->isReferenceType() && !st.aliases.count(cvd)) {
-                    const auto ait = st.alias_refs.find(cvd);
-                    if (ait != st.alias_refs.end() && !ait->second.vars.empty()) {
-                        out.join_from(ait->second);
-                        return;
-                    }
+            if (!st.aliases.count(cvd)) {
+                const auto ait = st.alias_refs.find(cvd);
+                if (ait != st.alias_refs.end() && !ait->second.targets.empty()) {
+                    out.join_from(ait->second);
+                    return;
                 }
             }
             out.may_be_unknown = true;
@@ -4429,7 +4537,7 @@ private:
                 return;
             }
             const auto pit = st.alias_ptrs.find(cvd);
-            if (pit != st.alias_ptrs.end() && !pit->second.vars.empty()) {
+            if (pit != st.alias_ptrs.end() && !pit->second.targets.empty()) {
                 out.join_from(pit->second);
                 return;
             }
@@ -4449,9 +4557,9 @@ private:
 
         AliasVarTargetSet set;
         extract_alias_var_ptr_targets(ptr_expr, st, set);
-        res.vars = std::move(set.vars);
-        if (!res.vars.empty()) {
-            res.is_must_alias = (!set.may_be_unknown && res.vars.size() == 1);
+        res.targets = std::move(set.targets);
+        if (!res.targets.empty()) {
+            res.is_must_alias = (!set.may_be_unknown && res.targets.size() == 1);
         }
         return res;
     }
@@ -4463,9 +4571,9 @@ private:
 
         AliasVarTargetSet set;
         extract_alias_var_targets(e, st, set);
-        res.vars = std::move(set.vars);
-        if (!res.vars.empty()) {
-            res.is_must_alias = (!set.may_be_unknown && res.vars.size() == 1);
+        res.targets = std::move(set.targets);
+        if (!res.targets.empty()) {
+            res.is_must_alias = (!set.may_be_unknown && res.targets.size() == 1);
             res.is_direct_or_ref = isa<DeclRefExpr>(e);
         }
         return res;
@@ -4624,33 +4732,16 @@ private:
 
     struct SwapAliasSlot {
         AliasVarTargets alias_targets;
-        std::optional<TupleElemAccess> tuple_elem;
 
-        bool has_targets() const {
-            return !alias_targets.vars.empty() ||
-                   (tuple_elem && !tuple_elem->targets.vars.empty());
-        }
+        bool has_targets() const { return !alias_targets.targets.empty(); }
 
         bool is_must_alias() const {
-            if (!alias_targets.vars.empty()) {
-                return alias_targets.is_must_alias && alias_targets.vars.size() == 1;
-            }
-            if (tuple_elem) {
-                return tuple_elem->targets.is_must_alias && tuple_elem->targets.vars.size() == 1;
-            }
-            return false;
+            return alias_targets.is_must_alias && alias_targets.targets.size() == 1;
         }
 
         bool is_same_must_target(const SwapAliasSlot& other) const {
-            if (!is_must_alias() || !other.is_must_alias()) return false;
-            if (!alias_targets.vars.empty() && !other.alias_targets.vars.empty()) {
-                return alias_targets.vars[0] == other.alias_targets.vars[0];
-            }
-            if (tuple_elem && other.tuple_elem) {
-                return tuple_elem->targets.vars[0] == other.tuple_elem->targets.vars[0] &&
-                       tuple_elem->index == other.tuple_elem->index;
-            }
-            return false;
+            return is_must_alias() && other.is_must_alias() &&
+                   alias_targets.targets[0] == other.alias_targets.targets[0];
         }
     };
 
@@ -4660,9 +4751,6 @@ private:
         SwapAliasSlot slot;
         slot.alias_targets = is_arrow ? resolve_alias_var_ptr_targets(e, st)
                                       : resolve_alias_var_targets(e, st);
-        if (slot.alias_targets.vars.empty() && !is_arrow) {
-            slot.tuple_elem = extract_tuple_elem_access(e, st);
-        }
         return slot;
     }
 
@@ -4675,31 +4763,13 @@ private:
         auto collect_slot = [&](const SwapAliasSlot& slot) -> std::optional<AliasInfo> {
             AliasInfo combined;
             bool has_any = false;
-            if (!slot.alias_targets.vars.empty()) {
-                for (const ValueDecl* v : slot.alias_targets.vars) {
-                    const auto it = st.aliases.find(v);
-                    if (it != st.aliases.end()) {
-                        if (!has_any) {
-                            combined = it->second;
-                            has_any = true;
-                        } else {
-                            combined.join_from(it->second);
-                        }
-                    }
-                }
-            } else if (slot.tuple_elem) {
-                const unsigned idx = slot.tuple_elem->index;
-                for (const ValueDecl* v : slot.tuple_elem->targets.vars) {
-                    const auto tit = st.tuple_elem_aliases.find(v);
-                    if (tit == st.tuple_elem_aliases.end()) continue;
-                    for (const TupleElementAlias& elem : tit->second) {
-                        if (elem.index != idx) continue;
-                        if (!has_any) {
-                            combined = elem.info;
-                            has_any = true;
-                        } else {
-                            combined.join_from(elem.info);
-                        }
+            for (const AliasTarget& target : slot.alias_targets.targets) {
+                if (const AliasInfo* info = lookup_alias_target(target, st)) {
+                    if (!has_any) {
+                        combined = *info;
+                        has_any = true;
+                    } else {
+                        combined.join_from(*info);
                     }
                 }
             }
@@ -4708,31 +4778,18 @@ private:
         };
 
         auto apply_slot = [&](const SwapAliasSlot& dst, const std::optional<AliasInfo>& incoming) {
-            if (!dst.alias_targets.vars.empty()) {
-                if (dst.alias_targets.is_must_alias && dst.alias_targets.vars.size() == 1) {
+            if (dst.alias_targets.targets.empty()) return;
+            if (dst.alias_targets.is_must_alias && dst.alias_targets.targets.size() == 1) {
+                const AliasTarget& target = dst.alias_targets.targets[0];
+                if (!target.tuple_index) {
                     if (incoming) {
-                        st.aliases[dst.alias_targets.vars[0]] = *incoming;
+                        st.aliases[target.var] = *incoming;
                     } else {
-                        st.aliases.erase(dst.alias_targets.vars[0]);
+                        st.aliases.erase(target.var);
                     }
-                } else if (incoming) {
-                    for (const ValueDecl* v : dst.alias_targets.vars) {
-                        auto it = st.aliases.find(v);
-                        if (it == st.aliases.end()) {
-                            st.aliases[v] = *incoming;
-                        } else {
-                            it->second.join_from(*incoming);
-                        }
-                    }
-                }
-                return;
-            }
-            if (dst.tuple_elem && !dst.tuple_elem->targets.vars.empty()) {
-                const unsigned idx = dst.tuple_elem->index;
-                if (dst.tuple_elem->targets.is_must_alias &&
-                    dst.tuple_elem->targets.vars.size() == 1) {
-                    const ValueDecl* target = dst.tuple_elem->targets.vars[0];
-                    auto tit = st.tuple_elem_aliases.find(target);
+                } else {
+                    const unsigned idx = *target.tuple_index;
+                    auto tit = st.tuple_elem_aliases.find(target.var);
                     if (tit != st.tuple_elem_aliases.end()) {
                         auto& elems = tit->second;
                         elems.erase(std::remove_if(elems.begin(), elems.end(),
@@ -4749,12 +4806,23 @@ private:
                     } else if (incoming) {
                         TupleElementAliasList elems;
                         add_tuple_elem_alias(elems, idx, *incoming);
-                        st.tuple_elem_aliases[target] = std::move(elems);
+                        st.tuple_elem_aliases[target.var] = std::move(elems);
                     }
-                } else if (incoming) {
-                    for (const ValueDecl* target : dst.tuple_elem->targets.vars) {
-                        add_tuple_elem_alias(st.tuple_elem_aliases[target], idx, *incoming);
+                }
+                return;
+            }
+            if (!incoming) return;
+            for (const AliasTarget& target : dst.alias_targets.targets) {
+                if (!target.tuple_index) {
+                    auto it = st.aliases.find(target.var);
+                    if (it == st.aliases.end()) {
+                        st.aliases[target.var] = *incoming;
+                    } else {
+                        it->second.join_from(*incoming);
                     }
+                } else {
+                    add_tuple_elem_alias(st.tuple_elem_aliases[target.var], *target.tuple_index,
+                                         *incoming);
                 }
             }
         };
@@ -4889,7 +4957,7 @@ private:
 
             AliasVarTargetSet alias_targets;
             extract_alias_var_targets(rhs, st, alias_targets);
-            if (!alias_targets.vars.empty()) {
+            if (!alias_targets.targets.empty()) {
                 st.alias_refs[cvd] = std::move(alias_targets);
                 st.aliases.erase(cvd);
                 st.container_refs.erase(cvd);
@@ -4983,11 +5051,12 @@ private:
 
         st.alias_refs.erase(cvd);
 
-        // Track local pointers to local alias variables (`auto* pit = &it;`, `auto* psv = &sv;`).
+        // Track local pointers to local alias variables or tuple elements
+        // (`auto* pit = &it;`, `auto* pit = &result.first;`, `auto* psv = &sv;`).
         if (vty->isPointerType() && !vty->isFunctionPointerType()) {
             AliasVarTargetSet alias_ptr_targets;
             extract_alias_var_ptr_targets(rhs, st, alias_ptr_targets);
-            if (!alias_ptr_targets.vars.empty()) {
+            if (!alias_ptr_targets.targets.empty()) {
                 st.alias_ptrs[cvd] = std::move(alias_ptr_targets);
                 st.aliases.erase(cvd);
                 st.ptr_aliases.erase(cvd);
@@ -5052,9 +5121,11 @@ private:
         const bool is_ref_to_obj = is_reference_to_existing_object(dd);
         ContainerKeyList elem_origins;
         ContainerKeyList dd_container_keys;
+        TupleVarTargets init_tuple_vars;
         if (is_ref_to_obj) {
             extract_alias_origins(init, st, elem_origins, false, /*lvalue_address=*/true);
             extract_container_keys(init, st, dd_container_keys);
+            init_tuple_vars = resolve_tuple_var_targets(init, st, false);
         }
 
         TupleElementAliasList tuple_elems;
@@ -5079,6 +5150,30 @@ private:
             const bool is_iter_or_ptr =
                 is_iterator_like_type(bty) ||
                 (bcanon->isPointerType() && !bcanon->isFunctionPointerType());
+
+            // Reference structured bindings to a tracked local pair/tuple (`auto& [it, ok] = res;`)
+            // retain dynamic element identity so mutations through `it` or `res.first` stay in sync.
+            if (is_ref_to_obj && !init_tuple_vars.vars.empty() && elem_origins.empty() &&
+                !bty->isReferenceType()) {
+                bool has_tracked_elem = is_non_owning_view_type(bty) || is_iter_or_ptr;
+                if (!has_tracked_elem) {
+                    for (const ValueDecl* tvd : init_tuple_vars.vars) {
+                        if (lookup_alias_target(AliasTarget{tvd, cur_idx}, st)) {
+                            has_tracked_elem = true;
+                            break;
+                        }
+                    }
+                }
+                if (has_tracked_elem) {
+                    AliasVarTargetSet ref_targets;
+                    for (const ValueDecl* tvd : init_tuple_vars.vars) {
+                        add_unique_alias_target(ref_targets.targets, AliasTarget{tvd, cur_idx});
+                    }
+                    ref_targets.may_be_unknown = init_tuple_vars.may_be_unknown;
+                    st.alias_refs[cbd] = std::move(ref_targets);
+                    continue;
+                }
+            }
             bool bound_from_tuple = false;
             for (const TupleElementAlias& entry : tuple_elems) {
                 if (entry.index != cur_idx) continue;
@@ -5306,11 +5401,12 @@ private:
             if (!invalidated_alias) {
                 const auto arit = st.alias_refs.find(cvd);
                 if (arit != st.alias_refs.end()) {
-                    for (const ValueDecl* target : arit->second.vars) {
-                        const auto tait = st.aliases.find(target);
-                        if (tait != st.aliases.end() && tait->second.invalidated) {
-                            invalidated_alias = true;
-                            break;
+                    for (const AliasTarget& target : arit->second.targets) {
+                        if (const AliasInfo* info = lookup_alias_target(target, st)) {
+                            if (info->invalidated) {
+                                invalidated_alias = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -5371,14 +5467,15 @@ private:
                                            bool emit_diags) {
         if (!emit_diags || !ptr_expr) return;
         const AliasVarTargets targets = resolve_alias_var_ptr_targets(ptr_expr, st);
-        for (const ValueDecl* target : targets.vars) {
-            const auto ait = st.aliases.find(target);
-            if (ait != st.aliases.end() && ait->second.invalidated) {
-                emit_diag(diag_loc,
-                          DiagKind::InvalidatedAlias,
-                          "use of iterator, pointer, or view invalidated by container mutation",
-                          diag_range);
-                return;
+        for (const AliasTarget& target : targets.targets) {
+            if (const AliasInfo* info = lookup_alias_target(target, st)) {
+                if (info->invalidated) {
+                    emit_diag(diag_loc,
+                              DiagKind::InvalidatedAlias,
+                              "use of iterator, pointer, or view invalidated by container mutation",
+                              diag_range);
+                    return;
+                }
             }
         }
     }
@@ -5509,6 +5606,35 @@ private:
         }
     }
 
+    void update_alias_targets(const AliasVarTargets& dst,
+                              QualType slot_ty,
+                              const Expr* rhs,
+                              CfgState& st) const {
+        if (dst.targets.empty() || !rhs) return;
+        if (dst.is_must_alias && dst.targets.size() == 1) {
+            const AliasTarget& target = dst.targets[0];
+            if (!target.tuple_index) {
+                update_alias_for_decl(target.var, rhs, st);
+            } else {
+                TupleVarTargets single;
+                single.vars.push_back(target.var);
+                single.is_must_alias = true;
+                update_tuple_elem_for_targets(single, *target.tuple_index, slot_ty, rhs, st);
+            }
+            return;
+        }
+        for (const AliasTarget& target : dst.targets) {
+            if (!target.tuple_index) {
+                weak_update_alias_for_decl(target.var, rhs, st);
+            } else {
+                TupleVarTargets weak_target;
+                weak_target.vars.push_back(target.var);
+                weak_target.is_must_alias = false;
+                update_tuple_elem_for_targets(weak_target, *target.tuple_index, slot_ty, rhs, st);
+            }
+        }
+    }
+
     void check_lvalue_without_target_checks(const Expr* e,
                                             CfgState& st,
                                             bool emit_diags,
@@ -5525,7 +5651,7 @@ private:
         if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
             const bool suppress_uam = skip_uam && !resolve_movable_targets(dre, st).vars.empty();
             const bool suppress_alias =
-                skip_invalidated_alias && !resolve_alias_var_targets(dre, st).vars.empty();
+                skip_invalidated_alias && !resolve_alias_var_targets(dre, st).targets.empty();
             if (suppress_uam || suppress_alias) {
                 check_decl_ref_use(dre, st, emit_diags, !suppress_alias, !suppress_uam);
                 return;
@@ -5533,6 +5659,22 @@ private:
             check_and_transfer(dre, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
                                false);
             return;
+        }
+
+        if (skip_invalidated_alias) {
+            if (const std::optional<TupleElemAccess> access = extract_tuple_elem_access(e, st)) {
+                if (is_trackable_tuple_elem_alias(*access, st)) {
+                    check_and_transfer(access->base_expr, st, emit_diags, current_fn, cfg_stmts,
+                                       unevaluated_stmts, false);
+                    if (access->is_arrow && !st.halted()) {
+                        check_moved_ptr_deref(access->base_expr, e->getExprLoc(),
+                                              e->getSourceRange(), st, emit_diags);
+                        check_invalidated_alias_ptr_deref(access->base_expr, e->getExprLoc(),
+                                                          e->getSourceRange(), st, emit_diags);
+                    }
+                    return;
+                }
+            }
         }
 
         if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
@@ -5666,7 +5808,7 @@ private:
         if (lhs_vd && !lhs_is_ref && lhs_vd->getType()->isPointerType() &&
             !lhs_vd->getType()->isFunctionPointerType()) {
             const bool skip_rhs_uam = !resolve_movable_ptr_targets(rhs, st).vars.empty();
-            const bool skip_rhs_alias = !resolve_alias_var_ptr_targets(rhs, st).vars.empty();
+            const bool skip_rhs_alias = !resolve_alias_var_ptr_targets(rhs, st).targets.empty();
             if (skip_rhs_uam || skip_rhs_alias) {
                 check_ptr_expr_without_target_checks(rhs, st, emit_diags, current_fn, cfg_stmts,
                                                      unevaluated_stmts, skip_rhs_uam,
@@ -5696,7 +5838,7 @@ private:
         // `std::get<0>(result) = m.begin();`) overwrites the slot rather than reading its old
         // invalidated/moved value.
         const bool skip_lhs_uam = !lhs_movable.vars.empty();
-        const bool skip_lhs_alias = !lhs_alias.vars.empty();
+        const bool skip_lhs_alias = !lhs_alias.targets.empty();
         if (is_arrow_lhs) {
             if (skip_lhs_uam || skip_lhs_alias) {
                 check_ptr_expr_without_target_checks(lhs, st, emit_diags, current_fn, cfg_stmts,
@@ -5779,14 +5921,16 @@ private:
         }
         if (lhs_vd && !lhs_is_ref) {
             update_alias_for_decl(lhs_vd, rhs, st);
-        } else if (!lhs_alias.vars.empty()) {
-            if (lhs_alias.is_must_alias && lhs_alias.vars.size() == 1) {
-                update_alias_for_decl(lhs_alias.vars[0], rhs, st);
-            } else {
-                for (const ValueDecl* target_vd : lhs_alias.vars) {
-                    weak_update_alias_for_decl(target_vd, rhs, st);
+        } else if (!lhs_alias.targets.empty()) {
+            QualType lhs_slot_ty;
+            if (lhs) {
+                QualType lty = lhs->getType().getNonReferenceType();
+                if (is_arrow_lhs && !lty.isNull() && lty->isPointerType()) {
+                    lty = lty->getPointeeType().getNonReferenceType();
                 }
+                lhs_slot_ty = lty;
             }
+            update_alias_targets(lhs_alias, lhs_slot_ty, rhs, st);
         } else if (lhs_tuple_elem && !lhs_tuple_elem->targets.vars.empty()) {
             update_tuple_elem_for_targets(lhs_tuple_elem->targets, lhs_tuple_elem->index,
                                           lhs_tuple_elem->elem_type, rhs, st);
@@ -6033,7 +6177,7 @@ private:
                     const QualType vty = vd->getType();
                     if (vty->isReferenceType()) {
                         const bool skip_uam = !resolve_movable_targets(init, st).vars.empty();
-                        const bool skip_alias = !resolve_alias_var_targets(init, st).vars.empty();
+                        const bool skip_alias = !resolve_alias_var_targets(init, st).targets.empty();
                         if (skip_uam || skip_alias) {
                             check_lvalue_without_target_checks(init, st, emit_diags, current_fn,
                                                                cfg_stmts, unevaluated_stmts,
@@ -6045,7 +6189,7 @@ private:
                     } else if (vty->isPointerType() && !vty->isFunctionPointerType()) {
                         const bool skip_uam = !resolve_movable_ptr_targets(init, st).vars.empty();
                         const bool skip_alias =
-                            !resolve_alias_var_ptr_targets(init, st).vars.empty();
+                            !resolve_alias_var_ptr_targets(init, st).targets.empty();
                         if (skip_uam || skip_alias) {
                             check_ptr_expr_without_target_checks(init, st, emit_diags, current_fn,
                                                                  cfg_stmts, unevaluated_stmts,
@@ -6608,14 +6752,10 @@ private:
                     st.invalidate_containers(cks);
                 }
                 const AliasVarTargets obj_alias = resolve_alias_var_targets(call->getArg(0), st);
-                if (!obj_alias.vars.empty()) {
-                    if (obj_alias.is_must_alias && obj_alias.vars.size() == 1) {
-                        update_alias_for_decl(obj_alias.vars[0], call->getArg(1), st);
-                    } else {
-                        for (const ValueDecl* tvd : obj_alias.vars) {
-                            weak_update_alias_for_decl(tvd, call->getArg(1), st);
-                        }
-                    }
+                if (!obj_alias.targets.empty()) {
+                    update_alias_targets(obj_alias,
+                                         call->getArg(0)->getType().getNonReferenceType(),
+                                         call->getArg(1), st);
                 } else if (const std::optional<TupleElemAccess> obj_tuple_elem =
                                extract_tuple_elem_access(call->getArg(0), st)) {
                     update_tuple_elem_for_targets(obj_tuple_elem->targets, obj_tuple_elem->index,
@@ -6693,13 +6833,28 @@ private:
                                 bool emit_diags,
                                 const FunctionDecl* fn,
                                 const llvm::DenseSet<const Stmt*>& cfg_stmts,
-                                const llvm::DenseSet<const Stmt*>& unevaluated_stmts) {
+                                const llvm::DenseSet<const Stmt*>& unevaluated_stmts,
+                                CfgState* pre_last_state = nullptr,
+                                CfgState* eh_pre_state = nullptr) {
+        auto maybe_record_throwing_stmt_pre_state = [&](const Stmt* s) {
+            if (!eh_pre_state || !s) return;
+            const auto* expr = dyn_cast<Expr>(s);
+            if (!expr) return;
+            const Expr* stripped = strip_transparent(expr);
+            if (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(stripped)) {
+                if (!is_nothrow_ctor_expr(ctor)) {
+                    eh_pre_state->join_from(cur);
+                }
+            }
+        };
         for (const CFGElement& elem : *b) {
             if (cur.halted()) break;
             if (const auto cfg_init = elem.getAs<CFGInitializer>()) {
                 if (const CXXCtorInitializer* init = cfg_init->getInitializer()) {
                     if (const Expr* init_expr = init->getInit()) {
                         if (!unevaluated_stmts.count(init_expr)) {
+                            if (pre_last_state) *pre_last_state = cur;
+                            maybe_record_throwing_stmt_pre_state(init_expr);
                             check_and_transfer(init_expr, cur, emit_diags, fn, cfg_stmts,
                                                unevaluated_stmts, true);
                             if (!cur.halted() && init->isMemberInitializer()) {
@@ -6711,6 +6866,8 @@ private:
             } else if (const auto cfg_stmt = elem.getAs<CFGStmt>()) {
                 const Stmt* cfg_s = cfg_stmt->getStmt();
                 if (!unevaluated_stmts.count(cfg_s)) {
+                    if (pre_last_state) *pre_last_state = cur;
+                    maybe_record_throwing_stmt_pre_state(cfg_s);
                     check_and_transfer(cfg_s, cur, emit_diags, fn, cfg_stmts, unevaluated_stmts,
                                        true);
                 }
@@ -6719,6 +6876,8 @@ private:
         if (!cur.halted()) {
             if (const Stmt* term = b->getTerminatorCondition()) {
                 if (!cfg_stmts.count(term) && !unevaluated_stmts.count(term)) {
+                    if (pre_last_state) *pre_last_state = cur;
+                    maybe_record_throwing_stmt_pre_state(term);
                     check_and_transfer(term, cur, emit_diags, fn, cfg_stmts, unevaluated_stmts,
                                        true);
                 }
@@ -6802,16 +6961,90 @@ private:
         // Collect top-level CFGStmt pointers so parent expressions do not re-evaluate
         // sub-expressions that were already evaluated in their own CFG blocks.
         // Also record `std::get<I>(pair)` calls that appear directly as the LHS of an
-        // assignment (`std::get<0>(res) = m.begin()`), since Clang's CFG emits the call
-        // as its own CFGStmt before the enclosing assignment operator.
+        // assignment (`std::get<0>(res) = m.begin()`), as the initializer of a local
+        // reference to a trackable alias slot (`auto& it = std::get<0>(res);`), or as the
+        // operand of `&`/`std::addressof` (`auto* pit = &std::get<0>(res);`), since Clang's
+        // CFG emits the call as its own CFGStmt before the enclosing expression.
         llvm::DenseSet<const Stmt*> cfg_stmts;
         assign_lhs_std_get_calls.clear();
-        auto record_assign_lhs_std_get = [&](const Expr* lhs) {
-            if (const auto* lhs_call = dyn_cast_or_null<CallExpr>(strip_place_casts(lhs))) {
-                if (extract_std_get_index(lhs_call).has_value()) {
-                    assign_lhs_std_get_calls.insert(lhs_call);
+        auto record_suppressed_std_get = [&](const Expr* expr, bool require_trackable) {
+            auto visit = [&](auto& self, const Expr* e) -> void {
+                e = strip_place_casts(e);
+                if (!e) return;
+                if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+                    self(self, cond->getTrueExpr());
+                    self(self, cond->getFalseExpr());
+                    return;
                 }
-            }
+                if (const auto* call = dyn_cast<CallExpr>(e)) {
+                    if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+                        self(self, call->getArg(0));
+                        return;
+                    }
+                    if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
+                        if (!require_trackable ||
+                            (!std_get_element_is_reference(call->getArg(0), *idx) &&
+                             can_hold_container_alias(call->getType().getNonReferenceType()))) {
+                            assign_lhs_std_get_calls.insert(call);
+                        }
+                    }
+                }
+            };
+            visit(visit, expr);
+        };
+        auto record_suppressed_std_get_ptr = [&](const Expr* expr) {
+            auto visit = [&](auto& self, const Expr* e) -> void {
+                while (e) {
+                    e = strip_transparent(e);
+                    if (!e) return;
+                    if (const auto* cast = dyn_cast<CastExpr>(e)) {
+                        switch (cast->getCastKind()) {
+                            case CK_LValueToRValue:
+                            case CK_NoOp:
+                            case CK_DerivedToBase:
+                            case CK_UncheckedDerivedToBase:
+                            case CK_BaseToDerived:
+                            case CK_AddressSpaceConversion:
+                                e = cast->getSubExpr();
+                                continue;
+                            default:
+                                return;
+                        }
+                    }
+                    break;
+                }
+                if (!e) return;
+                if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+                    self(self, cond->getTrueExpr());
+                    self(self, cond->getFalseExpr());
+                    return;
+                }
+                if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+                    if (uo->getOpcode() == UO_AddrOf) {
+                        record_suppressed_std_get(uo->getSubExpr(), /*require_trackable=*/true);
+                    }
+                    return;
+                }
+                if (const auto* call = dyn_cast<CallExpr>(e)) {
+                    if (call->getNumArgs() == 1) {
+                        if (is_std_move_or_forward_call(call)) {
+                            self(self, call->getArg(0));
+                            return;
+                        }
+                        if (const FunctionDecl* callee = call->getDirectCallee()) {
+                            const bool is_addressof =
+                                (callee->isInStdNamespace() && callee->getIdentifier() &&
+                                 callee->getName() == "addressof") ||
+                                callee->getBuiltinID() == Builtin::BI__builtin_addressof;
+                            if (is_addressof) {
+                                record_suppressed_std_get(call->getArg(0),
+                                                          /*require_trackable=*/true);
+                            }
+                        }
+                    }
+                }
+            };
+            visit(visit, expr);
         };
         for (const CFGBlock* b : *cfg) {
             if (!b || !reachable.test(b->getBlockID())) continue;
@@ -6821,16 +7054,53 @@ private:
                     cfg_stmts.insert(cs);
                     if (const auto* bo = dyn_cast<BinaryOperator>(cs)) {
                         if (bo->getOpcode() == BO_Assign) {
-                            record_assign_lhs_std_get(bo->getLHS());
+                            record_suppressed_std_get(bo->getLHS(), /*require_trackable=*/false);
+                            const QualType lty =
+                                bo->getLHS()->getType().getNonReferenceType().getCanonicalType();
+                            if (lty->isPointerType() && !lty->isFunctionPointerType()) {
+                                record_suppressed_std_get_ptr(bo->getRHS());
+                            }
                         }
                     } else if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(cs)) {
                         if (ocall->getOperator() == OO_Equal && ocall->getNumArgs() == 2) {
-                            record_assign_lhs_std_get(ocall->getArg(0));
+                            record_suppressed_std_get(ocall->getArg(0),
+                                                      /*require_trackable=*/false);
                         }
                     } else if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(cs)) {
                         const CXXMethodDecl* md = mcall->getMethodDecl();
                         if (md && md->getOverloadedOperator() == OO_Equal) {
-                            record_assign_lhs_std_get(mcall->getImplicitObjectArgument());
+                            record_suppressed_std_get(mcall->getImplicitObjectArgument(),
+                                                      /*require_trackable=*/false);
+                        }
+                    } else if (const auto* ds = dyn_cast<DeclStmt>(cs)) {
+                        for (const Decl* d : ds->decls()) {
+                            const auto* vd = dyn_cast<VarDecl>(d);
+                            if (!vd || !vd->getInit()) continue;
+                            const QualType vty = vd->getType();
+                            if (vty->isReferenceType()) {
+                                record_suppressed_std_get(vd->getInit(),
+                                                          /*require_trackable=*/true);
+                            } else if (vty->isPointerType() && !vty->isFunctionPointerType()) {
+                                record_suppressed_std_get_ptr(vd->getInit());
+                            }
+                        }
+                    } else if (const auto* uo = dyn_cast<UnaryOperator>(cs)) {
+                        if (uo->getOpcode() == UO_AddrOf) {
+                            record_suppressed_std_get(uo->getSubExpr(),
+                                                      /*require_trackable=*/true);
+                        }
+                    } else if (const auto* call = dyn_cast<CallExpr>(cs)) {
+                        if (call->getNumArgs() == 1) {
+                            if (const FunctionDecl* callee = call->getDirectCallee()) {
+                                const bool is_addressof =
+                                    (callee->isInStdNamespace() && callee->getIdentifier() &&
+                                     callee->getName() == "addressof") ||
+                                    callee->getBuiltinID() == Builtin::BI__builtin_addressof;
+                                if (is_addressof) {
+                                    record_suppressed_std_get(call->getArg(0),
+                                                              /*require_trackable=*/true);
+                                }
+                            }
                         }
                     }
                 }
@@ -6879,7 +7149,46 @@ private:
             CfgState cur = in_states[bid];
             cur.terminated = false;
             cur.threw = false;
-            process_block_elements(b, cur, false, fn, cfg_stmts, unevaluated_stmts);
+
+            const bool b_is_try_dispatch = isa_and_nonnull<CXXTryStmt>(b->getTerminatorStmt());
+            bool has_eh_succ = false;
+            if (!b_is_try_dispatch) {
+                for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                    const CFGBlock* s = succ.getReachableBlock();
+                    if (s && reachable.test(s->getBlockID()) &&
+                        isa_and_nonnull<CXXTryStmt>(s->getTerminatorStmt()) &&
+                        !is_spurious_nothrow_eh_edge(b, s)) {
+                        has_eh_succ = true;
+                        break;
+                    }
+                }
+            }
+
+            CfgState pre_last;
+            CfgState eh_pre;
+            if (has_eh_succ) {
+                pre_last = cur;
+                process_block_elements(b, cur, false, fn, cfg_stmts, unevaluated_stmts, &pre_last,
+                                       &eh_pre);
+            } else {
+                process_block_elements(b, cur, false, fn, cfg_stmts, unevaluated_stmts);
+            }
+
+            // On an implicit exceptional edge from a potentially-throwing call/statement to a
+            // try-dispatch block, the call may have thrown before completing its post-call
+            // state restoration (e.g., SAFECPP_OUT_PARAM, resetting method, or operator=),
+            // or partway through after mutating/consuming arguments. Join the pre-call state
+            // (and any pre-states before potentially-throwing constructors in the same block)
+            // with the post-call state along the EH edge while keeping the normal successor
+            // edge at the post-call state `cur`.
+            std::optional<CfgState> eh_cur;
+            if (has_eh_succ && !cur.threw) {
+                eh_cur = cur;
+                eh_cur->join_from(pre_last);
+                if (eh_pre.initialized) {
+                    eh_cur->join_from(eh_pre);
+                }
+            }
 
             for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
                 const CFGBlock* s = succ.getReachableBlock();
@@ -6893,8 +7202,11 @@ private:
                     if (!is_exception_target) continue;
                 }
 
+                const bool is_eh_dispatch =
+                    !b_is_try_dispatch && isa_and_nonnull<CXXTryStmt>(s->getTerminatorStmt());
+                const CfgState& edge_state = (is_eh_dispatch && eh_cur) ? *eh_cur : cur;
                 const unsigned sid = s->getBlockID();
-                if (in_states[sid].join_from(cur)) {
+                if (in_states[sid].join_from(edge_state)) {
                     if (!in_worklist.test(sid)) {
                         in_worklist.set(sid);
                         worklist.push_back(s);

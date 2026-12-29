@@ -8062,6 +8062,33 @@ int ok_argument_constructor_established_common_sequence() {
     return u.b.x;
 }
 
+struct NestedConstructorUninitializedHolder {
+    ConstructorUninitializedU u;
+};
+
+int reject_nested_default_constructor_without_active_member() {
+    NestedConstructorUninitializedHolder h;
+    return h.u.a.x;  // expected-warning {{read from uninitialized union member 'a'}}
+}
+
+struct NestedConstructorInitializedHolder {
+    ConstructorCisU u;
+};
+
+int ok_nested_default_constructor_established_common_sequence() {
+    NestedConstructorInitializedHolder h;
+    return h.u.b.x;
+}
+
+struct NestedConstructorOpaqueHolder {
+    ConstructorOpaqueCisU u;
+};
+
+int reject_nested_opaque_constructor_common_sequence() {
+    NestedConstructorOpaqueHolder h;
+    return h.u.a.x;  // expected-warning {{unproven active union member 'a' on read}}
+}
+
 union ConstructorAnonymousMemberU {
     union {
         int a;

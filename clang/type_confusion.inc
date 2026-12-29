@@ -692,6 +692,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 continue;
             }
             if (const auto* uo = dyn_cast<UnaryOperator>(cur); uo && uo->getOpcode() == UO_Deref) {
+                if (const auto* address = dyn_cast<UnaryOperator>(strip_trivial(uo->getSubExpr()));
+                    address && address->getOpcode() == UO_AddrOf) {
+                    cur = address->getSubExpr();
+                    continue;
+                }
                 if (!isa<CXXThisExpr>(uo->getSubExpr()->IgnoreParenImpCasts())) {
                     rev.push_back(nullptr);
                 }
@@ -989,6 +994,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 continue;
             }
             if (const auto* uo = dyn_cast<UnaryOperator>(cur); uo && uo->getOpcode() == UO_Deref) {
+                if (const auto* address = dyn_cast<UnaryOperator>(strip_trivial(uo->getSubExpr()));
+                    address && address->getOpcode() == UO_AddrOf) {
+                    cur = address->getSubExpr();
+                    continue;
+                }
                 if (!isa<CXXThisExpr>(uo->getSubExpr()->IgnoreParenImpCasts())) {
                     rev.push_back({nullptr, true, false});
                 }

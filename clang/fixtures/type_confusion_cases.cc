@@ -7899,6 +7899,29 @@ int reject_address_whole_destructor(ArrowDtorUnion& u) {
     return u.a.x;  // expected-warning {{unproven active union member 'a' on read}}
 }
 
+int reject_dereferenced_address_alternative_destructor() {
+    union {
+        struct A { int x; } a;
+        struct B { int x; } b;
+    } u{.a = {1}};
+    (*(&u.a)).~A();
+    return u.a.x;  // expected-warning {{unproven active union member 'a' on read}}
+}
+
+int ok_dereferenced_address_alternative_access() {
+    union {
+        struct A { int x; } a;
+        struct B { int x; } b;
+    } u{.a = {1}};
+    return (*(&u.a)).x;
+}
+
+int reject_repeated_dereferenced_address_whole_destructor() {
+    ArrowDtorUnion u{.a = {1}};
+    (*(&(*(&u)))).~ArrowDtorUnion();
+    return u.a.x;  // expected-warning {{unproven active union member 'a' on read}}
+}
+
 int reject_conditional_pointer_whole_destructor(bool c, ArrowDtorUnion* p,
                                                  ArrowDtorUnion* q) {
     p->a.x = 1;

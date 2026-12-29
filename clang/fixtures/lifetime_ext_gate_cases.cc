@@ -239,8 +239,10 @@ public:
     }
 
     iterator begin() { return iterator{buf_}; }
+    const_iterator begin() const { return const_iterator{buf_}; }
     const_iterator cbegin() const { return const_iterator{buf_}; }
     iterator end() { return iterator{buf_ + sz_}; }
+    const_iterator end() const { return const_iterator{buf_ + sz_}; }
     const_iterator cend() const { return const_iterator{buf_ + sz_}; }
     iterator rbegin() { return iterator{buf_}; }
     iterator rend() { return iterator{buf_}; }
@@ -257,8 +259,9 @@ public:
     void push_back(const T&) { ++sz_; }
     void push_back(T&&) { ++sz_; }
     template <typename... Args>
-    void emplace_back(Args&&...) {
+    T& emplace_back(Args&&...) {
         ++sz_;
+        return buf_[sz_ - 1];
     }
     void pop_back() {
         if (sz_ > 0) --sz_;
@@ -275,6 +278,10 @@ public:
     iterator erase(iterator pos) {
         if (sz_ > 0) --sz_;
         return pos;
+    }
+    iterator erase(iterator first, iterator) {
+        if (sz_ > 0) --sz_;
+        return first;
     }
     void clear() { sz_ = 0; }
     void resize(size_t n) { sz_ = n; }
@@ -381,11 +388,31 @@ public:
     iterator begin() { return iterator{buf_}; }
     iterator end() { return iterator{buf_ + sz_}; }
     T& front() { return buf_[0]; }
+    T& back() { return buf_[sz_ - 1]; }
+    T& operator[](size_t i) { return buf_[i]; }
     void push_front(const T&) { ++sz_; }
+    void push_back(const T&) { ++sz_; }
     template <typename... Args>
-    void emplace_front(Args&&...) {
+    T& emplace_front(Args&&...) {
         ++sz_;
+        return buf_[0];
     }
+    template <typename... Args>
+    T& emplace_back(Args&&...) {
+        ++sz_;
+        return buf_[sz_ - 1];
+    }
+    void pop_front() {
+        if (sz_ > 0) --sz_;
+    }
+    void pop_back() {
+        if (sz_ > 0) --sz_;
+    }
+    iterator insert(iterator pos, const T&) {
+        ++sz_;
+        return pos;
+    }
+    void clear() { sz_ = 0; }
     template <typename R>
     void prepend_range(R&&) {
         ++sz_;
@@ -422,8 +449,10 @@ public:
     }
 
     iterator begin() { return iterator{buf_}; }
+    const_iterator begin() const { return const_iterator{buf_}; }
     const_iterator cbegin() const { return const_iterator{buf_}; }
     iterator end() { return iterator{buf_ + sz_}; }
+    const_iterator end() const { return const_iterator{buf_ + sz_}; }
     const_iterator cend() const { return const_iterator{buf_ + sz_}; }
     T& front() { return buf_[0]; }
     T& back() { return buf_[sz_ - 1]; }
@@ -432,12 +461,14 @@ public:
     void push_back(const T&) { ++sz_; }
     void push_front(const T&) { ++sz_; }
     template <typename... Args>
-    void emplace_back(Args&&...) {
+    T& emplace_back(Args&&...) {
         ++sz_;
+        return buf_[sz_ - 1];
     }
     template <typename... Args>
-    void emplace_front(Args&&...) {
+    T& emplace_front(Args&&...) {
         ++sz_;
+        return buf_[0];
     }
     iterator insert(iterator pos, const T&) {
         ++sz_;
@@ -538,8 +569,9 @@ public:
 
     void push_front(const T&) { ++sz_; }
     template <typename... Args>
-    void emplace_front(Args&&...) {
+    T& emplace_front(Args&&...) {
         ++sz_;
+        return buf_[0];
     }
     iterator insert_after(iterator pos, const T&) {
         ++sz_;
@@ -872,6 +904,398 @@ template <typename C>
 auto data(C& c) {
     return c.data();
 }
+
+namespace execution {
+struct parallel_policy {};
+inline constexpr parallel_policy par{};
+}  // namespace execution
+
+template <typename It, typename T>
+It find(It first, It, const T&) {
+    return first;
+}
+template <typename Policy, typename It, typename T>
+It find(Policy&&, It first, It, const T&) {
+    return first;
+}
+template <typename It, typename Pred>
+It find_if(It first, It, Pred) {
+    return first;
+}
+template <typename It, typename Pred>
+It find_if_not(It first, It, Pred) {
+    return first;
+}
+template <typename It1, typename It2>
+It1 find_end(It1 first1, It1, It2, It2) {
+    return first1;
+}
+template <typename It1, typename It2>
+It1 find_first_of(It1 first1, It1, It2, It2) {
+    return first1;
+}
+template <typename It>
+It adjacent_find(It first, It) {
+    return first;
+}
+template <typename It1, typename It2>
+It1 search(It1 first1, It1, It2, It2) {
+    return first1;
+}
+template <typename It, typename Size, typename T>
+It search_n(It first, It, Size, const T&) {
+    return first;
+}
+template <typename It, typename T>
+It lower_bound(It first, It, const T&) {
+    return first;
+}
+template <typename It, typename T>
+It upper_bound(It first, It, const T&) {
+    return first;
+}
+template <typename It>
+It min_element(It first, It) {
+    return first;
+}
+template <typename It>
+It max_element(It first, It) {
+    return first;
+}
+template <typename It, typename Pred>
+It partition_point(It first, It, Pred) {
+    return first;
+}
+template <typename It>
+It is_sorted_until(It first, It) {
+    return first;
+}
+template <typename It>
+It is_heap_until(It first, It) {
+    return first;
+}
+template <typename It, typename T>
+It remove(It first, It, const T&) {
+    return first;
+}
+template <typename It, typename Pred>
+It remove_if(It first, It, Pred) {
+    return first;
+}
+template <typename It>
+It unique(It first, It) {
+    return first;
+}
+template <typename It, typename Pred>
+It partition(It first, It, Pred) {
+    return first;
+}
+template <typename It, typename Pred>
+It stable_partition(It first, It, Pred) {
+    return first;
+}
+template <typename It>
+It rotate(It first, It, It) {
+    return first;
+}
+template <typename OutIt, typename Size, typename T>
+OutIt fill_n(OutIt first, Size, const T&) {
+    return first;
+}
+template <typename InIt, typename OutIt>
+OutIt copy(InIt, InIt, OutIt d_first) {
+    return d_first;
+}
+template <typename Policy, typename InIt, typename OutIt>
+OutIt copy(Policy&&, InIt, InIt, OutIt d_first) {
+    return d_first;
+}
+template <typename InIt, typename OutIt, typename Pred>
+OutIt copy_if(InIt, InIt, OutIt d_first, Pred) {
+    return d_first;
+}
+template <typename InIt, typename Size, typename OutIt>
+OutIt copy_n(InIt, Size, OutIt result) {
+    return result;
+}
+template <typename BiIt1, typename BiIt2>
+BiIt2 copy_backward(BiIt1, BiIt1, BiIt2 d_last) {
+    return d_last;
+}
+template <typename InIt, typename OutIt>
+OutIt move(InIt, InIt, OutIt d_first) {
+    return d_first;
+}
+template <typename BiIt1, typename BiIt2>
+BiIt2 move_backward(BiIt1, BiIt1, BiIt2 d_last) {
+    return d_last;
+}
+template <typename InIt, typename OutIt, typename UnaryOp>
+OutIt transform(InIt, InIt, OutIt d_first, UnaryOp) {
+    return d_first;
+}
+template <typename InIt1, typename InIt2, typename OutIt, typename BinaryOp>
+OutIt transform(InIt1, InIt1, InIt2, OutIt d_first, BinaryOp) {
+    return d_first;
+}
+template <typename Policy, typename InIt1, typename InIt2, typename OutIt, typename BinaryOp>
+OutIt transform(Policy&&, InIt1, InIt1, InIt2, OutIt d_first, BinaryOp) {
+    return d_first;
+}
+template <typename InIt, typename OutIt, typename T>
+OutIt replace_copy(InIt, InIt, OutIt d_first, const T&, const T&) {
+    return d_first;
+}
+template <typename InIt, typename OutIt, typename Pred, typename T>
+OutIt replace_copy_if(InIt, InIt, OutIt d_first, Pred, const T&) {
+    return d_first;
+}
+template <typename InIt, typename OutIt, typename T>
+OutIt remove_copy(InIt, InIt, OutIt d_first, const T&) {
+    return d_first;
+}
+template <typename InIt, typename OutIt, typename Pred>
+OutIt remove_copy_if(InIt, InIt, OutIt d_first, Pred) {
+    return d_first;
+}
+template <typename InIt, typename OutIt>
+OutIt unique_copy(InIt, InIt, OutIt d_first) {
+    return d_first;
+}
+template <typename BiIt, typename OutIt>
+OutIt reverse_copy(BiIt, BiIt, OutIt d_first) {
+    return d_first;
+}
+template <typename FwdIt, typename OutIt>
+OutIt rotate_copy(FwdIt, FwdIt, FwdIt, OutIt d_first) {
+    return d_first;
+}
+template <typename InIt1, typename InIt2, typename OutIt>
+OutIt set_union(InIt1, InIt1, InIt2, InIt2, OutIt d_first) {
+    return d_first;
+}
+template <typename InIt1, typename InIt2, typename OutIt>
+OutIt set_intersection(InIt1, InIt1, InIt2, InIt2, OutIt d_first) {
+    return d_first;
+}
+template <typename InIt1, typename InIt2, typename OutIt>
+OutIt set_difference(InIt1, InIt1, InIt2, InIt2, OutIt d_first) {
+    return d_first;
+}
+template <typename InIt1, typename InIt2, typename OutIt>
+OutIt set_symmetric_difference(InIt1, InIt1, InIt2, InIt2, OutIt d_first) {
+    return d_first;
+}
+template <typename InIt1, typename InIt2, typename OutIt>
+OutIt merge(InIt1, InIt1, InIt2, InIt2, OutIt d_first) {
+    return d_first;
+}
+template <typename Policy, typename InIt1, typename InIt2, typename OutIt>
+OutIt merge(Policy&&, InIt1, InIt1, InIt2, InIt2, OutIt d_first) {
+    return d_first;
+}
+template <typename It, typename T>
+pair<It, It> equal_range(It first, It last, const T&) {
+    return {first, last};
+}
+template <typename It>
+pair<It, It> minmax_element(It first, It last) {
+    return {first, last};
+}
+template <typename Policy, typename It>
+pair<It, It> minmax_element(Policy&&, It first, It last) {
+    return {first, last};
+}
+template <typename It1, typename It2>
+pair<It1, It2> mismatch(It1 first1, It1, It2 first2) {
+    return {first1, first2};
+}
+template <typename Policy, typename It1, typename It2>
+pair<It1, It2> mismatch(Policy&&, It1 first1, It1, It2 first2) {
+    return {first1, first2};
+}
+
+namespace ranges {
+
+template <typename I, typename S = I>
+class [[clang::annotate("safecpp.allow_view_field")]] subrange {
+    I first_{};
+    S last_{};
+
+public:
+    subrange() = default;
+    subrange(I f, S l) : first_(f), last_(l) {}
+    I begin() const { return first_; }
+    S end() const { return last_; }
+};
+
+template <size_t N, typename I, typename S>
+auto get(const subrange<I, S>& sr) {
+    if constexpr (N == 0) {
+        return sr.begin();
+    } else {
+        return sr.end();
+    }
+}
+
+template <typename I, typename F>
+struct [[clang::annotate("safecpp.allow_view_field")]] in_fun_result {
+    I in;
+    F fun;
+};
+
+template <typename I1, typename I2>
+struct [[clang::annotate("safecpp.allow_view_field")]] in_in_result {
+    I1 in1;
+    I2 in2;
+};
+
+template <typename I, typename O>
+struct [[clang::annotate("safecpp.allow_view_field")]] in_out_result {
+    I in;
+    O out;
+};
+
+template <typename I1, typename I2, typename O>
+struct [[clang::annotate("safecpp.allow_view_field")]] in_in_out_result {
+    I1 in1;
+    I2 in2;
+    O out;
+};
+
+template <typename T>
+struct [[clang::annotate("safecpp.allow_view_field")]] min_max_result {
+    T min;
+    T max;
+};
+
+struct __find_fn {
+    template <typename I, typename S, typename T>
+    I operator()(I first, S, const T&) const {
+        return first;
+    }
+    template <typename R, typename T>
+    auto operator()(R&& r, const T&) const {
+        return r.begin();
+    }
+};
+inline constexpr __find_fn find{};
+
+struct __lower_bound_fn {
+    template <typename I, typename S, typename T>
+    I operator()(I first, S, const T&) const {
+        return first;
+    }
+    template <typename R, typename T>
+    auto operator()(R&& r, const T&) const {
+        return r.begin();
+    }
+};
+inline constexpr __lower_bound_fn lower_bound{};
+
+struct __search_fn {
+    template <typename R1, typename R2>
+    auto operator()(R1&& r1, R2&&) const {
+        return subrange<decltype(r1.begin())>{r1.begin(), r1.end()};
+    }
+};
+inline constexpr __search_fn search{};
+
+struct __equal_range_fn {
+    template <typename R, typename T>
+    auto operator()(R&& r, const T&) const {
+        return subrange<decltype(r.begin())>{r.begin(), r.end()};
+    }
+};
+inline constexpr __equal_range_fn equal_range{};
+
+struct __copy_fn {
+    template <typename I, typename S, typename O>
+    in_out_result<I, O> operator()(I first, S, O result) const {
+        return {first, result};
+    }
+    template <typename R, typename O>
+    auto operator()(R&& r, O result) const {
+        return in_out_result<decltype(r.begin()), O>{r.begin(), result};
+    }
+};
+inline constexpr __copy_fn copy{};
+
+struct __transform_fn {
+    template <typename R, typename O, typename Op>
+    auto operator()(R&& r, O result, Op) const {
+        return in_out_result<decltype(r.begin()), O>{r.begin(), result};
+    }
+    template <typename R1, typename R2, typename O, typename Op>
+    auto operator()(R1&& r1, R2&& r2, O result, Op) const {
+        return in_in_out_result<decltype(r1.begin()), decltype(r2.begin()), O>{
+            r1.begin(), r2.begin(), result};
+    }
+};
+inline constexpr __transform_fn transform{};
+
+struct __merge_fn {
+    template <typename R1, typename R2, typename O>
+    auto operator()(R1&& r1, R2&& r2, O result) const {
+        return in_in_out_result<decltype(r1.begin()), decltype(r2.begin()), O>{
+            r1.begin(), r2.begin(), result};
+    }
+};
+inline constexpr __merge_fn merge{};
+
+struct __for_each_fn {
+    template <typename R, typename F>
+    auto operator()(R&& r, F f) const {
+        return in_fun_result<decltype(r.begin()), F>{r.begin(), f};
+    }
+};
+inline constexpr __for_each_fn for_each{};
+
+struct __minmax_element_fn {
+    template <typename R>
+    auto operator()(R&& r) const {
+        return min_max_result<decltype(r.begin())>{r.begin(), r.end()};
+    }
+};
+inline constexpr __minmax_element_fn minmax_element{};
+
+struct __mismatch_fn {
+    template <typename R1, typename R2>
+    auto operator()(R1&& r1, R2&& r2) const {
+        return in_in_result<decltype(r1.begin()), decltype(r2.begin())>{r1.begin(), r2.begin()};
+    }
+};
+inline constexpr __mismatch_fn mismatch{};
+
+template <typename R, typename Pred>
+auto find_if(R&& r, Pred) {
+    return r.begin();
+}
+
+template <typename R>
+auto max_element(R&& r) {
+    return r.begin();
+}
+
+template <typename R, typename T>
+auto remove(R&& r, const T&) {
+    return subrange<decltype(r.begin())>{r.begin(), r.end()};
+}
+
+}  // namespace ranges
+
+template <typename I, typename S>
+struct tuple_size<ranges::subrange<I, S>> {
+    static constexpr size_t value = 2;
+};
+template <typename I, typename S>
+struct tuple_element<0, ranges::subrange<I, S>> {
+    using type = I;
+};
+template <typename I, typename S>
+struct tuple_element<1, ranges::subrange<I, S>> {
+    using type = S;
+};
 
 // Minimal C++20 coroutine support stubs.
 template <typename R, typename... Args>
@@ -6132,6 +6556,358 @@ void ok_element_field_node_stability_and_indirect_fields(
     ups.push_back(std::unique_ptr<FieldItem>(nullptr));
     use_int(up_val);
     use_sv(up_sv);
+}
+
+// ============================================================================
+// Round 14:
+//   (1) PRRT_kwDOWaTJHM7KLW5u: Preserve iterator origins through standard
+//       `std::` and `std::ranges::` algorithms (search/partition/min_element/
+//       remove/unique/rotate/fill_n, output-iterator algorithms like copy/
+//       transform/merge/set_*, ExecutionPolicy overloads, pair/subrange/
+//       result-struct algorithms).
+//   (2) PRRT_kwDOWaTJHM7KLW51: Track references returned by C++17+
+//       `emplace_back` / `emplace_front` (after invalidating pre-existing
+//       aliases, with deque IteratorsOnly semantics for push/emplace at ends).
+// ============================================================================
+
+void bad_std_search_and_in_place_algorithms(std::vector<int>& v, const std::vector<int>& pat) {
+    auto is_pos = [](int x) { return x > 0; };
+
+    auto it_find = std::find(v.begin(), v.end(), 1);
+    auto it_par = std::find(std::execution::par, v.begin(), v.end(), 1);
+    auto it_find_if = std::find_if(v.begin(), v.end(), is_pos);
+    auto it_find_if_not = std::find_if_not(v.begin(), v.end(), is_pos);
+    auto it_find_end = std::find_end(v.begin(), v.end(), pat.begin(), pat.end());
+    auto it_find_first_of = std::find_first_of(v.begin(), v.end(), pat.begin(), pat.end());
+    auto it_adj = std::adjacent_find(v.begin(), v.end());
+    auto it_search = std::search(v.begin(), v.end(), pat.begin(), pat.end());
+    auto it_search_n = std::search_n(v.begin(), v.end(), 2, 1);
+    auto it_lb = std::lower_bound(v.begin(), v.end(), 1);
+    auto it_ub = std::upper_bound(v.begin(), v.end(), 1);
+    auto it_min = std::min_element(v.begin(), v.end());
+    auto it_max = std::max_element(v.begin(), v.end());
+    auto it_pp = std::partition_point(v.begin(), v.end(), is_pos);
+    auto it_sorted = std::is_sorted_until(v.begin(), v.end());
+    auto it_heap = std::is_heap_until(v.begin(), v.end());
+    auto it_rem = std::remove(v.begin(), v.end(), 1);
+    auto it_rem_if = std::remove_if(v.begin(), v.end(), is_pos);
+    auto it_uniq = std::unique(v.begin(), v.end());
+    auto it_part = std::partition(v.begin(), v.end(), is_pos);
+    auto it_spart = std::stable_partition(v.begin(), v.end(), is_pos);
+    auto it_rot = std::rotate(v.begin(), v.begin(), v.end());
+    auto it_fill = std::fill_n(v.begin(), 2, 0);
+
+    v.clear();
+
+    use_int(*it_find); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_par); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_find_if); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_find_if_not); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_find_end); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_find_first_of); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_adj); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_search); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_search_n); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_lb); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_ub); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_min); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_max); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_pp); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_sorted); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_heap); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_rem); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_rem_if); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_uniq); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_part); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_spart); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_rot); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_fill); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_std_output_and_pair_algorithms(std::vector<int>& src1,
+                                        std::vector<int>& src2,
+                                        std::vector<int>& dst) {
+    auto is_pos = [](int x) { return x > 0; };
+    auto unary = [](int x) { return x + 1; };
+    auto binary = [](int a, int b) { return a + b; };
+
+    auto o_copy = std::copy(src1.begin(), src1.end(), dst.begin());
+    auto o_copy_par = std::copy(std::execution::par, src1.begin(), src1.end(), dst.begin());
+    auto o_copy_if = std::copy_if(src1.begin(), src1.end(), dst.begin(), is_pos);
+    auto o_copy_n = std::copy_n(src1.begin(), 1, dst.begin());
+    auto o_copy_bwd = std::copy_backward(src1.begin(), src1.end(), dst.end());
+    auto o_move = std::move(src1.begin(), src1.end(), dst.begin());
+    auto o_move_bwd = std::move_backward(src1.begin(), src1.end(), dst.end());
+    auto o_tx1 = std::transform(src1.begin(), src1.end(), dst.begin(), unary);
+    auto o_tx2 = std::transform(src1.begin(), src1.end(), src2.begin(), dst.begin(), binary);
+    auto o_tx2_par = std::transform(std::execution::par, src1.begin(), src1.end(), src2.begin(),
+                                    dst.begin(), binary);
+    auto o_rep = std::replace_copy(src1.begin(), src1.end(), dst.begin(), 1, 2);
+    auto o_rep_if = std::replace_copy_if(src1.begin(), src1.end(), dst.begin(), is_pos, 2);
+    auto o_rem = std::remove_copy(src1.begin(), src1.end(), dst.begin(), 1);
+    auto o_rem_if = std::remove_copy_if(src1.begin(), src1.end(), dst.begin(), is_pos);
+    auto o_uniq = std::unique_copy(src1.begin(), src1.end(), dst.begin());
+    auto o_rev = std::reverse_copy(src1.begin(), src1.end(), dst.begin());
+    auto o_rot = std::rotate_copy(src1.begin(), src1.begin(), src1.end(), dst.begin());
+    auto o_sunion = std::set_union(src1.begin(), src1.end(), src2.begin(), src2.end(), dst.begin());
+    auto o_sinter =
+        std::set_intersection(src1.begin(), src1.end(), src2.begin(), src2.end(), dst.begin());
+    auto o_sdiff =
+        std::set_difference(src1.begin(), src1.end(), src2.begin(), src2.end(), dst.begin());
+    auto o_ssym = std::set_symmetric_difference(src1.begin(), src1.end(), src2.begin(), src2.end(),
+                                                dst.begin());
+    auto o_merge = std::merge(src1.begin(), src1.end(), src2.begin(), src2.end(), dst.begin());
+    auto o_merge_par = std::merge(std::execution::par, src1.begin(), src1.end(), src2.begin(),
+                                  src2.end(), dst.begin());
+
+    dst.clear();
+
+    use_int(*o_copy); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_copy_par); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_copy_if); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_copy_n); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_copy_bwd); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_move); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_move_bwd); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_tx1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_tx2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_tx2_par); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_rep); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_rep_if); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_rem); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_rem_if); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_uniq); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_rev); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_rot); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_sunion); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_sinter); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_sdiff); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_ssym); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_merge); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*o_merge_par); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto er = std::equal_range(src1.begin(), src1.end(), 1);
+    auto [lo, hi] = std::equal_range(src1.begin(), src1.end(), 1);
+    auto mm = std::minmax_element(std::execution::par, src1.begin(), src1.end());
+    auto mis = std::mismatch(std::execution::par, src1.begin(), src1.end(), src2.begin());
+    src1.clear();
+    use_int(*er.first); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*er.second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*lo); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*hi); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*mm.first); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*mm.second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*mis.first); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*mis.second);
+}
+
+void bad_std_ranges_algorithms(std::vector<int>& v,
+                               std::vector<int>& v2,
+                               std::vector<int>& dst,
+                               std::deque<int>& d) {
+    auto is_pos = [](int x) { return x > 0; };
+    auto unary = [](int x) { return x + 1; };
+    auto binary = [](int a, int b) { return a + b; };
+    auto noop = [](int) {};
+
+    auto r_find = std::ranges::find(v, 1);
+    auto r_find_it = std::ranges::find(v.begin(), v.end(), 1);
+    auto r_lb = std::ranges::lower_bound(v, 1);
+    auto r_find_if = std::ranges::find_if(v, is_pos);
+    auto r_max = std::ranges::max_element(v);
+    auto sr_search = std::ranges::search(v, v2);
+    auto it_sr_begin = std::ranges::search(v, v2).begin();
+    auto [er_b, er_e] = std::ranges::equal_range(v, 1);
+    auto it_rem = std::ranges::remove(v, 1).begin();
+    auto rf = std::ranges::for_each(v, noop);
+    auto rmm = std::ranges::minmax_element(v);
+    auto rmis = std::ranges::mismatch(v, v2);
+    auto rcopy = std::ranges::copy(v, dst.begin());
+    auto rtx1 = std::ranges::transform(v, dst.begin(), unary);
+    auto rtx2 = std::ranges::transform(v, v2, dst.begin(), binary);
+    auto rmerge = std::ranges::merge(v, v2, dst.begin());
+
+    v.clear();
+
+    use_int(*r_find); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*r_find_it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*r_lb); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*r_find_if); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*r_max); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*sr_search.begin()); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_sr_begin); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*er_b); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*er_e); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_rem); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rf.in); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rmm.min); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rmm.max); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rmis.in1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rmis.in2);
+    use_int(*rcopy.in); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rcopy.out);
+    use_int(*rtx1.out);
+    use_int(*rtx2.out);
+    use_int(*rmerge.out);
+
+    dst.clear();
+    use_int(*rcopy.out); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rtx1.out); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rtx2.out); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*rmerge.out); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // `std::ranges::find` on deque returns an iterator (`is_iterator = true`): push_back invalidates it.
+    auto d_it = std::ranges::find(d, 1);
+    d.push_back(2);
+    use_int(*d_it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void ok_std_algorithms_clean_uses(std::vector<int>& src,
+                                  std::vector<int>& dst,
+                                  std::list<int>& l) {
+    // Clean search and erase-remove idiom.
+    auto it = std::find(src.begin(), src.end(), 1);
+    use_int(*it);
+
+    auto rem = std::remove(src.begin(), src.end(), 1);
+    src.erase(rem, src.end());
+
+    // Output-iterator algorithms track `dst`, NOT `src`.
+    auto out_copy = std::copy(src.begin(), src.end(), dst.begin());
+    auto out_tx = std::transform(src.begin(), src.end(), dst.begin(), [](int x) { return x; });
+    auto out_merge = std::merge(src.begin(), src.end(), src.begin(), src.end(), dst.begin());
+    src.clear();
+    use_int(*out_copy);
+    use_int(*out_tx);
+    use_int(*out_merge);
+
+    // Node-based std::list preserves iterators across push_back / emplace_back.
+    auto lit = std::find(l.begin(), l.end(), 1);
+    auto rlit = std::ranges::find(l, 1);
+    l.push_back(2);
+    (void)l.emplace_back(3);
+    use_int(*lit);
+    use_int(*rlit);
+}
+
+void bad_emplace_back_and_emplace_front_references(std::vector<int>& v,
+                                                   std::vector<std::string>& vs,
+                                                   std::deque<int>& d,
+                                                   std::list<int>& l,
+                                                   std::forward_list<int>& fl) {
+    // Pre-existing reference into vector is invalidated by emplace_back, while new ref is valid.
+    int& old_r = v[0];
+    int& fresh_r = v.emplace_back(1);
+    use_int(old_r); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(fresh_r);
+
+    // Subsequent clear / push_back / emplace_back invalidates the reference returned by emplace_back.
+    int& r1 = v.emplace_back(2);
+    v.clear();
+    use_int(r1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& r2 = v.emplace_back(3);
+    v.push_back(4);
+    use_int(r2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& r3 = v.emplace_back(5);
+    (void)v.emplace_back(6);
+    use_int(r3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int* p1 = &v.emplace_back(7);
+    v.clear();
+    use_int(*p1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::string_view sv = vs.emplace_back("hello");
+    vs.clear();
+    use_sv(sv); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Deque: emplace_front invalidates pre-existing iterators, preserves element refs;
+    // subsequent clear / pop_front / insert invalidates returned reference.
+    auto d_it = d.begin();
+    int& d_old = d.front();
+    int& d_ref = d.emplace_front(1);
+    use_int(*d_it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(d_old);
+    use_int(d_ref);
+
+    d.clear();
+    use_int(d_ref); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& d_back = d.emplace_back(2);
+    d.pop_back();
+    use_int(d_back); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& d_ins = d.emplace_front(3);
+    (void)d.insert(d.begin(), 0);
+    use_int(d_ins); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // List / forward_list: destructive mutation invalidates emplace_back / emplace_front refs.
+    int& l_ref = l.emplace_back(1);
+    l.clear();
+    use_int(l_ref); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& l_fref = l.emplace_front(2);
+    l.pop_front();
+    use_int(l_fref); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& fl_ref = fl.emplace_front(1);
+    fl.clear();
+    use_int(fl_ref); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void ok_emplace_back_emplace_front_and_map_mutations(std::vector<int>& v,
+                                                     std::vector<int*>& ptrs,
+                                                     int* ext_ptr,
+                                                     std::deque<int>& d,
+                                                     std::list<int>& l,
+                                                     std::forward_list<int>& fl,
+                                                     std::map<int, int>& om,
+                                                     std::unordered_map<int, int>& um,
+                                                     std::flat_map<int, int>& fm) {
+    // Immediate use of emplace_back ref without subsequent mutation is clean.
+    int& vr = v.emplace_back(1);
+    use_int(vr);
+
+    // Copying raw pointer value out of vector<int*>::emplace_back does not alias vector buffer.
+    int* ext_copy = ptrs.emplace_back(ext_ptr);
+    ptrs.clear();
+    use_int(*ext_copy);
+
+    // Deque end-insertions preserve element references.
+    int& df = d.emplace_front(1);
+    d.push_back(2);
+    (void)d.emplace_back(3);
+    d.push_front(0);
+    use_int(df);
+
+    // List & forward_list end-insertions preserve existing iterators and references.
+    auto lit = l.begin();
+    int& lold = l.front();
+    int& lb = l.emplace_back(1);
+    int& lf = l.emplace_front(2);
+    l.push_back(3);
+    use_int(*lit);
+    use_int(lold);
+    use_int(lb);
+    use_int(lf);
+
+    auto flit = fl.begin();
+    int& flold = fl.front();
+    int& flf = fl.emplace_front(1);
+    fl.push_front(2);
+    use_int(*flit);
+    use_int(flold);
+    use_int(flf);
+
+    // Associative map operator[] and emplace/try_emplace/insert_or_assign do not self-invalidate.
+    int& om_r = om[1];
+    use_int(om_r);
+    int& um_r = um[1];
+    um.rehash(64);
+    use_int(um_r);
+    int& fm_r = fm[1];
+    use_int(fm_r);
 }
 
 }  // namespace lifetime_ext_tests

@@ -288,9 +288,99 @@ bool param_is_out_param(const FunctionDecl* fn, unsigned param_idx) {
     return false;
 }
 
+bool is_std_namespace_ctx(const DeclContext* dc) {
+    while (dc) {
+        dc = dc->getRedeclContext();
+        const auto* ns = dyn_cast<NamespaceDecl>(dc);
+        if (!ns) return false;
+        if (ns->isInline()) {
+            dc = ns->getParent();
+            continue;
+        }
+        return ns->isStdNamespace();
+    }
+    return false;
+}
+
+bool is_in_std_ranges_namespace(const Decl* d) {
+    if (!d) return false;
+    const DeclContext* dc = d->getDeclContext();
+    while (dc) {
+        dc = dc->getRedeclContext();
+        const auto* ns = dyn_cast<NamespaceDecl>(dc);
+        if (!ns) return false;
+        if (ns->isInline()) {
+            dc = ns->getParent();
+            continue;
+        }
+        if (ns->getIdentifier() && ns->getName() == "ranges") {
+            return is_std_namespace_ctx(ns->getParent());
+        }
+        return false;
+    }
+    return false;
+}
+
+bool is_in_std_execution_namespace(const Decl* d) {
+    if (!d) return false;
+    const DeclContext* dc = d->getDeclContext();
+    while (dc) {
+        dc = dc->getRedeclContext();
+        const auto* ns = dyn_cast<NamespaceDecl>(dc);
+        if (!ns) return false;
+        if (ns->isInline()) {
+            dc = ns->getParent();
+            continue;
+        }
+        if (ns->getIdentifier() && ns->getName() == "execution") {
+            return is_std_namespace_ctx(ns->getParent());
+        }
+        return false;
+    }
+    return false;
+}
+
+bool is_execution_policy_type(QualType qt) {
+    if (qt.isNull()) return false;
+    qt = qt.getNonReferenceType().getCanonicalType();
+    const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
+    if (!rd || !rd->getIdentifier()) return false;
+    if (is_in_std_execution_namespace(rd)) return true;
+    const llvm::StringRef name = rd->getName();
+    return rd->isInStdNamespace() &&
+           (name == "sequenced_policy" || name == "parallel_policy" ||
+            name == "parallel_unsequenced_policy" || name == "unsequenced_policy");
+}
+
+bool is_std_ranges_subrange_record(const CXXRecordDecl* rd) {
+    return rd && rd->getIdentifier() && is_in_std_ranges_namespace(rd) &&
+           rd->getName() == "subrange";
+}
+
+bool is_std_ranges_subrange_type(QualType qt) {
+    if (qt.isNull()) return false;
+    qt = qt.getNonReferenceType().getCanonicalType();
+    return is_std_ranges_subrange_record(qt->getAsCXXRecordDecl());
+}
+
+bool is_std_ranges_result_record(const CXXRecordDecl* rd) {
+    if (!rd || !rd->getIdentifier() || !is_in_std_ranges_namespace(rd)) return false;
+    const llvm::StringRef name = rd->getName();
+    return name == "in_fun_result" || name == "in_in_result" || name == "in_out_result" ||
+           name == "in_in_out_result" || name == "in_out_out_result" ||
+           name == "min_max_result" || name == "in_found_result";
+}
+
+bool is_std_ranges_result_type(QualType qt) {
+    if (qt.isNull()) return false;
+    qt = qt.getNonReferenceType().getCanonicalType();
+    return is_std_ranges_result_record(qt->getAsCXXRecordDecl());
+}
+
 bool is_non_owning_view_record(const CXXRecordDecl* rd) {
     if (!rd || !rd->getIdentifier()) return false;
     if (record_or_enclosing_has_annotation(rd, "safecpp.view")) return true;
+    if (is_std_ranges_subrange_record(rd)) return true;
     const llvm::StringRef name = rd->getName();
     if (rd->isInStdNamespace()) {
         if (name == "basic_string_view" || name == "string_view" || name == "wstring_view" ||
@@ -387,6 +477,7 @@ enum class ContainerFamily : uint8_t {
     OrderedNode = 2,
     FlatAssoc = 3,
     NodeList = 4,
+    Deque = 5,
 };
 
 ContainerFamily classify_container_family(const CXXRecordDecl* parent) {
@@ -406,6 +497,9 @@ ContainerFamily classify_container_family(const CXXRecordDecl* parent) {
         }
         if (name == "list" || name == "forward_list") {
             return ContainerFamily::NodeList;
+        }
+        if (name == "deque") {
+            return ContainerFamily::Deque;
         }
     } else {
         if (name == "node_hash_map" || name == "node_hash_set" ||
@@ -497,6 +591,14 @@ InvalidationKind container_invalidation_kind(const CXXMethodDecl* md) {
             if (is_list_destructive_method_name(name)) return InvalidationKind::All;
             return InvalidationKind::None;
 
+        case ContainerFamily::Deque:
+            if (name == "push_back" || name == "emplace_back" || name == "push_front" ||
+                name == "emplace_front" || name == "append_range" || name == "prepend_range") {
+                return InvalidationKind::IteratorsOnly;
+            }
+            return is_general_container_mutating_method_name(name) ? InvalidationKind::All
+                                                                   : InvalidationKind::None;
+
         case ContainerFamily::Other:
             return is_general_container_mutating_method_name(name) ? InvalidationKind::All
                                                                    : InvalidationKind::None;
@@ -543,6 +645,12 @@ bool is_possible_iterator_type(QualType qt) {
             const llvm::StringRef name = rd->getName();
             if (name == "pair" || name == "tuple" || name == "tuple_pair") return false;
         }
+        if (is_in_std_ranges_namespace(rd) && rd->getIdentifier()) {
+            const llvm::StringRef name = rd->getName();
+            if (name == "dangling" || name == "subrange" || is_std_ranges_result_record(rd)) {
+                return false;
+            }
+        }
         return true;
     }
     return false;
@@ -576,7 +684,8 @@ bool is_container_alias_method(const CXXMethodDecl* md) {
         const QualType canon = ret.getNonReferenceType().getCanonicalType();
         return canon->isPointerType() && !canon->isFunctionPointerType();
     }
-    if (name == "front" || name == "back" || name == "at") {
+    if (name == "front" || name == "back" || name == "at" ||
+        name == "emplace_back" || name == "emplace_front") {
         if (ret.isNull()) return false;
         if (ret->isReferenceType() || is_non_owning_view_type(ret)) return true;
         const QualType canon = ret.getCanonicalType();
@@ -662,6 +771,175 @@ const Expr* strip_place_casts(const Expr* e) {
         break;
     }
     return e;
+}
+
+struct StdAlgorithmCall {
+    llvm::StringRef name;
+    bool is_ranges = false;
+    unsigned first_arg = 0;
+    unsigned num_args = 0;
+};
+
+std::optional<StdAlgorithmCall> decode_std_algorithm_call(const CallExpr* call) {
+    if (!call || isa<CXXMemberCallExpr>(call)) return std::nullopt;
+
+    if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(call)) {
+        if (ocall->getOperator() != OO_Call || ocall->getNumArgs() < 1) {
+            return std::nullopt;
+        }
+        const Expr* callee_obj = strip_place_casts(ocall->getArg(0));
+        const auto* dre = dyn_cast_or_null<DeclRefExpr>(callee_obj);
+        if (!dre) return std::nullopt;
+        const ValueDecl* vd = dre->getDecl();
+        if (!vd || !vd->getIdentifier() || !is_in_std_ranges_namespace(vd)) {
+            return std::nullopt;
+        }
+        StdAlgorithmCall info;
+        info.name = vd->getName();
+        info.is_ranges = true;
+        info.first_arg = 1;
+        info.num_args = ocall->getNumArgs() - 1;
+        return info;
+    }
+
+    const FunctionDecl* callee = call->getDirectCallee();
+    if (!callee || !callee->getIdentifier()) return std::nullopt;
+
+    const bool in_ranges = is_in_std_ranges_namespace(callee);
+    const bool in_std = !in_ranges && callee->isInStdNamespace();
+    if (!in_std && !in_ranges) return std::nullopt;
+
+    StdAlgorithmCall info;
+    info.name = callee->getName();
+    info.is_ranges = in_ranges;
+    info.first_arg = 0;
+    info.num_args = call->getNumArgs();
+
+    if (in_std && info.num_args >= 1 && is_execution_policy_type(call->getArg(0)->getType())) {
+        info.first_arg = 1;
+        info.num_args -= 1;
+    }
+    return info;
+}
+
+bool is_ranges_range_arg(const Expr* arg) {
+    if (!arg) return false;
+    const Expr* stripped = strip_place_casts(arg);
+    if (!stripped) return false;
+    const QualType ty = stripped->getType().getNonReferenceType().getCanonicalType();
+    if (ty.isNull()) return false;
+    if (ty->isArrayType()) return true;
+    if (ty->isPointerType() || is_iterator_like_type(ty)) return false;
+    return is_non_owning_view_type(ty) || is_container_record_type(ty);
+}
+
+bool is_std_first_range_iter_algo_name(llvm::StringRef name, bool is_ranges) {
+    if (name == "find" || name == "find_if" || name == "find_if_not" || name == "find_end" ||
+        name == "find_first_of" || name == "adjacent_find" || name == "search" ||
+        name == "search_n" || name == "lower_bound" || name == "upper_bound" ||
+        name == "min_element" || name == "max_element" || name == "partition_point" ||
+        name == "is_sorted_until" || name == "is_heap_until" || name == "remove" ||
+        name == "remove_if" || name == "unique" || name == "partition" ||
+        name == "stable_partition" || name == "rotate" || name == "fill_n" ||
+        name == "for_each_n" || name == "shift_left" || name == "shift_right") {
+        return true;
+    }
+    if (is_ranges && (name == "equal_range" || name == "find_last" || name == "find_last_if" ||
+                      name == "find_last_if_not")) {
+        return true;
+    }
+    return false;
+}
+
+bool is_std_in_out_copy_algo_name(llvm::StringRef name) {
+    return name == "copy" || name == "copy_if" || name == "copy_n" || name == "copy_backward" ||
+           name == "move_backward" || name == "replace_copy" || name == "replace_copy_if" ||
+           name == "remove_copy" || name == "remove_copy_if" || name == "unique_copy" ||
+           name == "reverse_copy" || name == "partial_sort_copy";
+}
+
+bool is_std_two_range_out_algo_name(llvm::StringRef name) {
+    return name == "merge" || name == "set_union" || name == "set_intersection" ||
+           name == "set_difference" || name == "set_symmetric_difference";
+}
+
+// Returns the raw argument index in `call` whose container origin flows into the single
+// iterator (or `std::ranges::subrange`) returned by a standard algorithm call.
+std::optional<unsigned> std_algorithm_single_iter_source_arg(const CallExpr* call,
+                                                             const StdAlgorithmCall& alg) {
+    if (!call || alg.num_args == 0) return std::nullopt;
+    const QualType ret_ty = call->getType();
+    const bool ret_is_iter = is_possible_iterator_type(ret_ty);
+    const bool ret_is_subrange = alg.is_ranges && is_std_ranges_subrange_type(ret_ty);
+    if (!ret_is_iter && !ret_is_subrange) return std::nullopt;
+
+    const llvm::StringRef name = alg.name;
+    if (is_std_first_range_iter_algo_name(name, alg.is_ranges)) {
+        const unsigned min_args = alg.is_ranges ? 1u : (name == "remove" ? 3u : 2u);
+        if (alg.num_args >= min_args) {
+            return alg.first_arg;
+        }
+        return std::nullopt;
+    }
+
+    if (is_std_in_out_copy_algo_name(name) || name == "move") {
+        if (!alg.is_ranges) {
+            if (alg.num_args >= 3) return alg.first_arg + 2;
+            return std::nullopt;
+        }
+        if (name == "copy_n") {
+            if (alg.num_args >= 3) return alg.first_arg + 2;
+            return std::nullopt;
+        }
+        if (alg.num_args >= 2 && is_ranges_range_arg(call->getArg(alg.first_arg))) {
+            return alg.first_arg + 1;
+        }
+        if (alg.num_args >= 3) return alg.first_arg + 2;
+        return std::nullopt;
+    }
+
+    if (name == "rotate_copy") {
+        if (!alg.is_ranges) {
+            if (alg.num_args >= 4) return alg.first_arg + 3;
+            return std::nullopt;
+        }
+        if (alg.num_args >= 3 && is_ranges_range_arg(call->getArg(alg.first_arg))) {
+            return alg.first_arg + 2;
+        }
+        if (alg.num_args >= 4) return alg.first_arg + 3;
+        return std::nullopt;
+    }
+
+    if (name == "transform") {
+        if (!alg.is_ranges) {
+            if (alg.num_args == 4) return alg.first_arg + 2;
+            if (alg.num_args == 5) return alg.first_arg + 3;
+            return std::nullopt;
+        }
+        if (alg.num_args >= 3 && is_ranges_range_arg(call->getArg(alg.first_arg))) {
+            if (alg.num_args >= 4 && is_ranges_range_arg(call->getArg(alg.first_arg + 1))) {
+                return alg.first_arg + 2;
+            }
+            return alg.first_arg + 1;
+        }
+        if (alg.num_args >= 6) return alg.first_arg + 4;
+        if (alg.num_args >= 4) return alg.first_arg + 2;
+        return std::nullopt;
+    }
+
+    if (is_std_two_range_out_algo_name(name)) {
+        if (!alg.is_ranges) {
+            if (alg.num_args >= 5) return alg.first_arg + 4;
+            return std::nullopt;
+        }
+        if (alg.num_args >= 3 && is_ranges_range_arg(call->getArg(alg.first_arg))) {
+            return alg.first_arg + 2;
+        }
+        if (alg.num_args >= 5) return alg.first_arg + 4;
+        return std::nullopt;
+    }
+
+    return std::nullopt;
 }
 
 bool is_nothrow_call_expr(const CallExpr* call) {
@@ -1475,6 +1753,14 @@ private:
                                               out);
                         return;
                     }
+                    if ((name == "emplace_back" || name == "emplace_front") &&
+                        md->getReturnType()->isReferenceType()) {
+                        ContainerKeyList base_keys;
+                        extract_subscript_base_keys(obj, st, base_keys);
+                        append_container_step(base_keys, ContainerStep::make_wildcard(indirect),
+                                              out);
+                        return;
+                    }
                 }
             }
             return;
@@ -1816,14 +2102,19 @@ private:
         const llvm::StringRef fname = fd->getName();
         if (fname == "first") return 0u;
         if (fname == "second") return 1u;
+        if (const auto* parent = dyn_cast<CXXRecordDecl>(fd->getParent())) {
+            if (is_std_ranges_result_record(parent)) {
+                return fd->getFieldIndex();
+            }
+        }
         return std::nullopt;
     }
 
     static std::optional<unsigned> extract_std_get_index(const CallExpr* call) {
         if (!call || call->getNumArgs() != 1) return std::nullopt;
         const FunctionDecl* callee = call->getDirectCallee();
-        if (!callee || !callee->isInStdNamespace() || !callee->getIdentifier() ||
-            callee->getName() != "get") {
+        if (!callee || !(callee->isInStdNamespace() || is_in_std_ranges_namespace(callee)) ||
+            !callee->getIdentifier() || callee->getName() != "get") {
             return std::nullopt;
         }
         const TemplateArgumentList* targs = callee->getTemplateSpecializationArgs();
@@ -2255,7 +2546,11 @@ private:
                 extract_alias_origins(ocall->getArg(0), st, out, false, false);
                 return;
             }
-            return;
+            if (ook == OO_Call) {
+                // Fall through to CallExpr handling for std::ranges CPO calls.
+            } else {
+                return;
+            }
         }
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
@@ -2272,6 +2567,14 @@ private:
                         extract_alias_origins(call->getArg(0), st, out, false,
                                               /*lvalue_address=*/true);
                         return;
+                    }
+                    if (callee->isInStdNamespace() && callee->getIdentifier()) {
+                        const llvm::StringRef name = callee->getName();
+                        if (name == "move" || name == "forward") {
+                            extract_alias_origins(call->getArg(0), st, out,
+                                                  allow_direct_container_var, lvalue_address);
+                            return;
+                        }
                     }
                 }
                 if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
@@ -2294,32 +2597,30 @@ private:
                     }
                     return;
                 }
-                if (callee->isInStdNamespace() && callee->getIdentifier() &&
-                    call->getNumArgs() >= 1) {
-                    const llvm::StringRef name = callee->getName();
-                    if (name == "move" || name == "forward") {
-                        extract_alias_origins(call->getArg(0), st, out, allow_direct_container_var,
-                                              lvalue_address);
-                        return;
-                    }
-                    if (name == "next" || name == "prev") {
-                        extract_alias_origins(call->getArg(0), st, out, allow_direct_container_var,
-                                              false);
-                        return;
-                    }
-                    const bool is_std_iter =
-                        (name == "begin" || name == "cbegin" || name == "end" || name == "cend" ||
-                         name == "rbegin" || name == "crbegin" || name == "rend" ||
-                         name == "crend") &&
-                        is_possible_iterator_type(call->getType());
-                    const bool is_std_data =
-                        name == "data" && !call->getType().isNull() &&
-                        call->getType().getCanonicalType()->isPointerType() &&
-                        !call->getType().getCanonicalType()->isFunctionPointerType();
-                    if (is_std_iter || is_std_data) {
-                        extract_container_receiver_origins(call->getArg(0), st, out);
-                        return;
-                    }
+            }
+            if (const std::optional<StdAlgorithmCall> alg = decode_std_algorithm_call(call)) {
+                const llvm::StringRef name = alg->name;
+                if ((name == "next" || name == "prev") && alg->num_args >= 1) {
+                    extract_alias_origins(call->getArg(alg->first_arg), st, out,
+                                          allow_direct_container_var, false);
+                    return;
+                }
+                const bool is_std_iter =
+                    (name == "begin" || name == "cbegin" || name == "end" || name == "cend" ||
+                     name == "rbegin" || name == "crbegin" || name == "rend" || name == "crend") &&
+                    alg->num_args == 1 && is_possible_iterator_type(call->getType());
+                const bool is_std_data =
+                    name == "data" && alg->num_args == 1 && !call->getType().isNull() &&
+                    call->getType().getCanonicalType()->isPointerType() &&
+                    !call->getType().getCanonicalType()->isFunctionPointerType();
+                if (is_std_iter || is_std_data) {
+                    extract_container_receiver_origins(call->getArg(alg->first_arg), st, out);
+                    return;
+                }
+                if (const std::optional<unsigned> src_idx =
+                        std_algorithm_single_iter_source_arg(call, *alg)) {
+                    extract_range_or_iter_origins(call->getArg(*src_idx), st, alg->is_ranges, out);
+                    return;
                 }
             }
             return;
@@ -2395,14 +2696,53 @@ private:
         }
     }
 
+    void extract_range_or_iter_origins(const Expr* arg,
+                                       const CfgState& st,
+                                       bool is_ranges,
+                                       ContainerKeyList& out) const {
+        if (!arg) return;
+        if (is_ranges) {
+            const Expr* stripped = strip_place_casts(arg);
+            const QualType ty =
+                stripped ? stripped->getType().getNonReferenceType().getCanonicalType()
+                         : QualType();
+            if (!ty.isNull()) {
+                if (is_container_record_type(ty)) {
+                    extract_container_receiver_origins(arg, st, out);
+                    return;
+                }
+                if (ty->isArrayType()) {
+                    extract_alias_origins(arg, st, out, false, /*lvalue_address=*/true);
+                    return;
+                }
+            }
+        }
+        extract_alias_origins(arg, st, out, false, false);
+    }
+
     // Extract per-element alias origins from an expression producing a pair/tuple
     // (e.g. `m.try_emplace(...)`, `m.equal_range(...)`, `std::make_pair(...)`,
-    // `std::tie(...)`, aggregate init, or another local pair variable).
+    // `std::tie(...)`, `std::ranges::*` result structs/subranges, aggregate init,
+    // or another local pair variable).
     void extract_tuple_elem_aliases(const Expr* e,
                                     const CfgState& st,
                                     TupleElementAliasList& out) const {
         e = strip_transparent(e);
         if (!e) return;
+
+        if (is_std_ranges_subrange_type(e->getType())) {
+            ContainerKeyList origins;
+            extract_alias_origins(e, st, origins, false);
+            if (!origins.empty()) {
+                AliasInfo info;
+                info.origins = std::move(origins);
+                info.invalidated = false;
+                info.is_iterator = true;
+                add_tuple_elem_alias(out, 0u, info);
+                add_tuple_elem_alias(out, 1u, info);
+            }
+            return;
+        }
 
         if (const auto* cast = dyn_cast<CastExpr>(e)) {
             switch (cast->getCastKind()) {
@@ -2463,42 +2803,111 @@ private:
                 extract_tuple_elem_aliases(call->getArg(0), st, out);
                 return;
             }
+            if (const std::optional<StdAlgorithmCall> alg = decode_std_algorithm_call(call)) {
+                auto add_iter_elem = [&](unsigned elem_idx, unsigned raw_arg_idx) {
+                    if (raw_arg_idx >= call->getNumArgs()) return;
+                    ContainerKeyList origins;
+                    extract_range_or_iter_origins(call->getArg(raw_arg_idx), st, alg->is_ranges,
+                                                  origins);
+                    if (!origins.empty()) {
+                        AliasInfo info;
+                        info.origins = std::move(origins);
+                        info.invalidated = false;
+                        info.is_iterator = true;
+                        add_tuple_elem_alias(out, elem_idx, info);
+                    }
+                };
+
+                const llvm::StringRef name = alg->name;
+                if ((name == "equal_range" || name == "minmax_element") && alg->num_args >= 1) {
+                    add_iter_elem(0u, alg->first_arg);
+                    add_iter_elem(1u, alg->first_arg);
+                    return;
+                }
+                if (name == "mismatch") {
+                    if (alg->is_ranges && alg->num_args >= 2 &&
+                        is_ranges_range_arg(call->getArg(alg->first_arg))) {
+                        add_iter_elem(0u, alg->first_arg);
+                        add_iter_elem(1u, alg->first_arg + 1);
+                        return;
+                    }
+                    if (alg->num_args >= 3) {
+                        add_iter_elem(0u, alg->first_arg);
+                        add_iter_elem(1u, alg->first_arg + 2);
+                        return;
+                    }
+                }
+                if (alg->is_ranges && is_std_ranges_result_type(call->getType())) {
+                    if ((name == "for_each" || name == "for_each_n") && alg->num_args >= 1) {
+                        add_iter_elem(0u, alg->first_arg);
+                        return;
+                    }
+                    if (is_std_in_out_copy_algo_name(name) || name == "move") {
+                        add_iter_elem(0u, alg->first_arg);
+                        if (name != "copy_n" && alg->num_args >= 2 &&
+                            is_ranges_range_arg(call->getArg(alg->first_arg))) {
+                            add_iter_elem(1u, alg->first_arg + 1);
+                        } else if (alg->num_args >= 3) {
+                            add_iter_elem(1u, alg->first_arg + 2);
+                        }
+                        return;
+                    }
+                    if (name == "rotate_copy") {
+                        add_iter_elem(0u, alg->first_arg);
+                        if (alg->num_args >= 3 &&
+                            is_ranges_range_arg(call->getArg(alg->first_arg))) {
+                            add_iter_elem(1u, alg->first_arg + 2);
+                        } else if (alg->num_args >= 4) {
+                            add_iter_elem(1u, alg->first_arg + 3);
+                        }
+                        return;
+                    }
+                    if (name == "transform") {
+                        if (alg->num_args >= 3 &&
+                            is_ranges_range_arg(call->getArg(alg->first_arg))) {
+                            if (alg->num_args >= 4 &&
+                                is_ranges_range_arg(call->getArg(alg->first_arg + 1))) {
+                                add_iter_elem(0u, alg->first_arg);
+                                add_iter_elem(1u, alg->first_arg + 1);
+                                add_iter_elem(2u, alg->first_arg + 2);
+                            } else {
+                                add_iter_elem(0u, alg->first_arg);
+                                add_iter_elem(1u, alg->first_arg + 1);
+                            }
+                            return;
+                        }
+                        if (alg->num_args >= 6) {
+                            add_iter_elem(0u, alg->first_arg);
+                            add_iter_elem(1u, alg->first_arg + 2);
+                            add_iter_elem(2u, alg->first_arg + 4);
+                            return;
+                        }
+                        if (alg->num_args >= 4) {
+                            add_iter_elem(0u, alg->first_arg);
+                            add_iter_elem(1u, alg->first_arg + 2);
+                            return;
+                        }
+                    }
+                    if (is_std_two_range_out_algo_name(name)) {
+                        if (alg->num_args >= 3 &&
+                            is_ranges_range_arg(call->getArg(alg->first_arg))) {
+                            add_iter_elem(0u, alg->first_arg);
+                            add_iter_elem(1u, alg->first_arg + 1);
+                            add_iter_elem(2u, alg->first_arg + 2);
+                            return;
+                        }
+                        if (alg->num_args >= 5) {
+                            add_iter_elem(0u, alg->first_arg);
+                            add_iter_elem(1u, alg->first_arg + 2);
+                            add_iter_elem(2u, alg->first_arg + 4);
+                            return;
+                        }
+                    }
+                }
+            }
             if (const FunctionDecl* callee = call->getDirectCallee()) {
                 if (callee->isInStdNamespace() && callee->getIdentifier()) {
                     const llvm::StringRef name = callee->getName();
-                    if ((name == "equal_range" || name == "minmax_element") &&
-                        call->getNumArgs() >= 1) {
-                        ContainerKeyList origins;
-                        extract_alias_origins(call->getArg(0), st, origins, false);
-                        if (!origins.empty()) {
-                            AliasInfo info;
-                            info.origins = std::move(origins);
-                            info.invalidated = false;
-                            info.is_iterator = true;
-                            add_tuple_elem_alias(out, 0u, info);
-                            add_tuple_elem_alias(out, 1u, info);
-                        }
-                        return;
-                    }
-                    if (name == "mismatch" && call->getNumArgs() >= 3) {
-                        ContainerKeyList o0;
-                        extract_alias_origins(call->getArg(0), st, o0, false);
-                        if (!o0.empty()) {
-                            AliasInfo info;
-                            info.origins = std::move(o0);
-                            info.is_iterator = true;
-                            add_tuple_elem_alias(out, 0u, info);
-                        }
-                        ContainerKeyList o1;
-                        extract_alias_origins(call->getArg(2), st, o1, false);
-                        if (!o1.empty()) {
-                            AliasInfo info;
-                            info.origins = std::move(o1);
-                            info.is_iterator = true;
-                            add_tuple_elem_alias(out, 1u, info);
-                        }
-                        return;
-                    }
                     if (name == "make_pair" || name == "make_tuple" || name == "tie" ||
                         name == "forward_as_tuple") {
                         const bool elem_is_ref = (name == "tie" || name == "forward_as_tuple");
@@ -2635,7 +3044,7 @@ private:
         if (!e) return false;
         const QualType ty = e->getType();
         if (ty.isNull() || ty->isReferenceType()) return false;
-        if (is_iterator_like_type(ty)) return true;
+        if (is_iterator_like_type(ty) || is_std_ranges_subrange_type(ty)) return true;
         if (expr_returns_iterator(e)) return true;
         if (const auto* cast = dyn_cast<CastExpr>(e)) {
             return expr_produces_iterator(cast->getSubExpr(), st);
@@ -2697,7 +3106,7 @@ private:
                 ocall->getNumArgs() >= 1) {
                 return expr_produces_iterator(ocall->getArg(0), st);
             }
-            return false;
+            if (ook != OO_Call) return false;
         }
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
@@ -2708,13 +3117,12 @@ private:
                 }
                 return false;
             }
-            if (const FunctionDecl* callee = call->getDirectCallee()) {
-                if (callee->isInStdNamespace() && callee->getIdentifier() &&
-                    call->getNumArgs() >= 1) {
-                    const llvm::StringRef name = callee->getName();
-                    if (name == "next" || name == "prev" || name == "move" || name == "forward") {
-                        return expr_produces_iterator(call->getArg(0), st);
-                    }
+            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+                return expr_produces_iterator(call->getArg(0), st);
+            }
+            if (const std::optional<StdAlgorithmCall> alg = decode_std_algorithm_call(call)) {
+                if ((alg->name == "next" || alg->name == "prev") && alg->num_args >= 1) {
+                    return expr_produces_iterator(call->getArg(alg->first_arg), st);
                 }
             }
             return false;
@@ -2731,17 +3139,22 @@ private:
     bool expr_returns_iterator(const Expr* e) const {
         e = strip_transparent(e);
         if (!e) return false;
-        if (!is_possible_iterator_type(e->getType())) return false;
+        const bool ret_is_iter = is_possible_iterator_type(e->getType());
+        const bool ret_is_subrange = is_std_ranges_subrange_type(e->getType());
+        if (!ret_is_iter && !ret_is_subrange) return false;
         if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
-            return is_iterator_returning_method(mcall->getMethodDecl());
+            return ret_is_iter && is_iterator_returning_method(mcall->getMethodDecl());
         }
         if (const auto* call = dyn_cast<CallExpr>(e)) {
-            if (const FunctionDecl* callee = call->getDirectCallee()) {
-                if (callee->isInStdNamespace() && callee->getIdentifier()) {
-                    const llvm::StringRef n = callee->getName();
-                    return is_possible_iterator_type(callee->getReturnType()) &&
-                           (n == "begin" || n == "cbegin" || n == "end" || n == "cend" ||
-                            n == "rbegin" || n == "crbegin" || n == "rend" || n == "crend");
+            if (const std::optional<StdAlgorithmCall> alg = decode_std_algorithm_call(call)) {
+                const llvm::StringRef n = alg->name;
+                if (ret_is_iter && alg->num_args == 1 &&
+                    (n == "begin" || n == "cbegin" || n == "end" || n == "cend" ||
+                     n == "rbegin" || n == "crbegin" || n == "rend" || n == "crend")) {
+                    return true;
+                }
+                if (std_algorithm_single_iter_source_arg(call, *alg).has_value()) {
+                    return true;
                 }
             }
         }

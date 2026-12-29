@@ -769,6 +769,117 @@ struct PtrContainerOwner {
     }
 };
 
+int bad_ptr_cfg_join_all_clear(std::vector<int>& a, std::vector<int>& b, bool cond) {
+    auto* p = &a;
+    if (cond) p = &b;
+    auto it = p->begin();
+    a.clear();
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_ptr_cfg_join_partial_clear_first(std::vector<int>& a, std::vector<int>& b, bool cond) {
+    auto* p = &a;
+    if (cond) p = &b;
+    auto it = p->begin();
+    a.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_ptr_cfg_join_partial_clear_second(std::vector<int>& a, std::vector<int>& b, bool cond) {
+    auto* p = &a;
+    if (cond) p = &b;
+    auto it = p->begin();
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_ptr_cfg_join_if_else_clear(std::vector<int>& a, std::vector<int>& b, bool cond) {
+    std::vector<int>* p = nullptr;
+    if (cond) {
+        p = &a;
+    } else {
+        p = &b;
+    }
+    auto it = p->begin();
+    a.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_ptr_cfg_join_clear_via_ptr(std::vector<int>& a, std::vector<int>& b, bool cond) {
+    auto it = a.begin();
+    auto* p = &a;
+    if (cond) p = &b;
+    p->clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_ptr_cfg_join_chained_ptr(std::vector<int>& a, std::vector<int>& b, bool cond) {
+    auto* p = &a;
+    if (cond) p = &b;
+    auto* q = p;
+    auto it = q->begin();
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_ptr_cfg_join_deref_ref(std::vector<int>& a, std::vector<int>& b, bool cond) {
+    auto* p = &a;
+    if (cond) p = &b;
+    auto& r = *p;
+    auto it = r.begin();
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_ptr_cfg_join_range_for(std::vector<int>& a, std::vector<int>& b, bool cond) {
+    auto* p = &a;
+    if (cond) p = &b;
+    for (auto& x : *p) { // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+        b.push_back(x);
+    }
+}
+
+int bad_ptr_cfg_join_ternary(std::vector<int>& a, std::vector<int>& b, bool cond) {
+    auto* p = cond ? &a : &b;
+    auto it = p->begin();
+    a.clear();
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_ptr_cfg_join_parm_ptr_rebound(std::vector<int>* p, std::vector<int>& b, bool cond) {
+    auto it = p->begin();
+    if (cond) p = &b;
+    p->clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_ptr_cfg_join_member_holder(PtrContainerOwner& h1, PtrContainerOwner& h2, bool cond) {
+    auto* hp = &h1;
+    if (cond) hp = &h2;
+    auto it = hp->items.begin();
+    h1.items.clear();
+    h2.items.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_ptr_cfg_join_loop_rebind(std::vector<int>& a, std::vector<int>& b) {
+    auto* p = &a;
+    for (int i = 0; i < 2; ++i) {
+        auto it = p->begin();
+        b.clear();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+        p = &b;
+    }
+}
+
+void bad_invalidated_string_elem_ref_assign(std::vector<std::string>& v) {
+    std::string& elem = v.front();
+    v.clear();
+    elem = std::string("x"); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
 // Negative tests for Check (b):
 void ok_value_copy_not_alias(std::vector<int>& v) {
     int x = v.front();
@@ -959,6 +1070,67 @@ int ok_ptr_null_then_rebound_to_other(std::vector<int>& v, std::vector<int>& v2)
     auto it = p->begin();
     v.clear();
     return *it;
+}
+
+int ok_ptr_cfg_join_clear_unrelated(std::vector<int>& a, std::vector<int>& b, std::vector<int>& c,
+                                    bool cond) {
+    auto* p = &a;
+    if (cond) p = &b;
+    auto it = p->begin();
+    c.clear();
+    return *it;
+}
+
+int ok_ptr_cfg_join_both_branches_rebound_clear_old(std::vector<int>& a, std::vector<int>& b,
+                                                    std::vector<int>& c, bool cond) {
+    auto* p = &a;
+    if (cond) {
+        p = &b;
+    } else {
+        p = &c;
+    }
+    auto it = p->begin();
+    a.clear();
+    return *it;
+}
+
+int ok_ptr_cfg_join_strong_rebind_after_join(std::vector<int>& a, std::vector<int>& b,
+                                             std::vector<int>& c, bool cond) {
+    auto* p = &a;
+    if (cond) p = &b;
+    p = &c;
+    auto it = p->begin();
+    a.clear();
+    b.clear();
+    return *it;
+}
+
+int ok_ptr_cfg_join_rebind_iter_after_clear(std::vector<int>& a, std::vector<int>& b, bool cond) {
+    auto* p = &a;
+    if (cond) p = &b;
+    auto it = p->begin();
+    a.clear();
+    it = p->begin();
+    return *it;
+}
+
+int ok_ptr_cfg_join_branch_returns(std::vector<int>& a, std::vector<int>& b, bool cond) {
+    auto* p = &a;
+    if (cond) {
+        p = &b;
+        return 0;
+    }
+    auto it = p->begin();
+    b.clear();
+    return *it;
+}
+
+int ok_ptr_cfg_join_ptr_itself_survives(std::vector<int>& a, std::vector<int>& b, bool cond) {
+    auto* p = &a;
+    if (cond) p = &b;
+    a.clear();
+    b.clear();
+    return static_cast<int>(p->size());
 }
 
 // ============================================================================
@@ -1623,6 +1795,222 @@ void bad_nested_generic_lambda_uam() {
     };
     (void)outer(1);
     (void)outer(2.0);
+}
+
+void fill_str_out([[clang::annotate("safecpp.out_param")]] std::string& out);
+
+void bad_uam_move_via_ref_use_orig() {
+    std::string s("hello");
+    auto& r = s;
+    consume_str_val(std::move(r));
+    use_cstr(s.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_move_orig_use_ref() {
+    std::string s("hello");
+    auto& r = s;
+    consume_str_val(std::move(s));
+    use_cstr(r.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_move_via_ref_use_ref() {
+    std::string s("hello");
+    auto& r = s;
+    consume_str_val(std::move(r));
+    use_cstr(r.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_move_orig_use_const_ref() {
+    std::string s("hello");
+    const auto& cr = s;
+    consume_str_val(std::move(s));
+    use_cstr(cr.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_chained_ref_move() {
+    std::string s("hello");
+    auto& r1 = s;
+    auto& r2 = r1;
+    consume_str_val(std::move(r2));
+    use_cstr(r1.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_move_via_rvalue_ref_alias() {
+    std::string s("hello");
+    auto&& rr = std::move(s);
+    consume_str_val(std::move(rr));
+    use_cstr(s.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_move_ctor_and_assign_via_ref() {
+    std::string s1("hello");
+    auto& r1 = s1;
+    std::string t1(std::move(r1));
+    use_cstr(s1.c_str()); // expected-warning {{use of object after std::move}}
+    (void)t1;
+
+    std::string s2("world");
+    auto& r2 = s2;
+    std::string t2;
+    t2 = std::move(r2);
+    use_cstr(s2.c_str()); // expected-warning {{use of object after std::move}}
+    (void)t2;
+}
+
+void bad_uam_move_via_ref_branch_join(bool cond) {
+    std::string s("hello");
+    if (cond) {
+        auto& r = s;
+        consume_str_val(std::move(r));
+    }
+    use_cstr(s.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_move_via_ref_double_move() {
+    std::string s("hello");
+    auto& r = s;
+    consume_str_val(std::move(r));
+    consume_str_val(std::move(s)); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_self_assign_via_ref_after_move() {
+    std::string s("hello");
+    auto& r = s;
+    consume_str_val(std::move(r));
+    s = r; // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_move_via_deref_ptr_ref() {
+    std::string s("hello");
+    auto* p = &s;
+    auto& r = *p;
+    consume_str_val(std::move(r));
+    use_cstr(s.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_move_via_ternary_ref(bool cond) {
+    std::string s1("a");
+    std::string s2("b");
+    auto& r = cond ? s1 : s2;
+    consume_str_val(std::move(r));
+    use_cstr(s1.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_move_via_ternary_ref_partial_reset(bool cond) {
+    std::string s1("a");
+    std::string s2("b");
+    auto& r = cond ? s1 : s2;
+    consume_str_val(std::move(s1));
+    r = std::string("fresh");
+    use_cstr(s1.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_mixed_ternary_ref_partial_reset(std::string& param, bool cond) {
+    std::string s("hello");
+    auto& r = cond ? s : param;
+    consume_str_val(std::move(s));
+    r = std::string("fresh");
+    use_cstr(s.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_move_unique_ptr_via_ref(int* raw) {
+    std::unique_ptr<int> p(raw);
+    auto& rp = p;
+    auto q = std::move(rp);
+    use_int(*p); // expected-warning {{use of object after std::move}}
+    (void)q;
+}
+
+void bad_uam_value_param_via_ref(std::string s) {
+    auto& r = s;
+    consume_str_val(std::move(r));
+    use_cstr(s.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void ok_uam_move_orig_reassign_via_ref() {
+    std::string s("hello");
+    auto& r = s;
+    consume_str_val(std::move(s));
+    r = std::string("world");
+    use_cstr(s.c_str());
+    use_cstr(r.c_str());
+}
+
+void ok_uam_move_via_ref_reassign_via_ref() {
+    std::string s("hello");
+    auto& r = s;
+    consume_str_val(std::move(r));
+    r = std::string("world");
+    use_cstr(s.c_str());
+    use_cstr(r.c_str());
+}
+
+void ok_uam_move_via_ref_reassign_orig() {
+    std::string s("hello");
+    auto& r = s;
+    consume_str_val(std::move(r));
+    s = std::string("world");
+    use_cstr(r.c_str());
+}
+
+void ok_uam_move_via_ref_clear_via_ref() {
+    std::string s("hello");
+    auto& r = s;
+    consume_str_val(std::move(r));
+    r.clear();
+    use_cstr(s.c_str());
+    use_cstr(r.c_str());
+}
+
+void ok_uam_move_unique_ptr_reset_via_ref(int* raw1, int* raw2) {
+    std::unique_ptr<int> p(raw1);
+    auto& rp = p;
+    auto q = std::move(rp);
+    rp.reset(raw2);
+    use_int(*p);
+    (void)q;
+}
+
+void ok_uam_const_ref_std_move_copies() {
+    std::string s("hello");
+    const auto& cr = s;
+    consume_str_val(std::move(cr));
+    use_cstr(s.c_str());
+    use_cstr(cr.c_str());
+}
+
+void ok_uam_rvalue_ref_alias_not_consumed() {
+    std::string s("hello");
+    auto&& rr = std::move(s);
+    use_cstr(rr.c_str());
+    use_cstr(s.c_str());
+}
+
+void ok_uam_self_transform_via_ref() {
+    std::string s("hello");
+    auto& r = s;
+    r = transform_str(std::move(r));
+    use_cstr(s.c_str());
+    use_cstr(r.c_str());
+}
+
+void ok_uam_out_param_via_ref() {
+    std::string s("hello");
+    auto& r = s;
+    consume_str_val(std::move(s));
+    fill_str_out(r);
+    use_cstr(s.c_str());
+    use_cstr(r.c_str());
+}
+
+void ok_uam_loop_reassign_via_ref() {
+    std::string s("hello");
+    for (int i = 0; i < 3; ++i) {
+        auto& r = s;
+        consume_str_val(std::move(r));
+        r = std::string("next");
+    }
+    use_cstr(s.c_str());
 }
 
 }  // namespace lifetime_ext_tests

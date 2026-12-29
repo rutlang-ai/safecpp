@@ -1,0 +1,1920 @@
+#include "gate_common.h"
+
+#include "clang/AST/ASTContext.h"
+#include "clang/AST/Attr.h"
+#include "clang/AST/Decl.h"
+#include "clang/AST/DeclCXX.h"
+#include "clang/AST/DeclTemplate.h"
+#include "clang/AST/Expr.h"
+#include "clang/AST/ExprCXX.h"
+#include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/AST/Stmt.h"
+#include "clang/AST/StmtCXX.h"
+#include "clang/AST/Type.h"
+#include "clang/Analysis/CFG.h"
+#include "clang/Basic/SourceManager.h"
+#include "clang/Frontend/FrontendPluginRegistry.h"
+#include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace clang;
+
+constexpr llvm::StringLiteral kAnnNotSend = "safecpp.not_send";
+constexpr llvm::StringLiteral kAnnNotSync = "safecpp.not_sync";
+constexpr llvm::StringLiteral kAnnSignalHandler = "safecpp.signal_handler";
+constexpr llvm::StringLiteral kAnnSpawnThread = "safecpp.spawn_thread";
+
+constexpr llvm::StringLiteral kDiagNotSend =
+    "non-Send type transferred across thread boundary";
+constexpr llvm::StringLiteral kDiagNotSync =
+    "non-Sync type shared across thread boundary";
+constexpr llvm::StringLiteral kDiagStackAddr =
+    "stack address or local reference passed across thread boundary";
+constexpr llvm::StringLiteral kDiagAtomicLoad =
+    "invalid memory_order for atomic load";
+constexpr llvm::StringLiteral kDiagAtomicStore =
+    "invalid memory_order for atomic store";
+constexpr llvm::StringLiteral kDiagAtomicCmpXchg =
+    "invalid failure memory_order for atomic compare_exchange";
+constexpr llvm::StringLiteral kDiagRelaxedFence =
+    "relaxed atomic_thread_fence has no synchronization effect";
+constexpr llvm::StringLiteral kDiagSignalUnsafe =
+    "call to non-async-signal-safe operation inside signal handler";
+constexpr llvm::StringLiteral kDiagTempLockGuard =
+    "unnamed temporary lock guard is immediately destroyed";
+constexpr llvm::StringLiteral kDiagMutexLeak =
+    "mutex locked without matching unlock on exit path";
+constexpr llvm::StringLiteral kDiagDoubleLock =
+    "double lock of non-recursive mutex on same path";
+
+enum class DiagKind : unsigned {
+    NotSend = 1,
+    NotSync = 2,
+    StackAddr = 3,
+    AtomicLoad = 4,
+    AtomicStore = 5,
+    AtomicCmpXchg = 6,
+    RelaxedFence = 7,
+    SignalUnsafe = 8,
+    TempLockGuard = 9,
+    MutexLeak = 10,
+    DoubleLock = 11,
+};
+
+// ---------------------------------------------------------------------------
+// Namespace and annotation helpers
+// ---------------------------------------------------------------------------
+
+bool is_in_std_namespace(const DeclContext* dc) {
+    while (dc) {
+        if (const auto* ls = dyn_cast<LinkageSpecDecl>(dc)) {
+            dc = ls->getParent();
+            continue;
+        }
+        if (const auto* ns = dyn_cast<NamespaceDecl>(dc)) {
+            if (ns->isStdNamespace()) return true;
+            if (ns->isInline()) {
+                dc = ns->getParent();
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool is_global_or_std_context(const DeclContext* dc) {
+    while (dc) {
+        if (dc->isTranslationUnit()) return true;
+        if (const auto* ls = dyn_cast<LinkageSpecDecl>(dc)) {
+            dc = ls->getParent();
+            continue;
+        }
+        if (const auto* ns = dyn_cast<NamespaceDecl>(dc)) {
+            if (ns->isStdNamespace() || ns->isInline()) {
+                dc = ns->getParent();
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool has_any_annotation(const Decl* decl, llvm::StringRef tag) {
+    if (!decl) return false;
+    if (safecpp_plugin::has_annotation(decl, tag)) return true;
+    for (const Decl* redecl : decl->redecls()) {
+        if (safecpp_plugin::has_annotation(redecl, tag)) return true;
+    }
+    if (const auto* fn = dyn_cast<FunctionDecl>(decl)) {
+        if (const FunctionDecl* pat = fn->getTemplateInstantiationPattern()) {
+            if (has_any_annotation(pat, tag)) return true;
+        }
+        if (const FunctionTemplateDecl* ftd = fn->getPrimaryTemplate()) {
+            if (has_any_annotation(ftd->getTemplatedDecl(), tag)) return true;
+        }
+    }
+    if (const auto* ctsd = dyn_cast<ClassTemplateSpecializationDecl>(decl)) {
+        if (const ClassTemplateDecl* ctd = ctsd->getSpecializedTemplate()) {
+            if (has_any_annotation(ctd->getTemplatedDecl(), tag)) return true;
+        }
+    }
+    return false;
+}
+
+bool is_std_record_named(const CXXRecordDecl* rd, llvm::StringRef name) {
+    if (!rd || !rd->getIdentifier()) return false;
+    return rd->getName() == name && is_in_std_namespace(rd->getDeclContext());
+}
+
+bool is_std_lock_guard_record(const CXXRecordDecl* rd) {
+    if (!rd || !rd->getIdentifier()) return false;
+    if (!is_in_std_namespace(rd->getDeclContext())) return false;
+    const llvm::StringRef name = rd->getName();
+    return name == "lock_guard" || name == "unique_lock" || name == "scoped_lock" ||
+           name == "shared_lock";
+}
+
+bool is_std_mutex_record(const CXXRecordDecl* rd, bool& is_recursive) {
+    if (!rd || !rd->getIdentifier()) return false;
+    if (!is_in_std_namespace(rd->getDeclContext())) return false;
+    const llvm::StringRef name = rd->getName();
+    if (name == "recursive_mutex" || name == "recursive_timed_mutex") {
+        is_recursive = true;
+        return true;
+    }
+    if (name == "mutex" || name == "timed_mutex" || name == "shared_mutex" ||
+        name == "shared_timed_mutex") {
+        is_recursive = false;
+        return true;
+    }
+    return false;
+}
+
+bool is_std_atomic_record(const CXXRecordDecl* rd) {
+    if (!rd || !rd->getIdentifier()) return false;
+    if (!is_in_std_namespace(rd->getDeclContext())) return false;
+    const llvm::StringRef name = rd->getName();
+    return name == "atomic" || name == "atomic_ref" || name == "__atomic_base";
+}
+
+bool is_adopt_or_defer_lock_tag(QualType ty, bool& is_adopt, bool& is_defer) {
+    is_adopt = false;
+    is_defer = false;
+    if (ty.isNull()) return false;
+    const CXXRecordDecl* rd = ty.getNonReferenceType()->getAsCXXRecordDecl();
+    if (!rd || !rd->getIdentifier() || !is_in_std_namespace(rd->getDeclContext())) return false;
+    if (rd->getName() == "adopt_lock_t") {
+        is_adopt = true;
+        return true;
+    }
+    if (rd->getName() == "defer_lock_t") {
+        is_defer = true;
+        return true;
+    }
+    return false;
+}
+
+const Expr* strip_wrappers(const Expr* e) {
+    while (e) {
+        if (const auto* ewc = dyn_cast<ExprWithCleanups>(e)) {
+            e = ewc->getSubExpr();
+        } else if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(e)) {
+            e = bte->getSubExpr();
+        } else if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(e)) {
+            e = mte->getSubExpr();
+        } else if (const auto* p = dyn_cast<ParenExpr>(e)) {
+            e = p->getSubExpr();
+        } else if (const auto* ice = dyn_cast<ImplicitCastExpr>(e)) {
+            e = ice->getSubExpr();
+        } else {
+            break;
+        }
+    }
+    return e;
+}
+
+// Strip wrappers plus explicit casts to void* / const void* (used for pthread_create).
+const Expr* strip_void_ptr_casts(const Expr* e) {
+    while (e) {
+        e = strip_wrappers(e);
+        if (!e) break;
+        if (const auto* ce = dyn_cast<ExplicitCastExpr>(e)) {
+            QualType dst = ce->getType().getCanonicalType();
+            if (dst->isVoidPointerType()) {
+                e = ce->getSubExpr();
+                continue;
+            }
+        }
+        break;
+    }
+    return e;
+}
+
+// ---------------------------------------------------------------------------
+// Check (a): Send / Sync / stack-pointer boundary analysis helpers
+// ---------------------------------------------------------------------------
+
+QualType unwrap_array_type(const ASTContext& ctx, QualType ty) {
+    while (!ty.isNull()) {
+        ty = ty.getCanonicalType();
+        if (const auto* at = ctx.getAsArrayType(ty)) {
+            ty = at->getElementType();
+            continue;
+        }
+        break;
+    }
+    return ty;
+}
+
+std::optional<QualType> get_std_template_first_type_arg(QualType ty, llvm::StringRef name) {
+    if (ty.isNull()) return std::nullopt;
+    const CXXRecordDecl* rd = ty.getNonReferenceType()->getAsCXXRecordDecl();
+    if (!rd || !is_std_record_named(rd, name)) return std::nullopt;
+    const auto* ctsd = dyn_cast<ClassTemplateSpecializationDecl>(rd);
+    if (!ctsd) return std::nullopt;
+    const TemplateArgumentList& args = ctsd->getTemplateArgs();
+    if (args.size() < 1 || args[0].getKind() != TemplateArgument::Type) return std::nullopt;
+    return args[0].getAsType();
+}
+
+bool type_is_not_send_impl(const ASTContext& ctx,
+                           QualType ty,
+                           llvm::SmallPtrSetImpl<const RecordDecl*>& visited) {
+    if (ty.isNull() || ty->isDependentType()) return false;
+    ty = unwrap_array_type(ctx, ty.getNonReferenceType());
+    if (ty->isPointerType() || ty->isReferenceType()) return false;
+
+    if (auto inner = get_std_template_first_type_arg(ty, "unique_ptr")) {
+        return type_is_not_send_impl(ctx, *inner, visited);
+    }
+    if (auto inner = get_std_template_first_type_arg(ty, "shared_ptr")) {
+        return type_is_not_send_impl(ctx, *inner, visited);
+    }
+
+    const RecordDecl* rd = ty->getAsRecordDecl();
+    if (!rd) return false;
+    const RecordDecl* def = rd->getDefinition();
+    const RecordDecl* key = def ? def : cast<RecordDecl>(rd->getCanonicalDecl());
+    if (!visited.insert(key).second) return false;
+
+    if (has_any_annotation(rd, kAnnNotSend)) return true;
+    if (def && def != rd && has_any_annotation(def, kAnnNotSend)) return true;
+    if (!def) return false;
+
+    if (const auto* cxx = dyn_cast<CXXRecordDecl>(def)) {
+        for (const CXXBaseSpecifier& base : cxx->bases()) {
+            if (type_is_not_send_impl(ctx, base.getType(), visited)) return true;
+        }
+    }
+    for (const FieldDecl* field : def->fields()) {
+        if (has_any_annotation(field, kAnnNotSend)) return true;
+        QualType fty = field->getType();
+        if (!fty->isPointerType() && !fty->isReferenceType()) {
+            if (type_is_not_send_impl(ctx, fty, visited)) return true;
+        }
+    }
+    return false;
+}
+
+bool type_is_not_send(const ASTContext& ctx, QualType ty) {
+    llvm::SmallPtrSet<const RecordDecl*, 16> visited;
+    return type_is_not_send_impl(ctx, ty, visited);
+}
+
+bool type_is_not_sync_impl(const ASTContext& ctx,
+                           QualType ty,
+                           llvm::SmallPtrSetImpl<const RecordDecl*>& visited) {
+    if (ty.isNull() || ty->isDependentType()) return false;
+    ty = unwrap_array_type(ctx, ty.getNonReferenceType());
+    if (ty->isPointerType() || ty->isReferenceType()) return false;
+
+    const RecordDecl* rd = ty->getAsRecordDecl();
+    if (!rd) return false;
+    const RecordDecl* def = rd->getDefinition();
+    const RecordDecl* key = def ? def : cast<RecordDecl>(rd->getCanonicalDecl());
+    if (!visited.insert(key).second) return false;
+
+    if (has_any_annotation(rd, kAnnNotSync)) return true;
+    if (def && def != rd && has_any_annotation(def, kAnnNotSync)) return true;
+    if (!def) return false;
+
+    if (const auto* cxx = dyn_cast<CXXRecordDecl>(def)) {
+        for (const CXXBaseSpecifier& base : cxx->bases()) {
+            if (type_is_not_sync_impl(ctx, base.getType(), visited)) return true;
+        }
+    }
+    for (const FieldDecl* field : def->fields()) {
+        if (has_any_annotation(field, kAnnNotSync)) return true;
+        QualType fty = field->getType();
+        if (!fty->isPointerType() && !fty->isReferenceType()) {
+            if (type_is_not_sync_impl(ctx, fty, visited)) return true;
+        }
+    }
+    return false;
+}
+
+bool type_is_not_sync(const ASTContext& ctx, QualType ty) {
+    llvm::SmallPtrSet<const RecordDecl*, 16> visited;
+    return type_is_not_sync_impl(ctx, ty, visited);
+}
+
+// Check if a record passed by value (e.g. a functor struct) embeds a pointer,
+// reference, reference_wrapper, or shared_ptr to a non-Sync type.
+bool record_shares_not_sync_impl(const ASTContext& ctx,
+                                 QualType ty,
+                                 llvm::SmallPtrSetImpl<const RecordDecl*>& visited) {
+    if (ty.isNull() || ty->isDependentType()) return false;
+    ty = unwrap_array_type(ctx, ty.getNonReferenceType());
+    const CXXRecordDecl* rd = ty->getAsCXXRecordDecl();
+    if (!rd || rd->isLambda()) return false;
+    const CXXRecordDecl* def = rd->getDefinition();
+    if (!def) return false;
+    if (!visited.insert(def).second) return false;
+
+    for (const CXXBaseSpecifier& base : def->bases()) {
+        if (record_shares_not_sync_impl(ctx, base.getType(), visited)) return true;
+    }
+    for (const FieldDecl* field : def->fields()) {
+        QualType fty = field->getType();
+        if (fty->isPointerType()) {
+            if (type_is_not_sync(ctx, fty->getPointeeType())) return true;
+        } else if (fty->isLValueReferenceType()) {
+            if (type_is_not_sync(ctx, fty.getNonReferenceType())) return true;
+        } else if (auto inner = get_std_template_first_type_arg(fty, "reference_wrapper")) {
+            if (type_is_not_sync(ctx, *inner)) return true;
+        } else if (auto inner = get_std_template_first_type_arg(fty, "shared_ptr")) {
+            if (type_is_not_sync(ctx, *inner)) return true;
+        } else if (record_shares_not_sync_impl(ctx, fty, visited)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool record_shares_not_sync(const ASTContext& ctx, QualType ty) {
+    llvm::SmallPtrSet<const RecordDecl*, 16> visited;
+    return record_shares_not_sync_impl(ctx, ty, visited);
+}
+
+bool is_local_stack_var(const ValueDecl* decl) {
+    const auto* vd = dyn_cast_or_null<VarDecl>(decl);
+    if (!vd) return false;
+    if (!vd->hasLocalStorage()) return false;
+    if (vd->getType()->isReferenceType()) return false;
+    return true;
+}
+
+// Check if an expression refers to an lvalue residing in local stack storage.
+bool expr_is_local_stack_lvalue(const Expr* e, unsigned depth = 0) {
+    if (!e || depth > 8) return false;
+    e = strip_wrappers(e);
+    if (!e) return false;
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        return is_local_stack_var(dre->getDecl());
+    }
+    if (const auto* me = dyn_cast<MemberExpr>(e)) {
+        if (!me->isArrow()) {
+            return expr_is_local_stack_lvalue(me->getBase(), depth + 1);
+        }
+        return false;
+    }
+    if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+        return expr_is_local_stack_lvalue(ase->getBase(), depth + 1);
+    }
+    return false;
+}
+
+// Check if a pointer expression points to a local stack variable (e.g. &local,
+// decayed local array, or a local pointer directly initialized with &local).
+bool expr_points_to_local_stack(const Expr* e, unsigned depth = 0) {
+    if (!e || depth > 8) return false;
+    e = strip_void_ptr_casts(e);
+    if (!e) return false;
+
+    if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+        if (uo->getOpcode() == UO_AddrOf) {
+            return expr_is_local_stack_lvalue(uo->getSubExpr(), depth + 1);
+        }
+        return false;
+    }
+    if (const auto* call = dyn_cast<CallExpr>(e)) {
+        if (const FunctionDecl* fn = call->getDirectCallee()) {
+            if (fn->getIdentifier() && fn->getName() == "addressof" &&
+                is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
+                return expr_is_local_stack_lvalue(call->getArg(0), depth + 1);
+            }
+        }
+        return false;
+    }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+        if (!vd) return false;
+        // Local array decays to pointer to stack storage.
+        if (vd->hasLocalStorage() && vd->getType()->isArrayType()) return true;
+        // Local pointer variable initialized directly from &local.
+        if (vd->hasLocalStorage() && vd->getType()->isPointerType()) {
+            if (const Expr* init = vd->getInit()) {
+                return expr_points_to_local_stack(init, depth + 1);
+            }
+        }
+        return false;
+    }
+    if (const auto* me = dyn_cast<MemberExpr>(e)) {
+        if (!me->isArrow() && me->getType()->isArrayType()) {
+            return expr_is_local_stack_lvalue(me->getBase(), depth + 1);
+        }
+        return false;
+    }
+    return false;
+}
+
+bool is_std_ref_or_cref_call(const Expr* e, const Expr*& inner_arg) {
+    e = strip_wrappers(e);
+    const auto* call = dyn_cast_or_null<CallExpr>(e);
+    if (!call || call->getNumArgs() != 1) return false;
+    const FunctionDecl* fn = call->getDirectCallee();
+    if (!fn || !fn->getIdentifier()) return false;
+    if (!is_in_std_namespace(fn->getDeclContext())) return false;
+    if (fn->getName() == "ref" || fn->getName() == "cref") {
+        inner_arg = call->getArg(0);
+        return true;
+    }
+    return false;
+}
+
+// Check whether parameter `idx` of `fn` is an explicit lvalue reference (not a
+// deduced forwarding reference T&&).
+bool param_is_explicit_lvalue_ref(const FunctionDecl* fn, unsigned idx) {
+    if (!fn || idx >= fn->getNumParams()) return false;
+    const ParmVarDecl* param = fn->getParamDecl(idx);
+    if (!param || !param->getType()->isLValueReferenceType()) return false;
+    if (const FunctionDecl* pat = fn->getTemplateInstantiationPattern()) {
+        if (idx < pat->getNumParams()) {
+            QualType pat_ty = pat->getParamDecl(idx)->getType();
+            if (pat_ty->isRValueReferenceType()) return false;
+        }
+    }
+    return true;
+}
+
+// Scan a function body to find std::thread objects on which .detach() is called.
+class DetachedThreadCollector : public RecursiveASTVisitor<DetachedThreadCollector> {
+    llvm::SmallPtrSet<const VarDecl*, 8> detached_vars;
+    llvm::SmallPtrSetImpl<const CXXConstructExpr*>& detached_ctors;
+    llvm::DenseMap<const VarDecl*, llvm::SmallVector<const CXXConstructExpr*, 2>> var_ctors;
+
+    static const CXXConstructExpr* find_thread_ctor(const Expr* e) {
+        while (e) {
+            e = strip_wrappers(e);
+            if (!e) return nullptr;
+            if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
+                e = fce->getSubExpr();
+                continue;
+            }
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+                const CXXConstructorDecl* cd = ctor->getConstructor();
+                if (!cd || !is_std_record_named(cd->getParent(), "thread")) return nullptr;
+                if (cd->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
+                    e = ctor->getArg(0);
+                    continue;
+                }
+                return ctor;
+            }
+            break;
+        }
+        return nullptr;
+    }
+
+public:
+    explicit DetachedThreadCollector(
+        llvm::SmallPtrSetImpl<const CXXConstructExpr*>& detached_ctors)
+        : detached_ctors(detached_ctors) {}
+
+    // Do not cross into nested lambdas or local classes; they are scanned as
+    // separate FunctionDecls.
+    bool TraverseLambdaExpr(LambdaExpr*) { return true; }
+    bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
+
+    bool VisitVarDecl(const VarDecl* vd) {
+        if (!vd || !vd->hasInit()) return true;
+        if (const CXXConstructExpr* ctor = find_thread_ctor(vd->getInit())) {
+            var_ctors[vd->getCanonicalDecl()].push_back(ctor);
+        }
+        return true;
+    }
+
+    bool VisitCXXOperatorCallExpr(const CXXOperatorCallExpr* op) {
+        if (!op || op->getOperator() != OO_Equal || op->getNumArgs() != 2) return true;
+        const Expr* lhs = strip_wrappers(op->getArg(0));
+        const auto* dre = dyn_cast_or_null<DeclRefExpr>(lhs);
+        if (!dre) return true;
+        const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+        if (!vd) return true;
+        if (const CXXConstructExpr* ctor = find_thread_ctor(op->getArg(1))) {
+            var_ctors[vd->getCanonicalDecl()].push_back(ctor);
+        }
+        return true;
+    }
+
+    bool VisitCXXMemberCallExpr(const CXXMemberCallExpr* call) {
+        const CXXMethodDecl* md = call->getMethodDecl();
+        if (!md || !md->getIdentifier() || md->getName() != "detach") return true;
+        if (!is_std_record_named(md->getParent(), "thread")) return true;
+        const Expr* obj = strip_wrappers(call->getImplicitObjectArgument());
+        if (!obj) return true;
+        if (const auto* dre = dyn_cast<DeclRefExpr>(obj)) {
+            if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                detached_vars.insert(vd->getCanonicalDecl());
+            }
+        } else if (const CXXConstructExpr* ctor = find_thread_ctor(obj)) {
+            detached_ctors.insert(ctor);
+        }
+        return true;
+    }
+
+    void finalize() {
+        for (const VarDecl* vd : detached_vars) {
+            auto it = var_ctors.find(vd);
+            if (it == var_ctors.end()) continue;
+            for (const CXXConstructExpr* ctor : it->second) {
+                detached_ctors.insert(ctor);
+            }
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Check (b): std::atomic memory_order analysis helpers
+// ---------------------------------------------------------------------------
+
+enum class MemOrder : int {
+    Relaxed = 0,
+    Consume = 1,
+    Acquire = 2,
+    Release = 3,
+    AcqRel = 4,
+    SeqCst = 5,
+};
+
+std::optional<MemOrder> mem_order_from_name(llvm::StringRef name) {
+    if (name == "relaxed" || name == "memory_order_relaxed") return MemOrder::Relaxed;
+    if (name == "consume" || name == "memory_order_consume") return MemOrder::Consume;
+    if (name == "acquire" || name == "memory_order_acquire") return MemOrder::Acquire;
+    if (name == "release" || name == "memory_order_release") return MemOrder::Release;
+    if (name == "acq_rel" || name == "memory_order_acq_rel") return MemOrder::AcqRel;
+    if (name == "seq_cst" || name == "memory_order_seq_cst") return MemOrder::SeqCst;
+    return std::nullopt;
+}
+
+std::optional<MemOrder> extract_memory_order(const ASTContext& ctx,
+                                             const Expr* expr,
+                                             unsigned depth = 0) {
+    if (!expr || depth > 8) return std::nullopt;
+    if (isa<CXXDefaultArgExpr>(expr)) return std::nullopt;
+    if (expr->isTypeDependent() || expr->isValueDependent()) return std::nullopt;
+
+    const Expr* e = expr;
+    while (e) {
+        if (const auto* p = dyn_cast<ParenExpr>(e)) {
+            e = p->getSubExpr();
+        } else if (const auto* ice = dyn_cast<ImplicitCastExpr>(e)) {
+            e = ice->getSubExpr();
+        } else if (const auto* ce = dyn_cast<ConstantExpr>(e)) {
+            e = ce->getSubExpr();
+        } else if (const auto* ewc = dyn_cast<ExprWithCleanups>(e)) {
+            e = ewc->getSubExpr();
+        } else {
+            break;
+        }
+    }
+    if (!e) return std::nullopt;
+
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        const ValueDecl* vd = dre->getDecl();
+        if (const auto* ecd = dyn_cast<EnumConstantDecl>(vd)) {
+            if (auto mo = mem_order_from_name(ecd->getName())) return mo;
+        }
+        if (const auto* var = dyn_cast<VarDecl>(vd)) {
+            if (var->isConstexpr() || var->getType().isConstQualified()) {
+                if (const Expr* init = var->getAnyInitializer()) {
+                    if (auto mo = extract_memory_order(ctx, init, depth + 1)) return mo;
+                }
+            }
+        }
+    }
+
+    Expr::EvalResult eval;
+    if (e->EvaluateAsRValue(eval, ctx) && !eval.HasSideEffects && eval.Val.isInt()) {
+        const llvm::APSInt val = eval.Val.getInt();
+        // Match against EnumConstantDecls of the expression's enum type first.
+        QualType ty = e->getType().getCanonicalType();
+        if (const auto* et = ty->getAs<EnumType>()) {
+            if (const EnumDecl* ed = et->getDecl()) {
+                for (const EnumConstantDecl* ecd : ed->enumerators()) {
+                    if (llvm::APSInt::isSameValue(ecd->getInitVal(), val)) {
+                        if (auto mo = mem_order_from_name(ecd->getName())) return mo;
+                    }
+                }
+            }
+        }
+        const int64_t raw = val.getExtValue();
+        if (raw >= 0 && raw <= 5) {
+            return static_cast<MemOrder>(raw);
+        }
+    }
+    return std::nullopt;
+}
+
+bool is_invalid_cmpxchg_failure_order(MemOrder success, MemOrder failure) {
+    if (failure == MemOrder::Release || failure == MemOrder::AcqRel) return true;
+    // Check if failure is strictly stronger than success in the C++ memory order partial order:
+    //   relaxed < consume < acquire < acq_rel < seq_cst
+    //   relaxed < release < acq_rel < seq_cst
+    switch (failure) {
+        case MemOrder::Relaxed:
+            return false;
+        case MemOrder::Consume:
+            return success == MemOrder::Relaxed;
+        case MemOrder::Acquire:
+            return success == MemOrder::Relaxed || success == MemOrder::Consume;
+        case MemOrder::SeqCst:
+            return success != MemOrder::SeqCst;
+        case MemOrder::Release:
+        case MemOrder::AcqRel:
+            return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Check (c): Signal handler async-signal-safety helpers
+// ---------------------------------------------------------------------------
+
+bool is_non_async_signal_safe_fn(llvm::StringRef name) {
+    return name == "malloc" || name == "calloc" || name == "realloc" || name == "free" ||
+           name == "printf" || name == "fprintf" || name == "sprintf" || name == "snprintf" ||
+           name == "vprintf" || name == "vfprintf" || name == "puts" || name == "fputs" ||
+           name == "fwrite" || name == "fread" || name == "fopen" || name == "fclose" ||
+           name == "fflush" || name == "syslog" || name == "exit" ||
+           name == "pthread_mutex_lock" || name == "pthread_mutex_unlock" ||
+           name == "localtime" || name == "gmtime" || name == "strsignal" || name == "strerror";
+}
+
+const FunctionDecl* extract_handler_function(const Expr* e) {
+    if (!e) return nullptr;
+    e = strip_wrappers(e);
+    if (!e) return nullptr;
+    if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+        if (uo->getOpcode() == UO_AddrOf) {
+            e = strip_wrappers(uo->getSubExpr());
+        }
+    }
+    if (!e) return nullptr;
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        if (const auto* fn = dyn_cast<FunctionDecl>(dre->getDecl())) {
+            return fn->getDefinition() ? fn->getDefinition() : fn->getCanonicalDecl();
+        }
+    }
+    // Non-capturing lambda implicitly converted to function pointer.
+    if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+        if (const auto* conv = dyn_cast_or_null<CXXConversionDecl>(mce->getMethodDecl())) {
+            if (const CXXRecordDecl* rd = conv->getParent(); rd && rd->isLambda()) {
+                return rd->getLambdaCallOperator();
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool is_sigaction_handler_field(const FieldDecl* field) {
+    if (!field || !field->getIdentifier()) return false;
+    const llvm::StringRef name = field->getName();
+    return name == "sa_handler" || name == "sa_sigaction";
+}
+
+// ---------------------------------------------------------------------------
+// Check (d): Mutex CFG analysis helpers
+// ---------------------------------------------------------------------------
+
+struct MutexKey {
+    const VarDecl* base_var = nullptr;
+    bool base_this = false;
+    llvm::SmallVector<const FieldDecl*, 4> fields;
+
+    bool is_valid() const { return base_var != nullptr || base_this; }
+
+    bool operator==(const MutexKey& other) const {
+        return base_var == other.base_var && base_this == other.base_this &&
+               fields == other.fields;
+    }
+
+    bool operator<(const MutexKey& other) const {
+        if (base_this != other.base_this) return base_this < other.base_this;
+        if (base_var != other.base_var) return base_var < other.base_var;
+        return fields < other.fields;
+    }
+};
+
+MutexKey extract_mutex_key(const Expr* expr) {
+    MutexKey key;
+    if (!expr) return key;
+    expr = strip_wrappers(expr);
+    if (!expr) return key;
+    if (const auto* uo = dyn_cast<UnaryOperator>(expr)) {
+        if (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref) {
+            expr = strip_wrappers(uo->getSubExpr());
+        }
+    }
+    while (const auto* me = dyn_cast_or_null<MemberExpr>(expr)) {
+        const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
+        if (!fd) return {};
+        key.fields.push_back(fd->getCanonicalDecl());
+        expr = strip_wrappers(me->getBase());
+    }
+    if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(expr)) {
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+            key.base_var = vd->getCanonicalDecl();
+            return key;
+        }
+        return {};
+    }
+    if (isa_and_nonnull<CXXThisExpr>(expr)) {
+        key.base_this = true;
+        return key;
+    }
+    return {};
+}
+
+struct LockVal {
+    static constexpr uint8_t BitUnlocked = 1u << 0;
+    static constexpr uint8_t BitLocked = 1u << 1;
+
+    uint8_t bits = BitUnlocked;
+    bool is_recursive = false;
+
+    static LockVal unlocked(bool rec) { return LockVal{BitUnlocked, rec}; }
+    static LockVal locked(bool rec) { return LockVal{BitLocked, rec}; }
+
+    bool may_be_locked() const { return (bits & BitLocked) != 0; }
+
+    bool join_from(const LockVal& other) {
+        const uint8_t merged = bits | other.bits;
+        const bool changed = (merged != bits);
+        bits = merged;
+        is_recursive = is_recursive || other.is_recursive;
+        return changed;
+    }
+};
+
+struct TryLockGuard {
+    MutexKey key;
+    bool is_recursive = false;
+    bool true_means_locked = true;
+
+    bool operator==(const TryLockGuard& o) const {
+        return key == o.key && is_recursive == o.is_recursive &&
+               true_means_locked == o.true_means_locked;
+    }
+    bool operator!=(const TryLockGuard& o) const { return !(*this == o); }
+};
+
+struct MutexCfgState {
+    bool initialized = false;
+    std::map<MutexKey, LockVal> locks;
+    llvm::DenseMap<const VarDecl*, TryLockGuard> bool_guards;
+
+    bool join_from(const MutexCfgState& other) {
+        if (!other.initialized) return false;
+        if (!initialized) {
+            *this = other;
+            return true;
+        }
+        bool changed = false;
+        for (const auto& [k, v] : other.locks) {
+            auto it = locks.find(k);
+            if (it == locks.end()) {
+                LockVal merged = LockVal::unlocked(v.is_recursive);
+                merged.join_from(v);
+                locks.emplace(k, merged);
+                changed = true;
+            } else {
+                changed |= it->second.join_from(v);
+            }
+        }
+        for (auto& [k, v] : locks) {
+            if (!other.locks.count(k)) {
+                changed |= v.join_from(LockVal::unlocked(v.is_recursive));
+            }
+        }
+        // Keep only guards identical on both incoming paths.
+        llvm::SmallVector<const VarDecl*, 4> drop_guards;
+        for (const auto& [vd, g] : bool_guards) {
+            auto it = other.bool_guards.find(vd);
+            if (it == other.bool_guards.end() || it->second != g) {
+                drop_guards.push_back(vd);
+            }
+        }
+        for (const VarDecl* vd : drop_guards) {
+            bool_guards.erase(vd);
+            changed = true;
+        }
+        return changed;
+    }
+};
+
+class RawMutexOpDetector : public RecursiveASTVisitor<RawMutexOpDetector> {
+    bool found = false;
+
+public:
+    bool TraverseLambdaExpr(LambdaExpr*) { return true; }
+    bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
+
+    bool VisitCXXMemberCallExpr(const CXXMemberCallExpr* call) {
+        const CXXMethodDecl* md = call->getMethodDecl();
+        if (!md || !md->getIdentifier()) return true;
+        const llvm::StringRef name = md->getName();
+        if (name != "lock" && name != "try_lock") return true;
+        bool is_rec = false;
+        if (is_std_mutex_record(md->getParent(), is_rec)) {
+            found = true;
+            return false;
+        }
+        return true;
+    }
+
+    bool has_raw_mutex_op() const { return found; }
+};
+
+bool is_mutex_member_call(const CXXMemberCallExpr* call,
+                          llvm::StringRef& method_name,
+                          MutexKey& key,
+                          bool& is_recursive) {
+    if (!call) return false;
+    const CXXMethodDecl* md = call->getMethodDecl();
+    if (!md || !md->getIdentifier()) return false;
+    if (!is_std_mutex_record(md->getParent(), is_recursive)) return false;
+    const llvm::StringRef name = md->getName();
+    if (name != "lock" && name != "unlock" && name != "try_lock") return false;
+    key = extract_mutex_key(call->getImplicitObjectArgument());
+    if (!key.is_valid()) return false;
+    method_name = name;
+    return true;
+}
+
+bool extract_try_lock_guard(const Expr* cond,
+                            const MutexCfgState& state,
+                            TryLockGuard& out) {
+    cond = strip_wrappers(cond);
+    if (!cond) return false;
+    if (const auto* uo = dyn_cast<UnaryOperator>(cond)) {
+        if (uo->getOpcode() == UO_LNot) {
+            if (extract_try_lock_guard(uo->getSubExpr(), state, out)) {
+                out.true_means_locked = !out.true_means_locked;
+                return true;
+            }
+            return false;
+        }
+    }
+    if (const auto* call = dyn_cast<CXXMemberCallExpr>(cond)) {
+        llvm::StringRef mname;
+        MutexKey key;
+        bool is_rec = false;
+        if (is_mutex_member_call(call, mname, key, is_rec) && mname == "try_lock") {
+            out = TryLockGuard{std::move(key), is_rec, true};
+            return true;
+        }
+        return false;
+    }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(cond)) {
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+            auto it = state.bool_guards.find(vd->getCanonicalDecl());
+            if (it != state.bool_guards.end()) {
+                out = it->second;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Main visitor
+// ---------------------------------------------------------------------------
+
+class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor> {
+    ASTContext& context;
+    std::string checkout;
+    llvm::DenseSet<std::pair<unsigned, unsigned>> reported;
+    llvm::SmallPtrSet<const CXXConstructExpr*, 16> detached_thread_ctors;
+    llvm::SmallPtrSet<const FunctionDecl*, 32> signal_handlers;
+    llvm::DenseSet<const FunctionDecl*> analyzed_cfg_fns;
+    llvm::DenseSet<const FunctionDecl*> visited_lambda_specs;
+
+    void report(SourceLocation loc, SourceRange range, DiagKind kind, llvm::StringRef message) {
+        if (loc.isInvalid()) return;
+        const auto& sm = context.getSourceManager();
+        const SourceLocation exp_loc = sm.getExpansionLoc(loc);
+        if (!safecpp_plugin::is_in_scope(context, checkout, exp_loc)) return;
+        if (!reported.insert({exp_loc.getRawEncoding(), static_cast<unsigned>(kind)}).second) {
+            return;
+        }
+        warnings.report(context, exp_loc, message, sm.getExpansionRange(range));
+    }
+
+    // -----------------------------------------------------------------------
+    // Check (a) implementation
+    // -----------------------------------------------------------------------
+
+    void check_lambda_closure(const CXXRecordDecl* rd,
+                              SourceLocation spawn_loc,
+                              SourceRange spawn_range,
+                              bool is_inline_lambda,
+                              bool check_stack) {
+        if (!rd || !rd->isLambda()) return;
+        for (const LambdaCapture& cap : rd->captures()) {
+            const bool use_cap_loc = is_inline_lambda && cap.getLocation().isValid();
+            const SourceLocation loc = use_cap_loc ? cap.getLocation() : spawn_loc;
+            const SourceRange range = use_cap_loc ? SourceRange(loc, loc) : spawn_range;
+            const LambdaCaptureKind kind = cap.getCaptureKind();
+
+            if (kind == LCK_ByCopy && cap.capturesVariable()) {
+                const ValueDecl* vd = cap.getCapturedVar();
+                if (!vd) continue;
+                const QualType vty = vd->getType().getNonReferenceType();
+                if (type_is_not_send(context, vty)) {
+                    report(loc, range, DiagKind::NotSend, kDiagNotSend);
+                }
+                // Init-capture pointer or reference_wrapper or shared_ptr
+                if (vty->isPointerType()) {
+                    if (type_is_not_sync(context, vty->getPointeeType())) {
+                        report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                    }
+                    if (check_stack) {
+                        if (const auto* var = dyn_cast<VarDecl>(vd);
+                            var && var->isInitCapture() &&
+                            expr_points_to_local_stack(var->getInit())) {
+                            report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+                        }
+                    }
+                } else if (auto inner = get_std_template_first_type_arg(vty, "reference_wrapper")) {
+                    if (type_is_not_sync(context, *inner)) {
+                        report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                    }
+                } else if (auto inner = get_std_template_first_type_arg(vty, "shared_ptr")) {
+                    if (type_is_not_sync(context, *inner)) {
+                        report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                    }
+                } else if (record_shares_not_sync(context, vty)) {
+                    report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                }
+            } else if (kind == LCK_ByRef && cap.capturesVariable()) {
+                const ValueDecl* vd = cap.getCapturedVar();
+                if (!vd) continue;
+                const QualType vty = vd->getType().getNonReferenceType();
+                if (type_is_not_sync(context, vty)) {
+                    report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                }
+                if (check_stack && is_local_stack_var(vd)) {
+                    report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+                }
+            } else if (kind == LCK_This) {
+                // Find the captured `this` pointer field on the lambda closure.
+                for (const FieldDecl* f : rd->fields()) {
+                    if (f->getType()->isPointerType()) {
+                        if (type_is_not_sync(context, f->getType()->getPointeeType())) {
+                            report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                            break;
+                        }
+                    }
+                }
+            } else if (kind == LCK_StarThis) {
+                for (const DeclContext* dc = rd->getDeclContext(); dc; dc = dc->getParent()) {
+                    if (const auto* method = dyn_cast<CXXMethodDecl>(dc)) {
+                        const CXXRecordDecl* enclosing = method->getParent();
+                        if (enclosing && !enclosing->isLambda()) {
+                            if (type_is_not_send(context, context.getCanonicalTagType(enclosing))) {
+                                report(loc, range, DiagKind::NotSend, kDiagNotSend);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    void check_thread_arg(const Expr* arg,
+                          SourceLocation spawn_loc,
+                          SourceRange spawn_range,
+                          bool check_stack,
+                          bool is_pthread_arg,
+                          bool param_is_lval_ref) {
+        if (!arg || arg->isTypeDependent() || arg->isValueDependent()) return;
+        if (isa<CXXDefaultArgExpr>(arg)) return;
+
+        const SourceLocation loc = arg->getExprLoc().isValid() ? arg->getExprLoc() : spawn_loc;
+        const SourceRange range = arg->getSourceRange().isValid() ? arg->getSourceRange() : spawn_range;
+
+        // 1. std::ref(x) / std::cref(x)
+        const Expr* ref_inner = nullptr;
+        if (is_std_ref_or_cref_call(arg, ref_inner)) {
+            if (ref_inner && !ref_inner->isTypeDependent()) {
+                if (type_is_not_sync(context, ref_inner->getType())) {
+                    report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                }
+                if (check_stack && expr_is_local_stack_lvalue(ref_inner)) {
+                    report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+                }
+            }
+            return;
+        }
+
+        const Expr* stripped = is_pthread_arg ? strip_void_ptr_casts(arg) : strip_wrappers(arg);
+        if (!stripped || stripped->isTypeDependent()) return;
+        const QualType ty = stripped->getType().getNonReferenceType();
+
+        // 2. Lambda expression or variable holding a lambda closure.
+        if (const CXXRecordDecl* rd = ty->getAsCXXRecordDecl(); rd && rd->isLambda()) {
+            const bool is_inline = isa<LambdaExpr>(stripped);
+            check_lambda_closure(rd, loc, range, is_inline, check_stack);
+            return;
+        }
+
+        // 3. std::reference_wrapper<T>
+        if (auto inner = get_std_template_first_type_arg(ty, "reference_wrapper")) {
+            if (type_is_not_sync(context, *inner)) {
+                report(loc, range, DiagKind::NotSync, kDiagNotSync);
+            }
+            return;
+        }
+
+        // 4. std::shared_ptr<T>
+        if (auto inner = get_std_template_first_type_arg(ty, "shared_ptr")) {
+            if (type_is_not_sync(context, *inner)) {
+                report(loc, range, DiagKind::NotSync, kDiagNotSync);
+            }
+            if (type_is_not_send(context, *inner)) {
+                report(loc, range, DiagKind::NotSend, kDiagNotSend);
+            }
+            return;
+        }
+
+        // 5. Pointer argument (including &x, local array decay, or void* in pthread_create)
+        if (ty->isPointerType() || ty->isArrayType()) {
+            const QualType pointee =
+                ty->isPointerType() ? ty->getPointeeType() : unwrap_array_type(context, ty);
+            if (type_is_not_sync(context, pointee)) {
+                report(loc, range, DiagKind::NotSync, kDiagNotSync);
+            }
+            if (is_pthread_arg && type_is_not_send(context, pointee)) {
+                report(loc, range, DiagKind::NotSend, kDiagNotSend);
+            }
+            if (check_stack && expr_points_to_local_stack(stripped)) {
+                report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+            }
+            return;
+        }
+
+        // 6. Explicit lvalue-reference parameter on SAFECPP_SPAWN_THREAD function
+        if (param_is_lval_ref) {
+            if (type_is_not_sync(context, ty)) {
+                report(loc, range, DiagKind::NotSync, kDiagNotSync);
+            }
+            if (check_stack && expr_is_local_stack_lvalue(stripped)) {
+                report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+            }
+            return;
+        }
+
+        // 7. Value / move / copy transfer across thread boundary
+        if (type_is_not_send(context, ty)) {
+            report(loc, range, DiagKind::NotSend, kDiagNotSend);
+        }
+        if (record_shares_not_sync(context, ty)) {
+            report(loc, range, DiagKind::NotSync, kDiagNotSync);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Check (b) implementation
+    // -----------------------------------------------------------------------
+
+    void check_atomic_load_order(const CallExpr* call, unsigned order_idx) {
+        if (order_idx >= call->getNumArgs()) return;
+        const auto order = extract_memory_order(context, call->getArg(order_idx));
+        if (!order) return;
+        if (*order == MemOrder::Release || *order == MemOrder::AcqRel) {
+            report(call->getExprLoc(), call->getSourceRange(), DiagKind::AtomicLoad,
+                   kDiagAtomicLoad);
+        }
+    }
+
+    void check_atomic_store_order(const CallExpr* call, unsigned order_idx) {
+        if (order_idx >= call->getNumArgs()) return;
+        const auto order = extract_memory_order(context, call->getArg(order_idx));
+        if (!order) return;
+        if (*order == MemOrder::Consume || *order == MemOrder::Acquire ||
+            *order == MemOrder::AcqRel) {
+            report(call->getExprLoc(), call->getSourceRange(), DiagKind::AtomicStore,
+                   kDiagAtomicStore);
+        }
+    }
+
+    void check_atomic_cmpxchg_order(const CallExpr* call,
+                                    unsigned succ_idx,
+                                    unsigned fail_idx) {
+        if (fail_idx >= call->getNumArgs()) return;
+        const auto fail = extract_memory_order(context, call->getArg(fail_idx));
+        if (!fail) return;
+        if (*fail == MemOrder::Release || *fail == MemOrder::AcqRel) {
+            report(call->getExprLoc(), call->getSourceRange(), DiagKind::AtomicCmpXchg,
+                   kDiagAtomicCmpXchg);
+            return;
+        }
+        const auto succ = extract_memory_order(context, call->getArg(succ_idx));
+        if (!succ) return;
+        if (is_invalid_cmpxchg_failure_order(*succ, *fail)) {
+            report(call->getExprLoc(), call->getSourceRange(), DiagKind::AtomicCmpXchg,
+                   kDiagAtomicCmpXchg);
+        }
+    }
+
+    void check_atomic_fence_order(const CallExpr* call, unsigned order_idx) {
+        if (order_idx >= call->getNumArgs()) return;
+        const auto order = extract_memory_order(context, call->getArg(order_idx));
+        if (!order) return;
+        if (*order == MemOrder::Relaxed) {
+            report(call->getExprLoc(), call->getSourceRange(), DiagKind::RelaxedFence,
+                   kDiagRelaxedFence);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Check (c) implementation: Signal handler async-signal-safety
+    // -----------------------------------------------------------------------
+
+    bool scan_signal_callee(const FunctionDecl* fn,
+                            unsigned depth,
+                            SourceLocation root_loc,
+                            SourceRange root_range,
+                            llvm::SmallPtrSetImpl<const FunctionDecl*>& active) {
+        if (!fn || depth > 4) return false;
+        const FunctionDecl* def = fn->getDefinition();
+        if (!def || !def->hasBody()) return false;
+        if (!active.insert(def).second) return false;
+
+        struct BodyScanner : public RecursiveASTVisitor<BodyScanner> {
+            ConcurrencyGateVisitor& owner;
+            unsigned depth;
+            SourceLocation root_loc;
+            SourceRange root_range;
+            llvm::SmallPtrSetImpl<const FunctionDecl*>& active;
+            bool found_unsafe = false;
+
+            BodyScanner(ConcurrencyGateVisitor& owner,
+                        unsigned depth,
+                        SourceLocation root_loc,
+                        SourceRange root_range,
+                        llvm::SmallPtrSetImpl<const FunctionDecl*>& active)
+                : owner(owner),
+                  depth(depth),
+                  root_loc(root_loc),
+                  root_range(root_range),
+                  active(active) {}
+
+            // Do not scan uninvoked nested lambdas or local classes.
+            bool TraverseLambdaExpr(LambdaExpr*) { return true; }
+            bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
+
+            bool report_unsafe(SourceLocation loc, SourceRange range) {
+                found_unsafe = true;
+                if (depth == 0) {
+                    owner.report(loc, range, DiagKind::SignalUnsafe, kDiagSignalUnsafe);
+                    return true;
+                }
+                owner.report(root_loc, root_range, DiagKind::SignalUnsafe, kDiagSignalUnsafe);
+                return false;  // One report per top-level call site in handler.
+            }
+
+            bool VisitCXXNewExpr(const CXXNewExpr* ne) {
+                if (const FunctionDecl* op = ne->getOperatorNew()) {
+                    if (op->isReservedGlobalPlacementOperator()) return true;
+                }
+                return report_unsafe(ne->getBeginLoc(), ne->getSourceRange());
+            }
+
+            bool VisitCXXDeleteExpr(const CXXDeleteExpr* de) {
+                return report_unsafe(de->getBeginLoc(), de->getSourceRange());
+            }
+
+            bool VisitCXXConstructExpr(const CXXConstructExpr* ctor) {
+                const CXXConstructorDecl* cd = ctor->getConstructor();
+                if (!cd) return true;
+                if (is_std_lock_guard_record(cd->getParent())) {
+                    bool defers_or_adopts = false;
+                    for (const Expr* a : ctor->arguments()) {
+                        bool is_adopt = false;
+                        bool is_defer = false;
+                        if (a && is_adopt_or_defer_lock_tag(a->getType(), is_adopt, is_defer)) {
+                            defers_or_adopts = true;
+                            break;
+                        }
+                    }
+                    if (!defers_or_adopts && ctor->getNumArgs() > 0) {
+                        return report_unsafe(ctor->getBeginLoc(), ctor->getSourceRange());
+                    }
+                }
+                if (depth < 4) {
+                    const SourceLocation rloc = depth == 0 ? ctor->getBeginLoc() : root_loc;
+                    const SourceRange rrange = depth == 0 ? ctor->getSourceRange() : root_range;
+                    if (owner.scan_signal_callee(cd, depth + 1, rloc, rrange, active)) {
+                        found_unsafe = true;
+                        if (depth > 0) return false;
+                    }
+                }
+                return true;
+            }
+
+            bool VisitCallExpr(const CallExpr* call) {
+                const FunctionDecl* callee = call->getDirectCallee();
+                if (!callee) return true;
+
+                // Check std::mutex::lock (and other std mutex lock/unlock methods).
+                if (const auto* md = dyn_cast<CXXMethodDecl>(callee)) {
+                    bool is_rec = false;
+                    if (is_std_mutex_record(md->getParent(), is_rec) && md->getIdentifier() &&
+                        (md->getName() == "lock" || md->getName() == "try_lock" ||
+                         md->getName() == "lock_shared")) {
+                        return report_unsafe(call->getExprLoc(), call->getSourceRange());
+                    }
+                } else if (callee->getIdentifier() &&
+                           is_global_or_std_context(callee->getDeclContext())) {
+                    if (is_non_async_signal_safe_fn(callee->getName())) {
+                        return report_unsafe(call->getExprLoc(), call->getSourceRange());
+                    }
+                }
+
+                // Recurse into direct callees in the same TU up to depth 4.
+                if (depth < 4) {
+                    const SourceLocation rloc = depth == 0 ? call->getExprLoc() : root_loc;
+                    const SourceRange rrange = depth == 0 ? call->getSourceRange() : root_range;
+                    if (owner.scan_signal_callee(callee, depth + 1, rloc, rrange, active)) {
+                        found_unsafe = true;
+                        if (depth > 0) return false;
+                    }
+                }
+                return true;
+            }
+        };
+
+        BodyScanner scanner(*this, depth, root_loc, root_range, active);
+        scanner.TraverseStmt(def->getBody());
+        active.erase(def);
+        return scanner.found_unsafe;
+    }
+
+    // -----------------------------------------------------------------------
+    // Check (d.1) implementation: Unnamed temporary lock guard statements
+    // -----------------------------------------------------------------------
+
+    void check_discarded_stmt_for_temp_lock(const Stmt* s) {
+        if (!s) return;
+        const auto* expr = dyn_cast<Expr>(s);
+        if (!expr) return;
+        while (expr) {
+            if (const auto* ewc = dyn_cast<ExprWithCleanups>(expr)) {
+                expr = ewc->getSubExpr();
+            } else if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(expr)) {
+                expr = bte->getSubExpr();
+            } else if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(expr)) {
+                expr = mte->getSubExpr();
+            } else if (const auto* p = dyn_cast<ParenExpr>(expr)) {
+                expr = p->getSubExpr();
+            } else if (const auto* ice = dyn_cast<ImplicitCastExpr>(expr)) {
+                expr = ice->getSubExpr();
+            } else if (const auto* ece = dyn_cast<ExplicitCastExpr>(expr)) {
+                if (ece->getType()->isVoidType()) {
+                    expr = ece->getSubExpr();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if (!expr) return;
+
+        bool is_temp_lock_expr = false;
+        if (isa<CXXTemporaryObjectExpr>(expr)) {
+            is_temp_lock_expr = true;
+        } else if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(expr)) {
+            is_temp_lock_expr = true;
+            (void)fce;
+        }
+        if (!is_temp_lock_expr) return;
+
+        const CXXRecordDecl* rd = expr->getType()->getAsCXXRecordDecl();
+        if (is_std_lock_guard_record(rd)) {
+            report(expr->getBeginLoc(), expr->getSourceRange(), DiagKind::TempLockGuard,
+                   kDiagTempLockGuard);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Check (d.2) implementation: CFG raw mutex lock/unlock analysis
+    // -----------------------------------------------------------------------
+
+    void eval_mutex_stmt(const Stmt* s,
+                         MutexCfgState& state,
+                         bool diagnose,
+                         bool diagnose_return,
+                         const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                         bool is_top) {
+        if (!s) return;
+        if (!is_top && cfg_stmts.count(s)) return;
+        if (isa<LambdaExpr>(s) || isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) ||
+            isa<CXXTypeidExpr>(s)) {
+            return;
+        }
+
+        // Handle DeclStmt for `bool ok = m.try_lock();`
+        if (const auto* ds = dyn_cast<DeclStmt>(s)) {
+            for (const Decl* d : ds->decls()) {
+                const auto* vd = dyn_cast<VarDecl>(d);
+                if (!vd) continue;
+                const Expr* init = vd->getInit();
+                if (!init) continue;
+                eval_mutex_stmt(init, state, diagnose, diagnose_return, cfg_stmts, false);
+                TryLockGuard guard;
+                if (extract_try_lock_guard(init, state, guard)) {
+                    state.bool_guards[vd->getCanonicalDecl()] = std::move(guard);
+                } else {
+                    state.bool_guards.erase(vd->getCanonicalDecl());
+                }
+            }
+            return;
+        }
+
+        // Handle assignment `ok = m.try_lock();` or `ok = ...;`
+        if (const auto* bo = dyn_cast<BinaryOperator>(s);
+            bo && bo->getOpcode() == BO_Assign) {
+            eval_mutex_stmt(bo->getRHS(), state, diagnose, diagnose_return, cfg_stmts, false);
+            eval_mutex_stmt(bo->getLHS(), state, diagnose, diagnose_return, cfg_stmts, false);
+            if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(strip_wrappers(bo->getLHS()))) {
+                if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                    TryLockGuard guard;
+                    if (extract_try_lock_guard(bo->getRHS(), state, guard)) {
+                        state.bool_guards[vd->getCanonicalDecl()] = std::move(guard);
+                    } else {
+                        state.bool_guards.erase(vd->getCanonicalDecl());
+                    }
+                }
+            }
+            return;
+        }
+
+        // Handle RAII adoption: `std::lock_guard<std::mutex> g(m, std::adopt_lock);`
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
+            for (const Expr* a : ctor->arguments()) {
+                eval_mutex_stmt(a, state, diagnose, diagnose_return, cfg_stmts, false);
+            }
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            if (cd && is_std_lock_guard_record(cd->getParent())) {
+                bool has_adopt = false;
+                for (const Expr* a : ctor->arguments()) {
+                    bool is_adopt = false;
+                    bool is_defer = false;
+                    if (a && is_adopt_or_defer_lock_tag(a->getType(), is_adopt, is_defer) &&
+                        is_adopt) {
+                        has_adopt = true;
+                        break;
+                    }
+                }
+                if (has_adopt) {
+                    for (const Expr* a : ctor->arguments()) {
+                        if (!a) continue;
+                        const CXXRecordDecl* ard =
+                            a->getType().getNonReferenceType()->getAsCXXRecordDecl();
+                        bool is_rec = false;
+                        if (is_std_mutex_record(ard, is_rec)) {
+                            MutexKey key = extract_mutex_key(a);
+                            if (key.is_valid()) {
+                                state.locks[key] = LockVal::unlocked(is_rec);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Handle `m.lock()` / `m.unlock()` / `m.try_lock()`
+        if (const auto* mce = dyn_cast<CXXMemberCallExpr>(s)) {
+            eval_mutex_stmt(mce->getImplicitObjectArgument(), state, diagnose, diagnose_return,
+                            cfg_stmts, false);
+            for (const Expr* a : mce->arguments()) {
+                eval_mutex_stmt(a, state, diagnose, diagnose_return, cfg_stmts, false);
+            }
+            llvm::StringRef mname;
+            MutexKey key;
+            bool is_rec = false;
+            if (is_mutex_member_call(mce, mname, key, is_rec)) {
+                if (mname == "lock") {
+                    auto it = state.locks.find(key);
+                    if (diagnose && !is_rec && it != state.locks.end() &&
+                        it->second.may_be_locked()) {
+                        report(mce->getExprLoc(), mce->getSourceRange(), DiagKind::DoubleLock,
+                               kDiagDoubleLock);
+                    }
+                    state.locks[key] = LockVal::locked(is_rec);
+                } else if (mname == "unlock") {
+                    state.locks[key] = LockVal::unlocked(is_rec);
+                }
+            }
+            return;
+        }
+
+        // Handle ReturnStmt: report locked mutexes before returning.
+        if (const auto* ret = dyn_cast<ReturnStmt>(s)) {
+            if (const Expr* rv = ret->getRetValue()) {
+                eval_mutex_stmt(rv, state, diagnose, diagnose_return, cfg_stmts, false);
+            }
+            if (diagnose && diagnose_return) {
+                for (const auto& [k, v] : state.locks) {
+                    if (v.may_be_locked()) {
+                        report(ret->getBeginLoc(), ret->getSourceRange(), DiagKind::MutexLeak,
+                               kDiagMutexLeak);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Generic recursion into child statements not emitted separately in CFG.
+        for (const Stmt* child : s->children()) {
+            if (child) eval_mutex_stmt(child, state, diagnose, diagnose_return, cfg_stmts, false);
+        }
+    }
+
+    static void refine_mutex_edge(const CFGBlock* block,
+                                  unsigned succ_idx,
+                                  MutexCfgState& edge_state) {
+        const Stmt* term = block->getTerminatorStmt();
+        if (!term || succ_idx > 1) return;
+        const bool is_two_way = isa<IfStmt>(term) || isa<WhileStmt>(term) || isa<ForStmt>(term) ||
+                                isa<DoStmt>(term) || isa<ConditionalOperator>(term) ||
+                                (isa<BinaryOperator>(term) &&
+                                 cast<BinaryOperator>(term)->isLogicalOp());
+        if (!is_two_way) return;
+        const Expr* cond = dyn_cast_or_null<Expr>(block->getTerminatorCondition());
+        if (!cond) return;
+
+        TryLockGuard guard;
+        if (!extract_try_lock_guard(cond, edge_state, guard)) return;
+        const bool branch_is_true = (succ_idx == 0);
+        const bool locked_on_branch = (branch_is_true == guard.true_means_locked);
+        edge_state.locks[guard.key] = locked_on_branch ? LockVal::locked(guard.is_recursive)
+                                                       : LockVal::unlocked(guard.is_recursive);
+    }
+
+    static bool block_ends_with_return(const CFGBlock* b) {
+        if (!b) return false;
+        for (auto it = b->rbegin(); it != b->rend(); ++it) {
+            if (const auto cs = it->getAs<CFGStmt>()) {
+                return isa<ReturnStmt>(cs->getStmt());
+            }
+        }
+        return false;
+    }
+
+    void analyze_mutex_cfg(const FunctionDecl* fn) {
+        if (!fn || !fn->doesThisDeclarationHaveABody() || fn->isDependentContext()) return;
+        if (const auto* md = dyn_cast<CXXMethodDecl>(fn)) {
+            if (is_std_lock_guard_record(md->getParent())) return;
+        }
+        if (!analyzed_cfg_fns.insert(fn).second) return;
+        Stmt* body = fn->getBody();
+        if (!body) return;
+        if (!safecpp_plugin::is_in_scope(context, checkout, fn->getLocation())) return;
+
+        RawMutexOpDetector detector;
+        detector.TraverseStmt(body);
+        if (!detector.has_raw_mutex_op()) return;
+
+        CFG::BuildOptions opts;
+        opts.AddImplicitDtors = false;
+        opts.AddTemporaryDtors = false;
+        opts.AddLifetime = false;
+        opts.AddInitializers = false;
+
+        const std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, body, &context, opts);
+        if (!cfg) return;
+        const unsigned num_blocks = cfg->getNumBlockIDs();
+        if (num_blocks == 0 || num_blocks > 4096) return;
+
+        // Compute reachable blocks from CFG entry.
+        llvm::BitVector reachable(num_blocks, false);
+        llvm::SmallVector<const CFGBlock*, 64> stack;
+        stack.push_back(&cfg->getEntry());
+        reachable.set(cfg->getEntry().getBlockID());
+        while (!stack.empty()) {
+            const CFGBlock* b = stack.pop_back_val();
+            for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                const CFGBlock* s = succ.getReachableBlock();
+                if (s && !reachable.test(s->getBlockID())) {
+                    reachable.set(s->getBlockID());
+                    stack.push_back(s);
+                }
+            }
+        }
+
+        llvm::DenseSet<const Stmt*> cfg_stmts;
+        for (const CFGBlock* b : *cfg) {
+            if (!b || !reachable.test(b->getBlockID())) continue;
+            for (const CFGElement& elem : *b) {
+                if (const auto cs = elem.getAs<CFGStmt>()) {
+                    cfg_stmts.insert(cs->getStmt());
+                }
+            }
+        }
+
+        std::vector<MutexCfgState> in_states(num_blocks);
+        const unsigned entry_bid = cfg->getEntry().getBlockID();
+        in_states[entry_bid].initialized = true;
+
+        llvm::BitVector in_worklist(num_blocks, false);
+        std::deque<const CFGBlock*> worklist;
+        worklist.push_back(&cfg->getEntry());
+        in_worklist.set(entry_bid);
+
+        const unsigned max_steps = num_blocks * 16 + 64;
+        unsigned steps = 0;
+        while (!worklist.empty() && steps < max_steps) {
+            ++steps;
+            const CFGBlock* b = worklist.front();
+            worklist.pop_front();
+            const unsigned bid = b->getBlockID();
+            in_worklist.reset(bid);
+            if (!in_states[bid].initialized) continue;
+
+            MutexCfgState cur = in_states[bid];
+            for (const CFGElement& elem : *b) {
+                if (const auto cs = elem.getAs<CFGStmt>()) {
+                    eval_mutex_stmt(cs->getStmt(), cur, /*diagnose=*/false,
+                                    /*diagnose_return=*/false, cfg_stmts, true);
+                }
+            }
+            if (const Stmt* tc = b->getTerminatorCondition()) {
+                if (!cfg_stmts.count(tc)) {
+                    eval_mutex_stmt(tc, cur, /*diagnose=*/false,
+                                    /*diagnose_return=*/false, cfg_stmts, true);
+                }
+            }
+
+            if (!b->hasNoReturnElement()) {
+                unsigned succ_idx = 0;
+                for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                    const CFGBlock* s = succ.getReachableBlock();
+                    if (s && reachable.test(s->getBlockID())) {
+                        MutexCfgState edge = cur;
+                        refine_mutex_edge(b, succ_idx, edge);
+                        const unsigned sid = s->getBlockID();
+                        if (in_states[sid].join_from(edge)) {
+                            if (!in_worklist.test(sid)) {
+                                in_worklist.set(sid);
+                                worklist.push_back(s);
+                            }
+                        }
+                    }
+                    ++succ_idx;
+                }
+            }
+        }
+
+        // Diagnostic pass over converged states.
+        const CFGBlock* exit_block = &cfg->getExit();
+        for (const CFGBlock* b : *cfg) {
+            if (!b || b == exit_block || !reachable.test(b->getBlockID())) continue;
+            if (!in_states[b->getBlockID()].initialized) continue;
+
+            MutexCfgState cur = in_states[b->getBlockID()];
+            const bool diagnose_return = !b->hasNoReturnElement();
+            for (const CFGElement& elem : *b) {
+                if (const auto cs = elem.getAs<CFGStmt>()) {
+                    eval_mutex_stmt(cs->getStmt(), cur, /*diagnose=*/true, diagnose_return,
+                                    cfg_stmts, true);
+                }
+            }
+            if (const Stmt* tc = b->getTerminatorCondition()) {
+                if (!cfg_stmts.count(tc)) {
+                    eval_mutex_stmt(tc, cur, /*diagnose=*/true, diagnose_return, cfg_stmts, true);
+                }
+            }
+
+            // Check fallthrough exits (predecessors of Exit without ReturnStmt and
+            // without [[noreturn]]).
+            if (!b->hasNoReturnElement() && !block_ends_with_return(b)) {
+                bool leads_to_exit = false;
+                for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                    if (succ.getReachableBlock() == exit_block) {
+                        leads_to_exit = true;
+                        break;
+                    }
+                }
+                if (leads_to_exit) {
+                    for (const auto& [k, v] : cur.locks) {
+                        if (v.may_be_locked()) {
+                            report(body->getEndLoc(), SourceRange(body->getEndLoc(), body->getEndLoc()),
+                                   DiagKind::MutexLeak, kDiagMutexLeak);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+public:
+    static constexpr llvm::StringLiteral gate_name = "concurrency";
+    safecpp_plugin::GateWarnings warnings;
+
+    ConcurrencyGateVisitor(ASTContext& context, std::string checkout)
+        : context(context), checkout(std::move(checkout)) {}
+
+    bool shouldVisitTemplateInstantiations() const { return true; }
+
+    bool VisitFunctionDecl(const FunctionDecl* fn) {
+        if (!fn) return true;
+        if (has_any_annotation(fn, kAnnSignalHandler)) {
+            signal_handlers.insert(fn->getDefinition() ? fn->getDefinition()
+                                                       : fn->getCanonicalDecl());
+        }
+        if (fn->doesThisDeclarationHaveABody() && !fn->isDependentContext()) {
+            // Pre-scan for detached std::thread objects before visiting body.
+            DetachedThreadCollector collector(detached_thread_ctors);
+            collector.TraverseStmt(fn->getBody());
+            collector.finalize();
+
+            // Run CFG mutex check on this function.
+            analyze_mutex_cfg(fn);
+        }
+        return true;
+    }
+
+    bool VisitLambdaExpr(const LambdaExpr* lambda) {
+        if (!lambda) return true;
+        if (const FunctionTemplateDecl* ftd = lambda->getDependentCallOperator()) {
+            for (FunctionDecl* spec : ftd->specializations()) {
+                if (!spec || !spec->doesThisDeclarationHaveABody()) continue;
+                if (visited_lambda_specs.insert(spec).second) {
+                    TraverseDecl(spec);
+                }
+            }
+        }
+        return true;
+    }
+
+    // Check (a) for std::thread / std::jthread / SAFECPP_SPAWN_THREAD constructors.
+    bool VisitCXXConstructExpr(const CXXConstructExpr* ctor) {
+        if (!ctor) return true;
+        const CXXConstructorDecl* cd = ctor->getConstructor();
+        if (!cd) return true;
+        if (cd->isCopyOrMoveConstructor() || ctor->getNumArgs() == 0) return true;
+
+        const CXXRecordDecl* parent = cd->getParent();
+        const bool is_std_thread = is_std_record_named(parent, "thread");
+        const bool is_std_jthread = is_std_record_named(parent, "jthread");
+        const bool is_annotated_spawn = has_any_annotation(cd, kAnnSpawnThread);
+        if (!is_std_thread && !is_std_jthread && !is_annotated_spawn) return true;
+
+        const bool check_stack =
+            is_annotated_spawn || (is_std_thread && detached_thread_ctors.count(ctor));
+        for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+            const bool param_lval =
+                is_annotated_spawn && param_is_explicit_lvalue_ref(cd, i);
+            check_thread_arg(ctor->getArg(i), ctor->getBeginLoc(), ctor->getSourceRange(),
+                             check_stack, /*is_pthread_arg=*/false, param_lval);
+        }
+        return true;
+    }
+
+    // Check (a), (b), and (c) registration for CallExpr.
+    bool VisitCallExpr(const CallExpr* call) {
+        if (!call) return true;
+        const FunctionDecl* fn = call->getDirectCallee();
+        if (!fn) return true;
+
+        // Check (a): SAFECPP_SPAWN_THREAD functions/methods.
+        if (has_any_annotation(fn, kAnnSpawnThread)) {
+            for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                const bool param_lval = param_is_explicit_lvalue_ref(fn, i);
+                check_thread_arg(call->getArg(i), call->getExprLoc(), call->getSourceRange(),
+                                 /*check_stack=*/true, /*is_pthread_arg=*/false, param_lval);
+            }
+        }
+
+        // Check (b): std::atomic / std::atomic_ref member calls.
+        if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
+            const CXXMethodDecl* md = mce->getMethodDecl();
+            if (md && md->getIdentifier() && is_std_atomic_record(md->getParent())) {
+                const llvm::StringRef mname = md->getName();
+                if (mname == "load") {
+                    check_atomic_load_order(call, 0);
+                } else if (mname == "store") {
+                    check_atomic_store_order(call, 1);
+                } else if (mname == "compare_exchange_weak" ||
+                           mname == "compare_exchange_strong") {
+                    if (call->getNumArgs() >= 4) {
+                        check_atomic_cmpxchg_order(call, 2, 3);
+                    }
+                }
+            }
+            return true;
+        }
+
+        if (!fn->getIdentifier()) return true;
+        const llvm::StringRef name = fn->getName();
+
+        // Check (a): std::async
+        if (name == "async" && is_in_std_namespace(fn->getDeclContext())) {
+            for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                check_thread_arg(call->getArg(i), call->getExprLoc(), call->getSourceRange(),
+                                 /*check_stack=*/false, /*is_pthread_arg=*/false,
+                                 /*param_is_lval_ref=*/false);
+            }
+        }
+
+        // Check (a): pthread_create(thread, attr, start_routine, arg)
+        if (name == "pthread_create" && is_global_or_std_context(fn->getDeclContext())) {
+            if (call->getNumArgs() >= 4) {
+                check_thread_arg(call->getArg(3), call->getExprLoc(), call->getSourceRange(),
+                                 /*check_stack=*/true, /*is_pthread_arg=*/true,
+                                 /*param_is_lval_ref=*/false);
+            }
+        }
+
+        // Check (b): free atomic functions and atomic_thread_fence
+        if (is_global_or_std_context(fn->getDeclContext())) {
+            if (name == "atomic_thread_fence") {
+                check_atomic_fence_order(call, 0);
+            } else if (name == "atomic_load_explicit") {
+                check_atomic_load_order(call, 1);
+            } else if (name == "atomic_store_explicit") {
+                check_atomic_store_order(call, 2);
+            } else if (name == "atomic_compare_exchange_weak_explicit" ||
+                       name == "atomic_compare_exchange_strong_explicit") {
+                check_atomic_cmpxchg_order(call, 3, 4);
+            }
+        }
+
+        // Check (c): signal(sig, handler)
+        if (name == "signal" && is_global_or_std_context(fn->getDeclContext())) {
+            if (call->getNumArgs() >= 2) {
+                if (const FunctionDecl* handler = extract_handler_function(call->getArg(1))) {
+                    signal_handlers.insert(handler);
+                }
+            }
+        }
+
+        return true;
+    }
+
+    // Check (c): sa.sa_handler = fn / sa.sa_sigaction = fn
+    bool VisitBinaryOperator(const BinaryOperator* bo) {
+        if (!bo || bo->getOpcode() != BO_Assign) return true;
+        const Expr* lhs = strip_wrappers(bo->getLHS());
+        if (const auto* me = dyn_cast_or_null<MemberExpr>(lhs)) {
+            if (const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
+                is_sigaction_handler_field(fd)) {
+                if (const FunctionDecl* handler = extract_handler_function(bo->getRHS())) {
+                    signal_handlers.insert(handler);
+                }
+            }
+        }
+        return true;
+    }
+
+    // Check (c): aggregate initialization `struct sigaction sa = { .sa_handler = fn };`
+    bool VisitInitListExpr(const InitListExpr* ile) {
+        if (!ile) return true;
+        if (!ile->isSemanticForm()) {
+            ile = ile->getSemanticForm();
+            if (!ile) return true;
+        }
+        const RecordDecl* rd = ile->getType()->getAsRecordDecl();
+        if (!rd) return true;
+        if (rd->isUnion()) {
+            if (const FieldDecl* fd = ile->getInitializedFieldInUnion()) {
+                if (is_sigaction_handler_field(fd) && ile->getNumInits() == 1) {
+                    if (const FunctionDecl* handler =
+                            extract_handler_function(ile->getInit(0))) {
+                        signal_handlers.insert(handler);
+                    }
+                }
+            }
+            return true;
+        }
+        unsigned idx = 0;
+        for (const FieldDecl* fd : rd->fields()) {
+            if (idx >= ile->getNumInits()) break;
+            if (is_sigaction_handler_field(fd)) {
+                if (const FunctionDecl* handler =
+                        extract_handler_function(ile->getInit(idx))) {
+                    signal_handlers.insert(handler);
+                }
+            }
+            ++idx;
+        }
+        return true;
+    }
+
+    // Check (d.1): unnamed temporary lock guards as discarded full-expression statements.
+    bool VisitCompoundStmt(const CompoundStmt* cs) {
+        if (!cs) return true;
+        for (const Stmt* s : cs->body()) {
+            check_discarded_stmt_for_temp_lock(s);
+        }
+        return true;
+    }
+
+    bool VisitIfStmt(const IfStmt* s) {
+        if (!s) return true;
+        check_discarded_stmt_for_temp_lock(s->getInit());
+        check_discarded_stmt_for_temp_lock(s->getThen());
+        check_discarded_stmt_for_temp_lock(s->getElse());
+        return true;
+    }
+
+    bool VisitWhileStmt(const WhileStmt* s) {
+        if (!s) return true;
+        check_discarded_stmt_for_temp_lock(s->getBody());
+        return true;
+    }
+
+    bool VisitDoStmt(const DoStmt* s) {
+        if (!s) return true;
+        check_discarded_stmt_for_temp_lock(s->getBody());
+        return true;
+    }
+
+    bool VisitForStmt(const ForStmt* s) {
+        if (!s) return true;
+        check_discarded_stmt_for_temp_lock(s->getInit());
+        check_discarded_stmt_for_temp_lock(s->getInc());
+        check_discarded_stmt_for_temp_lock(s->getBody());
+        return true;
+    }
+
+    bool VisitSwitchCase(const SwitchCase* s) {
+        if (!s) return true;
+        check_discarded_stmt_for_temp_lock(s->getSubStmt());
+        return true;
+    }
+
+    bool VisitLabelStmt(const LabelStmt* s) {
+        if (!s) return true;
+        check_discarded_stmt_for_temp_lock(s->getSubStmt());
+        return true;
+    }
+
+    // Post-traversal pass: analyze all collected signal handlers so forward
+    // declarations registered before their definitions are covered.
+    bool finish() {
+        for (const FunctionDecl* fn : signal_handlers) {
+            const FunctionDecl* def = fn ? fn->getDefinition() : nullptr;
+            if (!def || !def->hasBody()) continue;
+            if (!safecpp_plugin::is_in_scope(context, checkout, def->getLocation())) continue;
+            llvm::SmallPtrSet<const FunctionDecl*, 16> active;
+            scan_signal_callee(def, /*depth=*/0, def->getLocation(), def->getSourceRange(), active);
+        }
+        return true;
+    }
+};
+
+using ConcurrencyGateAction =
+    safecpp_plugin::GateAction<ConcurrencyGateVisitor, &ConcurrencyGateVisitor::finish>;
+
+static FrontendPluginRegistry::Add<ConcurrencyGateAction> safecpp_concurrency_gate_registration(
+    "safecpp-concurrency-gate",
+    "Detect cross-thread Send/Sync and stack-address bugs, atomic memory_order misuse, "
+    "async-signal-unsafe signal handlers, and mutex/lock misuse");
+
+}  // namespace

@@ -4,6 +4,7 @@
 #include "safecpp/checked_arithmetic.h"
 #include "safecpp/checked_index_range.h"
 #include "safecpp/complete_reset.h"
+#include "safecpp/concurrency.h"
 #include "safecpp/initialized_memory.h"
 #include "safecpp/integer_conversion.h"
 #include "safecpp/linear_type.h"
@@ -186,6 +187,36 @@ void test_linear_typestate() {
     tok.release();
 }
 
+struct SAFECPP_NOT_SEND HeaderNotSend {
+    int id = 0;
+};
+
+struct SAFECPP_NOT_SYNC HeaderNotSync {
+    int counter = 0;
+};
+
+struct HeaderAnnotatedFields {
+    SAFECPP_NOT_SEND int owner = 1;
+    SAFECPP_NOT_SYNC int shared = 2;
+};
+
+SAFECPP_SIGNAL_HANDLER void header_signal_handler(int) {}
+
+template <typename F>
+SAFECPP_SPAWN_THREAD int header_spawn_helper(F fn) {
+    return fn();
+}
+
+void test_concurrency_annotations() {
+    HeaderNotSend ns{11};
+    HeaderNotSync nsy{22};
+    HeaderAnnotatedFields fields{};
+    header_signal_handler(0);
+    const int spawned = header_spawn_helper([]() { return 33; });
+    EXPECT(ns.id == 11 && nsy.counter == 22 && fields.owner == 1 && fields.shared == 2 &&
+           spawned == 33);
+}
+
 }  // namespace
 
 int main() {
@@ -196,6 +227,7 @@ int main() {
     test_byte_span();
     test_bounded_io();
     test_linear_typestate();
+    test_concurrency_annotations();
     ::printf("safecpp header tests passed\n");
     return 0;
 }

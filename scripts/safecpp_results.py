@@ -102,14 +102,6 @@ PTR_ARITH_MESSAGES = frozenset((
     'constant array index out of bounds',
 ))
 ARRAY_BOUNDS_DIAGNOSTIC = re.compile(r'\[[^\]]*(?:-Werror=|-W)array-bounds\b')
-LIFETIME_EXT_MESSAGES = frozenset((
-    'persistent struct field stores raw pointer, reference, or non-owning view',
-    'use of iterator, pointer, or view invalidated by container mutation',
-    'escaping lambda captures local variable or this by reference',
-    'coroutine parameter passed by reference or non-owning view may dangle across suspension',
-    'use of object after std::move',
-))
-DANGLING_DIAGNOSTIC = re.compile(r'\[[^\]]*(?:-Werror=|-W)dangling(?:-[a-z0-9-]+)?\b')
 
 NUMERIC_GATES = {
     'u64-to-i64': (
@@ -177,6 +169,19 @@ RESOURCE_MESSAGES = frozenset((
     'resource handle released with mismatched releaser',
     'use of resource handle after close/release',
 ))
+CONCURRENCY_MESSAGES = frozenset((
+    'non-Send type transferred across thread boundary',
+    'non-Sync type shared across thread boundary',
+    'stack address or local reference passed across thread boundary',
+    'invalid memory_order for atomic load',
+    'invalid memory_order for atomic store',
+    'invalid failure memory_order for atomic compare_exchange',
+    'relaxed atomic_thread_fence has no synchronization effect',
+    'call to non-async-signal-safe operation inside signal handler',
+    'unnamed temporary lock guard is immediately destroyed',
+    'mutex locked without matching unlock on exit path',
+    'double lock of non-recursive mutex on same path',
+))
 
 
 def findings(result):
@@ -223,8 +228,8 @@ def findings(result):
             gate = 'stack'
         elif message.startswith('[type] '):
             gate = 'type'
-        elif message in LIFETIME_EXT_MESSAGES:
-            gate = 'lifetime-ext'
+        elif message in CONCURRENCY_MESSAGES:
+            gate = 'concurrency'
         if gate:
             seen[gate] += 1
         elif severity == 'warning':
@@ -240,8 +245,6 @@ def findings(result):
             gate = 'cfg'
         if not gate and ARRAY_BOUNDS_DIAGNOSTIC.search(message):
             gate = 'ptr-arith'
-        if not gate and DANGLING_DIAGNOSTIC.search(message):
-            gate = 'lifetime-ext'
         yield gate or 'clang', message, (result.cwd / filename).resolve(), int(row), int(column)
     for gate, count in result.counts.items():
         missing = count - seen[gate]

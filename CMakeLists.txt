@@ -33,7 +33,7 @@ if(SAFECPP_BUILD_CLANG_PLUGIN)
         clang/safecpp_plugin.cc
         clang/ptr_arith_gate.cc
         clang/resource_leak_gate.cc
-        clang/lifetime_ext_gate.cc
+        clang/concurrency_gate.cc
     )
     set(_safecpp_clang "${LLVM_TOOLS_BINARY_DIR}/clang++")
     if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
@@ -391,12 +391,12 @@ if(SAFECPP_BUILD_TESTS)
                     -Xclang -add-plugin -Xclang safecpp-resource-leak-gate
                     -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/resource_leak_gate_cases.cc
             )
-            add_test(NAME test_safecpp_lifetime_ext_gate
+            add_test(NAME test_safecpp_concurrency_gate
                 COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0
                     -I${CMAKE_CURRENT_SOURCE_DIR}/include
                     -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
-                    -Xclang -add-plugin -Xclang safecpp-lifetime-ext-gate
-                    -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/lifetime_ext_gate_cases.cc
+                    -Xclang -add-plugin -Xclang safecpp-concurrency-gate
+                    -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/concurrency_gate_cases.cc
             )
             foreach(suite IN ITEMS contract resource view init_contract span loop interval input callback storage_invalidation reentrant)
                 add_test(NAME test_safecpp_uaf_${suite}s

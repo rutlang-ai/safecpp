@@ -1,0 +1,763 @@
+// Comprehensive -verify fixture for safecpp-concurrency-gate.
+// Standalone minimal stubs avoid system header dependencies.
+
+#include "safecpp/concurrency.h"
+
+using size_t = decltype(sizeof(0));
+
+namespace std {
+
+template <typename T>
+struct remove_reference {
+    using type = T;
+};
+template <typename T>
+struct remove_reference<T&> {
+    using type = T;
+};
+template <typename T>
+struct remove_reference<T&&> {
+    using type = T;
+};
+
+template <typename T>
+constexpr typename remove_reference<T>::type&& move(T&& t) noexcept {
+    return static_cast<typename remove_reference<T>::type&&>(t);
+}
+
+template <typename T>
+struct reference_wrapper {
+    T* ptr;
+    explicit reference_wrapper(T& t) noexcept : ptr(&t) {}
+    T& get() const noexcept { return *ptr; }
+};
+
+template <typename T>
+reference_wrapper<T> ref(T& t) noexcept {
+    return reference_wrapper<T>(t);
+}
+
+template <typename T>
+reference_wrapper<const T> cref(const T& t) noexcept {
+    return reference_wrapper<const T>(t);
+}
+
+template <typename T>
+struct unique_ptr {
+    T* ptr = nullptr;
+    unique_ptr() = default;
+    explicit unique_ptr(T* p) : ptr(p) {}
+    unique_ptr(unique_ptr&& o) noexcept : ptr(o.ptr) { o.ptr = nullptr; }
+    ~unique_ptr() { delete ptr; }
+};
+
+template <typename T>
+struct shared_ptr {
+    T* ptr = nullptr;
+    shared_ptr() = default;
+    explicit shared_ptr(T* p) : ptr(p) {}
+};
+
+struct thread {
+    thread() noexcept = default;
+    thread(const thread&) = delete;
+    thread(thread&&) noexcept = default;
+    thread& operator=(thread&&) noexcept = default;
+    template <typename F, typename... Args>
+    explicit thread(F&&, Args&&...) {}
+    void join() {}
+    void detach() {}
+};
+
+struct jthread {
+    jthread() noexcept = default;
+    jthread(const jthread&) = delete;
+    jthread(jthread&&) noexcept = default;
+    template <typename F, typename... Args>
+    explicit jthread(F&&, Args&&...) {}
+    ~jthread() {}
+};
+
+enum class launch { async = 1, deferred = 2 };
+
+template <typename T>
+struct future {
+    T get() { return T{}; }
+};
+template <>
+struct future<void> {
+    void get() {}
+};
+
+template <typename F, typename... Args>
+future<void> async(F&&, Args&&...) {
+    return {};
+}
+
+template <typename F, typename... Args>
+future<void> async(launch, F&&, Args&&...) {
+    return {};
+}
+
+enum class memory_order : int {
+    relaxed = 0,
+    consume = 1,
+    acquire = 2,
+    release = 3,
+    acq_rel = 4,
+    seq_cst = 5,
+};
+
+inline constexpr memory_order memory_order_relaxed = memory_order::relaxed;
+inline constexpr memory_order memory_order_consume = memory_order::consume;
+inline constexpr memory_order memory_order_acquire = memory_order::acquire;
+inline constexpr memory_order memory_order_release = memory_order::release;
+inline constexpr memory_order memory_order_acq_rel = memory_order::acq_rel;
+inline constexpr memory_order memory_order_seq_cst = memory_order::seq_cst;
+
+template <typename T>
+struct atomic {
+    T val{};
+    atomic() noexcept = default;
+    constexpr atomic(T v) noexcept : val(v) {}
+    T load(memory_order = memory_order::seq_cst) const noexcept { return val; }
+    void store(T v, memory_order = memory_order::seq_cst) noexcept { val = v; }
+    bool compare_exchange_weak(T&, T, memory_order = memory_order::seq_cst) noexcept {
+        return true;
+    }
+    bool compare_exchange_weak(T&, T, memory_order, memory_order) noexcept { return true; }
+    bool compare_exchange_strong(T&, T, memory_order = memory_order::seq_cst) noexcept {
+        return true;
+    }
+    bool compare_exchange_strong(T&, T, memory_order, memory_order) noexcept { return true; }
+};
+
+void atomic_thread_fence(memory_order) noexcept;
+
+struct defer_lock_t {
+    explicit defer_lock_t() = default;
+};
+struct adopt_lock_t {
+    explicit adopt_lock_t() = default;
+};
+inline constexpr defer_lock_t defer_lock{};
+inline constexpr adopt_lock_t adopt_lock{};
+
+struct mutex {
+    void lock() {}
+    bool try_lock() { return true; }
+    void unlock() {}
+};
+
+struct recursive_mutex {
+    void lock() {}
+    bool try_lock() { return true; }
+    void unlock() {}
+};
+
+struct timed_mutex {
+    void lock() {}
+    bool try_lock() { return true; }
+    void unlock() {}
+};
+
+struct shared_mutex {
+    void lock() {}
+    bool try_lock() { return true; }
+    void unlock() {}
+    void lock_shared() {}
+    void unlock_shared() {}
+};
+
+template <typename Mutex>
+struct lock_guard {
+    Mutex& m;
+    explicit lock_guard(Mutex& mtx) : m(mtx) { m.lock(); }
+    lock_guard(Mutex& mtx, adopt_lock_t) : m(mtx) {}
+    ~lock_guard() { m.unlock(); }
+};
+template <typename Mutex>
+lock_guard(Mutex&) -> lock_guard<Mutex>;
+
+template <typename Mutex>
+struct unique_lock {
+    Mutex* m = nullptr;
+    unique_lock() noexcept = default;
+    explicit unique_lock(Mutex& mtx) : m(&mtx) { m->lock(); }
+    unique_lock(Mutex& mtx, defer_lock_t) noexcept : m(&mtx) {}
+    unique_lock(Mutex& mtx, adopt_lock_t) noexcept : m(&mtx) {}
+    ~unique_lock() {
+        if (m) m->unlock();
+    }
+};
+template <typename Mutex>
+unique_lock(Mutex&) -> unique_lock<Mutex>;
+
+template <typename... Mutexes>
+struct scoped_lock {
+    explicit scoped_lock(Mutexes&...) {}
+    ~scoped_lock() {}
+};
+template <typename... Mutexes>
+scoped_lock(Mutexes&...) -> scoped_lock<Mutexes...>;
+
+template <typename Mutex>
+struct shared_lock {
+    Mutex* m = nullptr;
+    explicit shared_lock(Mutex& mtx) : m(&mtx) { m->lock_shared(); }
+    ~shared_lock() {
+        if (m) m->unlock_shared();
+    }
+};
+template <typename Mutex>
+shared_lock(Mutex&) -> shared_lock<Mutex>;
+
+}  // namespace std
+
+extern "C" {
+
+using pthread_t = unsigned long;
+struct pthread_attr_t {
+    int dummy;
+};
+struct pthread_mutex_t {
+    int dummy;
+};
+
+int pthread_create(pthread_t* thread,
+                   const pthread_attr_t* attr,
+                   void* (*start_routine)(void*),
+                   void* arg);
+int pthread_mutex_lock(pthread_mutex_t* mutex);
+int pthread_mutex_unlock(pthread_mutex_t* mutex);
+
+using sighandler_t = void (*)(int);
+sighandler_t signal(int signum, sighandler_t handler);
+
+struct siginfo_t {
+    int si_signo;
+};
+struct sigaction {
+    void (*sa_handler)(int);
+    void (*sa_sigaction)(int, siginfo_t*, void*);
+    int sa_flags;
+};
+
+void* malloc(size_t);
+void* calloc(size_t, size_t);
+void* realloc(void*, size_t);
+void free(void*);
+int printf(const char*, ...);
+int fprintf(void*, const char*, ...);
+int snprintf(char*, size_t, const char*, ...);
+int puts(const char*);
+void exit(int);
+void _exit(int);
+long write(int, const void*, size_t);
+char* strerror(int);
+void syslog(int, const char*, ...);
+
+}  // extern "C"
+
+[[noreturn]] void fatal_abort();
+void do_work();
+
+// ===========================================================================
+// Check (a): Cross-thread Send/Sync & stack-pointer boundary checks
+// ===========================================================================
+
+struct SAFECPP_NOT_SEND ThreadLocalHandle {
+    int id = 0;
+};
+
+struct WrapperOfNotSend {
+    ThreadLocalHandle inner;
+};
+
+struct DeepNotSend {
+    WrapperOfNotSend nested;
+};
+
+struct DirectNotSendField {
+    SAFECPP_NOT_SEND int* owner_handle = nullptr;
+};
+
+struct SAFECPP_NOT_SYNC UnsafeCell {
+    int value = 0;
+};
+
+struct WrapperOfNotSync {
+    UnsafeCell cell;
+};
+
+struct DirectNotSyncField {
+    SAFECPP_NOT_SYNC int counter = 0;
+};
+
+struct SafeData {
+    int x = 0;
+};
+
+struct SAFECPP_NOT_SYNC NonSyncOwner {
+    int v = 0;
+    void spawn_bad_this() {
+        std::thread t([this]() { (void)v; }); // expected-warning {{non-Sync type shared across thread boundary}}
+        t.join();
+    }
+};
+
+struct SAFECPP_NOT_SEND NonSendOwner {
+    int v = 0;
+    void spawn_bad_star_this() {
+        std::thread t([*this]() { (void)v; }); // expected-warning {{non-Send type transferred across thread boundary}}
+        t.join();
+    }
+};
+
+template <typename F>
+SAFECPP_SPAWN_THREAD void custom_spawn(F&&) {}
+
+SAFECPP_SPAWN_THREAD void custom_spawn_ptr(void* p);
+SAFECPP_SPAWN_THREAD void custom_spawn_ref(UnsafeCell& cell);
+SAFECPP_SPAWN_THREAD void custom_spawn_int_ref(int& x);
+
+void* pthread_worker(void* arg) {
+    return arg;
+}
+
+void take_not_send(ThreadLocalHandle) {}
+void take_deep_not_send(DeepNotSend) {}
+void take_not_sync_ptr(UnsafeCell*) {}
+void take_not_sync_ref(UnsafeCell&) {}
+void take_not_sync_val(UnsafeCell) {}
+void take_int_ptr(int*) {}
+void take_safe(SafeData) {}
+
+void test_send_sync_positive() {
+    ThreadLocalHandle h{};
+    DeepNotSend deep{};
+    DirectNotSendField direct_ns{};
+
+    // Non-Send passed by value/move to std::thread, std::jthread, std::async
+    std::thread t1(take_not_send, h); // expected-warning {{non-Send type transferred across thread boundary}}
+    t1.join();
+
+    std::jthread t2(take_deep_not_send, std::move(deep)); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    auto f1 = std::async(std::launch::async, [direct_ns]() { (void)direct_ns; }); // expected-warning {{non-Send type transferred across thread boundary}}
+    f1.get();
+
+    // Named lambda capturing non-Send by value
+    auto bad_lambda = [h]() { (void)h; };
+    std::thread t3(bad_lambda); // expected-warning {{non-Send type transferred across thread boundary}}
+    t3.join();
+
+    // unique_ptr<NotSend> transferred
+    std::unique_ptr<ThreadLocalHandle> up(new ThreadLocalHandle{});
+    std::thread t4([p = std::move(up)]() { (void)p; }); // expected-warning {{non-Send type transferred across thread boundary}}
+    t4.join();
+
+    // Non-Sync shared via pointer, std::ref, std::cref, by-ref capture, shared_ptr
+    UnsafeCell cell{};
+    WrapperOfNotSync wrap_ns{};
+    DirectNotSyncField direct_nsync{};
+
+    std::thread t5(take_not_sync_ptr, &cell); // expected-warning {{non-Sync type shared across thread boundary}}
+    t5.join();
+
+    std::thread t6(take_not_sync_ref, std::ref(cell)); // expected-warning {{non-Sync type shared across thread boundary}}
+    t6.join();
+
+    std::jthread t7([&wrap_ns]() { (void)wrap_ns; }); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    auto f2 = std::async([&direct_nsync]() { (void)direct_nsync; }); // expected-warning {{non-Sync type shared across thread boundary}}
+    f2.get();
+
+    std::shared_ptr<UnsafeCell> sp(new UnsafeCell{});
+    std::thread t8([sp]() { (void)sp; }); // expected-warning {{non-Sync type shared across thread boundary}}
+    t8.join();
+
+    auto cref_cell = std::cref(cell);
+    std::thread t9([cref_cell]() { (void)cref_cell; }); // expected-warning {{non-Sync type shared across thread boundary}}
+    t9.join();
+
+    // Custom SAFECPP_SPAWN_THREAD taking explicit reference to non-Sync
+    static UnsafeCell static_cell{};
+    custom_spawn_ref(static_cell); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    // Implicit capture-default [&] and [=] with non-Sync / non-Send
+    std::thread t10([&]() { (void)cell; }); // expected-warning {{non-Sync type shared across thread boundary}}
+    t10.join();
+    std::thread t11([=]() { (void)h; }); // expected-warning {{non-Send type transferred across thread boundary}}
+    t11.join();
+
+    // pthread_create with heap NotSend and static NotSync
+    pthread_t tid = 0;
+    ThreadLocalHandle* heap_ns = new ThreadLocalHandle{};
+    pthread_create(&tid, nullptr, pthread_worker, heap_ns); // expected-warning {{non-Send type transferred across thread boundary}}
+    pthread_create(&tid, nullptr, pthread_worker, &static_cell); // expected-warning {{non-Sync type shared across thread boundary}}
+}
+
+void test_stack_boundary_positive() {
+    int local_val = 42;
+    char local_buf[16]{};
+    pthread_t tid = 0;
+
+    // pthread_create with stack address, decayed local array, or local pointer to stack
+    pthread_create(&tid, nullptr, pthread_worker, &local_val); // expected-warning {{stack address or local reference passed across thread boundary}}
+    pthread_create(&tid, nullptr, pthread_worker, local_buf); // expected-warning {{stack address or local reference passed across thread boundary}}
+    int* local_ptr = &local_val;
+    pthread_create(&tid, nullptr, pthread_worker, local_ptr); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Detached temporary std::thread with &local and [&local]
+    std::thread(take_int_ptr, &local_val).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([&local_val]() { (void)local_val; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Detached named std::thread with [&local]
+    std::thread detached_t([&local_val]() { (void)local_val; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    detached_t.detach();
+
+    // SAFECPP_SPAWN_THREAD with &local, by-ref capture, and ref param
+    custom_spawn([&local_val]() { (void)local_val; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    custom_spawn_ptr(&local_val); // expected-warning {{stack address or local reference passed across thread boundary}}
+    custom_spawn_int_ref(local_val); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+void test_send_sync_stack_negative() {
+    SafeData s{1};
+    int local_ok = 7;
+    static int static_val = 9;
+    UnsafeCell movable_cell{3};
+
+    // Moving/copying SafeData and moving a Send + !Sync value by value is allowed.
+    std::thread t1(take_safe, s);
+    t1.join();
+
+    std::thread t2(take_not_sync_val, std::move(movable_cell));
+    t2.join();
+
+    // Joined std::thread and std::jthread with &local_ok / [&local_ok] are safe.
+    std::thread t3(take_int_ptr, &local_ok);
+    t3.join();
+
+    std::thread t4([&local_ok]() { (void)local_ok; });
+    t4.join();
+
+    std::jthread jt([&local_ok]() { (void)local_ok; });
+
+    // Detached thread capturing by value is safe.
+    std::thread([local_ok]() { (void)local_ok; }).detach();
+
+    // pthread_create with static or heap storage is safe.
+    pthread_t tid = 0;
+    pthread_create(&tid, nullptr, pthread_worker, &static_val);
+    int* heap_int = new int(5);
+    pthread_create(&tid, nullptr, pthread_worker, heap_int);
+
+    // SAFECPP_SPAWN_THREAD with value capture or static storage is safe.
+    custom_spawn([local_ok]() { (void)local_ok; });
+    custom_spawn_ptr(&static_val);
+}
+
+// ===========================================================================
+// Check (b): std::atomic memory_order misuse
+// ===========================================================================
+
+template <std::memory_order Order>
+int template_load(std::atomic<int>& a) {
+    return a.load(Order); // expected-warning {{invalid memory_order for atomic load}}
+}
+
+void test_atomic_memory_order_positive(std::atomic<int>& a) {
+    int expected = 0;
+
+    // Invalid load orders (both scoped enum and memory_order_* constants)
+    (void)a.load(std::memory_order::release); // expected-warning {{invalid memory_order for atomic load}}
+    (void)a.load(std::memory_order::acq_rel); // expected-warning {{invalid memory_order for atomic load}}
+    (void)a.load(std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    (void)a.load(std::memory_order_acq_rel); // expected-warning {{invalid memory_order for atomic load}}
+    (void)template_load<std::memory_order::release>(a);
+
+    // Invalid store orders
+    a.store(1, std::memory_order::consume); // expected-warning {{invalid memory_order for atomic store}}
+    a.store(1, std::memory_order::acquire); // expected-warning {{invalid memory_order for atomic store}}
+    a.store(1, std::memory_order::acq_rel); // expected-warning {{invalid memory_order for atomic store}}
+    a.store(1, std::memory_order_acquire); // expected-warning {{invalid memory_order for atomic store}}
+
+    // Invalid compare_exchange failure orders
+    (void)a.compare_exchange_weak(expected, 1, std::memory_order::acq_rel, std::memory_order::release); // expected-warning {{invalid failure memory_order for atomic compare_exchange}}
+    (void)a.compare_exchange_strong(expected, 1, std::memory_order::seq_cst, std::memory_order::acq_rel); // expected-warning {{invalid failure memory_order for atomic compare_exchange}}
+    (void)a.compare_exchange_weak(expected, 1, std::memory_order::relaxed, std::memory_order::acquire); // expected-warning {{invalid failure memory_order for atomic compare_exchange}}
+    (void)a.compare_exchange_strong(expected, 1, std::memory_order::acquire, std::memory_order::seq_cst); // expected-warning {{invalid failure memory_order for atomic compare_exchange}}
+    (void)a.compare_exchange_weak(expected, 1, std::memory_order_release, std::memory_order_seq_cst); // expected-warning {{invalid failure memory_order for atomic compare_exchange}}
+
+    // Relaxed atomic_thread_fence
+    std::atomic_thread_fence(std::memory_order::relaxed); // expected-warning {{relaxed atomic_thread_fence has no synchronization effect}}
+    std::atomic_thread_fence(std::memory_order_relaxed); // expected-warning {{relaxed atomic_thread_fence has no synchronization effect}}
+}
+
+void test_atomic_memory_order_negative(std::atomic<int>& a, std::memory_order runtime_ord) {
+    int expected = 0;
+
+    // Valid load orders
+    (void)a.load();
+    (void)a.load(std::memory_order::relaxed);
+    (void)a.load(std::memory_order::consume);
+    (void)a.load(std::memory_order::acquire);
+    (void)a.load(std::memory_order::seq_cst);
+    (void)a.load(runtime_ord);
+
+    // Valid store orders
+    a.store(1);
+    a.store(1, std::memory_order::relaxed);
+    a.store(1, std::memory_order::release);
+    a.store(1, std::memory_order::seq_cst);
+
+    // Valid compare_exchange orders
+    (void)a.compare_exchange_weak(expected, 1, std::memory_order::acq_rel);
+    (void)a.compare_exchange_weak(expected, 1, std::memory_order::acq_rel, std::memory_order::acquire);
+    (void)a.compare_exchange_strong(expected, 1, std::memory_order::seq_cst, std::memory_order::relaxed);
+    (void)a.compare_exchange_strong(expected, 1, std::memory_order::release, std::memory_order::relaxed);
+    (void)a.compare_exchange_weak(expected, 1, std::memory_order::relaxed, std::memory_order::relaxed);
+
+    // Valid fences
+    std::atomic_thread_fence(std::memory_order::acquire);
+    std::atomic_thread_fence(std::memory_order::release);
+    std::atomic_thread_fence(std::memory_order::acq_rel);
+    std::atomic_thread_fence(std::memory_order::seq_cst);
+}
+
+// ===========================================================================
+// Check (c): Signal handler async-signal-safety (CWE-479)
+// ===========================================================================
+
+std::mutex g_sig_mtx;
+pthread_mutex_t g_pmtx;
+volatile int g_sig_flag = 0;
+
+void depth4_leaf() {
+    free(nullptr);
+}
+void depth3_mid() { depth4_leaf(); }
+void depth2_mid() { depth3_mid(); }
+void depth1_mid() { depth2_mid(); }
+
+void depth5_leaf() {
+    puts("too deep");
+}
+void depth4_safe_limit() { depth5_leaf(); }
+void depth3_safe_limit() { depth4_safe_limit(); }
+void depth2_safe_limit() { depth3_safe_limit(); }
+void depth1_safe_limit() { depth2_safe_limit(); }
+
+SAFECPP_SIGNAL_HANDLER void annotated_bad_handler(int) {
+    printf("signal!\n"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    void* p = malloc(16); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    free(p); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    int* q = new int(1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    delete q; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_sig_mtx.lock(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_sig_mtx.unlock();
+    pthread_mutex_lock(&g_pmtx); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    depth1_mid(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    depth1_safe_limit(); // depth 5 exceeds max depth 4: no warning
+}
+
+void registered_via_signal_bad(int);
+void registered_via_sa_handler_bad(int) {
+    syslog(1, "boom"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    exit(1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+void registered_via_sa_sigaction_bad(int, siginfo_t*, void*) {
+    std::lock_guard<std::mutex> g(g_sig_mtx); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+void registered_via_init_list_bad(int) {
+    puts("init list handler"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+void recursive_safe_helper(int n) {
+    if (n > 0) recursive_safe_helper(n - 1);
+}
+
+SAFECPP_SIGNAL_HANDLER void safe_signal_handler(int) {
+    g_sig_flag = 1;
+    recursive_safe_helper(3);
+    const char msg[] = "sig\n";
+    (void)write(2, msg, sizeof(msg) - 1);
+    _exit(1);
+}
+
+void register_signals() {
+    signal(2, registered_via_signal_bad);
+    struct sigaction sa{};
+    sa.sa_handler = registered_via_sa_handler_bad;
+    struct sigaction sa2{};
+    sa2.sa_sigaction = registered_via_sa_sigaction_bad;
+    struct sigaction sa3 = { .sa_handler = registered_via_init_list_bad, .sa_sigaction = nullptr, .sa_flags = 0 };
+    (void)sa;
+    (void)sa2;
+    (void)sa3;
+}
+
+// Forward-declared signal handler defined after registration
+void registered_via_signal_bad(int) {
+    (void)strerror(1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+// ===========================================================================
+// Check (d): Mutex / Lock misuse
+// ===========================================================================
+
+struct MutexHolder {
+    std::mutex mu;
+    std::shared_mutex smu;
+
+    void temp_locks_bad(bool cond, std::mutex& other) {
+        std::lock_guard<std::mutex>{mu}; // expected-warning {{unnamed temporary lock guard is immediately destroyed}}
+        std::lock_guard{mu}; // expected-warning {{unnamed temporary lock guard is immediately destroyed}}
+        std::lock_guard<std::mutex>(this->mu); // expected-warning {{unnamed temporary lock guard is immediately destroyed}}
+        std::unique_lock<std::mutex>{mu}; // expected-warning {{unnamed temporary lock guard is immediately destroyed}}
+        std::scoped_lock<std::mutex>{mu}; // expected-warning {{unnamed temporary lock guard is immediately destroyed}}
+        std::scoped_lock(mu, other); // expected-warning {{unnamed temporary lock guard is immediately destroyed}}
+        std::shared_lock<std::shared_mutex>{smu}; // expected-warning {{unnamed temporary lock guard is immediately destroyed}}
+        if (cond)
+            std::lock_guard<std::mutex>{mu}; // expected-warning {{unnamed temporary lock guard is immediately destroyed}}
+    }
+
+    void member_mutex_double_lock_bad() {
+        mu.lock();
+        this->mu.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        mu.unlock();
+    }
+
+    void named_locks_ok() {
+        std::lock_guard<std::mutex> g1(mu);
+        do_work();
+        {
+            std::shared_lock<std::shared_mutex> g2(smu);
+            do_work();
+        }
+    }
+};
+
+std::unique_lock<std::mutex> return_lock_ok(std::mutex& m) {
+    return std::unique_lock<std::mutex>(m);
+}
+
+void consume_lock(std::unique_lock<std::mutex>) {}
+
+void pass_temp_lock_ok(std::mutex& m) {
+    consume_lock(std::unique_lock<std::mutex>(m));
+}
+
+void cfg_leak_fallthrough_bad(std::mutex& m) {
+    m.lock();
+    do_work();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_leak_early_return_bad(std::mutex& m, bool err) {
+    m.lock();
+    if (err) {
+        return; // expected-warning {{mutex locked without matching unlock on exit path}}
+    }
+    do_work();
+    m.unlock();
+}
+
+void cfg_double_lock_bad(std::mutex& m) {
+    m.lock();
+    do_work();
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void cfg_conditional_double_lock_bad(std::mutex& m, bool c) {
+    if (c) {
+        m.lock();
+    }
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void cfg_try_lock_leak_bad(std::mutex& m) {
+    if (m.try_lock()) {
+        do_work();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_noreturn_ok(std::mutex& m, bool bad) {
+    m.lock();
+    if (bad) {
+        fatal_abort();
+    }
+    do_work();
+    m.unlock();
+}
+
+void cfg_balanced_ok(std::mutex& m, std::mutex& m2) {
+    m.lock();
+    m2.lock();
+    do_work();
+    m2.unlock();
+    m.unlock();
+
+    m.lock();
+    do_work();
+    m.unlock();
+}
+
+void cfg_loop_balanced_ok(std::mutex& m, int n) {
+    for (int i = 0; i < n; ++i) {
+        m.lock();
+        do_work();
+        m.unlock();
+    }
+}
+
+void cfg_try_lock_ok(std::mutex& m) {
+    if (m.try_lock()) {
+        do_work();
+        m.unlock();
+    }
+    bool acquired = m.try_lock();
+    if (acquired) {
+        do_work();
+        m.unlock();
+    }
+    if (!m.try_lock()) {
+        return;
+    }
+    do_work();
+    m.unlock();
+}
+
+void cfg_adopt_lock_ok(std::mutex& m) {
+    m.lock();
+    std::lock_guard<std::mutex> guard(m, std::adopt_lock);
+    do_work();
+}
+
+void cfg_recursive_mutex_ok(std::recursive_mutex& rm) {
+    rm.lock();
+    rm.lock();
+    do_work();
+    rm.unlock();
+    rm.unlock();
+}
+
+void cfg_recursive_mutex_leak_bad(std::recursive_mutex& rm) {
+    rm.lock();
+    do_work();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_generic_lambda(std::atomic<int>& a, std::mutex& m) {
+    auto glam = [](auto& atom, auto& mtx) {
+        (void)atom.load(std::memory_order::release); // expected-warning {{invalid memory_order for atomic load}}
+        std::lock_guard<std::mutex>{mtx}; // expected-warning {{unnamed temporary lock guard is immediately destroyed}}
+        mtx.lock();
+        do_work();
+    }; // expected-warning {{mutex locked without matching unlock on exit path}}
+    glam(a, m);
+}

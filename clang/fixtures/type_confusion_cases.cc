@@ -8333,6 +8333,59 @@ float bad_nontrivial_dtor_union_temporary_inactive_member() {
     return NonTrivialDtorInitU{.a = 42}.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
 }
 
+union ScalarDmiU { int a; float b; };
+struct ScalarDmiH {
+    ScalarDmiU u{.a = 1};
+    int n = (u.b = 2.0f, 0);
+};
+
+float ok_scalar_default_member_initializer_switches_union() {
+    ScalarDmiH h;
+    return h.u.b;
+}
+
+int bad_scalar_default_member_initializer_switches_union() {
+    ScalarDmiH h;
+    return h.u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+
+struct ConditionalScalarDmiH {
+    ScalarDmiU u{.a = 1};
+    bool choose_b = false;
+    int n = choose_b ? (u.b = 2.0f, 0) : 0;
+};
+
+float bad_conditional_scalar_default_member_initializer() {
+    ConditionalScalarDmiH h;
+    return h.u.b;  // expected-warning {{[type] unproven active union member 'b' on read}}
+}
+
+struct SideEffectingLhsScalarDmiH {
+    ScalarDmiU u{.a = 1};
+    ScalarDmiU other{.a = 1};
+    int n = (((other.b = 2.0f), u.b) = 3.0f, 0);
+};
+
+int bad_side_effecting_lhs_scalar_default_member_initializer() {
+    SideEffectingLhsScalarDmiH h;
+    return h.other.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
+union RecursiveSeedV { int a; float b; };
+union RecursiveSeedW { RecursiveSeedV v; double d; };
+struct RecursiveSeedX { RecursiveSeedW w; };
+
+constexpr int ok_recursively_seed_zero_initialized_union_alternatives() {
+    RecursiveSeedX x = RecursiveSeedX();
+    return x.w.v.a;
+}
+static_assert(ok_recursively_seed_zero_initialized_union_alternatives() == 0);
+
+float bad_recursively_seed_zero_initialized_union_alternatives() {
+    RecursiveSeedX x = RecursiveSeedX();
+    return x.w.v.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
 }  // namespace review22_regressions
 
 void global_new_effect() {

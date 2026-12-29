@@ -1334,6 +1334,18 @@ void save_global_ptr(RawPair*);
 
 static RawPair g_static_union;
 
+float ok_static_local_initializer_reads_before_union_switch() {
+    RawPair u{.a = 1};
+    static float n = (u.b = static_cast<float>(u.a));
+    return n;
+}
+
+float bad_static_local_initializer_reads_inactive_union_member() {
+    RawPair u{.a = 1};
+    static float n = (u.b = 2.0f, static_cast<float>(u.a));  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+    return n;
+}
+
 static RawPair g_lambda_capture_union;
 static int g_lambda_capture_inactive_read =
     (g_lambda_capture_union.a = 1,
@@ -7776,6 +7788,11 @@ int static_local_reference_ok() {
 float static_local_reference_bad() {
     static_local_reference_global.a = 1;
     static const float& ref = static_local_reference_global.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return ref;
+}
+float static_local_reference_bad_after_cfg_side_effect() {
+    static const float& ref = (static_local_reference_global.a = 1,
+                               static_local_reference_global.b);  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
     return ref;
 }
 struct NamespacePrefixH { NamespacePrefixU u; int n; };

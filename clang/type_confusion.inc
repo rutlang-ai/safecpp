@@ -5220,20 +5220,47 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (!vd) continue;
                 if (vd->isStaticLocal()) {
                     if (diagnose && !suppress_nested && vd->hasInit()) {
+                        class CfgInitScanner : public RecursiveASTVisitor<CfgInitScanner> {
+                            const llvm::DenseSet<const Stmt*>& cfg_stmts;
+
+                        public:
+                            bool found = false;
+                            explicit CfgInitScanner(const llvm::DenseSet<const Stmt*>& cfg_stmts)
+                                : cfg_stmts(cfg_stmts) {}
+                            bool TraverseStmt(Stmt* stmt) {
+                                if (!stmt || found) return !found;
+                                if (cfg_stmts.count(stmt) != 0) {
+                                    found = true;
+                                    return false;
+                                }
+                                return RecursiveASTVisitor<CfgInitScanner>::TraverseStmt(stmt);
+                            }
+                        } scanner(cfg_stmts);
+                        scanner.TraverseStmt(vd->getInit());
                         FlowState init_state = state;
-                        llvm::DenseSet<const Stmt*> empty_cfg;
-                        StmtFlow init_flow(self, fn, init_state, /*diagnose=*/true, empty_cfg, pre,
-                                           vd->getInit());
-                        const QualType vtype = vd->getType().getCanonicalType();
-                        const RecordDecl* init_rd = vtype->getAsRecordDecl();
-                        if (init_rd && !init_rd->isUnion() && record_contains_union(init_rd)) {
-                            PathKey prefix;
-                            prefix.root = vd->getCanonicalDecl();
-                            init_flow.set_aggregate_prefix(std::move(prefix));
+                        // If any part of the initializer is in the CFG, let CFG traversal
+                        // diagnose it. Replaying its enclosing expressions from the state at
+                        // this DeclStmt can invent reads after an initializer write.
+                        if (!scanner.found) {
+                            llvm::DenseSet<const Stmt*> empty_cfg;
+                            StmtFlow init_flow(self, fn, init_state, /*diagnose=*/true,
+                                               empty_cfg, pre, vd->getInit());
+                            const QualType vtype = vd->getType().getCanonicalType();
+                            const RecordDecl* init_rd = vtype->getAsRecordDecl();
+                            if (init_rd && !init_rd->isUnion() && record_contains_union(init_rd)) {
+                                PathKey prefix;
+                                prefix.root = vd->getCanonicalDecl();
+                                init_flow.set_aggregate_prefix(std::move(prefix));
+                            }
+                            init_flow.TraverseStmt(vd->getInit());
                         }
-                        init_flow.TraverseStmt(vd->getInit());
-                        init_flow.process_reference_binding(vd->getInit(),
-                                                            vd->getType().getCanonicalType());
+                        // Binding the declared reference is not represented by traversing
+                        // initializer children, so check it independently using the CFG's
+                        // post-initialization state.
+                        StmtFlow binding_flow(self, fn, init_state, /*diagnose=*/true, cfg_stmts,
+                                              pre, ds);
+                        binding_flow.process_reference_binding(vd->getInit(),
+                                                               vd->getType().getCanonicalType());
                     }
                     continue;
                 }

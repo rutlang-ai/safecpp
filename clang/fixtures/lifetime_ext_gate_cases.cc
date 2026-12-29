@@ -206,10 +206,16 @@ public:
     iterator end() { return iterator{buf_ + sz_}; }
     size_t size() const noexcept { return sz_; }
     bool empty() const noexcept { return sz_ == 0; }
+    size_t find(const char*) const noexcept { return 0; }
 
     void push_back(char) { ++sz_; }
     void append(const char*) { ++sz_; }
     void assign(const char*) { sz_ = 1; }
+    string& insert(size_t, const char*) {
+        ++sz_;
+        return *this;
+    }
+    string& erase(size_t, size_t = 0) { return *this; }
     void clear() { sz_ = 0; }
     void reserve(size_t) {}
     void resize(size_t n) { sz_ = n; }
@@ -232,6 +238,9 @@ public:
     using iterator = TestIterator<V>;
     iterator begin() { return iterator{val_}; }
     iterator end() { return iterator{val_}; }
+    iterator find(const K&) { return iterator{val_}; }
+    size_t erase(const K&) { return 0; }
+    iterator erase(iterator pos) { return pos; }
     void rehash(size_t) {}
     void clear() {}
 };
@@ -549,6 +558,12 @@ struct ContainerOwner {
         items.push_back(1);
         use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
     }
+    void bad_move_member_container() {
+        auto it = items.begin();
+        auto moved = std::move(items);
+        moved.clear();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
 };
 
 void bad_erase_ignored(std::vector<int>& v) {
@@ -594,6 +609,73 @@ void bad_std_swap_arg_then_clear(std::vector<int>& a, std::vector<int>& b) {
     std::swap(a, b);
     a.clear();
     use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void consume_vec_val(std::vector<int> v);
+void consume_vec_rref(std::vector<int>&& v);
+void borrow_vec_const(const std::vector<int>& v);
+
+void bad_map_find_iter_rehash(std::unordered_map<int, int>& m) {
+    auto it = m.find(1);
+    m.rehash(64);
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_map_erase_iter_clear(std::unordered_map<int, int>& m) {
+    auto it = m.erase(m.begin());
+    m.clear();
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_map_erase_key_invalidates_existing_iter(std::unordered_map<int, int>& m) {
+    auto it = m.begin();
+    auto erased = m.erase(1);
+    (void)erased;
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_move_ctor_then_clear(std::vector<int>& a) {
+    auto it = a.begin();
+    auto b = std::move(a);
+    b.clear();
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_move_assign_then_clear(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    b = std::move(a);
+    b.clear();
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_move_consume_by_val(std::vector<int>& a) {
+    auto it = a.begin();
+    consume_vec_val(std::move(a));
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_move_consume_by_rref(std::vector<int>& a) {
+    auto it = a.begin();
+    consume_vec_rref(std::move(a));
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_move_local_string_view() {
+    std::string s("hello");
+    std::string_view sv = s;
+    auto t = std::move(s);
+    (void)t;
+    use_sv(sv); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_iter_invalidation_throw_caught(std::vector<int>& v) {
+    auto it = v.begin();
+    try {
+        v.push_back(1);
+        throw 1;
+    } catch (...) {
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
 }
 
 // Negative tests for Check (b):
@@ -686,6 +768,66 @@ void ok_member_swap_rebind_after(std::vector<int>& a, std::vector<int>& b) {
     auto it = b.begin();
     a.swap(b);
     it = b.begin();
+    use_int(*it);
+}
+
+std::size_t ok_string_find_pos_after_clear(std::string& s) {
+    auto pos = s.find("x");
+    s.clear();
+    return pos;
+}
+
+std::size_t ok_map_erase_key_count_after_clear(std::unordered_map<int, int>& m) {
+    auto erased = m.erase(1);
+    m.clear();
+    return erased;
+}
+
+void ok_ptr_offset_by_string_find(std::vector<int>& v, std::string& s) {
+    int* p = v.data() + s.find("x");
+    s.clear();
+    use_int(*p);
+}
+
+void ok_string_insert_copy_after_clear(std::string& s) {
+    std::string copy = s.insert(0, "a");
+    s.clear();
+    use_int(static_cast<int>(copy.size()));
+}
+
+void ok_move_const_ref_keeps_iter(std::vector<int>& a) {
+    auto it = a.begin();
+    borrow_vec_const(std::move(a));
+    use_int(*it);
+}
+
+void ok_move_rebind_iter_to_dest(std::vector<int>& a) {
+    auto it = a.begin();
+    auto b = std::move(a);
+    it = b.begin();
+    use_int(*it);
+}
+
+void ok_move_iterator_itself(std::vector<int>& a) {
+    auto it = a.begin();
+    auto it2 = std::move(it);
+    use_int(*it2);
+}
+
+void ok_move_span_subspan(int* raw, std::size_t n) {
+    std::span<int> sp(raw, n);
+    auto sub = sp.subspan(1);
+    auto sp2 = std::move(sp);
+    (void)sp2;
+    use_int(sub[0]);
+}
+
+void ok_iter_branch_uncaught_throw(std::vector<int>& v, bool cond) {
+    auto it = v.begin();
+    if (cond) {
+        v.push_back(1);
+        throw 1;
+    }
     use_int(*it);
 }
 
@@ -1086,6 +1228,43 @@ void bad_uam_self_assign_after_move() {
     s = s; // expected-warning {{use of object after std::move}}
 }
 
+void bad_uam_throw_caught() {
+    std::string s("hello");
+    try {
+        consume_str_val(std::move(s));
+        throw 1;
+    } catch (...) {
+        use_cstr(s.c_str()); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_uam_try_if_throw_caught(bool cond) {
+    std::string s("hello");
+    try {
+        if (cond) {
+            consume_str_val(std::move(s));
+            throw 1;
+        }
+        use_cstr(s.c_str());
+    } catch (...) {
+        use_cstr(s.c_str()); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_uam_nested_try_rethrow() {
+    std::string s("hello");
+    try {
+        try {
+            consume_str_val(std::move(s));
+            throw 1;
+        } catch (int) {
+            throw;
+        }
+    } catch (...) {
+        use_cstr(s.c_str()); // expected-warning {{use of object after std::move}}
+    }
+}
+
 // Negative tests for Check (e):
 void ok_uam_reassigned() {
     std::string s("hello");
@@ -1146,6 +1325,26 @@ void ok_uam_branch_noreturn(bool cond) {
         die_now();
     }
     use_int(static_cast<int>(s.size()));
+}
+
+void ok_uam_branch_uncaught_throw(bool cond) {
+    std::string s("hello");
+    if (cond) {
+        consume_str_val(std::move(s));
+        throw 1;
+    }
+    use_cstr(s.c_str());
+}
+
+void ok_uam_throw_caught_then_reset() {
+    std::string s("hello");
+    try {
+        consume_str_val(std::move(s));
+        throw 1;
+    } catch (...) {
+        s.clear();
+        use_cstr(s.c_str());
+    }
 }
 
 void ok_uam_const_ref_not_consumed() {

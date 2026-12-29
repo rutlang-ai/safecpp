@@ -284,6 +284,25 @@ bool is_container_mutating_method(const CXXMethodDecl* md) {
            name == "append" || name == "assign" || name == "rehash" || name == "swap";
 }
 
+bool is_possible_iterator_type(QualType qt) {
+    if (qt.isNull()) return false;
+    if (qt->isReferenceType()) return false;
+    const QualType canon = qt.getCanonicalType();
+    if (canon->isPointerType() && !canon->isFunctionPointerType()) return true;
+    if (canon->isRecordType()) return true;
+    return false;
+}
+
+bool is_iterator_returning_method(const CXXMethodDecl* md) {
+    if (!md || !md->getIdentifier()) return false;
+    if (!is_possible_iterator_type(md->getReturnType())) return false;
+    const llvm::StringRef name = md->getName();
+    return name == "begin" || name == "cbegin" || name == "end" || name == "cend" ||
+           name == "rbegin" || name == "crbegin" || name == "rend" || name == "crend" ||
+           name == "insert" || name == "emplace" || name == "erase" || name == "find" ||
+           name == "lower_bound" || name == "upper_bound";
+}
+
 bool is_container_alias_method(const CXXMethodDecl* md) {
     if (!md) return false;
     if (decl_has_annotation_any_redecl(md, "safecpp.view")) return true;
@@ -291,22 +310,23 @@ bool is_container_alias_method(const CXXMethodDecl* md) {
     const OverloadedOperatorKind ook = md->getOverloadedOperator();
     if (ook == OO_Subscript) return true;
     if (!md->getIdentifier()) return false;
+    if (is_iterator_returning_method(md)) return true;
     const llvm::StringRef name = md->getName();
-    return name == "begin" || name == "cbegin" || name == "end" || name == "cend" ||
-           name == "rbegin" || name == "crbegin" || name == "rend" || name == "crend" ||
-           name == "data" || name == "c_str" || name == "front" || name == "back" ||
-           name == "at" || name == "insert" || name == "emplace" || name == "erase" ||
-           name == "find" || name == "lower_bound" || name == "upper_bound" ||
-           name == "substr" || name == "subspan" || name == "first" || name == "last";
-}
-
-bool is_iterator_returning_method(const CXXMethodDecl* md) {
-    if (!md || !md->getIdentifier()) return false;
-    const llvm::StringRef name = md->getName();
-    return name == "begin" || name == "cbegin" || name == "end" || name == "cend" ||
-           name == "rbegin" || name == "crbegin" || name == "rend" || name == "crend" ||
-           name == "insert" || name == "emplace" || name == "erase" || name == "find" ||
-           name == "lower_bound" || name == "upper_bound";
+    const QualType ret = md->getReturnType();
+    if (name == "data" || name == "c_str") {
+        const QualType canon = ret.getNonReferenceType().getCanonicalType();
+        return canon->isPointerType() && !canon->isFunctionPointerType();
+    }
+    if (name == "front" || name == "back" || name == "at") {
+        if (ret.isNull()) return false;
+        if (ret->isReferenceType() || is_non_owning_view_type(ret)) return true;
+        const QualType canon = ret.getCanonicalType();
+        return canon->isPointerType() && !canon->isFunctionPointerType();
+    }
+    if (name == "substr" || name == "subspan" || name == "first" || name == "last") {
+        return is_non_owning_view_type(ret);
+    }
+    return false;
 }
 
 bool is_resetting_method_name(llvm::StringRef name) {
@@ -434,6 +454,9 @@ struct AliasInfo {
 struct CfgState {
     bool initialized = false;
     bool terminated = false;
+    bool threw = false;
+
+    bool halted() const { return terminated || threw; }
 
     // Check (b): local alias variable -> container origin(s) + invalidation bit.
     llvm::DenseMap<const ValueDecl*, AliasInfo> aliases;
@@ -464,6 +487,7 @@ struct CfgState {
         if (!initialized) {
             initialized = true;
             terminated = false;
+            threw = false;
             aliases = other.aliases;
             container_refs = other.container_refs;
             ref_lambdas = other.ref_lambdas;
@@ -802,9 +826,16 @@ private:
                         extract_alias_origins(call->getArg(0), st, out, allow_direct_container_var);
                         return;
                     }
-                    if (name == "begin" || name == "cbegin" || name == "end" || name == "cend" ||
-                        name == "rbegin" || name == "crbegin" || name == "rend" ||
-                        name == "crend" || name == "data") {
+                    const bool is_std_iter =
+                        (name == "begin" || name == "cbegin" || name == "end" || name == "cend" ||
+                         name == "rbegin" || name == "crbegin" || name == "rend" ||
+                         name == "crend") &&
+                        is_possible_iterator_type(call->getType());
+                    const bool is_std_data =
+                        name == "data" && !call->getType().isNull() &&
+                        call->getType().getCanonicalType()->isPointerType() &&
+                        !call->getType().getCanonicalType()->isFunctionPointerType();
+                    if (is_std_iter || is_std_data) {
                         const Expr* arg0 = call->getArg(0);
                         const size_t before = out.size();
                         extract_alias_origins(arg0, st, out, false);
@@ -871,6 +902,7 @@ private:
     bool expr_returns_iterator(const Expr* e) const {
         e = strip_transparent(e);
         if (!e) return false;
+        if (!is_possible_iterator_type(e->getType())) return false;
         if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
             return is_iterator_returning_method(mcall->getMethodDecl());
         }
@@ -878,8 +910,9 @@ private:
             if (const FunctionDecl* callee = call->getDirectCallee()) {
                 if (callee->isInStdNamespace() && callee->getIdentifier()) {
                     const llvm::StringRef n = callee->getName();
-                    return n == "begin" || n == "cbegin" || n == "end" || n == "cend" ||
-                           n == "rbegin" || n == "crbegin" || n == "rend" || n == "crend";
+                    return is_possible_iterator_type(callee->getReturnType()) &&
+                           (n == "begin" || n == "cbegin" || n == "end" || n == "cend" ||
+                            n == "rbegin" || n == "crbegin" || n == "rend" || n == "crend");
                 }
             }
         }
@@ -1010,6 +1043,33 @@ private:
         return canonical_var_decl(vd);
     }
 
+    // If `arg` is `std::move(c)` where `c` is a container-like record object, return its
+    // ContainerKey so derived aliases are invalidated when `c` is consumed.
+    std::optional<ContainerKey> extract_std_moved_container_key(const Expr* arg,
+                                                                const CfgState& st) const {
+        arg = strip_place_casts(arg);
+        if (!arg) return std::nullopt;
+        const auto* call = dyn_cast<CallExpr>(arg);
+        if (!is_std_move_call(call)) return std::nullopt;
+        const Expr* inner = strip_place_casts(call->getArg(0));
+        if (!inner) return std::nullopt;
+        const QualType inner_ty = inner->getType().getNonReferenceType().getCanonicalType();
+        if (!inner_ty->isRecordType() || is_non_owning_view_type(inner_ty) ||
+            is_iterator_like_type(inner_ty)) {
+            return std::nullopt;
+        }
+        return extract_container_key(inner, st);
+    }
+
+    void consume_moved_expr(const Expr* arg, CfgState& st) const {
+        if (const VarDecl* moved = extract_std_moved_var(arg)) {
+            st.move_states[moved] = MoveState::Moved;
+        }
+        if (auto ck = extract_std_moved_container_key(arg, st)) {
+            st.invalidate_container(*ck);
+        }
+    }
+
     // Check if an expression is a direct reference to a local non-reference variable.
     const VarDecl* extract_direct_local_var(const Expr* e) const {
         e = strip_place_casts(e);
@@ -1128,7 +1188,7 @@ private:
 
         // Evaluate RHS before mutating/restoring LHS.
         check_and_transfer(rhs, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts, false);
-        if (st.terminated) return;
+        if (st.halted()) return;
 
         // Check (c): escaping lambda assigned to global/static/member/out-param, std::function,
         // or SAFECPP_ASYNC_RETAINED operator=.
@@ -1142,15 +1202,13 @@ private:
             check_escaping_lambda_expr(rhs, st, emit_diags);
         }
 
-        // Check (e): move-assignment consumes std::move(x) on RHS.
+        // Check (b)/(e): move-assignment consumes std::move(x) on RHS.
         if (assign_md &&
             (assign_md->isMoveAssignmentOperator() ||
              (assign_md->getNumParams() >= 1 &&
               assign_md->getParamDecl(0)->getType()->isRValueReferenceType() &&
               !assign_md->getParamDecl(0)->getType().getNonReferenceType().isConstQualified()))) {
-            if (const VarDecl* moved = extract_std_moved_var(rhs)) {
-                st.move_states[moved] = MoveState::Moved;
-            }
+            consume_moved_expr(rhs, st);
         }
 
         // Check (b): container operator= invalidates aliases of LHS container.
@@ -1177,9 +1235,20 @@ private:
                             const llvm::DenseSet<const Stmt*>& cfg_stmts,
                             const llvm::DenseSet<const Stmt*>& unevaluated_stmts,
                             bool is_root) {
-        if (!s || st.terminated) return;
+        if (!s || st.halted()) return;
         if (unevaluated_stmts.count(s)) return;
         if (!is_root && cfg_stmts.count(s)) return;
+
+        if (const auto* cs = dyn_cast<CXXCatchStmt>(s)) {
+            if (const VarDecl* ex_vd = canonical_var_decl(cs->getExceptionDecl())) {
+                if (is_trackable_movable_var(ex_vd)) {
+                    st.move_states[ex_vd] = MoveState::Valid;
+                }
+                st.aliases.erase(ex_vd);
+                st.ref_lambdas.erase(ex_vd);
+            }
+            return;
+        }
 
         // For a LambdaExpr in an enclosing function, evaluate its capture initializers
         // (e.g. `[y = std::move(x)]`) in the enclosing CFG, but do NOT recurse into
@@ -1228,7 +1297,7 @@ private:
                 if (init) {
                     check_and_transfer(init, st, emit_diags, current_fn, cfg_stmts,
                                        unevaluated_stmts, false);
-                    if (st.terminated) return;
+                    if (st.halted()) return;
                 }
 
                 // Check (c): static local initialized with ref/this-capturing lambda escapes.
@@ -1255,7 +1324,7 @@ private:
             if (const Expr* rv = ret->getRetValue()) {
                 check_and_transfer(rv, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
                                    false);
-                if (!st.terminated) {
+                if (!st.halted()) {
                     check_escaping_lambda_expr(rv, st, emit_diags);
                 }
             }
@@ -1266,7 +1335,7 @@ private:
             if (const Expr* rv = coret->getOperand()) {
                 check_and_transfer(rv, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
                                    false);
-                if (!st.terminated) {
+                if (!st.halted()) {
                     check_escaping_lambda_expr(rv, st, emit_diags);
                 }
             }
@@ -1281,7 +1350,7 @@ private:
                 check_and_transfer(arg, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
                                    false);
             }
-            if (st.terminated) return;
+            if (st.halted()) return;
 
             // Check (c): std::thread / std::jthread / std::function / SAFECPP_ASYNC_RETAINED ctor.
             const bool is_escape_ctor =
@@ -1293,7 +1362,7 @@ private:
                 }
             }
 
-            // Check (e): move-constructor or constructor parameter taking non-const T&&.
+            // Check (b)/(e): move-constructor or constructor parameter taking non-const T&&.
             if (cd) {
                 for (unsigned i = 0; i < ctor->getNumArgs() && i < cd->getNumParams(); ++i) {
                     const ParmVarDecl* param = cd->getParamDecl(i);
@@ -1302,9 +1371,7 @@ private:
                         (param && param->getType()->isRValueReferenceType() &&
                          !param->getType().getNonReferenceType().isConstQualified());
                     if (consumes) {
-                        if (const VarDecl* moved = extract_std_moved_var(ctor->getArg(i))) {
-                            st.move_states[moved] = MoveState::Moved;
-                        }
+                        consume_moved_expr(ctor->getArg(i), st);
                     }
                 }
             }
@@ -1328,7 +1395,7 @@ private:
                 check_and_transfer(arg, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
                                    false);
             }
-            if (st.terminated) return;
+            if (st.halted()) return;
 
             // Check (b): mutating operator like `s += "abc"`.
             if (md && is_container_mutating_method(md) && ocall->getNumArgs() >= 1) {
@@ -1342,7 +1409,7 @@ private:
             }
 
             // Check (c): SAFECPP_ASYNC_RETAINED parameter on overloaded operator.
-            // Check (e): non-const T&& parameter consumes std::move(x).
+            // Check (b)/(e): non-const T&& parameter consumes std::move(x).
             if (callee) {
                 const unsigned arg_offset =
                     (md && !md->isExplicitObjectMemberFunction()) ? 1u : 0u;
@@ -1355,9 +1422,7 @@ private:
                         const ParmVarDecl* param = callee->getParamDecl(pidx);
                         if (param && param->getType()->isRValueReferenceType() &&
                             !param->getType().getNonReferenceType().isConstQualified()) {
-                            if (const VarDecl* moved = extract_std_moved_var(ocall->getArg(i))) {
-                                st.move_states[moved] = MoveState::Moved;
-                            }
+                            consume_moved_expr(ocall->getArg(i), st);
                         }
                     }
                 }
@@ -1400,7 +1465,7 @@ private:
                 check_and_transfer(arg, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
                                    false);
             }
-            if (st.terminated) return;
+            if (st.halted()) return;
 
             // Check (c): async-retained method parameter or member container storing callback.
             if (md) {
@@ -1411,15 +1476,13 @@ private:
                 }
             }
 
-            // Check (e): consuming T&& arguments.
+            // Check (b)/(e): consuming T&& arguments.
             if (md) {
                 for (unsigned i = 0; i < mcall->getNumArgs() && i < md->getNumParams(); ++i) {
                     const ParmVarDecl* param = md->getParamDecl(i);
                     if (param && param->getType()->isRValueReferenceType() &&
                         !param->getType().getNonReferenceType().isConstQualified()) {
-                        if (const VarDecl* moved = extract_std_moved_var(mcall->getArg(i))) {
-                            st.move_states[moved] = MoveState::Moved;
-                        }
+                        consume_moved_expr(mcall->getArg(i), st);
                     }
                 }
             }
@@ -1470,7 +1533,7 @@ private:
                 check_and_transfer(arg, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
                                    false);
             }
-            if (st.terminated) return;
+            if (st.halted()) return;
 
             // Check (c): std::async or SAFECPP_ASYNC_RETAINED sink.
             const bool is_std_async =
@@ -1482,15 +1545,13 @@ private:
                 }
             }
 
-            // Check (e): non-const T&& parameters consume std::move(x) (except std::move/forward).
+            // Check (b)/(e): non-const T&& parameters consume std::move(x) (except std::move/forward).
             if (callee && !is_std_move_or_forward_call(call)) {
                 for (unsigned i = 0; i < call->getNumArgs() && i < callee->getNumParams(); ++i) {
                     const ParmVarDecl* param = callee->getParamDecl(i);
                     if (param && param->getType()->isRValueReferenceType() &&
                         !param->getType().getNonReferenceType().isConstQualified()) {
-                        if (const VarDecl* moved = extract_std_moved_var(call->getArg(i))) {
-                            st.move_states[moved] = MoveState::Moved;
-                        }
+                        consume_moved_expr(call->getArg(i), st);
                     }
                     if (param_is_out_param(callee, i)) {
                         if (const VarDecl* out_vd = extract_direct_local_var(call->getArg(i))) {
@@ -1535,7 +1596,9 @@ private:
                                        unevaluated_stmts, false);
                 }
             }
-            st.terminated = true;
+            if (!st.terminated) {
+                st.threw = true;
+            }
             return;
         }
 
@@ -1555,14 +1618,14 @@ private:
                                 const llvm::DenseSet<const Stmt*>& cfg_stmts,
                                 const llvm::DenseSet<const Stmt*>& unevaluated_stmts) {
         for (const CFGElement& elem : *b) {
-            if (cur.terminated) break;
+            if (cur.halted()) break;
             if (const auto cfg_init = elem.getAs<CFGInitializer>()) {
                 if (const CXXCtorInitializer* init = cfg_init->getInitializer()) {
                     if (const Expr* init_expr = init->getInit()) {
                         if (!unevaluated_stmts.count(init_expr)) {
                             check_and_transfer(init_expr, cur, emit_diags, fn, cfg_stmts,
                                                unevaluated_stmts, true);
-                            if (!cur.terminated && init->isMemberInitializer()) {
+                            if (!cur.halted() && init->isMemberInitializer()) {
                                 check_escaping_lambda_expr(init_expr, cur, emit_diags);
                             }
                         }
@@ -1576,7 +1639,7 @@ private:
                 }
             }
         }
-        if (!cur.terminated) {
+        if (!cur.halted()) {
             if (const Stmt* term = b->getTerminatorCondition()) {
                 if (!cfg_stmts.count(term) && !unevaluated_stmts.count(term)) {
                     check_and_transfer(term, cur, emit_diags, fn, cfg_stmts, unevaluated_stmts,
@@ -1693,12 +1756,20 @@ private:
 
             CfgState cur = in_states[bid];
             cur.terminated = false;
+            cur.threw = false;
             process_block_elements(b, cur, false, fn, cfg_stmts, unevaluated_stmts);
             if (cur.terminated) continue;
 
             for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
                 const CFGBlock* s = succ.getReachableBlock();
                 if (!s || !reachable.test(s->getBlockID())) continue;
+                if (cur.threw) {
+                    if (s == &cfg->getExit()) continue;
+                    const bool is_exception_target =
+                        isa_and_nonnull<CXXTryStmt>(s->getTerminatorStmt()) ||
+                        isa_and_nonnull<CXXCatchStmt>(s->getLabel());
+                    if (!is_exception_target) continue;
+                }
 
                 const unsigned sid = s->getBlockID();
                 if (in_states[sid].join_from(cur)) {
@@ -1716,6 +1787,7 @@ private:
             if (!in_states[b->getBlockID()].initialized) continue;
             CfgState cur = in_states[b->getBlockID()];
             cur.terminated = false;
+            cur.threw = false;
             process_block_elements(b, cur, true, fn, cfg_stmts, unevaluated_stmts);
         }
     }

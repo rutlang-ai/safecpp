@@ -4424,8 +4424,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
 
             size_t idx = 0;
             if (cxx) {
-                for (size_t b = 0; b < cxx->getNumBases() && idx < inits.size(); ++b, ++idx) {
-                    Expr* bi = inits[idx];
+                for (const CXXBaseSpecifier& base : cxx->bases()) {
+                    if (idx >= inits.size()) break;
+                    Expr* bi = inits[idx++];
                     if (!bi) continue;
                     if (!saw_call && state.deref_union_inval_epoch == pre_union_epoch) {
                         restore_this(state.unions, saved_outer_unions);
@@ -4445,15 +4446,38 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                      std::map<PathKey, std::set<std::string>>{});
                     }
                     self.skip_this_root = prev_skip_this;
+                    const bool had_prefix = has_aggregate_prefix;
+                    const PathKey saved_prefix = aggregate_prefix;
+                    const RecordDecl* base_rd = base.getType().getCanonicalType()->getAsRecordDecl();
+                    if (had_prefix && base_rd) {
+                        aggregate_prefix.fields.push_back(base_rd->getCanonicalDecl());
+                    }
                     if (!TraverseStmt(bi)) {
                         ok = false;
+                        has_aggregate_prefix = had_prefix;
+                        aggregate_prefix = saved_prefix;
                         break;
                     }
                     if (expr_may_have_call(bi)) saw_call = true;
+                    if (base_rd && record_contains_union(base_rd)) {
+                        if (had_prefix) {
+                            self.seed_union_from_init(state, aggregate_prefix, base.getType(), bi,
+                                                      false, false, 0, &state);
+                        }
+                        PathKey this_base_prefix;
+                        this_base_prefix.fields.push_back(base_rd->getCanonicalDecl());
+                        FlowState this_base_state;
+                        self.seed_union_from_init(this_base_state, this_base_prefix,
+                                                  base.getType(), bi, false, false, 0, &state);
+                        agg_unions.insert(this_base_state.unions.begin(),
+                                          this_base_state.unions.end());
+                    }
                     extract_this(state.unions, saved_outer_unions);
                     extract_this(state.proven_derived, saved_outer_derived);
                     extract_this(state.proven_tags, saved_outer_tags);
                     extract_this(state.proven_guard_names, saved_outer_guards);
+                    has_aggregate_prefix = had_prefix;
+                    aggregate_prefix = saved_prefix;
                 }
             }
 

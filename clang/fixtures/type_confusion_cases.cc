@@ -72,6 +72,37 @@ struct AggregateInitHolderWithDefault {
     int fallback = 0;
 };
 
+union BaseDefaultInitUnion {
+    int a;
+    float b;
+};
+struct BaseDefaultInitBase {
+    BaseDefaultInitUnion u;
+};
+struct BaseDefaultInitGood : BaseDefaultInitBase {
+    int n = u.a;
+};
+constexpr BaseDefaultInitGood base_default_init_uses_active_base_union{{{.a = 42}}};
+static_assert(base_default_init_uses_active_base_union.n == 42);
+struct BaseDefaultInitWrapper {
+    BaseDefaultInitGood inner;
+};
+constexpr BaseDefaultInitWrapper nested_base_default_init_uses_active_union{{{{.a = 42}}}};
+static_assert(nested_base_default_init_uses_active_union.inner.n == 42);
+int ok_base_default_init_copies_source_union() {
+    BaseDefaultInitBase source{{.a = 42}};
+    BaseDefaultInitGood h{source};
+    return h.n;
+}
+
+struct BaseDefaultInitBad : BaseDefaultInitBase {
+    int n = u.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+};
+int bad_base_default_init_reads_inactive_base_union() {
+    BaseDefaultInitBad h{{{.a = 42}}};
+    return h.n;
+}
+
 int ok_aggregate_init_reads_earlier_field() {
     AggregateInitHolder h{{.a = 42}, h.u.a};
     return h.n;

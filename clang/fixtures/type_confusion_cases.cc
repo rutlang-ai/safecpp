@@ -3787,7 +3787,7 @@ int bad_nested_union_user_default_ctor_default_init() {
 
 int bad_nested_union_user_default_ctor_value_init() {
     UserCtorOverrideNsdmiS s{};
-    return s.u.a;  // expected-warning {{[type] read from uninitialized union member 'a'}}
+    return s.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
 }
 
 int ok_nested_union_defaulted_ctor_nsdmi() {
@@ -7933,6 +7933,41 @@ int reject_comma_address_whole_destructor(ArrowDtorUnion& u) {
 int ok_comma_whole_destructor_control() {
     ArrowDtorUnion u{.a = {1}};
     return ((void)0, u.a.x);
+}
+
+struct ConstructorCisA { int x; };
+struct ConstructorCisB { int x; };
+union ConstructorCisU {
+    ConstructorCisA a;
+    ConstructorCisB b;
+    ConstructorCisU() : a{42} {}
+};
+
+int ok_constructor_established_common_sequence() {
+    ConstructorCisU u;
+    return u.b.x;
+}
+
+union ConstructorUninitializedU {
+    struct A { int x; } a;
+    struct B { float x; } b;
+    ConstructorUninitializedU() {}
+};
+
+int reject_constructor_without_established_member() {
+    ConstructorUninitializedU u;
+    return u.a.x;  // expected-warning {{read from uninitialized union member 'a'}}
+}
+
+union ConstructorOpaqueCisU {
+    struct A { int x; } a;
+    struct B { int x; } b;
+    ConstructorOpaqueCisU() { (void)0; }
+};
+
+int reject_opaque_constructor_common_sequence() {
+    ConstructorOpaqueCisU u;
+    return u.a.x;  // expected-warning {{unproven active union member 'a' on read}}
 }
 
 }  // namespace review22_regressions

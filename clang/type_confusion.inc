@@ -1716,7 +1716,42 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                             state.set_union(prefix, UnionState::uninitialized());
                         }
                     } else {
-                        state.set_union(prefix, UnionState::uninitialized());
+                        const CXXConstructorDecl* ctor = ce->getConstructor();
+                        const CXXConstructorDecl* ctor_definition =
+                            dyn_cast_or_null<CXXConstructorDecl>(ctor->getDefinition());
+                        const CXXConstructorDecl* ctor_for_init =
+                            ctor_definition ? ctor_definition : ctor;
+                        const CXXCtorInitializer* active_init = nullptr;
+                        for (const CXXCtorInitializer* ctor_init : ctor_for_init->inits()) {
+                            if (ctor_init->isMemberInitializer() &&
+                                ctor_init->getMember()->getParent()->isUnion()) {
+                                active_init = ctor_init;
+                                break;
+                            }
+                        }
+                        const auto* body = ctor_definition
+                                               ? dyn_cast_or_null<CompoundStmt>(
+                                                     ctor_definition->getBody())
+                                               : nullptr;
+                        const bool empty_body = body && body->body_empty();
+                        const bool delegates = ctor_definition
+                                                   ? ctor_definition->isDelegatingConstructor()
+                                                   : ctor->isDelegatingConstructor();
+                        if (active_init && empty_body) {
+                            const FieldDecl* field = active_init->getMember()->getCanonicalDecl();
+                            state.set_union(prefix, UnionState::active(field));
+                            PathKey child = prefix;
+                            child.fields.push_back(field);
+                            seed_union_from_init(state, child, field->getType(),
+                                                 active_init->getInit(), false, false, depth + 1);
+                        } else if (empty_body && !active_init && !delegates) {
+                            state.set_union(prefix, UnionState::uninitialized());
+                        } else {
+                            // Constructor body effects may replace a member established by
+                            // its initializer. Keep opaque or delegating construction from
+                            // satisfying even a universal common-initial-sequence read.
+                            state.set_union(prefix, UnionState::possibly_uninitialized());
+                        }
                     }
                     return;
                 }

@@ -29,7 +29,10 @@ target_compile_features(safecpp_headers INTERFACE cxx_std_14)
 if(SAFECPP_BUILD_CLANG_PLUGIN)
     find_package(LLVM REQUIRED CONFIG)
     find_package(Clang REQUIRED CONFIG)
-    add_library(safecpp_clang_plugin MODULE clang/safecpp_plugin.cc)
+    add_library(safecpp_clang_plugin MODULE
+        clang/safecpp_plugin.cc
+        clang/ptr_arith_gate.cc
+    )
     set(_safecpp_clang "${LLVM_TOOLS_BINARY_DIR}/clang++")
     if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         set(_safecpp_clang "${CMAKE_CXX_COMPILER}")
@@ -370,6 +373,14 @@ if(SAFECPP_BUILD_TESTS)
                     -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
                     -Xclang -add-plugin -Xclang safecpp-uaf-type-gate
                     -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/type_confusion_cases.cc
+            )
+            add_test(NAME test_safecpp_ptr_arith_gate
+                COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0
+                    -Wno-array-bounds
+                    -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                    -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
+                    -Xclang -add-plugin -Xclang safecpp-ptr-arith-gate
+                    -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/ptr_arith_gate_cases.cc
             )
             foreach(suite IN ITEMS contract resource view init_contract span loop interval input callback storage_invalidation reentrant)
                 add_test(NAME test_safecpp_uaf_${suite}s

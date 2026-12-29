@@ -15,6 +15,13 @@ from safecpp_results import Result, SuccessCache, write_sarif
 INCLUDE = Path(__file__).resolve().parents[1] / 'include'
 GATES = ('cfg', 'pointer', 'heap', 'allocator', 'init', 'reset', 'lifetime', 'shard', 'sensitive',
          'cstring', 'null', 'crypto', 'stack', 'type')
+OPT_IN_GATES = ('ptr-arith',)
+ALL_GATES = (*GATES, *OPT_IN_GATES)
+GATE_PLUGINS = {
+    **{gate: f'safecpp-uaf-{gate}-gate' for gate in GATES},
+    'ptr-arith': 'safecpp-ptr-arith-gate',
+}
+BUILTIN_WARNING_GATES = frozenset({'cfg', 'ptr-arith'})
 COMPLETION = 'safecpp-uaf-complete: '
 
 
@@ -23,21 +30,23 @@ def selected_gates(value):
     if value == 'all':
         return GATES
     for name in names:
-        if name not in (*GATES, 'borrow'):
+        if name not in (*ALL_GATES, 'borrow'):
             raise argparse.ArgumentTypeError(
                 f'unknown check {name!r}, use cfg, borrow, pointer, heap, allocator, init, reset, '
-                'lifetime, shard, sensitive, cstring, null, crypto, stack or type')
+                'lifetime, shard, sensitive, cstring, null, crypto, stack, type or ptr-arith')
     if 'borrow' in names:
         names.append('cfg')
-    return tuple(gate for gate in GATES if gate in names)
+    return tuple(gate for gate in ALL_GATES if gate in names)
 
 
 def gate_flags(gates, checkout):
     flags = []
     if 'cfg' in gates:
         flags.extend(['-Werror=consumed', '-Werror=thread-safety', '-Werror=return-stack-address'])
+    if 'ptr-arith' in gates:
+        flags.append('-Werror=array-bounds')
     for gate in gates:
-        plugin = f'safecpp-uaf-{gate}-gate'
+        plugin = GATE_PLUGINS[gate]
         flags.extend(['-Xclang', '-add-plugin', '-Xclang', plugin,
                       '-Xclang', f'-plugin-arg-{plugin}', '-Xclang', checkout,
                       '-Xclang', f'-plugin-arg-{plugin}', '-Xclang', 'report-completion'])
@@ -232,7 +241,8 @@ def main(argv, *, cfg_only=False):
                                             description='Check C++ lifetimes and initialization with Clang.')
         parser.add_argument('--checks', type=selected_gates, default=GATES, metavar='LIST',
                             help='comma-separated cfg, borrow, pointer, heap, allocator, init, '
-                                 'reset, lifetime, shard, sensitive, cstring, null, crypto, stack, type (default: all). '
+                                 'reset, lifetime, shard, sensitive, cstring, null, crypto, stack, '
+                                 'type (default: all 14), plus opt-in ptr-arith. '
                                  'CFG and borrow always run together.')
     parser.usage = '%(prog)s [options] [FILE ...] [-- CLANG_FLAGS ...]'
     parser.add_argument('files', nargs='*', metavar='FILE', help='C++ source files')
@@ -294,7 +304,7 @@ def main(argv, *, cfg_only=False):
 
         def run(job):
             cwd, source, flags = job
-            if 'cfg' in args.checks:
+            if any(gate in BUILTIN_WARNING_GATES for gate in args.checks):
                 flags = filter_check_flags([*flags, *extra])
             else:
                 flags = [*flags, *extra]

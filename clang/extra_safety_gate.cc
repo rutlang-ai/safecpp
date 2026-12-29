@@ -579,11 +579,54 @@ struct OptCfgState {
         }
     }
 
-    void detach_ref_aliases_to_base(const ValueDecl* base) {
-        if (!base) return;
+    void detach_ref_aliases_to_place(const OptPlaceKey& raw_k) {
+        const OptPlaceKey k = resolve_place(raw_k);
+        if (!k.base && !k.field1) return;
+        const QualType base_ty =
+            (k.field1 == nullptr && k.base)
+                ? k.base->getType().getNonReferenceType().getCanonicalType().getUnqualifiedType()
+                : QualType();
         llvm::SmallVector<const ValueDecl*, 4> to_drop;
         for (const auto& entry : ref_aliases) {
-            if (entry.second.base == base) {
+            const OptPlaceKey& t = entry.second;
+            const bool matches =
+                (t.base == k.base) &&
+                (k.field1 == nullptr ||
+                 (t.field1 == k.field1 && (k.field2 == nullptr || t.field2 == k.field2)));
+            if (!matches) continue;
+            // A reference to the pointer variable itself (e.g., `T*& rp = p;`) still
+            // aliases `p` after `p` is rebound; only pointee/field references detach.
+            if (k.field1 == nullptr && t.field1 == nullptr && !base_ty.isNull()) {
+                const QualType rv_ty = entry.first->getType()
+                                           .getNonReferenceType()
+                                           .getCanonicalType()
+                                           .getUnqualifiedType();
+                if (rv_ty == base_ty) continue;
+            }
+            to_drop.push_back(entry.first);
+        }
+        for (const ValueDecl* rv : to_drop) {
+            ref_aliases.erase(rv);
+            places.erase(OptPlaceKey{rv, nullptr, nullptr});
+        }
+    }
+
+    void detach_ref_aliases_to_base(const ValueDecl* base) {
+        if (!base) return;
+        detach_ref_aliases_to_place(OptPlaceKey{base, nullptr, nullptr});
+    }
+
+    void detach_ptr_field_ref_aliases(const OptPlaceKey& k) {
+        llvm::SmallVector<const ValueDecl*, 4> to_drop;
+        for (const auto& entry : ref_aliases) {
+            const OptPlaceKey& t = entry.second;
+            if (t.base != k.base) continue;
+            if (k.field1 != nullptr && t.field1 != k.field1) continue;
+            if (k.field2 != nullptr && t.field2 != k.field2) continue;
+            const bool through_ptr_field =
+                (t.field1 && t.field1->getType().getNonReferenceType()->isPointerType()) ||
+                (t.field2 && t.field2->getType().getNonReferenceType()->isPointerType());
+            if (through_ptr_field) {
                 to_drop.push_back(entry.first);
             }
         }
@@ -591,6 +634,33 @@ struct OptCfgState {
             ref_aliases.erase(rv);
             places.erase(OptPlaceKey{rv, nullptr, nullptr});
         }
+    }
+
+    void rebind_pointer_place(const OptPlaceKey& raw_k) {
+        const OptPlaceKey k = resolve_place(raw_k);
+        llvm::SmallVector<OptPlaceKey, 8> to_invalidate;
+        for (const auto& entry : places) {
+            if (entry.first.base == k.base &&
+                (k.field1 == nullptr ||
+                 (entry.first.field1 == k.field1 &&
+                  (k.field2 == nullptr || entry.first.field2 == k.field2)))) {
+                to_invalidate.push_back(entry.first);
+            }
+        }
+        for (const OptPlaceKey& pk : to_invalidate) {
+            set_place_direct(pk, EngageState::MaybeEmpty);
+        }
+        llvm::SmallVector<const ValueDecl*, 4> stale_bools;
+        for (const auto& entry : bool_facts) {
+            const OptPlaceKey& t = entry.second.target;
+            if (t.base == k.base &&
+                (k.field1 == nullptr ||
+                 (t.field1 == k.field1 && (k.field2 == nullptr || t.field2 == k.field2)))) {
+                stale_bools.push_back(entry.first);
+            }
+        }
+        for (const ValueDecl* bv : stale_bools) bool_facts.erase(bv);
+        detach_ref_aliases_to_place(k);
     }
 
     void invalidate_place_tree(const OptPlaceKey& raw_k) {
@@ -625,6 +695,7 @@ struct OptCfgState {
             }
         }
         for (const ValueDecl* bv : stale) bool_facts.erase(bv);
+        detach_ptr_field_ref_aliases(k);
     }
 
     void invalidate_fields_of(const ValueDecl* base) {
@@ -662,6 +733,7 @@ struct OptCfgState {
             }
         }
         for (const ValueDecl* bv : stale) bool_facts.erase(bv);
+        detach_ptr_field_ref_aliases(OptPlaceKey{base, nullptr, nullptr});
     }
 
     void invalidate_globals() {
@@ -1781,6 +1853,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
     llvm::DenseSet<const Decl*> visited_lambda_specs;
     llvm::DenseMap<const CXXRecordDecl*, bool> optional_cache;
     llvm::DenseMap<const CXXRecordDecl*, bool> callable_cache;
+    llvm::DenseMap<const CXXRecordDecl*, bool> mutating_dtor_cache;
     const FunctionDecl* current_opt_fn = nullptr;
 
     void report(SourceLocation loc, SourceRange range, DiagKind kind, llvm::StringRef message) {
@@ -3084,6 +3157,168 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         st.invalidate_globals();
     }
 
+    void invalidate_pointer_rebind(const Expr* e, OptCfgState& st) {
+        if (!e) return;
+        if (auto pk = extract_opt_place(e, false, st)) {
+            st.rebind_pointer_place(*pk);
+            return;
+        }
+        const Expr* clean = unwrap_place_identity(e);
+        if (const auto* deref = dyn_cast_or_null<UnaryOperator>(clean);
+            deref && deref->getOpcode() == UO_Deref && clean->getType()->isPointerType()) {
+            const QualType pty = clean->getType()->getPointeeType();
+            if (is_optional_like_type(pty) || pty->getAsRecordDecl()) {
+                st.invalidate_escaped_places();
+                st.invalidate_untracked_refs();
+            }
+        }
+    }
+
+    bool dtor_may_mutate_type(QualType qt, unsigned depth = 0) {
+        if (qt.isNull() || depth > 8) return true;
+        qt = context.getBaseElementType(qt.getNonReferenceType());
+        if (qt.isNull()) return false;
+        const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
+        if (!rd) return false;
+        return dtor_may_mutate_record(rd, depth + 1);
+    }
+
+    bool dtor_may_mutate_record(const CXXRecordDecl* rd, unsigned depth = 0) {
+        if (!rd) return false;
+        const CXXRecordDecl* def = rd->getDefinition();
+        if (!def || !def->isCompleteDefinition() || def->isInvalidDecl()) return true;
+        if (def->hasTrivialDestructor()) return false;
+        if (depth == 0) {
+            const auto it = mutating_dtor_cache.find(def);
+            if (it != mutating_dtor_cache.end()) return it->second;
+        }
+        if (depth > 8) return true;
+
+        auto finish = [&](bool result) {
+            if (depth == 0) mutating_dtor_cache[def] = result;
+            return result;
+        };
+
+        const CXXDestructorDecl* dtor = def->getDestructor();
+        if (!dtor) return finish(false);
+        if (dtor->isVirtual()) return finish(true);
+
+        if (def->isInStdNamespace() && def->getIdentifier()) {
+            const llvm::StringRef name = def->getName();
+            if (name == "basic_string") {
+                if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def)) {
+                    const TemplateArgumentList& targs = spec->getTemplateArgs();
+                    if (targs.size() >= 3 && targs[2].getKind() == TemplateArgument::Type) {
+                        const CXXRecordDecl* alloc_rd =
+                            targs[2].getAsType()->getAsCXXRecordDecl();
+                        if (alloc_rd && alloc_rd->isInStdNamespace() &&
+                            alloc_rd->getIdentifier() && alloc_rd->getName() == "allocator") {
+                            return finish(false);
+                        }
+                    }
+                }
+            } else if (name == "optional" || name == "expected" || name == "variant" ||
+                       name == "tuple" || name == "pair" || name == "array") {
+                if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def)) {
+                    for (const TemplateArgument& targ : spec->getTemplateArgs().asArray()) {
+                        if (targ.getKind() == TemplateArgument::Type) {
+                            if (dtor_may_mutate_type(targ.getAsType(), depth + 1)) {
+                                return finish(true);
+                            }
+                        } else if (targ.getKind() == TemplateArgument::Pack) {
+                            for (const TemplateArgument& pt : targ.pack_elements()) {
+                                if (pt.getKind() == TemplateArgument::Type &&
+                                    dtor_may_mutate_type(pt.getAsType(), depth + 1)) {
+                                    return finish(true);
+                                }
+                            }
+                        }
+                    }
+                    return finish(false);
+                }
+            } else if (name == "vector" || name == "deque" || name == "list" ||
+                       name == "forward_list" || name == "set" || name == "multiset" ||
+                       name == "map" || name == "multimap" || name == "unordered_set" ||
+                       name == "unordered_multiset" || name == "unordered_map" ||
+                       name == "unordered_multimap") {
+                if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def)) {
+                    const TemplateArgumentList& targs = spec->getTemplateArgs();
+                    if (targs.size() >= 2) {
+                        const TemplateArgument& last = targs[targs.size() - 1];
+                        if (last.getKind() == TemplateArgument::Type) {
+                            const CXXRecordDecl* alloc_rd =
+                                last.getAsType()->getAsCXXRecordDecl();
+                            if (alloc_rd && alloc_rd->isInStdNamespace() &&
+                                alloc_rd->getIdentifier() && alloc_rd->getName() == "allocator") {
+                                for (unsigned i = 0; i + 1 < targs.size(); ++i) {
+                                    if (targs[i].getKind() == TemplateArgument::Type &&
+                                        dtor_may_mutate_type(targs[i].getAsType(), depth + 1)) {
+                                        return finish(true);
+                                    }
+                                }
+                                return finish(false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (dtor->isUserProvided()) return finish(true);
+
+        for (const CXXBaseSpecifier& base : def->bases()) {
+            if (dtor_may_mutate_type(base.getType(), depth + 1)) return finish(true);
+        }
+        for (const FieldDecl* fd : def->fields()) {
+            if (fd->getType()->isReferenceType()) continue;
+            if (dtor_may_mutate_type(fd->getType(), depth + 1)) return finish(true);
+        }
+        return finish(false);
+    }
+
+    const CXXRecordDecl* get_destroyed_record(const CFGImplicitDtor& dtor_elem) {
+        QualType ty;
+        if (const auto auto_dtor = dtor_elem.getAs<CFGAutomaticObjDtor>()) {
+            if (const VarDecl* vd = auto_dtor->getVarDecl()) {
+                ty = vd->getType();
+            }
+        } else if (const auto temp_dtor = dtor_elem.getAs<CFGTemporaryDtor>()) {
+            if (const CXXBindTemporaryExpr* bte = temp_dtor->getBindTemporaryExpr()) {
+                ty = bte->getType();
+            }
+        } else if (const auto del_dtor = dtor_elem.getAs<CFGDeleteDtor>()) {
+            return del_dtor->getCXXRecordDecl();
+        } else if (const auto base_dtor = dtor_elem.getAs<CFGBaseDtor>()) {
+            if (const CXXBaseSpecifier* bs = base_dtor->getBaseSpecifier()) {
+                ty = bs->getType();
+            }
+        } else if (const auto mem_dtor = dtor_elem.getAs<CFGMemberDtor>()) {
+            if (const FieldDecl* fd = mem_dtor->getFieldDecl()) {
+                ty = fd->getType();
+            }
+        }
+        if (ty.isNull()) return nullptr;
+        ty = context.getBaseElementType(ty.getNonReferenceType());
+        if (ty.isNull()) return nullptr;
+        return ty->getAsCXXRecordDecl();
+    }
+
+    void handle_opt_implicit_dtor(const CFGImplicitDtor& dtor_elem, OptCfgState& st) {
+        if (st.terminated) return;
+        const CXXRecordDecl* rd = get_destroyed_record(dtor_elem);
+        if (!rd) return;
+        if (const CXXRecordDecl* def = rd->getDefinition()) {
+            if (const CXXDestructorDecl* dtor = def->getDestructor(); dtor && dtor->isNoReturn()) {
+                st.terminated = true;
+                return;
+            }
+        }
+        if (!dtor_may_mutate_record(rd)) return;
+        st.invalidate_escaped_bools();
+        st.invalidate_escaped_places();
+        st.invalidate_globals();
+    }
+
     void check_and_transfer_opt(const Stmt* s,
                                 OptCfgState& st,
                                 bool emit_diags,
@@ -3181,6 +3416,18 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             return;
         }
 
+        if (const auto* uo = dyn_cast<UnaryOperator>(s)) {
+            if (uo->isIncrementDecrementOp()) {
+                const Expr* sub = uo->getSubExpr();
+                check_and_transfer_opt(sub, st, emit_diags, cfg_stmts, unevaluated_stmts, false);
+                if (st.terminated) return;
+                if (sub->getType()->isPointerType()) {
+                    invalidate_pointer_rebind(sub, st);
+                }
+                return;
+            }
+        }
+
         if (const auto* bo = dyn_cast<BinaryOperator>(s)) {
             if (bo->getOpcode() == BO_LAnd || bo->getOpcode() == BO_LOr ||
                 bo->getOpcode() == BO_Comma) {
@@ -3204,12 +3451,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                         st.set_place(*pk, rhs_es);
                     }
                 } else if (lhs->getType()->isPointerType()) {
-                    if (auto pk = extract_opt_place(lhs, false, st)) {
-                        if (pk->field1 == nullptr) {
-                            st.invalidate_fields_of(pk->base);
-                            st.detach_ref_aliases_to_base(pk->base);
-                        }
-                    }
+                    invalidate_pointer_rebind(lhs, st);
                     if (bo->getOpcode() == BO_Assign &&
                         !lhs->getType()->getPointeeType().isConstQualified()) {
                         handle_mutable_ptr_init_or_assign(rhs, st);
@@ -3391,8 +3633,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                         st.bool_facts.erase(cvd);
                     }
                 } else if (vty->isPointerType()) {
-                    st.invalidate_fields_of(cvd);
-                    st.detach_ref_aliases_to_base(cvd);
+                    st.rebind_pointer_place(OptPlaceKey{cvd, nullptr, nullptr});
                     if (init && !vty->getPointeeType().isConstQualified()) {
                         handle_mutable_ptr_init_or_assign(init, st);
                     }
@@ -3481,9 +3722,11 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     check_and_transfer_opt(cfg_s, cur, emit_diags, cfg_stmts, unevaluated_stmts,
                                            true);
                 }
+            } else if (const auto cfg_dtor = elem.getAs<CFGImplicitDtor>()) {
+                handle_opt_implicit_dtor(*cfg_dtor, cur);
             }
         }
-        if (!cur.terminated) {
+        if (!cur.terminated && b->getTerminator().isStmtBranch()) {
             if (const Stmt* term = b->getTerminatorCondition()) {
                 if (!cfg_stmts.count(term) && !unevaluated_stmts.count(term)) {
                     check_and_transfer_opt(term, cur, emit_diags, cfg_stmts, unevaluated_stmts,
@@ -3497,8 +3740,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                               Stmt* body,
                               const llvm::DenseSet<const Stmt*>& unevaluated_stmts) {
         CFG::BuildOptions opts;
-        opts.AddImplicitDtors = false;
-        opts.AddTemporaryDtors = false;
+        opts.AddImplicitDtors = true;
+        opts.AddTemporaryDtors = true;
         opts.AddInitializers = true;
         const std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, body, &context, opts);
         if (!cfg) return;
@@ -3586,8 +3829,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
 
             const Stmt* term_stmt = b->getTerminatorStmt();
             const Expr* term_cond = dyn_cast_or_null<Expr>(b->getTerminatorCondition());
-            const bool cond_branch =
-                is_conditional_terminator(term_stmt) && term_cond && b->succ_size() == 2;
+            const bool cond_branch = b->getTerminator().isStmtBranch() &&
+                                     is_conditional_terminator(term_stmt) && term_cond &&
+                                     b->succ_size() == 2;
 
             unsigned succ_idx = 0;
             for (const CFGBlock::AdjacentBlock& succ : b->succs()) {

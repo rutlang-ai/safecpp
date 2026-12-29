@@ -5,6 +5,7 @@
 #include "safecpp/linear_type.h"
 #include "safecpp/trap.h"
 
+#include <array>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <strings.h>
 #include <utility>
 
@@ -1988,6 +1990,545 @@ int good_const_ref_param_across_std_function(const std::optional<int>& opt,
     if (opt.has_value()) {
         int x = transform(*opt);
         return x + *opt;
+    }
+    return 0;
+}
+
+// Pointer increment/decrement & compound pointer arithmetic invalidation.
+struct OptPtrCursor {
+    std::optional<int>* p;
+    OptHolder* hp;
+
+    int bad_member_ptr_preinc() {
+        if (p->has_value()) {
+            ++p;
+            return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+        return 0;
+    }
+};
+
+struct OptPtrIter {
+    std::optional<int>* ptr;
+    OptPtrIter& operator++() {
+        ++ptr;
+        return *this;
+    }
+    OptPtrIter operator++(int) {
+        OptPtrIter old = *this;
+        ++ptr;
+        return old;
+    }
+    OptPtrIter& operator--() {
+        --ptr;
+        return *this;
+    }
+    OptPtrIter& operator+=(std::ptrdiff_t n) {
+        ptr += n;
+        return *this;
+    }
+};
+
+// Positive cases: pointer ++/--, +=/-=, pointer aliases, cached bools, iterator ops (must warn)
+int bad_opt_ptr_preinc(std::optional<int>* p) {
+    if (p->has_value()) {
+        ++p;
+        return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_opt_ptr_postinc(std::optional<int>* p) {
+    if (p->has_value()) {
+        (void)p++;
+        return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_opt_ptr_predec(std::optional<int>* p) {
+    if (p->has_value()) {
+        --p;
+        return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_opt_ptr_postdec(std::optional<int>* p) {
+    if (p->has_value()) {
+        (void)p--;
+        return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_opt_ptr_add_assign(std::optional<int>* p) {
+    if (p->has_value()) {
+        p += 1;
+        return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_opt_ptr_sub_assign(std::optional<int>* p) {
+    if (p->has_value()) {
+        p -= 1;
+        return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_opt_ptr_inline_preinc_deref(std::optional<int>* p) {
+    if (p->has_value()) {
+        return **(++p);  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_const_opt_ptr_preinc(const std::optional<int>* p) {
+    if (p->has_value()) {
+        ++p;
+        return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_expected_ptr_preinc(std::expected<int, int>* p) {
+    if (p->has_value()) {
+        ++p;
+        return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_holder_ptr_preinc(OptHolder* hp) {
+    if (hp->opt.has_value()) {
+        ++hp;
+        return *hp->opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_holder_ptr_add_assign(OptHolder* hp) {
+    if (hp->opt.has_value()) {
+        hp += 1;
+        return *hp->opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_cursor_field_ptr_preinc(OptPtrCursor c) {
+    if (c.p->has_value()) {
+        ++c.p;
+        return **c.p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_cursor_holder_ptr_preinc(OptPtrCursor c) {
+    if (c.hp->opt.has_value()) {
+        ++c.hp;
+        return *c.hp->opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_opt_ptr_cached_bool_preinc(std::optional<int>* p) {
+    bool ok = p->has_value();
+    ++p;
+    if (ok) {
+        return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_holder_ptr_cached_bool_add_assign(OptHolder* hp) {
+    bool ok = hp->opt.has_value();
+    hp += 1;
+    if (ok) {
+        return *hp->opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_opt_ptr_preinc_detaches_ref(std::optional<int>* p) {
+    auto& r = *p;
+    ++p;
+    if (p->has_value()) {
+        return *r;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_opt_ptr_ref_alias_preinc(std::optional<int>* p) {
+    std::optional<int>*& rp = p;
+    if (p->has_value()) {
+        ++rp;
+        return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_opt_ptr_ref_alias_stays_linked_after_inc(std::optional<int>* p) {
+    std::optional<int>*& rp = p;
+    ++p;
+    if (rp->has_value()) {
+        ++p;
+        return **rp;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_opt_ptr_double_ptr_preinc(std::optional<int>* p) {
+    std::optional<int>** pp = &p;
+    if (p->has_value()) {
+        ++(*pp);
+        return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_array_iter_preinc(std::array<std::optional<int>, 2>& arr) {
+    auto it = arr.begin();
+    if (it->has_value()) {
+        ++it;
+        return **it;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_overloaded_iter_ops(OptPtrIter it) {
+    int sum = 0;
+    if (it.ptr->has_value()) {
+        ++it;
+        sum += **it.ptr;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (it.ptr->has_value()) {
+        (void)it++;
+        sum += **it.ptr;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (it.ptr->has_value()) {
+        --it;
+        sum += **it.ptr;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (it.ptr->has_value()) {
+        it += 1;
+        sum += **it.ptr;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_overloaded_iter_detaches_ptr_field_ref(OptPtrIter it) {
+    auto& r = *it.ptr;
+    ++it;
+    if (it.ptr->has_value()) {
+        return *r;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+// Negative cases: non-pointer ++/--, unrelated pointers, re-checked pointers (must NOT warn)
+int good_opt_ptr_unrelated_inc_and_non_ptr(std::optional<int>* p,
+                                           std::optional<int>* q,
+                                           int* ip) {
+    int i = 0;
+    if (p->has_value()) {
+        ++i;
+        i--;
+        ++q;
+        q += 1;
+        ++ip;
+        ip -= 1;
+        return **p + i;
+    }
+    return 0;
+}
+
+int good_opt_ptr_rechecked_after_inc(std::optional<int>* p) {
+    if (p->has_value()) {
+        ++p;
+        if (p->has_value()) {
+            return **p;
+        }
+    }
+    return 0;
+}
+
+int good_opt_ptr_inc_does_not_mutate_escaped_local() {
+    std::optional<int> opt = 1;
+    std::optional<int>* p = &opt;
+    int arr[2] = {1, 2};
+    int* ip = arr;
+    ++p;
+    ++ip;
+    (void)p;
+    (void)ip;
+    return *opt;
+}
+
+int good_cursor_sibling_ptr_preserved(OptPtrCursor c) {
+    if (c.p->has_value() && c.hp->opt.has_value()) {
+        ++c.hp;
+        return **c.p;
+    }
+    return 0;
+}
+
+// Destructor side effects (RAII guards & temporary/delete dtors).
+struct OptResetGuard {
+    std::optional<int>& target;
+    ~OptResetGuard() { target.reset(); }
+};
+
+struct OptCtorResetGuard {
+    std::optional<int>& target;
+    explicit OptCtorResetGuard(std::optional<int>& t) : target(t) {}
+    ~OptCtorResetGuard() { target.reset(); }
+};
+
+struct OptPtrResetGuard {
+    std::optional<int>* target;
+    ~OptPtrResetGuard() { target->reset(); }
+};
+
+struct HolderRefResetGuard {
+    OptHolder& target;
+    ~HolderRefResetGuard() { target.opt.reset(); }
+};
+
+struct HolderPtrResetGuard {
+    OptHolder* target;
+    ~HolderPtrResetGuard() { target->opt.reset(); }
+};
+
+struct ExpResetGuard {
+    std::expected<int, int>& target;
+    ~ExpResetGuard() { target = std::unexpected(1); }
+};
+
+struct BoolFlipGuard {
+    bool& flag;
+    ~BoolFlipGuard() { flag = true; }
+};
+
+struct GlobalOptResetGuard {
+    ~GlobalOptResetGuard() { g_erased_opt.reset(); }
+};
+
+struct WrappedResetGuard {
+    OptResetGuard inner;
+};
+
+template <typename F>
+struct ScopeExitGuard {
+    F fn;
+    ~ScopeExitGuard() { fn(); }
+};
+
+struct NonTrivialUnrelatedObj {
+    int x = 0;
+    ~NonTrivialUnrelatedObj() { x = -1; }
+};
+
+struct ReadOnlyOptGuard {
+    const std::optional<int>& target;
+    ~ReadOnlyOptGuard() { (void)target.has_value(); }
+};
+
+struct ReadOnlyOptCtorGuard {
+    const std::optional<int>& target;
+    explicit ReadOnlyOptCtorGuard(const std::optional<int>& t) : target(t) {}
+    ~ReadOnlyOptCtorGuard() { (void)target.has_value(); }
+};
+
+struct ReadOnlyOptPtrGuard {
+    const std::optional<int>* target;
+    ~ReadOnlyOptPtrGuard() { (void)target->has_value(); }
+};
+
+// Positive cases: RAII destructor side effects invalidating engagement (must warn)
+int bad_raii_guard_ref_reset() {
+    std::optional<int> opt;
+    {
+        OptResetGuard guard{opt};
+        opt.emplace(1);
+    }
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_raii_ctor_guard_ref_reset() {
+    std::optional<int> opt;
+    {
+        OptCtorResetGuard guard(opt);
+        opt.emplace(1);
+    }
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_raii_temp_guard_reset() {
+    std::optional<int> opt;
+    opt.emplace(1);
+    (void)OptResetGuard{opt};
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_raii_ptr_guard_reset() {
+    std::optional<int> opt;
+    {
+        OptPtrResetGuard guard{&opt};
+        opt.emplace(1);
+    }
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_raii_holder_ref_guard_reset() {
+    OptHolder h;
+    {
+        HolderRefResetGuard guard{h};
+        h.opt.emplace(1);
+    }
+    return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_raii_holder_ptr_guard_reset() {
+    OptHolder h;
+    {
+        HolderPtrResetGuard guard{&h};
+        h.opt.emplace(1);
+    }
+    return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_raii_global_guard_reset() {
+    {
+        GlobalOptResetGuard guard;
+        g_erased_opt.emplace(1);
+    }
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_raii_expected_guard_reset() {
+    std::expected<int, int> exp = std::unexpected(0);
+    {
+        ExpResetGuard guard{exp};
+        exp = 42;
+    }
+    return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_raii_bool_guard_flip(std::optional<int> opt) {
+    bool ok = false;
+    {
+        BoolFlipGuard guard{ok};
+        ok = opt.has_value();
+    }
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_raii_wrapped_default_dtor_guard() {
+    std::optional<int> opt;
+    {
+        WrappedResetGuard guard{OptResetGuard{opt}};
+        opt.emplace(1);
+    }
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_raii_scope_exit_lambda_guard() {
+    std::optional<int> opt;
+    {
+        ScopeExitGuard guard{[&opt] { opt.reset(); }};
+        opt.emplace(1);
+    }
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_raii_delete_guard_reset() {
+    std::optional<int> opt;
+    auto* guard = new OptResetGuard{opt};
+    opt.emplace(1);
+    delete guard;
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_raii_break_runs_dtor() {
+    std::optional<int> opt;
+    for (int i = 0; i < 1; ++i) {
+        OptResetGuard guard{opt};
+        opt.emplace(1);
+        break;
+    }
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases: benign/unrelated/const dtors & re-checked optionals (must NOT warn)
+int good_raii_local_other_opt_dtor() {
+    std::optional<int> opt;
+    {
+        std::optional<int> other;
+        opt.emplace(1);
+        (void)other;
+    }
+    return *opt;
+}
+
+int good_raii_global_with_harmless_std_dtors() {
+    {
+        std::string tmp = "hello";
+        std::optional<std::string> other_opt = tmp;
+        g_erased_opt.emplace(1);
+        (void)other_opt;
+    }
+    return *g_erased_opt;
+}
+
+int good_raii_unrelated_nontrivial_obj_unescaped_opt(std::optional<int> opt) {
+    if (opt.has_value()) {
+        {
+            NonTrivialUnrelatedObj unrelated;
+            (void)unrelated;
+        }
+        return *opt;
+    }
+    return 0;
+}
+
+int good_raii_readonly_const_guards() {
+    std::optional<int> opt;
+    {
+        ReadOnlyOptGuard g1{opt};
+        ReadOnlyOptCtorGuard g2(opt);
+        ReadOnlyOptPtrGuard g3{&opt};
+        opt.emplace(1);
+        (void)g1;
+        (void)g2;
+        (void)g3;
+    }
+    return *opt;
+}
+
+int good_raii_unescaped_sibling_preserved() {
+    std::optional<int> escaped;
+    std::optional<int> safe;
+    {
+        OptResetGuard guard{escaped};
+        escaped.emplace(1);
+        safe.emplace(2);
+    }
+    return *safe;
+}
+
+int good_raii_rechecked_after_scope_exit() {
+    std::optional<int> opt;
+    {
+        OptResetGuard guard{opt};
+        opt.emplace(1);
+    }
+    if (opt.has_value()) {
+        return *opt;
     }
     return 0;
 }

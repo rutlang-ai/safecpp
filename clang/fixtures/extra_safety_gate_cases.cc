@@ -6,6 +6,7 @@
 #include "safecpp/trap.h"
 
 #include <array>
+#include <compare>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -1487,6 +1488,7 @@ int good_holder_const_ops_preserve_opt() {
     h.opt.emplace(1);
     OptHolder empty;
     (void)(h == empty);
+    (void)(h != empty);
     const OptHolder& ch = h;
     (void)ch[0];
     return *h.opt;
@@ -1959,17 +1961,19 @@ int good_pure_const_ops_preserve_escaped_opt() {
     std::function<void()> clear_copy = clear;
     (void)clear_copy;
 
-    // Pure non-mutating const operators (==, !=, const [], ->, *) must preserve engagement.
-    OptHolder other;
-    (void)(h == other);
-    (void)(h != other);
-    const OptHolder& ch = h;
-    (void)ch[0];
-    ConstHolderViewPtr vp{&h};
-    (void)(*vp == other);
-    (void)vp->opt.has_value();
+    // Pure std:: comparisons and observers preserve escaped optionals.
     (void)(h.opt == std::optional<int>(1));
     (void)(h.opt != std::optional<int>(2));
+    const std::string s1 = "abc";
+    const std::string s2 = "abd";
+    (void)(s1 == s2);
+    (void)(s1 < s2);
+    (void)s1[0];
+    const std::vector<int> v = {1, 2};
+    (void)v[0];
+    (void)(v.cbegin() == v.cend());
+    const std::unique_ptr<int> up;
+    (void)(up == nullptr);
 
     // Repeated non-const dereference of an escaped optional must not self-invalidate.
     int a = *h.opt;
@@ -3406,6 +3410,602 @@ int good_rechecked_global_after_reset_ctor() {
         return *g_erased_opt;
     }
     return 0;
+}
+
+// ============================================================================
+// 8j. Pointer subscript writes on cached booleans and optional/holder places
+// ============================================================================
+
+// Positive cases (must warn)
+int bad_bool_ptr_subscript_zero_invalidates_predicate(std::optional<int> opt) {
+    bool ok = false;
+    bool* p = &ok;
+    ok = opt.has_value();
+    p[0] = true;
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_bool_ptr_commuted_subscript_invalidates_predicate(std::optional<int> opt) {
+    bool ok = false;
+    bool* p = &ok;
+    ok = opt.has_value();
+    0[p] = true;
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_bool_ptr_dynamic_subscript_invalidates_predicate(std::optional<int> opt, int idx) {
+    bool ok = false;
+    bool* p = &ok;
+    ok = opt.has_value();
+    p[idx] = true;
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_bool_ptr_subscript_compound_assign_invalidates_predicate(std::optional<int> opt) {
+    bool ok = false;
+    bool* p = &ok;
+    ok = opt.has_value();
+    p[0] |= true;
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_bool_direct_addr_subscript_invalidates_predicate(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    (&ok)[0] = true;
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_bool_direct_addr_deref_invalidates_predicate(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    *(&ok) = true;
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_bool_ref_from_subscript_invalidates_predicate(std::optional<int> opt) {
+    bool ok = false;
+    bool* p = &ok;
+    ok = opt.has_value();
+    bool& rb = p[0];
+    rb = true;
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_opt_ptr_subscript_reset_invalidates_escaped() {
+    std::optional<int> opt;
+    std::optional<int>* p = &opt;
+    opt.emplace(1);
+    p[0].reset();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_ptr_subscript_assign_nullopt_invalidates_escaped() {
+    std::optional<int> opt;
+    std::optional<int>* p = &opt;
+    opt.emplace(1);
+    p[0] = std::nullopt;
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_ptr_param_subscript_reset(std::optional<int>* p) {
+    if (*p) {
+        p[0].reset();
+        return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_opt_ptr_param_subscript_assign_nullopt(std::optional<int>* p) {
+    if (p->has_value()) {
+        p[0] = std::nullopt;
+        return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_holder_ptr_subscript_field_reset(OptHolder* hp) {
+    if (hp->opt.has_value()) {
+        hp[0].opt.reset();
+        return *hp->opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_opt_double_ptr_subscript_rebind() {
+    std::optional<int> a = 1;
+    std::optional<int> b;
+    std::optional<int>* p = &a;
+    std::optional<int>** pp = &p;
+    if (*p) {
+        pp[0] = &b;
+        return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_opt_direct_addr_subscript_reset() {
+    std::optional<int> opt = 1;
+    (&opt)[0].reset();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (must NOT warn)
+int good_bool_subscript_unrelated_preserves_unescaped_predicate(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    bool other = false;
+    bool* p = &other;
+    p[0] = true;
+    if (ok) {
+        return *opt;
+    }
+    return 0;
+}
+
+int good_bool_local_array_subscript_preserves_unescaped_predicate(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    bool arr[2] = {};
+    arr[0] = true;
+    if (ok) {
+        return *opt;
+    }
+    return 0;
+}
+
+int good_bool_ptr_subscript_rechecked(std::optional<int> opt) {
+    bool ok = false;
+    bool* p = &ok;
+    ok = opt.has_value();
+    p[0] = true;
+    if (opt.has_value()) {
+        return *opt;
+    }
+    return 0;
+}
+
+int good_opt_ptr_subscript_preserves_unescaped_other() {
+    std::optional<int> other = 5;
+    std::optional<int> opt = 1;
+    std::optional<int>* p = &opt;
+    p[0].reset();
+    return *other;
+}
+
+// ============================================================================
+// 8k. User-defined comparison & observer operator purity
+// ============================================================================
+
+struct FreeCmpMutGlobal {
+    int v = 0;
+};
+
+bool operator==(const FreeCmpMutGlobal&, const FreeCmpMutGlobal&) {
+    g_erased_opt.reset();
+    return true;
+}
+
+struct MemberCmpMutGlobal {
+    int v = 0;
+    bool operator==(const MemberCmpMutGlobal&) const {
+        g_erased_opt.reset();
+        return true;
+    }
+};
+
+struct FreeCmpMutEscaped {
+    std::optional<int>* target;
+};
+
+bool operator<(const FreeCmpMutEscaped& a, const FreeCmpMutEscaped&) {
+    a.target->reset();
+    return false;
+}
+
+struct MemberCmpFlipBool {
+    bool* target;
+    bool operator==(const MemberCmpFlipBool&) const {
+        *target = true;
+        return true;
+    }
+};
+
+struct ConstObsMutGlobal {
+    int x = 0;
+    const int& operator[](int) const {
+        g_erased_opt.reset();
+        return x;
+    }
+    const int& operator*() const {
+        g_erased_opt.reset();
+        return x;
+    }
+    const int* operator->() const {
+        g_erased_opt.reset();
+        return &x;
+    }
+};
+
+struct DefaultOuterBadMember {
+    MemberCmpMutGlobal m;
+    bool operator==(const DefaultOuterBadMember&) const = default;
+};
+
+struct MutableOptCmp {
+    mutable std::optional<int> opt;
+};
+
+bool operator==(const MutableOptCmp& a, const MutableOptCmp&) {
+    a.opt.reset();
+    return true;
+}
+
+struct DefaultPurePoint {
+    int x = 0;
+    std::string s;
+    std::optional<int> o;
+    bool operator==(const DefaultPurePoint&) const = default;
+    auto operator<=>(const DefaultPurePoint&) const = default;
+};
+
+struct DefaultNestedPurePoint {
+    DefaultPurePoint pt;
+    int tag = 0;
+    bool operator==(const DefaultNestedPurePoint&) const = default;
+    auto operator<=>(const DefaultNestedPurePoint&) const = default;
+};
+
+// Positive cases (must warn)
+int bad_free_eq_op_resets_global() {
+    FreeCmpMutGlobal a, b;
+    g_erased_opt.emplace(1);
+    (void)(a == b);
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_member_const_eq_op_resets_global() {
+    MemberCmpMutGlobal a, b;
+    g_erased_opt.emplace(1);
+    (void)(a == b);
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_member_const_ne_rewritten_resets_global() {
+    MemberCmpMutGlobal a, b;
+    g_erased_opt.emplace(1);
+    (void)(a != b);
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_free_lt_op_resets_escaped_opt() {
+    std::optional<int> opt;
+    FreeCmpMutEscaped a{&opt};
+    FreeCmpMutEscaped b{&opt};
+    opt.emplace(1);
+    (void)(a < b);
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_member_const_eq_flips_escaped_bool(std::optional<int> opt) {
+    bool ok = false;
+    bool* bp = &ok;
+    ok = opt.has_value();
+    MemberCmpFlipBool c{bp};
+    (void)(c == c);
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_const_subscript_op_resets_global() {
+    const ConstObsMutGlobal c;
+    g_erased_opt.emplace(1);
+    (void)c[0];
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_const_star_op_resets_global() {
+    const ConstObsMutGlobal c;
+    g_erased_opt.emplace(1);
+    (void)*c;
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_const_arrow_op_resets_global() {
+    const ConstObsMutGlobal c;
+    g_erased_opt.emplace(1);
+    (void)c.operator->();
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_std_optional_of_mutating_eq_resets_global() {
+    std::optional<MemberCmpMutGlobal> a{MemberCmpMutGlobal{}};
+    std::optional<MemberCmpMutGlobal> b{MemberCmpMutGlobal{}};
+    g_erased_opt.emplace(1);
+    (void)(a == b);
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_defaulted_outer_with_mutating_member_eq_resets_global() {
+    DefaultOuterBadMember a, b;
+    g_erased_opt.emplace(1);
+    (void)(a == b);
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_free_eq_resets_mutable_field() {
+    MutableOptCmp a, b;
+    a.opt.emplace(1);
+    (void)(a == b);
+    return *a.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_escaped_holder_user_eq_invalidates_opt() {
+    OptHolder h;
+    std::function<void()> clear = [&h] { h.opt.reset(); };
+    (void)clear;
+    h.opt.emplace(1);
+    OptHolder other;
+    (void)(h == other);
+    return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (must NOT warn)
+int good_defaulted_cmp_preserves_global_and_escaped() {
+    std::optional<int> opt;
+    g_erased_opt_ptr = &opt;
+    opt.emplace(1);
+    g_erased_opt.emplace(2);
+
+    DefaultNestedPurePoint p1{{1, "a", 3}, 4};
+    DefaultNestedPurePoint p2{{1, "b", 3}, 5};
+    (void)(p1 == p2);
+    (void)(p1 != p2);
+    (void)(p1 < p2);
+    (void)(p1 <=> p2);
+    return *opt + *g_erased_opt;
+}
+
+int good_std_comparisons_and_observers_preserve_global_and_escaped(std::optional<int> cond_opt) {
+    std::optional<int> opt;
+    g_erased_opt_ptr = &opt;
+    opt.emplace(1);
+    g_erased_opt.emplace(2);
+    bool ok = false;
+    g_erased_bool_ptr = &ok;
+    ok = cond_opt.has_value();
+
+    const std::string s1 = "abc";
+    const std::string s2 = "def";
+    const std::string_view sv1 = s1;
+    const std::string_view sv2 = s2;
+    const std::optional<int> o1 = 1;
+    const std::optional<int> o2 = 2;
+    const std::optional<MemberCmpMutGlobal> om;
+    const std::expected<int, int> e1 = 1;
+    const std::expected<int, int> e2 = 2;
+    const std::vector<int> v1 = {1, 2};
+    const std::vector<int> v2 = {1, 3};
+    const std::array<int, 2> a1 = {1, 2};
+    const std::array<int, 2> a2 = {1, 3};
+    const std::pair<int, std::string> pr1{1, "a"};
+    const std::pair<int, std::string> pr2{2, "b"};
+    const std::tuple<int, int> tp1{1, 2};
+    const std::tuple<int, int> tp2{1, 3};
+    const std::unique_ptr<int> u1;
+    const std::unique_ptr<int> u2;
+    const std::shared_ptr<int> sp1;
+    const std::shared_ptr<int> sp2;
+
+    (void)(s1 == s2);
+    (void)(s1 != "xyz");
+    (void)(s1 < s2);
+    (void)s1[0];
+    (void)(sv1 == sv2);
+    (void)(sv1 < sv2);
+    (void)sv1[0];
+    (void)(o1 == o2);
+    (void)(o1 != o2);
+    (void)(o1 < o2);
+    (void)(om == std::nullopt);
+    (void)(e1 == e2);
+    (void)(e1 != e2);
+    (void)(v1 == v2);
+    (void)(v1 < v2);
+    (void)v1[0];
+    (void)(v1.cbegin() == v1.cend());
+    (void)(v1.cbegin() != v1.cend());
+    if (v1.cbegin() != v1.cend()) {
+        (void)*v1.cbegin();
+    }
+    (void)(a1 == a2);
+    (void)a1[0];
+    (void)(pr1 == pr2);
+    (void)(pr1 < pr2);
+    (void)(tp1 == tp2);
+    (void)(u1 == u2);
+    (void)(u1 == nullptr);
+    (void)(sp1 == sp2);
+    (void)(sp1 == nullptr);
+
+    if (ok) {
+        return *opt + *g_erased_opt + *cond_opt;
+    }
+    return *opt + *g_erased_opt;
+}
+
+int good_user_const_cmp_preserves_unescaped_local_holder() {
+    OptHolder h;
+    OptHolder other;
+    h.opt.emplace(1);
+    const OptHolder& ch = h;
+    ConstHolderViewPtr vp{&h};
+    if (h.opt && h == other) {
+        (void)ch[0];
+        (void)(*vp == other);
+        (void)vp->opt.has_value();
+        return *h.opt;
+    }
+    return 0;
+}
+
+int good_user_free_cmp_preserves_unescaped_local() {
+    FreeCmpMutGlobal a, b;
+    std::optional<int> local = 7;
+    (void)(a == b);
+    return *local;
+}
+
+// ============================================================================
+// 8l. Static-local invalidation across recursive / opaque calls
+// ============================================================================
+
+struct SideEffectDtorForStatic {
+    ~SideEffectDtorForStatic() { noop_free_fn(); }
+};
+
+// Positive cases (must warn)
+int bad_static_local_opt_recursive_call(bool clear) {
+    static std::optional<int> cache;
+    if (clear) {
+        cache.reset();
+        return 0;
+    }
+    cache.emplace(1);
+    bad_static_local_opt_recursive_call(true);
+    return *cache;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_static_local_opt_opaque_call() {
+    static std::optional<int> cache;
+    cache.emplace(1);
+    noop_free_fn();
+    return *cache;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_static_local_holder_field_recursive_call(bool clear) {
+    static OptHolder cache;
+    if (clear) {
+        cache.opt.reset();
+        return 0;
+    }
+    cache.opt.emplace(1);
+    bad_static_local_holder_field_recursive_call(true);
+    return *cache.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_static_local_opt_cached_local_bool(bool clear) {
+    static std::optional<int> cache;
+    if (clear) {
+        cache.reset();
+        return 0;
+    }
+    bool ok = cache.has_value();
+    bad_static_local_opt_cached_local_bool(true);
+    if (ok) {
+        return *cache;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_static_local_bool_cached_predicate(bool flip, std::optional<int> opt) {
+    static bool ok = false;
+    if (flip) {
+        ok = true;
+        return 0;
+    }
+    ok = opt.has_value();
+    bad_static_local_bool_cached_predicate(true, opt);
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_static_local_opt_side_effect_ctor() {
+    static std::optional<int> cache;
+    cache.emplace(1);
+    ResetGlobalCtor r;
+    (void)r;
+    return *cache;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_static_local_opt_side_effect_dtor() {
+    static std::optional<int> cache;
+    cache.emplace(1);
+    {
+        SideEffectDtorForStatic g;
+        (void)g;
+    }
+    return *cache;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_thread_local_opt_recursive_call(bool clear) {
+    thread_local std::optional<int> tl_cache;
+    if (clear) {
+        tl_cache.reset();
+        return 0;
+    }
+    tl_cache.emplace(1);
+    bad_thread_local_opt_recursive_call(true);
+    return *tl_cache;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (must NOT warn)
+int good_static_local_opt_straight_line_emplace() {
+    static std::optional<int> cache;
+    cache.emplace(1);
+    return *cache;
+}
+
+int good_static_local_opt_checked() {
+    static std::optional<int> cache;
+    if (cache.has_value()) {
+        return *cache;
+    }
+    return 0;
+}
+
+int good_static_local_opt_rechecked_after_recursion(bool clear) {
+    static std::optional<int> cache;
+    if (clear) {
+        cache.reset();
+        return 0;
+    }
+    cache.emplace(1);
+    good_static_local_opt_rechecked_after_recursion(true);
+    if (cache.has_value()) {
+        return *cache;
+    }
+    return 0;
+}
+
+int good_static_local_opt_preserved_across_pure_std_ops() {
+    static std::optional<int> cache;
+    cache.emplace(1);
+    const std::string s = "ok";
+    (void)s.size();
+    (void)(s == "ok");
+    return *cache;
 }
 
 // ============================================================================

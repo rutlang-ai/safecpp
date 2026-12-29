@@ -7511,6 +7511,53 @@ struct DefaultRefAggregate {
     DefaultRefUnion u{.a = 1};
     const int& r = u.a;
 };
+struct DefaultSiblingCopy {
+    DefaultRefUnion u{.a = 42};
+    DefaultRefUnion v = u;
+};
+int ok_default_sibling_union_copy() {
+    DefaultSiblingCopy h;
+    return h.v.a;
+}
+constexpr int constexpr_default_sibling_union_copy() {
+    DefaultSiblingCopy h;
+    return h.v.a;
+}
+static_assert(constexpr_default_sibling_union_copy() == 42);
+int bad_default_sibling_union_copy_inactive_member() {
+    DefaultSiblingCopy h;
+    return h.v.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+struct DefaultSiblingCopyInner {
+    DefaultRefUnion u{.a = 43};
+    DefaultRefUnion v = u;
+};
+struct DefaultSiblingCopyOuter {
+    DefaultSiblingCopyInner inner;
+};
+int ok_nested_default_sibling_union_copy() {
+    DefaultSiblingCopyOuter h;
+    return h.inner.v.a;
+}
+int bad_nested_default_sibling_union_copy_inactive_member() {
+    DefaultSiblingCopyOuter h;
+    return h.inner.v.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+struct DefaultSiblingCopyWrapper {
+    DefaultRefUnion v;
+};
+struct DefaultSiblingCopyWrapped {
+    DefaultRefUnion u{.a = 44};
+    DefaultSiblingCopyWrapper wrapped{u};
+};
+int ok_braced_wrapper_default_sibling_union_copy() {
+    DefaultSiblingCopyWrapped h;
+    return h.wrapped.v.a;
+}
+int bad_braced_wrapper_default_sibling_union_copy_inactive_member() {
+    DefaultSiblingCopyWrapped h;
+    return h.wrapped.v.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
 int ok_default_ref_aggregate_uses_prior_union_state() {
     DefaultRefAggregate h{};
     return h.r;

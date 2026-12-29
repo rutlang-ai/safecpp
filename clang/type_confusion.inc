@@ -1516,11 +1516,15 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                      bool is_assign = false,
                                      bool is_move_op = false,
                                      unsigned depth = 0,
-                                     const FlowState* src_state = nullptr) {
+                                     const FlowState* src_state = nullptr,
+                                     const PathKey* implicit_this_prefix = nullptr) {
         if (!init || depth > 8) return;
         obj_type = obj_type.getCanonicalType().getUnqualifiedType();
         const RecordDecl* rd = obj_type->getAsRecordDecl();
         if (!rd || !rd->isCompleteDefinition()) return;
+
+        PathKey default_init_this_prefix;
+        const PathKey* source_this_prefix = implicit_this_prefix;
 
         // Unwrap ExprWithCleanups / parens / CXXDefaultInitExpr / same-type
         // functional list initialization (e.g. `U u = U{.a = 1};`).
@@ -1531,6 +1535,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 continue;
             }
             if (const auto* die = dyn_cast<CXXDefaultInitExpr>(init)) {
+                // A default member initializer is evaluated relative to the object
+                // containing the member, even when reached through an outer aggregate.
+                default_init_this_prefix = prefix;
+                if (!default_init_this_prefix.fields.empty()) {
+                    default_init_this_prefix.fields.pop_back();
+                }
+                source_this_prefix = &default_init_this_prefix;
                 init = die->getExpr();
                 if (init) init = init->IgnoreParens();
                 continue;
@@ -1564,7 +1575,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     PathKey base_prefix = prefix;
                     base_prefix.fields.push_back(brd->getCanonicalDecl());
                     seed_union_from_init(state, base_prefix, base.getType(), base_init, false,
-                                         false, depth + 1, src_state);
+                                         false, depth + 1, src_state, source_this_prefix);
                 }
             }
             bool any_def_init_escapes = false;
@@ -1592,7 +1603,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 PathKey child = prefix;
                 child.fields.push_back(fd->getCanonicalDecl());
                 seed_union_from_init(state, child, fd->getType(), field_init, false, false,
-                                     depth + 1, src_state);
+                                     depth + 1, src_state, source_this_prefix);
             }
             if (any_def_init_escapes) {
                 if (prefix.root != nullptr) {
@@ -1637,7 +1648,8 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     child.fields.push_back(active->getCanonicalDecl());
                     if (ile->getNumInits() >= 1) {
                         seed_union_from_init(state, child, active->getType(), ile->getInit(0),
-                                             false, false, depth + 1, src_state);
+                                             false, false, depth + 1, src_state,
+                                             source_this_prefix);
                     }
                     return;
                 }
@@ -1681,7 +1693,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     PathKey child = prefix;
                     child.fields.push_back(first);
                     seed_union_from_init(state, child, first->getType(), inits[0], false, false,
-                                         depth + 1, src_state);
+                                         depth + 1, src_state, source_this_prefix);
                 } else {
                     state.set_union(prefix, UnionState::unknown());
                 }
@@ -1796,6 +1808,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     PathKey src_key;
                     if (has_trivial_union_copy_or_move(rd, ce_is_move, is_assign) &&
                         extract_path_key(copy_src, src_key)) {
+                        if (source_this_prefix && src_key.root == nullptr) {
+                            PathKey rebased = *source_this_prefix;
+                            rebased.fields.append(src_key.fields.begin(), src_key.fields.end());
+                            src_key = std::move(rebased);
+                        }
                         copy_union_and_nested(state, prefix, src_key, src_state);
                         return;
                     }
@@ -1889,6 +1906,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         // Copy from another tracked struct.
         PathKey src_key;
         if (extract_path_key(copy_src, src_key)) {
+            if (source_this_prefix && src_key.root == nullptr) {
+                PathKey rebased = *source_this_prefix;
+                rebased.fields.append(src_key.fields.begin(), src_key.fields.end());
+                src_key = std::move(rebased);
+            }
             copy_nested_unions(state, prefix, src_key, rd, is_move, is_assign, 0, src_state);
             return;
         }
@@ -1971,8 +1993,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (const Expr* field_init = df->getInClassInitializer()) {
                     PathKey child = prefix;
                     child.fields.push_back(df->getCanonicalDecl());
+                    PathKey this_prefix = prefix;
                     seed_union_from_init(state, child, df->getType(), field_init, false, false,
-                                         depth + 1);
+                                         depth + 1, nullptr, &this_prefix);
                 }
             } else {
                 state.set_union(prefix, UnionState::uninitialized());
@@ -1999,8 +2022,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             PathKey child = prefix;
             child.fields.push_back(fd->getCanonicalDecl());
             if (const Expr* field_init = fd->getInClassInitializer()) {
+                PathKey this_prefix = prefix;
                 seed_union_from_init(state, child, fd->getType(), field_init, false, false,
-                                     depth + 1);
+                                     depth + 1, nullptr, &this_prefix);
             } else {
                 seed_default_nested_unions(state, child, frd, value_init, depth + 1);
             }

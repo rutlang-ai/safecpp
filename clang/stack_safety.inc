@@ -5759,6 +5759,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return RecursiveASTVisitor<FrameSizeCollector>::TraverseStmt(s);
         }
 
+        bool TraverseConstantExpr(ConstantExpr* expr) {
+            if (!expr || expr->isImmediateInvocation()) return true;
+            return RecursiveASTVisitor<FrameSizeCollector>::TraverseConstantExpr(expr);
+        }
+
         bool TraverseIfStmt(IfStmt* ifs) {
             if (!ifs) return true;
             Stmt* runtime_branch = nullptr;

@@ -113,6 +113,26 @@ consteval int ok_consteval_large_frame(int value) {
     return value <= 0 ? frame[value & 1] : ok_consteval_large_frame(value - 1);
 }
 
+struct ImmediateInvocationLargeArgument {
+    char bytes[32768];
+};
+
+consteval int immediate_invocation_read(const ImmediateInvocationLargeArgument& value) {
+    return value.bytes[0];
+}
+
+constexpr int ordinary_constexpr_read(const ImmediateInvocationLargeArgument& value) {
+    return value.bytes[0];
+}
+
+int ok_immediate_invocation_large_argument() {
+    return immediate_invocation_read(ImmediateInvocationLargeArgument{});
+}
+
+int bad_ordinary_constexpr_large_argument() {
+    return ordinary_constexpr_read(ImmediateInvocationLargeArgument{});  // expected-warning {{temporary object (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+}
+
 constexpr int bad_constexpr_large_runtime_frame(int value) {
     char frame[20000]{};  // expected-warning {{local variable 'frame' (20000 bytes) exceeds stack frame limit (16384 bytes)}}
     return frame[value & 1];

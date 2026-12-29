@@ -1,11 +1,17 @@
 #pragma clang diagnostic ignored "-Wreturn-stack-address"
 #pragma clang diagnostic ignored "-Wdeprecated-this-capture"
+#pragma clang diagnostic ignored "-Wpotentially-evaluated-expression"
 
 #include "safecpp/linear_type.h"
 
 // Minimal self-contained std stubs so this fixture compiles cleanly and fast
 // without depending on libstdc++ internals.
 namespace std {
+
+class type_info {
+public:
+    virtual ~type_info() = default;
+};
 
 using size_t = decltype(sizeof(0));
 
@@ -2460,6 +2466,419 @@ void ok_uam_ptr_unevaluated_sizeof() {
     consume_str_val(std::move(s));
     (void)sizeof(*alias);
     (void)sizeof(alias->size());
+}
+
+// ============================================================================
+// Round-7 regressions:
+//   (1) Exception edges from potentially throwing calls inside `try`
+//   (2) Nested container field storage keys & enclosing-subobject invalidation
+//   (3) Unevaluated vs potentially-evaluated `typeid` and unevaluated contexts
+// ============================================================================
+
+void may_throw();
+void no_throw() noexcept;
+int* make_int_ptr_may_throw();
+void use_type_info(const std::type_info&);
+
+struct NoexceptHelper {
+    void ping() const noexcept {}
+};
+
+// --- (1) Exception edges from potentially throwing calls ---
+
+void bad_eh_move_then_may_throw() {
+    auto p = std::make_unique<int>(1);
+    try {
+        auto q = std::move(p);
+        (void)q;
+        may_throw();
+    } catch (...) {
+        use_int(*p); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_move_then_may_throw_before_reset(int* raw) {
+    auto p = std::make_unique<int>(1);
+    try {
+        auto q = std::move(p);
+        (void)q;
+        may_throw();
+        p.reset(raw);
+    } catch (...) {
+        use_int(*p); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_move_then_throwing_arg_to_reset() {
+    auto p = std::make_unique<int>(1);
+    try {
+        auto q = std::move(p);
+        (void)q;
+        p.reset(make_int_ptr_may_throw());
+    } catch (...) {
+        use_int(*p); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_self_transform_may_throw() {
+    std::string s("hello");
+    try {
+        s = transform_str(std::move(s));
+    } catch (...) {
+        use_cstr(s.c_str()); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_consume_may_throw() {
+    std::string s("hello");
+    try {
+        consume_str_val(std::move(s));
+    } catch (...) {
+        use_cstr(s.c_str()); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_nested_try_may_throw() {
+    auto p = std::make_unique<int>(1);
+    try {
+        try {
+            auto q = std::move(p);
+            (void)q;
+            may_throw();
+        } catch (int) {
+            return;
+        }
+    } catch (...) {
+        use_int(*p); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_eh_iter_invalidation_may_throw(std::vector<int>& v) {
+    auto it = v.begin();
+    try {
+        v.push_back(1);
+        may_throw();
+    } catch (...) {
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+}
+
+void ok_eh_throw_before_move() {
+    auto p = std::make_unique<int>(1);
+    try {
+        may_throw();
+        auto q = std::move(p);
+        (void)q;
+    } catch (...) {
+        use_int(*p);
+    }
+}
+
+void ok_eh_move_restored_before_may_throw(int* raw) {
+    auto p = std::make_unique<int>(1);
+    try {
+        auto q = std::move(p);
+        (void)q;
+        p.reset(raw);
+        may_throw();
+    } catch (...) {
+        use_int(*p);
+    }
+}
+
+void ok_eh_move_noexcept_calls_before_reset(int* raw) {
+    auto p = std::make_unique<int>(1);
+    NoexceptHelper h;
+    try {
+        auto q = std::move(p);
+        (void)q;
+        no_throw();
+        h.ping();
+        p.reset(raw);
+        may_throw();
+    } catch (...) {
+        use_int(*p);
+    }
+}
+
+void ok_eh_only_noexcept_calls_in_try() {
+    auto p = std::make_unique<int>(1);
+    NoexceptHelper h;
+    try {
+        auto q = std::move(p);
+        (void)q;
+        no_throw();
+        h.ping();
+    } catch (...) {
+        use_int(*p);
+    }
+}
+
+void ok_eh_move_caught_then_reset(int* raw) {
+    auto p = std::make_unique<int>(1);
+    try {
+        auto q = std::move(p);
+        (void)q;
+        may_throw();
+    } catch (...) {
+        p.reset(raw);
+        use_int(*p);
+    }
+}
+
+void ok_eh_iter_throw_before_noexcept_swap(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    try {
+        may_throw();
+        a.swap(b);
+    } catch (...) {
+        use_int(*it);
+    }
+}
+
+// --- (2) Nested container field storage keys ---
+
+struct NestedLeaf {
+    std::vector<int> items;
+    std::vector<int> other_items;
+    std::string name;
+};
+
+struct NestedMiddle {
+    NestedLeaf inner;
+    NestedLeaf other_inner;
+};
+
+struct NestedRoot {
+    NestedMiddle mid;
+
+    int bad_this_nested_clear() {
+        auto it = this->mid.inner.items.begin();
+        mid.inner.items.clear();
+        return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    int bad_this_nested_assign_enclosing(const NestedLeaf& other) {
+        auto it = mid.inner.items.begin();
+        this->mid.inner = other;
+        return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    int bad_this_assign_whole_object(const NestedRoot& other) {
+        auto it = mid.inner.items.begin();
+        *this = other;
+        return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    int ok_this_nested_sibling_clear() {
+        auto it = mid.inner.items.begin();
+        mid.inner.other_items.clear();
+        mid.other_inner.items.clear();
+        return *it;
+    }
+};
+
+struct [[clang::annotate("safecpp.allow_view_field")]] NestedPtrHolder {
+    NestedLeaf* leaf_ptr;
+};
+
+int bad_nested_two_level_clear(NestedMiddle& obj) {
+    auto it = obj.inner.items.begin();
+    obj.inner.items.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_three_level_push_back(NestedRoot& a) {
+    auto it = a.mid.inner.items.begin();
+    a.mid.inner.items.push_back(1);
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_ptr_param_clear(NestedMiddle* p) {
+    auto it = p->inner.items.begin();
+    p->inner.items.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_ptr_alias_clear(NestedMiddle& obj) {
+    auto* p = &obj;
+    auto it = p->inner.items.begin();
+    obj.inner.items.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_subobject_ptr_clear(NestedMiddle& obj) {
+    auto* ip = &obj.inner;
+    auto it = ip->items.begin();
+    obj.inner.items.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_subobject_ref_clear(NestedMiddle& obj) {
+    auto& ir = obj.inner;
+    auto it = ir.items.begin();
+    obj.inner.items.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_enclosing_field_assign(NestedMiddle& obj, const NestedLeaf& other) {
+    auto it = obj.inner.items.begin();
+    obj.inner = other;
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_enclosing_root_assign(NestedRoot& a, const NestedRoot& other) {
+    auto it = a.mid.inner.items.begin();
+    a = other;
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_enclosing_move(NestedMiddle& obj) {
+    auto it = obj.inner.items.begin();
+    auto moved = std::move(obj.inner);
+    (void)moved;
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_enclosing_swap(NestedMiddle& a, NestedMiddle& b) {
+    auto it = a.inner.items.begin();
+    std::swap(a.inner, b.inner);
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_nested_string_view_append(NestedMiddle& obj) {
+    std::string_view sv = obj.inner.name;
+    obj.inner.name.append("tail");
+    use_sv(sv); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_ptr_field_clear(NestedPtrHolder& h) {
+    auto it = h.leaf_ptr->items.begin();
+    h.leaf_ptr->items.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_ptr_field_deref_assign(NestedPtrHolder& h, const NestedLeaf& other) {
+    auto it = h.leaf_ptr->items.begin();
+    *h.leaf_ptr = other;
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_nested_sibling_field_clear(NestedMiddle& obj) {
+    auto it = obj.inner.items.begin();
+    obj.inner.other_items.clear();
+    return *it;
+}
+
+int ok_nested_sibling_enclosing_assign(NestedMiddle& obj, const NestedLeaf& other) {
+    auto it = obj.inner.items.begin();
+    obj.other_inner = other;
+    obj.other_inner.items.clear();
+    return *it;
+}
+
+int ok_nested_different_root(NestedRoot& a, NestedRoot& b) {
+    auto it = a.mid.inner.items.begin();
+    b.mid.inner.items.clear();
+    b = a;
+    return *it;
+}
+
+int ok_nested_rebind_after_enclosing_assign(NestedMiddle& obj, const NestedLeaf& other) {
+    auto it = obj.inner.items.begin();
+    obj.inner = other;
+    it = obj.inner.items.begin();
+    return *it;
+}
+
+int ok_nested_ptr_field_outer_assign_does_not_clear_pointee(NestedPtrHolder& h,
+                                                            const NestedPtrHolder& other) {
+    auto it = h.leaf_ptr->items.begin();
+    h = other;
+    return *it;
+}
+
+// --- (3) Unevaluated vs potentially-evaluated typeid and unevaluated contexts ---
+
+struct PolyBase {
+    int id = 0;
+    PolyBase() = default;
+    PolyBase(const PolyBase&) = default;
+    PolyBase(PolyBase&& o) noexcept : id(o.id) { o.id = 0; }
+    PolyBase& operator=(const PolyBase&) = default;
+    PolyBase& operator=(PolyBase&& o) noexcept {
+        id = o.id;
+        o.id = 0;
+        return *this;
+    }
+    virtual ~PolyBase() = default;
+};
+
+void ok_unevaluated_typeid_nonpoly_unique_ptr() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::move(p);
+    (void)q;
+    use_type_info(typeid(p));
+    use_type_info(typeid(*p));
+}
+
+void ok_unevaluated_typeid_poly_unique_ptr_itself() {
+    auto p = std::make_unique<PolyBase>();
+    auto q = std::move(p);
+    (void)q;
+    // `p` has non-polymorphic type `unique_ptr<PolyBase>`, so `typeid(p)` is unevaluated.
+    use_type_info(typeid(p));
+    use_type_info(typeid(decltype(*p)));
+}
+
+void ok_unevaluated_typeid_invalidated_nonpoly_iter(std::vector<int>& v) {
+    auto it = v.begin();
+    v.clear();
+    use_type_info(typeid(it));
+    use_type_info(typeid(*it));
+}
+
+void ok_unevaluated_noexcept_decltype_sizeof_alignof_requires() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::move(p);
+    (void)q;
+    std::string s("hello");
+    consume_str_val(std::move(s));
+
+    (void)noexcept(*p);
+    (void)noexcept(s.size());
+    (void)sizeof(p);
+    (void)sizeof(*p);
+    (void)alignof(decltype(p));
+    using SType = decltype(s);
+    decltype(s.size()) n = 0;
+    SType fresh("world");
+    use_int(static_cast<int>(n + fresh.size()));
+    (void)requires {
+        *p;
+        s.size();
+    };
+}
+
+void bad_evaluated_typeid_poly_unique_ptr_deref() {
+    auto p = std::make_unique<PolyBase>();
+    auto q = std::move(p);
+    (void)q;
+    // `*p` is a polymorphic glvalue, so `typeid(*p)` IS evaluated at runtime.
+    use_type_info(typeid(*p)); // expected-warning {{use of object after std::move}}
+}
+
+void bad_evaluated_typeid_poly_local_var() {
+    PolyBase b;
+    PolyBase b2(std::move(b));
+    (void)b2;
+    use_type_info(typeid(b)); // expected-warning {{use of object after std::move}}
+}
+
+void bad_evaluated_typeid_invalidated_poly_iter(std::vector<PolyBase>& v) {
+    auto it = v.begin();
+    v.clear();
+    use_type_info(typeid(*it)); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
 }
 
 }  // namespace lifetime_ext_tests

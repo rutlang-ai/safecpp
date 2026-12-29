@@ -21,6 +21,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -59,41 +60,45 @@ inline bool is_moved_state(MoveState s) {
     return s == MoveState::Moved || s == MoveState::MaybeMoved;
 }
 
-// Identifies a container storage location:
-//   - Plain variable: {canonical ValueDecl*, nullptr}
-//   - `this->field`:  {nullptr, canonical FieldDecl*}
-//   - `obj.field`:    {canonical ValueDecl*, canonical FieldDecl*}
+// Identifies a container storage location as a base (variable or implicit `this`)
+// plus a chain of nested member fields:
+//   - Plain variable `v`:     {canonical ValueDecl*, {}}
+//   - Implicit `*this`:       {nullptr, {}}
+//   - `this->inner.items`:    {nullptr, {inner, items}}
+//   - `obj.inner.items`:      {canonical ValueDecl*, {inner, items}}
+constexpr size_t kMaxContainerFieldDepth = 16;
+
 struct ContainerKey {
     const ValueDecl* base = nullptr;
-    const FieldDecl* field = nullptr;
+    llvm::SmallVector<const FieldDecl*, 4> fields;
+
+    bool is_plain_var() const { return base != nullptr && fields.empty(); }
+
+    // True iff `this` refers to the same storage location as `other`, or to an
+    // enclosing value subobject of `other` (not crossing a pointer/reference field).
+    bool is_prefix_of(const ContainerKey& other) const {
+        if (base != other.base) return false;
+        if (fields.size() > other.fields.size()) return false;
+        for (size_t i = 0; i < fields.size(); ++i) {
+            if (fields[i] != other.fields[i]) return false;
+        }
+        for (size_t i = fields.size(); i < other.fields.size(); ++i) {
+            const QualType fty = other.fields[i]->getType();
+            if (fty->isPointerType() || fty->isReferenceType()) return false;
+        }
+        return true;
+    }
 
     bool operator==(const ContainerKey& o) const {
-        return base == o.base && field == o.field;
+        return base == o.base && fields == o.fields;
     }
     bool operator!=(const ContainerKey& o) const { return !(*this == o); }
+    bool operator<(const ContainerKey& o) const {
+        if (base != o.base) return base < o.base;
+        return std::lexicographical_compare(fields.begin(), fields.end(), o.fields.begin(),
+                                            o.fields.end());
+    }
 };
-
-}  // namespace
-
-namespace llvm {
-template <>
-struct DenseMapInfo<ContainerKey> {
-    static inline ContainerKey getEmptyKey() {
-        return ContainerKey{reinterpret_cast<const clang::ValueDecl*>(~uintptr_t{0}), nullptr};
-    }
-    static inline ContainerKey getTombstoneKey() {
-        return ContainerKey{reinterpret_cast<const clang::ValueDecl*>(~uintptr_t{1}), nullptr};
-    }
-    static unsigned getHashValue(const ContainerKey& k) {
-        uintptr_t h = reinterpret_cast<uintptr_t>(k.base);
-        h = (h * 1315423911u) ^ reinterpret_cast<uintptr_t>(k.field);
-        return static_cast<unsigned>(h ^ (h >> 32));
-    }
-    static bool isEqual(const ContainerKey& a, const ContainerKey& b) { return a == b; }
-};
-}  // namespace llvm
-
-namespace {
 
 const ValueDecl* canonical_value_decl(const ValueDecl* d) {
     if (!d) return nullptr;
@@ -405,6 +410,58 @@ const Expr* strip_place_casts(const Expr* e) {
     return e;
 }
 
+bool is_nothrow_call_expr(const CallExpr* call) {
+    if (!call) return false;
+    if (const FunctionDecl* callee = call->getDirectCallee()) {
+        const unsigned bid = callee->getBuiltinID();
+        if (bid == Builtin::BI__builtin_trap || bid == Builtin::BI__builtin_unreachable) {
+            return true;
+        }
+        if (const auto* fpt = callee->getType()->getAs<FunctionProtoType>()) {
+            return fpt->isNothrow();
+        }
+        return false;
+    }
+    if (const Expr* ce = call->getCallee()) {
+        QualType qt = ce->getType();
+        if (const auto* pt = qt->getAs<PointerType>()) qt = pt->getPointeeType();
+        if (const auto* fpt = qt->getAs<FunctionProtoType>()) {
+            return fpt->isNothrow();
+        }
+        if (const auto* bo = dyn_cast_or_null<BinaryOperator>(strip_transparent(ce))) {
+            if (bo->getOpcode() == BO_PtrMemD || bo->getOpcode() == BO_PtrMemI) {
+                if (const auto* mpt = bo->getRHS()->getType()->getAs<MemberPointerType>()) {
+                    if (const auto* fpt = mpt->getPointeeType()->getAs<FunctionProtoType>()) {
+                        return fpt->isNothrow();
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// Clang's CFGBuilder checks isNothrow() via CallExpr::getCallee()->getType(), which is
+// BoundMember for CXXMemberCallExpr and therefore adds an EH edge even for `noexcept`
+// member calls. Filter those spurious EH edges into try-dispatch blocks.
+bool is_spurious_nothrow_eh_edge(const CFGBlock* b, const CFGBlock* s) {
+    if (!b || !s) return false;
+    if (!isa_and_nonnull<CXXTryStmt>(s->getTerminatorStmt())) return false;
+    if (isa_and_nonnull<CXXTryStmt>(b->getTerminatorStmt())) return false;
+    const Stmt* last_stmt = nullptr;
+    for (auto it = b->rbegin(), end = b->rend(); it != end; ++it) {
+        if (const auto cfg_stmt = it->getAs<CFGStmt>()) {
+            last_stmt = cfg_stmt->getStmt();
+            break;
+        }
+    }
+    if (!last_stmt) return false;
+    const auto* expr = dyn_cast<Expr>(last_stmt);
+    if (!expr) return false;
+    const auto* call = dyn_cast_or_null<CallExpr>(strip_transparent(expr));
+    return call && is_nothrow_call_expr(call);
+}
+
 using ContainerKeyList = llvm::SmallVector<ContainerKey, 2>;
 
 inline bool add_unique_container_key(ContainerKeyList& out, const ContainerKey& ck) {
@@ -431,9 +488,9 @@ struct AliasInfo {
         return add_unique_container_key(origins, ck);
     }
 
-    bool depends_on(const ContainerKey& ck) const {
+    bool depends_on(const ContainerKey& mutated) const {
         for (const ContainerKey& existing : origins) {
-            if (existing == ck) return true;
+            if (mutated.is_prefix_of(existing)) return true;
         }
         return false;
     }
@@ -590,8 +647,8 @@ struct CfgState {
     }
 };
 
-// Collect statements inside unevaluated operands (sizeof, alignof, noexcept, requires)
-// so we never warn on uses inside unevaluated contexts.
+// Collect statements inside unevaluated operands (sizeof, alignof, noexcept, requires,
+// and non-potentially-evaluated typeid) so we never warn on uses inside unevaluated contexts.
 class UnevaluatedStmtCollector : public RecursiveASTVisitor<UnevaluatedStmtCollector> {
     llvm::DenseSet<const Stmt*>& out;
     bool in_unevaluated = false;
@@ -611,6 +668,14 @@ public:
             const bool ok = RecursiveASTVisitor::TraverseStmt(s);
             in_unevaluated = false;
             return ok;
+        }
+        if (const auto* te = dyn_cast<CXXTypeidExpr>(s)) {
+            if (!te->isPotentiallyEvaluated()) {
+                in_unevaluated = true;
+                const bool ok = RecursiveASTVisitor::TraverseStmt(s);
+                in_unevaluated = false;
+                return ok;
+            }
         }
         return RecursiveASTVisitor::TraverseStmt(s);
     }
@@ -776,6 +841,11 @@ private:
             return;
         }
 
+        if (isa<CXXThisExpr>(e)) {
+            add_unique_container_key(out, ContainerKey{nullptr, {}});
+            return;
+        }
+
         if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
             const ValueDecl* vd = canonical_value_decl(dre->getDecl());
             if (!vd) return;
@@ -793,7 +863,7 @@ private:
                 }
                 return;
             }
-            add_unique_container_key(out, ContainerKey{vd, nullptr});
+            add_unique_container_key(out, ContainerKey{vd, {}});
             return;
         }
 
@@ -803,16 +873,13 @@ private:
             fd = canonical_field_decl(fd);
             const Expr* base = strip_place_casts(me->getBase());
             if (!base) return;
-            if (isa<CXXThisExpr>(base)) {
-                add_unique_container_key(out, ContainerKey{nullptr, fd});
-                return;
-            }
             ContainerKeyList base_keys;
             extract_container_keys(base, st, base_keys);
-            for (const ContainerKey& base_ck : base_keys) {
-                if (base_ck.base && !base_ck.field) {
-                    add_unique_container_key(out, ContainerKey{base_ck.base, fd});
-                }
+            for (ContainerKey base_ck : base_keys) {
+                if (base_ck.fields.size() >= kMaxContainerFieldDepth) continue;
+                if (llvm::is_contained(base_ck.fields, fd)) continue;
+                base_ck.fields.push_back(fd);
+                add_unique_container_key(out, base_ck);
             }
             return;
         }
@@ -931,6 +998,11 @@ private:
             return;
         }
 
+        if (isa<CXXThisExpr>(e)) {
+            add_unique_container_key(out.keys, ContainerKey{nullptr, {}});
+            return;
+        }
+
         if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
             const ValueDecl* vd = canonical_value_decl(dre->getDecl());
             if (!vd) {
@@ -948,7 +1020,7 @@ private:
                     const QualType pointee = pt->getPointeeType().getCanonicalType();
                     if (pointee->isRecordType() && !is_non_owning_view_type(pointee) &&
                         !is_iterator_like_type(pointee)) {
-                        add_unique_container_key(out.keys, ContainerKey{vd, nullptr});
+                        add_unique_container_key(out.keys, ContainerKey{vd, {}});
                         return;
                     }
                 }
@@ -1319,7 +1391,7 @@ private:
         TrackedKeySet ptr_info;
         extract_container_ptr_keys(ptr_expr, st, ptr_info);
         for (const ContainerKey& ck : ptr_info.keys) {
-            if (ck.base && !ck.field) {
+            if (ck.is_plain_var()) {
                 if (const auto* target = dyn_cast<VarDecl>(ck.base)) {
                     if (is_trackable_movable_var(target)) {
                         add_unique_var(res.vars, canonical_var_decl(target));
@@ -1353,7 +1425,7 @@ private:
                     const auto rit = st.container_refs.find(cvd);
                     if (rit != st.container_refs.end() && !rit->second.keys.empty()) {
                         for (const ContainerKey& ck : rit->second.keys) {
-                            if (ck.base && !ck.field) {
+                            if (ck.is_plain_var()) {
                                 if (const auto* target = dyn_cast<VarDecl>(ck.base)) {
                                     if (is_trackable_movable_var(target)) {
                                         add_unique_var(res.vars, canonical_var_decl(target));
@@ -1582,7 +1654,7 @@ private:
             const auto rit = st.container_refs.find(cvd);
             if (rit != st.container_refs.end()) {
                 for (const ContainerKey& ck : rit->second.keys) {
-                    if (ck.base && !ck.field && is_moved_state(st.lookup_move(ck.base))) {
+                    if (ck.is_plain_var() && is_moved_state(st.lookup_move(ck.base))) {
                         moved = true;
                         break;
                     }
@@ -1800,8 +1872,13 @@ private:
             consume_moved_expr(rhs, st);
         }
 
-        // Check (b): container operator= invalidates aliases of LHS container(s).
-        if (assign_md) {
+        // Check (b): container or enclosing-struct operator= invalidates aliases of LHS container(s).
+        const QualType lhs_ty =
+            lhs ? lhs->getType().getNonReferenceType().getCanonicalType() : QualType();
+        const bool lhs_is_record_obj =
+            !lhs_ty.isNull() && lhs_ty->isRecordType() && !is_non_owning_view_type(lhs_ty) &&
+            !is_iterator_like_type(lhs_ty);
+        if (assign_md || lhs_is_record_obj) {
             ContainerKeyList lhs_cks;
             extract_container_keys(lhs, st, lhs_cks);
             st.invalidate_containers(lhs_cks);
@@ -2351,12 +2428,21 @@ private:
         }
 
         llvm::DenseSet<const Stmt*> unevaluated_stmts;
-        UnevaluatedStmtCollector(unevaluated_stmts).TraverseStmt(cfg_body);
+        UnevaluatedStmtCollector uneval_collector(unevaluated_stmts);
+        if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
+            for (const CXXCtorInitializer* init : ctor->inits()) {
+                if (init && init->getInit()) {
+                    uneval_collector.TraverseStmt(init->getInit());
+                }
+            }
+        }
+        uneval_collector.TraverseStmt(cfg_body);
 
         CFG::BuildOptions opts;
         opts.AddImplicitDtors = false;
         opts.AddTemporaryDtors = false;
         opts.AddInitializers = true;
+        opts.AddEHEdges = true;
         const std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, cfg_body, &context, opts);
         if (!cfg) return;
 
@@ -2372,7 +2458,7 @@ private:
             const CFGBlock* b = stack.pop_back_val();
             for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
                 const CFGBlock* s = succ.getReachableBlock();
-                if (s && !reachable.test(s->getBlockID())) {
+                if (s && !is_spurious_nothrow_eh_edge(b, s) && !reachable.test(s->getBlockID())) {
                     reachable.set(s->getBlockID());
                     stack.push_back(s);
                 }
@@ -2409,7 +2495,7 @@ private:
                 if (pointee->isRecordType() && !is_non_owning_view_type(pointee) &&
                     !is_iterator_like_type(pointee)) {
                     add_unique_container_key(in_states[entry_bid].ptr_aliases[cparam].keys,
-                                             ContainerKey{cparam, nullptr});
+                                             ContainerKey{cparam, {}});
                 }
             }
         }
@@ -2434,12 +2520,12 @@ private:
             cur.terminated = false;
             cur.threw = false;
             process_block_elements(b, cur, false, fn, cfg_stmts, unevaluated_stmts);
-            if (cur.terminated) continue;
 
             for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
                 const CFGBlock* s = succ.getReachableBlock();
                 if (!s || !reachable.test(s->getBlockID())) continue;
-                if (cur.threw) {
+                if (!cur.threw && is_spurious_nothrow_eh_edge(b, s)) continue;
+                if (cur.threw || cur.terminated) {
                     if (s == &cfg->getExit()) continue;
                     const bool is_exception_target =
                         isa_and_nonnull<CXXTryStmt>(s->getTerminatorStmt()) ||

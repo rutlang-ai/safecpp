@@ -1305,6 +1305,29 @@ int bad_implicit_copy_nested_union_uninit() {
     return b.u.a;  // expected-warning {{[type] read from uninitialized union member 'a'}}
 }
 
+struct NestedCopyCisA {
+    int x;
+};
+struct NestedCopyCisB {
+    int x;
+};
+union NestedCopyCisUnion {
+    NestedCopyCisA a;
+    NestedCopyCisB b;
+    NestedCopyCisUnion() : a{1} {}
+    NestedCopyCisUnion(const NestedCopyCisUnion&) {}
+    NestedCopyCisUnion(NestedCopyCisUnion&) {}
+};
+struct NestedCopyCisHolder {
+    NestedCopyCisUnion u;
+};
+
+int bad_implicit_copy_nested_nontrivial_union_uninit() {
+    NestedCopyCisHolder src;
+    NestedCopyCisHolder dst = src;
+    return dst.u.a.x;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
 // Codex P2 regression 10: user-provided operator= must not propagate source union facts
 struct UserAssignOuter {
     RawPair u;

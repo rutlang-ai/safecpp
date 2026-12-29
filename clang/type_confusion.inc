@@ -2269,6 +2269,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         if (rd->isUnion()) {
             if (has_trivial_union_copy_or_move(rd, is_move, is_assign)) {
                 copy_union_and_nested(state, dst_prefix, src_prefix, src_state);
+            } else if (!is_assign) {
+                reset_strict_nested_unions(state, dst_prefix,
+                                           UnionState::possibly_uninitialized());
+                state.set_union(dst_prefix, UnionState::possibly_uninitialized());
             } else {
                 reset_strict_nested_unions(state, dst_prefix, UnionState::unknown());
                 state.set_union(dst_prefix, UnionState::unknown());
@@ -2277,7 +2281,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
         }
         if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
             if (has_user_provided_copy_or_move(cxx, is_move, is_assign)) {
-                set_nested_unions_unknown(state, dst_prefix, rd, depth);
+                if (is_assign) {
+                    set_nested_unions_unknown(state, dst_prefix, rd, depth);
+                } else {
+                    set_nested_unions_unknown(state, dst_prefix, rd, depth,
+                                              UnionState::possibly_uninitialized());
+                }
                 return;
             }
             for (const CXXBaseSpecifier& base : cxx->bases()) {

@@ -283,6 +283,13 @@ struct basic_string_view {
 template <typename T>
 void swap(T&, T&) noexcept {}
 
+template <typename T, typename U = T>
+T exchange(T& obj, U&& new_value) {
+    T old = static_cast<T&&>(obj);
+    obj = static_cast<U&&>(new_value);
+    return old;
+}
+
 template <typename F, typename... Args>
 void invoke(F&&, Args&&...) {}
 
@@ -4106,6 +4113,326 @@ void test_r11_owning_containers_bad() {
 
     std::tuple<decltype(stack_lam)> lam_tup{};
     std::thread([t = std::move(lam_tup)] { (void)t; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+// ===========================================================================
+// Round 12: Explicit reference params to pointers/handles & pointer provenance
+// ===========================================================================
+
+SAFECPP_SPAWN_THREAD void r12_spawn_ptr_ref(int*& p);
+SAFECPP_SPAWN_THREAD void r12_spawn_cptr_ref(const int*& p);
+SAFECPP_SPAWN_THREAD void r12_spawn_ptr_cref(int* const& p);
+SAFECPP_SPAWN_THREAD void r12_spawn_cptr_cref(const int* const& p);
+SAFECPP_SPAWN_THREAD void r12_spawn_cell_ptr_ref(UnsafeCell*& p);
+SAFECPP_SPAWN_THREAD void r12_spawn_sp_ref(std::shared_ptr<int>& sp);
+SAFECPP_SPAWN_THREAD void r12_spawn_sp_cref(const std::shared_ptr<int>& sp);
+SAFECPP_SPAWN_THREAD void r12_spawn_sp_cell_ref(std::shared_ptr<UnsafeCell>& sp);
+SAFECPP_SPAWN_THREAD void r12_spawn_span_ref(std::span<int>& s);
+SAFECPP_SPAWN_THREAD void r12_spawn_rw_ref(std::reference_wrapper<int>& rw);
+template <typename F>
+SAFECPP_SPAWN_THREAD void r12_spawn_fn_ref(F& fn) {}
+
+void r12_alloc_out(int** out);
+void r12_reset_ref(int*& out);
+void r12_read_const_pp(int* const* pp);
+void r12_store_ptr(int** out, int* src);
+void r12_log_ptr(int* p);
+void r12_touch_rw(std::reference_wrapper<int>& rw);
+void r12_store_rw(std::reference_wrapper<int>& rw, int& target);
+
+void test_r12_ref_param_bad() {
+    static int shared = 0;
+    int local = 0;
+
+    // Local pointer / handle / lambda passed by explicit lvalue reference must
+    // diagnose escaping the local variable itself, even when pointee is heap/static.
+    int* heap_p = new int(1);
+    r12_spawn_ptr_ref(heap_p); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r12_spawn_ptr_cref(heap_p); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r12_spawn_cptr_cref(heap_p); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    const int* static_cp = &shared;
+    r12_spawn_cptr_ref(static_cp); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    std::shared_ptr<int> local_sp(new int(2));
+    r12_spawn_sp_ref(local_sp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r12_spawn_sp_cref(local_sp); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    std::span<int> local_span{};
+    r12_spawn_span_ref(local_span); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    auto local_rw = std::ref(shared);
+    r12_spawn_rw_ref(local_rw); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    auto local_lam = [] {};
+    r12_spawn_fn_ref(local_lam); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Static pointer/handle passed by reference still checks pointee provenance & Sync.
+    static int* static_p = nullptr;
+    static_p = &local;
+    r12_spawn_ptr_ref(static_p); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    static UnsafeCell* static_cell_p = nullptr;
+    r12_spawn_cell_ptr_ref(static_cell_p); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    static std::shared_ptr<UnsafeCell> static_cell_sp{};
+    r12_spawn_sp_cell_ref(static_cell_sp); // expected-warning {{non-Sync type shared across thread boundary}}
+}
+
+void test_r12_ref_param_ok() {
+    static int shared = 0;
+    static int* static_p = new int(1);
+    static const int* static_cp = &shared;
+    static std::shared_ptr<int> static_sp(new int(2));
+    static std::span<int> static_span{};
+    static auto static_rw = std::ref(shared);
+    static auto static_lam = [] {};
+
+    r12_spawn_ptr_ref(static_p);
+    r12_spawn_ptr_cref(static_p);
+    r12_spawn_cptr_ref(static_cp);
+    r12_spawn_sp_ref(static_sp);
+    r12_spawn_sp_cref(static_sp);
+    r12_spawn_span_ref(static_span);
+    r12_spawn_rw_ref(static_rw);
+    r12_spawn_fn_ref(static_lam);
+
+    // Passing a local pointer to heap/static by VALUE remains allowed.
+    int* heap_p = new int(3);
+    custom_spawn_ptr(heap_p);
+}
+
+void test_r12_ptr_reassignment_ok(bool cond) {
+    static int shared = 0;
+    int local = 0;
+
+    // Unconditional overwrite kills local stack provenance.
+    int* p1 = &local;
+    p1 = &shared;
+    custom_spawn_ptr(p1);
+    std::thread([p1] { (void)p1; }).detach();
+
+    // Overwrite on both branches kills local stack provenance.
+    int* p2 = &local;
+    if (cond) {
+        p2 = &shared;
+    } else {
+        p2 = &shared;
+    }
+    custom_spawn_ptr(p2);
+
+    // std::swap transfers provenance accurately.
+    int* sw_a = &local;
+    int* sw_b = &shared;
+    std::swap(sw_a, sw_b);
+    custom_spawn_ptr(sw_a);
+
+    // std::exchange updates target and returns prior provenance.
+    int* ex_a = &local;
+    (void)std::exchange(ex_a, &shared);
+    custom_spawn_ptr(ex_a);
+
+    int* ex_b = &shared;
+    int* ex_old_safe = std::exchange(ex_b, &local);
+    custom_spawn_ptr(ex_old_safe);
+
+    // Opaque may-write calls on already-safe pointers / reference_wrappers stay clean.
+    int* out_p = &shared;
+    r12_alloc_out(&out_p);
+    custom_spawn_ptr(out_p);
+
+    int* ref_p = &shared;
+    r12_reset_ref(ref_p);
+    custom_spawn_ptr(ref_p);
+
+    int* lam_safe_p = &shared;
+    auto lam_read_safe = [&lam_safe_p] { r12_log_ptr(lam_safe_p); };
+    lam_read_safe();
+    custom_spawn_ptr(lam_safe_p);
+
+    auto rw_safe = std::ref(shared);
+    r12_touch_rw(rw_safe);
+    std::thread(take_int_ref, rw_safe).detach();
+
+    // Indirect write through int** or int*& alias updates provenance.
+    int* pp_target = &local;
+    int** pp = &pp_target;
+    *pp = &shared;
+    custom_spawn_ptr(pp_target);
+
+    int* rp_target = &local;
+    int*& rp = rp_target;
+    rp = &shared;
+    custom_spawn_ptr(rp_target);
+
+    // Named lambda captures provenance at closure construction time.
+    int* cap_p = &shared;
+    auto safe_lam = [cap_p] { (void)cap_p; };
+    cap_p = &local;
+    std::thread(safe_lam).detach();
+
+    // Local reference binds target at initialization time.
+    int* ref_src = &shared;
+    int& bound_ref = *ref_src;
+    ref_src = &local;
+    custom_spawn_int_ref(bound_ref);
+
+    // std::reference_wrapper unconditional rebinding kills local stack provenance.
+    auto rw = std::ref(local);
+    rw = std::ref(shared);
+    std::thread(take_int_ref, rw).detach();
+    std::thread([rw] { ++rw.get(); }).detach();
+}
+
+void test_r12_ptr_reassignment_bad(bool cond, int n) {
+    static int shared = 0;
+    int local = 0;
+
+    // Reassigned from static to local.
+    int* p1 = &shared;
+    p1 = &local;
+    custom_spawn_ptr(p1); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([p1] { (void)p1; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Uninitialized pointer later assigned &local.
+    int* p_uninit;
+    p_uninit = &local;
+    custom_spawn_ptr(p_uninit); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Conditional assignment to &local (may reach on true branch).
+    int* p_cond1 = &shared;
+    if (cond) {
+        p_cond1 = &local;
+    }
+    custom_spawn_ptr(p_cond1); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Conditional overwrite to &shared (still reaches on false branch).
+    int* p_cond2 = &local;
+    if (cond) {
+        p_cond2 = &shared;
+    }
+    custom_spawn_ptr(p_cond2); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Opaque may-write calls (&p, int*&, [&p] lambda, rw&) are weak updates:
+    // they MUST preserve existing &local provenance because the callee may not overwrite.
+    int* p_opaque_pp = &local;
+    r12_alloc_out(&p_opaque_pp);
+    custom_spawn_ptr(p_opaque_pp); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    int* p_opaque_ref = &local;
+    r12_reset_ref(p_opaque_ref);
+    custom_spawn_ptr(p_opaque_ref); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    int* p_lam_read = &local;
+    auto lam_read_local = [&p_lam_read] { r12_log_ptr(p_lam_read); };
+    lam_read_local();
+    custom_spawn_ptr(p_lam_read); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    int* p_lam_taint = &shared;
+    auto lam_set_local = [&p_lam_taint, &local] { p_lam_taint = &local; };
+    lam_set_local();
+    custom_spawn_ptr(p_lam_taint); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    auto rw_opaque = std::ref(local);
+    r12_touch_rw(rw_opaque);
+    std::thread(take_int_ref, rw_opaque).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    auto rw_lam_read = std::ref(local);
+    auto lam_read_rw = [&rw_lam_read] { (void)rw_lam_read.get(); };
+    lam_read_rw();
+    std::thread(take_int_ref, rw_lam_read).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    auto rw_store = std::ref(shared);
+    r12_store_rw(rw_store, local);
+    std::thread(take_int_ref, rw_store).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Conditional unknown mutation still leaves &local reaching on false branch.
+    int* p_cond_out = &local;
+    if (cond) {
+        r12_alloc_out(&p_cond_out);
+    }
+    custom_spawn_ptr(p_cond_out); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Passing &p as const pointer-to-pointer cannot mutate p.
+    int* p_const_pp = &local;
+    r12_read_const_pp(&p_const_pp);
+    custom_spawn_ptr(p_const_pp); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Unknown call receiving both &p and &local can store &local into p.
+    int* p_store = &shared;
+    r12_store_ptr(&p_store, &local);
+    custom_spawn_ptr(p_store); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // std::swap moves local provenance into the other variable.
+    int* sw_a = &shared;
+    int* sw_b = &local;
+    std::swap(sw_a, sw_b);
+    custom_spawn_ptr(sw_a); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // std::exchange returns prior local provenance or installs new local provenance.
+    int* ex_a = &local;
+    int* ex_old_bad = std::exchange(ex_a, &shared);
+    custom_spawn_ptr(ex_old_bad); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    int* ex_b = &shared;
+    (void)std::exchange(ex_b, &local);
+    custom_spawn_ptr(ex_b); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    int* ex_c = &local;
+    custom_spawn_ptr(std::exchange(ex_c, &shared)); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Loops: backedge carries &local into next iteration, and 0-trip loop preserves &local.
+    int* loop_p1 = &shared;
+    for (int i = 0; i < n; ++i) {
+        custom_spawn_ptr(loop_p1); // expected-warning {{stack address or local reference passed across thread boundary}}
+        loop_p1 = &local;
+    }
+
+    int* loop_p2 = &local;
+    for (int i = 0; i < n; ++i) {
+        loop_p2 = &shared;
+    }
+    custom_spawn_ptr(loop_p2); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Indirect write through int** or int*& alias installs &local.
+    int* pp_target = &shared;
+    int** pp = &pp_target;
+    *pp = &local;
+    custom_spawn_ptr(pp_target); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    int* rp_target = &shared;
+    int*& rp = rp_target;
+    rp = &local;
+    custom_spawn_ptr(rp_target); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Named lambda captures &local before later reassignment to &shared.
+    int* cap_p = &local;
+    auto bad_lam = [cap_p] { (void)cap_p; };
+    cap_p = &shared;
+    std::thread(bad_lam).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Local reference bound to *p before p is reassigned still refers to local.
+    int* ref_src = &local;
+    int& bound_ref = *ref_src;
+    ref_src = &shared;
+    custom_spawn_int_ref(bound_ref); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // std::reference_wrapper reassignment (unconditional and conditional).
+    auto rw1 = std::ref(shared);
+    rw1 = std::ref(local);
+    std::thread(take_int_ref, rw1).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    auto rw2 = std::ref(shared);
+    if (cond) {
+        rw2 = std::ref(local);
+    }
+    std::thread([rw2] { ++rw2.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    auto rw3 = std::ref(local);
+    if (cond) {
+        rw3 = std::ref(shared);
+    }
+    std::thread([rw3] { ++rw3.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
 }
 
 #pragma clang diagnostic pop

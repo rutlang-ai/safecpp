@@ -828,3 +828,101 @@ void one_past_address_cases(Holder& h, Holder* hp, int* p) {
     (void)tmpl_bad2;
 }
 
+// ============================================================================
+// 11. Generic lambda & template specialization default arguments
+// ============================================================================
+
+struct DefaultArgPtrSource {
+    static int* data;
+};
+
+struct DefaultArgSafeSource {
+    static int data[4];
+    static int val;
+};
+
+consteval int default_arg_consteval_id(int x) { return x; }
+
+template <typename T>
+// expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+int tmpl_default_arg_bad(int x = T::data[0]) {
+    return x;
+}
+
+void generic_lambda_default_arg_cases() {
+    // Dependent default arg instantiated on generic lambda call must be diagnosed
+    // (and deduplicated across multiple calls / safe+unsafe instantiations).
+    // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+    auto get = []<typename T>(int x = T::data[0]) { return x; };
+    int r1 = get.operator()<DefaultArgSafeSource>();
+    int r2 = get.operator()<DefaultArgPtrSource>();
+    int r3 = get.operator()<DefaultArgPtrSource>();
+
+    // Unused dependent default arg (explicit arg supplied, or never called) stays clean.
+    auto get_unused_called = []<typename T>(int x = T::data[0]) { return x; };
+    int r4 = get_unused_called.operator()<DefaultArgPtrSource>(42);
+    auto get_never_called = []<typename T>(int x = T::data[0]) { return x; };
+    (void)get_never_called;
+
+    // Valid non-pointer, in-bounds constant array, and one-past address default args stay clean.
+    auto get_safe_val = []<typename T>(int x = T::val + 1) { return x; };
+    int r5 = get_safe_val.operator()<DefaultArgSafeSource>();
+    auto get_safe_arr = []<typename T>(int x = T::data[3]) { return x; };
+    int r6 = get_safe_arr.operator()<DefaultArgSafeSource>();
+    auto get_safe_end = []<typename T>(int* p = &T::data[4]) { return p; };
+    int* r7 = get_safe_end.operator()<DefaultArgSafeSource>();
+
+    // Out-of-bounds constant array in dependent generic lambda default arg is caught.
+    // expected-warning@+1 {{constant array index out of bounds}}
+    auto get_oob_arr = []<typename T>(int x = T::data[4]) { return x; };
+    int r8 = get_oob_arr.operator()<DefaultArgSafeSource>();
+
+    // Abbreviated generic lambda (`auto` param) with dependent default arg.
+    // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+    auto get_auto = [](auto tag, int x = decltype(tag)::data[0]) { return x; };
+    int r9 = get_auto(DefaultArgPtrSource{});
+
+    // Non-dependent default arg in generic lambda must not be double-reported.
+    // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+    auto get_nondep = []<typename T>(int x = DefaultArgPtrSource::data[0]) { return x; };
+    int r10 = get_nondep.operator()<int>();
+    int r11 = get_nondep.operator()<double>();
+
+    // Generic lambda inside unevaluated decltype with instantiated dependent default arg.
+    // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+    using DeclGenDefault = decltype([]<typename T>(int x = T::data[0]) { return x; });
+    int r12 = DeclGenDefault{}.operator()<DefaultArgPtrSource>();
+
+    // Unevaluated operand inside instantiated dependent default arg stays suppressed.
+    auto get_sizeof = []<typename T>(std::size_t x = sizeof(T::data[0])) { return x; };
+    std::size_t r13 = get_sizeof.operator()<DefaultArgPtrSource>();
+
+    // Rewritten consteval default arg alongside dependent raw pointer default arg.
+    // expected-warning@+1 {{subscripting raw pointer without bounds; use bounded span or range_int}}
+    auto get_consteval = []<typename T>(int a = default_arg_consteval_id(1), int b = T::data[0]) {
+        return a + b;
+    };
+    int r14 = get_consteval.operator()<DefaultArgPtrSource>();
+
+    // Function template with dependent default arg called multiple times (deduplicated).
+    int r15 = tmpl_default_arg_bad<DefaultArgPtrSource>();
+    int r16 = tmpl_default_arg_bad<DefaultArgPtrSource>();
+
+    (void)r1;
+    (void)r2;
+    (void)r3;
+    (void)r4;
+    (void)r5;
+    (void)r6;
+    (void)r7;
+    (void)r8;
+    (void)r9;
+    (void)r10;
+    (void)r11;
+    (void)r12;
+    (void)r13;
+    (void)r14;
+    (void)r15;
+    (void)r16;
+}
+

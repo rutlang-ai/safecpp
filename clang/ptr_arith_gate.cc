@@ -58,6 +58,7 @@ class PtrArithGateVisitor : public RecursiveASTVisitor<PtrArithGateVisitor> {
     ASTContext& context;
     std::string checkout;
     llvm::DenseSet<std::pair<unsigned, unsigned>> reported;
+    llvm::DenseSet<const Expr*> visited_default_args;
     const ArraySubscriptExpr* addr_of_subscript = nullptr;
     unsigned unevaluated_depth = 0;
 
@@ -237,8 +238,8 @@ public:
     }
 
     // Keep lambda captures/init-captures in the enclosing (possibly unevaluated) context,
-    // while resetting unevaluated_depth for the lambda's call operator body (and generic
-    // lambda specializations, which live on the implicit closure class).
+    // while resetting unevaluated_depth for the lambda's call operator body and parameters
+    // (including generic lambda specializations, which live on the implicit closure class).
     bool TraverseLambdaExpr(LambdaExpr* lambda) {
         if (!lambda) return true;
 
@@ -300,10 +301,40 @@ public:
             }
             if (FunctionTemplateDecl* ftd = lambda->getDependentCallOperator()) {
                 for (FunctionDecl* spec : ftd->specializations()) {
-                    if (spec && spec->hasBody()) {
+                    if (!spec) continue;
+                    for (ParmVarDecl* param : spec->parameters()) {
+                        if (!TraverseDecl(param)) return false;
+                    }
+                    if (spec->hasBody()) {
                         if (!TraverseStmt(spec->getBody())) return false;
                     }
                 }
+            }
+        }
+        return true;
+    }
+
+    // Default argument expressions are skipped by RecursiveASTVisitor when
+    // shouldVisitImplicitCode() is false, so traverse evaluated call-site default
+    // arguments (including rewritten or on-demand instantiated template default args)
+    // once per AST node; diagnostics are deduplicated by expansion location.
+    bool TraverseCXXDefaultArgExpr(CXXDefaultArgExpr* expr) {
+        if (!expr) return true;
+        if (!RecursiveASTVisitor<PtrArithGateVisitor>::TraverseCXXDefaultArgExpr(expr)) {
+            return false;
+        }
+        if (unevaluated_depth == 0) {
+            Expr* default_expr = nullptr;
+            if (expr->hasRewrittenInit()) {
+                default_expr = expr->getRewrittenExpr();
+            } else if (const ParmVarDecl* param = expr->getParam();
+                       param && param->hasDefaultArg() &&
+                       !param->hasUnparsedDefaultArg() &&
+                       !param->hasUninstantiatedDefaultArg()) {
+                default_expr = expr->getExpr();
+            }
+            if (default_expr && visited_default_args.insert(default_expr).second) {
+                if (!TraverseStmt(default_expr)) return false;
             }
         }
         return true;

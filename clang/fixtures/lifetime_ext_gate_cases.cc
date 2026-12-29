@@ -33,6 +33,11 @@ constexpr T&& forward(typename remove_reference<T>::type& t) noexcept {
 }
 
 template <typename T>
+constexpr T* addressof(T& arg) noexcept {
+    return __builtin_addressof(arg);
+}
+
+template <typename T>
 void swap(T& a, T& b) noexcept {
     T tmp = std::move(a);
     a = std::move(b);
@@ -678,6 +683,92 @@ void bad_iter_invalidation_throw_caught(std::vector<int>& v) {
     }
 }
 
+int bad_ptr_begin_then_vec_clear(std::vector<int>& v) {
+    auto* p = &v;
+    auto it = p->begin();
+    v.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_vec_begin_then_ptr_clear(std::vector<int>& v) {
+    auto it = v.begin();
+    auto* p = &v;
+    p->clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_deref_ptr_begin_and_clear(std::vector<int>& v) {
+    auto* p = &v;
+    auto it = (*p).begin();
+    v.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_vec_begin_then_deref_ptr_clear(std::vector<int>& v) {
+    auto it = v.begin();
+    auto* p = &v;
+    (*p).clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_addressof_ptr_begin_then_clear(std::vector<int>& v) {
+    auto* p = std::addressof(v);
+    auto it = p->begin();
+    v.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_vec_begin_then_addressof_ptr_clear(std::vector<int>& v) {
+    auto it = v.begin();
+    auto* p = std::addressof(v);
+    p->clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_chained_ptr_alias_invalidation(std::vector<int>& v) {
+    auto* p = &v;
+    auto* q = p;
+    auto it = q->begin();
+    v.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_ptr_deref_span_invalidation(std::vector<int>& v) {
+    auto* p = &v;
+    std::span<int> sp(*p);
+    v.push_back(1);
+    use_int(sp[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_ptr_deref_range_for_invalidation(std::vector<int>& v) {
+    auto* p = &v;
+    for (auto& x : *p) { // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+        v.push_back(x);
+    }
+}
+
+int bad_ptr_cfg_join_same_container(std::vector<int>& v, bool cond) {
+    std::vector<int>* p = nullptr;
+    if (cond) {
+        p = &v;
+    } else {
+        p = std::addressof(v);
+    }
+    auto it = p->begin();
+    v.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+struct PtrContainerOwner {
+    std::vector<int> items;
+    int bad_member_ptr_alias() {
+        auto* p = &items;
+        auto it = p->begin();
+        items.clear();
+        return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+};
+
 // Negative tests for Check (b):
 void ok_value_copy_not_alias(std::vector<int>& v) {
     int x = v.front();
@@ -831,6 +922,45 @@ void ok_iter_branch_uncaught_throw(std::vector<int>& v, bool cond) {
     use_int(*it);
 }
 
+int ok_ptr_rebound_before_begin_then_clear_old(std::vector<int>& v, std::vector<int>& v2) {
+    auto* p = &v;
+    p = &v2;
+    auto it = p->begin();
+    v.clear();
+    return *it;
+}
+
+int ok_ptr_rebound_before_ptr_clear(std::vector<int>& v, std::vector<int>& v2) {
+    auto it = v.begin();
+    auto* p = &v;
+    p = &v2;
+    p->clear();
+    return *it;
+}
+
+int ok_ptr_rebound_after_begin_then_ptr_clear(std::vector<int>& v, std::vector<int>& v2) {
+    auto* p = &v;
+    auto it = p->begin();
+    p = &v2;
+    p->clear();
+    return *it;
+}
+
+int ok_container_ptr_itself_survives_clear(std::vector<int>& v) {
+    auto* p = &v;
+    v.clear();
+    return static_cast<int>(p->size());
+}
+
+int ok_ptr_null_then_rebound_to_other(std::vector<int>& v, std::vector<int>& v2) {
+    auto* p = &v;
+    p = nullptr;
+    p = &v2;
+    auto it = p->begin();
+    v.clear();
+    return *it;
+}
+
 // ============================================================================
 // Check (c): Escaping lambda reference/this capture
 // ============================================================================
@@ -901,6 +1031,48 @@ auto bad_return_local_var_lambda() {
     int x = 10;
     auto cb = [&x]() { return x; };
     return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_return_captured_ref_closure_by_val() {
+    int x = 42;
+    auto cb = [&x]() { return x; };
+    return [cb]() { return cb(); }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_return_captured_ref_closure_default_copy() {
+    int x = 42;
+    auto cb = [&x]() { return x; };
+    return [=]() { return cb(); }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_return_init_capture_ref_closure() {
+    int x = 42;
+    auto cb = [&x]() { return x; };
+    return [c = cb]() { return c(); }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_return_init_capture_move_ref_closure() {
+    int x = 42;
+    auto cb = [&x]() { return x; };
+    return [c = std::move(cb)]() { return c(); }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_return_inline_nested_ref_closure() {
+    int x = 42;
+    return [c = [&x]() { return x; }]() { return c(); }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_return_two_level_wrapped_closure_var() {
+    int x = 42;
+    auto cb = [&x]() { return x; };
+    auto outer = [cb]() { return cb(); };
+    return outer; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_async_captured_ref_closure() {
+    int x = 42;
+    auto cb = [&x]() { return x; };
+    schedule_async([cb]() { return cb(); }); // expected-warning {{escaping lambda captures local variable or this by reference}}
 }
 
 void bad_assign_global() {
@@ -1004,6 +1176,11 @@ struct Widget {
     auto ok_capture_star_this() {
         return [*this]() { return val; };
     }
+
+    auto bad_wrap_this_closure_by_val() {
+        auto cb = [this]() { return val; };
+        return [cb]() { return cb(); }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
 };
 
 // Negative tests for Check (c):
@@ -1031,6 +1208,32 @@ auto ok_return_default_ref_no_capture() {
 
 auto ok_return_init_capture_value(int x) {
     return [r = x]() { return r; };
+}
+
+auto ok_return_captured_value_closure_by_val() {
+    int x = 42;
+    auto cb = [x]() { return x; };
+    return [cb]() { return cb(); };
+}
+
+auto ok_return_init_capture_move_value_closure() {
+    int x = 42;
+    auto cb = [x]() { return x; };
+    auto outer = [c = std::move(cb)]() { return c(); };
+    return outer;
+}
+
+auto ok_return_sync_invoked_ref_closure_in_init_capture() {
+    int x = 42;
+    auto cb = [&x]() { return x; };
+    return [y = cb()]() { return y; };
+}
+
+void ok_sync_wrapped_ref_closure() {
+    int x = 42;
+    auto cb = [&x]() { return x; };
+    auto outer = [cb]() { return cb(); };
+    use_int(outer());
 }
 
 void ok_retained_default_ref_no_ref_capture(int x) {

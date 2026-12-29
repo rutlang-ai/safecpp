@@ -405,20 +405,6 @@ const Expr* strip_place_casts(const Expr* e) {
     return e;
 }
 
-bool lambda_captures_ref_or_this(const LambdaExpr* le) {
-    if (!le) return false;
-    for (const LambdaCapture& cap : le->captures()) {
-        const LambdaCaptureKind kind = cap.getCaptureKind();
-        if (kind == LCK_ByRef || kind == LCK_This) return true;
-        if (le->isInitCapture(&cap) && cap.capturesVariable()) {
-            if (const ValueDecl* vd = cap.getCapturedVar()) {
-                if (vd->getType()->isReferenceType()) return true;
-            }
-        }
-    }
-    return false;
-}
-
 struct AliasInfo {
     llvm::SmallVector<ContainerKey, 2> origins;
     bool invalidated = false;
@@ -462,6 +448,8 @@ struct CfgState {
     llvm::DenseMap<const ValueDecl*, AliasInfo> aliases;
     // Maps local reference aliases (`auto& ref = v;` / range-for `__range1`) to container keys.
     llvm::DenseMap<const ValueDecl*, ContainerKey> container_refs;
+    // Maps local pointer aliases (`auto* p = &v;`, `std::addressof(v)`, `q = p`) to container keys.
+    llvm::DenseMap<const ValueDecl*, ContainerKey> ptr_aliases;
 
     // Check (c): local variables currently holding a ref/this-capturing lambda closure.
     llvm::DenseSet<const ValueDecl*> ref_lambdas;
@@ -490,6 +478,7 @@ struct CfgState {
             threw = false;
             aliases = other.aliases;
             container_refs = other.container_refs;
+            ptr_aliases = other.ptr_aliases;
             ref_lambdas = other.ref_lambdas;
             move_states = other.move_states;
             return true;
@@ -517,6 +506,19 @@ struct CfgState {
         }
         for (const ValueDecl* vd : drop_crefs) {
             container_refs.erase(vd);
+            changed = true;
+        }
+
+        // Keep ptr_aliases only when consistent across predecessors.
+        llvm::SmallVector<const ValueDecl*, 4> drop_ptrs;
+        for (const auto& entry : ptr_aliases) {
+            const auto oit = other.ptr_aliases.find(entry.first);
+            if (oit == other.ptr_aliases.end() || oit->second != entry.second) {
+                drop_ptrs.push_back(entry.first);
+            }
+        }
+        for (const ValueDecl* vd : drop_ptrs) {
+            ptr_aliases.erase(vd);
             changed = true;
         }
 
@@ -681,14 +683,34 @@ private:
             if (uo->getOpcode() == UO_Deref) {
                 return extract_container_key(uo->getSubExpr(), st);
             }
+            if (uo->getOpcode() == UO_AddrOf) {
+                return extract_container_ptr_key(uo, st);
+            }
+            return std::nullopt;
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (call->getNumArgs() == 1) {
+                if (const FunctionDecl* callee = call->getDirectCallee()) {
+                    const bool is_addressof =
+                        (callee->isInStdNamespace() && callee->getIdentifier() &&
+                         callee->getName() == "addressof") ||
+                        callee->getBuiltinID() == Builtin::BI__builtin_addressof;
+                    if (is_addressof) {
+                        return extract_container_ptr_key(call, st);
+                    }
+                }
+            }
             return std::nullopt;
         }
 
         if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
             const ValueDecl* vd = canonical_value_decl(dre->getDecl());
             if (!vd) return std::nullopt;
-            const auto it = st.container_refs.find(vd);
-            if (it != st.container_refs.end()) return it->second;
+            const auto rit = st.container_refs.find(vd);
+            if (rit != st.container_refs.end()) return rit->second;
+            const auto pit = st.ptr_aliases.find(vd);
+            if (pit != st.ptr_aliases.end()) return pit->second;
             return ContainerKey{vd, nullptr};
         }
 
@@ -701,12 +723,95 @@ private:
             if (isa<CXXThisExpr>(base)) {
                 return ContainerKey{nullptr, fd};
             }
-            if (const auto* base_dre = dyn_cast<DeclRefExpr>(base)) {
-                if (const ValueDecl* vd = canonical_value_decl(base_dre->getDecl())) {
-                    return ContainerKey{vd, fd};
+            if (auto base_ck = extract_container_key(base, st)) {
+                if (base_ck->base && !base_ck->field) {
+                    return ContainerKey{base_ck->base, fd};
                 }
             }
         }
+        return std::nullopt;
+    }
+
+    // Extract the underlying container storage key from a pointer-to-container expression
+    // such as `&v`, `std::addressof(v)`, or another tracked pointer variable `q = p`.
+    std::optional<ContainerKey> extract_container_ptr_key(const Expr* e,
+                                                          const CfgState& st) const {
+        while (e) {
+            e = strip_transparent(e);
+            if (!e) return std::nullopt;
+            if (const auto* cast = dyn_cast<CastExpr>(e)) {
+                switch (cast->getCastKind()) {
+                    case CK_LValueToRValue:
+                    case CK_NoOp:
+                    case CK_DerivedToBase:
+                    case CK_UncheckedDerivedToBase:
+                    case CK_BaseToDerived:
+                    case CK_AddressSpaceConversion:
+                        e = cast->getSubExpr();
+                        continue;
+                    default:
+                        return std::nullopt;
+                }
+            }
+            break;
+        }
+        if (!e) return std::nullopt;
+
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_AddrOf) {
+                const Expr* sub = strip_place_casts(uo->getSubExpr());
+                if (!sub) return std::nullopt;
+                const QualType sub_ty = sub->getType().getNonReferenceType().getCanonicalType();
+                if (!sub_ty->isRecordType() || is_non_owning_view_type(sub_ty) ||
+                    is_iterator_like_type(sub_ty)) {
+                    return std::nullopt;
+                }
+                return extract_container_key(sub, st);
+            }
+            return std::nullopt;
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (call->getNumArgs() == 1) {
+                if (const FunctionDecl* callee = call->getDirectCallee()) {
+                    const bool is_addressof =
+                        (callee->isInStdNamespace() && callee->getIdentifier() &&
+                         callee->getName() == "addressof") ||
+                        callee->getBuiltinID() == Builtin::BI__builtin_addressof;
+                    if (is_addressof) {
+                        const Expr* arg0 = strip_place_casts(call->getArg(0));
+                        if (!arg0) return std::nullopt;
+                        const QualType arg_ty =
+                            arg0->getType().getNonReferenceType().getCanonicalType();
+                        if (!arg_ty->isRecordType() || is_non_owning_view_type(arg_ty) ||
+                            is_iterator_like_type(arg_ty)) {
+                            return std::nullopt;
+                        }
+                        return extract_container_key(arg0, st);
+                    }
+                }
+            }
+            return std::nullopt;
+        }
+
+        if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+            const ValueDecl* vd = canonical_value_decl(dre->getDecl());
+            if (!vd) return std::nullopt;
+            const auto it = st.ptr_aliases.find(vd);
+            if (it != st.ptr_aliases.end()) return it->second;
+            if (isa<ParmVarDecl>(vd)) {
+                const QualType vty = vd->getType().getNonReferenceType().getCanonicalType();
+                if (const auto* pt = vty->getAs<PointerType>()) {
+                    const QualType pointee = pt->getPointeeType().getCanonicalType();
+                    if (pointee->isRecordType() && !is_non_owning_view_type(pointee) &&
+                        !is_iterator_like_type(pointee)) {
+                        return ContainerKey{vd, nullptr};
+                    }
+                }
+            }
+            return std::nullopt;
+        }
+
         return std::nullopt;
     }
 
@@ -752,8 +857,20 @@ private:
 
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
             switch (uo->getOpcode()) {
+                case UO_Deref: {
+                    const size_t before = out.size();
+                    extract_alias_origins(uo->getSubExpr(), st, out, false);
+                    if (out.size() == before && allow_direct_container_var) {
+                        const QualType ty = uo->getType().getNonReferenceType();
+                        if (ty->isRecordType() && !is_non_owning_view_type(ty)) {
+                            if (auto ck = extract_container_key(uo, st)) {
+                                add_unique(out, *ck);
+                            }
+                        }
+                    }
+                    return;
+                }
                 case UO_AddrOf:
-                case UO_Deref:
                 case UO_PreInc:
                 case UO_PostInc:
                 case UO_PreDec:
@@ -919,6 +1036,32 @@ private:
         return false;
     }
 
+    bool lambda_captures_ref_or_this(const LambdaExpr* le, const CfgState& st) const {
+        if (!le) return false;
+        for (const LambdaCapture& cap : le->captures()) {
+            const LambdaCaptureKind kind = cap.getCaptureKind();
+            if (kind == LCK_ByRef || kind == LCK_This) return true;
+            if (le->isInitCapture(&cap) && cap.capturesVariable()) {
+                if (const ValueDecl* vd = cap.getCapturedVar()) {
+                    if (vd->getType()->isReferenceType()) return true;
+                    if (const auto* var = dyn_cast<VarDecl>(vd)) {
+                        if (const Expr* init = var->getInit()) {
+                            if (find_escaping_lambda(init, st).has_value()) return true;
+                        }
+                    }
+                }
+            } else if (cap.capturesVariable()) {
+                if (const ValueDecl* vd = canonical_value_decl(cap.getCapturedVar())) {
+                    if (st.ref_lambdas.count(vd)) return true;
+                }
+            }
+        }
+        for (const Expr* init : le->capture_inits()) {
+            if (init && find_escaping_lambda(init, st).has_value()) return true;
+        }
+        return false;
+    }
+
     // Check if an expression directly is or contains an escaping ref/this-capturing lambda
     // (either inline LambdaExpr or a local variable recorded in `st.ref_lambdas`).
     // Returns the best SourceLocation & SourceRange to report on.
@@ -929,7 +1072,7 @@ private:
         if (!e) return std::nullopt;
 
         if (const auto* le = dyn_cast<LambdaExpr>(e)) {
-            if (lambda_captures_ref_or_this(le)) {
+            if (lambda_captures_ref_or_this(le, st)) {
                 return std::make_pair(le->getBeginLoc(), le->getSourceRange());
             }
             return std::nullopt;
@@ -1088,6 +1231,7 @@ private:
         // Track local container reference aliases like `auto& r = vec;` (including range-for
         // `__range1`), distinguishing them from element references like `auto& elem = vec[0];`.
         if (vty->isReferenceType()) {
+            st.ptr_aliases.erase(cvd);
             llvm::SmallVector<ContainerKey, 2> origins;
             extract_alias_origins(rhs, st, origins, false);
             if (!origins.empty()) {
@@ -1106,12 +1250,27 @@ private:
                     return;
                 }
             }
+            if (const auto* uo = dyn_cast_or_null<UnaryOperator>(unwrapped)) {
+                if (uo->getOpcode() == UO_Deref) {
+                    const QualType deref_ty = uo->getType().getNonReferenceType().getCanonicalType();
+                    if (deref_ty->isRecordType() && !is_non_owning_view_type(deref_ty) &&
+                        !is_iterator_like_type(deref_ty)) {
+                        if (auto ck = extract_container_key(uo, st)) {
+                            st.container_refs[cvd] = *ck;
+                            st.aliases.erase(cvd);
+                            return;
+                        }
+                    }
+                }
+            }
             st.aliases.erase(cvd);
+            st.container_refs.erase(cvd);
             return;
         }
 
         if (!can_hold_container_alias(vty) && !expr_returns_iterator(rhs)) {
             st.aliases.erase(cvd);
+            st.ptr_aliases.erase(cvd);
             return;
         }
 
@@ -1122,9 +1281,18 @@ private:
             info.origins = std::move(origins);
             info.invalidated = false;
             st.aliases[cvd] = std::move(info);
-        } else {
-            st.aliases.erase(cvd);
+            st.ptr_aliases.erase(cvd);
+            return;
         }
+
+        st.aliases.erase(cvd);
+        if (vty->isPointerType() && !vty->isFunctionPointerType()) {
+            if (auto ck = extract_container_ptr_key(rhs, st)) {
+                st.ptr_aliases[cvd] = *ck;
+                return;
+            }
+        }
+        st.ptr_aliases.erase(cvd);
     }
 
     void update_ref_lambda_for_var(const VarDecl* vd, const Expr* rhs, CfgState& st) const {
@@ -1245,6 +1413,8 @@ private:
                     st.move_states[ex_vd] = MoveState::Valid;
                 }
                 st.aliases.erase(ex_vd);
+                st.container_refs.erase(ex_vd);
+                st.ptr_aliases.erase(ex_vd);
                 st.ref_lambdas.erase(ex_vd);
             }
             return;
@@ -1286,6 +1456,26 @@ private:
                                unevaluated_stmts, false);
             check_and_transfer(bo->getRHS(), st, emit_diags, current_fn, cfg_stmts,
                                unevaluated_stmts, false);
+            if (!st.halted() && bo->isCompoundAssignmentOp()) {
+                if (const VarDecl* lhs_vd = extract_direct_local_var(bo->getLHS())) {
+                    if (!lhs_vd->getType()->isReferenceType()) {
+                        st.ptr_aliases.erase(lhs_vd);
+                    }
+                }
+            }
+            return;
+        }
+
+        if (const auto* uo = dyn_cast<UnaryOperator>(s)) {
+            check_and_transfer(uo->getSubExpr(), st, emit_diags, current_fn, cfg_stmts,
+                               unevaluated_stmts, false);
+            if (!st.halted() && uo->isIncrementDecrementOp()) {
+                if (const VarDecl* sub_vd = extract_direct_local_var(uo->getSubExpr())) {
+                    if (!sub_vd->getType()->isReferenceType()) {
+                        st.ptr_aliases.erase(sub_vd);
+                    }
+                }
+            }
             return;
         }
 
@@ -1314,6 +1504,8 @@ private:
                     update_ref_lambda_for_var(cvd, init, st);
                 } else {
                     st.aliases.erase(cvd);
+                    st.container_refs.erase(cvd);
+                    st.ptr_aliases.erase(cvd);
                     st.ref_lambdas.erase(cvd);
                 }
             }
@@ -1557,6 +1749,15 @@ private:
                         if (const VarDecl* out_vd = extract_direct_local_var(call->getArg(i))) {
                             if (is_trackable_movable_var(out_vd)) {
                                 st.move_states[out_vd] = MoveState::Valid;
+                            }
+                        }
+                    }
+                    if (param && param->getType()->isLValueReferenceType() &&
+                        !param->getType().getNonReferenceType().isConstQualified()) {
+                        if (const VarDecl* arg_vd = extract_direct_local_var(call->getArg(i))) {
+                            if (!arg_vd->getType()->isReferenceType() &&
+                                arg_vd->getType()->isPointerType()) {
+                                st.ptr_aliases.erase(arg_vd);
                             }
                         }
                     }

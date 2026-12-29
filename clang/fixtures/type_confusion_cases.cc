@@ -8129,6 +8129,23 @@ int ok_identity_cast_whole_destructor_receiver_control(ArrowDtorUnion& u) {
     return static_cast<ArrowDtorUnion&>(u).a.x;
 }
 
+int reject_std_move_whole_destructor() {
+    ArrowDtorUnion u{.a = {1}};
+    std::move(u).~ArrowDtorUnion();
+    return u.a.x;  // expected-warning {{read from uninitialized union member 'a'}}
+}
+
+int ok_std_move_whole_destructor_receiver_control(ArrowDtorUnion& u) {
+    return std::move(u).a.x;
+}
+
+int reject_std_move_conditional_whole_destructor(bool c) {
+    ArrowDtorUnion left{.a = {1}};
+    ArrowDtorUnion right{.a = {2}};
+    std::move(c ? left : right).~ArrowDtorUnion();
+    return left.a.x;  // expected-warning {{unproven active union member 'a' on read}}
+}
+
 int ok_comma_whole_destructor_control() {
     ArrowDtorUnion u{.a = {1}};
     return ((void)0, u.a.x);

@@ -6286,9 +6286,31 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     if (!opaque || !opaque->getSourceExpr()) break;
                     receiver = strip_trivial(opaque->getSourceExpr());
                 }
+                auto unwrap_receiver = [&](const Expr* expr) {
+                    expr = strip_trivial(expr);
+                    while (expr) {
+                        if (const auto* call = dyn_cast<CallExpr>(expr);
+                            is_std_ref_passthrough_call(call)) {
+                            expr = strip_trivial(call->getArg(0));
+                            continue;
+                        }
+                        if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr);
+                            is_identity_ref_cast(cast)) {
+                            expr = strip_trivial(cast->getSubExpr());
+                            continue;
+                        }
+                        if (const auto* comma = dyn_cast<BinaryOperator>(expr);
+                            comma && comma->getOpcode() == BO_Comma) {
+                            expr = strip_trivial(comma->getRHS());
+                            continue;
+                        }
+                        break;
+                    }
+                    return expr;
+                };
                 auto contains_conditional_receiver = [&](auto&& contains,
                                                          const Expr* expr) -> bool {
-                    expr = strip_trivial(expr);
+                    expr = unwrap_receiver(expr);
                     if (!expr) return false;
                     if (isa<ConditionalOperator>(expr) ||
                         isa<BinaryConditionalOperator>(expr)) return true;
@@ -6327,7 +6349,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     auto collect_chains =
                         [&](auto&& collect, const Expr* expr,
                             llvm::SmallVector<AccessStep, 8>& suffix) -> void {
-                        expr = strip_trivial(expr);
+                        expr = unwrap_receiver(expr);
                         if (!expr) return;
                         if (const auto* comma = dyn_cast<BinaryOperator>(expr);
                             comma && comma->getOpcode() == BO_Comma) {
@@ -6455,20 +6477,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
                 if (!handled) {
                     PathKey obj_key;
-                    const Expr* path_expr = strip_trivial(obj);
-                    while (path_expr) {
-                        if (const auto* cast = dyn_cast<ExplicitCastExpr>(path_expr);
-                            is_identity_ref_cast(cast)) {
-                            path_expr = strip_trivial(cast->getSubExpr());
-                            continue;
-                        }
-                        if (const auto* comma = dyn_cast<BinaryOperator>(path_expr);
-                            comma && comma->getOpcode() == BO_Comma) {
-                            path_expr = strip_trivial(comma->getRHS());
-                            continue;
-                        }
-                        break;
-                    }
+                    const Expr* path_expr = unwrap_receiver(obj);
                     const bool pointer_receiver = path_expr && path_expr->getType()->isPointerType();
                     bool address_receiver = false;
                     if (pointer_receiver) {

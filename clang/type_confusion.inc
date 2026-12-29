@@ -1701,7 +1701,9 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 return;
             }
             if (const auto* ce = dyn_cast<CXXConstructExpr>(init)) {
-                if (ce->getNumArgs() == 0) {
+                if (ce->getNumArgs() == 0 ||
+                    (ce->getConstructor()->isUserProvided() &&
+                     !ce->getConstructor()->isCopyOrMoveConstructor())) {
                     if (!ce->getConstructor()->isUserProvided()) {
                         if (const FieldDecl* df =
                                 default_union_active_field(rd, ce->requiresZeroInitialization())) {
@@ -1721,14 +1723,6 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                             dyn_cast_or_null<CXXConstructorDecl>(ctor->getDefinition());
                         const CXXConstructorDecl* ctor_for_init =
                             ctor_definition ? ctor_definition : ctor;
-                        const CXXCtorInitializer* active_init = nullptr;
-                        for (const CXXCtorInitializer* ctor_init : ctor_for_init->inits()) {
-                            if (ctor_init->isMemberInitializer() &&
-                                ctor_init->getMember()->getParent()->isUnion()) {
-                                active_init = ctor_init;
-                                break;
-                            }
-                        }
                         const auto* body = ctor_definition
                                                ? dyn_cast_or_null<CompoundStmt>(
                                                      ctor_definition->getBody())
@@ -1737,16 +1731,46 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         const bool delegates = ctor_definition
                                                    ? ctor_definition->isDelegatingConstructor()
                                                    : ctor->isDelegatingConstructor();
-                        if (active_init && empty_body) {
-                            const FieldDecl* field = active_init->getMember()->getCanonicalDecl();
-                            state.set_union(prefix, UnionState::active(field));
-                            PathKey child = prefix;
-                            child.fields.push_back(field);
-                            seed_union_from_init(state, child, field->getType(),
-                                                 active_init->getInit(), false, false, depth + 1);
-                        } else if (empty_body && !active_init && !delegates) {
+                        bool has_active_init = false;
+                        for (const CXXCtorInitializer* ctor_init : ctor_for_init->inits()) {
+                            if ((ctor_init->isMemberInitializer() &&
+                                 ctor_init->getMember()->getParent()->isUnion()) ||
+                                ctor_init->isIndirectMemberInitializer()) {
+                                has_active_init = true;
+                                if (!empty_body) continue;
+                                PathKey child = prefix;
+                                const FieldDecl* field = nullptr;
+                                if (ctor_init->isIndirectMemberInitializer()) {
+                                    if (const IndirectFieldDecl* indirect =
+                                            ctor_init->getIndirectMember()) {
+                                        for (const NamedDecl* nd : indirect->chain()) {
+                                            const auto* step = dyn_cast<FieldDecl>(nd);
+                                            if (!step) break;
+                                            field = step->getCanonicalDecl();
+                                            if (step->getParent()->isUnion()) {
+                                                state.set_union(child, UnionState::active(field));
+                                            }
+                                            child.fields.push_back(field);
+                                        }
+                                    }
+                                } else {
+                                    field = ctor_init->getMember()->getCanonicalDecl();
+                                    state.set_union(child, UnionState::active(field));
+                                    child.fields.push_back(field);
+                                }
+                                if (field) {
+                                    seed_union_from_init(state, child, field->getType(),
+                                                         ctor_init->getInit(), false, false,
+                                                         depth + 1);
+                                } else {
+                                    state.set_union(prefix,
+                                                    UnionState::possibly_uninitialized());
+                                }
+                            }
+                        }
+                        if (empty_body && !has_active_init && !delegates) {
                             state.set_union(prefix, UnionState::uninitialized());
-                        } else {
+                        } else if (!empty_body || delegates) {
                             // Constructor body effects may replace a member established by
                             // its initializer. Keep opaque or delegating construction from
                             // satisfying even a universal common-initial-sequence read.

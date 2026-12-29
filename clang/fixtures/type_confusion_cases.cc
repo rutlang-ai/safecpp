@@ -7970,6 +7970,78 @@ int reject_opaque_constructor_common_sequence() {
     return u.a.x;  // expected-warning {{unproven active union member 'a' on read}}
 }
 
+union ConstructorArgumentCisU {
+    struct A { int x; } a;
+    struct B { int x; } b;
+    ConstructorArgumentCisU(int = 0) {}
+};
+
+int reject_argument_constructor_common_sequence() {
+    ConstructorArgumentCisU u;
+    return u.a.x;  // expected-warning {{read from uninitialized union member 'a'}}
+}
+
+union ConstructorArgumentInitializedCisU {
+    struct A { int x; } a;
+    struct B { int x; } b;
+    ConstructorArgumentInitializedCisU(int) : a{42} {}
+};
+
+int ok_argument_constructor_established_common_sequence() {
+    ConstructorArgumentInitializedCisU u(1);
+    return u.b.x;
+}
+
+union ConstructorAnonymousMemberU {
+    union {
+        int a;
+        float b;
+    };
+    double c;
+    constexpr ConstructorAnonymousMemberU() : a(42) {}
+};
+
+constexpr int ok_constructor_indirect_anonymous_member() {
+    ConstructorAnonymousMemberU u;
+    return u.a;
+}
+static_assert(ok_constructor_indirect_anonymous_member() == 42);
+
+union ConstructorMultipleAnonymousMemberU {
+    struct {
+        union {
+            int a;
+            float b;
+        };
+        union {
+            int c;
+            float d;
+        };
+    };
+    long other;
+    constexpr ConstructorMultipleAnonymousMemberU() : a(1), c(2) {}
+};
+
+constexpr int ok_constructor_multiple_indirect_anonymous_members() {
+    ConstructorMultipleAnonymousMemberU u;
+    return u.a + u.c;
+}
+static_assert(ok_constructor_multiple_indirect_anonymous_members() == 3);
+
+union ConstructorAnonymousUninitializedU {
+    union {
+        int a;
+        float b;
+    };
+    double c;
+    ConstructorAnonymousUninitializedU(int = 0) {}
+};
+
+int reject_constructor_indirect_anonymous_member() {
+    ConstructorAnonymousUninitializedU u;
+    return u.a;  // expected-warning {{read from uninitialized union member}}
+}
+
 }  // namespace review22_regressions
 
 void global_new_effect() {

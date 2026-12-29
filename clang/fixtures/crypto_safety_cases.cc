@@ -7986,6 +7986,39 @@ SAFECPP_CONSTANT_TIME void good_rule_c_overridden_default_assignment() {
     if (default_assignment_out) {}
 }
 
+unsigned char* default_increment_ptr;
+void increment_from_evaluated_default(unsigned value = (++*default_increment_ptr, 0u)) {
+    (void)value;
+}
+
+void bad_rule_d_evaluated_default_increment_write() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE unsigned char key[4]{};
+    default_increment_ptr = key;
+    safecpp::secure_zero(key, sizeof(key));
+    increment_from_evaluated_default();
+}
+
+void good_rule_d_overridden_default_increment() {
+    SAFECPP_SENSITIVE unsigned char key[4]{};
+    default_increment_ptr = key;
+    safecpp::secure_zero(key, sizeof(key));
+    increment_from_evaluated_default(0u);
+}
+
+void increment_pointer_from_evaluated_default(unsigned value = (++default_increment_ptr, 0u)) {
+    (void)value;
+}
+
+void bad_rule_d_evaluated_default_pointer_increment_weakens_alias() {
+    // expected-warning@+1 {{[crypto] sensitive local buffer exits scope without secure erasure ('key')}}
+    SAFECPP_SENSITIVE unsigned char key[4]{};
+    key[0] = 1;
+    default_increment_ptr = key;
+    increment_pointer_from_evaluated_default();
+    safecpp::secure_zero(default_increment_ptr, sizeof(key));
+}
+
 unsigned default_call_out;
 unsigned default_call_secret SAFECPP_SENSITIVE;
 bool default_call_selector;

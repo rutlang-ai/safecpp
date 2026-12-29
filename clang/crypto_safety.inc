@@ -8938,6 +8938,20 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
                                          evaluate_control_flow);
             return;
         }
+        if (const auto* unary = dyn_cast<UnaryOperator>(stmt);
+            unary && unary->isIncrementDecrementOp()) {
+            apply_nested_assignments(unary->getSubExpr(), state, depth + 1,
+                                     evaluate_control_flow);
+            if (evaluate_control_flow) {
+                // Keep evaluated default arguments consistent with transfer_stmt's
+                // ordinary unary increment/decrement handling.
+                weaken_nested_ptr_inc_dec(unary, state);
+                llvm::SmallVector<WriteTarget, 4> targets;
+                collect_write_targets(unary->getSubExpr(), state, targets);
+                dirty_write_targets(targets, state);
+            }
+            return;
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(stmt)) {
             apply_nested_assignments(cond->getCond(), state, depth + 1, evaluate_control_flow);
             if (!evaluate_control_flow) return;

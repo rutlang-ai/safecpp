@@ -5922,4 +5922,249 @@ void test_r18_member_operator_spawn_bad() {
     local_spawner(p3); // expected-warning {{stack address or local reference passed across thread boundary}}
 }
 
+// =========================================================================
+// Round 19 regression tests: deep balanced recursive mutex acquisitions
+// =========================================================================
+
+void test_r19_recursive_mutex_balanced_deep_ok(std::recursive_mutex& rm,
+                                               std::recursive_timed_mutex& rtm,
+                                               bool cond) {
+    // 4 balanced lock/unlock calls on std::recursive_mutex
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    do_work();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+
+    // 5 balanced lock/unlock calls on std::recursive_mutex
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    do_work();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+
+    // 8 balanced lock/unlock calls on std::recursive_mutex
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    do_work();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+
+    // 4, 5, and 8 balanced lock/unlock calls on std::recursive_timed_mutex
+    rtm.lock();
+    rtm.lock();
+    rtm.lock();
+    rtm.lock();
+    do_work();
+    rtm.unlock();
+    rtm.unlock();
+    rtm.unlock();
+    rtm.unlock();
+
+    rtm.lock();
+    rtm.lock();
+    rtm.lock();
+    rtm.lock();
+    rtm.lock();
+    do_work();
+    rtm.unlock();
+    rtm.unlock();
+    rtm.unlock();
+    rtm.unlock();
+    rtm.unlock();
+
+    rtm.lock();
+    rtm.lock();
+    rtm.lock();
+    rtm.lock();
+    rtm.lock();
+    rtm.lock();
+    rtm.lock();
+    rtm.lock();
+    do_work();
+    rtm.unlock();
+    rtm.unlock();
+    rtm.unlock();
+    rtm.unlock();
+    rtm.unlock();
+    rtm.unlock();
+    rtm.unlock();
+    rtm.unlock();
+
+    // 4 nested std::lock_guard<std::recursive_mutex> guards
+    {
+        std::lock_guard<std::recursive_mutex> g1(rm);
+        std::lock_guard<std::recursive_mutex> g2(rm);
+        std::lock_guard<std::recursive_mutex> g3(rm);
+        std::lock_guard<std::recursive_mutex> g4(rm);
+        do_work();
+    }
+
+    // 6 nested lock_guard / unique_lock guards on std::recursive_mutex
+    {
+        std::lock_guard<std::recursive_mutex> g1(rm);
+        std::unique_lock<std::recursive_mutex> g2(rm);
+        std::lock_guard<std::recursive_mutex> g3(rm);
+        std::unique_lock<std::recursive_mutex> g4(rm);
+        std::lock_guard<std::recursive_mutex> g5(rm);
+        std::unique_lock<std::recursive_mutex> g6(rm);
+        do_work();
+    }
+
+    // Conditional 4th lock
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    if (cond) {
+        rm.lock();
+        do_work();
+        rm.unlock();
+    }
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+
+    // 4 locks + 5 unlocks (no leak; unlock-without-lock is not a gate diagnostic)
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+
+    // Deep nested guards (>= 8) with conditional unique_lock owns_lock() check
+    {
+        std::lock_guard<std::recursive_mutex> g1(rm);
+        std::lock_guard<std::recursive_mutex> g2(rm);
+        std::lock_guard<std::recursive_mutex> g3(rm);
+        std::lock_guard<std::recursive_mutex> g4(rm);
+        std::lock_guard<std::recursive_mutex> g5(rm);
+        std::lock_guard<std::recursive_mutex> g6(rm);
+        std::lock_guard<std::recursive_mutex> g7(rm);
+        std::lock_guard<std::recursive_mutex> g8(rm);
+        std::unique_lock<std::recursive_mutex> g9(rm, std::try_to_lock);
+        if (g9.owns_lock()) {
+            do_work();
+            g9.unlock();
+        }
+    }
+}
+
+void test_r19_recursive_mutex_4lock_3unlock_bad(std::recursive_mutex& rm) {
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    do_work();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r19_recursive_timed_mutex_4lock_3unlock_bad(std::recursive_timed_mutex& rtm) {
+    rtm.lock();
+    rtm.lock();
+    rtm.lock();
+    rtm.lock();
+    do_work();
+    rtm.unlock();
+    rtm.unlock();
+    rtm.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r19_recursive_mutex_5lock_4unlock_bad(std::recursive_mutex& rm) {
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r19_recursive_mutex_8lock_7unlock_bad(std::recursive_mutex& rm) {
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r19_recursive_mutex_cond_4th_leak_bad(std::recursive_mutex& rm, bool cond) {
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    if (cond) {
+        rm.lock();
+    }
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r19_recursive_mutex_nested_guards_plus_raw_leak_bad(std::recursive_mutex& rm) {
+    std::lock_guard<std::recursive_mutex> g1(rm);
+    std::lock_guard<std::recursive_mutex> g2(rm);
+    std::lock_guard<std::recursive_mutex> g3(rm);
+    std::lock_guard<std::recursive_mutex> g4(rm);
+    rm.lock();
+    do_work();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r19_recursive_mutex_unbalanced_loop_bad(std::recursive_mutex& rm, bool cond) {
+    while (cond) {
+        rm.lock();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r19_recursive_mutex_unbalanced_loop_with_branch_and_after_bad(
+    std::recursive_mutex& rm, std::mutex& m, bool cond, bool flag) {
+    while (cond) {
+        if (flag) {
+            do_work();
+        }
+        rm.lock();
+    }
+    m.lock();
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
 #pragma clang diagnostic pop

@@ -2731,14 +2731,14 @@ MutexKey extract_mutex_key(const Expr* expr,
 }
 
 struct LockVal {
-    static constexpr uint8_t Bit0 = 1u << 0;     // depth 0 (unlocked)
-    static constexpr uint8_t Bit1 = 1u << 1;     // depth 1 (locked)
-    static constexpr uint8_t Bit2 = 1u << 2;     // depth 2 (recursive)
-    static constexpr uint8_t Bit3 = 1u << 3;     // depth 3 (recursive)
-    static constexpr uint8_t BitDeep = 1u << 4;  // depth >= 4 (recursive, saturated)
-    static constexpr uint8_t BitLockedMask = Bit1 | Bit2 | Bit3 | BitDeep;
+    static constexpr uint8_t MaxExactDepth = 62;
+    static constexpr uint64_t Bit0 = 1ULL << 0;            // depth 0 (unlocked)
+    static constexpr uint64_t Bit1 = 1ULL << 1;            // depth 1 (locked)
+    static constexpr uint64_t BitDeep = 1ULL << 63;        // depth >= 63 (recursive, saturated)
+    static constexpr uint64_t BitLockedMask = ~Bit0;       // depths >= 1
+    static constexpr uint64_t BitShiftableMask = ~BitDeep; // depths 0..62
 
-    uint8_t bits = Bit0;
+    uint64_t bits = Bit0;
     bool is_recursive = false;
 
     static LockVal unlocked(bool rec) { return LockVal{Bit0, rec}; }
@@ -2750,7 +2750,7 @@ struct LockVal {
         if (!is_recursive) {
             return LockVal{Bit1, false};
         }
-        const uint8_t next = static_cast<uint8_t>(((bits & 0x0Fu) << 1) | (bits & BitDeep));
+        const uint64_t next = ((bits & BitShiftableMask) << 1) | (bits & BitDeep);
         return LockVal{next ? next : Bit1, true};
     }
 
@@ -2758,10 +2758,8 @@ struct LockVal {
         if (!is_recursive) {
             return LockVal{Bit0, false};
         }
-        uint8_t next = 0;
-        if (bits & Bit0) next |= Bit0;
-        next |= static_cast<uint8_t>((bits & (Bit1 | Bit2 | Bit3)) >> 1);
-        if (bits & BitDeep) next |= (Bit3 | BitDeep);
+        const uint64_t next =
+            (bits & Bit0) | ((bits & BitLockedMask) >> 1) | (bits & BitDeep);
         return LockVal{next ? next : Bit0, true};
     }
 
@@ -2772,7 +2770,7 @@ struct LockVal {
     }
 
     bool join_from(const LockVal& other) {
-        const uint8_t merged = bits | other.bits;
+        const uint64_t merged = bits | other.bits;
         const bool rec = is_recursive || other.is_recursive;
         const bool changed = (merged != bits) || (rec != is_recursive);
         bits = merged;
@@ -5236,7 +5234,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 am.key, AdoptedTarget{am.is_recursive, bits, /*own_count=*/1});
             if (!inserted) {
                 it->second.is_recursive |= am.is_recursive;
-                if (it->second.own_count < 8) ++it->second.own_count;
+                if (it->second.own_count <= LockVal::MaxExactDepth) ++it->second.own_count;
             }
         }
         return g;
@@ -5855,7 +5853,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                   /*own_count=*/1});
                         if (!inserted) {
                             it->second.is_recursive |= am.is_recursive;
-                            if (it->second.own_count < 8) ++it->second.own_count;
+                            if (it->second.own_count <= LockVal::MaxExactDepth) {
+                                ++it->second.own_count;
+                            }
                         }
                     }
                     state.temp_guards[temp_bte] = std::move(tg);
@@ -5994,8 +5994,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                         on_success = LockVal::locked(false);
                                         on_failure = LockVal::unlocked(false);
                                     } else if ((cur.bits & LockVal::BitLockedMask) != 0) {
-                                        on_success.bits =
-                                            static_cast<uint8_t>(cur.bits & LockVal::BitLockedMask);
+                                        on_success.bits = cur.bits & LockVal::BitLockedMask;
                                     }
                                     const uint8_t not_own_bits =
                                         static_cast<uint8_t>(bits & ~AdoptedGuard::Owns);
@@ -6589,7 +6588,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         worklist.push_back(&cfg->getEntry());
         in_worklist.set(entry_bid);
 
-        const unsigned max_steps = num_blocks * 16 + 64;
+        const unsigned max_steps = num_blocks * 128 + 256;
         unsigned steps = 0;
         while (!worklist.empty() && steps < max_steps) {
             ++steps;

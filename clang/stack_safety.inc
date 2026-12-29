@@ -1856,14 +1856,18 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         if (const auto* bo = dyn_cast<BinaryOperator>(cond)) {
             if (bo->getOpcode() == BO_LAnd) {
                 if (truth) {
-                    refine_condition(ctx, bo->getLHS(), true, calls, state, feasible);
+                    // The CFG visits the left operand before the right operand. By
+                    // the time this combined condition is refined, the right side
+                    // may have changed values referenced by the left side; replaying
+                    // that earlier test would manufacture a stale fact. The CFG
+                    // edge for the left operand already carries its refinement.
                     refine_condition(ctx, bo->getRHS(), true, calls, state, feasible);
                 }
                 return;
             }
             if (bo->getOpcode() == BO_LOr) {
                 if (!truth) {
-                    refine_condition(ctx, bo->getLHS(), false, calls, state, feasible);
+                    // As above, only refine the operand evaluated last here.
                     refine_condition(ctx, bo->getRHS(), false, calls, state, feasible);
                 }
                 return;
@@ -2048,6 +2052,12 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 state.escaped_vars.erase(var);
                 state.local_ints.erase(var);
                 state.budgets.erase(var);
+                // Static and thread-local initialization is conditional on whether
+                // it has already run. CFG initializers model the initializing path,
+                // but not the later invocations that skip it. Never derive a
+                // per-invocation depth fact from a persistent initializer.
+                const bool persistent_initializer =
+                    var->isStaticLocal() || var->getTLSKind() != VarDecl::TLS_None;
                 const Expr* init = var->getInit();
                 if (!init) continue;
                 // Binding a non-const reference aliases the target; invalidate target immediately
@@ -2078,6 +2088,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     escape_lvalue_targets(init);
                     continue;
                 }
+                if (persistent_initializer) continue;
                 if (is_recursion_budget_type(var->getType())) {
                     if (is_budget_factory_call(init)) {
                         BudgetFact bf;

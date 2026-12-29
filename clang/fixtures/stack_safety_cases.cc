@@ -759,6 +759,23 @@ unsigned ok_uint_not_d(unsigned d) {
     return 1 + ok_uint_not_d(d - 1);
 }
 
+unsigned bad_uint_short_circuit_mutation(unsigned d) {
+    if (d > 0 && d--) return 1 + bad_uint_short_circuit_mutation(d - 1);  // expected-warning {{decrements depth parameter 'd' by 1 without proving 'd >= 1' on all CFG paths}}
+    return 0;
+}
+
+unsigned bad_uint_static_initializer(unsigned d) {
+    if (d == 0) return 0;
+    static unsigned next = d - 1;
+    return 1 + bad_uint_static_initializer(next);  // expected-warning {{recursive call to 'bad_uint_static_initializer' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
+unsigned bad_uint_thread_local_initializer(unsigned d) {
+    if (d == 0) return 0;
+    thread_local unsigned next = d - 1;
+    return 1 + bad_uint_thread_local_initializer(next);  // expected-warning {{recursive call to 'bad_uint_thread_local_initializer' has no bounded depth guard or safecpp::recursion_budget descent}}
+}
+
 int ok_int_neg_then_zero(int d) {
     if (d < 0) return 0;
     if (d == 0) return 0;

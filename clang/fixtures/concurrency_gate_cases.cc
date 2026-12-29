@@ -175,6 +175,12 @@ struct recursive_mutex {
     void unlock() {}
 };
 
+struct recursive_timed_mutex {
+    void lock() {}
+    bool try_lock() { return true; }
+    void unlock() {}
+};
+
 struct timed_mutex {
     void lock() {}
     bool try_lock() { return true; }
@@ -426,9 +432,17 @@ void test_send_sync_positive() {
     pthread_create(&tid, nullptr, pthread_worker, &static_cell); // expected-warning {{non-Sync type shared across thread boundary}}
 }
 
+struct StackBox {
+    int field = 0;
+    int arr[4]{};
+    int* ptr = nullptr;
+};
+
 void test_stack_boundary_positive() {
     int local_val = 42;
     char local_buf[16]{};
+    int local_arr[8]{};
+    StackBox local_box{};
     pthread_t tid = 0;
 
     // pthread_create with stack address, decayed local array, or local pointer to stack
@@ -437,8 +451,22 @@ void test_stack_boundary_positive() {
     int* local_ptr = &local_val;
     pthread_create(&tid, nullptr, pthread_worker, local_ptr); // expected-warning {{stack address or local reference passed across thread boundary}}
 
-    // Detached temporary std::thread with &local and [&local]
+    // Subscripts and member accesses rooted in local stack storage
+    pthread_create(&tid, nullptr, pthread_worker, &local_arr[0]); // expected-warning {{stack address or local reference passed across thread boundary}}
+    pthread_create(&tid, nullptr, pthread_worker, &local_ptr[0]); // expected-warning {{stack address or local reference passed across thread boundary}}
+    int* local_arr_ptr = local_arr;
+    pthread_create(&tid, nullptr, pthread_worker, &local_arr_ptr[1]); // expected-warning {{stack address or local reference passed across thread boundary}}
+    pthread_create(&tid, nullptr, pthread_worker, &local_box.field); // expected-warning {{stack address or local reference passed across thread boundary}}
+    pthread_create(&tid, nullptr, pthread_worker, &local_box.arr[0]); // expected-warning {{stack address or local reference passed across thread boundary}}
+    StackBox* local_box_ptr = &local_box;
+    pthread_create(&tid, nullptr, pthread_worker, &local_box_ptr->field); // expected-warning {{stack address or local reference passed across thread boundary}}
+    pthread_create(&tid, nullptr, pthread_worker, &local_box_ptr->arr[0]); // expected-warning {{stack address or local reference passed across thread boundary}}
+    pthread_create(&tid, nullptr, pthread_worker, local_box_ptr->arr); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Detached temporary std::thread with &local, [&local], and stack subscripts
     std::thread(take_int_ptr, &local_val).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread(take_int_ptr, &local_arr[0]).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread(take_int_ptr, &local_ptr[0]).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
     std::thread([&local_val]() { (void)local_val; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
 
     // Detached named std::thread with [&local]
@@ -461,7 +489,11 @@ void test_stack_boundary_positive() {
     custom_spawn([&local_val]() { (void)local_val; }); // expected-warning {{stack address or local reference passed across thread boundary}}
     custom_spawn([local_ptr]() { (void)local_ptr; }); // expected-warning {{stack address or local reference passed across thread boundary}}
     custom_spawn_ptr(&local_val); // expected-warning {{stack address or local reference passed across thread boundary}}
+    custom_spawn_ptr(&local_box_ptr->field); // expected-warning {{stack address or local reference passed across thread boundary}}
     custom_spawn_int_ref(local_val); // expected-warning {{stack address or local reference passed across thread boundary}}
+    custom_spawn_int_ref(local_arr[0]); // expected-warning {{stack address or local reference passed across thread boundary}}
+    custom_spawn_int_ref(local_ptr[0]); // expected-warning {{stack address or local reference passed across thread boundary}}
+    custom_spawn_int_ref(local_box_ptr->field); // expected-warning {{stack address or local reference passed across thread boundary}}
 }
 
 void test_send_sync_stack_negative(int* param_ptr) {
@@ -517,7 +549,23 @@ void test_send_sync_stack_negative(int* param_ptr) {
     int* heap_int = new int(5);
     pthread_create(&tid, nullptr, pthread_worker, heap_int);
 
-    // SAFECPP_SPAWN_THREAD with value capture or static storage is safe.
+    // Subscripts and arrow member accesses through heap/static/param pointers are safe.
+    int* heap_arr = new int[8];
+    static int static_arr[8]{};
+    int* static_arr_ptr = static_arr;
+    pthread_create(&tid, nullptr, pthread_worker, &heap_arr[0]);
+    pthread_create(&tid, nullptr, pthread_worker, &param_ptr[0]);
+    pthread_create(&tid, nullptr, pthread_worker, &static_arr[0]);
+    pthread_create(&tid, nullptr, pthread_worker, &static_arr_ptr[0]);
+    std::thread(take_int_ptr, &heap_arr[0]).detach();
+    StackBox* heap_box = new StackBox{};
+    pthread_create(&tid, nullptr, pthread_worker, &heap_box->field);
+    pthread_create(&tid, nullptr, pthread_worker, &heap_box->arr[0]);
+    pthread_create(&tid, nullptr, pthread_worker, heap_box->arr);
+    StackBox local_box_with_heap{0, {}, heap_arr};
+    pthread_create(&tid, nullptr, pthread_worker, &local_box_with_heap.ptr[0]);
+
+    // SAFECPP_SPAWN_THREAD with value capture or non-stack storage is safe.
     custom_spawn([local_ok]() { (void)local_ok; });
     custom_spawn([static_ptr, heap_ptr, param_ptr]() {
         (void)static_ptr;
@@ -525,6 +573,10 @@ void test_send_sync_stack_negative(int* param_ptr) {
         (void)param_ptr;
     });
     custom_spawn_ptr(&static_val);
+    custom_spawn_ptr(&heap_arr[0]);
+    custom_spawn_int_ref(heap_arr[0]);
+    custom_spawn_int_ref(param_ptr[0]);
+    custom_spawn_int_ref(heap_box->field);
 }
 
 // ===========================================================================
@@ -816,6 +868,48 @@ void cfg_try_lock_ok(std::mutex& m) {
     m.unlock();
 }
 
+void cfg_try_lock_single_if_ok(std::mutex& m) {
+    if (m.try_lock()) {
+        m.unlock();
+    }
+}
+
+void cfg_try_lock_while_ok(std::mutex& m) {
+    while (!m.try_lock()) {
+        do_work();
+    }
+    m.unlock();
+}
+
+void cfg_try_lock_discarded_bad(std::mutex& m) {
+    (void)m.try_lock();
+    do_work();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_try_lock_untested_bool_bad(std::mutex& m) {
+    bool ok = m.try_lock();
+    (void)ok;
+    do_work();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_try_lock_discarded_return_bad(std::mutex& m) {
+    (void)m.try_lock();
+    return; // expected-warning {{mutex locked without matching unlock on exit path}}
+}
+
+void cfg_try_lock_negated_fallthrough_bad(std::mutex& m) {
+    if (!m.try_lock()) {
+        return;
+    }
+    do_work();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_try_lock_then_lock_bad(std::mutex& m) {
+    (void)m.try_lock();
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
 void cfg_adopt_lock_ok(std::mutex& m) {
     m.lock();
     std::lock_guard<std::mutex> guard(m, std::adopt_lock);
@@ -830,9 +924,109 @@ void cfg_recursive_mutex_ok(std::recursive_mutex& rm) {
     rm.unlock();
 }
 
+void cfg_recursive_mutex_depth3_ok(std::recursive_mutex& rm) {
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    do_work();
+    rm.unlock();
+    rm.unlock();
+    rm.unlock();
+}
+
+void cfg_recursive_mutex_conditional_balanced_ok(std::recursive_mutex& rm, bool cond) {
+    rm.lock();
+    if (cond) {
+        rm.lock();
+        do_work();
+        rm.unlock();
+    }
+    rm.unlock();
+}
+
+void cfg_recursive_mutex_try_lock_nested_ok(std::recursive_mutex& rm) {
+    rm.lock();
+    if (rm.try_lock()) {
+        do_work();
+        rm.unlock();
+    }
+    rm.unlock();
+}
+
+void cfg_recursive_mutex_loop_balanced_ok(std::recursive_mutex& rm, int n) {
+    for (int i = 0; i < n; ++i) {
+        rm.lock();
+        do_work();
+        rm.unlock();
+    }
+}
+
+void cfg_recursive_timed_mutex_ok(std::recursive_timed_mutex& rtm) {
+    rtm.lock();
+    rtm.lock();
+    do_work();
+    rtm.unlock();
+    rtm.unlock();
+}
+
 void cfg_recursive_mutex_leak_bad(std::recursive_mutex& rm) {
     rm.lock();
     do_work();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_recursive_mutex_single_unlock_bad(std::recursive_mutex& rm) {
+    rm.lock();
+    rm.lock();
+    do_work();
+    rm.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_recursive_timed_mutex_single_unlock_bad(std::recursive_timed_mutex& rtm) {
+    rtm.lock();
+    rtm.lock();
+    rtm.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_recursive_mutex_triple_lock_double_unlock_bad(std::recursive_mutex& rm) {
+    rm.lock();
+    rm.lock();
+    rm.lock();
+    rm.unlock();
+    rm.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_recursive_mutex_early_return_partial_unlock_bad(std::recursive_mutex& rm, bool err) {
+    rm.lock();
+    rm.lock();
+    if (err) {
+        rm.unlock();
+        return; // expected-warning {{mutex locked without matching unlock on exit path}}
+    }
+    rm.unlock();
+    rm.unlock();
+}
+
+void cfg_recursive_mutex_conditional_nested_leak_bad(std::recursive_mutex& rm, bool cond) {
+    rm.lock();
+    if (cond) {
+        rm.lock();
+    }
+    rm.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_recursive_mutex_adopt_partial_bad(std::recursive_mutex& rm) {
+    rm.lock();
+    rm.lock();
+    std::lock_guard<std::recursive_mutex> guard(rm, std::adopt_lock);
+    do_work();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_recursive_mutex_try_lock_nested_leak_bad(std::recursive_mutex& rm) {
+    rm.lock();
+    if (rm.try_lock()) {
+        do_work();
+    }
+    rm.unlock();
 } // expected-warning {{mutex locked without matching unlock on exit path}}
 
 void test_generic_lambda(std::atomic<int>& a, std::mutex& m) {

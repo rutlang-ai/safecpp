@@ -437,6 +437,8 @@ bool is_local_stack_var(const ValueDecl* decl) {
     return true;
 }
 
+bool expr_points_to_local_stack(const Expr* e, unsigned depth = 0);
+
 // Check if an expression refers to an lvalue residing in local stack storage.
 bool expr_is_local_stack_lvalue(const Expr* e, unsigned depth = 0) {
     if (!e || depth > 8) return false;
@@ -446,23 +448,42 @@ bool expr_is_local_stack_lvalue(const Expr* e, unsigned depth = 0) {
         return is_local_stack_var(dre->getDecl());
     }
     if (const auto* me = dyn_cast<MemberExpr>(e)) {
+        const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
+        if (!fd || fd->getType()->isReferenceType()) return false;
         if (!me->isArrow()) {
             return expr_is_local_stack_lvalue(me->getBase(), depth + 1);
         }
-        return false;
+        return expr_points_to_local_stack(me->getBase(), depth + 1);
     }
     if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
-        return expr_is_local_stack_lvalue(ase->getBase(), depth + 1);
+        const Expr* base = strip_wrappers(ase->getBase());
+        if (!base) return false;
+        if (base->getType()->isArrayType()) {
+            return expr_is_local_stack_lvalue(base, depth + 1);
+        }
+        return expr_points_to_local_stack(base, depth + 1);
+    }
+    if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+        if (uo->getOpcode() == UO_Deref) {
+            return expr_points_to_local_stack(uo->getSubExpr(), depth + 1);
+        }
+        return false;
     }
     return false;
 }
 
 // Check if a pointer expression points to a local stack variable (e.g. &local,
 // decayed local array, or a local pointer directly initialized with &local).
-bool expr_points_to_local_stack(const Expr* e, unsigned depth = 0) {
+bool expr_points_to_local_stack(const Expr* e, unsigned depth) {
     if (!e || depth > 8) return false;
     e = strip_void_ptr_casts(e);
     if (!e) return false;
+
+    // An array expression (before array-to-pointer decay) points to local stack
+    // storage iff the array lvalue itself resides on the local stack.
+    if (e->getType()->isArrayType()) {
+        return expr_is_local_stack_lvalue(e, depth + 1);
+    }
 
     if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
         if (uo->getOpcode() == UO_AddrOf) {
@@ -479,22 +500,32 @@ bool expr_points_to_local_stack(const Expr* e, unsigned depth = 0) {
         }
         return false;
     }
-    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
-        const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
-        if (!vd || isa<ParmVarDecl>(vd)) return false;
-        // Local array decays to pointer to stack storage.
-        if (vd->hasLocalStorage() && vd->getType()->isArrayType()) return true;
-        // Local pointer variable initialized directly from &local.
-        if (vd->hasLocalStorage() && vd->getType()->isPointerType()) {
-            if (const Expr* init = vd->getInit()) {
-                return expr_points_to_local_stack(init, depth + 1);
+    if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+        if (bo->getOpcode() == BO_Add && e->getType()->isPointerType()) {
+            const Expr* lhs = strip_wrappers(bo->getLHS());
+            const Expr* rhs = strip_wrappers(bo->getRHS());
+            if (lhs && (lhs->getType()->isPointerType() || lhs->getType()->isArrayType())) {
+                return expr_points_to_local_stack(lhs, depth + 1);
+            }
+            if (rhs && (rhs->getType()->isPointerType() || rhs->getType()->isArrayType())) {
+                return expr_points_to_local_stack(rhs, depth + 1);
+            }
+        } else if (bo->getOpcode() == BO_Sub && e->getType()->isPointerType()) {
+            const Expr* lhs = strip_wrappers(bo->getLHS());
+            if (lhs && (lhs->getType()->isPointerType() || lhs->getType()->isArrayType())) {
+                return expr_points_to_local_stack(lhs, depth + 1);
             }
         }
         return false;
     }
-    if (const auto* me = dyn_cast<MemberExpr>(e)) {
-        if (!me->isArrow() && me->getType()->isArrayType()) {
-            return expr_is_local_stack_lvalue(me->getBase(), depth + 1);
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+        if (!vd || isa<ParmVarDecl>(vd)) return false;
+        // Local pointer variable initialized directly from a local stack pointer.
+        if (vd->hasLocalStorage() && vd->getType()->isPointerType()) {
+            if (const Expr* init = vd->getInit()) {
+                return expr_points_to_local_stack(init, depth + 1);
+            }
         }
         return false;
     }
@@ -787,6 +818,8 @@ struct MutexKey {
                fields == other.fields;
     }
 
+    bool operator!=(const MutexKey& other) const { return !(*this == other); }
+
     bool operator<(const MutexKey& other) const {
         if (base_this != other.base_this) return base_this < other.base_this;
         if (base_var != other.base_var) return base_var < other.base_var;
@@ -825,34 +858,72 @@ MutexKey extract_mutex_key(const Expr* expr) {
 }
 
 struct LockVal {
-    static constexpr uint8_t BitUnlocked = 1u << 0;
-    static constexpr uint8_t BitLocked = 1u << 1;
+    static constexpr uint8_t Bit0 = 1u << 0;     // depth 0 (unlocked)
+    static constexpr uint8_t Bit1 = 1u << 1;     // depth 1 (locked)
+    static constexpr uint8_t Bit2 = 1u << 2;     // depth 2 (recursive)
+    static constexpr uint8_t Bit3 = 1u << 3;     // depth 3 (recursive)
+    static constexpr uint8_t BitDeep = 1u << 4;  // depth >= 4 (recursive, saturated)
+    static constexpr uint8_t BitLockedMask = Bit1 | Bit2 | Bit3 | BitDeep;
 
-    uint8_t bits = BitUnlocked;
+    uint8_t bits = Bit0;
     bool is_recursive = false;
 
-    static LockVal unlocked(bool rec) { return LockVal{BitUnlocked, rec}; }
-    static LockVal locked(bool rec) { return LockVal{BitLocked, rec}; }
+    static LockVal unlocked(bool rec) { return LockVal{Bit0, rec}; }
+    static LockVal locked(bool rec) { return LockVal{Bit1, rec}; }
 
-    bool may_be_locked() const { return (bits & BitLocked) != 0; }
+    bool may_be_locked() const { return (bits & BitLockedMask) != 0; }
+
+    LockVal on_lock() const {
+        if (!is_recursive) {
+            return LockVal{Bit1, false};
+        }
+        const uint8_t next = static_cast<uint8_t>(((bits & 0x0Fu) << 1) | (bits & BitDeep));
+        return LockVal{next ? next : Bit1, true};
+    }
+
+    LockVal on_unlock() const {
+        if (!is_recursive) {
+            return LockVal{Bit0, false};
+        }
+        uint8_t next = 0;
+        if (bits & Bit0) next |= Bit0;
+        next |= static_cast<uint8_t>((bits & (Bit1 | Bit2 | Bit3)) >> 1);
+        if (bits & BitDeep) next |= (Bit3 | BitDeep);
+        return LockVal{next ? next : Bit0, true};
+    }
+
+    LockVal on_try_lock() const {
+        LockVal res = *this;
+        res.join_from(on_lock());
+        return res;
+    }
 
     bool join_from(const LockVal& other) {
         const uint8_t merged = bits | other.bits;
-        const bool changed = (merged != bits);
+        const bool rec = is_recursive || other.is_recursive;
+        const bool changed = (merged != bits) || (rec != is_recursive);
         bits = merged;
-        is_recursive = is_recursive || other.is_recursive;
+        is_recursive = rec;
         return changed;
     }
+
+    bool operator==(const LockVal& other) const {
+        return bits == other.bits && is_recursive == other.is_recursive;
+    }
+    bool operator!=(const LockVal& other) const { return !(*this == other); }
 };
 
 struct TryLockGuard {
     MutexKey key;
     bool is_recursive = false;
     bool true_means_locked = true;
+    LockVal on_success;
+    LockVal on_failure;
 
     bool operator==(const TryLockGuard& o) const {
         return key == o.key && is_recursive == o.is_recursive &&
-               true_means_locked == o.true_means_locked;
+               true_means_locked == o.true_means_locked &&
+               on_success == o.on_success && on_failure == o.on_failure;
     }
     bool operator!=(const TryLockGuard& o) const { return !(*this == o); }
 };
@@ -885,12 +956,17 @@ struct MutexCfgState {
                 changed |= v.join_from(LockVal::unlocked(v.is_recursive));
             }
         }
-        // Keep only guards identical on both incoming paths.
+        // Keep only guards matching the same mutex and polarity on both incoming paths.
         llvm::SmallVector<const VarDecl*, 4> drop_guards;
-        for (const auto& [vd, g] : bool_guards) {
+        for (auto& [vd, g] : bool_guards) {
             auto it = other.bool_guards.find(vd);
-            if (it == other.bool_guards.end() || it->second != g) {
+            if (it == other.bool_guards.end() || it->second.key != g.key ||
+                it->second.is_recursive != g.is_recursive ||
+                it->second.true_means_locked != g.true_means_locked) {
                 drop_guards.push_back(vd);
+            } else {
+                changed |= g.on_success.join_from(it->second.on_success);
+                changed |= g.on_failure.join_from(it->second.on_failure);
             }
         }
         for (const VarDecl* vd : drop_guards) {
@@ -940,14 +1016,16 @@ bool is_mutex_member_call(const CXXMemberCallExpr* call,
     return true;
 }
 
-bool extract_try_lock_guard(const Expr* cond,
-                            const MutexCfgState& state,
-                            TryLockGuard& out) {
+bool extract_try_lock_guard(
+    const Expr* cond,
+    const MutexCfgState& state,
+    const llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard>& expr_guards,
+    TryLockGuard& out) {
     cond = strip_wrappers(cond);
     if (!cond) return false;
     if (const auto* uo = dyn_cast<UnaryOperator>(cond)) {
         if (uo->getOpcode() == UO_LNot) {
-            if (extract_try_lock_guard(uo->getSubExpr(), state, out)) {
+            if (extract_try_lock_guard(uo->getSubExpr(), state, expr_guards, out)) {
                 out.true_means_locked = !out.true_means_locked;
                 return true;
             }
@@ -955,11 +1033,9 @@ bool extract_try_lock_guard(const Expr* cond,
         }
     }
     if (const auto* call = dyn_cast<CXXMemberCallExpr>(cond)) {
-        llvm::StringRef mname;
-        MutexKey key;
-        bool is_rec = false;
-        if (is_mutex_member_call(call, mname, key, is_rec) && mname == "try_lock") {
-            out = TryLockGuard{std::move(key), is_rec, true};
+        auto it = expr_guards.find(call);
+        if (it != expr_guards.end()) {
+            out = it->second;
             return true;
         }
         return false;
@@ -1406,8 +1482,41 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     // Check (d.2) implementation: CFG raw mutex lock/unlock analysis
     // -----------------------------------------------------------------------
 
+    static LockVal get_lock_val(const MutexCfgState& state,
+                                const MutexKey& key,
+                                bool is_rec) {
+        auto it = state.locks.find(key);
+        if (it != state.locks.end()) {
+            LockVal val = it->second;
+            val.is_recursive = val.is_recursive || is_rec;
+            return val;
+        }
+        return LockVal::unlocked(is_rec);
+    }
+
+    static void invalidate_guards_for_mutex(
+        MutexCfgState& state,
+        llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard>& expr_guards,
+        const MutexKey& key) {
+        llvm::SmallVector<const VarDecl*, 4> drop_vars;
+        for (const auto& [vd, g] : state.bool_guards) {
+            if (g.key == key) drop_vars.push_back(vd);
+        }
+        for (const VarDecl* vd : drop_vars) {
+            state.bool_guards.erase(vd);
+        }
+        llvm::SmallVector<const CXXMemberCallExpr*, 4> drop_exprs;
+        for (const auto& [mce, g] : expr_guards) {
+            if (g.key == key) drop_exprs.push_back(mce);
+        }
+        for (const CXXMemberCallExpr* mce : drop_exprs) {
+            expr_guards.erase(mce);
+        }
+    }
+
     void eval_mutex_stmt(const Stmt* s,
                          MutexCfgState& state,
+                         llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard>& expr_guards,
                          bool diagnose,
                          bool diagnose_return,
                          const llvm::DenseSet<const Stmt*>& cfg_stmts,
@@ -1426,9 +1535,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (!vd) continue;
                 const Expr* init = vd->getInit();
                 if (!init) continue;
-                eval_mutex_stmt(init, state, diagnose, diagnose_return, cfg_stmts, false);
+                eval_mutex_stmt(init, state, expr_guards, diagnose, diagnose_return, cfg_stmts,
+                                false);
                 TryLockGuard guard;
-                if (extract_try_lock_guard(init, state, guard)) {
+                if (extract_try_lock_guard(init, state, expr_guards, guard)) {
                     state.bool_guards[vd->getCanonicalDecl()] = std::move(guard);
                 } else {
                     state.bool_guards.erase(vd->getCanonicalDecl());
@@ -1440,12 +1550,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         // Handle assignment `ok = m.try_lock();` or `ok = ...;`
         if (const auto* bo = dyn_cast<BinaryOperator>(s);
             bo && bo->getOpcode() == BO_Assign) {
-            eval_mutex_stmt(bo->getRHS(), state, diagnose, diagnose_return, cfg_stmts, false);
-            eval_mutex_stmt(bo->getLHS(), state, diagnose, diagnose_return, cfg_stmts, false);
+            eval_mutex_stmt(bo->getRHS(), state, expr_guards, diagnose, diagnose_return, cfg_stmts,
+                            false);
+            eval_mutex_stmt(bo->getLHS(), state, expr_guards, diagnose, diagnose_return, cfg_stmts,
+                            false);
             if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(strip_wrappers(bo->getLHS()))) {
                 if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
                     TryLockGuard guard;
-                    if (extract_try_lock_guard(bo->getRHS(), state, guard)) {
+                    if (extract_try_lock_guard(bo->getRHS(), state, expr_guards, guard)) {
                         state.bool_guards[vd->getCanonicalDecl()] = std::move(guard);
                     } else {
                         state.bool_guards.erase(vd->getCanonicalDecl());
@@ -1458,7 +1570,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         // Handle RAII adoption: `std::lock_guard<std::mutex> g(m, std::adopt_lock);`
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
             for (const Expr* a : ctor->arguments()) {
-                eval_mutex_stmt(a, state, diagnose, diagnose_return, cfg_stmts, false);
+                eval_mutex_stmt(a, state, expr_guards, diagnose, diagnose_return, cfg_stmts, false);
             }
             const CXXConstructorDecl* cd = ctor->getConstructor();
             if (cd && is_std_lock_guard_record(cd->getParent())) {
@@ -1481,7 +1593,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         if (is_std_mutex_record(ard, is_rec)) {
                             MutexKey key = extract_mutex_key(a);
                             if (key.is_valid()) {
-                                state.locks[key] = LockVal::unlocked(is_rec);
+                                const LockVal prev = get_lock_val(state, key, is_rec);
+                                invalidate_guards_for_mutex(state, expr_guards, key);
+                                state.locks[key] = prev.on_unlock();
                             }
                         }
                     }
@@ -1492,25 +1606,34 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
         // Handle `m.lock()` / `m.unlock()` / `m.try_lock()`
         if (const auto* mce = dyn_cast<CXXMemberCallExpr>(s)) {
-            eval_mutex_stmt(mce->getImplicitObjectArgument(), state, diagnose, diagnose_return,
-                            cfg_stmts, false);
+            eval_mutex_stmt(mce->getImplicitObjectArgument(), state, expr_guards, diagnose,
+                            diagnose_return, cfg_stmts, false);
             for (const Expr* a : mce->arguments()) {
-                eval_mutex_stmt(a, state, diagnose, diagnose_return, cfg_stmts, false);
+                eval_mutex_stmt(a, state, expr_guards, diagnose, diagnose_return, cfg_stmts, false);
             }
             llvm::StringRef mname;
             MutexKey key;
             bool is_rec = false;
             if (is_mutex_member_call(mce, mname, key, is_rec)) {
+                const LockVal prev = get_lock_val(state, key, is_rec);
                 if (mname == "lock") {
-                    auto it = state.locks.find(key);
-                    if (diagnose && !is_rec && it != state.locks.end() &&
-                        it->second.may_be_locked()) {
+                    if (diagnose && !is_rec && prev.may_be_locked()) {
                         report(mce->getExprLoc(), mce->getSourceRange(), DiagKind::DoubleLock,
                                kDiagDoubleLock);
                     }
-                    state.locks[key] = LockVal::locked(is_rec);
+                    invalidate_guards_for_mutex(state, expr_guards, key);
+                    state.locks[key] = prev.on_lock();
                 } else if (mname == "unlock") {
-                    state.locks[key] = LockVal::unlocked(is_rec);
+                    invalidate_guards_for_mutex(state, expr_guards, key);
+                    state.locks[key] = prev.on_unlock();
+                } else if (mname == "try_lock") {
+                    const LockVal on_success = prev.on_lock();
+                    const LockVal on_failure = prev;
+                    invalidate_guards_for_mutex(state, expr_guards, key);
+                    state.locks[key] = prev.on_try_lock();
+                    expr_guards[mce] = TryLockGuard{std::move(key), is_rec,
+                                                    /*true_means_locked=*/true, on_success,
+                                                    on_failure};
                 }
             }
             return;
@@ -1519,7 +1642,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         // Handle ReturnStmt: report locked mutexes before returning.
         if (const auto* ret = dyn_cast<ReturnStmt>(s)) {
             if (const Expr* rv = ret->getRetValue()) {
-                eval_mutex_stmt(rv, state, diagnose, diagnose_return, cfg_stmts, false);
+                eval_mutex_stmt(rv, state, expr_guards, diagnose, diagnose_return, cfg_stmts,
+                                false);
             }
             if (diagnose && diagnose_return) {
                 for (const auto& [k, v] : state.locks) {
@@ -1534,13 +1658,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
         // Generic recursion into child statements not emitted separately in CFG.
         for (const Stmt* child : s->children()) {
-            if (child) eval_mutex_stmt(child, state, diagnose, diagnose_return, cfg_stmts, false);
+            if (child) {
+                eval_mutex_stmt(child, state, expr_guards, diagnose, diagnose_return, cfg_stmts,
+                                false);
+            }
         }
     }
 
-    static void refine_mutex_edge(const CFGBlock* block,
-                                  unsigned succ_idx,
-                                  MutexCfgState& edge_state) {
+    static void refine_mutex_edge(
+        const CFGBlock* block,
+        unsigned succ_idx,
+        MutexCfgState& edge_state,
+        const llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard>& expr_guards) {
         const Stmt* term = block->getTerminatorStmt();
         if (!term || succ_idx > 1) return;
         const bool is_two_way = isa<IfStmt>(term) || isa<WhileStmt>(term) || isa<ForStmt>(term) ||
@@ -1552,11 +1681,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (!cond) return;
 
         TryLockGuard guard;
-        if (!extract_try_lock_guard(cond, edge_state, guard)) return;
+        if (!extract_try_lock_guard(cond, edge_state, expr_guards, guard)) return;
         const bool branch_is_true = (succ_idx == 0);
         const bool locked_on_branch = (branch_is_true == guard.true_means_locked);
-        edge_state.locks[guard.key] = locked_on_branch ? LockVal::locked(guard.is_recursive)
-                                                       : LockVal::unlocked(guard.is_recursive);
+        edge_state.locks[guard.key] = locked_on_branch ? guard.on_success : guard.on_failure;
     }
 
     static bool block_ends_with_return(const CFGBlock* b) {
@@ -1640,15 +1768,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (!in_states[bid].initialized) continue;
 
             MutexCfgState cur = in_states[bid];
+            llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard> expr_guards;
             for (const CFGElement& elem : *b) {
                 if (const auto cs = elem.getAs<CFGStmt>()) {
-                    eval_mutex_stmt(cs->getStmt(), cur, /*diagnose=*/false,
+                    eval_mutex_stmt(cs->getStmt(), cur, expr_guards, /*diagnose=*/false,
                                     /*diagnose_return=*/false, cfg_stmts, true);
                 }
             }
             if (const Stmt* tc = b->getTerminatorCondition()) {
                 if (!cfg_stmts.count(tc)) {
-                    eval_mutex_stmt(tc, cur, /*diagnose=*/false,
+                    eval_mutex_stmt(tc, cur, expr_guards, /*diagnose=*/false,
                                     /*diagnose_return=*/false, cfg_stmts, true);
                 }
             }
@@ -1659,7 +1788,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     const CFGBlock* s = succ.getReachableBlock();
                     if (s && reachable.test(s->getBlockID())) {
                         MutexCfgState edge = cur;
-                        refine_mutex_edge(b, succ_idx, edge);
+                        refine_mutex_edge(b, succ_idx, edge, expr_guards);
                         const unsigned sid = s->getBlockID();
                         if (in_states[sid].join_from(edge)) {
                             if (!in_worklist.test(sid)) {
@@ -1680,36 +1809,38 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (!in_states[b->getBlockID()].initialized) continue;
 
             MutexCfgState cur = in_states[b->getBlockID()];
+            llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard> expr_guards;
             const bool diagnose_return = !b->hasNoReturnElement();
             for (const CFGElement& elem : *b) {
                 if (const auto cs = elem.getAs<CFGStmt>()) {
-                    eval_mutex_stmt(cs->getStmt(), cur, /*diagnose=*/true, diagnose_return,
-                                    cfg_stmts, true);
+                    eval_mutex_stmt(cs->getStmt(), cur, expr_guards, /*diagnose=*/true,
+                                    diagnose_return, cfg_stmts, true);
                 }
             }
             if (const Stmt* tc = b->getTerminatorCondition()) {
                 if (!cfg_stmts.count(tc)) {
-                    eval_mutex_stmt(tc, cur, /*diagnose=*/true, diagnose_return, cfg_stmts, true);
+                    eval_mutex_stmt(tc, cur, expr_guards, /*diagnose=*/true, diagnose_return,
+                                    cfg_stmts, true);
                 }
             }
 
             // Check fallthrough exits (predecessors of Exit without ReturnStmt and
-            // without [[noreturn]]).
+            // without [[noreturn]]), applying edge refinement for branch terminators.
             if (!b->hasNoReturnElement() && !block_ends_with_return(b)) {
-                bool leads_to_exit = false;
+                unsigned succ_idx = 0;
                 for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
                     if (succ.getReachableBlock() == exit_block) {
-                        leads_to_exit = true;
-                        break;
-                    }
-                }
-                if (leads_to_exit) {
-                    for (const auto& [k, v] : cur.locks) {
-                        if (v.may_be_locked()) {
-                            report(body->getEndLoc(), SourceRange(body->getEndLoc(), body->getEndLoc()),
-                                   DiagKind::MutexLeak, kDiagMutexLeak);
+                        MutexCfgState edge = cur;
+                        refine_mutex_edge(b, succ_idx, edge, expr_guards);
+                        for (const auto& [k, v] : edge.locks) {
+                            if (v.may_be_locked()) {
+                                report(body->getEndLoc(),
+                                       SourceRange(body->getEndLoc(), body->getEndLoc()),
+                                       DiagKind::MutexLeak, kDiagMutexLeak);
+                            }
                         }
                     }
+                    ++succ_idx;
                 }
             }
         }

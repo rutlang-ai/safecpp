@@ -273,6 +273,9 @@ public:
     explicit operator bool() const { return ptr_ != nullptr; }
 };
 
+template <typename T, typename... Args>
+unique_ptr<T> make_unique(Args&&...);
+
 template <typename Sig>
 class function;
 
@@ -2011,6 +2014,452 @@ void ok_uam_loop_reassign_via_ref() {
         r = std::string("next");
     }
     use_cstr(s.c_str());
+}
+
+void fill_str_ptr_out([[clang::annotate("safecpp.out_param")]] std::string* out);
+std::string* get_external_string_ptr();
+void observe_raw_ptr(const void* p);
+void observe_str_ptr(const std::string* p);
+
+int bad_uam_ptr_unique_ptr_arrow_get() {
+    auto p = std::make_unique<int>(1);
+    auto* alias = &p;
+    auto q = std::move(p);
+    (void)q;
+    return *alias->get(); // expected-warning {{use of object after std::move}}
+}
+
+int bad_uam_ptr_unique_ptr_double_deref() {
+    auto p = std::make_unique<int>(1);
+    auto* alias = &p;
+    auto q = std::move(p);
+    (void)q;
+    return **alias; // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_arrow_cstr_and_size() {
+    std::string s("hello");
+    auto* alias = &s;
+    consume_str_val(std::move(s));
+    use_cstr(alias->c_str()); // expected-warning {{use of object after std::move}}
+    use_int(static_cast<int>(alias->size())); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_const_ptr_arrow() {
+    std::string s("hello");
+    const auto* alias = &s;
+    consume_str_val(std::move(s));
+    use_cstr(alias->c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_addressof_arrow() {
+    std::string s("hello");
+    auto* alias = std::addressof(s);
+    consume_str_val(std::move(s));
+    use_cstr(alias->c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_arrow_field_access() {
+    ResettableBox b;
+    auto* alias = &b;
+    ResettableBox c(std::move(b));
+    use_int(alias->val); // expected-warning {{use of object after std::move}}
+    (void)c;
+}
+
+void bad_uam_ptr_deref_member_and_arg() {
+    std::string s("hello");
+    auto* alias = &s;
+    consume_str_val(std::move(s));
+    use_cstr((*alias).c_str()); // expected-warning {{use of object after std::move}}
+    borrow_str_const(*alias); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_subscript_access() {
+    std::string s("hello");
+    auto* alias = &s;
+    consume_str_val(std::move(s));
+    use_cstr(alias[0].c_str()); // expected-warning {{use of object after std::move}}
+    borrow_str_const(alias[0]); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_chained_alias() {
+    std::string s("hello");
+    auto* p1 = &s;
+    auto* p2 = p1;
+    consume_str_val(std::move(s));
+    use_cstr(p2->c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_copied_after_move_then_deref() {
+    std::string s("hello");
+    auto* p1 = &s;
+    consume_str_val(std::move(s));
+    auto* p2 = p1;
+    use_cstr(p2->c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_move_via_deref_use_orig_and_ptr() {
+    std::string s("hello");
+    auto* alias = &s;
+    consume_str_val(std::move(*alias));
+    use_cstr(s.c_str()); // expected-warning {{use of object after std::move}}
+    use_cstr(alias->c_str()); // expected-warning {{use of object after std::move}}
+}
+
+int bad_uam_ptr_move_via_deref_unique_ptr() {
+    auto p = std::make_unique<int>(1);
+    auto* alias = &p;
+    auto q = std::move(*alias);
+    (void)q;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_move_via_subscript_use_orig() {
+    std::string s("hello");
+    auto* alias = &s;
+    consume_str_val(std::move(alias[0]));
+    use_cstr(s.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_double_move_via_deref() {
+    std::string s("hello");
+    auto* alias = &s;
+    consume_str_val(std::move(*alias));
+    consume_str_val(std::move(*alias)); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_self_assign_via_deref() {
+    std::string s("hello");
+    auto* alias = &s;
+    consume_str_val(std::move(s));
+    *alias = *alias; // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_self_assign_via_arrow_operator_eq() {
+    std::string s("hello");
+    auto* alias = &s;
+    consume_str_val(std::move(s));
+    alias->operator=(*alias); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_reset_arg_uses_moved() {
+    std::string s("hello");
+    auto* alias = &s;
+    consume_str_val(std::move(s));
+    alias->assign(alias->c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_smart_ptr_arrow_clear(std::string* raw) {
+    std::unique_ptr<std::string> up(raw);
+    auto q = std::move(up);
+    (void)q;
+    up->clear(); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_to_smart_ptr_deref_arrow_clear(std::string* raw) {
+    std::unique_ptr<std::string> up(raw);
+    auto* alias = &up;
+    auto q = std::move(up);
+    (void)q;
+    (*alias)->clear(); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_branch_join_move_via_deref(bool cond) {
+    std::string s("hello");
+    auto* alias = &s;
+    if (cond) {
+        consume_str_val(std::move(*alias));
+    }
+    use_cstr(s.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_may_alias_cfg_join_read(bool cond) {
+    std::string s1("a");
+    std::string s2("b");
+    auto* alias = &s1;
+    if (cond) {
+        alias = &s2;
+    }
+    consume_str_val(std::move(s1));
+    use_cstr(alias->c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_may_alias_cfg_join_move_weak_update(bool cond) {
+    std::string s1("a");
+    std::string s2("b");
+    auto* alias = &s1;
+    if (cond) {
+        alias = &s2;
+    }
+    consume_str_val(std::move(*alias));
+    use_cstr(s1.c_str()); // expected-warning {{use of object after std::move}}
+    use_cstr(s2.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_may_alias_partial_reset_assign(bool cond) {
+    std::string s1("a");
+    std::string s2("b");
+    auto* alias = &s1;
+    if (cond) {
+        alias = &s2;
+    }
+    consume_str_val(std::move(s1));
+    *alias = std::string("fresh");
+    use_cstr(s1.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_may_alias_partial_reset_clear(bool cond) {
+    std::string s1("a");
+    std::string s2("b");
+    auto* alias = &s1;
+    if (cond) {
+        alias = &s2;
+    }
+    consume_str_val(std::move(s1));
+    alias->clear();
+    use_cstr(s1.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_may_alias_partial_reset_out_param(bool cond) {
+    std::string s1("a");
+    std::string s2("b");
+    auto* alias = &s1;
+    if (cond) {
+        alias = &s2;
+    }
+    consume_str_val(std::move(s1));
+    fill_str_ptr_out(alias);
+    fill_str_out(*alias);
+    use_cstr(s1.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_maybe_unknown_partial_reset(bool cond) {
+    std::string s("hello");
+    std::string* alias = get_external_string_ptr();
+    if (cond) {
+        alias = &s;
+    }
+    consume_str_val(std::move(s));
+    *alias = std::string("fresh");
+    alias->clear();
+    use_cstr(s.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_ternary_mixed_partial_reset(std::string& param, bool cond) {
+    std::string s("hello");
+    auto* alias = cond ? &s : &param;
+    consume_str_val(std::move(s));
+    alias->clear();
+    use_cstr(s.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_throw_caught() {
+    std::string s("hello");
+    auto* alias = &s;
+    try {
+        consume_str_val(std::move(*alias));
+        throw 1;
+    } catch (...) {
+        use_cstr(alias->c_str()); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_uam_ptr_value_param(std::string s) {
+    auto* alias = &s;
+    consume_str_val(std::move(*alias));
+    use_cstr(s.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_ptr_elem_alias_still_invalidated_on_clear(std::vector<std::string>& v) {
+    auto* p = &v[0];
+    v.push_back(std::string("grow"));
+    p->clear(); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+std::string* ok_uam_ptr_inspect_compare_copy_rebind_return() {
+    std::string s1("hello");
+    std::string s2("world");
+    auto* alias = &s1;
+    auto* other = &s2;
+    consume_str_val(std::move(s1));
+    if (alias != nullptr) {
+        observe_raw_ptr(alias);
+    }
+    if (alias && alias != other) {
+        auto* copy = alias;
+        observe_str_ptr(copy);
+    }
+    alias = &s2;
+    use_cstr(alias->c_str());
+    return alias;
+}
+
+std::string* ok_uam_ptr_return_moved_pointee_addr() {
+    std::string s("hello");
+    auto* alias = &s;
+    consume_str_val(std::move(s));
+    return alias;
+}
+
+void ok_uam_ptr_reassign_via_deref() {
+    std::string s("hello");
+    auto* alias = &s;
+    consume_str_val(std::move(s));
+    *alias = std::string("world");
+    use_cstr(s.c_str());
+    use_cstr(alias->c_str());
+}
+
+void ok_uam_ptr_reassign_via_subscript() {
+    std::string s("hello");
+    auto* alias = &s;
+    consume_str_val(std::move(s));
+    alias[0] = std::string("world");
+    use_cstr(s.c_str());
+    use_cstr(alias[0].c_str());
+}
+
+void ok_uam_ptr_reassign_via_arrow_operator_eq() {
+    std::string s("hello");
+    auto* alias = &s;
+    consume_str_val(std::move(s));
+    alias->operator=(std::string("world"));
+    use_cstr(s.c_str());
+    use_cstr(alias->c_str());
+}
+
+void ok_uam_ptr_clear_assign_swap() {
+    std::string s("hello");
+    std::string other("fresh");
+    auto* alias = &s;
+    consume_str_val(std::move(s));
+    alias->clear();
+    use_cstr(s.c_str());
+    use_cstr(alias->c_str());
+
+    consume_str_val(std::move(*alias));
+    (*alias).clear();
+    use_cstr(s.c_str());
+
+    consume_str_val(std::move(s));
+    alias[0].clear();
+    use_cstr(alias->c_str());
+
+    consume_str_val(std::move(s));
+    alias->assign("reset");
+    use_cstr(s.c_str());
+
+    consume_str_val(std::move(s));
+    alias->swap(other);
+    use_cstr(s.c_str());
+    use_cstr(alias->c_str());
+}
+
+void ok_uam_ptr_reset_unique_ptr(int* raw2) {
+    auto p = std::make_unique<int>(1);
+    auto* alias = &p;
+    auto q = std::move(p);
+    alias->reset(raw2);
+    use_int(*p);
+    use_int(*alias->get());
+
+    auto q2 = std::move(*alias);
+    (*alias).reset(raw2);
+    use_int(*p);
+    use_int(**alias);
+    (void)q;
+    (void)q2;
+}
+
+void ok_uam_ptr_emplace_box() {
+    ResettableBox b;
+    auto* alias = &b;
+    ResettableBox c(std::move(b));
+    alias->emplace(42);
+    use_int(b.get() + alias->val + c.get());
+}
+
+void ok_uam_ptr_out_param_ptr_and_deref() {
+    std::string s("hello");
+    auto* alias = &s;
+    consume_str_val(std::move(s));
+    fill_str_ptr_out(alias);
+    use_cstr(s.c_str());
+    use_cstr(alias->c_str());
+
+    consume_str_val(std::move(s));
+    fill_str_ptr_out(&s);
+    use_cstr(alias->c_str());
+
+    consume_str_val(std::move(*alias));
+    fill_str_out(*alias);
+    use_cstr(s.c_str());
+    use_cstr(alias->c_str());
+
+    consume_str_val(std::move(s));
+    fill_str_out(alias[0]);
+    use_cstr(s.c_str());
+}
+
+void ok_uam_ptr_self_transform() {
+    std::string s("hello");
+    auto* alias = &s;
+    *alias = transform_str(std::move(*alias));
+    use_cstr(s.c_str());
+    use_cstr(alias->c_str());
+}
+
+void ok_uam_ptr_const_ptr_std_move_copies() {
+    std::string s("hello");
+    const auto* cp = &s;
+    consume_str_val(std::move(*cp));
+    use_cstr(s.c_str());
+    use_cstr(cp->c_str());
+}
+
+void ok_uam_ptr_cfg_join_same_target_reset(bool cond) {
+    std::string s("hello");
+    std::string* alias = nullptr;
+    if (cond) {
+        alias = &s;
+    } else {
+        alias = std::addressof(s);
+    }
+    consume_str_val(std::move(s));
+    alias->clear();
+    use_cstr(s.c_str());
+    use_cstr(alias->c_str());
+}
+
+void ok_uam_ptr_loop_move_and_reset() {
+    std::string s("hello");
+    auto* alias = &s;
+    for (int i = 0; i < 3; ++i) {
+        consume_str_val(std::move(*alias));
+        *alias = std::string("next");
+    }
+    use_cstr(s.c_str());
+    use_cstr(alias->c_str());
+}
+
+void ok_uam_ptr_branch_return(bool cond) {
+    std::string s("hello");
+    auto* alias = &s;
+    if (cond) {
+        consume_str_val(std::move(*alias));
+        return;
+    }
+    use_cstr(s.c_str());
+    use_cstr(alias->c_str());
+}
+
+void ok_uam_ptr_unevaluated_sizeof() {
+    std::string s("hello");
+    auto* alias = &s;
+    consume_str_val(std::move(s));
+    (void)sizeof(*alias);
+    (void)sizeof(alias->size());
 }
 
 }  // namespace lifetime_ext_tests

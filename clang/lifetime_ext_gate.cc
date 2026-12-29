@@ -335,8 +335,7 @@ bool is_container_alias_method(const CXXMethodDecl* md) {
 }
 
 bool is_resetting_method_name(llvm::StringRef name) {
-    return name == "clear" || name == "reset" || name == "assign" || name == "emplace" ||
-           name == "swap";
+    return name == "clear" || name == "reset" || name == "assign" || name == "emplace";
 }
 
 bool is_noreturn_call(const CallExpr* call) {
@@ -527,6 +526,25 @@ struct TrackedKeySet {
     }
 };
 
+struct AliasVarTargetSet {
+    llvm::SmallVector<const VarDecl*, 2> vars;
+    // True if on at least one CFG path or ternary arm this alias may refer to an
+    // untracked/unknown variable (or nullptr), so rebinds must be weak updates.
+    bool may_be_unknown = false;
+
+    bool join_from(const AliasVarTargetSet& other) {
+        bool changed = false;
+        for (const VarDecl* vd : other.vars) {
+            if (add_unique_var(vars, vd)) changed = true;
+        }
+        if (other.may_be_unknown && !may_be_unknown) {
+            may_be_unknown = true;
+            changed = true;
+        }
+        return changed;
+    }
+};
+
 struct CfgState {
     bool initialized = false;
     bool terminated = false;
@@ -536,6 +554,12 @@ struct CfgState {
 
     // Check (b): local alias variable -> container origin(s) + invalidation bit.
     llvm::DenseMap<const ValueDecl*, AliasInfo> aliases;
+    // Maps local reference aliases (`auto& r = it;`, `auto& rsv = sv;`) to the underlying
+    // local non-reference alias variable(s) they refer to.
+    llvm::DenseMap<const ValueDecl*, AliasVarTargetSet> alias_refs;
+    // Maps local pointer aliases (`auto* pit = &it;`, `auto* psv = &sv;`) to the underlying
+    // local non-reference alias variable(s) they point to.
+    llvm::DenseMap<const ValueDecl*, AliasVarTargetSet> alias_ptrs;
     // Maps local reference aliases (`auto& ref = v;` / range-for `__range1`) to possible storage keys.
     llvm::DenseMap<const ValueDecl*, TrackedKeySet> container_refs;
     // Maps local pointer aliases (`auto* p = &v;`, `std::addressof(v)`, `q = p`) to possible storage keys.
@@ -573,6 +597,8 @@ struct CfgState {
             terminated = false;
             threw = false;
             aliases = other.aliases;
+            alias_refs = other.alias_refs;
+            alias_ptrs = other.alias_ptrs;
             container_refs = other.container_refs;
             ptr_aliases = other.ptr_aliases;
             ref_lambdas = other.ref_lambdas;
@@ -589,6 +615,37 @@ struct CfgState {
                 changed = true;
             } else {
                 if (it->second.join_from(entry.second)) changed = true;
+            }
+        }
+
+        // Join alias_refs (union of possible underlying alias variables).
+        for (const auto& entry : other.alias_refs) {
+            auto it = alias_refs.find(entry.first);
+            if (it == alias_refs.end()) {
+                alias_refs[entry.first] = entry.second;
+                changed = true;
+            } else {
+                if (it->second.join_from(entry.second)) changed = true;
+            }
+        }
+
+        // Join alias_ptrs (union of possible pointed-to alias variables; if a pointer is only
+        // tracked on one incoming path, mark it as possibly pointing to an unknown target).
+        for (const auto& entry : other.alias_ptrs) {
+            auto it = alias_ptrs.find(entry.first);
+            if (it == alias_ptrs.end()) {
+                AliasVarTargetSet joined = entry.second;
+                joined.may_be_unknown = true;
+                alias_ptrs[entry.first] = std::move(joined);
+                changed = true;
+            } else {
+                if (it->second.join_from(entry.second)) changed = true;
+            }
+        }
+        for (auto& entry : alias_ptrs) {
+            if (!other.alias_ptrs.count(entry.first) && !entry.second.may_be_unknown) {
+                entry.second.may_be_unknown = true;
+                changed = true;
             }
         }
 
@@ -1075,6 +1132,19 @@ private:
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
             switch (uo->getOpcode()) {
                 case UO_Deref: {
+                    const AliasVarTargets ptr_targets =
+                        resolve_alias_var_ptr_targets(uo->getSubExpr(), st);
+                    if (!ptr_targets.vars.empty()) {
+                        for (const VarDecl* tvd : ptr_targets.vars) {
+                            const auto ait = st.aliases.find(tvd);
+                            if (ait != st.aliases.end()) {
+                                for (const ContainerKey& ck : ait->second.origins) {
+                                    add_unique_container_key(out, ck);
+                                }
+                            }
+                        }
+                        return;
+                    }
                     const size_t before = out.size();
                     extract_alias_origins(uo->getSubExpr(), st, out, false);
                     if (out.size() == before && allow_direct_container_var) {
@@ -1086,6 +1156,11 @@ private:
                     return;
                 }
                 case UO_AddrOf:
+                    if (!resolve_alias_var_targets(uo->getSubExpr(), st).vars.empty()) {
+                        return;
+                    }
+                    extract_alias_origins(uo->getSubExpr(), st, out, false);
+                    return;
                 case UO_PreInc:
                 case UO_PostInc:
                 case UO_PreDec:
@@ -1106,6 +1181,19 @@ private:
         }
 
         if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+            const AliasVarTargets ptr_targets =
+                resolve_alias_var_ptr_targets(ase->getBase(), st);
+            if (!ptr_targets.vars.empty()) {
+                for (const VarDecl* tvd : ptr_targets.vars) {
+                    const auto ait = st.aliases.find(tvd);
+                    if (ait != st.aliases.end()) {
+                        for (const ContainerKey& ck : ait->second.origins) {
+                            add_unique_container_key(out, ck);
+                        }
+                    }
+                }
+                return;
+            }
             extract_alias_origins(ase->getBase(), st, out, false);
             return;
         }
@@ -1118,6 +1206,19 @@ private:
                     const size_t before = out.size();
                     extract_alias_origins(obj, st, out, false);
                     if (out.size() == before) {
+                        const AliasVarTargets ptr_targets =
+                            resolve_alias_var_ptr_targets(obj, st);
+                        if (!ptr_targets.vars.empty()) {
+                            for (const VarDecl* tvd : ptr_targets.vars) {
+                                const auto ait = st.aliases.find(tvd);
+                                if (ait != st.aliases.end()) {
+                                    for (const ContainerKey& ck : ait->second.origins) {
+                                        add_unique_container_key(out, ck);
+                                    }
+                                }
+                            }
+                            return;
+                        }
                         extract_container_keys(obj, st, out);
                     }
                 }
@@ -1192,6 +1293,18 @@ private:
             if (it != st.aliases.end()) {
                 for (const ContainerKey& ck : it->second.origins) {
                     add_unique_container_key(out, ck);
+                }
+                return;
+            }
+            const auto arit = st.alias_refs.find(vd);
+            if (arit != st.alias_refs.end()) {
+                for (const VarDecl* tvd : arit->second.vars) {
+                    const auto tait = st.aliases.find(tvd);
+                    if (tait != st.aliases.end()) {
+                        for (const ContainerKey& ck : tait->second.origins) {
+                            add_unique_container_key(out, ck);
+                        }
+                    }
                 }
                 return;
             }
@@ -1375,10 +1488,213 @@ private:
         // True iff the expression unambiguously refers to a single storage location (must-alias),
         // so reassignment / resetting methods / SAFECPP_OUT_PARAM can safely restore Valid state.
         bool is_must_alias = false;
+        // True iff the expression may also refer to an untracked object (parameter, global,
+        // member, nullptr, etc.) on some CFG path or ternary branch.
+        bool may_be_unknown = false;
         // True iff the expression is a simple DeclRefExpr to a movable local variable or a local
         // reference aliasing movable local variable(s) (and not an element alias in `st.aliases`).
         bool is_direct_or_ref = false;
     };
+
+    struct AliasVarTargets {
+        llvm::SmallVector<const VarDecl*, 2> vars;
+        bool is_must_alias = false;
+        bool is_direct_or_ref = false;
+    };
+
+    bool is_trackable_alias_var(const VarDecl* vd, const CfgState& st) const {
+        if (!vd || vd->isImplicit()) return false;
+        if (!vd->hasLocalStorage()) return false;
+        const QualType qt = vd->getType();
+        if (qt.isNull() || qt->isReferenceType()) return false;
+        const ValueDecl* cvd = canonical_value_decl(vd);
+        if (st.aliases.count(cvd)) return true;
+        if (st.ptr_aliases.count(cvd) || st.alias_ptrs.count(cvd)) return false;
+        if (is_non_owning_view_type(qt) || is_iterator_like_type(qt)) return true;
+        const QualType canon = qt.getCanonicalType();
+        if (canon->isPointerType() && !canon->isFunctionPointerType()) return true;
+        return false;
+    }
+
+    void extract_alias_var_targets(const Expr* e,
+                                   const CfgState& st,
+                                   AliasVarTargetSet& out) const {
+        e = strip_place_casts(e);
+        if (!e) {
+            out.may_be_unknown = true;
+            return;
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+                extract_alias_var_targets(call->getArg(0), st, out);
+                return;
+            }
+            out.may_be_unknown = true;
+            return;
+        }
+
+        if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+            const ValueDecl* cvd = canonical_value_decl(dre->getDecl());
+            if (!cvd) {
+                out.may_be_unknown = true;
+                return;
+            }
+            if (const auto* vd = dyn_cast<VarDecl>(cvd)) {
+                if (is_trackable_alias_var(vd, st)) {
+                    add_unique_var(out.vars, vd);
+                    return;
+                }
+                if (vd->getType()->isReferenceType() && !st.aliases.count(cvd)) {
+                    const auto ait = st.alias_refs.find(cvd);
+                    if (ait != st.alias_refs.end() && !ait->second.vars.empty()) {
+                        out.join_from(ait->second);
+                        return;
+                    }
+                }
+            }
+            out.may_be_unknown = true;
+            return;
+        }
+
+        if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+            extract_alias_var_targets(cond->getTrueExpr(), st, out);
+            extract_alias_var_targets(cond->getFalseExpr(), st, out);
+            return;
+        }
+
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_Deref) {
+                extract_alias_var_ptr_targets(uo->getSubExpr(), st, out);
+                return;
+            }
+            out.may_be_unknown = true;
+            return;
+        }
+
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+            extract_alias_var_ptr_targets(ase->getBase(), st, out);
+            return;
+        }
+
+        out.may_be_unknown = true;
+    }
+
+    void extract_alias_var_ptr_targets(const Expr* e,
+                                       const CfgState& st,
+                                       AliasVarTargetSet& out) const {
+        while (e) {
+            e = strip_transparent(e);
+            if (!e) {
+                out.may_be_unknown = true;
+                return;
+            }
+            if (const auto* cast = dyn_cast<CastExpr>(e)) {
+                switch (cast->getCastKind()) {
+                    case CK_LValueToRValue:
+                    case CK_NoOp:
+                    case CK_DerivedToBase:
+                    case CK_UncheckedDerivedToBase:
+                    case CK_BaseToDerived:
+                    case CK_AddressSpaceConversion:
+                        e = cast->getSubExpr();
+                        continue;
+                    default:
+                        out.may_be_unknown = true;
+                        return;
+                }
+            }
+            break;
+        }
+        if (!e) {
+            out.may_be_unknown = true;
+            return;
+        }
+
+        if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+            extract_alias_var_ptr_targets(cond->getTrueExpr(), st, out);
+            extract_alias_var_ptr_targets(cond->getFalseExpr(), st, out);
+            return;
+        }
+
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_AddrOf) {
+                extract_alias_var_targets(uo->getSubExpr(), st, out);
+                return;
+            }
+            out.may_be_unknown = true;
+            return;
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (call->getNumArgs() == 1) {
+                if (is_std_move_or_forward_call(call)) {
+                    extract_alias_var_ptr_targets(call->getArg(0), st, out);
+                    return;
+                }
+                if (const FunctionDecl* callee = call->getDirectCallee()) {
+                    const bool is_addressof =
+                        (callee->isInStdNamespace() && callee->getIdentifier() &&
+                         callee->getName() == "addressof") ||
+                        callee->getBuiltinID() == Builtin::BI__builtin_addressof;
+                    if (is_addressof) {
+                        extract_alias_var_targets(call->getArg(0), st, out);
+                        return;
+                    }
+                }
+            }
+            out.may_be_unknown = true;
+            return;
+        }
+
+        if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+            const ValueDecl* cvd = canonical_value_decl(dre->getDecl());
+            if (!cvd) {
+                out.may_be_unknown = true;
+                return;
+            }
+            const auto pit = st.alias_ptrs.find(cvd);
+            if (pit != st.alias_ptrs.end() && !pit->second.vars.empty()) {
+                out.join_from(pit->second);
+                return;
+            }
+            out.may_be_unknown = true;
+            return;
+        }
+
+        out.may_be_unknown = true;
+    }
+
+    AliasVarTargets resolve_alias_var_ptr_targets(const Expr* ptr_expr, const CfgState& st) const {
+        AliasVarTargets res;
+        ptr_expr = strip_place_casts(ptr_expr);
+        if (!ptr_expr) return res;
+        const QualType ty = ptr_expr->getType().getNonReferenceType().getCanonicalType();
+        if (!ty->isPointerType() || ty->isFunctionPointerType()) return res;
+
+        AliasVarTargetSet set;
+        extract_alias_var_ptr_targets(ptr_expr, st, set);
+        res.vars = std::move(set.vars);
+        if (!res.vars.empty()) {
+            res.is_must_alias = (!set.may_be_unknown && res.vars.size() == 1);
+        }
+        return res;
+    }
+
+    AliasVarTargets resolve_alias_var_targets(const Expr* e, const CfgState& st) const {
+        AliasVarTargets res;
+        e = strip_place_casts(e);
+        if (!e) return res;
+
+        AliasVarTargetSet set;
+        extract_alias_var_targets(e, st, set);
+        res.vars = std::move(set.vars);
+        if (!res.vars.empty()) {
+            res.is_must_alias = (!set.may_be_unknown && res.vars.size() == 1);
+            res.is_direct_or_ref = isa<DeclRefExpr>(e);
+        }
+        return res;
+    }
 
     MovableTargets resolve_movable_ptr_targets(const Expr* ptr_expr, const CfgState& st) const {
         MovableTargets res;
@@ -1400,8 +1716,8 @@ private:
             }
         }
         if (!res.vars.empty()) {
-            res.is_must_alias =
-                (!ptr_info.may_be_unknown && ptr_info.keys.size() == 1 && res.vars.size() == 1);
+            res.may_be_unknown = ptr_info.may_be_unknown || (ptr_info.keys.size() > res.vars.size());
+            res.is_must_alias = (!res.may_be_unknown && res.vars.size() == 1);
         }
         return res;
     }
@@ -1435,9 +1751,10 @@ private:
                         }
                         if (!res.vars.empty()) {
                             res.is_direct_or_ref = true;
-                            res.is_must_alias =
-                                (!rit->second.may_be_unknown && rit->second.keys.size() == 1 &&
-                                 res.vars.size() == 1);
+                            res.may_be_unknown =
+                                rit->second.may_be_unknown ||
+                                (rit->second.keys.size() > res.vars.size());
+                            res.is_must_alias = (!res.may_be_unknown && res.vars.size() == 1);
                         }
                     }
                 }
@@ -1450,6 +1767,8 @@ private:
             const MovableTargets f = resolve_movable_targets(cond->getFalseExpr(), st);
             for (const VarDecl* v : t.vars) add_unique_var(res.vars, v);
             for (const VarDecl* v : f.vars) add_unique_var(res.vars, v);
+            res.may_be_unknown =
+                t.may_be_unknown || f.may_be_unknown || t.vars.empty() || f.vars.empty();
             res.is_must_alias = (t.is_must_alias && f.is_must_alias && res.vars.size() == 1);
             return res;
         }
@@ -1466,6 +1785,132 @@ private:
         }
 
         return res;
+    }
+
+    MoveState compute_incoming_move_state(const MovableTargets& src, const CfgState& st) const {
+        if (src.vars.empty()) {
+            // Untracked source (parameter, global, member field, temporary, external pointer):
+            // conservatively treat as Valid.
+            return MoveState::Valid;
+        }
+        MoveState incoming = MoveState::Unknown;
+        for (const VarDecl* v : src.vars) {
+            MoveState s = st.lookup_move(v);
+            if (s == MoveState::Unknown) s = MoveState::Valid;
+            incoming = join_move(incoming, s);
+        }
+        if (src.may_be_unknown) {
+            incoming = join_move(incoming, MoveState::Valid);
+        }
+        return incoming == MoveState::Unknown ? MoveState::Valid : incoming;
+    }
+
+    void transfer_swap_move_states(const MovableTargets& lhs,
+                                   const MovableTargets& rhs,
+                                   CfgState& st) const {
+        if (lhs.vars.empty() && rhs.vars.empty()) return;
+
+        const MoveState lhs_in = compute_incoming_move_state(lhs, st);
+        const MoveState rhs_in = compute_incoming_move_state(rhs, st);
+
+        if (lhs.is_must_alias && lhs.vars.size() == 1 &&
+            rhs.is_must_alias && rhs.vars.size() == 1) {
+            const VarDecl* a = lhs.vars[0];
+            const VarDecl* b = rhs.vars[0];
+            if (a == b) return;
+            st.move_states[a] = rhs_in;
+            st.move_states[b] = lhs_in;
+            return;
+        }
+
+        llvm::SmallDenseMap<const VarDecl*, MoveState, 4> updates;
+        auto record_update = [&](const VarDecl* v, MoveState next) {
+            auto it = updates.find(v);
+            if (it == updates.end()) {
+                updates[v] = next;
+            } else {
+                it->second = join_move(it->second, next);
+            }
+        };
+        for (const VarDecl* v : lhs.vars) {
+            MoveState old_s = st.lookup_move(v);
+            if (old_s == MoveState::Unknown) old_s = MoveState::Valid;
+            record_update(v, lhs.is_must_alias ? rhs_in : join_move(old_s, rhs_in));
+        }
+        for (const VarDecl* v : rhs.vars) {
+            MoveState old_s = st.lookup_move(v);
+            if (old_s == MoveState::Unknown) old_s = MoveState::Valid;
+            record_update(v, rhs.is_must_alias ? lhs_in : join_move(old_s, lhs_in));
+        }
+        for (const auto& entry : updates) {
+            st.move_states[entry.first] = entry.second;
+        }
+    }
+
+    void transfer_swap_alias_states(const AliasVarTargets& lhs,
+                                    const AliasVarTargets& rhs,
+                                    CfgState& st) const {
+        if (lhs.vars.empty() && rhs.vars.empty()) return;
+
+        auto collect_alias = [&](const AliasVarTargets& targets) -> std::optional<AliasInfo> {
+            AliasInfo combined;
+            bool has_any = false;
+            for (const VarDecl* v : targets.vars) {
+                const auto it = st.aliases.find(v);
+                if (it != st.aliases.end()) {
+                    if (!has_any) {
+                        combined = it->second;
+                        has_any = true;
+                    } else {
+                        combined.join_from(it->second);
+                    }
+                }
+            }
+            if (!has_any) return std::nullopt;
+            return combined;
+        };
+
+        const std::optional<AliasInfo> lhs_in = collect_alias(lhs);
+        const std::optional<AliasInfo> rhs_in = collect_alias(rhs);
+
+        if (lhs.is_must_alias && lhs.vars.size() == 1 &&
+            rhs.is_must_alias && rhs.vars.size() == 1) {
+            const VarDecl* a = lhs.vars[0];
+            const VarDecl* b = rhs.vars[0];
+            if (a == b) return;
+            if (rhs_in) {
+                st.aliases[a] = *rhs_in;
+            } else {
+                st.aliases.erase(a);
+            }
+            if (lhs_in) {
+                st.aliases[b] = *lhs_in;
+            } else {
+                st.aliases.erase(b);
+            }
+            return;
+        }
+
+        auto apply_side = [&](const AliasVarTargets& dst, const std::optional<AliasInfo>& incoming) {
+            if (dst.is_must_alias && dst.vars.size() == 1) {
+                if (incoming) {
+                    st.aliases[dst.vars[0]] = *incoming;
+                } else {
+                    st.aliases.erase(dst.vars[0]);
+                }
+            } else if (incoming) {
+                for (const VarDecl* v : dst.vars) {
+                    auto it = st.aliases.find(v);
+                    if (it == st.aliases.end()) {
+                        st.aliases[v] = *incoming;
+                    } else {
+                        it->second.join_from(*incoming);
+                    }
+                }
+            }
+        };
+        apply_side(lhs, rhs_in);
+        apply_side(rhs, lhs_in);
     }
 
     // If `arg` is `std::move(c)` where `c` is a container-like record object, populate `out` with
@@ -1521,10 +1966,24 @@ private:
         const ValueDecl* cvd = canonical_value_decl(vd);
         const QualType vty = vd->getType();
 
-        // Track local reference aliases like `auto& r = vec;` / `auto& r = s;` (including range-for
-        // `__range1`), distinguishing them from element references like `auto& elem = vec[0];`.
+        // Track local reference aliases:
+        //   (1) references to local alias variables (`auto& r = it;`, `auto& rsv = sv;`),
+        //   (2) element references (`auto& elem = vec[0];`),
+        //   (3) container/object references (`auto& r = vec;`, range-for `__range1`).
         if (vty->isReferenceType()) {
             st.ptr_aliases.erase(cvd);
+            st.alias_ptrs.erase(cvd);
+
+            AliasVarTargetSet alias_targets;
+            extract_alias_var_targets(rhs, st, alias_targets);
+            if (!alias_targets.vars.empty()) {
+                st.alias_refs[cvd] = std::move(alias_targets);
+                st.aliases.erase(cvd);
+                st.container_refs.erase(cvd);
+                return;
+            }
+            st.alias_refs.erase(cvd);
+
             ContainerKeyList origins;
             extract_alias_origins(rhs, st, origins, false);
             if (!origins.empty()) {
@@ -1587,6 +2046,21 @@ private:
             return;
         }
 
+        st.alias_refs.erase(cvd);
+
+        // Track local pointers to local alias variables (`auto* pit = &it;`, `auto* psv = &sv;`).
+        if (vty->isPointerType() && !vty->isFunctionPointerType()) {
+            AliasVarTargetSet alias_ptr_targets;
+            extract_alias_var_ptr_targets(rhs, st, alias_ptr_targets);
+            if (!alias_ptr_targets.vars.empty()) {
+                st.alias_ptrs[cvd] = std::move(alias_ptr_targets);
+                st.aliases.erase(cvd);
+                st.ptr_aliases.erase(cvd);
+                return;
+            }
+        }
+        st.alias_ptrs.erase(cvd);
+
         if (!can_hold_container_alias(vty) && !expr_returns_iterator(rhs)) {
             st.aliases.erase(cvd);
             st.ptr_aliases.erase(cvd);
@@ -1616,6 +2090,28 @@ private:
         st.ptr_aliases.erase(cvd);
     }
 
+    void weak_update_alias_for_var(const VarDecl* vd, const Expr* rhs, CfgState& st) const {
+        if (!vd || !rhs) return;
+        const ValueDecl* cvd = canonical_value_decl(vd);
+        const QualType vty = vd->getType();
+        if (vty->isReferenceType()) return;
+        if (!can_hold_container_alias(vty) && !expr_returns_iterator(rhs)) return;
+
+        ContainerKeyList origins;
+        extract_alias_origins(rhs, st, origins, is_non_owning_view_type(vty));
+        if (!origins.empty()) {
+            AliasInfo info;
+            info.origins = std::move(origins);
+            info.invalidated = false;
+            auto it = st.aliases.find(cvd);
+            if (it == st.aliases.end()) {
+                st.aliases[cvd] = std::move(info);
+            } else {
+                it->second.join_from(info);
+            }
+        }
+    }
+
     void update_ref_lambda_for_var(const VarDecl* vd, const Expr* rhs, CfgState& st) const {
         if (!vd) return;
         const ValueDecl* cvd = canonical_value_decl(vd);
@@ -1634,38 +2130,63 @@ private:
         }
     }
 
-    void check_decl_ref_use(const DeclRefExpr* dre, const CfgState& st, bool emit_diags) {
+    void check_decl_ref_use(const DeclRefExpr* dre,
+                            const CfgState& st,
+                            bool emit_diags,
+                            bool check_alias = true,
+                            bool check_uam = true) {
         if (!emit_diags || !dre) return;
         const ValueDecl* cvd = canonical_value_decl(dre->getDecl());
         if (!cvd) return;
 
-        // Check (b): use of invalidated iterator/pointer/reference/view alias.
-        const auto ait = st.aliases.find(cvd);
-        if (ait != st.aliases.end() && ait->second.invalidated) {
-            emit_diag(dre->getLocation(),
-                      DiagKind::InvalidatedAlias,
-                      "use of iterator, pointer, or view invalidated by container mutation",
-                      dre->getSourceRange());
-        }
-
-        // Check (e): use of object after std::move (direct or via local reference alias).
-        bool moved = is_moved_state(st.lookup_move(cvd));
-        if (!moved) {
-            const auto rit = st.container_refs.find(cvd);
-            if (rit != st.container_refs.end()) {
-                for (const ContainerKey& ck : rit->second.keys) {
-                    if (ck.is_plain_var() && is_moved_state(st.lookup_move(ck.base))) {
-                        moved = true;
-                        break;
+        // Check (b): use of invalidated iterator/pointer/reference/view alias
+        // (directly or via a local reference alias to an alias variable).
+        if (check_alias) {
+            bool invalidated_alias = false;
+            const auto ait = st.aliases.find(cvd);
+            if (ait != st.aliases.end() && ait->second.invalidated) {
+                invalidated_alias = true;
+            }
+            if (!invalidated_alias) {
+                const auto arit = st.alias_refs.find(cvd);
+                if (arit != st.alias_refs.end()) {
+                    for (const VarDecl* target : arit->second.vars) {
+                        const auto tait = st.aliases.find(target);
+                        if (tait != st.aliases.end() && tait->second.invalidated) {
+                            invalidated_alias = true;
+                            break;
+                        }
                     }
                 }
             }
+            if (invalidated_alias) {
+                emit_diag(dre->getLocation(),
+                          DiagKind::InvalidatedAlias,
+                          "use of iterator, pointer, or view invalidated by container mutation",
+                          dre->getSourceRange());
+            }
         }
-        if (moved) {
-            emit_diag(dre->getLocation(),
-                      DiagKind::UseAfterMove,
-                      "use of object after std::move",
-                      dre->getSourceRange());
+
+        // Check (e): use of object after std::move (direct or via local reference alias).
+        if (check_uam) {
+            bool moved = is_moved_state(st.lookup_move(cvd));
+            if (!moved) {
+                const auto rit = st.container_refs.find(cvd);
+                if (rit != st.container_refs.end()) {
+                    for (const ContainerKey& ck : rit->second.keys) {
+                        if (ck.is_plain_var() && is_moved_state(st.lookup_move(ck.base))) {
+                            moved = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (moved) {
+                emit_diag(dre->getLocation(),
+                          DiagKind::UseAfterMove,
+                          "use of object after std::move",
+                          dre->getSourceRange());
+            }
         }
     }
 
@@ -1687,19 +2208,44 @@ private:
         }
     }
 
-    void check_lvalue_without_target_uam(const Expr* e,
-                                         CfgState& st,
-                                         bool emit_diags,
-                                         const FunctionDecl* current_fn,
-                                         const llvm::DenseSet<const Stmt*>& cfg_stmts,
-                                         const llvm::DenseSet<const Stmt*>& unevaluated_stmts) {
+    void check_invalidated_alias_ptr_deref(const Expr* ptr_expr,
+                                           SourceLocation diag_loc,
+                                           SourceRange diag_range,
+                                           const CfgState& st,
+                                           bool emit_diags) {
+        if (!emit_diags || !ptr_expr) return;
+        const AliasVarTargets targets = resolve_alias_var_ptr_targets(ptr_expr, st);
+        for (const VarDecl* target : targets.vars) {
+            const auto ait = st.aliases.find(target);
+            if (ait != st.aliases.end() && ait->second.invalidated) {
+                emit_diag(diag_loc,
+                          DiagKind::InvalidatedAlias,
+                          "use of iterator, pointer, or view invalidated by container mutation",
+                          diag_range);
+                return;
+            }
+        }
+    }
+
+    void check_lvalue_without_target_checks(const Expr* e,
+                                            CfgState& st,
+                                            bool emit_diags,
+                                            const FunctionDecl* current_fn,
+                                            const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                                            const llvm::DenseSet<const Stmt*>& unevaluated_stmts,
+                                            bool skip_uam,
+                                            bool skip_invalidated_alias) {
         if (!e || st.halted()) return;
         if (unevaluated_stmts.count(e) || cfg_stmts.count(e)) return;
         e = strip_place_casts(e);
         if (!e || unevaluated_stmts.count(e) || cfg_stmts.count(e)) return;
 
         if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
-            if (!resolve_movable_targets(dre, st).vars.empty()) {
+            const bool suppress_uam = skip_uam && !resolve_movable_targets(dre, st).vars.empty();
+            const bool suppress_alias =
+                skip_invalidated_alias && !resolve_alias_var_targets(dre, st).vars.empty();
+            if (suppress_uam || suppress_alias) {
+                check_decl_ref_use(dre, st, emit_diags, !suppress_alias, !suppress_uam);
                 return;
             }
             check_and_transfer(dre, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
@@ -1710,24 +2256,28 @@ private:
         if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
             check_and_transfer(cond->getCond(), st, emit_diags, current_fn, cfg_stmts,
                                unevaluated_stmts, false);
-            check_lvalue_without_target_uam(cond->getTrueExpr(), st, emit_diags, current_fn,
-                                            cfg_stmts, unevaluated_stmts);
-            check_lvalue_without_target_uam(cond->getFalseExpr(), st, emit_diags, current_fn,
-                                            cfg_stmts, unevaluated_stmts);
+            check_lvalue_without_target_checks(cond->getTrueExpr(), st, emit_diags, current_fn,
+                                               cfg_stmts, unevaluated_stmts, skip_uam,
+                                               skip_invalidated_alias);
+            check_lvalue_without_target_checks(cond->getFalseExpr(), st, emit_diags, current_fn,
+                                               cfg_stmts, unevaluated_stmts, skip_uam,
+                                               skip_invalidated_alias);
             return;
         }
 
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
             if (uo->getOpcode() == UO_Deref) {
-                check_ptr_expr_without_target_uam(uo->getSubExpr(), st, emit_diags, current_fn,
-                                                  cfg_stmts, unevaluated_stmts);
+                check_ptr_expr_without_target_checks(uo->getSubExpr(), st, emit_diags, current_fn,
+                                                     cfg_stmts, unevaluated_stmts, skip_uam,
+                                                     skip_invalidated_alias);
                 return;
             }
         }
 
         if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
-            check_ptr_expr_without_target_uam(ase->getBase(), st, emit_diags, current_fn,
-                                              cfg_stmts, unevaluated_stmts);
+            check_ptr_expr_without_target_checks(ase->getBase(), st, emit_diags, current_fn,
+                                                 cfg_stmts, unevaluated_stmts, skip_uam,
+                                                 skip_invalidated_alias);
             check_and_transfer(ase->getIdx(), st, emit_diags, current_fn, cfg_stmts,
                                unevaluated_stmts, false);
             return;
@@ -1736,12 +2286,14 @@ private:
         check_and_transfer(e, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts, false);
     }
 
-    void check_ptr_expr_without_target_uam(const Expr* e,
-                                           CfgState& st,
-                                           bool emit_diags,
-                                           const FunctionDecl* current_fn,
-                                           const llvm::DenseSet<const Stmt*>& cfg_stmts,
-                                           const llvm::DenseSet<const Stmt*>& unevaluated_stmts) {
+    void check_ptr_expr_without_target_checks(const Expr* e,
+                                              CfgState& st,
+                                              bool emit_diags,
+                                              const FunctionDecl* current_fn,
+                                              const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                                              const llvm::DenseSet<const Stmt*>& unevaluated_stmts,
+                                              bool skip_uam,
+                                              bool skip_invalidated_alias) {
         if (!e || st.halted()) return;
         while (e) {
             if (unevaluated_stmts.count(e) || cfg_stmts.count(e)) return;
@@ -1768,17 +2320,20 @@ private:
         if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
             check_and_transfer(cond->getCond(), st, emit_diags, current_fn, cfg_stmts,
                                unevaluated_stmts, false);
-            check_ptr_expr_without_target_uam(cond->getTrueExpr(), st, emit_diags, current_fn,
-                                              cfg_stmts, unevaluated_stmts);
-            check_ptr_expr_without_target_uam(cond->getFalseExpr(), st, emit_diags, current_fn,
-                                              cfg_stmts, unevaluated_stmts);
+            check_ptr_expr_without_target_checks(cond->getTrueExpr(), st, emit_diags, current_fn,
+                                                 cfg_stmts, unevaluated_stmts, skip_uam,
+                                                 skip_invalidated_alias);
+            check_ptr_expr_without_target_checks(cond->getFalseExpr(), st, emit_diags, current_fn,
+                                                 cfg_stmts, unevaluated_stmts, skip_uam,
+                                                 skip_invalidated_alias);
             return;
         }
 
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
             if (uo->getOpcode() == UO_AddrOf) {
-                check_lvalue_without_target_uam(uo->getSubExpr(), st, emit_diags, current_fn,
-                                                cfg_stmts, unevaluated_stmts);
+                check_lvalue_without_target_checks(uo->getSubExpr(), st, emit_diags, current_fn,
+                                                   cfg_stmts, unevaluated_stmts, skip_uam,
+                                                   skip_invalidated_alias);
                 return;
             }
         }
@@ -1786,8 +2341,9 @@ private:
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (call->getNumArgs() == 1) {
                 if (is_std_move_or_forward_call(call)) {
-                    check_ptr_expr_without_target_uam(call->getArg(0), st, emit_diags, current_fn,
-                                                      cfg_stmts, unevaluated_stmts);
+                    check_ptr_expr_without_target_checks(call->getArg(0), st, emit_diags,
+                                                         current_fn, cfg_stmts, unevaluated_stmts,
+                                                         skip_uam, skip_invalidated_alias);
                     return;
                 }
                 if (const FunctionDecl* callee = call->getDirectCallee()) {
@@ -1796,8 +2352,9 @@ private:
                          callee->getName() == "addressof") ||
                         callee->getBuiltinID() == Builtin::BI__builtin_addressof;
                     if (is_addressof) {
-                        check_lvalue_without_target_uam(call->getArg(0), st, emit_diags,
-                                                        current_fn, cfg_stmts, unevaluated_stmts);
+                        check_lvalue_without_target_checks(call->getArg(0), st, emit_diags,
+                                                           current_fn, cfg_stmts, unevaluated_stmts,
+                                                           skip_uam, skip_invalidated_alias);
                         return;
                     }
                 }
@@ -1820,35 +2377,60 @@ private:
         const bool lhs_is_ref = lhs_vd && lhs_vd->getType()->isReferenceType();
         const MovableTargets lhs_movable =
             is_arrow_lhs ? resolve_movable_ptr_targets(lhs, st) : resolve_movable_targets(lhs, st);
+        const AliasVarTargets lhs_alias =
+            is_arrow_lhs ? resolve_alias_var_ptr_targets(lhs, st)
+                         : resolve_alias_var_targets(lhs, st);
 
         // If LHS is an invalidated element alias (e.g. `int& r = v[0]; r = 5;`) or complex lvalue
         // (e.g. `s.field = 5;`, `*up = ...`), writing through it IS a use of the LHS.
-        // Exception: overwriting a movable local variable directly, via a local reference alias,
-        // or through a dereferenced/arrow tracked pointer alias overwrites the object rather than
-        // reading its moved-from value.
+        // Exception: overwriting a movable local variable or a local alias variable directly,
+        // via a local reference alias, or through a dereferenced/arrow tracked pointer alias
+        // overwrites the local variable rather than reading its moved-from or invalidated value.
+        const bool skip_lhs_uam = !lhs_movable.vars.empty();
+        const bool skip_lhs_alias = !lhs_alias.vars.empty();
         if (is_arrow_lhs) {
-            if (!lhs_movable.vars.empty()) {
-                check_ptr_expr_without_target_uam(lhs, st, emit_diags, current_fn, cfg_stmts,
-                                                  unevaluated_stmts);
+            if (skip_lhs_uam || skip_lhs_alias) {
+                check_ptr_expr_without_target_checks(lhs, st, emit_diags, current_fn, cfg_stmts,
+                                                     unevaluated_stmts, skip_lhs_uam,
+                                                     skip_lhs_alias);
             } else {
                 check_and_transfer(lhs, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
                                    false);
             }
         } else if (!lhs_vd) {
-            if (!lhs_movable.vars.empty()) {
-                check_lvalue_without_target_uam(lhs, st, emit_diags, current_fn, cfg_stmts,
-                                                unevaluated_stmts);
+            if (skip_lhs_uam || skip_lhs_alias) {
+                check_lvalue_without_target_checks(lhs, st, emit_diags, current_fn, cfg_stmts,
+                                                   unevaluated_stmts, skip_lhs_uam,
+                                                   skip_lhs_alias);
             } else {
                 check_and_transfer(lhs, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
                                    false);
             }
-        } else if (lhs_is_ref && !lhs_movable.is_direct_or_ref) {
+        } else if (lhs_is_ref && !lhs_movable.is_direct_or_ref && !lhs_alias.is_direct_or_ref) {
             check_and_transfer(lhs, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
                                false);
         }
 
         // Evaluate RHS before mutating/restoring LHS.
-        check_and_transfer(rhs, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts, false);
+        // Taking the address of a moved-from or invalidated local variable solely to store it
+        // into a tracked local pointer variable (`pp = &p;`, `pit = &it;`) does not read the
+        // pointee's value; subsequent dereferences of the pointer are checked instead.
+        if (lhs_vd && !lhs_is_ref && lhs_vd->getType()->isPointerType() &&
+            !lhs_vd->getType()->isFunctionPointerType()) {
+            const bool skip_rhs_uam = !resolve_movable_ptr_targets(rhs, st).vars.empty();
+            const bool skip_rhs_alias = !resolve_alias_var_ptr_targets(rhs, st).vars.empty();
+            if (skip_rhs_uam || skip_rhs_alias) {
+                check_ptr_expr_without_target_checks(rhs, st, emit_diags, current_fn, cfg_stmts,
+                                                     unevaluated_stmts, skip_rhs_uam,
+                                                     skip_rhs_alias);
+            } else {
+                check_and_transfer(rhs, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
+                                   false);
+            }
+        } else {
+            check_and_transfer(rhs, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
+                               false);
+        }
         if (st.halted()) return;
 
         // Check (c): escaping lambda assigned to global/static/member/out-param, std::function,
@@ -1885,13 +2467,21 @@ private:
         }
 
         // Reassigning a movable local variable (directly or via a must-alias reference/pointer)
-        // restores MoveState; non-reference variables also refresh alias/lambda bindings.
+        // restores MoveState; direct or aliased local alias variables refresh alias bindings.
         if (lhs_movable.is_must_alias && lhs_movable.vars.size() == 1) {
             st.move_states[lhs_movable.vars[0]] = MoveState::Valid;
         }
         if (lhs_vd && !lhs_is_ref) {
             update_alias_for_var(lhs_vd, rhs, st);
             update_ref_lambda_for_var(lhs_vd, rhs, st);
+        } else if (!lhs_alias.vars.empty()) {
+            if (lhs_alias.is_must_alias && lhs_alias.vars.size() == 1) {
+                update_alias_for_var(lhs_alias.vars[0], rhs, st);
+            } else {
+                for (const VarDecl* target_vd : lhs_alias.vars) {
+                    weak_update_alias_for_var(target_vd, rhs, st);
+                }
+            }
         }
     }
 
@@ -1912,6 +2502,8 @@ private:
                     st.move_states[ex_vd] = MoveState::Valid;
                 }
                 st.aliases.erase(ex_vd);
+                st.alias_refs.erase(ex_vd);
+                st.alias_ptrs.erase(ex_vd);
                 st.container_refs.erase(ex_vd);
                 st.ptr_aliases.erase(ex_vd);
                 st.ref_lambdas.erase(ex_vd);
@@ -1951,6 +2543,8 @@ private:
             if (me->isArrow() && !st.halted()) {
                 check_moved_ptr_deref(me->getBase(), me->getExprLoc(), me->getSourceRange(), st,
                                       emit_diags);
+                check_invalidated_alias_ptr_deref(me->getBase(), me->getExprLoc(),
+                                                  me->getSourceRange(), st, emit_diags);
             }
             return;
         }
@@ -1963,6 +2557,8 @@ private:
             if (!st.halted()) {
                 check_moved_ptr_deref(ase->getBase(), ase->getExprLoc(), ase->getSourceRange(), st,
                                       emit_diags);
+                check_invalidated_alias_ptr_deref(ase->getBase(), ase->getExprLoc(),
+                                                  ase->getSourceRange(), st, emit_diags);
             }
             return;
         }
@@ -1981,6 +2577,7 @@ private:
                 if (const VarDecl* lhs_vd = extract_direct_local_var(bo->getLHS())) {
                     if (!lhs_vd->getType()->isReferenceType()) {
                         st.ptr_aliases.erase(lhs_vd);
+                        st.alias_ptrs.erase(lhs_vd);
                     }
                 }
             }
@@ -1994,10 +2591,13 @@ private:
                 if (uo->getOpcode() == UO_Deref) {
                     check_moved_ptr_deref(uo->getSubExpr(), uo->getOperatorLoc(),
                                           uo->getSourceRange(), st, emit_diags);
+                    check_invalidated_alias_ptr_deref(uo->getSubExpr(), uo->getOperatorLoc(),
+                                                      uo->getSourceRange(), st, emit_diags);
                 } else if (uo->isIncrementDecrementOp()) {
                     if (const VarDecl* sub_vd = extract_direct_local_var(uo->getSubExpr())) {
                         if (!sub_vd->getType()->isReferenceType()) {
                             st.ptr_aliases.erase(sub_vd);
+                            st.alias_ptrs.erase(sub_vd);
                         }
                     }
                 }
@@ -2011,8 +2611,34 @@ private:
                 if (!vd) continue;
                 const Expr* init = vd->getInit();
                 if (init) {
-                    check_and_transfer(init, st, emit_diags, current_fn, cfg_stmts,
-                                       unevaluated_stmts, false);
+                    const QualType vty = vd->getType();
+                    if (vty->isReferenceType()) {
+                        const bool skip_uam = !resolve_movable_targets(init, st).vars.empty();
+                        const bool skip_alias = !resolve_alias_var_targets(init, st).vars.empty();
+                        if (skip_uam || skip_alias) {
+                            check_lvalue_without_target_checks(init, st, emit_diags, current_fn,
+                                                               cfg_stmts, unevaluated_stmts,
+                                                               skip_uam, skip_alias);
+                        } else {
+                            check_and_transfer(init, st, emit_diags, current_fn, cfg_stmts,
+                                               unevaluated_stmts, false);
+                        }
+                    } else if (vty->isPointerType() && !vty->isFunctionPointerType()) {
+                        const bool skip_uam = !resolve_movable_ptr_targets(init, st).vars.empty();
+                        const bool skip_alias =
+                            !resolve_alias_var_ptr_targets(init, st).vars.empty();
+                        if (skip_uam || skip_alias) {
+                            check_ptr_expr_without_target_checks(init, st, emit_diags, current_fn,
+                                                                 cfg_stmts, unevaluated_stmts,
+                                                                 skip_uam, skip_alias);
+                        } else {
+                            check_and_transfer(init, st, emit_diags, current_fn, cfg_stmts,
+                                               unevaluated_stmts, false);
+                        }
+                    } else {
+                        check_and_transfer(init, st, emit_diags, current_fn, cfg_stmts,
+                                           unevaluated_stmts, false);
+                    }
                     if (st.halted()) return;
                 }
 
@@ -2030,6 +2656,8 @@ private:
                     update_ref_lambda_for_var(cvd, init, st);
                 } else {
                     st.aliases.erase(cvd);
+                    st.alias_refs.erase(cvd);
+                    st.alias_ptrs.erase(cvd);
                     st.container_refs.erase(cvd);
                     st.ptr_aliases.erase(cvd);
                     st.ref_lambdas.erase(cvd);
@@ -2163,14 +2791,34 @@ private:
                 return;
             }
 
-            // Resetting methods (`clear`, `reset`, `assign`, `emplace`, `swap`) on a moved-from
-            // local variable (directly, via local reference, or via a tracked raw pointer alias)
-            // restore it to Valid instead of triggering Use-After-Move. Smart-pointer arrow calls
-            // (`up->clear()`) have an overloaded operator-> base and do NOT resolve as tracked
-            // raw-pointer aliases, so they still diagnose Use-After-Move on `up`.
+            const unsigned swap_param_idx =
+                (md && md->isExplicitObjectMemberFunction()) ? 1u : 0u;
+            const bool is_member_swap =
+                md && md->getIdentifier() && md->getName() == "swap" && obj &&
+                mcall->getNumArgs() == 1 && swap_param_idx < md->getNumParams() &&
+                md->getParamDecl(swap_param_idx)->getType()->isLValueReferenceType() &&
+                !md->getParamDecl(swap_param_idx)
+                     ->getType()
+                     .getNonReferenceType()
+                     .isConstQualified();
+
+            // Resetting methods (`clear`, `reset`, `assign`, `emplace`) and member `swap(other)`
+            // on a moved-from local variable (directly, via local reference, or via a tracked raw
+            // pointer alias) do not trigger Use-After-Move on the receiver (and for `swap`, on the
+            // swapped argument either). Smart-pointer arrow calls (`up->clear()`, `up->swap(...)`)
+            // have an overloaded operator-> base and do NOT resolve as tracked raw-pointer aliases,
+            // so they still diagnose Use-After-Move on `up`.
             const VarDecl* reset_vd = nullptr;
             bool skip_obj_uam_check = false;
-            if (md && md->getIdentifier() && is_resetting_method_name(md->getName()) && obj) {
+            if (is_member_swap) {
+                const MovableTargets obj_movable = is_arrow
+                                                       ? resolve_movable_ptr_targets(obj, st)
+                                                       : resolve_movable_targets(obj, st);
+                if (!obj_movable.vars.empty()) {
+                    skip_obj_uam_check = true;
+                }
+            } else if (md && md->getIdentifier() && is_resetting_method_name(md->getName()) &&
+                       obj) {
                 const MovableTargets obj_movable = is_arrow
                                                        ? resolve_movable_ptr_targets(obj, st)
                                                        : resolve_movable_targets(obj, st);
@@ -2186,13 +2834,22 @@ private:
                 check_and_transfer(mcall->getCallee(), st, emit_diags, current_fn, cfg_stmts,
                                    unevaluated_stmts, false);
             } else if (is_arrow) {
-                check_ptr_expr_without_target_uam(obj, st, emit_diags, current_fn, cfg_stmts,
-                                                  unevaluated_stmts);
+                check_ptr_expr_without_target_checks(obj, st, emit_diags, current_fn, cfg_stmts,
+                                                     unevaluated_stmts, /*skip_uam=*/true,
+                                                     /*skip_invalidated_alias=*/false);
             } else {
-                check_lvalue_without_target_uam(obj, st, emit_diags, current_fn, cfg_stmts,
-                                                unevaluated_stmts);
+                check_lvalue_without_target_checks(obj, st, emit_diags, current_fn, cfg_stmts,
+                                                   unevaluated_stmts, /*skip_uam=*/true,
+                                                   /*skip_invalidated_alias=*/false);
             }
-            for (const Expr* arg : mcall->arguments()) {
+            for (unsigned i = 0; i < mcall->getNumArgs(); ++i) {
+                const Expr* arg = mcall->getArg(i);
+                if (is_member_swap && i == 0 && !resolve_movable_targets(arg, st).vars.empty()) {
+                    check_lvalue_without_target_checks(arg, st, emit_diags, current_fn, cfg_stmts,
+                                                       unevaluated_stmts, /*skip_uam=*/true,
+                                                       /*skip_invalidated_alias=*/false);
+                    continue;
+                }
                 check_and_transfer(arg, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
                                    false);
             }
@@ -2218,8 +2875,22 @@ private:
                 }
             }
 
-            // Restore reset_vd to Valid after evaluating arguments.
-            if (reset_vd) {
+            // Exchange move/alias states for member `swap(other)`, or restore `reset_vd` to Valid.
+            if (is_member_swap) {
+                const MovableTargets obj_movable = is_arrow
+                                                       ? resolve_movable_ptr_targets(obj, st)
+                                                       : resolve_movable_targets(obj, st);
+                const MovableTargets arg_movable =
+                    resolve_movable_targets(mcall->getArg(0), st);
+                transfer_swap_move_states(obj_movable, arg_movable, st);
+
+                const AliasVarTargets obj_alias = is_arrow
+                                                      ? resolve_alias_var_ptr_targets(obj, st)
+                                                      : resolve_alias_var_targets(obj, st);
+                const AliasVarTargets arg_alias =
+                    resolve_alias_var_targets(mcall->getArg(0), st);
+                transfer_swap_alias_states(obj_alias, arg_alias, st);
+            } else if (reset_vd) {
                 st.move_states[reset_vd] = MoveState::Valid;
             }
 
@@ -2242,14 +2913,33 @@ private:
 
         if (const auto* call = dyn_cast<CallExpr>(s)) {
             const FunctionDecl* callee = call->getDirectCallee();
+            const bool is_free_swap =
+                callee && callee->getIdentifier() && callee->getName() == "swap" &&
+                call->getNumArgs() == 2 &&
+                (callee->isInStdNamespace() ||
+                 (callee->getNumParams() >= 2 &&
+                  callee->getParamDecl(0)->getType()->isLValueReferenceType() &&
+                  !callee->getParamDecl(0)->getType().getNonReferenceType().isConstQualified() &&
+                  callee->getParamDecl(1)->getType()->isLValueReferenceType() &&
+                  !callee->getParamDecl(1)->getType().getNonReferenceType().isConstQualified()));
+            const bool is_std_exchange =
+                callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                callee->getName() == "exchange" && call->getNumArgs() == 2;
 
             // Evaluate callee first.
             check_and_transfer(call->getCallee(), st, emit_diags, current_fn, cfg_stmts,
                                unevaluated_stmts, false);
 
-            // Evaluate arguments, skipping UAM warning for explicit SAFECPP_OUT_PARAM args.
+            // Evaluate arguments, skipping UAM warning for explicit SAFECPP_OUT_PARAM args and
+            // free `swap(a, b)` operands.
             for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                 const Expr* arg = call->getArg(i);
+                if (is_free_swap && !resolve_movable_targets(arg, st).vars.empty()) {
+                    check_lvalue_without_target_checks(arg, st, emit_diags, current_fn, cfg_stmts,
+                                                       unevaluated_stmts, /*skip_uam=*/true,
+                                                       /*skip_invalidated_alias=*/false);
+                    continue;
+                }
                 if (callee && param_is_out_param(callee, i)) {
                     const ParmVarDecl* param =
                         (i < callee->getNumParams()) ? callee->getParamDecl(i) : nullptr;
@@ -2257,13 +2947,17 @@ private:
                         param && param->getType().getCanonicalType()->isPointerType();
                     if (param_is_ptr) {
                         if (!resolve_movable_ptr_targets(arg, st).vars.empty()) {
-                            check_ptr_expr_without_target_uam(arg, st, emit_diags, current_fn,
-                                                              cfg_stmts, unevaluated_stmts);
+                            check_ptr_expr_without_target_checks(arg, st, emit_diags, current_fn,
+                                                                 cfg_stmts, unevaluated_stmts,
+                                                                 /*skip_uam=*/true,
+                                                                 /*skip_invalidated_alias=*/false);
                             continue;
                         }
                     } else if (!resolve_movable_targets(arg, st).vars.empty()) {
-                        check_lvalue_without_target_uam(arg, st, emit_diags, current_fn, cfg_stmts,
-                                                        unevaluated_stmts);
+                        check_lvalue_without_target_checks(arg, st, emit_diags, current_fn,
+                                                           cfg_stmts, unevaluated_stmts,
+                                                           /*skip_uam=*/true,
+                                                           /*skip_invalidated_alias=*/false);
                         continue;
                     }
                 }
@@ -2271,6 +2965,22 @@ private:
                                    false);
             }
             if (st.halted()) return;
+
+            // Capture incoming MoveState for `std::exchange(obj, new_val)` BEFORE `consume_moved_expr`
+            // marks `new_val` (if `std::move(q)`) as Moved.
+            MoveState exchange_incoming = MoveState::Valid;
+            if (is_std_exchange) {
+                const Expr* new_val = strip_place_casts(call->getArg(1));
+                while (const auto* inner_call = dyn_cast_or_null<CallExpr>(new_val)) {
+                    if (is_std_move_or_forward_call(inner_call) && inner_call->getNumArgs() == 1) {
+                        new_val = strip_place_casts(inner_call->getArg(0));
+                        continue;
+                    }
+                    break;
+                }
+                const MovableTargets val_targets = resolve_movable_targets(new_val, st);
+                exchange_incoming = compute_incoming_move_state(val_targets, st);
+            }
 
             // Check (c): std::async or SAFECPP_ASYNC_RETAINED sink.
             const bool is_std_async =
@@ -2306,22 +3016,55 @@ private:
                             if (!arg_vd->getType()->isReferenceType() &&
                                 arg_vd->getType()->isPointerType()) {
                                 st.ptr_aliases.erase(arg_vd);
+                                st.alias_ptrs.erase(arg_vd);
                             }
                         }
                     }
                 }
             }
 
-            // `swap(a, b)` (including `std::swap` and ADL `swap`) mutates both containers.
-            if (callee && callee->getIdentifier() && callee->getName() == "swap" &&
-                call->getNumArgs() == 2) {
+            // `std::exchange(obj, new_val)` replaces `obj` with `new_val`.
+            if (is_std_exchange) {
+                const MovableTargets obj_movable = resolve_movable_targets(call->getArg(0), st);
+                if (obj_movable.is_must_alias && obj_movable.vars.size() == 1) {
+                    st.move_states[obj_movable.vars[0]] = exchange_incoming;
+                } else {
+                    for (const VarDecl* v : obj_movable.vars) {
+                        MoveState old_s = st.lookup_move(v);
+                        if (old_s == MoveState::Unknown) old_s = MoveState::Valid;
+                        st.move_states[v] = join_move(old_s, exchange_incoming);
+                    }
+                }
+                const QualType arg0_ty =
+                    call->getArg(0)->getType().getNonReferenceType().getCanonicalType();
+                if (arg0_ty->isRecordType() && !is_non_owning_view_type(arg0_ty) &&
+                    !is_iterator_like_type(arg0_ty)) {
+                    ContainerKeyList cks;
+                    extract_container_keys(call->getArg(0), st, cks);
+                    st.invalidate_containers(cks);
+                }
+                const AliasVarTargets obj_alias = resolve_alias_var_targets(call->getArg(0), st);
+                if (obj_alias.is_must_alias && obj_alias.vars.size() == 1) {
+                    update_alias_for_var(obj_alias.vars[0], call->getArg(1), st);
+                } else {
+                    for (const VarDecl* tvd : obj_alias.vars) {
+                        weak_update_alias_for_var(tvd, call->getArg(1), st);
+                    }
+                }
+            }
+
+            // `swap(a, b)` (including `std::swap` and ADL `swap`) exchanges move/alias states and
+            // mutates both containers.
+            if (is_free_swap) {
+                const MovableTargets a0 = resolve_movable_targets(call->getArg(0), st);
+                const MovableTargets a1 = resolve_movable_targets(call->getArg(1), st);
+                transfer_swap_move_states(a0, a1, st);
+
+                const AliasVarTargets al0 = resolve_alias_var_targets(call->getArg(0), st);
+                const AliasVarTargets al1 = resolve_alias_var_targets(call->getArg(1), st);
+                transfer_swap_alias_states(al0, al1, st);
+
                 for (unsigned i = 0; i < 2; ++i) {
-                    const bool mutating_param =
-                        callee->isInStdNamespace() ||
-                        (i < callee->getNumParams() &&
-                         callee->getParamDecl(i)->getType()->isLValueReferenceType() &&
-                         !callee->getParamDecl(i)->getType().getNonReferenceType().isConstQualified());
-                    if (!mutating_param) continue;
                     ContainerKeyList cks;
                     extract_container_keys(call->getArg(i), st, cks);
                     st.invalidate_containers(cks);

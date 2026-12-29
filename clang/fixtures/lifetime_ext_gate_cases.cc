@@ -50,6 +50,13 @@ void swap(T& a, T& b) noexcept {
     b = std::move(tmp);
 }
 
+template <typename T, typename U = T>
+constexpr T exchange(T& obj, U&& new_value) {
+    T old_value = std::move(obj);
+    obj = std::forward<U>(new_value);
+    return old_value;
+}
+
 template <typename CharT>
 class [[clang::annotate("safecpp.allow_view_field")]] basic_string_view {
     const CharT* ptr_ = nullptr;
@@ -60,11 +67,21 @@ public:
     constexpr basic_string_view(const CharT* p) noexcept : ptr_(p), len_(0) {}
     constexpr basic_string_view(const CharT* p, size_t n) noexcept : ptr_(p), len_(n) {}
     constexpr const CharT* data() const noexcept { return ptr_; }
+    constexpr const CharT* begin() const noexcept { return ptr_; }
+    constexpr const CharT* end() const noexcept { return ptr_ + len_; }
     constexpr size_t size() const noexcept { return len_; }
     constexpr bool empty() const noexcept { return len_ == 0; }
     constexpr CharT operator[](size_t i) const noexcept { return ptr_[i]; }
     constexpr basic_string_view substr(size_t pos) const noexcept {
         return basic_string_view(ptr_ + pos, len_ > pos ? len_ - pos : 0);
+    }
+    constexpr void swap(basic_string_view& o) noexcept {
+        const auto* p = ptr_;
+        const auto n = len_;
+        ptr_ = o.ptr_;
+        len_ = o.len_;
+        o.ptr_ = p;
+        o.len_ = n;
     }
 };
 
@@ -273,6 +290,11 @@ public:
         return *this;
     }
     void reset(T* p = nullptr) { ptr_ = p; }
+    void swap(unique_ptr& o) noexcept {
+        T* p = ptr_;
+        ptr_ = o.ptr_;
+        o.ptr_ = p;
+    }
     T& operator*() const { return *ptr_; }
     T* operator->() const { return ptr_; }
     T* get() const { return ptr_; }
@@ -2879,6 +2901,628 @@ void bad_evaluated_typeid_invalidated_poly_iter(std::vector<PolyBase>& v) {
     auto it = v.begin();
     v.clear();
     use_type_info(typeid(*it)); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+// ============================================================================
+// Round-8 regressions:
+//   (1) Propagate alias rebinding through local references & pointers
+//   (2) Transfer move states between both operands of swap (and std::exchange)
+// ============================================================================
+
+// --- (1) Alias rebinding through local references & pointers ---
+
+int bad_alias_ref_rebind_iter_then_clear_use_orig(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    auto& r = it;
+    r = b.begin();
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_alias_ref_rebind_iter_then_clear_use_ref(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    auto& r = it;
+    r = b.begin();
+    b.clear();
+    return *r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_alias_ref_rebind_orig_then_clear_use_ref(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    auto& r = it;
+    it = b.begin();
+    b.clear();
+    return *r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_alias_const_ref_rebind_orig_then_clear_use_cref(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    const auto& cr = it;
+    it = b.begin();
+    b.clear();
+    return *cr; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_alias_chained_ref_rebind_use_orig_and_refs(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    auto& r1 = it;
+    auto& r2 = r1;
+    r2 = b.begin();
+    b.clear();
+    int x = *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    int y = *r1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    int z = *r2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return x + y + z;
+}
+
+int bad_alias_default_init_iter_ref_rebind(std::vector<int>& b) {
+    std::vector<int>::iterator it;
+    auto& r = it;
+    r = b.begin();
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_alias_ref_rebind_string_view(std::string& s1, std::string& s2) {
+    std::string_view sv = s1;
+    auto& rsv = sv;
+    rsv = s2;
+    s2.clear();
+    use_sv(sv); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_alias_ref_rebind_span(std::vector<int>& a, std::vector<int>& b) {
+    std::span<int> sp(a);
+    auto& rsp = sp;
+    rsp = b;
+    b.clear();
+    use_int(sp[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(rsp[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_alias_ref_rebind_elem_ptr(std::vector<int>& a, std::vector<int>& b) {
+    int* p = a.data();
+    auto& rp = p;
+    rp = b.data();
+    b.clear();
+    int x = *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    int y = *rp; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return x + y;
+}
+
+int bad_alias_ptr_rebind_iter_use_orig_and_ptr(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    auto* pit = &it;
+    *pit = b.begin();
+    b.clear();
+    int x = *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    int y = **pit; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return x + y;
+}
+
+int bad_alias_ptr_rebind_arrow_op_eq(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    auto* pit = &it;
+    pit->operator=(b.begin());
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_alias_ptr_rebind_string_view_arrow_use(std::string& s1, std::string& s2) {
+    std::string_view sv = s1;
+    auto* psv = &sv;
+    *psv = s2;
+    s2.clear();
+    use_int(static_cast<int>(psv->size())); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_alias_ptr_deref_ref_rebind(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    auto* pit = &it;
+    auto& r = *pit;
+    r = b.begin();
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_alias_may_alias_ref_rebind_weak_update(std::vector<int>& a, std::vector<int>& b,
+                                               std::vector<int>& c, bool cond) {
+    auto it1 = a.begin();
+    auto it2 = c.begin();
+    auto& r = cond ? it1 : it2;
+    r = b.begin();
+    b.clear();
+    int x = *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    int y = *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return x + y;
+}
+
+int bad_alias_may_alias_ref_keeps_old_origin(std::vector<int>& a, std::vector<int>& b,
+                                             std::vector<int>& c, bool cond) {
+    auto it1 = a.begin();
+    auto it2 = c.begin();
+    auto& r = cond ? it1 : it2;
+    r = b.begin();
+    a.clear();
+    return *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_alias_may_alias_ref_partial_clear_rebind(std::vector<int>& a, std::vector<int>& b,
+                                                 std::vector<int>& c, bool cond) {
+    auto it1 = a.begin();
+    auto it2 = c.begin();
+    auto& r = cond ? it1 : it2;
+    a.clear();
+    r = b.begin();
+    return *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_alias_may_alias_ptr_cfg_join_rebind(std::vector<int>& a, std::vector<int>& b,
+                                            std::vector<int>& c, bool cond) {
+    auto it1 = a.begin();
+    auto it2 = c.begin();
+    auto* pit = &it1;
+    if (cond) pit = &it2;
+    *pit = b.begin();
+    b.clear();
+    int x = *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    int y = *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return x + y;
+}
+
+void bad_alias_elem_ref_assign_still_warns(std::vector<int>& a) {
+    int& elem = a[0];
+    int& r = elem;
+    a.clear();
+    r = 5; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_alias_swap_iters_and_views(std::vector<int>& a, std::vector<int>& b,
+                                   std::string& s1, std::string& s2) {
+    auto it1 = a.begin();
+    auto it2 = b.begin();
+    std::swap(it1, it2);
+    b.clear();
+    std::string_view sv1 = s1;
+    std::string_view sv2 = s2;
+    sv1.swap(sv2);
+    s2.clear();
+    use_sv(sv1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_alias_ref_strong_rebind_clears_old_origin(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    auto& r = it;
+    r = b.begin();
+    a.clear();
+    return *it + *r;
+}
+
+int ok_alias_ref_strong_rebind_after_invalidation(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    auto& r = it;
+    a.clear();
+    r = b.begin();
+    return *it + *r;
+}
+
+int ok_alias_const_ref_orig_rebind_after_invalidation(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    const auto& cr = it;
+    a.clear();
+    it = b.begin();
+    return *cr;
+}
+
+int ok_alias_ptr_strong_rebind_after_invalidation(std::vector<int>& a, std::vector<int>& b) {
+    auto it = a.begin();
+    auto* pit = &it;
+    a.clear();
+    *pit = b.begin();
+    return *it + **pit;
+}
+
+int ok_alias_bind_ref_and_ptr_after_invalidation_then_rebind(std::vector<int>& a,
+                                                             std::vector<int>& b) {
+    auto it = a.begin();
+    a.clear();
+    auto& r = it;
+    auto* pit = &r;
+    *pit = b.begin();
+    return *it;
+}
+
+void ok_alias_ref_string_view_rebind_to_literal(std::string& s1) {
+    std::string_view sv = s1;
+    auto& rsv = sv;
+    rsv = "static";
+    s1.clear();
+    use_sv(sv);
+    use_sv(rsv);
+}
+
+int ok_alias_ptr_inspect_without_deref_after_invalidation(std::vector<int>& a,
+                                                          std::vector<int>& b) {
+    auto it = a.begin();
+    auto* pit = &it;
+    a.clear();
+    if (pit != nullptr) {
+        observe_raw_ptr(pit);
+    }
+    *pit = b.begin();
+    return *it;
+}
+
+int ok_alias_value_copy_not_affected_by_rebind(std::vector<int>& a, std::vector<int>& b) {
+    auto it1 = a.begin();
+    auto it2 = it1;
+    it2 = b.begin();
+    b.clear();
+    return *it1;
+}
+
+int bad_alias_ref_branch_rebind_then_clear(std::vector<int>& a, std::vector<int>& b, bool cond) {
+    auto it = a.begin();
+    auto& r = it;
+    if (cond) {
+        r = b.begin();
+    }
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_alias_ref_both_branches_rebind_after_clear(std::vector<int>& a, std::vector<int>& b,
+                                                  std::vector<int>& c, bool cond) {
+    auto it = a.begin();
+    auto& r = it;
+    a.clear();
+    if (cond) {
+        r = b.begin();
+    } else {
+        r = c.begin();
+    }
+    return *it + *r;
+}
+
+int ok_alias_ptr_reassigned_after_invalidation_then_rebind(std::vector<int>& a,
+                                                           std::vector<int>& b) {
+    auto it = a.begin();
+    std::vector<int>::iterator* pit = nullptr;
+    a.clear();
+    pit = &it;
+    *pit = b.begin();
+    return *it;
+}
+
+// --- (2) Transfer move states between both operands of swap & std::exchange ---
+
+struct AdlMovable {
+    int val = 0;
+    AdlMovable() = default;
+    explicit AdlMovable(int v) : val(v) {}
+    ~AdlMovable() {}
+    AdlMovable(AdlMovable&& o) noexcept : val(o.val) { o.val = 0; }
+    AdlMovable& operator=(AdlMovable&& o) noexcept {
+        val = o.val;
+        o.val = 0;
+        return *this;
+    }
+    friend void swap(AdlMovable& a, AdlMovable& b) noexcept {
+        int tmp = a.val;
+        a.val = b.val;
+        b.val = tmp;
+    }
+};
+
+int bad_swap_member_unique_ptr_transfers_moved() {
+    auto p = std::make_unique<int>(1);
+    auto saved = std::move(p);
+    auto q = std::make_unique<int>(2);
+    p.swap(q);
+    (void)saved;
+    return *q; // expected-warning {{use of object after std::move}}
+}
+
+int bad_swap_member_reversed_unique_ptr_transfers_moved() {
+    auto p = std::make_unique<int>(1);
+    auto saved = std::move(p);
+    auto q = std::make_unique<int>(2);
+    q.swap(p);
+    (void)saved;
+    return *q; // expected-warning {{use of object after std::move}}
+}
+
+int bad_swap_member_via_ref_and_ptr() {
+    auto p = std::make_unique<int>(1);
+    auto saved = std::move(p);
+    auto q = std::make_unique<int>(2);
+    auto& rp = p;
+    auto* pq = &q;
+    rp.swap(*pq);
+    (void)saved;
+    return *q; // expected-warning {{use of object after std::move}}
+}
+
+int bad_swap_member_via_arrow_ptr() {
+    auto p = std::make_unique<int>(1);
+    auto saved = std::move(p);
+    auto q = std::make_unique<int>(2);
+    auto* pp = &p;
+    pp->swap(q);
+    (void)saved;
+    return *q; // expected-warning {{use of object after std::move}}
+}
+
+int bad_swap_std_swap_transfers_moved() {
+    auto p = std::make_unique<int>(1);
+    auto saved = std::move(p);
+    auto q = std::make_unique<int>(2);
+    std::swap(p, q);
+    (void)saved;
+    return *q; // expected-warning {{use of object after std::move}}
+}
+
+int bad_swap_std_swap_reversed_transfers_moved() {
+    auto p = std::make_unique<int>(1);
+    auto saved = std::move(p);
+    auto q = std::make_unique<int>(2);
+    std::swap(q, p);
+    (void)saved;
+    return *q; // expected-warning {{use of object after std::move}}
+}
+
+void bad_swap_adl_swap_transfers_moved() {
+    AdlMovable a(1);
+    AdlMovable saved(std::move(a));
+    AdlMovable b(2);
+    swap(a, b);
+    (void)saved;
+    use_int(b.val); // expected-warning {{use of object after std::move}}
+}
+
+int bad_swap_self_swap_keeps_moved() {
+    auto p = std::make_unique<int>(1);
+    auto saved = std::move(p);
+    p.swap(p);
+    std::swap(p, p);
+    auto& rp = p;
+    rp.swap(p);
+    (void)saved;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_swap_both_moved_stays_moved() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::make_unique<int>(2);
+    auto s1 = std::move(p);
+    auto s2 = std::move(q);
+    p.swap(q);
+    (void)s1;
+    (void)s2;
+    int x = *p; // expected-warning {{use of object after std::move}}
+    int y = *q; // expected-warning {{use of object after std::move}}
+    return x + y;
+}
+
+int bad_swap_may_alias_source_transfers_and_keeps_moved(bool cond) {
+    auto p = std::make_unique<int>(1);
+    auto q = std::make_unique<int>(2);
+    auto m = std::make_unique<int>(3);
+    auto& r = cond ? p : q;
+    auto saved = std::move(p);
+    m.swap(r);
+    (void)saved;
+    int x = *m; // expected-warning {{use of object after std::move}}
+    int y = *p; // expected-warning {{use of object after std::move}}
+    return x + y;
+}
+
+int bad_swap_may_alias_target_receives_moved(bool cond) {
+    auto p = std::make_unique<int>(1);
+    auto q = std::make_unique<int>(2);
+    auto m = std::make_unique<int>(3);
+    auto& r = cond ? p : q;
+    auto saved = std::move(m);
+    m.swap(r);
+    (void)saved;
+    int x = *p; // expected-warning {{use of object after std::move}}
+    int y = *q; // expected-warning {{use of object after std::move}}
+    return x + y;
+}
+
+int bad_swap_may_alias_with_param_partial_restore(std::unique_ptr<int>& param,
+                                                  std::unique_ptr<int>& other,
+                                                  bool cond) {
+    auto p = std::make_unique<int>(1);
+    auto& r = cond ? p : param;
+    auto saved = std::move(p);
+    r.swap(other);
+    (void)saved;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+void bad_swap_smart_ptr_arrow_still_warns(std::string* raw, std::string& other) {
+    std::unique_ptr<std::string> up(raw);
+    auto saved = std::move(up);
+    (void)saved;
+    up->swap(other); // expected-warning {{use of object after std::move}}
+}
+
+int bad_exchange_with_moved_val() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::make_unique<int>(2);
+    auto saved = std::move(q);
+    (void)saved;
+    auto old = std::exchange(p, std::move(q)); // expected-warning {{use of object after std::move}}
+    (void)old;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_exchange_on_moved_target() {
+    auto p = std::make_unique<int>(1);
+    auto saved = std::move(p);
+    (void)saved;
+    auto old = std::exchange(p, std::make_unique<int>(2)); // expected-warning {{use of object after std::move}}
+    return *old;
+}
+
+int ok_swap_member_unique_ptr_use_restored() {
+    auto p = std::make_unique<int>(1);
+    auto saved = std::move(p);
+    auto q = std::make_unique<int>(2);
+    p.swap(q);
+    (void)saved;
+    return *p;
+}
+
+int ok_swap_member_reversed_use_restored() {
+    auto p = std::make_unique<int>(1);
+    auto saved = std::move(p);
+    auto q = std::make_unique<int>(2);
+    q.swap(p);
+    (void)saved;
+    return *p;
+}
+
+int ok_swap_std_swap_use_restored() {
+    auto p = std::make_unique<int>(1);
+    auto saved = std::move(p);
+    auto q = std::make_unique<int>(2);
+    std::swap(p, q);
+    int x = *p;
+    auto q2 = std::make_unique<int>(3);
+    std::swap(q2, q);
+    (void)saved;
+    return x + *q;
+}
+
+void ok_swap_adl_swap_use_restored() {
+    AdlMovable a(1);
+    AdlMovable saved(std::move(a));
+    AdlMovable b(2);
+    swap(a, b);
+    (void)saved;
+    use_int(a.val);
+}
+
+int ok_swap_with_untracked_param_restores(std::unique_ptr<int>& param) {
+    auto p = std::make_unique<int>(1);
+    auto s1 = std::move(p);
+    p.swap(param);
+    int x = *p;
+
+    auto s2 = std::move(p);
+    param.swap(p);
+    int y = *p;
+
+    auto s3 = std::move(p);
+    std::swap(p, param);
+    int z = *p;
+
+    auto s4 = std::move(p);
+    std::swap(param, p);
+    int w = *p;
+
+    (void)s1;
+    (void)s2;
+    (void)s3;
+    (void)s4;
+    return x + y + z + w;
+}
+
+int ok_swap_via_ref_and_ptr_use_restored() {
+    auto p = std::make_unique<int>(1);
+    auto saved = std::move(p);
+    auto q = std::make_unique<int>(2);
+    auto& rp = p;
+    auto* pp = &p;
+    rp.swap(q);
+    int x = *p;
+    auto s2 = std::move(p);
+    auto q2 = std::make_unique<int>(3);
+    pp->swap(q2);
+    (void)saved;
+    (void)s2;
+    return x + *p;
+}
+
+int ok_swap_both_valid_both_usable() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::make_unique<int>(2);
+    p.swap(q);
+    std::swap(p, q);
+    return *p + *q;
+}
+
+int ok_swap_may_alias_both_valid_restores_moved(bool cond) {
+    auto p = std::make_unique<int>(1);
+    auto q = std::make_unique<int>(2);
+    auto m = std::make_unique<int>(3);
+    auto saved = std::move(m);
+    auto& r = cond ? p : q;
+    m.swap(r);
+    (void)saved;
+    return *m;
+}
+
+int ok_swap_then_re_reset_other() {
+    auto p = std::make_unique<int>(1);
+    auto saved = std::move(p);
+    auto q = std::make_unique<int>(2);
+    p.swap(q);
+    q = std::make_unique<int>(3);
+    (void)saved;
+    return *p + *q;
+}
+
+int ok_exchange_valid_with_new_val() {
+    auto p = std::make_unique<int>(1);
+    auto old = std::exchange(p, std::make_unique<int>(2));
+    return *p + *old;
+}
+
+int ok_exchange_valid_with_moved_from_valid() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::make_unique<int>(2);
+    auto old = std::exchange(p, std::move(q));
+    return *p + *old;
+}
+
+int bad_swap_loop_alternating_moved(int n) {
+    auto p = std::make_unique<int>(1);
+    auto saved = std::move(p);
+    auto q = std::make_unique<int>(2);
+    for (int i = 0; i < n; ++i) {
+        p.swap(q);
+    }
+    (void)saved;
+    int x = *p; // expected-warning {{use of object after std::move}}
+    int y = *q; // expected-warning {{use of object after std::move}}
+    return x + y;
+}
+
+int ok_swap_double_swap_restores_q_moves_p() {
+    auto p = std::make_unique<int>(1);
+    auto saved = std::move(p);
+    auto q = std::make_unique<int>(2);
+    p.swap(q);
+    p.swap(q);
+    (void)saved;
+    return *q;
+}
+
+int bad_swap_local_containers_transfers_move_and_invalidates_iter() {
+    std::vector<int> a;
+    std::vector<int> b;
+    auto it = b.begin();
+    auto saved = std::move(a);
+    std::swap(a, b);
+    (void)saved;
+    int x = static_cast<int>(a.size());
+    int y = static_cast<int>(b.size()); // expected-warning {{use of object after std::move}}
+    int z = *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return x + y + z;
 }
 
 }  // namespace lifetime_ext_tests

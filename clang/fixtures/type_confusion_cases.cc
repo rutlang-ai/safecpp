@@ -8151,6 +8151,24 @@ int ok_enclosing_constructor_established_common_sequence() {
     return h.u.b.x;
 }
 
+union RecordCtorCopyU { int a; float b; };
+struct RecordCtorCopyHolder {
+    RecordCtorCopyU u;
+    RecordCtorCopyU v;
+    constexpr RecordCtorCopyHolder() : u{.a = 42}, v(u) {}
+};
+
+constexpr int ok_record_constructor_copy_sibling_union() {
+    RecordCtorCopyHolder h;
+    return h.v.a;
+}
+static_assert(ok_record_constructor_copy_sibling_union() == 42);
+
+int reject_record_constructor_copy_sibling_inactive() {
+    RecordCtorCopyHolder h;
+    return h.v.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
 union EnclosingCtorWriteU { int a; float b; };
 struct EnclosingCtorLaterInitializerWrite {
     EnclosingCtorWriteU u;

@@ -2033,7 +2033,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             const RecordDecl* target_rd = target_type.getCanonicalType()->getAsRecordDecl();
             if (target_rd && record_contains_union(target_rd)) {
                 seed_union_from_init(state, child, target_type, init->getInit(), false, false,
-                                     depth + 1);
+                                     depth + 1, nullptr, &prefix);
             }
         }
     }

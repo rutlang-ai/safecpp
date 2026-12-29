@@ -6691,6 +6691,315 @@ int good_r17_deep_nested_val_holder_by_value_capture(R17DeepValHolder d, std::op
 }
 
 // ============================================================================
+// 8r. Round-18: conditional bool/optional ref escapes, default args/inits,
+//     and explicit member operator calls on optional/expected
+// ============================================================================
+
+static std::optional<int> r18_default_arg_opt;
+
+void r18_consume_default(int x = *r18_default_arg_opt) { (void)x; }
+void r18_mutate_default(int x = (r18_default_arg_opt.reset(), 0)) { (void)x; }
+void r18_two_defaults(int a = (r18_default_arg_opt.reset(), 0), int b = *r18_default_arg_opt) {
+    (void)a;
+    (void)b;
+}
+void r18_safe_ternary_default(int x = r18_default_arg_opt.has_value() ? *r18_default_arg_opt : 0) {
+    (void)x;
+}
+void r18_sizeof_default(int x = static_cast<int>(sizeof(*r18_default_arg_opt))) { (void)x; }
+
+struct R18DefaultCtorArg {
+    explicit R18DefaultCtorArg(int x = *r18_default_arg_opt) { (void)x; }
+};
+
+struct R18DefaultInitDeref {
+    int x = *r18_default_arg_opt;
+};
+
+struct R18DefaultInitOwnField {
+    std::optional<int> o;
+    int x = *o;
+};
+
+struct R18Point {
+    int x = 1;
+};
+
+// --- Finding 1: conditional bool& / optional& / record& escapes ---
+
+int bad_r18_conditional_bool_ref_escape(bool cond, std::optional<int> opt) {
+    bool ok = false, other = false;
+    bool& r = cond ? ok : other;
+    ok = opt.has_value();
+    r = true;
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r18_conditional_bool_ref_compound_assign(bool cond, std::optional<int> opt) {
+    bool ok = false, other = false;
+    bool& r = cond ? ok : other;
+    ok = opt.has_value();
+    r |= true;
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r18_conditional_bool_ref_std_swap(bool cond, std::optional<int> opt) {
+    bool ok = false, other = false;
+    bool& r = cond ? ok : other;
+    ok = opt.has_value();
+    std::swap(r, other);
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r18_conditional_bool_ref_mutated_via_referent(bool cond, std::optional<int> opt) {
+    bool ok = false, other = false;
+    bool& r = cond ? ok : other;
+    r = opt.has_value();
+    ok = true;
+    if (r) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r18_conditional_bool_ptr_escape(bool cond, std::optional<int> opt) {
+    bool ok = false, other = false;
+    bool* p = cond ? &ok : &other;
+    ok = opt.has_value();
+    *p = true;
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r18_conditional_opt_ref_escape(bool cond) {
+    std::optional<int> a, b;
+    std::optional<int>& r = cond ? a : b;
+    a.emplace(1);
+    r.reset();
+    return *a;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r18_conditional_opt_ptr_escape(bool cond) {
+    std::optional<int> a, b;
+    std::optional<int>* p = cond ? &a : &b;
+    a.emplace(1);
+    p->reset();
+    return *a;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r18_conditional_record_ref_escape(bool cond) {
+    OptBox b1, b2;
+    OptBox& rb = cond ? b1 : b2;
+    b1.opt.emplace(1);
+    rb.opt.reset();
+    return *b1.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int good_r18_conditional_bool_ref_no_write(bool cond, std::optional<int> opt) {
+    bool ok = false, other = false;
+    bool& r = cond ? ok : other;
+    ok = opt.has_value();
+    (void)r;
+    if (ok) {
+        return *opt;
+    }
+    return 0;
+}
+
+int good_r18_conditional_const_bool_ref(bool cond, std::optional<int> opt) {
+    bool ok = false, other = false;
+    const bool& r = cond ? ok : other;
+    ok = opt.has_value();
+    (void)r;
+    if (ok) {
+        return *opt;
+    }
+    return 0;
+}
+
+int good_r18_non_aliased_bool_ref(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    bool other = false;
+    bool& r = other;
+    r = true;
+    if (ok) {
+        return *opt;
+    }
+    return 0;
+}
+
+int good_r18_non_aliased_opt_ref() {
+    std::optional<int> a, b;
+    std::optional<int>& r = b;
+    a.emplace(1);
+    r.reset();
+    return *a;
+}
+
+// --- Finding 2: evaluated default arguments and default member initializers ---
+
+void bad_r18_default_arg_unchecked_deref() {
+    r18_consume_default();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r18_default_arg_side_effect_resets_global() {
+    r18_default_arg_opt.emplace(1);
+    r18_mutate_default();
+    return *r18_default_arg_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+void bad_r18_default_arg_chain_reset_then_deref() {
+    r18_default_arg_opt.emplace(1);
+    r18_two_defaults();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+void bad_r18_ctor_default_arg_unchecked_deref() {
+    R18DefaultCtorArg s;  // expected-warning {{unchecked dereference of optional/expected value}}
+    (void)s;
+}
+
+int bad_r18_default_init_unchecked_deref() {
+    R18DefaultInitDeref s{};  // expected-warning {{unchecked dereference of optional/expected value}}
+    return s.x;
+}
+
+void good_r18_default_arg_engaged_before_call() {
+    r18_default_arg_opt.emplace(42);
+    r18_consume_default();
+}
+
+void good_r18_default_arg_explicit_override() {
+    r18_consume_default(7);
+}
+
+void good_r18_default_arg_guarded_ternary() {
+    r18_safe_ternary_default();
+}
+
+void good_r18_default_arg_unevaluated_sizeof() {
+    r18_sizeof_default();
+}
+
+int good_r18_default_init_engaged_before_brace() {
+    r18_default_arg_opt.emplace(9);
+    R18DefaultInitDeref s{};
+    return s.x;
+}
+
+int good_r18_default_init_own_field_aggregate_init() {
+    R18DefaultInitOwnField s{std::optional<int>(1)};
+    return s.x;
+}
+
+// --- Finding 3: explicit member operator calls on optional/expected ---
+
+int bad_r18_explicit_operator_star(std::optional<int> opt) {
+    return opt.operator*();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r18_explicit_operator_arrow(std::optional<R18Point> opt) {
+    return opt.operator->()->x;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r18_explicit_ptr_operator_star(std::optional<int>* p) {
+    return p->operator*();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r18_explicit_expected_operator_star(std::expected<int, int> exp) {
+    return exp.operator*();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r18_explicit_expected_operator_arrow(std::expected<R18Point, int> exp) {
+    return exp.operator->()->x;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r18_explicit_operator_assign_nullopt() {
+    std::optional<int> opt = 1;
+    opt.operator=(std::nullopt);
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r18_explicit_operator_assign_nullopt_then_explicit_star() {
+    std::optional<int> opt = 1;
+    opt.operator=(std::nullopt);
+    return opt.operator*();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r18_explicit_expected_operator_assign_unexpected() {
+    std::expected<int, int> exp = 1;
+    exp.operator=(std::unexpected(2));
+    return exp.operator*();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r18_explicit_temp_empty_operator_star() {
+    return std::optional<int>().operator*();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int good_r18_explicit_operator_star_when_engaged(std::optional<int> opt) {
+    if (opt.operator bool()) {
+        return opt.operator*();
+    }
+    return 0;
+}
+
+int good_r18_explicit_operator_arrow_when_engaged(std::optional<R18Point> opt) {
+    if (opt.has_value()) {
+        return opt.operator->()->x;
+    }
+    return 0;
+}
+
+int good_r18_explicit_ptr_operator_star_when_engaged(std::optional<int>* p) {
+    if (p->has_value()) {
+        return p->operator*();
+    }
+    return 0;
+}
+
+int good_r18_explicit_expected_operator_star_when_engaged(std::expected<int, int> exp) {
+    if (exp.operator bool()) {
+        return exp.operator*();
+    }
+    return 0;
+}
+
+int good_r18_explicit_operator_assign_value() {
+    std::optional<int> opt;
+    opt.operator=(42);
+    return opt.operator*();
+}
+
+int good_r18_explicit_operator_assign_engaged_copy() {
+    std::optional<int> a = 5;
+    std::optional<int> b;
+    b.operator=(a);
+    return b.operator*();
+}
+
+int good_r18_explicit_operator_bool_cached_pred(std::optional<int> opt) {
+    bool ok = opt.operator bool();
+    if (ok) {
+        return opt.operator*();
+    }
+    return 0;
+}
+
+int good_r18_explicit_temp_engaged_operator_star() {
+    return std::make_optional(5).operator*();
+}
+
+// ============================================================================
 // 9a. SAFECPP_OUT_PARAM definite-write check via CFG
 // ============================================================================
 

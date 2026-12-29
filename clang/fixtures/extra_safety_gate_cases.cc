@@ -2534,6 +2534,433 @@ int good_raii_rechecked_after_scope_exit() {
 }
 
 // ============================================================================
+// 8f. Optional/expected CFG propagation into local exception handlers
+// ============================================================================
+
+void opt_may_throw();
+int opt_may_throw_int();
+void opt_may_throw_mutating(std::optional<int>& o);
+void opt_noexcept_helper() noexcept;
+[[noreturn]] void opt_noreturn_throwing();
+[[noreturn]] void opt_noreturn_noexcept() noexcept;
+
+struct ThrowingVal {
+    int x;
+    ThrowingVal(int v) : x(v) {
+        if (v < 0) throw 1;
+    }
+};
+
+struct ConstThrowingObj {
+    void may_throw() const;
+};
+
+// Positive cases (must warn)
+int bad_try_throw_caught_empty() {
+    std::optional<int> opt;
+    try {
+        throw 1;
+    } catch (...) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+}
+
+int bad_try_throw_skips_later_emplace() {
+    std::optional<int> opt;
+    try {
+        throw 1;
+        opt.emplace(1);
+    } catch (...) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_try_may_throw_caught_empty() {
+    std::optional<int> opt;
+    try {
+        opt_may_throw();
+    } catch (...) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_try_reset_then_may_throw() {
+    std::optional<int> opt = 1;
+    try {
+        opt.reset();
+        opt_may_throw();
+    } catch (...) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_try_may_throw_mutating_arg() {
+    std::optional<int> opt = 1;
+    try {
+        opt_may_throw_mutating(opt);
+    } catch (...) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_try_emplace_arg_throws() {
+    std::optional<int> opt;
+    try {
+        opt.emplace(opt_may_throw_int());
+    } catch (...) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return *opt;
+}
+
+int bad_try_throwing_emplace_leaves_empty() {
+    std::optional<ThrowingVal> opt(std::in_place, 1);
+    try {
+        opt.emplace(-1);
+    } catch (...) {
+        return opt->x;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return opt->x;
+}
+
+int bad_try_raii_guard_unwinds_on_throw() {
+    std::optional<int> opt;
+    try {
+        OptResetGuard guard{opt};
+        opt.emplace(1);
+        throw 1;
+    } catch (...) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+}
+
+int bad_try_raii_guard_unwinds_on_const_throw(const ConstThrowingObj& obj) {
+    std::optional<int> opt;
+    try {
+        OptResetGuard guard{opt};
+        opt.emplace(1);
+        obj.may_throw();
+    } catch (...) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_try_noreturn_throwing_caught() {
+    std::optional<int> opt;
+    try {
+        opt_noreturn_throwing();
+    } catch (...) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+}
+
+int bad_try_if_empty_throw_then_may_throw(std::optional<int> opt) {
+    try {
+        if (!opt) throw 1;
+        opt_may_throw();
+    } catch (...) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return *opt;
+}
+
+int bad_try_nested_catch() {
+    std::optional<int> opt;
+    try {
+        try {
+            throw 1;
+        } catch (const char*) {
+            return 0;
+        }
+    } catch (...) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+}
+
+int bad_try_rethrow_caught() {
+    std::optional<int> opt;
+    try {
+        try {
+            throw 1;
+        } catch (...) {
+            throw;
+        }
+    } catch (...) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+}
+
+int bad_try_catch_resets_then_fallthrough() {
+    std::optional<int> opt = 1;
+    try {
+        opt_may_throw();
+    } catch (...) {
+        opt.reset();
+    }
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_try_expected_throw_caught_empty() {
+    std::expected<int, int> exp = std::unexpected(1);
+    try {
+        throw 1;
+    } catch (...) {
+        return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+}
+
+int bad_try_catch_optional_exception_var() {
+    try {
+        throw std::optional<int>{};
+    } catch (std::optional<int> e) {
+        return *e;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+}
+
+// Negative cases (must NOT warn)
+int good_try_engaged_before_may_throw(std::optional<int> opt) {
+    if (opt) {
+        try {
+            opt_may_throw();
+        } catch (...) {
+            return *opt;
+        }
+    }
+    return 0;
+}
+
+int good_try_engaged_before_throw(std::optional<int> opt) {
+    if (!opt) return 0;
+    try {
+        throw 1;
+    } catch (...) {
+        return *opt;
+    }
+}
+
+int good_try_emplace_int_then_throw() {
+    std::optional<int> opt;
+    try {
+        opt.emplace(42);
+        throw 1;
+    } catch (...) {
+        return *opt;
+    }
+}
+
+int good_try_throw_does_not_fallthrough(bool cond) {
+    std::optional<int> opt;
+    try {
+        if (cond) {
+            throw 1;
+        } else {
+            opt.emplace(7);
+        }
+        return *opt;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int good_try_catch_emplaces_before_fallthrough() {
+    std::optional<int> opt;
+    try {
+        opt_may_throw();
+        opt.emplace(1);
+    } catch (...) {
+        opt.emplace(2);
+    }
+    return *opt;
+}
+
+int good_try_noexcept_ops_filter_spurious_eh(std::optional<int> opt) {
+    if (!opt) {
+        try {
+            opt.emplace(42);
+            opt_noexcept_helper();
+        } catch (...) {
+        }
+    }
+    return *opt;
+}
+
+int good_try_noreturn_noexcept_does_not_enter_catch(std::optional<int> opt) {
+    try {
+        opt_noreturn_noexcept();
+    } catch (...) {
+        return *opt;
+    }
+    return 0;
+}
+
+// ============================================================================
+// 8g. Argument side effects in emplace, value_or, reset, operator=, and ctors
+// ============================================================================
+
+struct ClearOptCtor {
+    ClearOptCtor(std::optional<int>& o) { o.reset(); }
+};
+
+struct ClearOptNothrowCtor {
+    ClearOptNothrowCtor(std::optional<int>& o) noexcept { o.reset(); }
+};
+
+struct ClearOptPtrCtor {
+    ClearOptPtrCtor(std::optional<int>* o) { o->reset(); }
+};
+
+struct ClearGlobalOptCtor {
+    ClearGlobalOptCtor() { g_erased_opt.reset(); }
+};
+
+struct ReadConstOptCtor {
+    int v;
+    ReadConstOptCtor(const std::optional<int>& o) : v(o.value_or(0)) {}
+};
+
+// Positive cases (must warn)
+int bad_emplace_ctor_resets_arg() {
+    std::optional<int> o = 1;
+    std::optional<ClearOptCtor> v;
+    v.emplace(o);
+    (void)*v;
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_emplace_ptr_ctor_resets_arg() {
+    std::optional<int> o = 1;
+    std::optional<ClearOptPtrCtor> v;
+    v.emplace(&o);
+    (void)*v;
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_emplace_ctor_resets_global() {
+    g_erased_opt.emplace(1);
+    std::optional<ClearGlobalOptCtor> v;
+    v.emplace();
+    (void)*v;
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_inplace_ctor_resets_arg() {
+    std::optional<int> o = 1;
+    std::optional<ClearOptCtor> v(std::in_place, o);
+    (void)*v;
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_converting_ctor_resets_arg() {
+    std::optional<int> o = 1;
+    std::optional<ClearOptCtor> v(o);
+    (void)*v;
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_expected_emplace_resets_arg() {
+    std::optional<int> o = 1;
+    std::expected<ClearOptNothrowCtor, int> e = std::unexpected(0);
+    e.emplace(o);
+    (void)*e;
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_expected_inplace_ctor_resets_arg() {
+    std::optional<int> o = 1;
+    std::expected<ClearOptCtor, int> e(std::in_place, o);
+    (void)*e;
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_assign_ctor_resets_arg() {
+    std::optional<int> o = 1;
+    std::optional<ClearOptCtor> v;
+    v = o;
+    (void)*v;
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_value_or_ctor_resets_arg() {
+    std::optional<int> o = 1;
+    std::optional<ClearOptCtor> v;
+    (void)v.value_or(o);
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_reset_destroys_mutating_guard() {
+    std::optional<int> o = 1;
+    std::optional<OptResetGuard> v;
+    v.emplace(o);
+    o.emplace(2);
+    v.reset();
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_nullopt_assign_destroys_mutating_guard() {
+    std::optional<int> o = 1;
+    std::optional<OptResetGuard> v;
+    v.emplace(o);
+    o.emplace(2);
+    v = std::nullopt;
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_const_opt_transform_resets_other(const std::optional<int>& c) {
+    std::optional<int> o = 1;
+    (void)c.transform([&o](int x) {
+        o.reset();
+        return x;
+    });
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_const_opt_transform_resets_global(const std::optional<int>& c) {
+    g_erased_opt.emplace(1);
+    (void)c.transform([](int x) {
+        g_erased_opt.reset();
+        return x;
+    });
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (must NOT warn)
+int good_emplace_const_arg_preserves_arg() {
+    const std::optional<int> o = 1;
+    std::optional<ReadConstOptCtor> v;
+    v.emplace(o);
+    return *o + v->v;
+}
+
+int good_emplace_unrelated_local_preserved() {
+    std::optional<int> safe = 1;
+    std::optional<int> o = 1;
+    std::optional<ClearOptCtor> v;
+    v.emplace(o);
+    (void)*v;
+    return *safe;
+}
+
+int good_opt_move_assign_preserves_src() {
+    std::optional<int> a = 1;
+    std::optional<int> b;
+    b = std::move(a);
+    return *a + *b;
+}
+
+int good_opt_scalar_emplace_preserves_bool_fact(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    std::optional<bool> b;
+    b.emplace(ok);
+    if (ok) return *opt;
+    return 0;
+}
+
+// ============================================================================
 // 9a. SAFECPP_OUT_PARAM definite-write check via CFG
 // ============================================================================
 
@@ -2876,6 +3303,133 @@ void out_void_alias_survives_out_rebind(SAFECPP_OUT_PARAM int* out) {
     int* alias = out;
     out = &local;
     *alias = 9;
+}
+
+// Pointer arithmetic / non-zero indexing invalidation (positive cases: must warn)
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_ptr_alias_preinc_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    ++alias;
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_ptr_alias_postinc_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    alias++;
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_ptr_alias_predec_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    --alias;
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_ptr_alias_postdec_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    alias--;
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_ptr_alias_add_assign_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    alias += 1;
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_ptr_alias_sub_assign_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    alias -= 1;
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_direct_preinc_unwritten(SAFECPP_OUT_PARAM int* out) {
+    ++out;
+    *out = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_direct_add_assign_unwritten(SAFECPP_OUT_PARAM int* out) {
+    out += 1;
+    *out = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_ptr_alias_nonzero_subscript_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    alias[1] = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_direct_nonzero_subscript_unwritten(SAFECPP_OUT_PARAM int* out) {
+    out[1] = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_ptr_alias_dynamic_subscript_unwritten(SAFECPP_OUT_PARAM int* out, int idx) {
+    int* alias = out;
+    alias[idx] = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_ptr_ref_alias_preinc_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    int*& ref_alias = alias;
+    ++ref_alias;
+    *alias = 1;
+}
+
+// Pointer arithmetic / zero indexing (negative cases: must NOT warn)
+
+void out_void_ptr_alias_zero_subscript_written(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    alias[0] = 1;
+}
+
+void out_void_direct_zero_subscript_written(SAFECPP_OUT_PARAM int* out) {
+    out[0] = 1;
+}
+
+void out_void_ptr_alias_written_before_preinc(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    *alias = 1;
+    ++alias;
+}
+
+void out_void_ptr_alias_rebound_after_preinc(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    ++alias;
+    alias = out;
+    *alias = 1;
+}
+
+void out_void_alias_survives_out_preinc(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    ++out;
+    *alias = 1;
+}
+
+void out_void_ptr_alias_deref_compound_written(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    *alias += 1;
+}
+
+void out_void_ptr_alias_deref_preinc_written(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    ++(*alias);
+}
+
+void out_void_ptr_alias_addr_zero_subscript_written(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    int* p = &alias[0];
+    *p = 1;
 }
 
 // ============================================================================

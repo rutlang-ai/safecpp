@@ -267,9 +267,44 @@ public:
     iterator begin() { return iterator{val_}; }
     iterator end() { return iterator{val_}; }
     iterator find(const K&) { return iterator{val_}; }
+    V& operator[](const K&) { return *val_; }
+    V& operator[](K&&) { return *val_; }
+    V& at(const K&) { return *val_; }
     size_t erase(const K&) { return 0; }
     iterator erase(iterator pos) { return pos; }
     void rehash(size_t) {}
+    void clear() {}
+};
+
+template <typename K, typename V>
+class [[clang::annotate("safecpp.allow_view_field")]] map {
+    V* val_ = nullptr;
+
+public:
+    using iterator = TestIterator<V>;
+    iterator begin() { return iterator{val_}; }
+    iterator end() { return iterator{val_}; }
+    iterator find(const K&) { return iterator{val_}; }
+    V& operator[](const K&) { return *val_; }
+    V& operator[](K&&) { return *val_; }
+    V& at(const K&) { return *val_; }
+    size_t erase(const K&) { return 0; }
+    iterator erase(iterator pos) { return pos; }
+    void clear() {}
+};
+
+template <typename K, typename V>
+class [[clang::annotate("safecpp.allow_view_field")]] flat_map {
+    V* val_ = nullptr;
+
+public:
+    using iterator = TestIterator<V>;
+    iterator begin() { return iterator{val_}; }
+    iterator end() { return iterator{val_}; }
+    iterator find(const K&) { return iterator{val_}; }
+    V& operator[](const K&) { return *val_; }
+    V& operator[](K&&) { return *val_; }
+    V& at(const K&) { return *val_; }
     void clear() {}
 };
 
@@ -3523,6 +3558,446 @@ int bad_swap_local_containers_transfers_move_and_invalidates_iter() {
     int y = static_cast<int>(b.size()); // expected-warning {{use of object after std::move}}
     int z = *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
     return x + y + z;
+}
+
+// ============================================================================
+// Round-9 regressions:
+//   (1) Resolve container storage reached through overloaded subscripts / element accessors
+//   (2) Invalidate unordered-container iterators on subscript insertion
+// ============================================================================
+
+// --- (1) Nested container storage through subscripts / at / front / back ---
+
+struct VecItemHolder {
+    std::vector<int> items;
+};
+
+int bad_nested_vec_subscript_clear(std::vector<std::vector<int>>& v) {
+    auto it = v[0].begin();
+    v[0].clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_vec_subscript_push_back(std::vector<std::vector<int>>& v) {
+    auto it = v[0].begin();
+    v[0].push_back(42);
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_vec_outer_clear_invalidates_inner_iter(std::vector<std::vector<int>>& v) {
+    auto it = v[0].begin();
+    v.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_vec_outer_push_back_invalidates_inner_iter(std::vector<std::vector<int>>& v) {
+    auto it = v[0].begin();
+    v.push_back(std::vector<int>{});
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_vec_dynamic_index_clear(std::vector<std::vector<int>>& v, std::size_t i) {
+    auto it1 = v[i].begin();
+    auto it2 = v[0].begin();
+    v[i].clear();
+    int a = *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    int b = *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return a + b;
+}
+
+int bad_nested_vec_dynamic_iter_const_clear(std::vector<std::vector<int>>& v, std::size_t i) {
+    auto it = v[i].begin();
+    v[0].clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_vec_at_front_back_clear(std::vector<std::vector<int>>& v) {
+    auto it_at = v.at(0).begin();
+    v.at(0).clear();
+    int a = *it_at; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it_front = v.front().begin();
+    v.front().clear();
+    int b = *it_front; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it_sub = v[0].begin();
+    v.front().clear();
+    int c = *it_sub; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it_back = v.back().begin();
+    v.back().clear();
+    int d = *it_back; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it_sub2 = v[0].begin();
+    v.back().clear();
+    int e = *it_sub2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return a + b + c + d + e;
+}
+
+int bad_nested_vec_chained_3d_subscript(std::vector<std::vector<std::vector<int>>>& v) {
+    auto it1 = v[0][1].begin();
+    v[0][1].clear();
+    int a = *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it2 = v[0][1].begin();
+    v[0].clear();
+    int b = *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it3 = v[0][1].begin();
+    v.clear();
+    int c = *it3; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return a + b + c;
+}
+
+int bad_nested_vec_subscript_member_items(std::vector<VecItemHolder>& v,
+                                          const VecItemHolder& other) {
+    auto it1 = v[0].items.begin();
+    v[0].items.clear();
+    int a = *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it2 = v[0].items.begin();
+    v[0] = other;
+    int b = *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it3 = v[0].items.begin();
+    v.push_back(other);
+    int c = *it3; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return a + b + c;
+}
+
+int bad_nested_vec_deref_ptr_subscript(std::vector<std::vector<int>>* vp) {
+    auto it1 = (*vp)[0].begin();
+    (*vp)[0].clear();
+    int a = *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it2 = (*vp)[0].begin();
+    vp->clear();
+    int b = *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return a + b;
+}
+
+int bad_nested_vec_elem_ref_row_clear(std::vector<std::vector<int>>& v) {
+    auto& row = v[0];
+    auto it1 = row.begin();
+    auto it2 = v[0].begin();
+    row.clear();
+    int a = *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    int b = *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    v.push_back(std::vector<int>{});
+    int c = static_cast<int>(row.size()); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return a + b + c;
+}
+
+int bad_nested_vec_elem_ptr_clear(std::vector<std::vector<int>>& v) {
+    auto* p = &v[0];
+    auto it1 = p->begin();
+    auto it2 = v[0].begin();
+    p->clear();
+    int a = *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    int b = *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    v.push_back(std::vector<int>{});
+    int c = static_cast<int>(p->size()); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return a + b + c;
+}
+
+int bad_nested_vec_inner_elem_ref(std::vector<std::vector<int>>& v) {
+    int& x = v[0][1];
+    v[0].clear();
+    return x; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_nested_vec_span_and_string_view(std::vector<std::vector<int>>& v,
+                                         std::vector<std::string>& vs) {
+    std::span<int> sp(v[0]);
+    v[0].clear();
+    use_int(sp[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::string_view sv1 = vs[0];
+    vs[0].clear();
+    use_sv(sv1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::string_view sv2 = vs[0];
+    vs.push_back(std::string("x"));
+    use_sv(sv2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_nested_vec_range_for_inner_mutate(std::vector<std::vector<int>>& v) {
+    for (auto& x : v[0]) { // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+        v[0].push_back(x);
+    }
+}
+
+int bad_nested_vec_iter_arrow_clear(std::vector<std::vector<int>>& v) {
+    auto it = v.begin();
+    auto inner = it->begin();
+    it->clear();
+    return *inner; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_vec_assign_and_move_inner(std::vector<std::vector<int>>& v,
+                                         const std::vector<int>& other) {
+    auto it1 = v[0].begin();
+    v[0] = other;
+    int a = *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it2 = v[0].begin();
+    auto moved = std::move(v[0]);
+    moved.clear();
+    int b = *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return a + b;
+}
+
+int bad_nested_vec_std_begin_clear(std::vector<std::vector<int>>& v) {
+    auto it = std::begin(v[0]);
+    v[0].clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_map_of_vec_clear(std::unordered_map<int, std::vector<int>>& m) {
+    auto it1 = m[0].begin();
+    m[0].clear();
+    int a = *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it2 = m[0].begin();
+    m.clear();
+    int b = *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return a + b;
+}
+
+int bad_c_array_of_vec_clear() {
+    std::vector<int> arr[2];
+    auto it = arr[0].begin();
+    arr[0].clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_vec_of_raw_ptrs_pointee_clear(std::vector<std::vector<int>*>& v) {
+    auto it = v[0]->begin();
+    v[0]->clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_nested_vec_data_ptr_clear(std::vector<std::vector<int>>& v) {
+    auto* p = v.data();
+    auto it1 = p->begin();
+    v[0].clear();
+    int a = *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it2 = p->begin();
+    v.clear();
+    int b = *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return a + b;
+}
+
+int bad_nested_span_of_vec_clear(std::vector<std::vector<int>>& v) {
+    std::span<std::vector<int>> sp(v);
+    auto it = sp[0].begin();
+    v[0].clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_nested_vec_distinct_const_indices(std::vector<std::vector<int>>& v) {
+    auto it = v[0].begin();
+    v[1].clear();
+    v.at(2).push_back(5);
+    return *it;
+}
+
+int ok_nested_vec_distinct_front_and_at(std::vector<std::vector<int>>& v) {
+    auto it = v.front().begin();
+    v.at(1).clear();
+    return *it;
+}
+
+int ok_nested_vec_distinct_3d(std::vector<std::vector<std::vector<int>>>& v) {
+    auto it = v[0][1].begin();
+    v[0][2].clear();
+    v[1][1].clear();
+    return *it;
+}
+
+int ok_nested_vec_distinct_member_items(std::vector<VecItemHolder>& v,
+                                        const VecItemHolder& other) {
+    auto it = v[0].items.begin();
+    v[1].items.clear();
+    v[1] = other;
+    return *it;
+}
+
+int ok_nested_vec_row_ref_and_ptr_survive_inner_clear(std::vector<std::vector<int>>& v) {
+    auto& row = v[0];
+    row.clear();
+    int a = static_cast<int>(row.size());
+
+    auto* p = &v[1];
+    p->clear();
+    int b = static_cast<int>(p->size());
+    return a + b;
+}
+
+void ok_nested_vec_range_for_clear_each_row(std::vector<std::vector<int>>& v) {
+    for (auto& row : v) {
+        row.clear();
+    }
+}
+
+void ok_nested_vec_range_for_mutate_other_row(std::vector<std::vector<int>>& v) {
+    for (auto& x : v[0]) {
+        v[1].push_back(x);
+    }
+}
+
+int ok_nested_vec_of_raw_ptrs_outer_clear_keeps_pointee_iter(std::vector<std::vector<int>*>& v) {
+    auto it = v[0]->begin();
+    v.clear();
+    return *it;
+}
+
+int ok_nested_vec_rebind_after_clear(std::vector<std::vector<int>>& v) {
+    auto it = v[0].begin();
+    v[0].clear();
+    it = v[0].begin();
+    return *it;
+}
+
+int ok_c_array_of_vec_distinct_indices() {
+    std::vector<int> arr[2];
+    auto it = arr[0].begin();
+    arr[1].clear();
+    return *it;
+}
+
+int ok_nested_map_of_vec_distinct_key_and_read(std::unordered_map<int, std::vector<int>>& m) {
+    auto it = m[0].begin();
+    m[1].push_back(7);
+    int n = static_cast<int>(m[0].size());
+    return n + *it;
+}
+
+// --- (2) Unordered-container subscript insertion iterator invalidation ---
+
+void bad_unordered_map_subscript_assign_invalidates_begin(std::unordered_map<int, int>& m) {
+    auto it = m.begin();
+    m[2] = 42;
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_unordered_map_subscript_read_invalidates_begin(std::unordered_map<int, int>& m) {
+    auto it = m.begin();
+    int x = m[2];
+    use_int(x);
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_unordered_map_subscript_invalidates_find_iter(std::unordered_map<int, int>& m) {
+    auto it = m.find(1);
+    m[2] = 42;
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_unordered_map_explicit_op_subscript_invalidates(std::unordered_map<int, int>& m) {
+    auto it = m.begin();
+    m.operator[](2) = 42;
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_unordered_map_range_for_subscript_invalidates(std::unordered_map<int, int>& m) {
+    for (auto& val : m) { // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+        m[2] = val;
+    }
+}
+
+void bad_unordered_map_subscript_via_ptr_and_ref(std::unordered_map<int, int>& m) {
+    auto* pm = &m;
+    auto& rm = m;
+    auto it1 = m.begin();
+    (*pm)[2] = 1;
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it2 = m.begin();
+    rm[3] = 2;
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_unordered_map_nested_in_vec_subscript(std::vector<std::unordered_map<int, int>>& vm) {
+    auto it = vm[0].begin();
+    vm[0][1] = 2;
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_flat_map_subscript_invalidates_iter_and_ref(std::flat_map<int, int>& fm) {
+    auto it = fm.begin();
+    int& r = fm[1];
+    fm[2] = 3;
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_unordered_map_subscript_assign_from_iter_then_reuse(std::unordered_map<int, int>& m) {
+    auto it = m.begin();
+    m[2] = *it;
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void ok_unordered_map_subscript_preserves_elem_ref_and_ptr(std::unordered_map<int, int>& m) {
+    int& r = m[1];
+    int* p = &m[1];
+    m[2] = 3;
+    use_int(r);
+    use_int(*p);
+}
+
+void ok_unordered_map_subscript_assign_from_iter_no_later_use(std::unordered_map<int, int>& m) {
+    auto it = m.begin();
+    m[2] = *it;
+}
+
+void ok_unordered_map_subscript_rebind_iter_after(std::unordered_map<int, int>& m) {
+    auto it = m.begin();
+    m[2] = 3;
+    it = m.begin();
+    use_int(*it);
+}
+
+void ok_unordered_map_subscript_different_map(std::unordered_map<int, int>& m1,
+                                              std::unordered_map<int, int>& m2) {
+    auto it = m1.begin();
+    m2[2] = 3;
+    use_int(*it);
+}
+
+void ok_unordered_map_at_does_not_invalidate_iter(std::unordered_map<int, int>& m) {
+    auto it = m.begin();
+    m.at(1) = 42;
+    int x = m.at(2);
+    use_int(x + *it);
+}
+
+void ok_unordered_map_nested_in_vec_different_index(std::vector<std::unordered_map<int, int>>& vm) {
+    auto it = vm[0].begin();
+    vm[1][1] = 2;
+    use_int(*it);
+}
+
+void ok_ordered_map_subscript_does_not_invalidate_iter(std::map<int, int>& om) {
+    auto it = om.begin();
+    om[2] = 3;
+    use_int(*it);
+}
+
+void ok_vector_subscript_does_not_invalidate_iter(std::vector<int>& v) {
+    auto it = v.begin();
+    v[0] = 3;
+    int x = v[0];
+    use_int(x + *it);
+}
+
+void ok_string_subscript_does_not_invalidate_iter_or_view(std::string& s) {
+    auto it = s.begin();
+    std::string_view sv = s;
+    s[0] = 'H';
+    use_sv(sv);
+    use_int(*it);
 }
 
 }  // namespace lifetime_ext_tests

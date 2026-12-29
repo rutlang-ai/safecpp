@@ -61,43 +61,126 @@ inline bool is_moved_state(MoveState s) {
 }
 
 // Identifies a container storage location as a base (variable or implicit `this`)
-// plus a chain of nested member fields:
-//   - Plain variable `v`:     {canonical ValueDecl*, {}}
-//   - Implicit `*this`:       {nullptr, {}}
-//   - `this->inner.items`:    {nullptr, {inner, items}}
-//   - `obj.inner.items`:      {canonical ValueDecl*, {inner, items}}
-constexpr size_t kMaxContainerFieldDepth = 16;
+// plus a chain of member-field and element-access steps:
+//   - Plain variable `v`:       {canonical ValueDecl*, {}}
+//   - Implicit `*this`:         {nullptr, {}}
+//   - `this->inner.items`:      {nullptr, {Field(inner), Field(items)}}
+//   - `v[0].items`:             {canonical ValueDecl*, {ConstIndex(0), Field(items)}}
+//   - `v[i]` / `v.back()`:      {canonical ValueDecl*, {WildcardElem}}
+constexpr size_t kMaxContainerPathDepth = 16;
+
+struct ContainerStep {
+    enum class Kind : uint8_t {
+        Field = 0,
+        ConstIndex = 1,
+        WildcardElem = 2,
+    };
+
+    Kind kind = Kind::Field;
+    const FieldDecl* field = nullptr;
+    int64_t index = 0;
+    // True for element steps whose element type is a pointer (e.g. `std::vector<Container*>`),
+    // where mutating the outer container destroys the pointer slot, not the pointee container.
+    bool is_indirect = false;
+
+    static ContainerStep make_field(const FieldDecl* f) {
+        ContainerStep s;
+        s.kind = Kind::Field;
+        s.field = f;
+        return s;
+    }
+
+    static ContainerStep make_index(int64_t idx, bool indirect = false) {
+        ContainerStep s;
+        s.kind = Kind::ConstIndex;
+        s.index = idx;
+        s.is_indirect = indirect;
+        return s;
+    }
+
+    static ContainerStep make_wildcard(bool indirect = false) {
+        ContainerStep s;
+        s.kind = Kind::WildcardElem;
+        s.is_indirect = indirect;
+        return s;
+    }
+
+    bool may_match(const ContainerStep& other) const {
+        if (kind == Kind::Field || other.kind == Kind::Field) {
+            return kind == Kind::Field && other.kind == Kind::Field && field == other.field;
+        }
+        if (kind == Kind::ConstIndex && other.kind == Kind::ConstIndex) {
+            return index == other.index;
+        }
+        return true;
+    }
+
+    bool operator==(const ContainerStep& o) const {
+        return kind == o.kind && field == o.field && index == o.index &&
+               is_indirect == o.is_indirect;
+    }
+    bool operator!=(const ContainerStep& o) const { return !(*this == o); }
+    bool operator<(const ContainerStep& o) const {
+        if (kind != o.kind) return kind < o.kind;
+        if (field != o.field) return field < o.field;
+        if (index != o.index) return index < o.index;
+        return is_indirect < o.is_indirect;
+    }
+};
 
 struct ContainerKey {
     const ValueDecl* base = nullptr;
-    llvm::SmallVector<const FieldDecl*, 4> fields;
+    llvm::SmallVector<ContainerStep, 4> steps;
 
-    bool is_plain_var() const { return base != nullptr && fields.empty(); }
+    bool is_plain_var() const { return base != nullptr && steps.empty(); }
 
-    // True iff `this` refers to the same storage location as `other`, or to an
-    // enclosing value subobject of `other` (not crossing a pointer/reference field).
+    // True iff `this` may refer to the exact same container storage location as `other`
+    // (same path depth, compatible steps). Used for iterator-only invalidation (e.g.
+    // `std::unordered_map::operator[]` rehashing) where inner container iterators survive.
+    bool may_match_exact(const ContainerKey& other) const {
+        if (base != other.base) return false;
+        if (steps.size() != other.steps.size()) return false;
+        for (size_t i = 0; i < steps.size(); ++i) {
+            if (!steps[i].may_match(other.steps[i])) return false;
+        }
+        return true;
+    }
+
+    // True iff `this` may refer to the same storage location as `other`, or to an
+    // enclosing value subobject / enclosing container of `other` (not crossing a
+    // pointer/reference field or pointer-valued container element).
     bool is_prefix_of(const ContainerKey& other) const {
         if (base != other.base) return false;
-        if (fields.size() > other.fields.size()) return false;
-        for (size_t i = 0; i < fields.size(); ++i) {
-            if (fields[i] != other.fields[i]) return false;
+        if (steps.size() > other.steps.size()) return false;
+        for (size_t i = 0; i < steps.size(); ++i) {
+            if (!steps[i].may_match(other.steps[i])) return false;
         }
-        for (size_t i = fields.size(); i < other.fields.size(); ++i) {
-            const QualType fty = other.fields[i]->getType();
-            if (fty->isPointerType() || fty->isReferenceType()) return false;
+        for (size_t i = steps.size(); i < other.steps.size(); ++i) {
+            if (other.steps[i].kind == ContainerStep::Kind::Field) {
+                const QualType fty = other.steps[i].field->getType();
+                if (fty->isPointerType() || fty->isReferenceType()) return false;
+            } else if (other.steps[i].is_indirect) {
+                return false;
+            }
         }
         return true;
     }
 
     bool operator==(const ContainerKey& o) const {
-        return base == o.base && fields == o.fields;
+        return base == o.base && steps == o.steps;
     }
     bool operator!=(const ContainerKey& o) const { return !(*this == o); }
     bool operator<(const ContainerKey& o) const {
         if (base != o.base) return base < o.base;
-        return std::lexicographical_compare(fields.begin(), fields.end(), o.fields.begin(),
-                                            o.fields.end());
+        return std::lexicographical_compare(steps.begin(), steps.end(), o.steps.begin(),
+                                            o.steps.end());
     }
+};
+
+enum class InvalidationKind : uint8_t {
+    None = 0,
+    IteratorsOnly = 1,
+    All = 2,
 };
 
 const ValueDecl* canonical_value_decl(const ValueDecl* d) {
@@ -275,6 +358,13 @@ bool can_hold_container_alias(QualType qt) {
     return false;
 }
 
+bool is_container_record_type(QualType qt) {
+    if (qt.isNull()) return false;
+    const QualType canon = qt.getNonReferenceType().getCanonicalType();
+    return canon->isRecordType() && !is_non_owning_view_type(canon) &&
+           !is_iterator_like_type(canon);
+}
+
 bool is_container_mutating_method(const CXXMethodDecl* md) {
     if (!md) return false;
     if (decl_has_annotation_any_redecl(md, "safecpp.invalidates")) return true;
@@ -287,6 +377,35 @@ bool is_container_mutating_method(const CXXMethodDecl* md) {
            name == "insert" || name == "emplace" || name == "erase" || name == "clear" ||
            name == "resize" || name == "reserve" || name == "shrink_to_fit" ||
            name == "append" || name == "assign" || name == "rehash" || name == "swap";
+}
+
+InvalidationKind container_invalidation_kind(const CXXMethodDecl* md) {
+    if (!md) return InvalidationKind::None;
+    if (is_container_mutating_method(md)) return InvalidationKind::All;
+    if (md->getOverloadedOperator() == OO_Subscript && !md->isConst()) {
+        if (const CXXRecordDecl* parent = md->getParent()) {
+            if (parent->getIdentifier()) {
+                const llvm::StringRef name = parent->getName();
+                if (parent->isInStdNamespace()) {
+                    if (name == "unordered_map" || name == "unordered_multimap") {
+                        return InvalidationKind::IteratorsOnly;
+                    }
+                    if (name == "flat_map") {
+                        return InvalidationKind::All;
+                    }
+                } else {
+                    if (name == "flat_hash_map" || name == "unordered_flat_map" ||
+                        name == "DenseMap") {
+                        return InvalidationKind::All;
+                    }
+                    if (name == "node_hash_map") {
+                        return InvalidationKind::IteratorsOnly;
+                    }
+                }
+            }
+        }
+    }
+    return InvalidationKind::None;
 }
 
 bool is_possible_iterator_type(QualType qt) {
@@ -482,12 +601,22 @@ inline bool add_unique_var(llvm::SmallVectorImpl<const VarDecl*>& out, const Var
 struct AliasInfo {
     ContainerKeyList origins;
     bool invalidated = false;
+    bool is_iterator = false;
 
     bool add_origin(const ContainerKey& ck) {
         return add_unique_container_key(origins, ck);
     }
 
-    bool depends_on(const ContainerKey& mutated) const {
+    bool depends_on(const ContainerKey& mutated,
+                    InvalidationKind kind = InvalidationKind::All) const {
+        if (kind == InvalidationKind::None) return false;
+        if (kind == InvalidationKind::IteratorsOnly) {
+            if (!is_iterator) return false;
+            for (const ContainerKey& existing : origins) {
+                if (mutated.may_match_exact(existing)) return true;
+            }
+            return false;
+        }
         for (const ContainerKey& existing : origins) {
             if (mutated.is_prefix_of(existing)) return true;
         }
@@ -501,6 +630,10 @@ struct AliasInfo {
         }
         if (other.invalidated && !invalidated) {
             invalidated = true;
+            changed = true;
+        }
+        if (other.is_iterator && !is_iterator) {
+            is_iterator = true;
             changed = true;
         }
         return changed;
@@ -577,17 +710,21 @@ struct CfgState {
         return MoveState::Unknown;
     }
 
-    void invalidate_container(const ContainerKey& ck) {
+    void invalidate_container(const ContainerKey& ck,
+                              InvalidationKind kind = InvalidationKind::All) {
+        if (kind == InvalidationKind::None) return;
         for (auto& entry : aliases) {
-            if (entry.second.depends_on(ck)) {
+            if (entry.second.depends_on(ck, kind)) {
                 entry.second.invalidated = true;
             }
         }
     }
 
-    void invalidate_containers(const ContainerKeyList& cks) {
+    void invalidate_containers(const ContainerKeyList& cks,
+                               InvalidationKind kind = InvalidationKind::All) {
+        if (kind == InvalidationKind::None) return;
         for (const ContainerKey& ck : cks) {
-            invalidate_container(ck);
+            invalidate_container(ck, kind);
         }
     }
 
@@ -840,7 +977,71 @@ private:
         return true;
     }
 
-    // Extract possible ContainerKey(s) from an expression referencing a container variable or field.
+    static const Expr* unwrap_array_decay(const Expr* e) {
+        e = strip_transparent(e);
+        if (const auto* ice = dyn_cast_or_null<ImplicitCastExpr>(e)) {
+            if (ice->getCastKind() == CK_ArrayToPointerDecay) {
+                return ice->getSubExpr();
+            }
+        }
+        return nullptr;
+    }
+
+    ContainerStep extract_subscript_step(const Expr* idx_expr, bool indirect = false) const {
+        if (!idx_expr) return ContainerStep::make_wildcard(indirect);
+        idx_expr = strip_place_casts(idx_expr);
+        if (!idx_expr || idx_expr->isValueDependent()) {
+            return ContainerStep::make_wildcard(indirect);
+        }
+        if (idx_expr->getType()->isIntegralOrEnumerationType()) {
+            Expr::EvalResult eval;
+            if (idx_expr->EvaluateAsInt(eval, context)) {
+                const llvm::APSInt val = eval.Val.getInt();
+                if (val.isSigned()) {
+                    if (val.isSignedIntN(64)) {
+                        return ContainerStep::make_index(val.getSExtValue(), indirect);
+                    }
+                } else if (val.isIntN(63)) {
+                    return ContainerStep::make_index(static_cast<int64_t>(val.getZExtValue()),
+                                                     indirect);
+                }
+            }
+        }
+        return ContainerStep::make_wildcard(indirect);
+    }
+
+    void extract_subscript_base_keys(const Expr* recv,
+                                     const CfgState& st,
+                                     ContainerKeyList& out) const {
+        if (!recv) return;
+        const Expr* stripped = strip_place_casts(recv);
+        const QualType recv_ty =
+            stripped ? stripped->getType().getNonReferenceType().getCanonicalType() : QualType();
+        if (is_non_owning_view_type(recv_ty)) {
+            const size_t before = out.size();
+            extract_alias_origins(recv, st, out, false);
+            if (out.size() > before) return;
+        }
+        extract_container_keys(recv, st, out);
+    }
+
+    void append_container_step(const ContainerKeyList& base_keys,
+                               const ContainerStep& step,
+                               ContainerKeyList& out) const {
+        for (ContainerKey base_ck : base_keys) {
+            if (base_ck.steps.size() >= kMaxContainerPathDepth) continue;
+            if (step.kind == ContainerStep::Kind::Field && step.field &&
+                step.field->getType()->isPointerType() &&
+                llvm::is_contained(base_ck.steps, step)) {
+                continue;
+            }
+            base_ck.steps.push_back(step);
+            add_unique_container_key(out, base_ck);
+        }
+    }
+
+    // Extract possible ContainerKey(s) from an expression referencing a container variable,
+    // member field, or element accessed via subscript / `at` / `front` / `back` / iterator deref.
     void extract_container_keys(const Expr* e,
                                 const CfgState& st,
                                 ContainerKeyList& out) const {
@@ -870,7 +1071,89 @@ private:
         }
 
         if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+            if (const Expr* arr_base = unwrap_array_decay(ase->getBase())) {
+                ContainerKeyList base_keys;
+                extract_container_keys(arr_base, st, base_keys);
+                const QualType elem_ty = ase->getType().getNonReferenceType().getCanonicalType();
+                append_container_step(base_keys,
+                                      extract_subscript_step(ase->getIdx(),
+                                                             elem_ty->isPointerType()),
+                                      out);
+                return;
+            }
             extract_container_keys(ase->getBase(), st, out);
+            return;
+        }
+
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            const OverloadedOperatorKind ook = ocall->getOperator();
+            if (ook == OO_Subscript && ocall->getNumArgs() >= 2) {
+                ContainerKeyList base_keys;
+                extract_subscript_base_keys(ocall->getArg(0), st, base_keys);
+                const QualType elem_ty = ocall->getType().getNonReferenceType().getCanonicalType();
+                append_container_step(base_keys,
+                                      extract_subscript_step(ocall->getArg(1),
+                                                             elem_ty->isPointerType()),
+                                      out);
+                return;
+            }
+            if ((ook == OO_Star || ook == OO_Arrow) && ocall->getNumArgs() == 1) {
+                const Expr* recv = ocall->getArg(0);
+                ContainerKeyList origins;
+                extract_alias_origins(recv, st, origins, false);
+                if (!origins.empty()) {
+                    QualType elem_ty = ocall->getType().getNonReferenceType().getCanonicalType();
+                    if (ook == OO_Arrow && elem_ty->isPointerType()) {
+                        elem_ty = elem_ty->getPointeeType().getCanonicalType();
+                    }
+                    append_container_step(origins,
+                                          ContainerStep::make_wildcard(elem_ty->isPointerType()),
+                                          out);
+                }
+                return;
+            }
+            return;
+        }
+
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
+            const CXXMethodDecl* md = mcall->getMethodDecl();
+            const Expr* obj = mcall->getImplicitObjectArgument();
+            if (md && obj) {
+                const QualType elem_ty = mcall->getType().getNonReferenceType().getCanonicalType();
+                const bool indirect = elem_ty->isPointerType();
+                if (md->getOverloadedOperator() == OO_Subscript && mcall->getNumArgs() >= 1) {
+                    ContainerKeyList base_keys;
+                    extract_subscript_base_keys(obj, st, base_keys);
+                    append_container_step(base_keys,
+                                          extract_subscript_step(mcall->getArg(0), indirect), out);
+                    return;
+                }
+                if (md->getIdentifier()) {
+                    const llvm::StringRef name = md->getName();
+                    if (name == "at" && mcall->getNumArgs() >= 1) {
+                        ContainerKeyList base_keys;
+                        extract_subscript_base_keys(obj, st, base_keys);
+                        append_container_step(base_keys,
+                                              extract_subscript_step(mcall->getArg(0), indirect),
+                                              out);
+                        return;
+                    }
+                    if (name == "front" && mcall->getNumArgs() == 0) {
+                        ContainerKeyList base_keys;
+                        extract_subscript_base_keys(obj, st, base_keys);
+                        append_container_step(base_keys, ContainerStep::make_index(0, indirect),
+                                              out);
+                        return;
+                    }
+                    if (name == "back" && mcall->getNumArgs() == 0) {
+                        ContainerKeyList base_keys;
+                        extract_subscript_base_keys(obj, st, base_keys);
+                        append_container_step(base_keys, ContainerStep::make_wildcard(indirect),
+                                              out);
+                        return;
+                    }
+                }
+            }
             return;
         }
 
@@ -920,6 +1203,18 @@ private:
                 }
                 return;
             }
+            const QualType vty = vd->getType().getNonReferenceType().getCanonicalType();
+            if (const auto* pt = vty->getAs<PointerType>()) {
+                const QualType pointee = pt->getPointeeType().getCanonicalType();
+                if (is_container_record_type(pointee)) {
+                    const auto ait = st.aliases.find(vd);
+                    if (ait != st.aliases.end() && !ait->second.origins.empty()) {
+                        append_container_step(ait->second.origins,
+                                              ContainerStep::make_wildcard(false), out);
+                        return;
+                    }
+                }
+            }
             add_unique_container_key(out, ContainerKey{vd, {}});
             return;
         }
@@ -932,12 +1227,7 @@ private:
             if (!base) return;
             ContainerKeyList base_keys;
             extract_container_keys(base, st, base_keys);
-            for (ContainerKey base_ck : base_keys) {
-                if (base_ck.fields.size() >= kMaxContainerFieldDepth) continue;
-                if (llvm::is_contained(base_ck.fields, fd)) continue;
-                base_ck.fields.push_back(fd);
-                add_unique_container_key(out, base_ck);
-            }
+            append_container_step(base_keys, ContainerStep::make_field(fd), out);
             return;
         }
     }
@@ -963,8 +1253,10 @@ private:
             }
         }
         if (const auto* sub_ase = dyn_cast<ArraySubscriptExpr>(sub)) {
-            extract_container_ptr_keys(sub_ase->getBase(), st, out);
-            return;
+            if (!unwrap_array_decay(sub_ase->getBase())) {
+                extract_container_ptr_keys(sub_ase->getBase(), st, out);
+                return;
+            }
         }
         if (const auto* sub_dre = dyn_cast<DeclRefExpr>(sub)) {
             if (const ValueDecl* vd = canonical_value_decl(sub_dre->getDecl())) {
@@ -1089,6 +1381,52 @@ private:
         out.may_be_unknown = true;
     }
 
+    // Resolve container origin(s) for a receiver expression of an alias-producing
+    // operation (such as `recv.begin()`, `recv[idx]`, `std::begin(recv)`).
+    // For container record receivers (e.g. `v[0]`, `row`, `p->`), prefers the inner
+    // container storage key (`{v, [0]}`) over any outer element-alias origin (`{v}`).
+    void extract_container_receiver_origins(const Expr* recv,
+                                            const CfgState& st,
+                                            ContainerKeyList& out) const {
+        if (!recv) return;
+        const Expr* stripped = strip_place_casts(recv);
+        const QualType recv_ty =
+            stripped ? stripped->getType().getNonReferenceType().getCanonicalType() : QualType();
+
+        if (!recv_ty.isNull() && recv_ty->isPointerType() && !recv_ty->isFunctionPointerType()) {
+            const AliasVarTargets ptr_targets = resolve_alias_var_ptr_targets(recv, st);
+            if (!ptr_targets.vars.empty()) {
+                for (const VarDecl* tvd : ptr_targets.vars) {
+                    const auto ait = st.aliases.find(tvd);
+                    if (ait != st.aliases.end()) {
+                        for (const ContainerKey& ck : ait->second.origins) {
+                            add_unique_container_key(out, ck);
+                        }
+                    }
+                }
+                return;
+            }
+            const QualType pointee = recv_ty->getPointeeType().getCanonicalType();
+            if (is_container_record_type(pointee)) {
+                const size_t before = out.size();
+                extract_container_keys(recv, st, out);
+                if (out.size() > before) return;
+            }
+        }
+
+        if (is_container_record_type(recv_ty)) {
+            const size_t before = out.size();
+            extract_container_keys(recv, st, out);
+            if (out.size() > before) return;
+        }
+
+        const size_t before = out.size();
+        extract_alias_origins(recv, st, out, false);
+        if (out.size() == before) {
+            extract_container_keys(recv, st, out);
+        }
+    }
+
     // Extract container origin(s) for an expression producing an iterator, pointer,
     // reference, or non-owning view.
     void extract_alias_origins(const Expr* e,
@@ -1132,6 +1470,11 @@ private:
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
             switch (uo->getOpcode()) {
                 case UO_Deref: {
+                    if (allow_direct_container_var && is_container_record_type(uo->getType())) {
+                        const size_t before = out.size();
+                        extract_container_keys(uo, st, out);
+                        if (out.size() > before) return;
+                    }
                     const AliasVarTargets ptr_targets =
                         resolve_alias_var_ptr_targets(uo->getSubExpr(), st);
                     if (!ptr_targets.vars.empty()) {
@@ -1148,8 +1491,7 @@ private:
                     const size_t before = out.size();
                     extract_alias_origins(uo->getSubExpr(), st, out, false);
                     if (out.size() == before && allow_direct_container_var) {
-                        const QualType ty = uo->getType().getNonReferenceType();
-                        if (ty->isRecordType() && !is_non_owning_view_type(ty)) {
+                        if (is_container_record_type(uo->getType())) {
                             extract_container_keys(uo, st, out);
                         }
                     }
@@ -1181,6 +1523,11 @@ private:
         }
 
         if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+            if (allow_direct_container_var && is_container_record_type(ase->getType())) {
+                const size_t before = out.size();
+                extract_container_keys(ase, st, out);
+                if (out.size() > before) return;
+            }
             const AliasVarTargets ptr_targets =
                 resolve_alias_var_ptr_targets(ase->getBase(), st);
             if (!ptr_targets.vars.empty()) {
@@ -1199,28 +1546,15 @@ private:
         }
 
         if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
+            if (allow_direct_container_var && is_container_record_type(mcall->getType())) {
+                const size_t before = out.size();
+                extract_container_keys(mcall, st, out);
+                if (out.size() > before) return;
+            }
             const CXXMethodDecl* md = mcall->getMethodDecl();
             if (md && is_container_alias_method(md)) {
-                const Expr* obj = mcall->getImplicitObjectArgument();
-                if (obj) {
-                    const size_t before = out.size();
-                    extract_alias_origins(obj, st, out, false);
-                    if (out.size() == before) {
-                        const AliasVarTargets ptr_targets =
-                            resolve_alias_var_ptr_targets(obj, st);
-                        if (!ptr_targets.vars.empty()) {
-                            for (const VarDecl* tvd : ptr_targets.vars) {
-                                const auto ait = st.aliases.find(tvd);
-                                if (ait != st.aliases.end()) {
-                                    for (const ContainerKey& ck : ait->second.origins) {
-                                        add_unique_container_key(out, ck);
-                                    }
-                                }
-                            }
-                            return;
-                        }
-                        extract_container_keys(obj, st, out);
-                    }
+                if (const Expr* obj = mcall->getImplicitObjectArgument()) {
+                    extract_container_receiver_origins(obj, st, out);
                 }
             }
             return;
@@ -1229,17 +1563,23 @@ private:
         if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
             const OverloadedOperatorKind ook = ocall->getOperator();
             if (ook == OO_Subscript && ocall->getNumArgs() >= 1) {
-                const Expr* recv = ocall->getArg(0);
-                const size_t before = out.size();
-                extract_alias_origins(recv, st, out, false);
-                if (out.size() == before) {
-                    extract_container_keys(recv, st, out);
+                if (allow_direct_container_var && is_container_record_type(ocall->getType())) {
+                    const size_t before = out.size();
+                    extract_container_keys(ocall, st, out);
+                    if (out.size() > before) return;
                 }
+                extract_container_receiver_origins(ocall->getArg(0), st, out);
                 return;
             }
             if ((ook == OO_Star || ook == OO_Plus || ook == OO_Minus || ook == OO_PlusPlus ||
                  ook == OO_MinusMinus) &&
                 ocall->getNumArgs() >= 1) {
+                if (ook == OO_Star && allow_direct_container_var &&
+                    is_container_record_type(ocall->getType())) {
+                    const size_t before = out.size();
+                    extract_container_keys(ocall, st, out);
+                    if (out.size() > before) return;
+                }
                 extract_alias_origins(ocall->getArg(0), st, out, false);
                 return;
             }
@@ -1265,12 +1605,7 @@ private:
                         call->getType().getCanonicalType()->isPointerType() &&
                         !call->getType().getCanonicalType()->isFunctionPointerType();
                     if (is_std_iter || is_std_data) {
-                        const Expr* arg0 = call->getArg(0);
-                        const size_t before = out.size();
-                        extract_alias_origins(arg0, st, out, false);
-                        if (out.size() == before) {
-                            extract_container_keys(arg0, st, out);
-                        }
+                        extract_container_receiver_origins(call->getArg(0), st, out);
                         return;
                     }
                 }
@@ -1289,6 +1624,11 @@ private:
         if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
             const ValueDecl* vd = canonical_value_decl(dre->getDecl());
             if (!vd) return;
+            if (allow_direct_container_var && is_container_record_type(vd->getType())) {
+                const size_t before = out.size();
+                extract_container_keys(dre, st, out);
+                if (out.size() > before) return;
+            }
             const auto it = st.aliases.find(vd);
             if (it != st.aliases.end()) {
                 for (const ContainerKey& ck : it->second.origins) {
@@ -1308,23 +1648,96 @@ private:
                 }
                 return;
             }
-            if (allow_direct_container_var) {
-                const QualType vty = vd->getType().getNonReferenceType();
-                if (vty->isRecordType() && !is_non_owning_view_type(vty)) {
-                    extract_container_keys(dre, st, out);
-                }
-            }
             return;
         }
 
         if (allow_direct_container_var) {
             if (const auto* me = dyn_cast<MemberExpr>(e)) {
-                const QualType mty = me->getType().getNonReferenceType();
-                if (mty->isRecordType() && !is_non_owning_view_type(mty)) {
+                if (is_container_record_type(me->getType())) {
                     extract_container_keys(me, st, out);
                 }
             }
         }
+    }
+
+    bool expr_produces_iterator(const Expr* e, const CfgState& st) const {
+        e = strip_transparent(e);
+        if (!e) return false;
+        const QualType ty = e->getType();
+        if (ty.isNull() || ty->isReferenceType()) return false;
+        if (is_iterator_like_type(ty)) return true;
+        if (expr_returns_iterator(e)) return true;
+        if (const auto* cast = dyn_cast<CastExpr>(e)) {
+            return expr_produces_iterator(cast->getSubExpr(), st);
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+            return expr_produces_iterator(cond->getTrueExpr(), st) ||
+                   expr_produces_iterator(cond->getFalseExpr(), st);
+        }
+        if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+            if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
+                const auto it = st.aliases.find(vd);
+                if (it != st.aliases.end() && it->second.is_iterator) return true;
+                const auto arit = st.alias_refs.find(vd);
+                if (arit != st.alias_refs.end()) {
+                    for (const VarDecl* tvd : arit->second.vars) {
+                        const auto tait = st.aliases.find(tvd);
+                        if (tait != st.aliases.end() && tait->second.is_iterator) return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            const auto op = uo->getOpcode();
+            if (op == UO_PreInc || op == UO_PostInc || op == UO_PreDec || op == UO_PostDec) {
+                return expr_produces_iterator(uo->getSubExpr(), st);
+            }
+            if (op == UO_Deref) {
+                const AliasVarTargets ptr_targets =
+                    resolve_alias_var_ptr_targets(uo->getSubExpr(), st);
+                for (const VarDecl* tvd : ptr_targets.vars) {
+                    const auto ait = st.aliases.find(tvd);
+                    if (ait != st.aliases.end() && ait->second.is_iterator) return true;
+                }
+            }
+            return false;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) {
+                return expr_produces_iterator(bo->getLHS(), st) ||
+                       expr_produces_iterator(bo->getRHS(), st);
+            }
+            return false;
+        }
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            const OverloadedOperatorKind ook = ocall->getOperator();
+            if ((ook == OO_Plus || ook == OO_Minus || ook == OO_PlusPlus ||
+                 ook == OO_MinusMinus) &&
+                ocall->getNumArgs() >= 1) {
+                return expr_produces_iterator(ocall->getArg(0), st);
+            }
+            return false;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (const FunctionDecl* callee = call->getDirectCallee()) {
+                if (callee->isInStdNamespace() && callee->getIdentifier() &&
+                    call->getNumArgs() >= 1) {
+                    const llvm::StringRef name = callee->getName();
+                    if (name == "next" || name == "prev" || name == "move" || name == "forward") {
+                        return expr_produces_iterator(call->getArg(0), st);
+                    }
+                }
+            }
+            return false;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+            if (ctor->getNumArgs() >= 1) {
+                return expr_produces_iterator(ctor->getArg(0), st);
+            }
+            return false;
+        }
+        return false;
     }
 
     bool expr_returns_iterator(const Expr* e) const {
@@ -1990,59 +2403,66 @@ private:
                 AliasInfo info;
                 info.origins = std::move(origins);
                 info.invalidated = false;
+                info.is_iterator = false;
                 st.aliases[cvd] = std::move(info);
-                st.container_refs.erase(cvd);
-                return;
+            } else {
+                st.aliases.erase(cvd);
             }
-            const Expr* unwrapped = strip_place_casts(rhs);
-            while (const auto* call = dyn_cast_or_null<CallExpr>(unwrapped)) {
-                if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
-                    unwrapped = strip_place_casts(call->getArg(0));
-                    continue;
-                }
-                break;
-            }
+
             TrackedKeySet ref_keys;
-            if (unwrapped && (isa<DeclRefExpr>(unwrapped) || isa<MemberExpr>(unwrapped))) {
-                if (const auto* dre = dyn_cast<DeclRefExpr>(unwrapped)) {
+            if (is_container_record_type(vty) ||
+                vty.getNonReferenceType().getCanonicalType()->isArrayType()) {
+                const Expr* unwrapped = strip_place_casts(rhs);
+                while (const auto* call = dyn_cast_or_null<CallExpr>(unwrapped)) {
+                    if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+                        unwrapped = strip_place_casts(call->getArg(0));
+                        continue;
+                    }
+                    break;
+                }
+                if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(unwrapped)) {
                     if (const ValueDecl* target_vd = canonical_value_decl(dre->getDecl())) {
                         const auto rit = st.container_refs.find(target_vd);
                         if (rit != st.container_refs.end() && !rit->second.keys.empty()) {
                             ref_keys = rit->second;
                         }
                     }
-                }
-                if (ref_keys.keys.empty()) {
-                    extract_container_keys(unwrapped, st, ref_keys.keys);
-                }
-            } else if (const auto* cond = dyn_cast_or_null<ConditionalOperator>(unwrapped)) {
-                const QualType cty = cond->getType().getNonReferenceType().getCanonicalType();
-                if (cty->isRecordType() && !is_non_owning_view_type(cty) &&
-                    !is_iterator_like_type(cty)) {
-                    extract_container_keys(cond, st, ref_keys.keys);
-                }
-            } else if (const auto* uo = dyn_cast_or_null<UnaryOperator>(unwrapped)) {
-                if (uo->getOpcode() == UO_Deref) {
-                    const QualType deref_ty = uo->getType().getNonReferenceType().getCanonicalType();
-                    if (deref_ty->isRecordType() && !is_non_owning_view_type(deref_ty) &&
-                        !is_iterator_like_type(deref_ty)) {
+                    if (ref_keys.keys.empty()) {
+                        extract_container_keys(unwrapped, st, ref_keys.keys);
+                    }
+                } else if (const auto* uo = dyn_cast_or_null<UnaryOperator>(unwrapped)) {
+                    if (uo->getOpcode() == UO_Deref) {
                         extract_container_ptr_keys(uo->getSubExpr(), st, ref_keys);
                     }
-                }
-            } else if (const auto* ase = dyn_cast_or_null<ArraySubscriptExpr>(unwrapped)) {
-                const QualType elem_ty = ase->getType().getNonReferenceType().getCanonicalType();
-                if (elem_ty->isRecordType() && !is_non_owning_view_type(elem_ty) &&
-                    !is_iterator_like_type(elem_ty)) {
-                    extract_container_ptr_keys(ase->getBase(), st, ref_keys);
+                } else if (const auto* ase = dyn_cast_or_null<ArraySubscriptExpr>(unwrapped)) {
+                    if (!unwrap_array_decay(ase->getBase())) {
+                        extract_container_ptr_keys(ase->getBase(), st, ref_keys);
+                    } else {
+                        extract_container_keys(ase, st, ref_keys.keys);
+                    }
+                } else if (const auto* cond = dyn_cast_or_null<ConditionalOperator>(unwrapped)) {
+                    ContainerKeyList t_keys;
+                    ContainerKeyList f_keys;
+                    extract_container_keys(cond->getTrueExpr(), st, t_keys);
+                    extract_container_keys(cond->getFalseExpr(), st, f_keys);
+                    for (const ContainerKey& ck : t_keys) {
+                        add_unique_container_key(ref_keys.keys, ck);
+                    }
+                    for (const ContainerKey& ck : f_keys) {
+                        add_unique_container_key(ref_keys.keys, ck);
+                    }
+                    if (t_keys.empty() || f_keys.empty()) {
+                        ref_keys.may_be_unknown = true;
+                    }
+                } else if (unwrapped) {
+                    extract_container_keys(unwrapped, st, ref_keys.keys);
                 }
             }
             if (!ref_keys.keys.empty()) {
                 st.container_refs[cvd] = std::move(ref_keys);
-                st.aliases.erase(cvd);
-                return;
+            } else {
+                st.container_refs.erase(cvd);
             }
-            st.aliases.erase(cvd);
-            st.container_refs.erase(cvd);
             return;
         }
 
@@ -2073,12 +2493,12 @@ private:
             AliasInfo info;
             info.origins = std::move(origins);
             info.invalidated = false;
+            info.is_iterator = is_iterator_like_type(vty) || expr_produces_iterator(rhs, st);
             st.aliases[cvd] = std::move(info);
-            st.ptr_aliases.erase(cvd);
-            return;
+        } else {
+            st.aliases.erase(cvd);
         }
 
-        st.aliases.erase(cvd);
         if (vty->isPointerType() && !vty->isFunctionPointerType()) {
             TrackedKeySet ptr_keys;
             extract_container_ptr_keys(rhs, st, ptr_keys);
@@ -2103,6 +2523,7 @@ private:
             AliasInfo info;
             info.origins = std::move(origins);
             info.invalidated = false;
+            info.is_iterator = is_iterator_like_type(vty) || expr_produces_iterator(rhs, st);
             auto it = st.aliases.find(cvd);
             if (it == st.aliases.end()) {
                 st.aliases[cvd] = std::move(info);
@@ -2375,6 +2796,30 @@ private:
                            bool is_arrow_lhs = false) {
         const VarDecl* lhs_vd = is_arrow_lhs ? nullptr : extract_direct_local_var(lhs);
         const bool lhs_is_ref = lhs_vd && lhs_vd->getType()->isReferenceType();
+
+        // In C++17+, RHS is sequenced before LHS in assignment expressions (`m[k] = *it`
+        // reads `*it` before `m[k]` inserts). Evaluate RHS first, then LHS.
+        // Taking the address of a moved-from or invalidated local variable solely to store it
+        // into a tracked local pointer variable (`pp = &p;`, `pit = &it;`) does not read the
+        // pointee's value; subsequent dereferences of the pointer are checked instead.
+        if (lhs_vd && !lhs_is_ref && lhs_vd->getType()->isPointerType() &&
+            !lhs_vd->getType()->isFunctionPointerType()) {
+            const bool skip_rhs_uam = !resolve_movable_ptr_targets(rhs, st).vars.empty();
+            const bool skip_rhs_alias = !resolve_alias_var_ptr_targets(rhs, st).vars.empty();
+            if (skip_rhs_uam || skip_rhs_alias) {
+                check_ptr_expr_without_target_checks(rhs, st, emit_diags, current_fn, cfg_stmts,
+                                                     unevaluated_stmts, skip_rhs_uam,
+                                                     skip_rhs_alias);
+            } else {
+                check_and_transfer(rhs, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
+                                   false);
+            }
+        } else {
+            check_and_transfer(rhs, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
+                               false);
+        }
+        if (st.halted()) return;
+
         const MovableTargets lhs_movable =
             is_arrow_lhs ? resolve_movable_ptr_targets(lhs, st) : resolve_movable_targets(lhs, st);
         const AliasVarTargets lhs_alias =
@@ -2408,27 +2853,6 @@ private:
             }
         } else if (lhs_is_ref && !lhs_movable.is_direct_or_ref && !lhs_alias.is_direct_or_ref) {
             check_and_transfer(lhs, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
-                               false);
-        }
-
-        // Evaluate RHS before mutating/restoring LHS.
-        // Taking the address of a moved-from or invalidated local variable solely to store it
-        // into a tracked local pointer variable (`pp = &p;`, `pit = &it;`) does not read the
-        // pointee's value; subsequent dereferences of the pointer are checked instead.
-        if (lhs_vd && !lhs_is_ref && lhs_vd->getType()->isPointerType() &&
-            !lhs_vd->getType()->isFunctionPointerType()) {
-            const bool skip_rhs_uam = !resolve_movable_ptr_targets(rhs, st).vars.empty();
-            const bool skip_rhs_alias = !resolve_alias_var_ptr_targets(rhs, st).vars.empty();
-            if (skip_rhs_uam || skip_rhs_alias) {
-                check_ptr_expr_without_target_checks(rhs, st, emit_diags, current_fn, cfg_stmts,
-                                                     unevaluated_stmts, skip_rhs_uam,
-                                                     skip_rhs_alias);
-            } else {
-                check_and_transfer(rhs, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
-                                   false);
-            }
-        } else {
-            check_and_transfer(rhs, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
                                false);
         }
         if (st.halted()) return;
@@ -2743,15 +3167,14 @@ private:
             }
             if (st.halted()) return;
 
-            // Check (b): mutating operator like `s += "abc"`.
-            if (md && is_container_mutating_method(md) && ocall->getNumArgs() >= 1) {
+            // Check (b): mutating operator like `s += "abc"` or `unordered_map::operator[]`.
+            const InvalidationKind inv_kind =
+                md ? container_invalidation_kind(md)
+                   : (ook == OO_PlusEqual ? InvalidationKind::All : InvalidationKind::None);
+            if (inv_kind != InvalidationKind::None && ocall->getNumArgs() >= 1) {
                 ContainerKeyList cks;
                 extract_container_keys(ocall->getArg(0), st, cks);
-                st.invalidate_containers(cks);
-            } else if (ook == OO_PlusEqual && ocall->getNumArgs() >= 1) {
-                ContainerKeyList cks;
-                extract_container_keys(ocall->getArg(0), st, cks);
-                st.invalidate_containers(cks);
+                st.invalidate_containers(cks, inv_kind);
             }
 
             // Check (c): SAFECPP_ASYNC_RETAINED parameter on overloaded operator.
@@ -2894,16 +3317,20 @@ private:
                 st.move_states[reset_vd] = MoveState::Valid;
             }
 
-            // Check (b): container mutation invalidates all derived aliases.
+            // Check (b): container mutation invalidates derived aliases.
             // Member `swap(other)` mutates both the receiver and the argument container.
-            if (md && is_container_mutating_method(md) && obj) {
-                ContainerKeyList obj_cks;
-                extract_container_keys(obj, st, obj_cks);
-                st.invalidate_containers(obj_cks);
-                if (md->getIdentifier() && md->getName() == "swap" && mcall->getNumArgs() == 1) {
-                    ContainerKeyList arg_cks;
-                    extract_container_keys(mcall->getArg(0), st, arg_cks);
-                    st.invalidate_containers(arg_cks);
+            if (md && obj) {
+                const InvalidationKind inv_kind = container_invalidation_kind(md);
+                if (inv_kind != InvalidationKind::None) {
+                    ContainerKeyList obj_cks;
+                    extract_container_keys(obj, st, obj_cks);
+                    st.invalidate_containers(obj_cks, inv_kind);
+                    if (md->getIdentifier() && md->getName() == "swap" &&
+                        mcall->getNumArgs() == 1) {
+                        ContainerKeyList arg_cks;
+                        extract_container_keys(mcall->getArg(0), st, arg_cks);
+                        st.invalidate_containers(arg_cks, inv_kind);
+                    }
                 }
             }
 

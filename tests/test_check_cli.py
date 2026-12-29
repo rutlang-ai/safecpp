@@ -569,6 +569,124 @@ int safe_use(std::span<int> sp) {
         self.assertIn('expected one PTR-ARITH completion',
                       self.run_cli(2, '--clang', fake, '--checks', 'ptr-arith', ptr_src))
 
+    def test_numeric_individual_group_sarif_and_rut_root(self):
+        numeric_src = self.root / 'numeric.cc'
+        numeric_src.write_text('''#ifdef TEST_INT_ARITH
+[[nodiscard]] long long add_raw(long long a, long long b) { return a + b; }
+#endif
+#ifdef TEST_MIXED_SIGN
+[[nodiscard]] bool cmp_mix(long long a, unsigned long long b) { return a < b; }
+#endif
+#ifdef TEST_NODISCARD
+long long missing_nodiscard() { return 1; }
+#endif
+#ifdef TEST_CAST_STYLE
+[[nodiscard]] double bad_cast(long long x) { return (double)x; }
+#endif
+#ifdef TEST_SIGNED_BUFFER
+void copy_bytes(char* dst, const char* src, unsigned int len, unsigned int off) {
+    if (!dst || !src) return;
+    __builtin_memmove(dst, src, len - off);
+}
+#endif
+#ifdef TEST_U32_PARAMS
+void take_u32(unsigned int count) { (void)count; }
+#endif
+''')
+        self.assertIn(
+            '[u64-to-i64, overflow-result, integer-arithmetic, nodiscard, address-addition, '
+            'cast-style, str-bound, numeric-accumulator, signed-buffer, u32-parameters, '
+            'mixed-sign-compare]',
+            self.run_cli(0, '--checks', 'numeric', numeric_src),
+        )
+        cases = [
+            ('integer-arithmetic', '-DTEST_INT_ARITH', 'integer arithmetic needs a range proof'),
+            ('mixed-sign-compare', '-DTEST_MIXED_SIGN',
+             'mixed signed and unsigned integer comparison; align operand types or widen via range_int'),
+            ('nodiscard', '-DTEST_NODISCARD', 'non-void functions require [[nodiscard]]'),
+            ('cast-style', '-DTEST_CAST_STYLE', 'C-style casts are prohibited'),
+            ('signed-buffer', '-DTEST_SIGNED_BUFFER',
+             'use i64 or range_int for buffer size and offset arithmetic'),
+            ('u32-parameters', '-DTEST_U32_PARAMS',
+             '32-bit unsigned parameter requires a named ABI or protocol type'),
+        ]
+        report = self.root / 'numeric.sarif'
+        for name, define, message in cases:
+            with self.subTest(name=name):
+                self.run_cli(0, '--checks', name, numeric_src)
+                found = self.run_cli(1, '--checks', name, '--sarif', report, numeric_src,
+                                     '--', define)
+                self.assertIn(f'{name}=1', found)
+                self.assertIn(message, found)
+                entries = json.loads(report.read_text())['runs'][0]['results']
+                self.assertEqual([e['ruleId'] for e in entries], [f'safecpp/{name}'])
+                self.assertIn(message, entries[0]['message']['text'])
+                self.assertGreater(
+                    entries[0]['locations'][0]['physicalLocation']['region']['startLine'], 1)
+                # Default checks remain backwards-compatible and do not run numeric gates.
+                self.run_cli(0, numeric_src, '--', define)
+
+        # Group shorthand runs all 11 numeric checks and emits matching SARIF ruleIds.
+        group = self.run_cli(1, '--checks', 'numeric', '--sarif', report, numeric_src, '--',
+                             '-DTEST_INT_ARITH', '-DTEST_MIXED_SIGN', '-DTEST_NODISCARD',
+                             '-DTEST_CAST_STYLE', '-DTEST_SIGNED_BUFFER', '-DTEST_U32_PARAMS')
+        for name, _, _ in cases:
+            self.assertIn(f'{name}=', group)
+        group_rules = {e['ruleId'] for e in json.loads(report.read_text())['runs'][0]['results']}
+        self.assertTrue(
+            {'safecpp/integer-arithmetic', 'safecpp/mixed-sign-compare', 'safecpp/nodiscard',
+             'safecpp/cast-style', 'safecpp/signed-buffer', 'safecpp/u32-parameters'}.issubset(
+                 group_rules),
+            group_rules,
+        )
+
+        # Combining numeric checks with existing default checks and `--checks all` works cleanly.
+        combined = self.run_cli(1, '--checks', 'heap,mixed-sign-compare', numeric_src, '--',
+                                '-DTEST_MIXED_SIGN')
+        self.assertIn('[heap, mixed-sign-compare]', combined)
+        self.assertIn('mixed-sign-compare=1', combined)
+        all_clean = self.run_cli(0, '--checks', 'all', numeric_src)
+        self.assertIn('1 command checked, 0 failed', all_clean)
+        self.assertIn('ptr-arith', all_clean)
+        self.assertIn('mixed-sign-compare', all_clean)
+
+        # -w is preserved for numeric gates (suppressing ordinary compiler warnings)
+        # while findings still fail and appear in SARIF.
+        probe = self.root / 'w_probe.cc'
+        probe.write_text('#warning SAFECPP_WARNING_PROBE\n'
+                         '[[nodiscard]] bool cmp(long long a, unsigned long long b) { return a < b; }\n')
+        suppressed = self.run_cli(1, '--checks', 'mixed-sign-compare', '--sarif', report, probe,
+                                  '--', '-w')
+        self.assertNotIn('SAFECPP_WARNING_PROBE', suppressed)
+        self.assertIn('mixed-sign-compare=1', suppressed)
+        entries = json.loads(report.read_text())['runs'][0]['results']
+        self.assertEqual([e['ruleId'] for e in entries], ['safecpp/mixed-sign-compare'])
+
+        # When diagnostic warning text is completely suppressed, SARIF falls back to counts.
+        quiet_driver = self.root / 'quiet-numeric-driver'
+        quiet_driver.write_text(
+            '#!/bin/sh\n'
+            'echo "safecpp-uaf-complete: mixed-sign-compare 2 numeric.cc" >&2\n'
+        )
+        quiet_driver.chmod(0o755)
+        fallback = self.run_cli(1, '--clang', quiet_driver, '--checks', 'mixed-sign-compare',
+                                '--sarif', report, numeric_src, '--', '-w')
+        self.assertIn('mixed-sign-compare=2', fallback)
+        entries = json.loads(report.read_text())['runs'][0]['results']
+        self.assertEqual([e['ruleId'] for e in entries], ['safecpp/mixed-sign-compare'])
+        self.assertIn('2 mixed-sign-compare findings without diagnostic locations',
+                      entries[0]['message']['text'])
+        self.assertNotIn('region', entries[0]['locations'][0]['physicalLocation'])
+
+        # signed-buffer must never receive --rut-root checkout as a strict function name.
+        repo = self.root / 'rut_numeric'
+        (repo / 'include/rut/runtime').mkdir(parents=True)
+        (repo / 'include/rut/runtime/crypto_c.h').write_text('struct rut_dummy { char x; };\n')
+        (repo / 'src/runtime').mkdir(parents=True)
+        clean_rut = repo / 'src/runtime/ok.cc'
+        clean_rut.write_text('void clean_fn() {}\n')
+        self.run_cli(0, '--checks', 'numeric', '--rut-root', repo, clean_rut)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

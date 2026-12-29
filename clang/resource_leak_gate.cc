@@ -204,6 +204,9 @@ struct CfgState {
     llvm::DenseMap<const VarDecl*, AdoptedInfo> adopted_from;
     // Pending conditional rebind/alias results (dup2/dup3, signalfd reconfig, freopen).
     llvm::DenseMap<const VarDecl*, PendingRebindInfo> pending_rebinds;
+    // Active local RAII scope-guard variables (e.g. `ScopeGuard g([&fd] { if (fd >= 0) close(fd); });`)
+    // mapped to the local variables their wrapped lambda may release when `~g()` runs.
+    llvm::DenseMap<const VarDecl*, llvm::SmallVector<const VarDecl*, 2>> raii_guards;
 
     static bool dense_ptr_maps_equal(
         const llvm::DenseMap<const VarDecl*, const VarDecl*>& a,
@@ -360,6 +363,19 @@ struct CfgState {
         }
         for (const VarDecl* rv : drop_rebinds) {
             pending_rebinds.erase(rv);
+            changed = true;
+        }
+
+        // Intersection join for active local RAII scope-guard variables.
+        llvm::SmallVector<const VarDecl*, 4> drop_raii_guards;
+        for (const auto& [gv, targets] : raii_guards) {
+            auto it = other.raii_guards.find(gv);
+            if (it == other.raii_guards.end() || it->second != targets) {
+                drop_raii_guards.push_back(gv);
+            }
+        }
+        for (const VarDecl* gv : drop_raii_guards) {
+            raii_guards.erase(gv);
             changed = true;
         }
 
@@ -1089,6 +1105,9 @@ class EscapedCondBranchCollector : public RecursiveASTVisitor<EscapedCondBranchC
                 if (extract_local_var(ref, fn)) {
                     escaped_exprs.insert(ref);
                 }
+            } else if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
+                       op && op->getOperator() == OO_Call) {
+                escaped_exprs.insert(op);
             }
         }
     }
@@ -1128,12 +1147,437 @@ public:
     }
 };
 
+struct LambdaCaptureSummary {
+    // Tracked local variables in the enclosing function captured by reference
+    // that the lambda body may release or escape.
+    llvm::SmallVector<const VarDecl*, 4> ref_releasing_vars;
+    // Tracked local variables in the enclosing function captured by reference
+    // that the lambda body directly returns (e.g., `[&fd] { return fd; }`).
+    llvm::SmallVector<const VarDecl*, 4> ref_returned_vars;
+};
+
+// Analyze a lambda body to determine which by-reference captured variables of the enclosing
+// function may be released, escaped, or directly returned by invoking the lambda.
+class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnalyzer> {
+    const FunctionDecl* current_op;
+    const LambdaExpr* root_lam;
+    const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>& known_summaries;
+    llvm::DenseMap<const VarDecl*, const VarDecl*> tracked;
+    llvm::SmallPtrSet<const VarDecl*, 4> releasing;
+    llvm::SmallPtrSet<const VarDecl*, 4> returned;
+    unsigned nested_depth = 0;
+
+    const LambdaCaptureSummary* lookup_lambda_summary(QualType qt) const {
+        if (qt.isNull()) return nullptr;
+        qt = qt.getNonReferenceType();
+        if (qt->isPointerType()) qt = qt->getPointeeType();
+        const CXXRecordDecl* rec = qt->getAsCXXRecordDecl();
+        if (!rec || !rec->isLambda()) return nullptr;
+        auto it = known_summaries.find(rec);
+        return (it != known_summaries.end()) ? &it->second : nullptr;
+    }
+
+    void mark_releasing_lambda_expr(const Expr* expr) {
+        if (!expr) return;
+        if (const LambdaCaptureSummary* sum = lookup_lambda_summary(expr->getType())) {
+            for (const VarDecl* vd : sum->ref_releasing_vars) {
+                releasing.insert(vd);
+            }
+        }
+    }
+
+    const VarDecl* resolve_tracked(const Expr* expr) const {
+        expr = strip_wrappers(expr);
+        if (!expr) return nullptr;
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+            if (!cast_expr->getType()->isVoidType()) {
+                return resolve_tracked(cast_expr->getSubExpr());
+            }
+            return nullptr;
+        }
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* vd = dyn_cast<VarDecl>(ref->getDecl())) {
+                if (auto it = tracked.find(vd); it != tracked.end()) {
+                    return it->second;
+                }
+            }
+            return nullptr;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
+            if (bin->getOpcode() == BO_Comma) return resolve_tracked(bin->getRHS());
+            if (bin->getOpcode() == BO_Assign) return resolve_tracked(bin->getLHS());
+            return nullptr;
+        }
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
+            op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
+            return resolve_tracked(op->getArg(0));
+        }
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (callee && is_global_or_std_ns(callee) && callee->getIdentifier() &&
+                callee->getName() == "exchange" && call->getNumArgs() >= 1) {
+                return resolve_tracked(call->getArg(0));
+            }
+        }
+        return nullptr;
+    }
+
+    void collect_tracked_in_expr(const Expr* expr,
+                                 llvm::SmallVectorImpl<const VarDecl*>& out,
+                                 bool allow_addr_of = false) const {
+        expr = strip_wrappers(expr);
+        if (!expr) return;
+        if (const VarDecl* vd = resolve_tracked(expr)) {
+            out.push_back(vd);
+            return;
+        }
+        if (allow_addr_of) {
+            if (const auto* un = dyn_cast<UnaryOperator>(expr);
+                un && un->getOpcode() == UO_AddrOf) {
+                collect_tracked_in_expr(un->getSubExpr(), out, false);
+                return;
+            }
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            collect_tracked_in_expr(cond->getTrueExpr(), out, allow_addr_of);
+            collect_tracked_in_expr(cond->getFalseExpr(), out, allow_addr_of);
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
+            if (bin->getOpcode() == BO_Comma) {
+                collect_tracked_in_expr(bin->getRHS(), out, allow_addr_of);
+            }
+            return;
+        }
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+            if (!cast_expr->getType()->isVoidType()) {
+                collect_tracked_in_expr(cast_expr->getSubExpr(), out, allow_addr_of);
+            }
+            return;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            for (const Expr* arg : ctor->arguments()) {
+                collect_tracked_in_expr(arg, out, false);
+            }
+            return;
+        }
+        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
+            for (const Expr* init : init_list->inits()) {
+                collect_tracked_in_expr(init, out, false);
+            }
+            return;
+        }
+    }
+
+    void mark_releasing_expr(const Expr* expr, bool allow_addr_of = false) {
+        llvm::SmallVector<const VarDecl*, 4> vars;
+        collect_tracked_in_expr(expr, vars, allow_addr_of);
+        for (const VarDecl* vd : vars) {
+            releasing.insert(vd);
+        }
+    }
+
+    void handle_assign(const Expr* lhs, const Expr* rhs) {
+        lhs = strip_wrappers(lhs);
+        if (!lhs || !rhs) return;
+        if (const auto* ref = dyn_cast<DeclRefExpr>(lhs)) {
+            if (const auto* lhs_vd = dyn_cast<VarDecl>(ref->getDecl())) {
+                if (current_op && is_in_current_fn(lhs_vd, current_op)) {
+                    if (const VarDecl* outer = resolve_tracked(rhs)) {
+                        tracked[lhs_vd] = outer;
+                    }
+                    return;
+                }
+                if (auto it = tracked.find(lhs_vd); it != tracked.end()) {
+                    llvm::SmallVector<const VarDecl*, 4> rhs_vars;
+                    collect_tracked_in_expr(rhs, rhs_vars, false);
+                    for (const VarDecl* vd : rhs_vars) {
+                        if (vd != it->second) releasing.insert(vd);
+                    }
+                    return;
+                }
+            }
+        }
+        // Assigning a captured handle into a global, member, array, dereferenced pointer,
+        // or another outer captured reference transfers/escapes it.
+        mark_releasing_expr(rhs, false);
+        mark_releasing_lambda_expr(rhs);
+    }
+
+public:
+    LambdaBodyEffectAnalyzer(
+        const FunctionDecl* current_op,
+        const LambdaExpr* root_lam,
+        const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>& known_summaries,
+        const llvm::DenseMap<const VarDecl*, const VarDecl*>& initial_tracked)
+        : current_op(current_op),
+          root_lam(root_lam),
+          known_summaries(known_summaries),
+          tracked(initial_tracked) {}
+
+    void collect_into(LambdaCaptureSummary& summary) const {
+        for (const VarDecl* vd : releasing) {
+            if (std::find(summary.ref_releasing_vars.begin(), summary.ref_releasing_vars.end(),
+                          vd) == summary.ref_releasing_vars.end()) {
+                summary.ref_releasing_vars.push_back(vd);
+            }
+        }
+        for (const VarDecl* vd : returned) {
+            if (std::find(summary.ref_returned_vars.begin(), summary.ref_returned_vars.end(),
+                          vd) == summary.ref_returned_vars.end()) {
+                summary.ref_returned_vars.push_back(vd);
+            }
+        }
+    }
+
+    // Skip unevaluated operands (sizeof, decltype, noexcept, alignof, non-evaluated typeid).
+    bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
+    bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+    bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
+    bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
+    bool TraverseCXXTypeidExpr(CXXTypeidExpr* e) {
+        if (e && !e->isPotentiallyEvaluated()) return true;
+        return RecursiveASTVisitor::TraverseCXXTypeidExpr(e);
+    }
+
+    bool TraverseLambdaExpr(LambdaExpr* nested) {
+        if (!nested) return true;
+        if (nested == root_lam) {
+            return TraverseStmt(nested->getBody());
+        }
+        auto cap_it = nested->capture_begin();
+        auto init_it = nested->capture_init_begin();
+        for (; cap_it != nested->capture_end() && init_it != nested->capture_init_end();
+             ++cap_it, ++init_it) {
+            const LambdaCapture& cap = *cap_it;
+            const Expr* init = *init_it;
+            if (!init) continue;
+            if (cap.capturesVariable()) {
+                if (const VarDecl* outer = resolve_tracked(init)) {
+                    if (cap.getCaptureKind() == LCK_ByCopy) {
+                        releasing.insert(outer);
+                    } else if (cap.getCaptureKind() == LCK_ByRef) {
+                        if (const auto* inner_vd = dyn_cast<VarDecl>(cap.getCapturedVar())) {
+                            tracked[inner_vd] = outer;
+                        }
+                    }
+                    continue;
+                }
+            }
+            TraverseStmt(const_cast<Expr*>(init));
+        }
+        ++nested_depth;
+        const FunctionDecl* saved_op = current_op;
+        current_op = nested->getCallOperator();
+        TraverseStmt(nested->getBody());
+        current_op = saved_op;
+        --nested_depth;
+        return true;
+    }
+
+    bool VisitVarDecl(VarDecl* vd) {
+        if (vd && vd->hasInit()) {
+            if (const VarDecl* outer = resolve_tracked(vd->getInit())) {
+                tracked[vd] = outer;
+            }
+        }
+        return true;
+    }
+
+    bool VisitBinaryOperator(BinaryOperator* bin) {
+        if (bin && bin->getOpcode() == BO_Assign) {
+            handle_assign(bin->getLHS(), bin->getRHS());
+        }
+        return true;
+    }
+
+    bool VisitCXXOperatorCallExpr(CXXOperatorCallExpr* op) {
+        if (op && op->getOperator() == OO_Equal && op->getNumArgs() >= 2) {
+            handle_assign(op->getArg(0), op->getArg(1));
+        }
+        return true;
+    }
+
+    bool VisitCallExpr(CallExpr* call) {
+        if (!call || is_std_move_or_forward(call)) return true;
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+            mark_releasing_lambda_expr(mcall->getImplicitObjectArgument());
+        }
+        for (const Expr* arg : call->arguments()) {
+            mark_releasing_lambda_expr(arg);
+        }
+        const FunctionDecl* callee = call->getDirectCallee();
+        if (!callee) {
+            // Indirect or unresolved/dependent call (e.g., function pointer or generic callable).
+            for (const Expr* arg : call->arguments()) {
+                mark_releasing_expr(arg, true);
+            }
+            return true;
+        }
+
+        if (!builtin_release_kind(callee).empty() && call->getNumArgs() >= 1) {
+            mark_releasing_expr(call->getArg(0), false);
+        }
+        if (is_fd_taking_wrapper(callee) && call->getNumArgs() >= 1) {
+            mark_releasing_expr(call->getArg(0), false);
+        }
+        if (is_freopen_fn(callee) && call->getNumArgs() >= 3) {
+            mark_releasing_expr(call->getArg(2), false);
+        }
+
+        const unsigned offset = call_arg_offset(call, callee);
+        for (unsigned p = 0; p < callee->getNumParams() && (p + offset) < call->getNumArgs(); ++p) {
+            if (!find_param_annotation(callee, p, kReleasePrefix).empty() ||
+                !find_param_annotation(callee, p, kEscapePrefix).empty()) {
+                mark_releasing_expr(call->getArg(p + offset), true);
+            }
+        }
+
+        // Invoking an opaque callable object (e.g., std::function or custom functor) with a
+        // captured handle may release or escape it.
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
+            op && op->getOperator() == OO_Call) {
+            for (unsigned a = 1; a < op->getNumArgs(); ++a) {
+                mark_releasing_expr(op->getArg(a), true);
+            }
+        }
+        return true;
+    }
+
+    bool VisitCXXConstructExpr(CXXConstructExpr* ctor) {
+        if (!ctor) return true;
+        const CXXConstructorDecl* decl = ctor->getConstructor();
+        const bool raii = decl && is_raii_class(decl->getParent());
+        const bool is_lambda_copy_or_move = decl && decl->getParent() &&
+                                            decl->getParent()->isLambda() &&
+                                            decl->isCopyOrMoveConstructor();
+        for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+            if (!is_lambda_copy_or_move) {
+                mark_releasing_lambda_expr(ctor->getArg(i));
+            }
+            const bool annotated =
+                decl && (!find_param_annotation(decl, i, kReleasePrefix).empty() ||
+                         !find_param_annotation(decl, i, kEscapePrefix).empty());
+            if (raii || annotated) {
+                mark_releasing_expr(ctor->getArg(i), annotated);
+            }
+        }
+        return true;
+    }
+
+    bool VisitInitListExpr(InitListExpr* init_list) {
+        if (!init_list) return true;
+        const CXXRecordDecl* rec = init_list->getType()->getAsCXXRecordDecl();
+        if (is_raii_class(rec) || init_list->getType()->isArrayType()) {
+            for (const Expr* init : init_list->inits()) {
+                mark_releasing_expr(init, false);
+                mark_releasing_lambda_expr(init);
+            }
+        }
+        return true;
+    }
+
+    bool VisitReturnStmt(ReturnStmt* ret) {
+        if (nested_depth == 0 && ret && ret->getRetValue()) {
+            mark_releasing_lambda_expr(ret->getRetValue());
+            llvm::SmallVector<const VarDecl*, 4> vars;
+            collect_tracked_in_expr(ret->getRetValue(), vars, false);
+            for (const VarDecl* vd : vars) {
+                returned.insert(vd);
+            }
+        }
+        return true;
+    }
+};
+
+// Pre-collect summaries for all lambdas constructed directly inside `fn`.
+class LambdaSummaryCollector : public RecursiveASTVisitor<LambdaSummaryCollector> {
+    const FunctionDecl* fn;
+    llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>& summaries;
+    const llvm::DenseSet<const Stmt*>& unevaluated;
+
+    bool has_known_releasing_lambda(QualType qt) const {
+        if (qt.isNull()) return false;
+        qt = qt.getNonReferenceType();
+        if (qt->isPointerType()) qt = qt->getPointeeType();
+        const CXXRecordDecl* rec = qt->getAsCXXRecordDecl();
+        if (!rec || !rec->isLambda()) return false;
+        auto it = summaries.find(rec);
+        return it != summaries.end() && !it->second.ref_releasing_vars.empty();
+    }
+
+    void summarize_lambda(const LambdaExpr* lam) {
+        if (!lam || unevaluated.count(lam)) return;
+        const CXXRecordDecl* cls = lam->getLambdaClass();
+        if (!cls) return;
+
+        llvm::DenseMap<const VarDecl*, const VarDecl*> tracked;
+        bool captures_releasing_lambda = false;
+        auto cap_it = lam->capture_begin();
+        auto init_it = lam->capture_init_begin();
+        for (; cap_it != lam->capture_end() && init_it != lam->capture_init_end();
+             ++cap_it, ++init_it) {
+            const LambdaCapture& cap = *cap_it;
+            const Expr* init = *init_it;
+            if (!init || !cap.capturesVariable()) continue;
+            if (has_known_releasing_lambda(init->getType())) {
+                captures_releasing_lambda = true;
+            }
+            if (cap.getCaptureKind() != LCK_ByRef) continue;
+            const VarDecl* outer_vd = extract_local_var(init, fn);
+            if (!outer_vd) continue;
+            if (const auto* inner_vd = dyn_cast<VarDecl>(cap.getCapturedVar())) {
+                tracked[inner_vd] = outer_vd;
+            }
+        }
+        if (tracked.empty() && !captures_releasing_lambda) return;
+
+        LambdaCaptureSummary summary;
+        const CXXMethodDecl* op = lam->getCallOperator();
+        bool analyzed_spec = false;
+        if (op) {
+            if (const FunctionTemplateDecl* tmpl = op->getDescribedFunctionTemplate()) {
+                for (const FunctionDecl* spec : tmpl->specializations()) {
+                    if (!spec || !spec->hasBody() || spec->isDependentContext()) continue;
+                    LambdaBodyEffectAnalyzer analyzer(spec, lam, summaries, tracked);
+                    analyzer.TraverseStmt(spec->getBody());
+                    analyzer.collect_into(summary);
+                    analyzed_spec = true;
+                }
+            }
+        }
+        if (!analyzed_spec && lam->getBody()) {
+            LambdaBodyEffectAnalyzer analyzer(op, lam, summaries, tracked);
+            analyzer.TraverseStmt(lam->getBody());
+            analyzer.collect_into(summary);
+        }
+        summaries[cls] = std::move(summary);
+    }
+
+public:
+    LambdaSummaryCollector(const FunctionDecl* fn,
+                           llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>& summaries,
+                           const llvm::DenseSet<const Stmt*>& unevaluated)
+        : fn(fn), summaries(summaries), unevaluated(unevaluated) {}
+
+    bool TraverseLambdaExpr(LambdaExpr* lam) {
+        if (!lam) return true;
+        for (Expr* init : lam->capture_inits()) {
+            if (init) TraverseStmt(init);
+        }
+        summarize_lambda(lam);
+        return true;
+    }
+};
+
 class ResourceLeakGateVisitor : public RecursiveASTVisitor<ResourceLeakGateVisitor> {
     ASTContext& context;
     std::string checkout;
     llvm::DenseSet<const FunctionDecl*> analyzed_fns;
     llvm::DenseSet<std::tuple<unsigned, uint8_t, unsigned>> reported;
     const llvm::DenseSet<const Stmt*>* current_escaped_cond_exprs = nullptr;
+    const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>* current_lambda_summaries =
+        nullptr;
 
 public:
     static constexpr llvm::StringLiteral gate_name = "resource";
@@ -1433,6 +1877,12 @@ private:
     void escape_var(const VarDecl* var, SourceLocation loc, CfgState& state, bool diagnose) {
         if (!var) return;
         check_use_after_close(var, loc, state, diagnose);
+        escape_var_if_open(var, state);
+    }
+
+    // Transition an open tracked variable (and its aliases) to Escaped without emitting UAC.
+    void escape_var_if_open(const VarDecl* var, CfgState& state) const {
+        if (!var) return;
         const auto group = state.alias_group(var);
         for (const VarDecl* member : group) {
             state.invalidate_pending_rebinds_for(member);
@@ -1444,16 +1894,98 @@ private:
         }
     }
 
+    const LambdaCaptureSummary* find_lambda_summary_for_type(QualType qt) const {
+        if (!current_lambda_summaries || qt.isNull()) return nullptr;
+        qt = qt.getNonReferenceType();
+        if (qt->isPointerType()) {
+            qt = qt->getPointeeType();
+        }
+        const CXXRecordDecl* rec = qt->getAsCXXRecordDecl();
+        if (!rec || !rec->isLambda()) return nullptr;
+        auto it = current_lambda_summaries->find(rec);
+        if (it == current_lambda_summaries->end()) return nullptr;
+        return &it->second;
+    }
+
+    // If `expr` carries a local lambda whose body releases/escapes by-ref captured handles,
+    // mark those captured handles as Escaped when the lambda is invoked or handed off.
+    void escape_lambda_releases_in_expr(const Expr* expr, CfgState& state) const {
+        if (!expr || !current_lambda_summaries) return;
+        if (const LambdaCaptureSummary* sum = find_lambda_summary_for_type(expr->getType())) {
+            for (const VarDecl* vd : sum->ref_releasing_vars) {
+                escape_var_if_open(vd, state);
+            }
+            return;
+        }
+        expr = strip_wrappers(expr);
+        if (!expr) return;
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            escape_lambda_releases_in_expr(cond->getTrueExpr(), state);
+            escape_lambda_releases_in_expr(cond->getFalseExpr(), state);
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr); bin && bin->getOpcode() == BO_Comma) {
+            escape_lambda_releases_in_expr(bin->getRHS(), state);
+            return;
+        }
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr);
+            cast_expr && !cast_expr->getType()->isVoidType()) {
+            escape_lambda_releases_in_expr(cast_expr->getSubExpr(), state);
+            return;
+        }
+    }
+
+    void collect_lambda_releases_in_record(const CXXRecordDecl* rec,
+                                           llvm::SmallVectorImpl<const VarDecl*>& out,
+                                           unsigned depth = 0) const {
+        if (!rec || !rec->hasDefinition() || !current_lambda_summaries || depth > 4) return;
+        if (rec->isLambda()) {
+            if (auto it = current_lambda_summaries->find(rec);
+                it != current_lambda_summaries->end()) {
+                for (const VarDecl* vd : it->second.ref_releasing_vars) {
+                    if (std::find(out.begin(), out.end(), vd) == out.end()) {
+                        out.push_back(vd);
+                    }
+                }
+            }
+            return;
+        }
+        for (const FieldDecl* field : rec->fields()) {
+            if (!field) continue;
+            QualType ft = field->getType().getNonReferenceType();
+            if (ft->isPointerType()) ft = ft->getPointeeType();
+            if (const CXXRecordDecl* frec = ft->getAsCXXRecordDecl()) {
+                collect_lambda_releases_in_record(frec, out, depth + 1);
+            }
+        }
+        for (const CXXBaseSpecifier& base : rec->bases()) {
+            if (const CXXRecordDecl* brec = base.getType()->getAsCXXRecordDecl()) {
+                collect_lambda_releases_in_record(brec, out, depth + 1);
+            }
+        }
+    }
+
     // Recursively mark any handles returned via direct ref / wrapper ctor / init-list as escaped.
     // ConditionalOperator branches are escaped per-branch during CFG evaluation before joining.
     void escape_return_expr(const Expr* expr,
                             const FunctionDecl* fn,
                             CfgState& state,
                             bool diagnose) {
+        escape_lambda_releases_in_expr(expr, state);
         expr = strip_wrappers(expr);
         if (!expr) return;
         if (const VarDecl* vd = extract_local_var(expr, fn)) {
             escape_var(vd, expr->getBeginLoc(), state, diagnose);
+            return;
+        }
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
+            op && op->getOperator() == OO_Call && op->getNumArgs() >= 1) {
+            if (const LambdaCaptureSummary* sum =
+                    find_lambda_summary_for_type(op->getArg(0)->getType())) {
+                for (const VarDecl* vd : sum->ref_returned_vars) {
+                    escape_var(vd, expr->getBeginLoc(), state, diagnose);
+                }
+            }
             return;
         }
         if (isa<ConditionalOperator>(expr)) {
@@ -1918,8 +2450,22 @@ private:
 
         // Do not descend into nested lambda bodies; RecursiveASTVisitor analyzes them separately.
         if (const auto* lam = dyn_cast<LambdaExpr>(s)) {
-            for (const Expr* init : lam->capture_inits()) {
+            auto cap_it = lam->capture_begin();
+            auto init_it = lam->capture_init_begin();
+            for (; cap_it != lam->capture_end() && init_it != lam->capture_init_end();
+                 ++cap_it, ++init_it) {
+                const LambdaCapture& cap = *cap_it;
+                const Expr* init = *init_it;
                 if (!init) continue;
+                if (cap.capturesVariable() && cap.getCaptureKind() == LCK_ByRef) {
+                    // Capturing a local resource by reference does not transfer ownership and
+                    // does not read the handle value yet (matching `int& r = fd;`).
+                    if (!extract_local_var(init, fn)) {
+                        eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                                  false);
+                    }
+                    continue;
+                }
                 if (const VarDecl* vd = extract_local_var(init, fn)) {
                     escape_var(vd, init->getBeginLoc(), state, diagnose);
                 } else {
@@ -1953,6 +2499,15 @@ private:
                     assign_to_local(vd, init, vd->getLocation(), fn, state, diagnose, true);
                 } else {
                     state.vars[vd] = ResourceValue::unowned();
+                }
+                if (const CXXRecordDecl* rec = vd->getType()->getAsCXXRecordDecl();
+                    rec && is_raii_class(rec) && !rec->isLambda()) {
+                    llvm::SmallVector<const VarDecl*, 2> guarded;
+                    collect_lambda_releases_in_record(rec, guarded);
+                    if (!guarded.empty()) {
+                        std::sort(guarded.begin(), guarded.end(), std::less<const VarDecl*>{});
+                        state.raii_guards[vd] = std::move(guarded);
+                    }
                 }
             }
             return;
@@ -1992,6 +2547,7 @@ private:
                     eval_lhs_subexprs(lhs, fn, state, diagnose, cfg_stmts, unevaluated,
                                       consumed_calls);
                     if (is_escaping_lhs(lhs, fn)) {
+                        escape_lambda_releases_in_expr(rhs, state);
                         if (rhs_var) {
                             escape_var(rhs_var, rhs->getBeginLoc(), state, diagnose);
                         } else {
@@ -2023,6 +2579,10 @@ private:
             }
             if (const VarDecl* dst = extract_local_var(lhs, fn)) {
                 assign_to_local(dst, rhs, op->getOperatorLoc(), fn, state, diagnose, false);
+                if (const CXXRecordDecl* dst_rec = dst->getType()->getAsCXXRecordDecl();
+                    dst_rec && is_raii_class(dst_rec) && !dst_rec->isLambda()) {
+                    escape_lambda_releases_in_expr(rhs, state);
+                }
                 if (current_escaped_cond_exprs && current_escaped_cond_exprs->count(op)) {
                     escape_var(dst, op->getBeginLoc(), state, diagnose);
                 }
@@ -2030,6 +2590,7 @@ private:
                 eval_lhs_subexprs(lhs, fn, state, diagnose, cfg_stmts, unevaluated,
                                   consumed_calls);
                 if (is_escaping_lhs(lhs, fn)) {
+                    escape_lambda_releases_in_expr(rhs, state);
                     if (rhs_var) escape_var(rhs_var, rhs->getBeginLoc(), state, diagnose);
                     else escape_return_expr(rhs, fn, state, diagnose);
                 } else if (rhs_var) {
@@ -2050,9 +2611,27 @@ private:
             if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
                 eval_stmt(mcall->getImplicitObjectArgument(), fn, state, diagnose, cfg_stmts,
                           unevaluated, consumed_calls, false);
+                escape_lambda_releases_in_expr(mcall->getImplicitObjectArgument(), state);
             } else if (!callee) {
                 eval_stmt(call->getCallee(), fn, state, diagnose, cfg_stmts, unevaluated,
                           consumed_calls, false);
+            }
+
+            // Invoking a lambda (including `cleanup()` / `[&fd]{ close(fd); }()`) or handing a
+            // releasing lambda to a helper/callback/defer function may release its captured vars.
+            for (unsigned a = 0; a < call->getNumArgs(); ++a) {
+                escape_lambda_releases_in_expr(call->getArg(a), state);
+            }
+            if (current_escaped_cond_exprs && current_escaped_cond_exprs->count(call)) {
+                if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
+                    op && op->getOperator() == OO_Call && op->getNumArgs() >= 1) {
+                    if (const LambdaCaptureSummary* sum =
+                            find_lambda_summary_for_type(op->getArg(0)->getType())) {
+                        for (const VarDecl* vd : sum->ref_returned_vars) {
+                            escape_var(vd, call->getBeginLoc(), state, diagnose);
+                        }
+                    }
+                }
             }
 
             // Track which argument indices receive special lifecycle treatment.
@@ -2314,9 +2893,15 @@ private:
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
             const CXXConstructorDecl* decl = ctor->getConstructor();
             const bool raii = decl && is_raii_class(decl->getParent());
+            const bool is_lambda_copy_or_move = decl && decl->getParent() &&
+                                                decl->getParent()->isLambda() &&
+                                                decl->isCopyOrMoveConstructor();
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                 const Expr* arg = ctor->getArg(i);
                 const VarDecl* vd = extract_local_var(arg, fn);
+                if (!is_lambda_copy_or_move) {
+                    escape_lambda_releases_in_expr(arg, state);
+                }
                 if (decl) {
                     const llvm::StringRef rel_ann = find_param_annotation(decl, i, kReleasePrefix);
                     if (!rel_ann.empty()) {
@@ -2353,6 +2938,7 @@ private:
             const bool escapes = is_raii_class(rec) || init_list->getType()->isArrayType();
             for (const Expr* init : init_list->inits()) {
                 if (escapes) {
+                    escape_lambda_releases_in_expr(init, state);
                     if (const VarDecl* vd = extract_local_var(init, fn)) {
                         escape_var(vd, init->getBeginLoc(), state, diagnose);
                         continue;
@@ -2476,6 +3062,13 @@ private:
                              bool diagnose) {
         const VarDecl* vd = le.getVarDecl();
         if (!vd || !is_local_tracked_var(vd, fn)) return;
+        if (auto guard_it = state.raii_guards.find(vd); guard_it != state.raii_guards.end()) {
+            const auto guarded_targets = guard_it->second;
+            state.raii_guards.erase(guard_it);
+            for (const VarDecl* target : guarded_targets) {
+                escape_var_if_open(target, state);
+            }
+        }
         if (!state.transfer_open_to_surviving_alias(vd)) {
             auto it = state.vars.find(vd);
             if (it != state.vars.end() && it->second.may_be_open()) {
@@ -2659,6 +3252,8 @@ private:
         ConsumedAcquirerCollector(context, consumed_calls, unevaluated).TraverseStmt(body);
         llvm::DenseSet<const Stmt*> escaped_cond_exprs;
         EscapedCondBranchCollector(fn, escaped_cond_exprs, unevaluated).TraverseStmt(body);
+        llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary> lambda_summaries;
+        LambdaSummaryCollector(fn, lambda_summaries, unevaluated).TraverseStmt(body);
         struct EscapedCondGuard {
             const llvm::DenseSet<const Stmt*>*& slot;
             const llvm::DenseSet<const Stmt*>* prev;
@@ -2669,6 +3264,17 @@ private:
             }
             ~EscapedCondGuard() { slot = prev; }
         } escaped_cond_guard(current_escaped_cond_exprs, &escaped_cond_exprs);
+        struct LambdaSummaryGuard {
+            const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>*& slot;
+            const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>* prev;
+            LambdaSummaryGuard(
+                const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>*& slot,
+                const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>* next)
+                : slot(slot), prev(slot) {
+                slot = next;
+            }
+            ~LambdaSummaryGuard() { slot = prev; }
+        } lambda_summary_guard(current_lambda_summaries, &lambda_summaries);
         // Constructor member initializers escape any acquired resource into the initialized field.
         if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
             for (const CXXCtorInitializer* init : ctor->inits()) {

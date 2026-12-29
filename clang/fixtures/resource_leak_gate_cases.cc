@@ -118,6 +118,50 @@ struct CtorOwningFd {
     }
 };
 
+template <typename F>
+struct ScopeGuard {
+    F fn;
+    explicit ScopeGuard(F f) : fn(f) {}
+    ~ScopeGuard() { fn(); }
+};
+
+template <typename F>
+struct DeferAggregate {
+    F fn;
+    ~DeferAggregate() { fn(); }
+};
+
+template <typename F>
+struct PlainCallableHolder {
+    F fn;
+};
+
+template <typename F>
+ScopeGuard<F> make_scope_guard(F f) {
+    return ScopeGuard<F>(f);
+}
+
+template <typename F>
+void invoke_callback(F&& f) {
+    f();
+}
+
+template <typename F>
+void enqueue_task(F&& f) {
+    (void)f;
+}
+
+struct SimpleFunction {
+    SimpleFunction() = default;
+    template <typename F>
+    SimpleFunction(F) {}
+    template <typename F>
+    SimpleFunction& operator=(F) {
+        return *this;
+    }
+    ~SimpleFunction() {}
+};
+
 static int g_fd = -1;
 static FILE* g_file = nullptr;
 
@@ -1119,6 +1163,233 @@ void ok_escape_raii_class() {
     OuterGuard og{FdGuard(fd4)};
 }
 
+void ok_lambda_ref_observer_then_close() {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return;
+    auto observer = [&fd1] { return fd1; };
+    (void)observer();
+    close(fd1);
+
+    int fd2 = open("b", 0);
+    if (fd2 < 0) return;
+    char buf[4];
+    auto reader = [&] { return read(fd2, buf, sizeof(buf)); };
+    (void)reader();
+    close(fd2);
+
+    int fd3 = open("c", 0);
+    if (fd3 < 0) return;
+    auto init_obs = [&r = fd3] { return r; };
+    (void)init_obs();
+    close(fd3);
+}
+
+void ok_lambda_ref_closer_invoked() {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return;
+    auto cleanup1 = [&fd1] { close(fd1); };
+    cleanup1();
+
+    int fd2 = open("b", 0);
+    if (fd2 < 0) return;
+    [&fd2] { close(fd2); }();
+
+    int fd3 = open("c", 0);
+    if (fd3 < 0) return;
+    auto cleanup3 = [&r = fd3] { close(r); };
+    cleanup3();
+
+    int fd4 = open("d", 0);
+    if (fd4 < 0) return;
+    auto cleanup4 = [&fd4] { close(fd4); };
+    auto copy4 = cleanup4;
+    copy4();
+
+    int fd5 = open("e", 0);
+    if (fd5 < 0) return;
+    auto cleanup5 = [&fd5] { close(fd5); };
+    auto& ref5 = cleanup5;
+    ref5();
+
+    int fd6 = open("f", 0);
+    if (fd6 < 0) return;
+    auto cleanup6 = [&fd6] { close(fd6); };
+    cleanup6.operator()();
+
+    int fd7 = open("g", 0);
+    if (fd7 < 0) return;
+    auto cleanup7 = [&fd7] {
+        int tmp = fd7;
+        fd7 = -1;
+        if (tmp >= 0) close(tmp);
+    };
+    cleanup7();
+
+    int fd8 = open("h", 0);
+    if (fd8 < 0) return;
+    auto generic_closer = [&fd8](auto) { close(fd8); };
+    generic_closer(1);
+
+    int fd9 = open("i", 0);
+    if (fd9 < 0) return;
+    auto stash = [&fd9] { g_fd = fd9; };
+    stash();
+
+    int fd10 = open("j", 0);
+    if (fd10 < 0) return;
+    auto guard_adopt = [&fd10] { FdGuard g(fd10); };
+    guard_adopt();
+
+    GpuHandle* h = acquire_gpu();
+    if (!h) return;
+    auto gpu_closer = [&h] { release_gpu(h); };
+    gpu_closer();
+}
+
+void ok_lambda_ref_scope_guard_and_defer(bool cond) {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return;
+    ScopeGuard g1([&fd1] { close(fd1); });
+
+    int fd2 = open("b", 0);
+    if (fd2 < 0) return;
+    auto cleanup2 = [&fd2] {
+        if (fd2 >= 0) close(fd2);
+    };
+    ScopeGuard g2(cleanup2);
+
+    int fd3 = open("c", 0);
+    if (fd3 < 0) return;
+    DeferAggregate d3{[&fd3] { close(fd3); }};
+
+    int fd4 = open("d", 0);
+    if (fd4 < 0) return;
+    auto g4 = make_scope_guard([&fd4] { close(fd4); });
+
+    int fd5 = open("e", 0);
+    if (fd5 < 0) return;
+    invoke_callback([&fd5] { close(fd5); });
+
+    int fd6 = open("f", 0);
+    if (fd6 < 0) return;
+    SimpleFunction fn6([&fd6] { close(fd6); });
+
+    int fd7 = open("g", 0);
+    if (fd7 < 0) return;
+    SimpleFunction fn7;
+    fn7 = [&fd7] { close(fd7); };
+
+    // ScopeGuard declared before open() releases fd on scope exit.
+    int fd8 = -1;
+    ScopeGuard g8([&fd8] {
+        if (fd8 >= 0) close(fd8);
+    });
+    fd8 = open("h", 0);
+    if (fd8 < 0) return;
+
+    // ScopeGuard paired with manual early close + sentinel reset.
+    int fd9 = open("i", 0);
+    if (fd9 < 0) return;
+    ScopeGuard g9([&fd9] {
+        if (fd9 >= 0) close(fd9);
+    });
+    if (cond) return;
+    close(fd9);
+    fd9 = -1;
+
+    // Non-RAII holder invoked explicitly.
+    int fd10 = open("j", 0);
+    if (fd10 < 0) return;
+    auto cleanup10 = [&fd10] { close(fd10); };
+    PlainCallableHolder holder10{cleanup10};
+    holder10.fn();
+}
+
+int ok_lambda_ref_return_observer_call(bool cond) {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return -1;
+    auto observer1 = [&fd1] { return fd1; };
+    if (cond) return observer1();
+    close(fd1);
+
+    int fd2 = open("b", 0);
+    if (fd2 < 0) return -1;
+    return [&fd2] { return fd2; }();
+}
+
+int ok_lambda_ref_return_cond(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    auto obs = [&fd] { return fd; };
+    return cond ? obs() : fd;
+}
+
+void ok_lambda_ref_nested_and_local_ref_closer() {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return;
+    int& r1 = fd1;
+    auto cleanup1 = [&r1] { close(r1); };
+    cleanup1();
+
+    int fd2 = open("b", 0);
+    if (fd2 < 0) return;
+    auto outer = [&fd2] {
+        auto inner = [&fd2] { close(fd2); };
+        inner();
+    };
+    outer();
+
+    int fd3 = open("c", 0);
+    if (fd3 < 0) return;
+    auto cleanup3 = [&fd3] { close(fd3); };
+    auto wrapper3 = [&cleanup3] { cleanup3(); };
+    wrapper3();
+
+    int fd4 = open("d", 0);
+    if (fd4 < 0) return;
+    auto cleanup4 = [&fd4] { close(fd4); };
+    ScopeGuard g4([&cleanup4] { cleanup4(); });
+
+    int fd5 = open("e", 0);
+    if (fd5 < 0) return;
+    auto cleanup5 = [&fd5] { close(fd5); };
+    auto wrapper5 = [cleanup5] { cleanup5(); };
+    wrapper5();
+}
+
+void ok_lambda_by_value_ownership_transfer() {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return;
+    auto worker1 = [fd1] { close(fd1); };
+    enqueue_task(worker1);
+
+    int fd2 = open("b", 0);
+    if (fd2 < 0) return;
+    enqueue_task([=] { close(fd2); });
+
+    int fd3 = open("c", 0);
+    if (fd3 < 0) return;
+    enqueue_task([f = fd3] { close(f); });
+
+    // By-value capture allows resetting/reusing local handle variable afterwards.
+    int fd4 = open("d", 0);
+    if (fd4 < 0) return;
+    auto task4 = [fd4] { close(fd4); };
+    fd4 = -1;
+    enqueue_task(task4);
+
+    int fd5 = open("e", 0);
+    if (fd5 < 0) return;
+    auto closer5 = [fd5] { close(fd5); };
+    fd5 = open("f", 0);
+    if (fd5 < 0) {
+        closer5();
+        return;
+    }
+    closer5();
+    close(fd5);
+}
+
 // ============================================================================
 // 3. Clean (no warning) Custom annotation cases
 // ============================================================================
@@ -1257,6 +1528,223 @@ void bad_lambda_leak() {
     };  // expected-warning {{resource handle leaked without release}}
     gen(1);
     gen(2.0);
+}
+
+void bad_lambda_ref_observer_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto observer = [&fd] { return fd; };
+    (void)observer;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_observer_invoked_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto observer = [&fd] { return fd; };
+    (void)observer();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_default_reader_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    char buf[4];
+    auto reader = [&] { return read(fd, buf, sizeof(buf)); };
+    (void)reader();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_init_capture_observer_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto observer = [&r = fd] { return r; };
+    (void)observer();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_local_ref_observer_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int& r = fd;
+    auto observer = [&r] { return r; };
+    (void)observer();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_observer_in_scope_guard_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    ScopeGuard g([&fd] { return fd; });
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_observer_in_callback_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    invoke_callback([&fd] {
+        char buf[4];
+        return read(fd, buf, sizeof(buf));
+    });
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_closer_uninvoked_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto cleanup = [&fd] { close(fd); };
+    (void)cleanup;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_closer_copy_uninvoked_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto cleanup = [&fd] { close(fd); };
+    auto copy = cleanup;
+    PlainCallableHolder holder{copy};
+    (void)holder;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_closer_conditional_invoke_leak(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto cleanup = [&fd] { close(fd); };
+    if (cond) {
+        cleanup();
+    }
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_reopen_after_closer_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto cleanup = [&fd] { close(fd); };
+    cleanup();
+    fd = open("b", 0);
+    if (fd < 0) return;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_mixed_captures_one_observed_leak() {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return;
+    int fd2 = open("b", 0);
+    if (fd2 < 0) {
+        close(fd1);
+        return;
+    }
+    auto fn = [&fd1, &fd2] {
+        (void)fd1;
+        close(fd2);
+    };
+    fn();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_overwrite_before_closer_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto cleanup = [&fd] {
+        if (fd >= 0) close(fd);
+    };
+    fd = -1;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    cleanup();
+}
+
+void bad_lambda_ref_generic_observer_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto obs = [&fd](auto x) { return fd + x; };
+    (void)obs(1);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_generic_closer_uninvoked_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto cleanup = [&fd](auto) { close(fd); };
+    (void)cleanup;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_unevaluated_close_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto fake = [&fd] { return sizeof(close(fd)); };
+    (void)fake();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_file_observer_leak() {
+    FILE* f = fopen("a", "r");
+    if (!f) return;
+    auto obs_f = [&f] { return fgetc(f); };
+    (void)obs_f();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_custom_observer_leak() {
+    GpuHandle* h = acquire_gpu();
+    if (!h) return;
+    ScopeGuard g([&h] { use_gpu(h); });
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_reassign_only_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto reset_only = [&fd] { fd = -1; };
+    reset_only();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_nested_observer_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto outer = [&fd] {
+        auto inner = [&fd] { return fd; };
+        return inner();
+    };
+    (void)outer();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_composed_closer_uninvoked_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto cleanup = [&fd] { close(fd); };
+    auto wrapper = [&cleanup] { cleanup(); };
+    (void)wrapper;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_composed_observer_in_scope_guard_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto observer = [&fd] { return fd; };
+    ScopeGuard g([&observer] { (void)observer(); });
+}  // expected-warning {{resource handle leaked without release}}
+
+int bad_lambda_ref_return_cond_leak(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    auto obs = [&fd] { return fd; };
+    return cond ? obs() : -1;  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_lambda_ref_scope_guard_closes_one_leaks_other() {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return;
+    int fd2 = open("b", 0);
+    if (fd2 < 0) {
+        close(fd1);
+        return;
+    }
+    ScopeGuard g([&fd1, &fd2] {
+        (void)fd1;
+        close(fd2);
+    });
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_ref_scope_guard_ended_before_open_leak() {
+    int fd = -1;
+    {
+        ScopeGuard g([&fd] {
+            if (fd >= 0) close(fd);
+        });
+    }
+    fd = open("a", 0);
+    if (fd < 0) return;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_lambda_by_value_capture_after_close_uac() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    close(fd);
+    auto f = [fd] { return fd; };  // expected-warning {{use of resource handle after close/release}}
+    (void)f;
 }
 
 void bad_wrong_fd_truthy_guard() {

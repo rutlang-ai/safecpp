@@ -7769,6 +7769,42 @@ union ConditionalThisUnion {
     }
 };
 
+struct ArrowDtorA { int x; };
+struct ArrowDtorB { int x; };
+union ArrowDtorUnion {
+    ArrowDtorA a;
+    ArrowDtorB b;
+    int reject_arrow_whole_destructor() {
+        this->~ArrowDtorUnion();
+        return a.x;  // expected-warning {{read from uninitialized union member 'a'}}
+    }
+};
+
+int reject_pointer_whole_destructor(ArrowDtorUnion* p) {
+    p->a.x = 1;
+    p->~ArrowDtorUnion();
+    return p->a.x;  // expected-warning {{read from uninitialized union member 'a'}}
+}
+
+int reject_address_whole_destructor(ArrowDtorUnion& u) {
+    u.a.x = 1;
+    (&u)->~ArrowDtorUnion();
+    return u.a.x;  // expected-warning {{unproven active union member 'a' on read}}
+}
+
+int reject_conditional_pointer_whole_destructor(bool c, ArrowDtorUnion* p,
+                                                 ArrowDtorUnion* q) {
+    p->a.x = 1;
+    q->a.x = 2;
+    (c ? p : q)->~ArrowDtorUnion();
+    return p->a.x;  // expected-warning {{unproven active union member 'a' on read}}
+}
+
+int ok_pointer_whole_destructor_control(ArrowDtorUnion* p) {
+    p->a.x = 1;
+    return p->a.x;
+}
+
 }  // namespace review22_regressions
 
 void global_new_effect() {

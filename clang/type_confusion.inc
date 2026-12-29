@@ -5937,6 +5937,23 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         return contains(contains, unary->getSubExpr());
                     return false;
                 };
+                auto destructor_chain = [&](const Expr* expr) {
+                    expr = strip_trivial(expr);
+                    const bool pointer_receiver = expr && expr->getType()->isPointerType();
+                    bool address_receiver = false;
+                    if (pointer_receiver) {
+                        if (const auto* address = dyn_cast<UnaryOperator>(expr);
+                            address && address->getOpcode() == UO_AddrOf) {
+                            address_receiver = true;
+                            expr = strip_trivial(address->getSubExpr());
+                        }
+                    }
+                    UnionAccessChain chain = extract_union_chain(expr);
+                    if (pointer_receiver && !address_receiver &&
+                        !isa<CXXThisExpr>(expr->IgnoreParenImpCasts()))
+                        chain.steps.push_back({nullptr, true, false, nullptr});
+                    return chain;
+                };
                 if (contains_conditional_receiver(contains_conditional_receiver, receiver)) {
                     // A member access may wrap the conditional (`(c ? u : v).a`).
                     // Resolve each branch while carrying the member suffix so the
@@ -6001,6 +6018,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                             target_suffix.front().is_deref)
                             target_suffix.erase(target_suffix.begin());
                         UnionAccessChain chain = extract_union_chain(expr);
+                        if (expr->getType()->isPointerType() &&
+                            !isa<CXXThisExpr>(expr->IgnoreParenImpCasts()) &&
+                            (target_suffix.empty() || !target_suffix.front().is_deref))
+                            chain.steps.push_back({nullptr, true, false, nullptr});
                         chain.steps.append(target_suffix.begin(), target_suffix.end());
                         target_chains.push_back(std::move(chain));
                     };
@@ -6031,9 +6052,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                             }
                         }
 
-                        const RecordDecl* rd = receiver->getType()
-                                                   .getCanonicalType()
-                                                   ->getAsRecordDecl();
+                        QualType receiver_type = receiver->getType().getCanonicalType();
+                        if (receiver_type->isPointerType())
+                            receiver_type = receiver_type->getPointeeType().getCanonicalType();
+                        const RecordDecl* rd = receiver_type->getAsRecordDecl();
                         if (!rd) continue;
                         if (rd->isUnion()) {
                             reset_strict_nested_unions(state, branch_key,
@@ -6046,7 +6068,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     }
                     return true;
                 }
-                const UnionAccessChain chain = extract_union_chain(obj);
+                const UnionAccessChain chain = destructor_chain(obj);
                 bool handled = false;
                 if (chain_has_union_member(chain) && chain.has_root &&
                     chain.steps.back().field && chain.steps.back().field->getParent()->isUnion()) {
@@ -6068,7 +6090,18 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 }
                 if (!handled) {
                     PathKey obj_key;
-                    if (extract_path_key(obj, obj_key)) {
+                    const Expr* path_expr = strip_trivial(obj);
+                    const bool pointer_receiver = path_expr && path_expr->getType()->isPointerType();
+                    if (pointer_receiver) {
+                        if (const auto* address = dyn_cast<UnaryOperator>(path_expr);
+                            address && address->getOpcode() == UO_AddrOf)
+                            path_expr = strip_trivial(address->getSubExpr());
+                    }
+                    if (extract_path_key(path_expr, obj_key)) {
+                        if (pointer_receiver && !isa<CXXThisExpr>(path_expr->IgnoreParenImpCasts()) &&
+                            !(isa<UnaryOperator>(strip_trivial(obj)) &&
+                              cast<UnaryOperator>(strip_trivial(obj))->getOpcode() == UO_AddrOf))
+                            obj_key.fields.push_back(nullptr);
                         // The fallback below may broadly invalidate facts for an aliased
                         // object. Do that before recording this object's ended lifetime,
                         // or the invalidation will widen the fresh uninitialized state.
@@ -6076,8 +6109,10 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                             state.invalidate_all_deref_unions();
                             state.invalidate_all_deref_guards();
                         }
-                        if (const RecordDecl* rd =
-                                obj->getType().getCanonicalType()->getAsRecordDecl()) {
+                        QualType receiver_type = obj->getType().getCanonicalType();
+                        if (receiver_type->isPointerType())
+                            receiver_type = receiver_type->getPointeeType().getCanonicalType();
+                        if (const RecordDecl* rd = receiver_type->getAsRecordDecl()) {
                             if (rd->isUnion()) {
                                 reset_strict_nested_unions(state, obj_key,
                                                            UnionState::uninitialized());

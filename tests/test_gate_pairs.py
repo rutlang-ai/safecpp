@@ -99,6 +99,10 @@ PAIRS = {
         '#include "safecpp/stack_safety.h"\n'
         'int walk(int d){ if(d<=0) return 0; return walk(@); }',
         "d-1", "d", "recursive call to 'walk' passes unchanged depth parameter 'd'"),
+    "uaf-type-gate": (
+        'union Pair { int a; float b; };\n'
+        'int read_mem(){ Pair u; u.a = 1; return static_cast<int>(u.@); }',
+        "a", "b", "union type confusion: reading inactive member 'b' (active member is 'a')"),
 }
 
 

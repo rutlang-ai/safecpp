@@ -201,6 +201,17 @@ int test_stack(int n, safecpp::recursion_budget<16> b) {
     return test_stack(n, next);
 #endif
 }
+
+union MatUnion { int a; float b; };
+float test_type() {
+    MatUnion u;
+    u.a = 1;
+#ifdef VIOLATE_TYPE
+    return u.b;
+#else
+    return static_cast<float>(u.a);
+#endif
+}
 '''
 
 
@@ -510,14 +521,14 @@ void B::leaf() {}
             '-DVIOLATE_HEAP', '-DVIOLATE_ALLOCATOR', '-DVIOLATE_INIT',
             '-DVIOLATE_RESET', '-DVIOLATE_LIFETIME', '-DVIOLATE_SHARD',
             '-DVIOLATE_SENSITIVE', '-DVIOLATE_CSTRING', '-DVIOLATE_NULL',
-            '-DVIOLATE_CRYPTO', '-DVIOLATE_STACK',
+            '-DVIOLATE_CRYPTO', '-DVIOLATE_STACK', '-DVIOLATE_TYPE',
         ]
         expected_rules = {
             'safecpp/cfg', 'safecpp/borrow', 'safecpp/pointer',
             'safecpp/heap', 'safecpp/allocator', 'safecpp/init',
             'safecpp/reset', 'safecpp/lifetime', 'safecpp/shard',
             'safecpp/sensitive', 'safecpp/cstring', 'safecpp/null',
-            'safecpp/crypto', 'safecpp/stack',
+            'safecpp/crypto', 'safecpp/stack', 'safecpp/type',
         }
         flag_matrix = [
             ('cxx14', ['-std=c++14']),

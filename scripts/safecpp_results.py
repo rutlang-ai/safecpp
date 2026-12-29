@@ -130,6 +130,8 @@ def findings(result):
             gate = 'crypto'
         elif message.startswith('[stack] '):
             gate = 'stack'
+        elif message.startswith('[type] '):
+            gate = 'type'
         if gate:
             seen[gate] += 1
         elif severity == 'warning':

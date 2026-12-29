@@ -2,6 +2,7 @@
 #include "safecpp/object_lifetime.h"
 #include "safecpp/range_int.h"
 #include "safecpp/shard_affinity.h"
+#include "safecpp/tagged_union.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -79,6 +80,22 @@ int main(int argc, char** argv) {
         int* volatile p = nullptr;
         nullable_ptr<int*> np(p);
         return *np.unwrap_or_trap();
+    }
+    if (::strcmp(mode, "tagged_union_wrong_tag") == 0) {
+        enum class Tag { Int, Double };
+        tagged_union<Tag, int, double> u;
+        u.emplace<0>(42);
+        return static_cast<int>(u.get_or_trap<1>());
+    }
+    if (::strcmp(mode, "tagged_union_empty_tag") == 0) {
+        enum class Tag { Int, Double };
+        tagged_union<Tag, int, double> u;
+        return static_cast<int>(u.tag_or_trap());
+    }
+    if (::strcmp(mode, "tagged_union_empty_visit") == 0) {
+        enum class Tag { Int, Double };
+        tagged_union<Tag, int, double> u;
+        return u.visit([](auto v) { return static_cast<int>(v); });
     }
 
     ::fprintf(stderr, "unknown mode: %s\n", mode);

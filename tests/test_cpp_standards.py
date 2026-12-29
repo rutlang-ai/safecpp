@@ -47,6 +47,7 @@ CXX14_HEADERS = (
     'safecpp/non_null.h',
     'safecpp/crypto_safety.h',
     'safecpp/stack_safety.h',
+    'safecpp/tagged_union.h',
 )
 
 CXX20_FREESTANDING_HEADERS = (
@@ -71,6 +72,7 @@ CXX14_RUNTIME_TEST = r'''
 #include "safecpp/crypto_safety.h"
 #include "safecpp/non_null.h"
 #include "safecpp/stack_safety.h"
+#include "safecpp/tagged_union.h"
 #include "safecpp/initialized_memory.h"
 #include "safecpp/integer_conversion_base.h"
 #include "safecpp/integer_types.h"
@@ -247,6 +249,14 @@ int main() {
         if (!guard || rdepth != 1) return 44;
     }
     if (rdepth != 0) return 45;
+    // tagged_union
+    enum class TuTag { Int, Double };
+    tagged_union<TuTag, int, double> tu;
+    if (tu.has_value()) return 43;
+    tu.emplace<0>(19);
+    if (!tu.is<0>() || tu.get_or_trap<0>() != 19) return 44;
+    tu.emplace<1>(2.5);
+    if (!tu.is<1>() || tu.try_get<0>() != nullptr) return 45;
 
     return 0;
 }
@@ -343,6 +353,7 @@ CLI_MULTI_STD_TU = r'''
 #include "safecpp/crypto_safety.h"
 #include "safecpp/non_null.h"
 #include "safecpp/stack_safety.h"
+#include "safecpp/tagged_union.h"
 #include "safecpp/shard_affinity.h"
 #include "safecpp/sensitive_context.h"
 
@@ -508,6 +519,17 @@ int test_stack(int n, safecpp::recursion_budget<16> b) {
     return test_stack(n, next);
 #endif
 }
+
+union TuRaw { int a; float b; };
+float test_type() {
+    TuRaw u;
+    u.a = 1;
+#ifdef VIOLATE_TYPE
+    return u.b;
+#else
+    return static_cast<float>(u.a);
+#endif
+}
 '''
 
 
@@ -608,14 +630,14 @@ class CppStandardsMatrix(unittest.TestCase):
             '-DVIOLATE_HEAP', '-DVIOLATE_ALLOCATOR', '-DVIOLATE_INIT',
             '-DVIOLATE_RESET', '-DVIOLATE_LIFETIME', '-DVIOLATE_SHARD',
             '-DVIOLATE_SENSITIVE', '-DVIOLATE_CSTRING', '-DVIOLATE_NULL',
-            '-DVIOLATE_CRYPTO', '-DVIOLATE_STACK',
+            '-DVIOLATE_CRYPTO', '-DVIOLATE_STACK', '-DVIOLATE_TYPE',
         ]
         expected_rules = {
             'safecpp/cfg', 'safecpp/borrow', 'safecpp/pointer',
             'safecpp/heap', 'safecpp/allocator', 'safecpp/init',
             'safecpp/reset', 'safecpp/lifetime', 'safecpp/shard',
             'safecpp/sensitive', 'safecpp/cstring', 'safecpp/null',
-            'safecpp/crypto', 'safecpp/stack',
+            'safecpp/crypto', 'safecpp/stack', 'safecpp/type',
         }
         std_macros = {
             'c++14': '-DEXPECT_CXX14',

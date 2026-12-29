@@ -23,6 +23,7 @@
 #include "safecpp/sensitive_context.h"
 #include "safecpp/shard_affinity.h"
 #include "safecpp/stack_safety.h"
+#include "safecpp/tagged_union.h"
 #include "safecpp/trap.h"
 #include "safecpp/validated_view.h"
 
@@ -150,6 +151,17 @@ extern "C" int safecpp_freestanding_exercise(safecpp::u8 (&buf)[32]) noexcept {
         if (!rguard || rdepth != 1) return -26;
     }
     if (rdepth != 0) return -27;
+
+    // tagged_union
+    enum class FsTag { A, B };
+    safecpp::tagged_union<FsTag, safecpp::u32, OverloadedAddrOf> tu;
+    tu.emplace<0>(12u);
+    if (!tu.is<0>() || tu.try_get<1>() != nullptr) return -25;
+    tu.emplace<1>(OverloadedAddrOf{34u});
+    if (!tu.is<1>() || tu.get_or_trap<1>().x != 34u) return -26;
+    tu.reset();
+    if (tu.has_value()) return -27;
+
     return static_cast<int>(out[0] + obj->x);
 }
 

@@ -80,6 +80,10 @@ int bad_crypto_cmp(const safecpp::u8* key SAFECPP_SENSITIVE, const safecpp::u8* 
 #ifdef TEST_STACK
 void* bad_stack_alloc(unsigned long n) { return __builtin_alloca(n); }
 #endif
+#ifdef TEST_TYPE
+union RawUnion { int a; float b; };
+float bad_type_union() { RawUnion u; u.a = 1; return u.b; }
+#endif
 #ifdef TEST_POINTER
 struct Storage { void* context; };
 #endif
@@ -175,10 +179,10 @@ void encode(bool flag) {
         self.run_cli(0, '--checks', 'cfg', self.source)
 
     def test_default_and_individual_checks(self):
-        self.assertIn('[cfg+borrow, pointer, heap, allocator, init, reset, lifetime, shard, sensitive, cstring, null, crypto, stack]',
+        self.assertIn('[cfg+borrow, pointer, heap, allocator, init, reset, lifetime, shard, sensitive, cstring, null, crypto, stack, type]',
                       self.run_cli(0, self.source))
-        for name in ('cfg', 'pointer', 'heap', 'allocator', 'borrow', 'init',
-                     'reset', 'lifetime', 'shard', 'sensitive', 'cstring', 'null', 'crypto', 'stack'):
+        for name in ('cfg', 'pointer', 'heap', 'allocator', 'borrow', 'init', 'reset',
+                     'lifetime', 'shard', 'sensitive', 'cstring', 'null', 'crypto', 'stack', 'type'):
             with self.subTest(name=name):
                 flags = [self.source, '--', '-DTEST_' + name.upper()]
                 diagnostic = 'asynchronous operation retains stack storage' if name == 'borrow' else name + '=1'
@@ -216,6 +220,7 @@ void encode(bool flag) {
             ('null', '-DTEST_NULL', "dereference of unchecked pointer 'raw'"),
             ('crypto', '-DTEST_CRYPTO', "non-constant-time comparison 'memcmp' on sensitive data"),
             ('stack', '-DTEST_STACK', "dynamic stack allocation via '__builtin_alloca'"),
+            ('type', '-DTEST_TYPE', "reading inactive member 'b'"),
         ]:
             with self.subTest(gate=gate):
                 report = self.root / f'{gate}.sarif'
@@ -386,6 +391,8 @@ int bad_crypto(const safecpp::u8* key SAFECPP_SENSITIVE SAFECPP_NONNULL,
     return memcmp(key, tag, 16);
 }
 void* bad_stack(unsigned long n) { return __builtin_alloca(n); }
+union BadU { int a; float b; };
+float bad_type() { BadU u; u.a = 1; return u.b; }
 '''
         compiler_src = repo / 'src/compiler/outside.cc'
         runtime_src = repo / 'src/runtime/inside.cc'
@@ -393,10 +400,11 @@ void* bad_stack(unsigned long n) { return __builtin_alloca(n); }
         runtime_src.write_text(violation)
 
         # Outside src/runtime/ is skipped under --rut-root for the selected gates.
-        gates = 'reset,lifetime,shard,sensitive,cstring,null,crypto,stack'
+        gates = 'reset,lifetime,shard,sensitive,cstring,null,crypto,stack,type'
         self.run_cli(0, '--rut-root', repo, '--checks', gates, compiler_src)
         inside_out = self.run_cli(1, '--rut-root', repo, '--checks', gates, runtime_src)
-        for expected in ('reset=1', 'lifetime=1', 'shard=1', 'sensitive=1', 'cstring=1', 'null=1', 'crypto=1', 'stack=1'):
+        for expected in ('reset=1', 'lifetime=1', 'shard=1', 'sensitive=1', 'cstring=1',
+                         'null=1', 'crypto=1', 'stack=1', 'type=1'):
             self.assertIn(expected, inside_out)
 
     def test_incremental_cache_invalidates_on_roadmap_contract_changes(self):
@@ -423,8 +431,8 @@ void handle(const char* value MAYBE_SENSITIVE) {
 
     def test_incomplete_or_duplicate_visitors(self):
         compiler = self.root / 'driver'
-        all_gates = ['cfg', 'pointer', 'heap', 'allocator', 'init',
-                     'reset', 'lifetime', 'shard', 'sensitive', 'cstring', 'null', 'crypto', 'stack']
+        all_gates = ['cfg', 'pointer', 'heap', 'allocator', 'init', 'reset',
+                     'lifetime', 'shard', 'sensitive', 'cstring', 'null', 'crypto', 'stack', 'type']
         for gates, diagnostic in [
             (['cfg', 'heap', 'pointer'], 'expected one ALLOCATOR completion'),
             ([g for g in all_gates if g != 'reset'], 'expected one RESET completion'),
@@ -435,12 +443,14 @@ void handle(const char* value MAYBE_SENSITIVE) {
             ([g for g in all_gates if g != 'null'], 'expected one NULL completion'),
             ([g for g in all_gates if g != 'crypto'], 'expected one CRYPTO completion'),
             ([g for g in all_gates if g != 'stack'], 'expected one STACK completion'),
+            ([g for g in all_gates if g != 'type'], 'expected one TYPE completion'),
             ([*all_gates, 'cfg'], 'unexpected CFG completion'),
             ([*all_gates, 'sensitive'], 'unexpected SENSITIVE completion'),
             ([*all_gates, 'cstring'], 'unexpected CSTRING completion'),
             ([*all_gates, 'null'], 'unexpected NULL completion'),
             ([*all_gates, 'crypto'], 'unexpected CRYPTO completion'),
             ([*all_gates, 'stack'], 'unexpected STACK completion'),
+            ([*all_gates, 'type'], 'unexpected TYPE completion'),
         ]:
             with self.subTest(gates=gates):
                 compiler.write_text('#!/bin/sh\n' + ''.join(

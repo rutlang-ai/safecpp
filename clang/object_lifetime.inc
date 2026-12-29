@@ -25,7 +25,9 @@ class ObjectLifetimeVisitor : public RecursiveASTVisitor<ObjectLifetimeVisitor> 
         if (name.ends_with("/safecpp/object_lifetime.h") ||
             real.ends_with("/safecpp/object_lifetime.h") ||
             name.ends_with("/safecpp/bounded_io.h") ||
-            real.ends_with("/safecpp/bounded_io.h"))
+            real.ends_with("/safecpp/bounded_io.h") ||
+            name.ends_with("/safecpp/tagged_union.h") ||
+            real.ends_with("/safecpp/tagged_union.h"))
             return false;
         if (checkout.empty()) return true;
         auto runtime = [&](llvm::StringRef path) {

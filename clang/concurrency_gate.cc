@@ -333,26 +333,167 @@ std::optional<QualType> get_std_template_first_type_arg(QualType ty, llvm::Strin
     return get_std_template_type_arg(ty, name, 0);
 }
 
+void append_template_type_args(const TemplateArgument& arg,
+                               llvm::SmallVectorImpl<QualType>& out) {
+    if (arg.getKind() == TemplateArgument::Type) {
+        out.push_back(arg.getAsType());
+    } else if (arg.getKind() == TemplateArgument::Pack) {
+        for (const TemplateArgument& elem : arg.pack_elements()) {
+            append_template_type_args(elem, out);
+        }
+    }
+}
+
+bool is_std_allocator_type(QualType ty) {
+    if (ty.isNull()) return false;
+    const CXXRecordDecl* rd = ty.getNonReferenceType()->getAsCXXRecordDecl();
+    return is_std_record_named(rd, "allocator");
+}
+
+enum class StdSharedHandleKind {
+    None,
+    NonOwningBorrow,  // reference_wrapper, span, basic_string_view
+    SharedOwnership,  // shared_ptr, weak_ptr
+};
+
+StdSharedHandleKind classify_std_shared_handle(const CXXRecordDecl* rd, QualType& elem_out) {
+    if (!rd || !rd->getIdentifier() || !is_in_std_namespace(rd->getDeclContext())) {
+        return StdSharedHandleKind::None;
+    }
+    const llvm::StringRef name = rd->getName();
+    StdSharedHandleKind kind = StdSharedHandleKind::None;
+    if (name == "reference_wrapper" || name == "span" || name == "basic_string_view") {
+        kind = StdSharedHandleKind::NonOwningBorrow;
+    } else if (name == "shared_ptr" || name == "weak_ptr") {
+        kind = StdSharedHandleKind::SharedOwnership;
+    } else {
+        return StdSharedHandleKind::None;
+    }
+    const auto* ctsd = dyn_cast<ClassTemplateSpecializationDecl>(rd);
+    if (!ctsd) return StdSharedHandleKind::None;
+    const TemplateArgumentList& args = ctsd->getTemplateArgs();
+    if (args.size() < 1 || args[0].getKind() != TemplateArgument::Type) {
+        return StdSharedHandleKind::None;
+    }
+    elem_out = args[0].getAsType();
+    return kind;
+}
+
+// Returns true if `rd` is an exclusive-ownership std:: container or value
+// wrapper whose internal implementation fields (e.g. libstdc++ _M_start,
+// _M_node) must NOT be inspected directly as shared pointers. Populates `out`
+// with its logical element/value (and custom non-allocator policy) type args.
+bool collect_std_owning_type_args(const CXXRecordDecl* rd,
+                                  llvm::SmallVectorImpl<QualType>& out) {
+    if (!rd || !rd->getIdentifier() || !is_in_std_namespace(rd->getDeclContext())) {
+        return false;
+    }
+    const auto* ctsd = dyn_cast<ClassTemplateSpecializationDecl>(rd);
+    if (!ctsd) return false;
+    const TemplateArgumentList& args = ctsd->getTemplateArgs();
+    const llvm::StringRef name = rd->getName();
+
+    auto push_arg = [&](unsigned idx, bool skip_std_allocator = false) {
+        if (idx >= args.size()) return;
+        if (args[idx].getKind() == TemplateArgument::Type) {
+            QualType arg_ty = args[idx].getAsType();
+            if (skip_std_allocator && is_std_allocator_type(arg_ty)) return;
+            out.push_back(arg_ty);
+        } else if (args[idx].getKind() == TemplateArgument::Pack) {
+            append_template_type_args(args[idx], out);
+        }
+    };
+
+    if (name == "unique_ptr") {
+        push_arg(0);
+        push_arg(1);
+        return true;
+    }
+    if (name == "vector" || name == "deque" || name == "list" || name == "forward_list") {
+        push_arg(0);
+        push_arg(1, /*skip_std_allocator=*/true);
+        return true;
+    }
+    if (name == "basic_string") {
+        push_arg(0);
+        push_arg(2, /*skip_std_allocator=*/true);
+        return true;
+    }
+    if (name == "array") {
+        push_arg(0);
+        return true;
+    }
+    if (name == "set" || name == "multiset" || name == "flat_set" || name == "flat_multiset") {
+        push_arg(0);
+        push_arg(1);
+        push_arg(2, /*skip_std_allocator=*/true);
+        return true;
+    }
+    if (name == "unordered_set" || name == "unordered_multiset") {
+        push_arg(0);
+        push_arg(1);
+        push_arg(2);
+        push_arg(3, /*skip_std_allocator=*/true);
+        return true;
+    }
+    if (name == "map" || name == "multimap") {
+        push_arg(0);
+        push_arg(1);
+        push_arg(2);
+        push_arg(3, /*skip_std_allocator=*/true);
+        return true;
+    }
+    if (name == "flat_map" || name == "flat_multimap") {
+        push_arg(0);
+        push_arg(1);
+        push_arg(2);
+        push_arg(3);
+        push_arg(4);
+        return true;
+    }
+    if (name == "unordered_map" || name == "unordered_multimap") {
+        push_arg(0);
+        push_arg(1);
+        push_arg(2);
+        push_arg(3);
+        push_arg(4, /*skip_std_allocator=*/true);
+        return true;
+    }
+    if (name == "stack" || name == "queue") {
+        push_arg(0);
+        push_arg(1);
+        return true;
+    }
+    if (name == "priority_queue") {
+        push_arg(0);
+        push_arg(1);
+        push_arg(2);
+        return true;
+    }
+    if (name == "optional") {
+        push_arg(0);
+        return true;
+    }
+    if (name == "expected" || name == "pair") {
+        push_arg(0);
+        push_arg(1);
+        return true;
+    }
+    if (name == "variant" || name == "tuple") {
+        for (unsigned i = 0; i < args.size(); ++i) {
+            push_arg(i);
+        }
+        return true;
+    }
+    return false;
+}
+
 bool type_is_not_send_impl(const ASTContext& ctx,
                            QualType ty,
                            llvm::SmallPtrSetImpl<const RecordDecl*>& visited) {
     if (ty.isNull() || ty->isDependentType()) return false;
     ty = unwrap_array_type(ctx, ty.getNonReferenceType());
     if (ty->isPointerType() || ty->isReferenceType()) return false;
-
-    if (auto inner = get_std_template_type_arg(ty, "unique_ptr", 0)) {
-        if (type_is_not_send_impl(ctx, *inner, visited)) return true;
-        if (auto deleter = get_std_template_type_arg(ty, "unique_ptr", 1)) {
-            if (!(*deleter)->isPointerType() && !(*deleter)->isReferenceType() &&
-                type_is_not_send_impl(ctx, *deleter, visited)) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if (auto inner = get_std_template_first_type_arg(ty, "shared_ptr")) {
-        return type_is_not_send_impl(ctx, *inner, visited);
-    }
 
     const RecordDecl* rd = ty->getAsRecordDecl();
     if (!rd) return false;
@@ -362,6 +503,29 @@ bool type_is_not_send_impl(const ASTContext& ctx,
 
     if (has_any_annotation(rd, kAnnNotSend)) return true;
     if (def && def != rd && has_any_annotation(def, kAnnNotSend)) return true;
+
+    if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+        QualType handle_elem;
+        const StdSharedHandleKind handle_kind = classify_std_shared_handle(cxx, handle_elem);
+        if (handle_kind == StdSharedHandleKind::NonOwningBorrow) {
+            return false;
+        }
+        if (handle_kind == StdSharedHandleKind::SharedOwnership) {
+            return !handle_elem->isPointerType() && !handle_elem->isReferenceType() &&
+                   type_is_not_send_impl(ctx, handle_elem, visited);
+        }
+        llvm::SmallVector<QualType, 4> owning_args;
+        if (collect_std_owning_type_args(cxx, owning_args)) {
+            for (QualType elem : owning_args) {
+                if (!elem->isPointerType() && !elem->isReferenceType() &&
+                    type_is_not_send_impl(ctx, elem, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
     if (!def) return false;
 
     if (const auto* cxx = dyn_cast<CXXRecordDecl>(def)) {
@@ -391,17 +555,6 @@ bool type_is_not_sync_impl(const ASTContext& ctx,
     ty = unwrap_array_type(ctx, ty.getNonReferenceType());
     if (ty->isPointerType() || ty->isReferenceType()) return false;
 
-    if (auto inner = get_std_template_type_arg(ty, "unique_ptr", 0)) {
-        if (type_is_not_sync_impl(ctx, *inner, visited)) return true;
-        if (auto deleter = get_std_template_type_arg(ty, "unique_ptr", 1)) {
-            if (type_is_not_sync_impl(ctx, *deleter, visited)) return true;
-        }
-        return false;
-    }
-    if (auto inner = get_std_template_first_type_arg(ty, "shared_ptr")) {
-        return type_is_not_sync_impl(ctx, *inner, visited);
-    }
-
     const RecordDecl* rd = ty->getAsRecordDecl();
     if (!rd) return false;
     const RecordDecl* def = rd->getDefinition();
@@ -410,6 +563,25 @@ bool type_is_not_sync_impl(const ASTContext& ctx,
 
     if (has_any_annotation(rd, kAnnNotSync)) return true;
     if (def && def != rd && has_any_annotation(def, kAnnNotSync)) return true;
+
+    if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+        QualType handle_elem;
+        if (classify_std_shared_handle(cxx, handle_elem) != StdSharedHandleKind::None) {
+            return !handle_elem->isPointerType() && !handle_elem->isReferenceType() &&
+                   type_is_not_sync_impl(ctx, handle_elem, visited);
+        }
+        llvm::SmallVector<QualType, 4> owning_args;
+        if (collect_std_owning_type_args(cxx, owning_args)) {
+            for (QualType elem : owning_args) {
+                if (!elem->isPointerType() && !elem->isReferenceType() &&
+                    type_is_not_sync_impl(ctx, elem, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
     if (!def) return false;
 
     if (const auto* cxx = dyn_cast<CXXRecordDecl>(def)) {
@@ -432,8 +604,34 @@ bool type_is_not_sync(const ASTContext& ctx, QualType ty) {
     return type_is_not_sync_impl(ctx, ty, visited);
 }
 
+bool record_shares_not_sync_impl(const ASTContext& ctx,
+                                 QualType ty,
+                                 llvm::SmallPtrSetImpl<const RecordDecl*>& visited);
+
+bool type_shares_not_sync_arg(const ASTContext& ctx,
+                              QualType ty,
+                              bool treat_value_as_shared,
+                              llvm::SmallPtrSetImpl<const RecordDecl*>& visited) {
+    if (ty.isNull() || ty->isDependentType()) return false;
+    if (ty->isReferenceType()) {
+        return type_shares_not_sync_arg(ctx, ty.getNonReferenceType(),
+                                        /*treat_value_as_shared=*/true, visited);
+    }
+    ty = unwrap_array_type(ctx, ty);
+    if (ty->isPointerType()) {
+        const QualType pointee = ty->getPointeeType();
+        return type_is_not_sync(ctx, pointee) ||
+               record_shares_not_sync_impl(ctx, pointee, visited);
+    }
+    if (treat_value_as_shared && type_is_not_sync(ctx, ty)) {
+        return true;
+    }
+    return record_shares_not_sync_impl(ctx, ty, visited);
+}
+
 // Check if a record passed by value (e.g. a functor struct) embeds a pointer,
-// reference, reference_wrapper, or shared_ptr to a non-Sync type.
+// reference, reference_wrapper, shared_ptr, weak_ptr, span, or string_view to
+// a non-Sync type.
 bool record_shares_not_sync_impl(const ASTContext& ctx,
                                  QualType ty,
                                  llvm::SmallPtrSetImpl<const RecordDecl*>& visited) {
@@ -442,67 +640,37 @@ bool record_shares_not_sync_impl(const ASTContext& ctx,
     const CXXRecordDecl* rd = ty->getAsCXXRecordDecl();
     if (!rd) return false;
 
-    if (auto inner = get_std_template_first_type_arg(ty, "reference_wrapper")) {
-        return type_is_not_sync(ctx, *inner) || record_shares_not_sync_impl(ctx, *inner, visited);
+    const CXXRecordDecl* def = rd->getDefinition();
+    const RecordDecl* key = def ? def : cast<RecordDecl>(rd->getCanonicalDecl());
+    if (!visited.insert(key).second) return false;
+
+    QualType handle_elem;
+    if (classify_std_shared_handle(rd, handle_elem) != StdSharedHandleKind::None) {
+        return type_shares_not_sync_arg(ctx, handle_elem, /*treat_value_as_shared=*/true, visited);
     }
-    if (auto inner = get_std_template_first_type_arg(ty, "shared_ptr")) {
-        return type_is_not_sync(ctx, *inner) || record_shares_not_sync_impl(ctx, *inner, visited);
-    }
-    if (is_std_record_named(rd, "unique_ptr")) {
-        // std::unique_ptr<T, D> transfers exclusive ownership of T rather than
-        // sharing T across threads. Do not inspect its internal storage pointer
-        // as shared access; only check whether T itself or deleter D embeds
-        // shared access to a non-Sync type.
-        if (auto inner = get_std_template_type_arg(ty, "unique_ptr", 0)) {
-            QualType elem = unwrap_array_type(ctx, inner->getNonReferenceType());
-            if (elem->isPointerType()) {
-                if (type_is_not_sync(ctx, elem->getPointeeType()) ||
-                    record_shares_not_sync_impl(ctx, elem->getPointeeType(), visited)) {
-                    return true;
-                }
-            } else if (record_shares_not_sync_impl(ctx, elem, visited)) {
-                return true;
-            }
-        }
-        if (auto deleter = get_std_template_type_arg(ty, "unique_ptr", 1)) {
-            const QualType dty = *deleter;
-            if (dty->isPointerType()) {
-                if (type_is_not_sync(ctx, dty->getPointeeType()) ||
-                    record_shares_not_sync_impl(ctx, dty->getPointeeType(), visited)) {
-                    return true;
-                }
-            } else if (dty->isLValueReferenceType()) {
-                if (type_is_not_sync(ctx, dty.getNonReferenceType()) ||
-                    record_shares_not_sync_impl(ctx, dty.getNonReferenceType(), visited)) {
-                    return true;
-                }
-            } else if (record_shares_not_sync_impl(ctx, dty, visited)) {
+
+    llvm::SmallVector<QualType, 4> owning_args;
+    if (collect_std_owning_type_args(rd, owning_args)) {
+        // Exclusive-ownership std:: containers and value wrappers transfer
+        // ownership of their elements rather than sharing them across threads.
+        // Do not inspect internal library storage pointers (e.g. _M_start,
+        // _M_node); inspect only their logical element/value type arguments.
+        for (QualType elem : owning_args) {
+            if (type_shares_not_sync_arg(ctx, elem, /*treat_value_as_shared=*/false, visited)) {
                 return true;
             }
         }
         return false;
     }
 
-    const CXXRecordDecl* def = rd->getDefinition();
     if (!def) return false;
-    if (!visited.insert(def).second) return false;
 
     for (const CXXBaseSpecifier& base : def->bases()) {
         if (record_shares_not_sync_impl(ctx, base.getType(), visited)) return true;
     }
     for (const FieldDecl* field : def->fields()) {
-        QualType fty = unwrap_array_type(ctx, field->getType());
-        if (fty->isPointerType()) {
-            if (type_is_not_sync(ctx, fty->getPointeeType()) ||
-                record_shares_not_sync_impl(ctx, fty->getPointeeType(), visited)) {
-                return true;
-            }
-        } else if (fty->isLValueReferenceType()) {
-            if (type_is_not_sync(ctx, fty.getNonReferenceType()) ||
-                record_shares_not_sync_impl(ctx, fty.getNonReferenceType(), visited)) {
-                return true;
-            }
-        } else if (record_shares_not_sync_impl(ctx, fty, visited)) {
+        if (type_shares_not_sync_arg(ctx, field->getType(), /*treat_value_as_shared=*/false,
+                                     visited)) {
             return true;
         }
     }
@@ -512,6 +680,11 @@ bool record_shares_not_sync_impl(const ASTContext& ctx,
 bool record_shares_not_sync(const ASTContext& ctx, QualType ty) {
     llvm::SmallPtrSet<const RecordDecl*, 16> visited;
     return record_shares_not_sync_impl(ctx, ty, visited);
+}
+
+bool type_shares_not_sync(const ASTContext& ctx, QualType ty) {
+    llvm::SmallPtrSet<const RecordDecl*, 16> visited;
+    return type_shares_not_sync_arg(ctx, ty, /*treat_value_as_shared=*/true, visited);
 }
 
 bool is_local_stack_var(const ValueDecl* decl) {
@@ -2316,26 +2489,44 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (ty.isNull() || ty->isDependentType()) return;
         ty = unwrap_array_type(context, ty.getNonReferenceType());
         if (ty->isPointerType() || ty->isReferenceType()) return;
-        if (auto inner = get_std_template_type_arg(ty, "unique_ptr", 0)) {
-            check_record_lambda_fields(*inner, loc, range, check_stack, visited_lambdas,
-                                       visited_records);
-            return;
-        }
-        if (auto inner = get_std_template_first_type_arg(ty, "shared_ptr")) {
-            check_record_lambda_fields(*inner, loc, range, check_stack, visited_lambdas,
-                                       visited_records);
-            return;
-        }
+
         const RecordDecl* rd = ty->getAsRecordDecl();
         if (!rd) return;
         const RecordDecl* def = rd->getDefinition();
-        if (!def) return;
-        if (const auto* cxx = dyn_cast<CXXRecordDecl>(def); cxx && cxx->isLambda()) {
+        const RecordDecl* key = def ? def : cast<RecordDecl>(rd->getCanonicalDecl());
+        if (const auto* cxx = dyn_cast_or_null<CXXRecordDecl>(def); cxx && cxx->isLambda()) {
             check_lambda_closure(cxx, loc, range, /*is_inline_lambda=*/false, check_stack,
                                  visited_lambdas);
             return;
         }
-        if (!visited_records.insert(def).second) return;
+        if (!visited_records.insert(key).second) return;
+
+        if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+            QualType handle_elem;
+            const StdSharedHandleKind handle_kind = classify_std_shared_handle(cxx, handle_elem);
+            if (handle_kind == StdSharedHandleKind::NonOwningBorrow) {
+                return;
+            }
+            if (handle_kind == StdSharedHandleKind::SharedOwnership) {
+                if (!handle_elem->isPointerType() && !handle_elem->isReferenceType()) {
+                    check_record_lambda_fields(handle_elem, loc, range, check_stack,
+                                               visited_lambdas, visited_records);
+                }
+                return;
+            }
+            llvm::SmallVector<QualType, 4> owning_args;
+            if (collect_std_owning_type_args(cxx, owning_args)) {
+                for (QualType elem : owning_args) {
+                    if (!elem->isPointerType() && !elem->isReferenceType()) {
+                        check_record_lambda_fields(elem, loc, range, check_stack, visited_lambdas,
+                                                   visited_records);
+                    }
+                }
+                return;
+            }
+        }
+
+        if (!def) return;
         if (const auto* cxx = dyn_cast<CXXRecordDecl>(def)) {
             for (const CXXBaseSpecifier& base : cxx->bases()) {
                 check_record_lambda_fields(base.getType(), loc, range, check_stack, visited_lambdas,
@@ -2385,8 +2576,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 // Captured pointer (init-capture or ordinary by-value local pointer)
                 // or reference_wrapper or shared_ptr
                 if (vty->isPointerType()) {
-                    if (type_is_not_sync(context, vty->getPointeeType()) ||
-                        record_shares_not_sync(context, vty->getPointeeType())) {
+                    if (type_shares_not_sync(context, vty->getPointeeType())) {
                         report(loc, range, DiagKind::NotSync, kDiagNotSync);
                     }
                     if (check_stack) {
@@ -2398,8 +2588,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         }
                     }
                 } else if (auto inner = get_std_template_first_type_arg(vty, "reference_wrapper")) {
-                    if (type_is_not_sync(context, *inner) ||
-                        record_shares_not_sync(context, *inner)) {
+                    if (type_shares_not_sync(context, *inner)) {
                         report(loc, range, DiagKind::NotSync, kDiagNotSync);
                     }
                     if (check_stack) {
@@ -2411,8 +2600,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         }
                     }
                 } else if (auto inner = get_std_template_first_type_arg(vty, "shared_ptr")) {
-                    if (type_is_not_sync(context, *inner) ||
-                        record_shares_not_sync(context, *inner)) {
+                    if (type_shares_not_sync(context, *inner)) {
                         report(loc, range, DiagKind::NotSync, kDiagNotSync);
                     }
                     llvm::SmallPtrSet<const RecordDecl*, 8> visited_records;
@@ -2430,7 +2618,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 const ValueDecl* vd = cap.getCapturedVar();
                 if (!vd) continue;
                 const QualType vty = vd->getType().getNonReferenceType();
-                if (type_is_not_sync(context, vty) || record_shares_not_sync(context, vty)) {
+                if (type_shares_not_sync(context, vty)) {
                     report(loc, range, DiagKind::NotSync, kDiagNotSync);
                 }
                 if (check_stack) {
@@ -2538,8 +2726,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (auto wrapped = get_std_template_first_type_arg(inner_ty, "reference_wrapper")) {
                     inner_ty = *wrapped;
                 }
-                if (type_is_not_sync(context, inner_ty) ||
-                    record_shares_not_sync(context, inner_ty)) {
+                if (type_shares_not_sync(context, inner_ty)) {
                     report(loc, range, DiagKind::NotSync, kDiagNotSync);
                 }
                 if (check_stack && expr_ref_wrapper_targets_local_stack(arg)) {
@@ -2562,7 +2749,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
         // 3. std::reference_wrapper<T>
         if (auto inner = get_std_template_first_type_arg(ty, "reference_wrapper")) {
-            if (type_is_not_sync(context, *inner) || record_shares_not_sync(context, *inner)) {
+            if (type_shares_not_sync(context, *inner)) {
                 report(loc, range, DiagKind::NotSync, kDiagNotSync);
             }
             if (check_stack && expr_ref_wrapper_targets_local_stack(stripped)) {
@@ -2573,7 +2760,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
         // 4. std::shared_ptr<T>
         if (auto inner = get_std_template_first_type_arg(ty, "shared_ptr")) {
-            if (type_is_not_sync(context, *inner) || record_shares_not_sync(context, *inner)) {
+            if (type_shares_not_sync(context, *inner)) {
                 report(loc, range, DiagKind::NotSync, kDiagNotSync);
             }
             if (type_is_not_send(context, *inner)) {
@@ -2590,7 +2777,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (ty->isPointerType() || ty->isArrayType()) {
             const QualType pointee =
                 ty->isPointerType() ? ty->getPointeeType() : unwrap_array_type(context, ty);
-            if (type_is_not_sync(context, pointee) || record_shares_not_sync(context, pointee)) {
+            if (type_shares_not_sync(context, pointee)) {
                 report(loc, range, DiagKind::NotSync, kDiagNotSync);
             }
             if (is_pthread_arg && type_is_not_send(context, pointee)) {
@@ -2604,7 +2791,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
         // 6. Explicit lvalue-reference parameter on SAFECPP_SPAWN_THREAD function
         if (param_is_lval_ref) {
-            if (type_is_not_sync(context, ty) || record_shares_not_sync(context, ty)) {
+            if (type_shares_not_sync(context, ty)) {
                 report(loc, range, DiagKind::NotSync, kDiagNotSync);
             }
             if (check_stack && expr_is_local_stack_lvalue(stripped)) {

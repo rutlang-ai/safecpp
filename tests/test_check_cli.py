@@ -1904,6 +1904,241 @@ void test_r10_sig_bad() {
         self.assertIn('concurrency=8', out_r10_sig)
         self.assertIn('call to non-async-signal-safe operation inside signal handler', out_r10_sig)
 
+        # 13) Real libstdc++ containers (<vector>/<deque>/<list>/<forward_list>/<set>/
+        #     <unordered_set>/<map>/<unordered_map>/<array>/<stack>/<queue>/<memory>/
+        #     <optional>/<variant>/<tuple>/<utility>/<string>/<string_view>/<span>):
+        #     round-11 regressions treating owning container storage as exclusive
+        #     ownership while still diagnosing shared views, NotSend elements,
+        #     references to containers of NotSync, and nested lambdas.
+        r11_src = self.root / 'round11_real.cc'
+        r11_src.write_text('''#include "safecpp/concurrency.h"
+#include <array>
+#include <deque>
+#include <forward_list>
+#include <functional>
+#include <list>
+#include <map>
+#include <memory>
+#include <optional>
+#include <queue>
+#include <set>
+#include <span>
+#include <stack>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <variant>
+#include <vector>
+
+struct SAFECPP_NOT_SYNC R11Cell {
+    int value = 0;
+    bool operator<(const R11Cell& o) const { return value < o.value; }
+    bool operator==(const R11Cell& o) const { return value == o.value; }
+};
+
+struct R11CellHash {
+    std::size_t operator()(const R11Cell& c) const noexcept { return static_cast<std::size_t>(c.value); }
+};
+
+struct SAFECPP_NOT_SEND R11NotSend {
+    int id = 0;
+};
+
+struct R11SafeObj {
+    int value = 0;
+};
+
+struct R11CellPtrHolder {
+    R11Cell* cell = nullptr;
+};
+
+struct R11OwnedVecHolder {
+    std::vector<R11Cell> cells;
+};
+
+void test_r11_owning_containers_ok() {
+    std::vector<R11Cell> vec(2);
+    std::thread([v = std::move(vec)]() mutable { ++v[0].value; }).join();
+
+    std::deque<R11Cell> dq;
+    dq.push_back(R11Cell{1});
+    std::thread([d = std::move(dq)] { (void)d.size(); }).join();
+
+    std::list<R11Cell> lst;
+    lst.push_back(R11Cell{1});
+    std::thread([l = std::move(lst)] { (void)l.size(); }).join();
+
+    std::forward_list<R11Cell> flst;
+    flst.push_front(R11Cell{1});
+    std::thread([fl = std::move(flst)] { (void)fl.empty(); }).join();
+
+    std::set<R11Cell> st;
+    st.insert(R11Cell{1});
+    std::thread([s = std::move(st)] { (void)s.size(); }).join();
+
+    std::unordered_set<R11Cell, R11CellHash> ust;
+    ust.insert(R11Cell{1});
+    std::thread([s = std::move(ust)] { (void)s.size(); }).join();
+
+    std::map<int, R11Cell> mp;
+    mp.emplace(1, R11Cell{2});
+    std::thread([m = std::move(mp)] { (void)m.size(); }).join();
+
+    std::unordered_map<int, R11Cell> ump;
+    ump.emplace(1, R11Cell{2});
+    std::thread([m = std::move(ump)] { (void)m.size(); }).join();
+
+    std::array<R11Cell, 2> arr{};
+    std::thread([a = std::move(arr)] { (void)a.size(); }).join();
+
+    std::stack<R11Cell> stk;
+    std::thread([s = std::move(stk)] { (void)s.size(); }).join();
+
+    std::queue<R11Cell> q;
+    std::thread([qu = std::move(q)] { (void)qu.size(); }).join();
+
+    std::priority_queue<R11Cell> pq;
+    std::thread([p = std::move(pq)] { (void)p.size(); }).join();
+
+    std::optional<R11Cell> opt{R11Cell{1}};
+    std::thread([o = std::move(opt)] { (void)o.has_value(); }).join();
+
+    std::variant<int, R11Cell> var{R11Cell{1}};
+    std::thread([v = std::move(var)] { (void)v.index(); }).join();
+
+    std::pair<int, R11Cell> pr{1, R11Cell{2}};
+    std::thread([p = std::move(pr)] { (void)p.first; }).join();
+
+    std::tuple<int, R11Cell> tup{1, R11Cell{2}};
+    std::thread([t = std::move(tup)] { (void)std::get<0>(t); }).join();
+
+    std::vector<std::unique_ptr<R11Cell>> up_vec;
+    up_vec.push_back(std::make_unique<R11Cell>());
+    std::thread([v = std::move(up_vec)] { (void)v.size(); }).join();
+
+    std::string s = "hello";
+    std::thread([s = std::move(s)] { (void)s.size(); }).join();
+
+    R11OwnedVecHolder holder{{R11Cell{1}}};
+    std::thread([h = std::move(holder)] { (void)h.cells.size(); }).join();
+
+    R11SafeObj safe_arr[2]{};
+    std::span<R11SafeObj> safe_sp(safe_arr);
+    std::thread([safe_sp] { (void)safe_sp.size(); }).join();
+
+    std::string_view sv = "world";
+    std::thread([sv] { (void)sv.size(); }).join();
+}
+
+#ifdef TEST_BAD_R11_SHARED
+void test_r11_shared_bad() {
+    R11Cell cell{};
+    std::vector<R11Cell*> ptr_vec{&cell};
+    std::thread([v = std::move(ptr_vec)] { ++v[0]->value; }).join();
+
+    std::vector<std::shared_ptr<R11Cell>> sp_vec{std::make_shared<R11Cell>()};
+    std::thread([v = std::move(sp_vec)] { ++v[0]->value; }).join();
+
+    std::vector<std::reference_wrapper<R11Cell>> rw_vec{std::ref(cell)};
+    std::thread([v = std::move(rw_vec)] { ++v[0].get().value; }).join();
+
+    std::vector<R11CellPtrHolder> holder_vec{R11CellPtrHolder{&cell}};
+    std::thread([v = std::move(holder_vec)] { ++v[0].cell->value; }).join();
+
+    std::map<int, R11Cell*> ptr_map{{1, &cell}};
+    std::thread([m = std::move(ptr_map)] { (void)m.size(); }).join();
+
+    std::unordered_map<int, std::shared_ptr<R11Cell>> sp_umap{{1, std::make_shared<R11Cell>()}};
+    std::thread([m = std::move(sp_umap)] { (void)m.size(); }).join();
+
+    std::list<R11Cell*> ptr_list{&cell};
+    std::thread([l = std::move(ptr_list)] { (void)l.size(); }).join();
+
+    std::deque<R11Cell*> ptr_dq{&cell};
+    std::thread([d = std::move(ptr_dq)] { (void)d.size(); }).join();
+
+    std::optional<R11Cell*> ptr_opt{&cell};
+    std::thread([o = std::move(ptr_opt)] { (void)o.has_value(); }).join();
+
+    std::tuple<R11Cell&> ref_tup = std::tie(cell);
+    std::thread([t = ref_tup] { ++std::get<0>(t).value; }).join();
+
+    std::vector<R11Cell> cells(2);
+    std::span<R11Cell> sp(cells);
+    std::thread([sp] { (void)sp.size(); }).join();
+
+    auto sp_cell = std::make_shared<R11Cell>();
+    std::weak_ptr<R11Cell> wp(sp_cell);
+    std::thread([wp] { (void)wp.expired(); }).join();
+
+    std::thread([&cells] { (void)cells.size(); }).join();
+    std::thread([p = &cells] { (void)p->size(); }).join();
+
+    auto sp_cells = std::make_shared<std::vector<R11Cell>>();
+    std::thread([sp_cells] { (void)sp_cells->size(); }).join();
+}
+#endif
+
+#ifdef TEST_BAD_R11_NOT_SEND
+void test_r11_not_send_bad() {
+    std::vector<R11NotSend> ns_vec(1);
+    std::thread([v = std::move(ns_vec)] { (void)v.size(); }).join();
+
+    std::list<R11NotSend> ns_list(1);
+    std::thread([l = std::move(ns_list)] { (void)l.size(); }).join();
+
+    std::deque<R11NotSend> ns_dq(1);
+    std::thread([d = std::move(ns_dq)] { (void)d.size(); }).join();
+
+    std::map<int, R11NotSend> ns_map;
+    std::thread([m = std::move(ns_map)] { (void)m.size(); }).join();
+
+    std::unordered_map<int, R11NotSend> ns_umap;
+    std::thread([m = std::move(ns_umap)] { (void)m.size(); }).join();
+
+    std::optional<R11NotSend> ns_opt{R11NotSend{1}};
+    std::thread([o = std::move(ns_opt)] { (void)o.has_value(); }).join();
+
+    std::variant<int, R11NotSend> ns_var{R11NotSend{1}};
+    std::thread([v = std::move(ns_var)] { (void)v.index(); }).join();
+
+    std::tuple<int, R11NotSend> ns_tup{1, R11NotSend{2}};
+    std::thread([t = std::move(ns_tup)] { (void)std::get<0>(t); }).join();
+
+    auto sp_ns = std::make_shared<R11NotSend>();
+    std::weak_ptr<R11NotSend> wp_ns(sp_ns);
+    std::thread([wp_ns] { (void)wp_ns.expired(); }).join();
+}
+#endif
+
+#ifdef TEST_BAD_R11_STACK_LAM
+void test_r11_stack_lam_bad() {
+    int local_x = 0;
+    auto lam = [&local_x] { ++local_x; };
+    std::vector<decltype(lam)> vec;
+    vec.push_back(lam);
+    std::thread([v = std::move(vec)] { v[0](); }).detach();
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r11_src)
+        out_r11_sh = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                  r11_src, '--', '-DTEST_BAD_R11_SHARED')
+        self.assertIn('concurrency=15', out_r11_sh)
+        self.assertIn('non-Sync type shared across thread boundary', out_r11_sh)
+        out_r11_ns = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                  r11_src, '--', '-DTEST_BAD_R11_NOT_SEND')
+        self.assertIn('concurrency=9', out_r11_ns)
+        self.assertIn('non-Send type transferred across thread boundary', out_r11_ns)
+        out_r11_sl = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                  r11_src, '--', '-DTEST_BAD_R11_STACK_LAM')
+        self.assertIn('concurrency=1', out_r11_sl)
+        self.assertIn('stack address or local reference passed across thread boundary', out_r11_sl)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

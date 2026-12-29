@@ -93,6 +93,194 @@ struct shared_ptr {
 };
 
 template <typename T>
+struct weak_ptr {
+    T* ptr = nullptr;
+    weak_ptr() = default;
+    weak_ptr(const shared_ptr<T>& sp) : ptr(sp.ptr) {}
+};
+
+template <typename T>
+struct allocator {};
+
+template <typename T>
+struct less {};
+
+template <typename T>
+struct hash {};
+
+template <typename T>
+struct equal_to {};
+
+template <typename CharT>
+struct char_traits {};
+
+template <typename T>
+struct _Vector_impl_data {
+    T* _M_start = nullptr;
+    T* _M_finish = nullptr;
+    T* _M_end_of_storage = nullptr;
+};
+
+template <typename T, typename Alloc = allocator<T>>
+struct vector : _Vector_impl_data<T> {
+    Alloc alloc{};
+};
+
+template <typename T, typename Alloc = allocator<T>>
+struct deque {
+    T* _M_cur = nullptr;
+    Alloc alloc{};
+};
+
+template <typename T, typename Alloc = allocator<T>>
+struct list {
+    T* _M_node = nullptr;
+    Alloc alloc{};
+};
+
+template <typename T, typename Alloc = allocator<T>>
+struct forward_list {
+    T* _M_head = nullptr;
+    Alloc alloc{};
+};
+
+template <typename K, typename Cmp = less<K>, typename Alloc = allocator<K>>
+struct set {
+    K* _M_root = nullptr;
+    Cmp cmp{};
+    Alloc alloc{};
+};
+
+template <typename K, typename Cmp = less<K>, typename Alloc = allocator<K>>
+struct multiset {
+    K* _M_root = nullptr;
+};
+
+template <typename K, typename H = hash<K>, typename Eq = equal_to<K>, typename Alloc = allocator<K>>
+struct unordered_set {
+    K* _M_buckets = nullptr;
+};
+
+template <typename K, typename H = hash<K>, typename Eq = equal_to<K>, typename Alloc = allocator<K>>
+struct unordered_multiset {
+    K* _M_buckets = nullptr;
+};
+
+template <typename K, typename V, typename Cmp = less<K>, typename Alloc = allocator<K>>
+struct map {
+    K* _M_k = nullptr;
+    V* _M_v = nullptr;
+};
+
+template <typename K, typename V, typename Cmp = less<K>, typename Alloc = allocator<K>>
+struct multimap {
+    K* _M_k = nullptr;
+    V* _M_v = nullptr;
+};
+
+template <typename K, typename V, typename H = hash<K>, typename Eq = equal_to<K>,
+          typename Alloc = allocator<K>>
+struct unordered_map {
+    K* _M_k = nullptr;
+    V* _M_v = nullptr;
+};
+
+template <typename K, typename V, typename H = hash<K>, typename Eq = equal_to<K>,
+          typename Alloc = allocator<K>>
+struct unordered_multimap {
+    K* _M_k = nullptr;
+    V* _M_v = nullptr;
+};
+
+template <typename K, typename Cmp = less<K>, typename KeyContainer = vector<K>>
+struct flat_set {
+    KeyContainer _M_keys{};
+};
+
+template <typename K, typename Cmp = less<K>, typename KeyContainer = vector<K>>
+struct flat_multiset {
+    KeyContainer _M_keys{};
+};
+
+template <typename K, typename V, typename Cmp = less<K>, typename KeyContainer = vector<K>,
+          typename MappedContainer = vector<V>>
+struct flat_map {
+    KeyContainer _M_keys{};
+    MappedContainer _M_vals{};
+};
+
+template <typename K, typename V, typename Cmp = less<K>, typename KeyContainer = vector<K>,
+          typename MappedContainer = vector<V>>
+struct flat_multimap {
+    KeyContainer _M_keys{};
+    MappedContainer _M_vals{};
+};
+
+template <typename T, size_t N>
+struct array {
+    T _M_elems[N]{};
+};
+
+template <typename T, typename Container = deque<T>>
+struct stack {
+    Container c{};
+};
+
+template <typename T, typename Container = deque<T>>
+struct queue {
+    Container c{};
+};
+
+template <typename T, typename Container = vector<T>, typename Cmp = less<T>>
+struct priority_queue {
+    Container c{};
+    Cmp cmp{};
+};
+
+template <typename T>
+struct optional {
+    T* _M_ptr = nullptr;
+    bool engaged = false;
+};
+
+template <typename T, typename E>
+struct expected {
+    T* _M_val = nullptr;
+    E* _M_err = nullptr;
+};
+
+template <typename... Ts>
+struct variant {
+    void* _M_storage = nullptr;
+};
+
+template <typename T1, typename T2>
+struct pair {
+    T1 first;
+    T2 second;
+};
+
+template <typename... Ts>
+struct tuple {};
+
+template <typename CharT, typename Traits = char_traits<CharT>, typename Alloc = allocator<CharT>>
+struct basic_string {
+    CharT* _M_p = nullptr;
+};
+
+template <typename T, size_t Extent = static_cast<size_t>(-1)>
+struct span {
+    T* _M_ptr = nullptr;
+    size_t _M_len = 0;
+};
+
+template <typename CharT, typename Traits = char_traits<CharT>>
+struct basic_string_view {
+    const CharT* _M_str = nullptr;
+    size_t _M_len = 0;
+};
+
+template <typename T>
 void swap(T&, T&) noexcept {}
 
 template <typename F, typename... Args>
@@ -3689,6 +3877,235 @@ SAFECPP_SIGNAL_HANDLER void sig_r10_const_fptr_ok(int) {
     std::invoke(safe_fn, "ok");
     std::invoke(mut_fn, "ok");
     sig_r10_helper_const_param_ok(safe_fn);
+}
+
+// ===========================================================================
+// Round 11: Exclusive-ownership std:: containers/wrappers vs non-owning views
+// ===========================================================================
+
+struct R11CellPtrHolder {
+    UnsafeCell* cell = nullptr;
+};
+
+struct R11OwnedVectorHolder {
+    std::vector<UnsafeCell> cells{};
+    void run_star_this_ok() {
+        std::thread([*this] { (void)cells; }).join();
+    }
+    void run_this_bad() {
+        std::thread([this] { (void)cells; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+    }
+};
+
+void test_r11_owning_containers_ok() {
+    // Moving exclusive-ownership containers of NotSync-only elements transfers
+    // ownership and must NOT trigger false positives on internal storage pointers.
+    std::vector<UnsafeCell> vec{};
+    std::thread([v = std::move(vec)] { (void)v; }).join();
+
+    std::deque<UnsafeCell> dq{};
+    std::thread([d = std::move(dq)] { (void)d; }).join();
+
+    std::list<UnsafeCell> lst{};
+    std::thread([l = std::move(lst)] { (void)l; }).join();
+
+    std::forward_list<UnsafeCell> flst{};
+    std::thread([fl = std::move(flst)] { (void)fl; }).join();
+
+    std::set<UnsafeCell> st{};
+    std::thread([s = std::move(st)] { (void)s; }).join();
+
+    std::multiset<UnsafeCell> mst{};
+    std::thread([s = std::move(mst)] { (void)s; }).join();
+
+    std::unordered_set<UnsafeCell> ust{};
+    std::thread([s = std::move(ust)] { (void)s; }).join();
+
+    std::unordered_multiset<UnsafeCell> umst{};
+    std::thread([s = std::move(umst)] { (void)s; }).join();
+
+    std::map<int, UnsafeCell> mp{};
+    std::thread([m = std::move(mp)] { (void)m; }).join();
+
+    std::multimap<int, UnsafeCell> mmp{};
+    std::thread([m = std::move(mmp)] { (void)m; }).join();
+
+    std::unordered_map<int, UnsafeCell> ump{};
+    std::thread([m = std::move(ump)] { (void)m; }).join();
+
+    std::unordered_multimap<int, UnsafeCell> ummp{};
+    std::thread([m = std::move(ummp)] { (void)m; }).join();
+
+    std::flat_map<int, UnsafeCell> fmp{};
+    std::thread([m = std::move(fmp)] { (void)m; }).join();
+
+    std::flat_set<UnsafeCell> fst{};
+    std::thread([s = std::move(fst)] { (void)s; }).join();
+
+    std::array<UnsafeCell, 2> arr{};
+    std::thread([a = std::move(arr)] { (void)a; }).join();
+
+    std::stack<UnsafeCell> stk{};
+    std::thread([s = std::move(stk)] { (void)s; }).join();
+
+    std::queue<UnsafeCell> q{};
+    std::thread([qu = std::move(q)] { (void)qu; }).join();
+
+    std::priority_queue<UnsafeCell> pq{};
+    std::thread([p = std::move(pq)] { (void)p; }).join();
+
+    std::optional<UnsafeCell> opt{};
+    std::thread([o = std::move(opt)] { (void)o; }).join();
+
+    std::expected<UnsafeCell, int> exp{};
+    std::thread([e = std::move(exp)] { (void)e; }).join();
+
+    std::variant<int, UnsafeCell> var{};
+    std::thread([v = std::move(var)] { (void)v; }).join();
+
+    std::pair<int, UnsafeCell> pr{1, UnsafeCell{}};
+    std::thread([p = std::move(pr)] { (void)p; }).join();
+
+    std::tuple<int, UnsafeCell> tup{};
+    std::thread([t = std::move(tup)] { (void)t; }).join();
+
+    std::basic_string<UnsafeCell> bstr{};
+    std::thread([s = std::move(bstr)] { (void)s; }).join();
+
+    std::vector<std::vector<UnsafeCell>> nested{};
+    std::thread([n = std::move(nested)] { (void)n; }).join();
+
+    std::vector<std::unique_ptr<UnsafeCell>> up_vec{};
+    std::thread([u = std::move(up_vec)] { (void)u; }).join();
+
+    R11OwnedVectorHolder holder{};
+    std::thread([h = std::move(holder)] { (void)h; }).join();
+
+    // Non-owning views of safe types or Send-only (Sync) types remain clean.
+    std::span<SafeData> safe_sp{};
+    std::thread([safe_sp] { (void)safe_sp; }).join();
+
+    std::span<ThreadLocalHandle> send_only_sp{};
+    std::thread([send_only_sp] { (void)send_only_sp; }).join();
+
+    std::weak_ptr<SafeData> safe_wp{};
+    std::thread([safe_wp] { (void)safe_wp; }).join();
+
+    std::basic_string_view<char> sv{};
+    std::thread([sv] { (void)sv; }).join();
+}
+
+void test_r11_owning_containers_bad() {
+    // 1. Containers of shared/non-owning handles to NotSync must be diagnosed.
+    std::vector<UnsafeCell*> ptr_vec{};
+    std::thread([v = std::move(ptr_vec)] { (void)v; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    std::vector<std::shared_ptr<UnsafeCell>> sp_vec{};
+    std::thread([v = std::move(sp_vec)] { (void)v; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    std::vector<std::reference_wrapper<UnsafeCell>> rw_vec{};
+    std::thread([v = std::move(rw_vec)] { (void)v; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    std::vector<std::span<UnsafeCell>> span_vec{};
+    std::thread([v = std::move(span_vec)] { (void)v; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    std::vector<R11CellPtrHolder> holder_vec{};
+    std::thread([v = std::move(holder_vec)] { (void)v; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    std::map<int, UnsafeCell*> ptr_map{};
+    std::thread([m = std::move(ptr_map)] { (void)m; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    std::unordered_map<int, std::shared_ptr<UnsafeCell>> sp_umap{};
+    std::thread([m = std::move(sp_umap)] { (void)m; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    std::optional<UnsafeCell*> ptr_opt{};
+    std::thread([o = std::move(ptr_opt)] { (void)o; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    std::variant<int, UnsafeCell*> ptr_var{};
+    std::thread([v = std::move(ptr_var)] { (void)v; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    UnsafeCell cell{};
+    std::pair<int, UnsafeCell&> ref_pair{1, cell};
+    std::thread([p = ref_pair] { (void)p; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    std::tuple<UnsafeCell&, int> ref_tup{};
+    std::thread([t = ref_tup] { (void)t; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    std::expected<int, UnsafeCell*> ptr_exp{};
+    std::thread([e = std::move(ptr_exp)] { (void)e; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    // 2. Containers of NotSend elements must still be diagnosed as non-Send.
+    std::vector<ThreadLocalHandle> ns_vec{};
+    std::thread([v = std::move(ns_vec)] { (void)v; }).join(); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    std::list<ThreadLocalHandle> ns_list{};
+    std::thread([l = std::move(ns_list)] { (void)l; }).join(); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    std::map<int, ThreadLocalHandle> ns_map{};
+    std::thread([m = std::move(ns_map)] { (void)m; }).join(); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    std::unordered_map<int, ThreadLocalHandle> ns_umap{};
+    std::thread([m = std::move(ns_umap)] { (void)m; }).join(); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    std::optional<ThreadLocalHandle> ns_opt{};
+    std::thread([o = std::move(ns_opt)] { (void)o; }).join(); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    std::variant<int, ThreadLocalHandle> ns_var{};
+    std::thread([v = std::move(ns_var)] { (void)v; }).join(); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    std::tuple<int, ThreadLocalHandle> ns_tup{};
+    std::thread([t = std::move(ns_tup)] { (void)t; }).join(); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    std::pair<int, ThreadLocalHandle> ns_pair{1, ThreadLocalHandle{}};
+    std::thread([p = std::move(ns_pair)] { (void)p; }).join(); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    std::expected<ThreadLocalHandle, int> ns_exp{};
+    std::thread([e = std::move(ns_exp)] { (void)e; }).join(); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    std::stack<ThreadLocalHandle> ns_stk{};
+    std::thread([s = std::move(ns_stk)] { (void)s; }).join(); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    std::weak_ptr<ThreadLocalHandle> ns_wp{};
+    std::thread([w = ns_wp] { (void)w; }).join(); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    // 3. Non-owning / shared views of NotSync must still be diagnosed.
+    std::span<UnsafeCell> cell_span{};
+    std::thread([cell_span] { (void)cell_span; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    std::span<const UnsafeCell> const_cell_span{};
+    std::thread([const_cell_span] { (void)const_cell_span; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    std::weak_ptr<UnsafeCell> cell_wp{};
+    std::thread([cell_wp] { (void)cell_wp; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    std::basic_string_view<UnsafeCell> cell_sv{};
+    std::thread([cell_sv] { (void)cell_sv; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    // 4. Capturing an owning container of NotSync by reference / pointer / shared_ptr shares NotSync.
+    std::vector<UnsafeCell> cells{};
+    std::thread([&cells] { (void)cells; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+    std::thread([p = &cells] { (void)p; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+    std::thread([r = std::ref(cells)] { (void)r; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+    std::shared_ptr<std::vector<UnsafeCell>> sp_cells{};
+    std::thread([sp_cells] { (void)sp_cells; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    std::map<int, UnsafeCell> cell_map{};
+    std::thread([&cell_map] { (void)cell_map; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    std::optional<UnsafeCell> opt_cell{};
+    std::thread([&opt_cell] { (void)opt_cell; }).join(); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    // 5. Lambda closures inside owning containers still propagate to check_record_lambda_fields.
+    int local_x = 0;
+    auto stack_lam = [&local_x] { ++local_x; };
+    std::vector<decltype(stack_lam)> lam_vec{};
+    std::thread([v = std::move(lam_vec)] { (void)v; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    std::optional<decltype(stack_lam)> lam_opt{};
+    std::thread([o = std::move(lam_opt)] { (void)o; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    std::tuple<decltype(stack_lam)> lam_tup{};
+    std::thread([t = std::move(lam_tup)] { (void)t; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
 }
 
 #pragma clang diagnostic pop

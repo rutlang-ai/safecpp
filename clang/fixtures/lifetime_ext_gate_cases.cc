@@ -132,6 +132,33 @@ struct [[clang::annotate("safecpp.allow_view_field")]] pair {
     T2 second;
 };
 
+template <size_t I, typename T1, typename T2>
+constexpr auto& get(pair<T1, T2>& p) noexcept {
+    if constexpr (I == 0) {
+        return p.first;
+    } else {
+        return p.second;
+    }
+}
+
+template <size_t I, typename T1, typename T2>
+constexpr const auto& get(const pair<T1, T2>& p) noexcept {
+    if constexpr (I == 0) {
+        return p.first;
+    } else {
+        return p.second;
+    }
+}
+
+template <size_t I, typename T1, typename T2>
+constexpr auto&& get(pair<T1, T2>&& p) noexcept {
+    if constexpr (I == 0) {
+        return std::move(p.first);
+    } else {
+        return std::move(p.second);
+    }
+}
+
 template <typename T>
 struct tuple_size;
 
@@ -4908,6 +4935,8 @@ public:
     std::pair<iterator, iterator> equal_range(const K&) {
         return {iterator{entry_}, iterator{entry_}};
     }
+    iterator erase(iterator pos) { return pos; }
+    void reserve(std::size_t) {}
     void rehash(std::size_t) {}
     void clear() {}
 };
@@ -5781,6 +5810,328 @@ void bad_out_param_moved_receiver_and_may_alias_and_view_invalidation(bool cond)
     OutParamCtorFiller filler(t4);
     (void)filler;
     use_sv(sv4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+// ============================================================================
+// Round 13:
+//   (1) PRRT_kwDOWaTJHM7KK4IQ: Check invalidated iterator fields in tracked
+//       insertion/range pair/tuple results (`.first`/`.second`/`std::get<I>`,
+//       including via local refs/ptrs, and rebinding `.first` or whole pair).
+//   (2) PRRT_kwDOWaTJHM7KK4IV: Propagate container origins into value-subobject
+//       element-field references/pointers/views without crossing indirect
+//       pointer/reference/view fields, preserving `is_iterator = false`.
+// ============================================================================
+
+void bad_pair_result_try_emplace_and_insert_field_use(
+    custom_list::unordered_node_map<int, int>& m) {
+    auto res1 = m.try_emplace(1, 2);
+    m.clear();
+    use_int(res1.first->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto res2 = m.try_emplace(2, 3);
+    m.rehash(64);
+    use_int(res2.first->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto res3 = m.insert(std::pair<int, int>{3, 4});
+    m.try_emplace(4, 5);
+    use_int(res3.first->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto res4 = m.emplace(5, 6);
+    m.clear();
+    use_int(res4.first->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto res5 = m.insert_or_assign(6, 7);
+    m.clear();
+    use_int(res5.first->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_pair_result_equal_range_and_std_get(
+    custom_list::unordered_node_map<int, int>& m,
+    custom_list::TupleProtocolMap<int, int>& tm) {
+    auto range1 = m.equal_range(1);
+    m.clear();
+    use_int(range1.first->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(range1.second->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto range2 = m.equal_range(2);
+    m.rehash(64);
+    use_int(std::get<0>(range2)->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(std::get<1>(range2)->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto res_p = m.try_emplace(3, 4);
+    m.clear();
+    use_int(std::get<0>(res_p)->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto res_tp = tm.try_emplace(5, 6);
+    tm.clear();
+    use_int(res_tp.first->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(std::get<0>(res_tp)->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_pair_result_via_ref_ptr_copy_and_partial_rebind(
+    custom_list::unordered_node_map<int, int>& m, bool cond) {
+    auto res = m.try_emplace(1, 2);
+    auto& r = res;
+    auto* p = &res;
+    auto res_copy = res;
+    auto& it_ref = res.first;
+    m.rehash(64);
+    use_int(r.first->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(p->first->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int((*p).first->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(std::get<0>(r)->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(std::get<0>(*p)->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(res_copy.first->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(it_ref->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Rebinding element 0 leaves element 1 invalidated.
+    auto range = m.equal_range(1);
+    m.clear();
+    range.first = m.begin();
+    use_int(range.first->second);
+    use_int(range.second->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto range2 = m.equal_range(1);
+    m.clear();
+    std::get<0>(range2) = m.begin();
+    use_int(std::get<0>(range2)->second);
+    use_int(std::get<1>(range2)->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Reassigning whole result then mutating again invalidates the new iterator.
+    auto res2 = m.try_emplace(1, 2);
+    m.clear();
+    res2 = m.try_emplace(2, 3);
+    m.clear();
+    use_int(res2.first->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Default-constructed pair populated via `.first = m.begin()`.
+    std::pair<custom_list::unordered_node_map<int, int>::iterator, bool> manual{};
+    manual.first = m.begin();
+    m.clear();
+    use_int(manual.first->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // May-alias conditional rebind must not clear invalidation.
+    auto a = m.try_emplace(1, 2);
+    auto b = m.try_emplace(2, 3);
+    m.clear();
+    (cond ? a : b).first = m.begin();
+    use_int(a.first->second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void ok_pair_result_bool_field_and_rebind(
+    custom_list::unordered_node_map<int, int>& m,
+    custom_list::TupleProtocolMap<int, int>& tm,
+    std::map<int, int>& om) {
+    auto res = m.try_emplace(1, 2);
+    auto& r = res;
+    auto* p = &res;
+    m.clear();
+    use_int(res.second ? 1 : 0);
+    use_int(r.second ? 1 : 0);
+    use_int(p->second ? 1 : 0);
+    use_int(std::get<1>(res) ? 1 : 0);
+    use_int(std::get<1>(r) ? 1 : 0);
+    use_int(std::get<1>(*p) ? 1 : 0);
+
+    auto tp = tm.try_emplace(1, 2);
+    tm.clear();
+    use_int(tp.second ? 1 : 0);
+    use_int(std::get<1>(tp) ? 1 : 0);
+
+    // Rebinding `.first` (directly, via ref, via ptr, or via std::get<0>) clears invalidation.
+    res.first = m.begin();
+    use_int(res.first->second);
+
+    m.clear();
+    r.first = m.begin();
+    use_int(r.first->second);
+
+    m.clear();
+    p->first = m.begin();
+    use_int(p->first->second);
+
+    m.clear();
+    std::get<0>(res) = m.begin();
+    use_int(std::get<0>(res)->second);
+
+    // Reassigning whole pair (directly, via ref, or via ptr) clears invalidation.
+    m.clear();
+    res = m.try_emplace(2, 3);
+    use_int(res.first->second);
+
+    m.clear();
+    r = m.try_emplace(3, 4);
+    use_int(res.first->second);
+
+    m.clear();
+    *p = m.try_emplace(4, 5);
+    use_int(res.first->second);
+
+    // Ordered map insertion preserves pair iterator.
+    auto ores = om.try_emplace(1, 2);
+    om.try_emplace(2, 3);
+    use_int(*ores.first);
+}
+
+struct FieldNested {
+    int value = 0;
+};
+
+struct [[clang::annotate("safecpp.allow_view_field")]] FieldItem {
+    int value = 0;
+    FieldNested nested;
+    std::string name;
+    int arr[4] = {};
+    int* external_ptr = nullptr;
+    int& external_ref;
+    FieldNested* nested_ptr = nullptr;
+    FieldNested& nested_ref;
+    std::string* name_ptr = nullptr;
+    std::string& name_ref;
+    std::string_view external_sv;
+
+    FieldItem(int& er, FieldNested& nr, std::string& sr)
+        : external_ref(er), nested_ref(nr), name_ref(sr) {}
+};
+
+void bad_element_field_refs_ptrs_and_views(
+    custom_list::unordered_node_map<int, int>& m,
+    custom_list::unordered_node_map<int, FieldItem>& um_items,
+    std::vector<FieldItem>& items,
+    const FieldItem& sample) {
+    int& r1 = m.begin()->second;
+    int* p1 = &m.begin()->second;
+    int* p1_addr = std::addressof(m.begin()->second);
+    m.clear();
+    use_int(r1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*p1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*p1_addr); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto res = m.try_emplace(1, 2);
+    int& r5 = res.first->second;
+    auto it = m.begin();
+    int& r2 = it->second;
+    int* p2 = &it->second;
+    int& r3 = (*m.begin()).second;
+    int& r4 = std::get<1>(*m.begin());
+    m.erase(it);
+    use_int(r2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*p2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& x1 = items[0].value;
+    int* px1 = &items[0].value;
+    int& x2 = items.front().nested.value;
+    int* px2 = &items.front().nested.value;
+    int* p_arr = items[0].arr;
+    int& r_arr = items[0].arr[1];
+    FieldItem* ep = items.data();
+    int& x3 = ep->value;
+    auto& elem = items[0];
+    int& x4 = elem.value;
+    int*& ptr_slot_ref = items[0].external_ptr;
+    int** ptr_slot_ptr = &items[0].external_ptr;
+    items.push_back(sample);
+    use_int(x1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*px1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(x2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*px2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*p_arr); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r_arr); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(x3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(x4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*ptr_slot_ref); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(**ptr_slot_ptr); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::string_view sv1 = items.begin()->name;
+    items.clear();
+    use_sv(sv1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::string_view sv2 = items[0].name;
+    items.push_back(sample);
+    use_sv(sv2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::string_view sv3 = items[0].name;
+    items[0].name.clear();
+    use_sv(sv3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::string_view sv4 = um_items.begin()->second.name;
+    um_items.clear();
+    use_sv(sv4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void ok_element_field_node_stability_and_indirect_fields(
+    custom_list::unordered_node_map<int, int>& m,
+    custom_list::unordered_node_map<int, FieldItem>& um_items,
+    std::vector<FieldItem>& items,
+    std::vector<FieldItem*>& ptrs,
+    std::vector<std::unique_ptr<FieldItem>>& ups,
+    const FieldItem& sample) {
+    // Element-field references/pointers/views are NOT iterators: rehash/insert preserve them.
+    int& r1 = m.begin()->second;
+    int* p1 = &m.begin()->second;
+    auto it = m.begin();
+    int& r2 = it->second;
+    int& r3 = std::get<1>(*m.begin());
+    m.rehash(100);
+    m.try_emplace(2, 3);
+    m.reserve(128);
+    use_int(r1);
+    use_int(*p1);
+    use_int(r2);
+    use_int(r3);
+
+    std::string_view sv_map = um_items.begin()->second.name;
+    um_items.rehash(100);
+    um_items.try_emplace(2, sample);
+    use_sv(sv_map);
+
+    // Distinct element's string mutation does not invalidate items[0].name view.
+    std::string_view sv_distinct = items[0].name;
+    items[1].name.clear();
+    use_sv(sv_distinct);
+
+    // Indirect pointer/reference/view fields point to external storage, not inside `items`.
+    int* ext_p = items[0].external_ptr;
+    int& ext_deref = *items[0].external_ptr;
+    int& ext_idx = items[0].external_ptr[0];
+    int& ext_r = items[0].external_ref;
+    int* ext_r_addr = &items[0].external_ref;
+    int& nested_p_val = items[0].nested_ptr->value;
+    int& nested_r_val = items[0].nested_ref.value;
+    std::string_view ext_sv = items[0].external_sv;
+    std::string_view name_p_sv = *items[0].name_ptr;
+    std::string_view name_r_sv = items[0].name_ref;
+    items.push_back(sample);
+    items.clear();
+    use_int(*ext_p);
+    use_int(ext_deref);
+    use_int(ext_idx);
+    use_int(ext_r);
+    use_int(*ext_r_addr);
+    use_int(nested_p_val);
+    use_int(nested_r_val);
+    use_sv(ext_sv);
+    use_sv(name_p_sv);
+    use_sv(name_r_sv);
+
+    // Vector of raw pointers or unique_ptrs: fields of heap pointees are not inside buffer.
+    int& ptr_elem_val1 = ptrs[0]->value;
+    int& ptr_elem_val2 = ptrs.front()->value;
+    int& ptr_elem_val3 = (*ptrs.begin())->value;
+    ptrs.push_back(nullptr);
+    ptrs.clear();
+    use_int(ptr_elem_val1);
+    use_int(ptr_elem_val2);
+    use_int(ptr_elem_val3);
+
+    int& up_val = ups[0]->value;
+    std::string_view up_sv = ups[0]->name;
+    ups.push_back(std::unique_ptr<FieldItem>(nullptr));
+    use_int(up_val);
+    use_sv(up_sv);
 }
 
 }  // namespace lifetime_ext_tests

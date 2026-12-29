@@ -6929,3 +6929,52 @@ struct MsAbiNoVttDerived : MsAbiNoVttBase {
         stack_safety_escaped_ms_abi_no_vtt = bytes;
     }
 };
+
+void ok_discarded_constexpr_large_frame() {
+    if constexpr (false) {
+        char bytes[32768];
+        (void)bytes;
+    }
+}
+
+void ok_discarded_constexpr_init_large_frame() {
+    if constexpr (int n = 0; false) {
+        (void)n;
+        char bytes[32768];
+        (void)bytes;
+    }
+}
+
+void bad_selected_constexpr_init_large_frame() {
+    if constexpr (int n = 0; true) {
+        (void)n;
+        char bytes[32768];  // expected-warning {{local variable 'bytes' (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+        (void)bytes;
+    }
+}
+
+void constexpr_call_target() {
+    char bytes[10000];
+    (void)bytes;
+}
+
+void ok_discarded_constexpr_calls() {
+    char bytes[10000];
+    (void)bytes;
+    if constexpr (false) constexpr_call_target();
+}
+
+void bad_runtime_if_large_frame() {
+    if (false) {
+        char bytes[32768];  // expected-warning {{local variable 'bytes' (32768 bytes) exceeds stack frame limit (16384 bytes)}}
+        (void)bytes;
+    }
+}
+
+void ok_discarded_constexpr_alloca() {
+    if constexpr (false) __builtin_alloca(32);
+}
+
+void bad_runtime_if_alloca() {
+    if (false) __builtin_alloca(32);  // expected-warning {{dynamic stack allocation via '__builtin_alloca' is prohibited (CWE-121/CWE-770)}}
+}

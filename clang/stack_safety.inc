@@ -2808,6 +2808,22 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
         return method;
     }
 
+    static bool select_runtime_if_branch(IfStmt* ifs, ASTContext& ctx, Stmt*& branch) {
+        if (!ifs) return false;
+        if (ifs->isConsteval()) {
+            branch = ifs->isNegatedConsteval() ? ifs->getThen() : ifs->getElse();
+            return true;
+        }
+        if (!ifs->isConstexpr() || !ifs->getCond() || ifs->getCond()->isValueDependent() ||
+            ifs->getCond()->isTypeDependent()) {
+            return false;
+        }
+        bool cond_val = false;
+        if (!ifs->getCond()->EvaluateAsBooleanCondition(cond_val, ctx)) return false;
+        branch = cond_val ? ifs->getThen() : ifs->getElse();
+        return true;
+    }
+
     class CallCollector : public RecursiveASTVisitor<CallCollector> {
         ASTContext& ctx;
         const std::vector<const FunctionDecl*>& funcs;
@@ -3336,17 +3352,16 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
 
         bool TraverseIfStmt(IfStmt* ifs) {
             if (!ifs) return true;
-            if (ifs->isConstexpr() && ifs->getCond() && !ifs->getCond()->isValueDependent() &&
-                !ifs->getCond()->isTypeDependent()) {
-                bool cond_val = false;
-                if (ifs->getCond()->EvaluateAsBooleanCondition(cond_val, ctx)) {
+            Stmt* runtime_branch = nullptr;
+            if (select_runtime_if_branch(ifs, ctx, runtime_branch)) {
+                if (ifs->isConstexpr()) {
                     if (ifs->getInit() && !TraverseStmt(ifs->getInit())) return false;
                     if (ifs->getConditionVariableDeclStmt() &&
                         !TraverseStmt(ifs->getConditionVariableDeclStmt())) {
                         return false;
                     }
-                    return TraverseStmt(cond_val ? ifs->getThen() : ifs->getElse());
                 }
+                return TraverseStmt(runtime_branch);
             }
             return RecursiveASTVisitor<CallCollector>::TraverseIfStmt(ifs);
         }
@@ -5718,6 +5733,22 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
             return RecursiveASTVisitor<FrameSizeCollector>::TraverseStmt(s);
         }
 
+        bool TraverseIfStmt(IfStmt* ifs) {
+            if (!ifs) return true;
+            Stmt* runtime_branch = nullptr;
+            if (select_runtime_if_branch(ifs, ctx, runtime_branch)) {
+                if (ifs->isConstexpr()) {
+                    if (ifs->getInit() && !TraverseStmt(ifs->getInit())) return false;
+                    if (ifs->getConditionVariableDeclStmt() &&
+                        !TraverseStmt(ifs->getConditionVariableDeclStmt())) {
+                        return false;
+                    }
+                }
+                return TraverseStmt(runtime_branch);
+            }
+            return RecursiveASTVisitor<FrameSizeCollector>::TraverseIfStmt(ifs);
+        }
+
         bool TraverseFunctionDecl(FunctionDecl*) { return true; }
         bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
         bool TraverseLambdaExpr(LambdaExpr* lam) {
@@ -7798,6 +7829,22 @@ public:
           max_recursive_stack_bytes(max_recursive_stack_bytes) {}
 
     bool shouldVisitTemplateInstantiations() const { return true; }
+
+    bool TraverseIfStmt(IfStmt* ifs) {
+        if (!ifs) return true;
+        Stmt* runtime_branch = nullptr;
+        if (select_runtime_if_branch(ifs, context, runtime_branch)) {
+            if (ifs->isConstexpr()) {
+                if (ifs->getInit() && !TraverseStmt(ifs->getInit())) return false;
+                if (ifs->getConditionVariableDeclStmt() &&
+                    !TraverseStmt(ifs->getConditionVariableDeclStmt())) {
+                    return false;
+                }
+            }
+            return TraverseStmt(runtime_branch);
+        }
+        return RecursiveASTVisitor<StackSafetyVisitor>::TraverseIfStmt(ifs);
+    }
 
     void register_lambda_specialization(const NamedDecl* decl) {
         const auto* method = dyn_cast_or_null<CXXMethodDecl>(decl);

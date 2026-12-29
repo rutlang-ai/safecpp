@@ -173,6 +173,8 @@ struct NonTrivial {
 
 constexpr int consteval_branch_helper(int v) {
     if consteval {
+        char compile_time_only_frame[32768];
+        (void)compile_time_only_frame;
         return v + 1;
     } else {
         return v + 2;

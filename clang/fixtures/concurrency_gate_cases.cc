@@ -4435,4 +4435,258 @@ void test_r12_ptr_reassignment_bad(bool cond, int n) {
     std::thread([rw3] { ++rw3.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
 }
 
+// ===========================================================================
+// Round 13: Released / mutex() pointer resolution in guard constructors
+// ===========================================================================
+
+void test_r13_release_to_guard_ok(std::mutex& m,
+                                  std::mutex& m2,
+                                  std::recursive_mutex& rm,
+                                  bool cond) {
+    // Direct ownership transfer via *a.release() into lock_guard, unique_lock, scoped_lock.
+    {
+        std::unique_lock<std::mutex> a(m);
+        std::lock_guard<std::mutex> b(*a.release(), std::adopt_lock);
+        (void)b;
+    }
+    {
+        std::unique_lock<std::mutex> a(m);
+        auto* mp = a.release();
+        std::lock_guard<std::mutex> b(*mp, std::adopt_lock);
+        (void)b;
+    }
+    {
+        std::unique_lock<std::mutex> a(m);
+        auto* mp = a.release();
+        auto* mp2 = mp;
+        std::lock_guard<std::mutex> b(*mp2, std::adopt_lock);
+        (void)b;
+    }
+    {
+        std::unique_lock<std::mutex> a(m);
+        std::mutex& mref = *a.release();
+        std::lock_guard<std::mutex> b(mref, std::adopt_lock);
+        (void)b;
+    }
+    {
+        std::unique_lock<std::mutex> a(m);
+        std::unique_lock<std::mutex> b(*a.release(), std::adopt_lock);
+        (void)b;
+    }
+    {
+        std::unique_lock<std::mutex> a(m);
+        std::scoped_lock<std::mutex> b(std::adopt_lock, *a.release());
+        (void)b;
+    }
+    {
+        std::unique_lock<std::mutex> a1(m);
+        std::unique_lock<std::mutex> a2(m2);
+        std::scoped_lock<std::mutex, std::mutex> b(std::adopt_lock, *a1.release(), *a2.release());
+        (void)b;
+    }
+    // Move-assignment from temporary adopting guard using *a.release().
+    {
+        std::unique_lock<std::mutex> a(m);
+        std::unique_lock<std::mutex> b;
+        b = std::unique_lock<std::mutex>(*a.release(), std::adopt_lock);
+    }
+    // Self-reassignment adopting its own released mutex.
+    {
+        std::unique_lock<std::mutex> a(m);
+        a = std::unique_lock<std::mutex>(*a.release(), std::adopt_lock);
+    }
+    // Deferred lock released then acquired by a new guard (direct and via pointer).
+    {
+        std::unique_lock<std::mutex> a(m, std::defer_lock);
+        std::lock_guard<std::mutex> b(*a.release());
+        (void)b;
+    }
+    {
+        std::unique_lock<std::mutex> a(m, std::defer_lock);
+        auto* mp = a.release();
+        std::lock_guard<std::mutex> b(*mp);
+        (void)b;
+    }
+    {
+        std::unique_lock<std::mutex> a(m, std::defer_lock);
+        std::lock_guard<std::mutex> b(*a.mutex());
+        (void)b;
+    }
+    {
+        std::unique_lock<std::mutex> a(m);
+        auto* mp = a.mutex();
+        a.unlock();
+        std::lock_guard<std::mutex> b(*mp);
+        (void)b;
+    }
+    {
+        std::unique_lock<std::mutex> a(m);
+        auto* mp = a.mutex();
+        (void)a.release();
+        std::lock_guard<std::mutex> b(*mp, std::adopt_lock);
+        (void)b;
+    }
+    // Direct a.release()->unlock() and mp->unlock().
+    {
+        std::unique_lock<std::mutex> a(m);
+        a.release()->unlock();
+    }
+    {
+        std::unique_lock<std::mutex> a(m);
+        auto* mp = a.release();
+        mp->unlock();
+    }
+    // Branching ownership transfer with released-mutex pointer.
+    {
+        std::unique_lock<std::mutex> a(m);
+        auto* mp = a.release();
+        if (cond) {
+            std::lock_guard<std::mutex> b(*mp, std::adopt_lock);
+            (void)b;
+        } else {
+            mp->unlock();
+        }
+    }
+    // Checked try_to_lock transfer via *a.release().
+    {
+        std::unique_lock<std::mutex> a(m, std::try_to_lock);
+        if (a.owns_lock()) {
+            std::lock_guard<std::mutex> b(*a.release(), std::adopt_lock);
+            (void)b;
+        }
+    }
+    {
+        std::unique_lock<std::mutex> a(m, std::try_to_lock);
+        if (!a.owns_lock()) {
+            std::lock_guard<std::mutex> b(*a.release());
+            (void)b;
+        }
+    }
+    // Saved owns_lock() bool before release(), then conditional adopt.
+    {
+        std::unique_lock<std::mutex> a(m, std::try_to_lock);
+        bool owned = a.owns_lock();
+        auto* mp = a.release();
+        if (owned) {
+            std::lock_guard<std::mutex> b(*mp, std::adopt_lock);
+            (void)b;
+        }
+    }
+    // Recursive mutex transfer via *a.release().
+    {
+        rm.lock();
+        {
+            std::unique_lock<std::recursive_mutex> a(rm);
+            std::lock_guard<std::recursive_mutex> b(*a.release(), std::adopt_lock);
+            (void)b;
+        }
+        rm.unlock();
+    }
+    // Pointer reassigned to a.release() after pointing elsewhere.
+    {
+        std::mutex* mp = &m2;
+        std::unique_lock<std::mutex> a(m);
+        mp = a.release();
+        std::lock_guard<std::mutex> b(*mp, std::adopt_lock);
+        (void)b;
+    }
+    // Inline assignment expression *(mp = a.release()).
+    {
+        std::mutex* mp = nullptr;
+        std::unique_lock<std::mutex> a(m);
+        std::lock_guard<std::mutex> b(*(mp = a.release()), std::adopt_lock);
+        (void)b;
+    }
+}
+
+std::unique_lock<std::mutex> test_r13_release_to_returned_guard_ok(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    return std::unique_lock<std::mutex>(*a.release(), std::adopt_lock);
+}
+
+void test_r13_release_adopted_then_released_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    std::unique_lock<std::mutex> b(*a.release(), std::adopt_lock);
+    (void)b.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r13_release_ptr_adopted_then_released_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    auto* mp = a.release();
+    std::unique_lock<std::mutex> b(*mp, std::adopt_lock);
+    (void)b.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r13_release_without_adopt_double_lock_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    std::lock_guard<std::mutex> b(*a.release()); // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)b;
+}
+
+void test_r13_release_ptr_without_adopt_double_lock_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    auto* mp = a.release();
+    std::lock_guard<std::mutex> b(*mp); // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)b;
+}
+
+void test_r13_release_scoped_without_adopt_double_lock_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    std::scoped_lock<std::mutex> b(*a.release()); // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)b;
+}
+
+void test_r13_release_self_assign_without_adopt_double_lock_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    a = std::unique_lock<std::mutex>(*a.release()); // expected-warning {{double lock of non-recursive mutex on same path}}
+}
+
+void test_r13_mutex_ptr_without_unlock_double_lock_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    std::lock_guard<std::mutex> b(*a.mutex()); // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)b;
+}
+
+void test_r13_release_discarded_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    (void)a.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r13_release_deferred_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    std::unique_lock<std::mutex> b(*a.release(), std::defer_lock);
+    (void)b;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r13_second_release_adopt_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    (void)a.release();
+    std::lock_guard<std::mutex> b(*a.release(), std::adopt_lock);
+    (void)b;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r13_release_then_mutex_unlock_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    (void)a.release();
+    a.mutex()->unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r13_cond_release_then_unguarded_release_adopt_leak_bad(std::mutex& m, bool cond) {
+    std::unique_lock<std::mutex> a(m);
+    if (cond) {
+        (void)a.release();
+    }
+    std::lock_guard<std::mutex> b(*a.release(), std::adopt_lock);
+    (void)b;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r13_release_ptr_reassigned_leak_bad(std::mutex& m, std::mutex& m2) {
+    std::unique_lock<std::mutex> a(m);
+    auto* mp = a.release();
+    mp = &m2;
+    m2.lock();
+    std::lock_guard<std::mutex> b(*mp, std::adopt_lock);
+    (void)b;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
 #pragma clang diagnostic pop

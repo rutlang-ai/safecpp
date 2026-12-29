@@ -1953,12 +1953,14 @@ struct AdoptedTarget {
     uint8_t bits = 0;
     uint8_t own_count = 1;
     bool has_branch_vals = false;
+    bool may_be_disassociated = false;
     LockVal on_owns;
     LockVal on_not_owns;
 
     bool operator==(const AdoptedTarget& o) const {
         return is_recursive == o.is_recursive && bits == o.bits && own_count == o.own_count &&
                has_branch_vals == o.has_branch_vals &&
+               may_be_disassociated == o.may_be_disassociated &&
                (!has_branch_vals || (on_owns == o.on_owns && on_not_owns == o.on_not_owns));
     }
     bool operator!=(const AdoptedTarget& o) const { return !(*this == o); }
@@ -2024,6 +2026,7 @@ struct MutexCfgState {
                     AdoptedTarget t = ot;
                     t.bits |= missing_target_bit(locks, other.locks, key, ot);
                     t.has_branch_vals = false;
+                    t.may_be_disassociated = true;
                     merged.targets.emplace(key, std::move(t));
                 }
                 adopted_guards.try_emplace(vd, std::move(merged));
@@ -2036,22 +2039,27 @@ struct MutexCfgState {
                         AdoptedTarget t = ot;
                         t.bits |= missing_target_bit(locks, other.locks, key, ot);
                         t.has_branch_vals = false;
+                        t.may_be_disassociated = true;
                         dst.targets.emplace(key, std::move(t));
                         changed = true;
                     } else {
                         AdoptedTarget& dt = tit->second;
                         uint8_t merged_bits = dt.bits | ot.bits;
                         const bool merged_rec = dt.is_recursive || ot.is_recursive;
+                        const bool merged_disassoc =
+                            dt.may_be_disassociated || ot.may_be_disassociated;
                         uint8_t merged_count = dt.own_count;
                         if (dt.own_count != ot.own_count) {
                             merged_count = std::min(dt.own_count, ot.own_count);
                             merged_bits |= AdoptedGuard::Released;
                         }
                         if (merged_bits != dt.bits || merged_rec != dt.is_recursive ||
-                            merged_count != dt.own_count) {
+                            merged_count != dt.own_count ||
+                            merged_disassoc != dt.may_be_disassociated) {
                             dt.bits = merged_bits;
                             dt.is_recursive = merged_rec;
                             dt.own_count = merged_count;
+                            dt.may_be_disassociated = merged_disassoc;
                             changed = true;
                         }
                         if (dt.has_branch_vals && ot.has_branch_vals &&
@@ -2070,6 +2078,10 @@ struct MutexCfgState {
                         const uint8_t merged_bits = dt.bits | extra;
                         if (merged_bits != dt.bits) {
                             dt.bits = merged_bits;
+                            changed = true;
+                        }
+                        if (!dt.may_be_disassociated) {
+                            dt.may_be_disassociated = true;
                             changed = true;
                         }
                         if (dt.has_branch_vals) {
@@ -2095,6 +2107,10 @@ struct MutexCfgState {
                     const uint8_t merged_bits = dt.bits | extra;
                     if (merged_bits != dt.bits) {
                         dt.bits = merged_bits;
+                        changed = true;
+                    }
+                    if (!dt.may_be_disassociated) {
+                        dt.may_be_disassociated = true;
                         changed = true;
                     }
                     if (dt.has_branch_vals) {
@@ -2178,8 +2194,64 @@ enum class GuardCtorKind {
     TryToLock,
 };
 
+bool extract_mutex_ptr(
+    const Expr* expr,
+    const MutexCfgState& state,
+    const llvm::DenseMap<const CXXMemberCallExpr*, AdoptedMutex>& expr_mutex_ptrs,
+    AdoptedMutex& out) {
+    while (expr) {
+        expr = strip_wrappers(expr);
+        if (!expr) return false;
+        if (const auto* cc = dyn_cast<CXXConstCastExpr>(expr)) {
+            expr = cc->getSubExpr();
+            continue;
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(expr)) {
+            if (uo->getOpcode() == UO_Deref || uo->getOpcode() == UO_AddrOf) {
+                expr = uo->getSubExpr();
+                continue;
+            }
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(expr)) {
+            if (bo->getOpcode() == BO_Assign || bo->getOpcode() == BO_Comma) {
+                expr = bo->getRHS();
+                continue;
+            }
+        }
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            if (const FunctionDecl* fn = call->getDirectCallee();
+                fn && fn->getIdentifier() && fn->getName() == "addressof" &&
+                is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
+                expr = call->getArg(0);
+                continue;
+            }
+        }
+        break;
+    }
+    if (!expr) return false;
+    if (const auto* call = dyn_cast<CXXMemberCallExpr>(expr)) {
+        if (auto it = expr_mutex_ptrs.find(call); it != expr_mutex_ptrs.end()) {
+            out = it->second;
+            return true;
+        }
+        return false;
+    }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(expr)) {
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+            if (auto it = state.ptr_aliases.find(vd->getCanonicalDecl());
+                it != state.ptr_aliases.end()) {
+                out = it->second;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 GuardCtorKind classify_lock_guard_ctor(
     const CXXConstructExpr* ctor,
+    const MutexCfgState& state,
+    const llvm::DenseMap<const CXXMemberCallExpr*, AdoptedMutex>& expr_mutex_ptrs,
     const llvm::DenseSet<const VarDecl*>* mutated_ptrs,
     llvm::SmallVectorImpl<AdoptedMutex>& out) {
     if (!ctor) return GuardCtorKind::None;
@@ -2207,9 +2279,15 @@ GuardCtorKind classify_lock_guard_ctor(
         const CXXRecordDecl* ard = a->getType().getNonReferenceType()->getAsCXXRecordDecl();
         bool is_rec = false;
         if (is_std_mutex_record(ard, is_rec)) {
-            MutexKey key = extract_mutex_key(a, mutated_ptrs);
-            if (key.is_valid()) {
-                out.push_back(AdoptedMutex{std::move(key), is_rec});
+            AdoptedMutex resolved;
+            if (extract_mutex_ptr(a, state, expr_mutex_ptrs, resolved)) {
+                resolved.is_recursive = resolved.is_recursive || is_rec;
+                out.push_back(std::move(resolved));
+            } else {
+                MutexKey key = extract_mutex_key(a, mutated_ptrs);
+                if (key.is_valid()) {
+                    out.push_back(AdoptedMutex{std::move(key), is_rec});
+                }
             }
         }
     }
@@ -2437,42 +2515,6 @@ public:
     bool has_mutex_op() const { return found; }
     const llvm::DenseSet<const VarDecl*>& get_mutated_ptrs() const { return mutated_ptrs; }
 };
-
-bool extract_mutex_ptr(
-    const Expr* expr,
-    const MutexCfgState& state,
-    const llvm::DenseMap<const CXXMemberCallExpr*, AdoptedMutex>& expr_mutex_ptrs,
-    AdoptedMutex& out) {
-    while (expr) {
-        expr = strip_wrappers(expr);
-        if (!expr) return false;
-        if (const auto* uo = dyn_cast<UnaryOperator>(expr)) {
-            if (uo->getOpcode() == UO_Deref || uo->getOpcode() == UO_AddrOf) {
-                expr = uo->getSubExpr();
-                continue;
-            }
-        }
-        break;
-    }
-    if (!expr) return false;
-    if (const auto* call = dyn_cast<CXXMemberCallExpr>(expr)) {
-        if (auto it = expr_mutex_ptrs.find(call); it != expr_mutex_ptrs.end()) {
-            out = it->second;
-            return true;
-        }
-        return false;
-    }
-    if (const auto* dre = dyn_cast<DeclRefExpr>(expr)) {
-        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
-            if (auto it = state.ptr_aliases.find(vd->getCanonicalDecl());
-                it != state.ptr_aliases.end()) {
-                out = it->second;
-                return true;
-            }
-        }
-    }
-    return false;
-}
 
 bool is_mutex_member_call(
     const CXXMemberCallExpr* call,
@@ -4106,7 +4148,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     state.bool_guards.erase(canon);
                 }
                 AdoptedMutex ptr_target;
-                if (vd->getType()->isPointerType() &&
+                const bool is_mutex_ptr_or_ref =
+                    vd->getType()->isPointerType() ||
+                    (vd->getType()->isReferenceType() &&
+                     !vd->getType().getNonReferenceType()->isPointerType());
+                if (is_mutex_ptr_or_ref &&
                     extract_mutex_ptr(init, state, expr_mutex_ptrs, ptr_target)) {
                     state.ptr_aliases[canon] = std::move(ptr_target);
                 } else {
@@ -4117,8 +4163,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (is_local_auto_guard(vd)) {
                     if (const CXXConstructExpr* ctor = unwrap_lock_guard_init_ctor(init)) {
                         llvm::SmallVector<AdoptedMutex, 2> mutexes;
-                        const GuardCtorKind kind =
-                            classify_lock_guard_ctor(ctor, &mutated_ptrs, mutexes);
+                        const GuardCtorKind kind = classify_lock_guard_ctor(
+                            ctor, state, expr_mutex_ptrs, &mutated_ptrs, mutexes);
                         if (kind == GuardCtorKind::Adopt) {
                             state.adopted_guards[canon] =
                                 make_adopted_guard(mutexes, AdoptedGuard::Owns);
@@ -4220,8 +4266,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     } else if (const CXXConstructExpr* rhs_ctor =
                                    unwrap_lock_guard_init_ctor(op->getArg(1))) {
                         llvm::SmallVector<AdoptedMutex, 2> mutexes;
-                        const GuardCtorKind kind =
-                            classify_lock_guard_ctor(rhs_ctor, &mutated_ptrs, mutexes);
+                        const GuardCtorKind kind = classify_lock_guard_ctor(
+                            rhs_ctor, state, expr_mutex_ptrs, &mutated_ptrs, mutexes);
                         if (kind == GuardCtorKind::Adopt) {
                             state.adopted_guards[lhs] =
                                 make_adopted_guard(mutexes, AdoptedGuard::Owns);
@@ -4266,7 +4312,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
             if (var_init_ctors.count(ctor)) return;
             llvm::SmallVector<AdoptedMutex, 2> mutexes;
-            const GuardCtorKind kind = classify_lock_guard_ctor(ctor, &mutated_ptrs, mutexes);
+            const GuardCtorKind kind =
+                classify_lock_guard_ctor(ctor, state, expr_mutex_ptrs, &mutated_ptrs, mutexes);
             if (kind == GuardCtorKind::Adopt) {
                 for (const AdoptedMutex& am : mutexes) {
                     const LockVal prev = get_lock_val(state, am.key, am.is_recursive);
@@ -4409,7 +4456,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         } else if (gname == "mutex") {
                             if (it->second.targets.size() == 1) {
                                 const auto& [key, target] = *it->second.targets.begin();
-                                expr_mutex_ptrs[mce] = AdoptedMutex{key, target.is_recursive};
+                                if (!target.may_be_disassociated) {
+                                    expr_mutex_ptrs[mce] = AdoptedMutex{key, target.is_recursive};
+                                }
                             }
                         } else if (gname == "unlock") {
                             apply_guard_unlock(state, expr_guards, it->second);
@@ -4422,15 +4471,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         } else if (gname == "release") {
                             if (it->second.targets.size() == 1) {
                                 const auto& [key, target] = *it->second.targets.begin();
-                                expr_mutex_ptrs[mce] = AdoptedMutex{key, target.is_recursive};
+                                if (!target.may_be_disassociated) {
+                                    expr_mutex_ptrs[mce] = AdoptedMutex{key, target.is_recursive};
+                                }
                             }
                             detach_guard_var_from_try_guards(state, expr_guards, vd);
-                            for (auto& [key, target] : it->second.targets) {
-                                if (target.bits != AdoptedGuard::UnlockedByGuard) {
-                                    target.bits = AdoptedGuard::Released;
-                                }
-                                target.has_branch_vals = false;
-                            }
+                            state.adopted_guards.erase(it);
                         } else if (gname == "lock") {
                             const bool multi = it->second.targets.size() > 1;
                             for (auto& [key, target] : it->second.targets) {
@@ -4560,9 +4606,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 it != edge_state.adopted_guards.end()) {
                 if (auto tit = it->second.targets.find(guard.key);
                     tit != it->second.targets.end()) {
-                    tit->second.bits =
-                        locked_on_branch ? guard.guard_bits_on_success : guard.guard_bits_on_failure;
+                    const uint8_t new_bits = locked_on_branch ? guard.guard_bits_on_success
+                                                              : guard.guard_bits_on_failure;
+                    tit->second.bits = new_bits;
                     tit->second.has_branch_vals = false;
+                    if (new_bits == AdoptedGuard::Owns) {
+                        tit->second.may_be_disassociated = false;
+                    }
                 }
             }
         }

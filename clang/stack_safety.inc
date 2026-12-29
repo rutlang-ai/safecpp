@@ -5447,6 +5447,24 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                                             total_arg_bytes);
         }
 
+        static bool has_hidden_object_size_arg(const ParmVarDecl* param) {
+            return param && param->hasAttr<PassObjectSizeAttr>();
+        }
+
+        void record_hidden_size_arg(const Expr* arg,
+                                    CallArgRegs& regs,
+                                    uint64_t& call_bytes,
+                                    const Expr* fallback = nullptr) {
+            if (regs.gpr_used < CallArgRegs::kMaxGprArgs) {
+                ++regs.gpr_used;
+                return;
+            }
+            const uint64_t slot_bytes = CallArgRegs::kStackSlotBytes;
+            outgoing_args.emplace_back(effective_range(arg, fallback), slot_bytes);
+            call_bytes = saturating_add_u64(align_up_saturating(call_bytes, slot_bytes),
+                                            slot_bytes);
+        }
+
         void record_win64_arg(QualType arg_ty,
                               unsigned slot_index,
                               unsigned hidden_slots,
@@ -5557,6 +5575,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                     ++hidden_slots;
                 }
             }
+            unsigned hidden_object_size_slots = 0;
             for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                 QualType arg_ty = call->getArg(i)->getType();
                 unsigned pidx = i;
@@ -5580,13 +5599,20 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         continue;
                     }
                 }
+                const ParmVarDecl* param = nullptr;
                 if (callee && pidx < callee->getNumParams()) {
-                    arg_ty = callee->getParamDecl(pidx)->getType();
+                    param = callee->getParamDecl(pidx);
+                    arg_ty = param->getType();
                 } else if (indirect_proto && pidx < indirect_proto->getNumParams()) {
                     arg_ty = indirect_proto->getParamType(pidx);
                 }
-                const unsigned slot_index = is_static_subscript ? pidx : i;
+                const unsigned slot_index =
+                    (is_static_subscript ? pidx : i) + hidden_object_size_slots;
                 record_win64_arg(arg_ty, slot_index, hidden_slots, call_bytes);
+                if (has_hidden_object_size_arg(param)) {
+                    record_win64_arg(ctx.getSizeType(), slot_index + 1, hidden_slots, call_bytes);
+                    ++hidden_object_size_slots;
+                }
             }
             outgoing_args.emplace_back(effective_range(call), call_bytes);
             full_expr_outgoing_bytes = saturating_add_u64(full_expr_outgoing_bytes, call_bytes);
@@ -5992,9 +6018,11 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 regs.fp_used = CallArgRegs::kMaxFpArgs;
                 record_conservative_hidden_args(call, hidden_stack_args, call_bytes);
             }
+            unsigned hidden_object_size_args = 0;
             for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                 const Expr* arg = call->getArg(i);
                 QualType param_ty;
+                const ParmVarDecl* param = nullptr;
                 if (callee) {
                     unsigned pidx = i;
                     const auto* op_call = dyn_cast<CXXOperatorCallExpr>(call);
@@ -6010,12 +6038,23 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         continue;
                     }
                     if (pidx < callee->getNumParams()) {
-                        param_ty = callee->getParamDecl(pidx)->getType();
+                        param = callee->getParamDecl(pidx);
+                        param_ty = param->getType();
                     }
                 } else if (indirect_proto && i < indirect_proto->getNumParams()) {
                     param_ty = indirect_proto->getParamType(i);
                 }
                 record_outgoing_arg(arg, param_ty, regs, call_bytes, call);
+                if (has_hidden_object_size_arg(param)) {
+                    if (is_unsupported_abi) {
+                        ++hidden_object_size_args;
+                    } else {
+                        record_hidden_size_arg(arg, regs, call_bytes, call);
+                    }
+                }
+            }
+            if (is_unsupported_abi && hidden_object_size_args != 0) {
+                record_conservative_hidden_args(call, hidden_object_size_args, call_bytes);
             }
             full_expr_outgoing_bytes =
                 saturating_add_u64(full_expr_outgoing_bytes, call_bytes);
@@ -6062,12 +6101,20 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                  call_conv != CC_X86_64SysV);
             if (op_new && is_win64_abi) {
                 uint64_t call_bytes = 32;  // Microsoft x64 shadow space.
+                unsigned hidden_object_size_slots = 0;
                 for (unsigned i = 0; i < ne->getNumPlacementArgs(); ++i) {
                     const unsigned pidx = first_placement_param + i;
                     const QualType param_ty = pidx < op_new->getNumParams()
                         ? op_new->getParamDecl(pidx)->getType()
                         : ne->getPlacementArg(i)->getType();
-                    record_win64_arg(param_ty, pidx, 0, call_bytes);
+                    const unsigned slot_index = pidx + hidden_object_size_slots;
+                    record_win64_arg(param_ty, slot_index, 0, call_bytes);
+                    const ParmVarDecl* param = pidx < op_new->getNumParams()
+                        ? op_new->getParamDecl(pidx) : nullptr;
+                    if (has_hidden_object_size_arg(param)) {
+                        record_win64_arg(ctx.getSizeType(), slot_index + 1, 0, call_bytes);
+                        ++hidden_object_size_slots;
+                    }
                 }
                 outgoing_args.emplace_back(effective_range(ne), call_bytes);
                 full_expr_outgoing_bytes =
@@ -6092,6 +6139,7 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 // pass alignment, before any placement arguments.
                 record_conservative_hidden_args(ne, first_placement_param, call_bytes);
             }
+            unsigned hidden_object_size_args = 0;
             for (unsigned i = 0; i < ne->getNumPlacementArgs(); ++i) {
                 const Expr* arg = ne->getPlacementArg(i);
                 const unsigned pidx = first_placement_param + i;
@@ -6100,6 +6148,14 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                         ? op_new->getParamDecl(pidx)->getType()
                         : QualType();
                 record_outgoing_arg(arg, param_ty, regs, call_bytes, ne);
+                if (op_new && pidx < op_new->getNumParams() &&
+                    has_hidden_object_size_arg(op_new->getParamDecl(pidx))) {
+                    if (is_unsupported_abi) ++hidden_object_size_args;
+                    else record_hidden_size_arg(arg, regs, call_bytes, ne);
+                }
+            }
+            if (is_unsupported_abi && hidden_object_size_args != 0) {
+                record_conservative_hidden_args(ne, hidden_object_size_args, call_bytes);
             }
             full_expr_outgoing_bytes =
                 saturating_add_u64(full_expr_outgoing_bytes, call_bytes);
@@ -6131,11 +6187,21 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                  ctx.getTargetInfo().getTriple().isOSWindows() &&
                  ctor->getType()->castAs<FunctionType>()->getCallConv() != CC_X86_64SysV)) {
                 uint64_t call_bytes = 32;  // Microsoft x64 shadow space.
+                unsigned hidden_object_size_slots = 0;
                 // Constructors pass `this` in the first Win64 argument slot.
                 for (unsigned i = 0; i < ce->getNumArgs(); ++i) {
                     const QualType param_ty = i < ctor->getNumParams()
                         ? ctor->getParamDecl(i)->getType() : ce->getArg(i)->getType();
-                    record_win64_arg(param_ty, i, 1 + static_cast<unsigned>(has_vtt), call_bytes);
+                    const unsigned slot_index = i + hidden_object_size_slots;
+                    record_win64_arg(param_ty, slot_index,
+                                     1 + static_cast<unsigned>(has_vtt), call_bytes);
+                    const ParmVarDecl* param = i < ctor->getNumParams()
+                        ? ctor->getParamDecl(i) : nullptr;
+                    if (has_hidden_object_size_arg(param)) {
+                        record_win64_arg(ctx.getSizeType(), slot_index + 1,
+                                         1 + static_cast<unsigned>(has_vtt), call_bytes);
+                        ++hidden_object_size_slots;
+                    }
                 }
                 // Microsoft x64 adds a hidden most-derived flag after the
                 // explicit arguments of constructors for classes with virtual
@@ -6143,7 +6209,9 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 // caller's stack even though it is not present in the AST.
                 if (ctx.getTargetInfo().getTriple().isWindowsMSVCEnvironment() &&
                     ctor->getParent()->getNumVBases() != 0) {
-                    record_win64_arg(ctx.IntTy, ce->getNumArgs(), 1, call_bytes);
+                    record_win64_arg(ctx.IntTy,
+                                     ce->getNumArgs() + hidden_object_size_slots,
+                                     1, call_bytes);
                 }
                 full_expr_outgoing_bytes =
                     saturating_add_u64(full_expr_outgoing_bytes, call_bytes);
@@ -6167,11 +6235,20 @@ class StackSafetyVisitor : public RecursiveASTVisitor<StackSafetyVisitor> {
                 regs.fp_used = CallArgRegs::kMaxFpArgs;
                 record_conservative_hidden_args(ce, 1 + static_cast<unsigned>(has_vtt), call_bytes);
             }
+            unsigned hidden_object_size_args = 0;
             for (unsigned i = 0; i < ce->getNumArgs(); ++i) {
                 const Expr* arg = ce->getArg(i);
                 const QualType param_ty =
                     i < ctor->getNumParams() ? ctor->getParamDecl(i)->getType() : QualType();
                 record_outgoing_arg(arg, param_ty, regs, call_bytes, ce);
+                if (i < ctor->getNumParams() &&
+                    has_hidden_object_size_arg(ctor->getParamDecl(i))) {
+                    if (is_unsupported_abi) ++hidden_object_size_args;
+                    else record_hidden_size_arg(arg, regs, call_bytes, ce);
+                }
+            }
+            if (is_unsupported_abi && hidden_object_size_args != 0) {
+                record_conservative_hidden_args(ce, hidden_object_size_args, call_bytes);
             }
             full_expr_outgoing_bytes =
                 saturating_add_u64(full_expr_outgoing_bytes, call_bytes);

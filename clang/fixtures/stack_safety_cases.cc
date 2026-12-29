@@ -123,6 +123,45 @@ void ok_exact_frame_limit() {
     (void)buf;
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+extern char* stack_safety_escaped_object_size;
+extern void stack_safety_pass_object_size_sink(
+    void* const __attribute__((pass_object_size(0))), int, int, int, int, int);
+extern void stack_safety_pass_dynamic_object_size_sink(
+    void* const __attribute__((pass_dynamic_object_size(0))), int, int, int, int, int);
+extern void stack_safety_pass_object_size_control(
+    void* const __attribute__((pass_object_size(0))), int, int, int, int);
+struct StackPassObjectSizeCtor {
+    StackPassObjectSizeCtor(void* const __attribute__((pass_object_size(0))),
+                            int, int, int, int, int);
+};
+
+void bad_pass_object_size_outgoing_arg() {  // expected-warning {{stack frame size of 'bad_pass_object_size_outgoing_arg' (16392 bytes) exceeds limit (16384 bytes)}}
+    char bytes[16384];
+    stack_safety_escaped_object_size = bytes;
+    stack_safety_pass_object_size_sink(bytes, 1, 2, 3, 4, 5);
+}
+
+void bad_pass_dynamic_object_size_outgoing_arg() {  // expected-warning {{stack frame size of 'bad_pass_dynamic_object_size_outgoing_arg' (16392 bytes) exceeds limit (16384 bytes)}}
+    char bytes[16384];
+    stack_safety_escaped_object_size = bytes;
+    stack_safety_pass_dynamic_object_size_sink(bytes, 1, 2, 3, 4, 5);
+}
+
+void ok_pass_object_size_outgoing_arg_fits_registers() {
+    char bytes[16384];
+    stack_safety_escaped_object_size = bytes;
+    stack_safety_pass_object_size_control(bytes, 1, 2, 3, 4);
+}
+
+void bad_pass_object_size_constructor_outgoing_args() {  // expected-warning {{stack frame size of 'bad_pass_object_size_constructor_outgoing_args' (16401 bytes) exceeds limit (16384 bytes)}}
+    char bytes[16384];
+    stack_safety_escaped_object_size = bytes;
+    StackPassObjectSizeCtor object(bytes, 1, 2, 3, 4, 5);
+    (void)object;
+}
+#endif
+
 void ok_non_automatic_large_locals() {
     static char sbuf[65536]{};
     thread_local char tbuf[65536]{};

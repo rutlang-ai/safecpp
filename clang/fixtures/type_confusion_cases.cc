@@ -8178,6 +8178,25 @@ constexpr int ok_constructor_indirect_anonymous_member() {
 }
 static_assert(ok_constructor_indirect_anonymous_member() == 42);
 
+struct EnclosingRecordAnonymousMemberH {
+    union {
+        int a;
+        float b;
+    };
+    constexpr EnclosingRecordAnonymousMemberH() : a(42) {}
+};
+
+constexpr int ok_enclosing_record_indirect_anonymous_member() {
+    EnclosingRecordAnonymousMemberH h;
+    return h.a;
+}
+static_assert(ok_enclosing_record_indirect_anonymous_member() == 42);
+
+int reject_enclosing_record_indirect_inactive_anonymous_member() {
+    EnclosingRecordAnonymousMemberH h;
+    return h.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
 union ConstructorMultipleAnonymousMemberU {
     struct {
         union {

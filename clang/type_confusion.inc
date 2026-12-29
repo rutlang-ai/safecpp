@@ -2018,7 +2018,11 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (!indirect) continue;
                 for (const NamedDecl* nd : indirect->chain()) {
                     if (const auto* field = dyn_cast<FieldDecl>(nd)) {
-                        child.fields.push_back(field->getCanonicalDecl());
+                        const FieldDecl* canonical = field->getCanonicalDecl();
+                        if (field->getParent()->isUnion()) {
+                            state.set_union(child, UnionState::active(canonical));
+                        }
+                        child.fields.push_back(canonical);
                         target_type = field->getType();
                     }
                 }

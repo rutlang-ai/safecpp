@@ -7153,6 +7153,21 @@ void good_rule_c_choose_expr_selected_assignment(u8 secret SAFECPP_SENSITIVE) {
     if (out) use_public(2);
 }
 
+void bad_rule_c_unevaluated_builtin_assignment(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = secret;
+    u8 ignored = __builtin_constant_p(out = 0u);
+    (void)ignored;
+    // expected-warning@+1 {{[crypto] secret-dependent branch condition on sensitive data}}
+    if (out) use_public(5);
+}
+
+void good_rule_c_evaluated_builtin_assignment(u8 secret SAFECPP_SENSITIVE) {
+    u8 out = secret;
+    u8 ignored = __builtin_expect((out = 0u), 0);
+    (void)ignored;
+    if (out) use_public(6);
+}
+
 void bad_rule_c_generic_unselected_assignment(u8 secret SAFECPP_SENSITIVE) {
     u8 out = secret;
     u8 ignored = _Generic(0, int: 0u, default: (out = 0u));
@@ -7870,6 +7885,15 @@ void good_rule_c_overridden_default_argument() {
 
 void unused_default_argument_compare(unsigned value = (default_argument_secret == 0u)) {
     (void)value;
+}
+
+void unused_unevaluated_default_comparison(
+    unsigned value = __builtin_constant_p(default_argument_secret == 0u)) {
+    (void)value;
+}
+
+void good_rule_c_unevaluated_default_comparison() {
+    unused_unevaluated_default_comparison();
 }
 
 struct DefaultMemberComparison {

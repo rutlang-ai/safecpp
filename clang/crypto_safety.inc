@@ -371,9 +371,19 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
     // Per-function state during CFG analysis.
     const FunctionDecl* current_fn = nullptr;
+    // CFG can expose statements nested in unevaluated builtin arguments as if
+    // they were executable. Cache those nodes once per function so transfers do
+    // not need repeated AST-parent walks.
+    std::set<const Stmt*> unevaluated_builtin_nodes;
     bool current_fn_is_ct = false;
     bool current_fn_is_secure_zero = false;
     llvm::SmallPtrSet<const Stmt*, 16> loop_zero_assigns;
+
+    bool is_unevaluated_builtin_node(const Stmt* stmt) const {
+        if (unevaluated_builtin_nodes.count(stmt)) return true;
+        const auto* call = dyn_cast_or_null<CallExpr>(stmt);
+        return call && call->isUnevaluatedBuiltinCall(context);
+    }
     llvm::SmallPtrSet<const Stmt*, 8> range_for_conds;
     std::set<const VarDecl*> enclosing_dirty_writes;
     std::set<FieldPath> enclosing_ptr_mutations;
@@ -4636,7 +4646,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     }
 
     void check_stmt_rules(const Stmt* stmt, const CryptoState& state, unsigned depth = 0) {
-        if (!stmt || depth > 32) return;
+        if (!stmt || depth > 32 || is_unevaluated_builtin_node(stmt)) return;
         // CFG keeps evaluated defaults as wrapper nodes whose expressions are not
         // exposed through ordinary Stmt children. Inspect the initializer only
         // when the wrapper itself appears in a reachable CFG statement.
@@ -7045,7 +7055,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
     void propagate_nested_construct_effects(const Stmt* stmt, CryptoState& state,
                                             unsigned depth = 0) {
-        if (!stmt || depth > 24) return;
+        if (!stmt || depth > 24 || is_unevaluated_builtin_node(stmt)) return;
         if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt))
             return;
         if (const auto* typeid_expr = dyn_cast<CXXTypeidExpr>(stmt);
@@ -8211,7 +8221,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
     }
 
     void transfer_stmt(const Stmt* stmt, CryptoState& state, bool diagnose) {
-        if (!stmt) return;
+        if (!stmt || is_unevaluated_builtin_node(stmt)) return;
         if (diagnose) check_stmt_rules(stmt, state);
 
         if (const auto* ret = dyn_cast<ReturnStmt>(stmt)) {
@@ -8836,7 +8846,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
     void apply_nested_assignments(const Stmt* stmt, CryptoState& state, unsigned depth = 0,
                                   bool evaluate_control_flow = false) {
-        if (!stmt || depth > 24) return;
+        if (!stmt || depth > 24 || is_unevaluated_builtin_node(stmt)) return;
         if (const auto* def_arg = dyn_cast<CXXDefaultArgExpr>(stmt)) {
             apply_nested_assignments(def_arg->getExpr(), state, depth + 1, true);
             return;
@@ -8954,7 +8964,7 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
 
     void weaken_nested_ptr_inc_dec(const Stmt* stmt, CryptoState& state,
                                    unsigned depth = 0) const {
-        if (!stmt || depth > 24) return;
+        if (!stmt || depth > 24 || is_unevaluated_builtin_node(stmt)) return;
         if (isa<LambdaExpr, UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(stmt))
             return;
         if (const auto* typeid_expr = dyn_cast<CXXTypeidExpr>(stmt);
@@ -9595,6 +9605,27 @@ class CryptoSafetyVisitor : public RecursiveASTVisitor<CryptoSafetyVisitor> {
         }
 
         current_fn = fn;
+        unevaluated_builtin_nodes.clear();
+        std::vector<const Stmt*> pending{fn->getBody()};
+        while (!pending.empty()) {
+            const Stmt* node = pending.back();
+            pending.pop_back();
+            if (!node) continue;
+            if (const auto* call = dyn_cast<CallExpr>(node);
+                call && call->isUnevaluatedBuiltinCall(context)) {
+                std::vector<const Stmt*> unevaluated{call};
+                while (!unevaluated.empty()) {
+                    const Stmt* child_node = unevaluated.back();
+                    unevaluated.pop_back();
+                    if (!child_node || !unevaluated_builtin_nodes.insert(child_node).second)
+                        continue;
+                    for (const Stmt* child : child_node->children())
+                        unevaluated.push_back(child);
+                }
+                continue;
+            }
+            for (const Stmt* child : node->children()) pending.push_back(child);
+        }
         current_fn_is_ct = has_annot(fn, "safecpp.constant_time");
         current_fn_is_secure_zero = is_secure_zero_callee(fn);
         collect_loop_zero_assigns(fn->getBody());

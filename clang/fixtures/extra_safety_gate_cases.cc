@@ -1963,9 +1963,13 @@ int good_pure_const_ops_preserve_escaped_opt() {
     std::function<void()> clear = [&h] { h.opt.reset(); };
     h.opt.emplace(1);
 
-    // Copying std::function without invoking it must preserve engagement.
-    std::function<void()> clear_copy = clear;
-    (void)clear_copy;
+    // Default/nullptr std::function construction and pure observers preserve engagement.
+    std::function<void()> empty_fn;
+    std::function<void()> null_fn(nullptr);
+    (void)empty_fn;
+    (void)null_fn;
+    (void)static_cast<bool>(clear);
+    (void)(clear == nullptr);
 
     // Pure std:: comparisons and observers preserve escaped optionals.
     (void)(h.opt == std::optional<int>(1));
@@ -5360,6 +5364,188 @@ int good_r12_std_bind_trivial_and_ref_preserve_global() {
     (void)b9;
     return *g_r12_opt;
 }
+
+// ============================================================================
+// 8p. Round-13: std::function / move_only_function copy/move/assign/dtor effects
+// ============================================================================
+
+std::optional<int> g_r13_opt;
+std::optional<int>* g_r13_escaped_opt = nullptr;
+
+struct R13SideEffectCopyCallable {
+    R13SideEffectCopyCallable() = default;
+    R13SideEffectCopyCallable(const R13SideEffectCopyCallable&) { g_r13_opt.reset(); }
+    void operator()() const {}
+};
+
+struct R13DefaultCtorMutator {
+    R13DefaultCtorMutator() { g_r13_opt.reset(); }
+    void operator()() const {}
+};
+
+struct R13DtorMutator {
+    ~R13DtorMutator() { g_r13_opt.reset(); }
+    void operator()() const {}
+};
+
+struct R13TrivialCallable {
+    int x;
+    void operator()() const { g_r13_opt.reset(); }
+};
+
+struct R13CallbackBox {
+    std::function<void()> cb;
+};
+
+// Positive cases (must warn)
+int bad_r13_std_function_copy_ctor_invalidates_global(const std::function<void()>& source) {
+    g_r13_opt.emplace(1);
+    std::function<void()> copy(source);
+    (void)copy;
+    return *g_r13_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r13_std_function_copy_ctor_mutating_callable_invalidates_global() {
+    std::function<void()> source = R13SideEffectCopyCallable{};
+    g_r13_opt.emplace(1);
+    std::function<void()> copy(source);
+    (void)copy;
+    return *g_r13_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r13_std_function_copy_ctor_invalidates_escaped_local(
+    const std::function<void()>& source) {
+    std::optional<int> local;
+    g_r13_escaped_opt = &local;
+    local.emplace(1);
+    std::function<void()> copy(source);
+    (void)copy;
+    return *local;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r13_std_function_move_ctor_invalidates_global(std::function<void()> source) {
+    g_r13_opt.emplace(1);
+    std::function<void()> moved(std::move(source));
+    (void)moved;
+    return *g_r13_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r13_std_function_copy_assign_invalidates_global(std::function<void()>& dst,
+                                                        const std::function<void()>& src) {
+    g_r13_opt.emplace(1);
+    dst = src;
+    return *g_r13_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r13_std_function_null_assign_invalidates_global(std::function<void()>& dst) {
+    g_r13_opt.emplace(1);
+    dst = nullptr;
+    return *g_r13_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r13_std_function_dtor_invalidates_global() {
+    {
+        std::function<void()> tmp = R13DtorMutator{};
+        g_r13_opt.emplace(1);
+        (void)tmp;
+    }
+    return *g_r13_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r13_std_function_converting_ctor_side_effect_callable_invalidates_global() {
+    R13SideEffectCopyCallable cb;
+    g_r13_opt.emplace(1);
+    std::function<void()> fn(cb);
+    (void)fn;
+    return *g_r13_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r13_callback_box_copy_invalidates_global(const R13CallbackBox& src) {
+    g_r13_opt.emplace(1);
+    R13CallbackBox copy(src);
+    (void)copy;
+    return *g_r13_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r13_optional_std_function_copy_invalidates_global(
+    const std::optional<std::function<void()>>& src) {
+    g_r13_opt.emplace(1);
+    std::optional<std::function<void()>> copy(src);
+    (void)copy;
+    return *g_r13_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r13_std_swap_std_function_invalidates_global(std::function<void()>& a,
+                                                     std::function<void()>& b) {
+    g_r13_opt.emplace(1);
+    std::swap(a, b);
+    return *g_r13_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+#if defined(__cpp_lib_move_only_function) && __cpp_lib_move_only_function >= 202110L
+int bad_r13_move_only_function_move_ctor_invalidates_global(
+    std::move_only_function<void()> src) {
+    g_r13_opt.emplace(1);
+    std::move_only_function<void()> moved(std::move(src));
+    (void)moved;
+    return *g_r13_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r13_move_only_function_in_place_ctor_invalidates_global() {
+    g_r13_opt.emplace(1);
+    std::move_only_function<void()> fn(std::in_place_type<R13DefaultCtorMutator>);
+    (void)fn;
+    return *g_r13_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+#endif
+
+// Negative cases (must NOT warn)
+int good_r13_std_function_default_and_nullptr_preserve_global() {
+    g_r13_opt.emplace(42);
+    std::function<void()> f1;
+    std::function<void()> f2(nullptr);
+    std::function<void()> f3 = nullptr;
+    std::function<void()> f4{};
+    R13CallbackBox box;
+    (void)f1;
+    (void)f2;
+    (void)f3;
+    (void)f4;
+    (void)box;
+    return *g_r13_opt;
+}
+
+int good_r13_std_function_trivial_callable_preserves_global() {
+    R13TrivialCallable tc{7};
+    g_r13_opt.emplace(42);
+    std::function<void()> f1 = [] {};
+    std::function<void()> f2 = &noop_free_fn;
+    std::function<void()> f3(tc);
+    (void)f1;
+    (void)f2;
+    (void)f3;
+    return *g_r13_opt;
+}
+
+int good_r13_std_function_copy_preserves_unescaped_local(const std::function<void()>& src) {
+    std::optional<int> local = 7;
+    std::function<void()> copy(src);
+    (void)copy;
+    return *local;
+}
+
+#if defined(__cpp_lib_move_only_function) && __cpp_lib_move_only_function >= 202110L
+int good_r13_move_only_function_default_and_nullptr_preserve_global() {
+    g_r13_opt.emplace(42);
+    std::move_only_function<void()> f1;
+    std::move_only_function<void()> f2(nullptr);
+    std::move_only_function<void()> f3 = nullptr;
+    (void)f1;
+    (void)f2;
+    (void)f3;
+    return *g_r13_opt;
+}
+#endif
 
 // ============================================================================
 // 9a. SAFECPP_OUT_PARAM definite-write check via CFG

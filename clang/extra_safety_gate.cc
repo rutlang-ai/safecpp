@@ -3447,16 +3447,24 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             return QualType();
         };
 
+        const auto* ctor_callee = dyn_cast_or_null<CXXConstructorDecl>(callee);
         const bool is_copy_or_move_ctor =
-            callee && isa<CXXConstructorDecl>(callee) &&
-            cast<CXXConstructorDecl>(callee)->isCopyOrMoveConstructor();
+            ctor_callee && ctor_callee->isCopyOrMoveConstructor();
+        const bool is_std_fn_wrapper_ctor = [&]() {
+            if (!ctor_callee) return false;
+            const CXXRecordDecl* parent = ctor_callee->getParent();
+            if (!parent || !parent->isInStdNamespace() || !parent->getIdentifier()) return false;
+            const llvm::StringRef pname = parent->getName();
+            return pname == "function" || pname == "move_only_function" ||
+                   pname == "copyable_function";
+        }();
 
         for (unsigned i = arg_offset; i < args.size(); ++i) {
             const Expr* arg = strip_transparent(args[i]);
             if (!arg) continue;
             const QualType param_ty = get_param_type(i - arg_offset);
 
-            if (!is_copy_or_move_ctor) {
+            if (!is_copy_or_move_ctor && !is_std_fn_wrapper_ctor) {
                 if (const CXXRecordDecl* arg_rd =
                         arg->getType().getNonReferenceType()->getAsCXXRecordDecl();
                     arg_rd && is_callable_record(arg_rd)) {
@@ -4076,7 +4084,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                             }
                             const llvm::StringRef n = rd->getName();
                             return n == "unique_ptr" || n == "shared_ptr" || n == "function" ||
-                                   n == "move_only_function";
+                                   n == "move_only_function" || n == "copyable_function";
                         };
                         if ((t0->isNullPtrType() && is_std_nullable_handle(t1)) ||
                             (t1->isNullPtrType() && is_std_nullable_handle(t0))) {
@@ -4161,7 +4169,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             return md->getIdentifier() && md->getName() == "get" && md->getNumParams() == 0;
         }
 
-        if (cls == "function" || cls == "move_only_function") {
+        if (cls == "function" || cls == "move_only_function" || cls == "copyable_function") {
             if (isa<CXXConversionDecl>(md) && md->getReturnType()->isBooleanType() &&
                 md->getNumParams() == 0) {
                 return true;
@@ -4574,7 +4582,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             if (ctor->isUserProvided()) return true;
         }
         for (const CXXMethodDecl* md : def->methods()) {
-            if (!md->isUserProvided()) continue;
+            if (md->isImplicit() || !md->isUserProvided()) continue;
             if (md->getOverloadedOperator() == OO_Equal || isa<CXXConversionDecl>(md)) {
                 return true;
             }
@@ -4731,15 +4739,28 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     args[0]->getType().getNonReferenceType()->isNullPtrType()) {
                     return false;
                 }
-            } else if (name == "function" || name == "move_only_function") {
-                if (cdecl->isDefaultConstructor() || cdecl->isCopyOrMoveConstructor()) {
+            } else if (name == "function" || name == "move_only_function" ||
+                       name == "copyable_function") {
+                if (cdecl->isDefaultConstructor()) {
                     return false;
                 }
-                if (args.size() == 1 && args[0]) {
+                if (cdecl->isCopyOrMoveConstructor()) {
+                    return true;
+                }
+                if (args.size() == 1 && args[0] && !isa<CXXDefaultArgExpr>(args[0])) {
                     const QualType aty = args[0]->getType().getNonReferenceType();
                     if (aty->isNullPtrType()) return false;
-                    if (!type_ops_may_have_side_effects(aty, depth + 1)) return false;
+                    const CXXRecordDecl* arg_rd = aty->getAsCXXRecordDecl();
+                    const bool is_in_place_tag =
+                        arg_rd && arg_rd->isInStdNamespace() && arg_rd->getIdentifier() &&
+                        (arg_rd->getName() == "in_place_type_t" ||
+                         arg_rd->getName() == "in_place_t" ||
+                         arg_rd->getName() == "in_place_index_t");
+                    if (!is_in_place_tag && !type_ops_may_have_side_effects(aty, depth + 1)) {
+                        return false;
+                    }
                 }
+                return true;
             } else if (name == "optional" || name == "expected" || name == "unexpected" ||
                        name == "variant" || name == "tuple" || name == "pair" || name == "array") {
                 if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def)) {
@@ -5399,6 +5420,10 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
 
         if (def->isInStdNamespace() && def->getIdentifier()) {
             const llvm::StringRef name = def->getName();
+            if (name == "function" || name == "move_only_function" ||
+                name == "copyable_function") {
+                return finish(true);
+            }
             if (name == "allocator" || name == "default_delete" || name == "basic_string_view" ||
                 name == "span" || name == "reference_wrapper" || name == "bitset" ||
                 name == "error_code" || name == "error_condition" || name == "initializer_list") {

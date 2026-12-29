@@ -7000,6 +7000,347 @@ int good_r18_explicit_temp_engaged_operator_star() {
 }
 
 // ============================================================================
+// 8s. Round-19: avoid reapplying stale logical LHS facts after RHS side effects
+// ============================================================================
+
+static std::optional<int> r19_global_opt;
+static bool r19_flag = false;
+
+bool r19_reset_and_true(std::optional<int>& o);
+bool r19_reset_and_false(std::optional<int>& o);
+void r19_clear_opt(std::optional<int>& o);
+bool r19_impure_cond();
+bool r19_check_str(std::string s);
+
+struct R19ResetGuard {
+    std::optional<int>& ref;
+    ~R19ResetGuard() { ref.reset(); }
+};
+
+void r19_default_bad_and(
+    int x = (r19_global_opt.has_value() && (r19_global_opt.reset(), true)) ? *r19_global_opt : 0) {
+    (void)x;
+}
+
+void r19_default_bad_or(
+    int x = (!r19_global_opt.has_value() || (r19_global_opt.reset(), false)) ? 0
+                                                                             : *r19_global_opt) {
+    (void)x;
+}
+
+void r19_default_bad_negated_and(
+    int x = (!(r19_global_opt.has_value() && (r19_global_opt.reset(), true))) ? 0
+                                                                              : *r19_global_opt) {
+    (void)x;
+}
+
+void r19_default_good_and(int x = (r19_global_opt.has_value() && r19_flag) ? *r19_global_opt : 0) {
+    (void)x;
+}
+
+void r19_default_good_emplace(
+    int x = (!r19_global_opt.has_value() && (r19_global_opt.emplace(1), true)) ? *r19_global_opt
+                                                                               : 0) {
+    (void)x;
+}
+
+// Positive cases (must warn): RHS side effects invalidate LHS optional/bool facts
+
+int bad_r19_and_rhs_reset_comma(std::optional<int> o) {
+    if (o.has_value() && (o.reset(), true)) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r19_and_rhs_mutating_call(std::optional<int> o) {
+    if (o.has_value() && r19_reset_and_true(o)) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r19_and_rhs_clear_comma(std::optional<int> o) {
+    if (o.has_value() && (r19_clear_opt(o), true)) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r19_and_rhs_assign_nullopt(std::optional<int> o) {
+    if (o.has_value() && (o = std::nullopt, true)) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r19_and_rhs_global_reset() {
+    if (r19_global_opt.has_value() && (r19_global_opt.reset(), true)) {
+        return *r19_global_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r19_and_rhs_global_impure_call() {
+    if (r19_global_opt.has_value() && r19_impure_cond()) {
+        return *r19_global_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r19_or_rhs_reset_else(std::optional<int> o) {
+    if (!o.has_value() || (o.reset(), false)) {
+        return 0;
+    } else {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+}
+
+int bad_r19_or_rhs_reset_fallthrough(std::optional<int> o) {
+    if (!o.has_value() || r19_reset_and_false(o)) {
+        return 0;
+    }
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r19_negated_and_rhs_reset(std::optional<int> o) {
+    if (!(o.has_value() && (o.reset(), true))) {
+        return 0;
+    }
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r19_negated_and_rhs_mutating_call(std::optional<int> o) {
+    if (!(o.has_value() && r19_reset_and_true(o))) {
+        return 0;
+    }
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r19_negated_and_global_impure_call() {
+    if (!(r19_global_opt.has_value() && r19_impure_cond())) {
+        return 0;
+    }
+    return *r19_global_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r19_and_rhs_reset_false_else(std::optional<int> o) {
+    if (o.has_value() && (o.reset(), false)) {
+        return 0;
+    } else {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+}
+
+int bad_r19_bool_var_and_rhs_reset(std::optional<int> o) {
+    bool ok = o.has_value() && (o.reset(), true);
+    if (ok) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r19_cached_bool_lhs_and_rhs_reset(std::optional<int> o) {
+    bool ok = o.has_value();
+    if (ok && (o.reset(), true)) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r19_negated_cached_bool_lhs_and_rhs_reset(std::optional<int> o) {
+    bool ok = o.has_value();
+    if (!(ok && (o.reset(), true))) {
+        return 0;
+    }
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r19_nested_and_lhs_rhs_reset(std::optional<int> o, bool other) {
+    if ((o.has_value() && (o.reset(), true)) && other) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r19_nested_and_or_rhs_reset(std::optional<int> o, std::optional<int> b) {
+    if (o.has_value() && (b.has_value() || (o.reset(), true))) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r19_eq_true_and_rhs_reset(std::optional<int> o) {
+    if ((o.has_value() && (o.reset(), true)) == true) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r19_while_and_rhs_reset(std::optional<int> o) {
+    while (o.has_value() && (o.reset(), true)) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r19_for_and_rhs_reset(std::optional<int> o) {
+    for (; o.has_value() && (o.reset(), true);) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r19_do_while_and_rhs_reset(std::optional<int> o) {
+    o.emplace(1);
+    int sum = 0;
+    do {
+        sum += *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    } while (o.has_value() && (o.reset(), true));
+    return sum;
+}
+
+int bad_r19_ternary_value_and_rhs_reset(std::optional<int> o) {
+    return (o.has_value() && (o.reset(), true)) ? *o : 0;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r19_ternary_opt_init_and_rhs_reset(std::optional<int> o) {
+    std::optional<int> x = (o.has_value() && (o.reset(), true)) ? o : std::optional<int>(1);
+    return *x;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r19_temp_dtor_in_rhs_resets(std::optional<int> o) {
+    if (o.has_value() && ((void)R19ResetGuard{o}, true)) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r19_and_negated_inner_reset_false_reaches_then(std::optional<int> a,
+                                                       std::optional<int> b) {
+    if (a.has_value() && !(b.has_value() && (a.reset(), false))) {
+        return *a;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r19_temp_str_and_rhs_reset(std::optional<int> o) {
+    if (o.has_value() && (o.reset(), r19_check_str(std::string("x")))) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+void bad_r19_default_arg_and_rhs_reset() {
+    r19_default_bad_and();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+void bad_r19_default_arg_or_rhs_reset() {
+    r19_default_bad_or();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+void bad_r19_default_arg_negated_and_rhs_reset() {
+    r19_default_bad_negated_and();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (must NOT warn): valid checks preserved without regressions
+
+int good_r19_and_other_cond(std::optional<int> o, bool other_cond) {
+    if (o.has_value() && other_cond) {
+        return *o;
+    }
+    return 0;
+}
+
+int good_r19_and_local_impure_call(std::optional<int> o) {
+    if (o.has_value() && r19_impure_cond()) {
+        return *o;
+    }
+    return 0;
+}
+
+int good_r19_or_two_optionals_guard(std::optional<int> o, std::optional<int> o2) {
+    if (!o.has_value() || !o2.has_value()) {
+        return 0;
+    }
+    return *o + *o2;
+}
+
+int good_r19_negated_and_two_optionals(std::optional<int> o, std::optional<int> o2) {
+    if (!(o.has_value() && o2.has_value())) {
+        return 0;
+    }
+    return *o + *o2;
+}
+
+int good_r19_negated_and_local_impure_call(std::optional<int> o) {
+    if (!(o.has_value() && r19_impure_cond())) {
+        return 0;
+    }
+    return *o;
+}
+
+int good_r19_negated_nested_three_optionals(std::optional<int> a,
+                                            std::optional<int> b,
+                                            std::optional<int> c) {
+    if (!((a.has_value() && b.has_value()) && c.has_value())) {
+        return 0;
+    }
+    return *a + *b + *c;
+}
+
+int good_r19_negated_or_two_optionals(std::optional<int> a, std::optional<int> b) {
+    if (!(!a.has_value() || !b.has_value())) {
+        return *a + *b;
+    }
+    return 0;
+}
+
+int good_r19_eq_true_and_two_optionals(std::optional<int> a, std::optional<int> b) {
+    if ((a.has_value() && b.has_value()) == true) {
+        return *a + *b;
+    }
+    return 0;
+}
+
+int good_r19_not_has_value_and_rhs_emplace(std::optional<int> o) {
+    if (!o.has_value() && (o.emplace(1), true)) {
+        return *o;
+    }
+    return 0;
+}
+
+int good_r19_or_rhs_emplace_false(std::optional<int> o) {
+    if (!o.has_value() || (o.emplace(1), false)) {
+        return 0;
+    }
+    return *o;
+}
+
+int good_r19_and_temp_str_local_opt(std::optional<int> o) {
+    if (o.has_value() && r19_check_str(std::string("hi"))) {
+        return *o;
+    }
+    return 0;
+}
+
+int good_r19_and_negated_inner_reset_when_true_shortcircuits(std::optional<int> a,
+                                                             std::optional<int> b) {
+    if (a.has_value() && !(b.has_value() && (a.reset(), true))) {
+        return *a;
+    }
+    return 0;
+}
+
+void good_r19_default_arg_and_pure_flag() {
+    r19_default_good_and();
+}
+
+void good_r19_default_arg_emplace_rhs() {
+    r19_default_good_emplace();
+}
+
+// ============================================================================
 // 9a. SAFECPP_OUT_PARAM definite-write check via CFG
 // ============================================================================
 

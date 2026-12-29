@@ -472,6 +472,77 @@ const FieldDecl* canonical_field_decl(const FieldDecl* f) {
     return cast<FieldDecl>(f->getCanonicalDecl());
 }
 
+struct LogicalExprFact {
+    bool can_be_true = false;
+    bool can_be_false = false;
+    // Places whose engagement state is definitely Empty or Engaged when the
+    // logical expression evaluates to true/false. Missing key means MaybeEmpty.
+    llvm::DenseMap<OptPlaceKey, EngageState> true_places;
+    llvm::DenseMap<OptPlaceKey, EngageState> false_places;
+
+    void add_outcome(bool truth, const llvm::DenseMap<OptPlaceKey, EngageState>& st_places) {
+        bool& can = truth ? can_be_true : can_be_false;
+        auto& dst = truth ? true_places : false_places;
+        if (!can) {
+            can = true;
+            dst.clear();
+            for (const auto& entry : st_places) {
+                if (entry.second == EngageState::Engaged || entry.second == EngageState::Empty) {
+                    dst[entry.first] = entry.second;
+                }
+            }
+            return;
+        }
+        llvm::SmallVector<OptPlaceKey, 4> to_drop;
+        for (auto& entry : dst) {
+            const auto it = st_places.find(entry.first);
+            const EngageState ov =
+                (it != st_places.end()) ? it->second : EngageState::MaybeEmpty;
+            const EngageState joined = join_engage(entry.second, ov);
+            if (joined == EngageState::MaybeEmpty) {
+                to_drop.push_back(entry.first);
+            } else {
+                entry.second = joined;
+            }
+        }
+        for (const OptPlaceKey& pk : to_drop) dst.erase(pk);
+    }
+
+    bool join_from(const LogicalExprFact& other) {
+        bool changed = false;
+        auto join_side = [&](bool& dst_can, llvm::DenseMap<OptPlaceKey, EngageState>& dst_map,
+                             bool src_can,
+                             const llvm::DenseMap<OptPlaceKey, EngageState>& src_map) {
+            if (!src_can) return;
+            if (!dst_can) {
+                dst_can = true;
+                dst_map = src_map;
+                changed = true;
+                return;
+            }
+            llvm::SmallVector<OptPlaceKey, 4> to_drop;
+            for (auto& entry : dst_map) {
+                const auto it = src_map.find(entry.first);
+                const EngageState sv =
+                    (it != src_map.end()) ? it->second : EngageState::MaybeEmpty;
+                const EngageState joined = join_engage(entry.second, sv);
+                if (joined != entry.second) {
+                    changed = true;
+                    if (joined == EngageState::MaybeEmpty) {
+                        to_drop.push_back(entry.first);
+                    } else {
+                        entry.second = joined;
+                    }
+                }
+            }
+            for (const OptPlaceKey& pk : to_drop) dst_map.erase(pk);
+        };
+        join_side(can_be_true, true_places, other.can_be_true, other.true_places);
+        join_side(can_be_false, false_places, other.can_be_false, other.false_places);
+        return changed;
+    }
+};
+
 struct OptCfgState {
     bool initialized = false;
     bool terminated = false;
@@ -480,6 +551,9 @@ struct OptCfgState {
     const llvm::DenseSet<const ValueDecl*>* by_ref_captures = nullptr;
     llvm::DenseMap<OptPlaceKey, EngageState> places;
     llvm::DenseMap<const ValueDecl*, OptBoolPredicate> bool_facts;
+    // Outcome-indexed optional engagement facts captured at merge points of
+    // materialized `&&`/`||` expressions (and inline default-arg evaluation).
+    llvm::DenseMap<const BinaryOperator*, LogicalExprFact> expr_facts;
     // Must-alias map for reference declarations: canonical ref ValueDecl -> target OptPlaceKey.
     llvm::DenseMap<const ValueDecl*, OptPlaceKey> ref_aliases;
     // Tracked optional places that may be aliased by an untracked reference or pointer
@@ -781,18 +855,36 @@ struct OptCfgState {
         return EngageState::MaybeEmpty;
     }
 
+    template <typename Pred>
+    void erase_expr_fact_places(Pred&& pred) {
+        for (auto& entry : expr_facts) {
+            auto erase_from = [&](llvm::DenseMap<OptPlaceKey, EngageState>& m) {
+                llvm::SmallVector<OptPlaceKey, 4> stale;
+                for (const auto& pe : m) {
+                    if (pred(pe.first)) stale.push_back(pe.first);
+                }
+                for (const OptPlaceKey& pk : stale) m.erase(pk);
+            };
+            erase_from(entry.second.true_places);
+            erase_from(entry.second.false_places);
+        }
+    }
+
     void set_place_direct(const OptPlaceKey& k, EngageState es) {
         places[k] = es;
+        auto matches_k = [&](const OptPlaceKey& t) {
+            return t == k || (k.field1 == nullptr && t.base == k.base && t.field1 != nullptr) ||
+                   (k.field1 != nullptr && k.field2 == nullptr && t.base == k.base &&
+                    t.field1 == k.field1 && t.field2 != nullptr);
+        };
         llvm::SmallVector<const ValueDecl*, 4> stale;
         for (const auto& entry : bool_facts) {
-            const OptPlaceKey& t = entry.second.target;
-            if (t == k || (k.field1 == nullptr && t.base == k.base && t.field1 != nullptr) ||
-                (k.field1 != nullptr && k.field2 == nullptr && t.base == k.base &&
-                 t.field1 == k.field1 && t.field2 != nullptr)) {
+            if (matches_k(entry.second.target)) {
                 stale.push_back(entry.first);
             }
         }
         for (const ValueDecl* bv : stale) bool_facts.erase(bv);
+        erase_expr_fact_places(matches_k);
     }
 
     void propagate_alias_mutation(const OptPlaceKey& k, EngageState es) {
@@ -828,6 +920,23 @@ struct OptCfgState {
             }
         }
         for (const ValueDecl* bv : stale) bool_facts.erase(bv);
+        for (auto& entry : expr_facts) {
+            auto widen_map = [&](llvm::DenseMap<OptPlaceKey, EngageState>& m) {
+                llvm::SmallVector<OptPlaceKey, 4> to_drop;
+                for (auto& pe : m) {
+                    if (pe.first == k || !places_may_alias(k, pe.first)) continue;
+                    const EngageState joined = join_engage(pe.second, eff_es);
+                    if (joined == EngageState::MaybeEmpty) {
+                        to_drop.push_back(pe.first);
+                    } else {
+                        pe.second = joined;
+                    }
+                }
+                for (const OptPlaceKey& pk : to_drop) m.erase(pk);
+            };
+            widen_map(entry.second.true_places);
+            widen_map(entry.second.false_places);
+        }
     }
 
     void invalidate_object_aliases(const OptPlaceKey& mut_obj, QualType mut_ty) {
@@ -881,6 +990,7 @@ struct OptCfgState {
             }
         }
         for (const ValueDecl* bv : stale) bool_facts.erase(bv);
+        erase_expr_fact_places(obj_may_alias_place);
     }
 
     void invalidate_escaped_places() {
@@ -892,13 +1002,14 @@ struct OptCfgState {
             set_place_direct(pk, EngageState::MaybeEmpty);
         }
         if (!escaped_indirect_opt_types.empty()) {
+            auto matches_deep_escaped = [&](const OptPlaceKey& t) {
+                if (!is_external_place(t) && !escaped_places.count(t)) return false;
+                const QualType oty = place_object_type(t);
+                return !oty.isNull() && escaped_indirect_opt_types.count(oty.getTypePtr()) != 0;
+            };
             llvm::SmallVector<OptPlaceKey, 8> deep_inv;
             for (const auto& entry : places) {
-                if (!is_external_place(entry.first) && !escaped_places.count(entry.first)) {
-                    continue;
-                }
-                const QualType oty = place_object_type(entry.first);
-                if (!oty.isNull() && escaped_indirect_opt_types.count(oty.getTypePtr())) {
+                if (matches_deep_escaped(entry.first)) {
                     deep_inv.push_back(entry.first);
                 }
             }
@@ -907,22 +1018,22 @@ struct OptCfgState {
             }
             llvm::SmallVector<const ValueDecl*, 4> deep_stale;
             for (const auto& entry : bool_facts) {
-                const OptPlaceKey& t = entry.second.target;
-                if (!is_external_place(t) && !escaped_places.count(t)) continue;
-                const QualType oty = place_object_type(t);
-                if (!oty.isNull() && escaped_indirect_opt_types.count(oty.getTypePtr())) {
+                if (matches_deep_escaped(entry.second.target)) {
                     deep_stale.push_back(entry.first);
                 }
             }
             for (const ValueDecl* bv : deep_stale) bool_facts.erase(bv);
+            erase_expr_fact_places(matches_deep_escaped);
         }
     }
 
     void invalidate_untracked_refs() {
+        auto matches_untracked = [&](const OptPlaceKey& t) {
+            return is_untracked_ref_or_ptr_base(t.base) || has_indirect_field(t);
+        };
         llvm::SmallVector<OptPlaceKey, 8> to_inv;
         for (const auto& entry : places) {
-            if (is_untracked_ref_or_ptr_base(entry.first.base) ||
-                has_indirect_field(entry.first)) {
+            if (matches_untracked(entry.first)) {
                 to_inv.push_back(entry.first);
             }
         }
@@ -931,12 +1042,12 @@ struct OptCfgState {
         }
         llvm::SmallVector<const ValueDecl*, 4> stale;
         for (const auto& entry : bool_facts) {
-            if (is_untracked_ref_or_ptr_base(entry.second.target.base) ||
-                has_indirect_field(entry.second.target)) {
+            if (matches_untracked(entry.second.target)) {
                 stale.push_back(entry.first);
             }
         }
         for (const ValueDecl* bv : stale) bool_facts.erase(bv);
+        erase_expr_fact_places(matches_untracked);
     }
 
     void invalidate_escaped_bools() {
@@ -1034,15 +1145,18 @@ struct OptCfgState {
             set_place_direct(pk, EngageState::MaybeEmpty);
         }
         llvm::SmallVector<const ValueDecl*, 4> stale_bools;
+        auto under_k = [&](const OptPlaceKey& t) {
+            return t.base == k.base &&
+                   (k.field1 == nullptr ||
+                    (t.field1 == k.field1 && (k.field2 == nullptr || t.field2 == k.field2)));
+        };
         for (const auto& entry : bool_facts) {
-            const OptPlaceKey& t = entry.second.target;
-            if (t.base == k.base &&
-                (k.field1 == nullptr ||
-                 (t.field1 == k.field1 && (k.field2 == nullptr || t.field2 == k.field2)))) {
+            if (under_k(entry.second.target)) {
                 stale_bools.push_back(entry.first);
             }
         }
         for (const ValueDecl* bv : stale_bools) bool_facts.erase(bv);
+        erase_expr_fact_places(under_k);
         detach_ref_aliases_to_place(k);
     }
 
@@ -1063,15 +1177,18 @@ struct OptCfgState {
             set_place(pk, EngageState::MaybeEmpty);
         }
         invalidate_object_aliases(k, place_object_type(k));
+        auto under_field = [&](const OptPlaceKey& t) {
+            return t.base == k.base && t.field1 == k.field1 &&
+                   (k.field2 == nullptr || t.field2 == k.field2);
+        };
         llvm::SmallVector<const ValueDecl*, 4> stale;
         for (const auto& entry : bool_facts) {
-            const OptPlaceKey& t = entry.second.target;
-            if (t.base == k.base && t.field1 == k.field1 &&
-                (k.field2 == nullptr || t.field2 == k.field2)) {
+            if (under_field(entry.second.target)) {
                 stale.push_back(entry.first);
             }
         }
         for (const ValueDecl* bv : stale) bool_facts.erase(bv);
+        erase_expr_fact_places(under_field);
         detach_ptr_field_ref_aliases(k);
     }
 
@@ -1104,6 +1221,7 @@ struct OptCfgState {
             }
         }
         for (const ValueDecl* bv : stale) bool_facts.erase(bv);
+        erase_expr_fact_places([&](const OptPlaceKey& t) { return t.base == base; });
         detach_ptr_field_ref_aliases(root_k);
     }
 
@@ -1158,6 +1276,7 @@ struct OptCfgState {
             if (is_global) stale_bools.push_back(entry.first);
         }
         for (const ValueDecl* bv : stale_bools) bool_facts.erase(bv);
+        erase_expr_fact_places([](const OptPlaceKey& t) { return is_global_var(t.base); });
     }
 
     bool join_from(const OptCfgState& other) {
@@ -1169,6 +1288,7 @@ struct OptCfgState {
             by_ref_captures = other.by_ref_captures;
             places = other.places;
             bool_facts = other.bool_facts;
+            expr_facts = other.expr_facts;
             ref_aliases = other.ref_aliases;
             escaped_places = other.escaped_places;
             escaped_indirect_opt_types = other.escaped_indirect_opt_types;
@@ -1203,6 +1323,19 @@ struct OptCfgState {
         }
         for (const ValueDecl* bv : drop_facts) {
             bool_facts.erase(bv);
+            changed = true;
+        }
+        llvm::SmallVector<const BinaryOperator*, 4> drop_expr_facts;
+        for (auto& entry : expr_facts) {
+            const auto oit = other.expr_facts.find(entry.first);
+            if (oit == other.expr_facts.end()) {
+                drop_expr_facts.push_back(entry.first);
+            } else if (entry.second.join_from(oit->second)) {
+                changed = true;
+            }
+        }
+        for (const BinaryOperator* bo : drop_expr_facts) {
+            expr_facts.erase(bo);
             changed = true;
         }
         llvm::SmallVector<const ValueDecl*, 4> drop_aliases;
@@ -3276,7 +3409,11 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return std::nullopt;
     }
 
-    bool refine_opt_condition(const Expr* cond, bool truth, OptCfgState& st) {
+    bool refine_opt_condition(const Expr* cond,
+                              bool truth,
+                              OptCfgState& st,
+                              const llvm::DenseSet<const Stmt*>* cfg_stmts = nullptr,
+                              bool at_cfg_terminator = false) {
         cond = strip_bool_promotion(cond);
         if (!cond) return true;
 
@@ -3286,7 +3423,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 case CK_NoOp:
                 case CK_IntegralToBoolean:
                 case CK_UserDefinedConversion:
-                    return refine_opt_condition(cast->getSubExpr(), truth, st);
+                    return refine_opt_condition(cast->getSubExpr(), truth, st, cfg_stmts,
+                                                at_cfg_terminator);
                 default:
                     break;
             }
@@ -3298,55 +3436,64 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
 
         if (const auto* uo = dyn_cast<UnaryOperator>(cond)) {
             if (uo->getOpcode() == UO_LNot) {
-                return refine_opt_condition(uo->getSubExpr(), !truth, st);
+                return refine_opt_condition(uo->getSubExpr(), !truth, st, cfg_stmts,
+                                            at_cfg_terminator);
             }
         }
 
         if (const auto* bo = dyn_cast<BinaryOperator>(cond)) {
             const BinaryOperatorKind op = bo->getOpcode();
-            if (op == BO_LAnd) {
-                if (truth) {
-                    return refine_opt_condition(bo->getLHS(), true, st) &&
-                           refine_opt_condition(bo->getRHS(), true, st);
+            if (op == BO_LAnd || op == BO_LOr) {
+                const auto fit = st.expr_facts.find(bo);
+                if (fit != st.expr_facts.end()) {
+                    const LogicalExprFact& fact = fit->second;
+                    const bool possible = truth ? fact.can_be_true : fact.can_be_false;
+                    if (!possible) return false;
+                    const auto& fact_places = truth ? fact.true_places : fact.false_places;
+                    for (const auto& entry : fact_places) {
+                        if (!constrain_opt_place(entry.first, entry.second, st)) {
+                            return false;
+                        }
+                    }
+                    return true;
                 }
-                OptCfgState tmp = st;
-                if (!refine_opt_condition(bo->getLHS(), false, tmp)) {
-                    return refine_opt_condition(bo->getRHS(), false, st);
+                if (at_cfg_terminator && cfg_stmts && !cfg_stmts->count(bo)) {
+                    // Clang splits short-circuiting `&&`/`||` without materializing `bo` as a
+                    // CFGStmt: reaching a terminator referencing `bo` means LHS already took its
+                    // non-short-circuit edge and RHS just ran. Refine only RHS against the
+                    // post-RHS state so stale LHS facts are never reapplied after RHS mutations.
+                    return refine_opt_condition(bo->getRHS(), truth, st, cfg_stmts,
+                                                at_cfg_terminator);
                 }
                 return true;
             }
-            if (op == BO_LOr) {
-                if (!truth) {
-                    return refine_opt_condition(bo->getLHS(), false, st) &&
-                           refine_opt_condition(bo->getRHS(), false, st);
-                }
-                OptCfgState tmp = st;
-                if (!refine_opt_condition(bo->getLHS(), true, tmp)) {
-                    return refine_opt_condition(bo->getRHS(), true, st);
-                }
-                return true;
+            if (op == BO_Comma) {
+                return refine_opt_condition(bo->getRHS(), truth, st, cfg_stmts, at_cfg_terminator);
             }
             if (op == BO_EQ || op == BO_NE) {
                 const bool eq_holds = (op == BO_EQ) ? truth : !truth;
                 const Expr* lhs = strip_bool_promotion(bo->getLHS());
                 const Expr* rhs = strip_bool_promotion(bo->getRHS());
                 if (auto lit = extract_bool_literal(rhs)) {
-                    return refine_opt_condition(lhs, eq_holds ? *lit : !*lit, st);
+                    return refine_opt_condition(lhs, eq_holds ? *lit : !*lit, st, cfg_stmts,
+                                                at_cfg_terminator);
                 }
                 if (auto lit = extract_bool_literal(lhs)) {
-                    return refine_opt_condition(rhs, eq_holds ? *lit : !*lit, st);
+                    return refine_opt_condition(rhs, eq_holds ? *lit : !*lit, st, cfg_stmts,
+                                                at_cfg_terminator);
                 }
                 return true;
             }
             if (op == BO_Assign) {
-                return refine_opt_condition(bo->getLHS(), truth, st);
+                return refine_opt_condition(bo->getLHS(), truth, st, cfg_stmts, at_cfg_terminator);
             }
         }
 
         if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(cond)) {
             const OverloadedOperatorKind ook = ocall->getOperator();
             if (ook == OO_Exclaim && ocall->getNumArgs() == 1) {
-                return refine_opt_condition(ocall->getArg(0), !truth, st);
+                return refine_opt_condition(ocall->getArg(0), !truth, st, cfg_stmts,
+                                            at_cfg_terminator);
             }
             if ((ook == OO_EqualEqual || ook == OO_ExclaimEqual) && ocall->getNumArgs() == 2) {
                 const bool eq_holds = (ook == OO_EqualEqual) ? truth : !truth;
@@ -6862,7 +7009,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                                        false);
                 if (st.terminated) return;
                 if (opt_default_expr_depth > 0) {
-                    const bool rhs_truth = (bo->getOpcode() == BO_LAnd);
+                    const bool is_and = (bo->getOpcode() == BO_LAnd);
+                    const bool rhs_truth = is_and;
                     OptCfgState st_rhs = st;
                     OptCfgState st_short = st;
                     const bool can_rhs = refine_opt_condition(bo->getLHS(), rhs_truth, st_rhs);
@@ -6872,6 +7020,20 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                                                unevaluated_stmts, false);
                     }
                     const bool rhs_live = can_rhs && !st_rhs.terminated;
+                    LogicalExprFact fact;
+                    if (can_short) {
+                        fact.add_outcome(!is_and, st_short.places);
+                    }
+                    if (rhs_live) {
+                        OptCfgState st_rhs_t = st_rhs;
+                        if (refine_opt_condition(bo->getRHS(), true, st_rhs_t)) {
+                            fact.add_outcome(true, st_rhs_t.places);
+                        }
+                        OptCfgState st_rhs_f = st_rhs;
+                        if (refine_opt_condition(bo->getRHS(), false, st_rhs_f)) {
+                            fact.add_outcome(false, st_rhs_f.places);
+                        }
+                    }
                     if (can_short && rhs_live) {
                         st = st_short;
                         st.join_from(st_rhs);
@@ -6881,6 +7043,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                         st = st_rhs;
                     } else if (can_rhs && st_rhs.terminated) {
                         st = st_rhs;
+                    }
+                    if (!st.terminated) {
+                        st.expr_facts[bo] = std::move(fact);
                     }
                     return;
                 }
@@ -7617,8 +7782,41 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
 
                 if (cond_branch) {
                     const bool branch_truth = (idx == 0);
-                    if (!refine_opt_condition(term_cond, branch_truth, edge_state)) {
+                    if (!refine_opt_condition(term_cond, branch_truth, edge_state, &cfg_stmts,
+                                              /*at_cfg_terminator=*/true)) {
                         continue;
+                    }
+                }
+
+                if (!is_eh_edge && !s->empty()) {
+                    if (const auto first_stmt = (*s)[0].getAs<CFGStmt>()) {
+                        if (const auto* merge_bo =
+                                dyn_cast_or_null<BinaryOperator>(first_stmt->getStmt());
+                            merge_bo && (merge_bo->getOpcode() == BO_LAnd ||
+                                         merge_bo->getOpcode() == BO_LOr)) {
+                            LogicalExprFact fact;
+                            const auto* term_bo = dyn_cast_or_null<BinaryOperator>(term_stmt);
+                            if (cond_branch && term_bo && term_bo->getOpcode() == BO_LAnd &&
+                                idx == 1) {
+                                fact.add_outcome(false, edge_state.places);
+                            } else if (cond_branch && term_bo && term_bo->getOpcode() == BO_LOr &&
+                                       idx == 0) {
+                                fact.add_outcome(true, edge_state.places);
+                            } else {
+                                OptCfgState st_t = edge_state;
+                                if (refine_opt_condition(merge_bo->getRHS(), true, st_t, &cfg_stmts,
+                                                         /*at_cfg_terminator=*/true)) {
+                                    fact.add_outcome(true, st_t.places);
+                                }
+                                OptCfgState st_f = edge_state;
+                                if (refine_opt_condition(merge_bo->getRHS(), false, st_f,
+                                                         &cfg_stmts,
+                                                         /*at_cfg_terminator=*/true)) {
+                                    fact.add_outcome(false, st_f.places);
+                                }
+                            }
+                            edge_state.expr_facts[merge_bo] = std::move(fact);
+                        }
                     }
                 }
 

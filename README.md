@@ -54,6 +54,7 @@ a comma-separated list of individual checks and/or group shorthands (`default`,
 | `allocator` | Direct calls to restricted Rut pool methods and lease ownership operations. |
 | `ptr-arith` *(opt-in)* | Raw pointer arithmetic (`p + n`, `p - n`, `p += n`, `p -= n`), raw pointer increment/decrement (`++p`, `p++`, `--p`, `p--`), unchecked raw pointer subscripting (`p[i]`, `i[p]`, decayed array parameters), and constant-array out-of-bounds indexing (plus `-Werror=array-bounds`), while allowing pointer difference (`p1 - p2`), in-bounds constant-array indexing and end pointers (`arr + N`), range-based `for` over arrays, and `std::span`/`std::array`. Enable explicitly via `--checks ptr-arith` (combinable with other checks). |
 | `resource` *(opt-in)* | Intraprocedural CFG resource leak, overwrite leak, double close/release, mismatched releaser, and use-after-close checks for POSIX/C handles (`open`/`close`, `fopen`/`fclose`, `popen`/`pclose`, `opendir`/`closedir`, `dlopen`/`dlclose`) and custom `SAFECPP_ACQUIRE_RESOURCE(kind)` / `SAFECPP_RELEASE_RESOURCE(kind)` / `SAFECPP_ESCAPE_RESOURCE(kind)` contracts. Enable with `--checks resource` (combinable with other checks). |
+| `lifetime-ext` *(opt-in)* | Extended lifetime & dangling safety gate (`--checks lifetime-ext`): persistent raw pointer/reference/view struct fields, container iterator/pointer/view invalidation across mutations, escaping reference/`this`-capturing lambdas, coroutine reference/view parameters, CFG use-after-move, plus Clang `-Werror=dangling` / `-Werror=dangling-gsl`. |
 | `u64-to-i64` | Opt-in: range proofs for `u64` / non-`i64` to `i64` conversions and integer/enum bit casts (`safecpp-u64-to-i64`). |
 | `overflow-result` | Opt-in: checked arithmetic status `[[nodiscard]]` and explicit return contracts (`safecpp-overflow-result`). |
 | `integer-arithmetic` | Opt-in: integer arithmetic range proofs, `range_int` indexing/narrowing, and destination fit (`safecpp-integer-arithmetic`). |
@@ -67,7 +68,7 @@ a comma-separated list of individual checks and/or group shorthands (`default`,
 | `mixed-sign-compare` | Opt-in: mixed signed/unsigned integer comparisons (`safecpp-mixed-sign-compare`). |
 | `default` | Group shorthand for the 14 default checks (`cfg,pointer,heap,allocator,init,reset,lifetime,shard,sensitive,cstring,null,crypto,stack,type`). |
 | `numeric` | Group shorthand for the 11 opt-in numeric and style gates (`u64-to-i64,overflow-result,integer-arithmetic,nodiscard,address-addition,cast-style,str-bound,numeric-accumulator,signed-buffer,u32-parameters,mixed-sign-compare`). |
-| `all` | Group shorthand enabling all 27 checks (`default` + `ptr-arith` + `resource` + `numeric`). |
+| `all` | Group shorthand enabling all 28 checks (`default` + `ptr-arith` + `resource` + `lifetime-ext` + `numeric`). |
 
 The existing `safecpp-cfg` command runs the same checks as
 `safecpp check --checks cfg`.
@@ -214,7 +215,7 @@ Zero C++ standard library runtime dependencies, no exceptions, no RTTI, no heap 
   - `safecpp-integer-arithmetic` / `safecpp-overflow-result` / `safecpp-mixed-sign-compare`
   - `safecpp-explicit-cast-style` / `safecpp-nodiscard` / `safecpp-u32-parameters`
   - `safecpp-signed-buffer-arithmetic` / `safecpp-address-addition` / `safecpp-numeric-accumulator` / `safecpp-str-bound`
-  - `safecpp-uaf-pointer-gate` / `safecpp-uaf-allocator-gate` / `safecpp-uaf-heap-gate` / `safecpp-uaf-cfg-gate` / `safecpp-uaf-init-gate` / `safecpp-uaf-reset-gate` / `safecpp-uaf-lifetime-gate` / `safecpp-uaf-shard-gate` / `safecpp-uaf-sensitive-gate` / `safecpp-uaf-cstring-gate` / `safecpp-uaf-null-gate` / `safecpp-uaf-crypto-gate` / `safecpp-uaf-stack-gate` / `safecpp-uaf-type-gate` / `safecpp-ptr-arith-gate` / `safecpp-resource-leak-gate`: compile-time UAF, definite-init, complete-reset, object-lifetime, shard-affinity, sensitive-data, C-string, null-safety, crypto side-channel, stack-safety, type-confusion, raw pointer arithmetic & bounds, and resource-leak gates
+  - `safecpp-uaf-pointer-gate` / `safecpp-uaf-allocator-gate` / `safecpp-uaf-heap-gate` / `safecpp-uaf-cfg-gate` / `safecpp-uaf-init-gate` / `safecpp-uaf-reset-gate` / `safecpp-uaf-lifetime-gate` / `safecpp-uaf-shard-gate` / `safecpp-uaf-sensitive-gate` / `safecpp-uaf-cstring-gate` / `safecpp-uaf-null-gate` / `safecpp-uaf-crypto-gate` / `safecpp-uaf-stack-gate` / `safecpp-uaf-type-gate` / `safecpp-ptr-arith-gate` / `safecpp-resource-leak-gate` / `safecpp-lifetime-ext-gate`: compile-time UAF, definite-init, complete-reset, object-lifetime, shard-affinity, sensitive-data, C-string, null-safety, crypto side-channel, stack-safety, type-confusion, and opt-in raw pointer arithmetic & bounds / resource-leak / extended lifetime & dangling gates
 - Drivers & verification scripts (`scripts/`):
   - `check_ast_gates.py`, `check_32bit_types.py`, `check_runtime_arithmetic.py`, `check_uaf_inventory.py`, `check_range_int_codegen.py`, `bench_range_int_loop.py`, plus full gate self-test suites (`test_*_gate.py`).
 

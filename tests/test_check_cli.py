@@ -787,6 +787,104 @@ void take_u32(unsigned int count) { (void)count; }
         clean_rut.write_text('void clean_fn() {}\n')
         self.run_cli(0, '--checks', 'numeric', '--rut-root', repo, clean_rut)
 
+    def test_lifetime_ext_opt_in_sarif_and_dangling_gsl(self):
+        src = self.root / 'lifetime_ext.cc'
+        src.write_text('''#ifdef TEST_PERSISTENT_FIELD
+struct RawHolder { int* raw; };
+#endif
+#ifdef TEST_USE_AFTER_MOVE
+namespace std {
+template <typename T> struct remove_reference { using type = T; };
+template <typename T> struct remove_reference<T&> { using type = T; };
+template <typename T> struct remove_reference<T&&> { using type = T; };
+template <typename T>
+constexpr typename remove_reference<T>::type&& move(T&& t) noexcept {
+    return static_cast<typename remove_reference<T>::type&&>(t);
+}
+}
+struct Movable {
+    int val = 0;
+    Movable() = default;
+    ~Movable() {}
+    Movable(Movable&& o) noexcept : val(o.val) { o.val = 0; }
+    int get() const { return val; }
+};
+int bad_uam() {
+    Movable a;
+    Movable b(std::move(a));
+    return a.get() + b.get();
+}
+#endif
+#ifdef TEST_ESCAPING_LAMBDA
+#include "safecpp/linear_type.h"
+template <typename F>
+void schedule_async(SAFECPP_ASYNC_RETAINED F&& cb) { (void)cb; }
+void bad_lambda() {
+    int local = 1;
+    schedule_async([&local]() { return local; });
+}
+#endif
+#ifdef TEST_DANGLING_GSL
+struct [[gsl::Owner]] Box { int x = 0; };
+struct [[gsl::Pointer]] View { View(const Box&) {} };
+void dangling_view() {
+    View v = Box{};
+    (void)v;
+}
+#endif
+''')
+        # Clean file passes opt-in check and reports [lifetime-ext].
+        clean = self.run_cli(0, '--checks', 'lifetime-ext', src)
+        self.assertIn('[lifetime-ext]', clean)
+
+        # Default 14 checks stay intact and do not enable opt-in lifetime-ext.
+        self.assertIn('[cfg+borrow, pointer, heap, allocator, init, reset, lifetime, shard, sensitive, cstring, null, crypto, stack, type]',
+                      self.run_cli(0, src, '--', '-DTEST_USE_AFTER_MOVE'))
+
+        report = self.root / 'lifetime_ext.sarif'
+        for define, expected in [
+            ('-DTEST_PERSISTENT_FIELD',
+             'persistent struct field stores raw pointer, reference, or non-owning view'),
+            ('-DTEST_USE_AFTER_MOVE', 'use of object after std::move'),
+            ('-DTEST_ESCAPING_LAMBDA',
+             'escaping lambda captures local variable or this by reference'),
+        ]:
+            with self.subTest(define=define):
+                out = self.run_cli(1, '--checks', 'lifetime-ext', '--sarif', report,
+                                   src, '--', define)
+                self.assertIn('lifetime-ext=1', out)
+                self.assertIn(expected, out)
+                results = json.loads(report.read_text())['runs'][0]['results']
+                self.assertEqual([r['ruleId'] for r in results], ['safecpp/lifetime-ext'])
+                self.assertIn(expected, results[0]['message']['text'])
+                self.assertGreater(
+                    results[0]['locations'][0]['physicalLocation']['region']['startLine'], 1)
+
+        # Combinable with other checks (e.g. heap,lifetime-ext, default,lifetime-ext, and all).
+        combined = self.run_cli(1, '--checks', 'heap,lifetime-ext', '--sarif', report,
+                                src, '--', '-DTEST_USE_AFTER_MOVE')
+        self.assertIn('[heap, lifetime-ext]', combined)
+        self.assertIn('lifetime-ext=1', combined)
+        self.assertIn('[cfg+borrow, pointer, heap, allocator, init, reset, lifetime, shard, '
+                      'sensitive, cstring, null, crypto, stack, type, lifetime-ext]',
+                      self.run_cli(0, '--checks', 'default,lifetime-ext', src))
+        all_out = self.run_cli(0, '--checks', 'all', src)
+        self.assertIn('lifetime-ext', all_out)
+        self.assertIn('ptr-arith', all_out)
+        self.assertIn('mixed-sign-compare', all_out)
+
+        # Built-in -Werror=dangling-gsl fires even if -w or -Xclang -w is passed and routes to safecpp/lifetime-ext.
+        for suppress in (['-w'], ['-Xclang', '-w']):
+            with self.subTest(suppress=suppress):
+                out = self.run_cli(1, '--checks', 'lifetime-ext', '--sarif', report,
+                                   src, '--', '-DTEST_DANGLING_GSL', *suppress)
+                self.assertIn('dangling-gsl', out)
+                results = json.loads(report.read_text())['runs'][0]['results']
+                self.assertTrue(
+                    any(r['ruleId'] == 'safecpp/lifetime-ext' for r in results), results)
+                self.assertFalse(
+                    any(r['ruleId'] == 'safecpp/clang' for r in results), results)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

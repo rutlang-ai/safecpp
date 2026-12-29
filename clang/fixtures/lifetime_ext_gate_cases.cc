@@ -1,0 +1,1070 @@
+#pragma clang diagnostic ignored "-Wreturn-stack-address"
+#pragma clang diagnostic ignored "-Wdeprecated-this-capture"
+
+#include "safecpp/linear_type.h"
+
+// Minimal self-contained std stubs so this fixture compiles cleanly and fast
+// without depending on libstdc++ internals.
+namespace std {
+
+using size_t = decltype(sizeof(0));
+
+template <typename T>
+struct remove_reference {
+    using type = T;
+};
+template <typename T>
+struct remove_reference<T&> {
+    using type = T;
+};
+template <typename T>
+struct remove_reference<T&&> {
+    using type = T;
+};
+
+template <typename T>
+constexpr typename remove_reference<T>::type&& move(T&& t) noexcept {
+    return static_cast<typename remove_reference<T>::type&&>(t);
+}
+
+template <typename T>
+constexpr T&& forward(typename remove_reference<T>::type& t) noexcept {
+    return static_cast<T&&>(t);
+}
+
+template <typename T>
+void swap(T& a, T& b) noexcept {
+    T tmp = std::move(a);
+    a = std::move(b);
+    b = std::move(tmp);
+}
+
+template <typename CharT>
+class [[clang::annotate("safecpp.allow_view_field")]] basic_string_view {
+    const CharT* ptr_ = nullptr;
+    size_t len_ = 0;
+
+public:
+    constexpr basic_string_view() noexcept = default;
+    constexpr basic_string_view(const CharT* p) noexcept : ptr_(p), len_(0) {}
+    constexpr basic_string_view(const CharT* p, size_t n) noexcept : ptr_(p), len_(n) {}
+    constexpr const CharT* data() const noexcept { return ptr_; }
+    constexpr size_t size() const noexcept { return len_; }
+    constexpr bool empty() const noexcept { return len_ == 0; }
+    constexpr CharT operator[](size_t i) const noexcept { return ptr_[i]; }
+    constexpr basic_string_view substr(size_t pos) const noexcept {
+        return basic_string_view(ptr_ + pos, len_ > pos ? len_ - pos : 0);
+    }
+};
+
+using string_view = basic_string_view<char>;
+
+template <typename T>
+class [[clang::annotate("safecpp.allow_view_field")]] span {
+    T* ptr_ = nullptr;
+    size_t len_ = 0;
+
+public:
+    constexpr span() noexcept = default;
+    constexpr span(T* p, size_t n) noexcept : ptr_(p), len_(n) {}
+    template <typename C>
+    constexpr span(C& c) noexcept : ptr_(c.data()), len_(c.size()) {}
+    constexpr T* data() const noexcept { return ptr_; }
+    constexpr size_t size() const noexcept { return len_; }
+    constexpr T& operator[](size_t i) const noexcept { return ptr_[i]; }
+    constexpr T* begin() const noexcept { return ptr_; }
+    constexpr T* end() const noexcept { return ptr_ + len_; }
+    constexpr span subspan(size_t pos) const noexcept {
+        return span(ptr_ + pos, len_ > pos ? len_ - pos : 0);
+    }
+};
+
+template <typename T>
+struct [[clang::annotate("safecpp.allow_view_field")]] TestIterator {
+    T* p = nullptr;
+    T& operator*() const { return *p; }
+    T* operator->() const { return p; }
+    TestIterator& operator++() {
+        ++p;
+        return *this;
+    }
+    TestIterator operator++(int) {
+        TestIterator old = *this;
+        ++p;
+        return old;
+    }
+    TestIterator operator+(size_t n) const { return TestIterator{p + n}; }
+    bool operator==(const TestIterator& o) const { return p == o.p; }
+    bool operator!=(const TestIterator& o) const { return p != o.p; }
+};
+
+template <typename T>
+class [[clang::annotate("safecpp.allow_view_field")]] vector {
+    T* buf_ = nullptr;
+    size_t sz_ = 0;
+
+public:
+    using iterator = TestIterator<T>;
+    using const_iterator = TestIterator<const T>;
+
+    vector() = default;
+    ~vector() {}
+    vector(const vector&) {}
+    vector(vector&& o) noexcept : buf_(o.buf_), sz_(o.sz_) {
+        o.buf_ = nullptr;
+        o.sz_ = 0;
+    }
+    vector& operator=(const vector&) { return *this; }
+    vector& operator=(vector&& o) noexcept {
+        buf_ = o.buf_;
+        sz_ = o.sz_;
+        o.buf_ = nullptr;
+        o.sz_ = 0;
+        return *this;
+    }
+
+    iterator begin() { return iterator{buf_}; }
+    const_iterator cbegin() const { return const_iterator{buf_}; }
+    iterator end() { return iterator{buf_ + sz_}; }
+    const_iterator cend() const { return const_iterator{buf_ + sz_}; }
+    iterator rbegin() { return iterator{buf_}; }
+    iterator rend() { return iterator{buf_}; }
+
+    T* data() { return buf_; }
+    const T* data() const { return buf_; }
+    T& front() { return buf_[0]; }
+    T& back() { return buf_[sz_ - 1]; }
+    T& at(size_t i) { return buf_[i]; }
+    T& operator[](size_t i) { return buf_[i]; }
+    size_t size() const { return sz_; }
+    bool empty() const { return sz_ == 0; }
+
+    void push_back(const T&) { ++sz_; }
+    void push_back(T&&) { ++sz_; }
+    template <typename... Args>
+    void emplace_back(Args&&...) {
+        ++sz_;
+    }
+    void pop_back() {
+        if (sz_ > 0) --sz_;
+    }
+    iterator insert(iterator pos, const T&) {
+        ++sz_;
+        return pos;
+    }
+    template <typename... Args>
+    iterator emplace(iterator pos, Args&&...) {
+        ++sz_;
+        return pos;
+    }
+    iterator erase(iterator pos) {
+        if (sz_ > 0) --sz_;
+        return pos;
+    }
+    void clear() { sz_ = 0; }
+    void resize(size_t n) { sz_ = n; }
+    void reserve(size_t) {}
+    void shrink_to_fit() {}
+    void assign(size_t n, const T&) { sz_ = n; }
+    void swap(vector& o) noexcept {
+        auto* b = buf_;
+        buf_ = o.buf_;
+        o.buf_ = b;
+    }
+};
+
+class [[clang::annotate("safecpp.allow_view_field")]] string {
+    char* buf_ = nullptr;
+    size_t sz_ = 0;
+
+public:
+    using iterator = TestIterator<char>;
+
+    string() = default;
+    string(const char*) : sz_(1) {}
+    ~string() {}
+    string(const string&) {}
+    string(string&& o) noexcept : buf_(o.buf_), sz_(o.sz_) {
+        o.buf_ = nullptr;
+        o.sz_ = 0;
+    }
+    string& operator=(const string&) { return *this; }
+    string& operator=(string&& o) noexcept {
+        buf_ = o.buf_;
+        sz_ = o.sz_;
+        o.buf_ = nullptr;
+        o.sz_ = 0;
+        return *this;
+    }
+
+    operator string_view() const noexcept { return string_view(buf_, sz_); }
+    const char* c_str() const noexcept { return buf_; }
+    char* data() noexcept { return buf_; }
+    const char* data() const noexcept { return buf_; }
+    char& operator[](size_t i) { return buf_[i]; }
+    iterator begin() { return iterator{buf_}; }
+    iterator end() { return iterator{buf_ + sz_}; }
+    size_t size() const noexcept { return sz_; }
+    bool empty() const noexcept { return sz_ == 0; }
+
+    void push_back(char) { ++sz_; }
+    void append(const char*) { ++sz_; }
+    void assign(const char*) { sz_ = 1; }
+    void clear() { sz_ = 0; }
+    void reserve(size_t) {}
+    void resize(size_t n) { sz_ = n; }
+    void swap(string& o) noexcept {
+        auto* b = buf_;
+        buf_ = o.buf_;
+        o.buf_ = b;
+    }
+    string& operator+=(const char*) {
+        ++sz_;
+        return *this;
+    }
+};
+
+template <typename K, typename V>
+class [[clang::annotate("safecpp.allow_view_field")]] unordered_map {
+    V* val_ = nullptr;
+
+public:
+    using iterator = TestIterator<V>;
+    iterator begin() { return iterator{val_}; }
+    iterator end() { return iterator{val_}; }
+    void rehash(size_t) {}
+    void clear() {}
+};
+
+template <typename T>
+class [[clang::annotate("safecpp.allow_view_field")]] unique_ptr {
+    T* ptr_ = nullptr;
+
+public:
+    unique_ptr() = default;
+    explicit unique_ptr(T* p) : ptr_(p) {}
+    ~unique_ptr() {}
+    unique_ptr(const unique_ptr&) = delete;
+    unique_ptr& operator=(const unique_ptr&) = delete;
+    unique_ptr(unique_ptr&& o) noexcept : ptr_(o.ptr_) { o.ptr_ = nullptr; }
+    unique_ptr& operator=(unique_ptr&& o) noexcept {
+        ptr_ = o.ptr_;
+        o.ptr_ = nullptr;
+        return *this;
+    }
+    void reset(T* p = nullptr) { ptr_ = p; }
+    T& operator*() const { return *ptr_; }
+    T* operator->() const { return ptr_; }
+    T* get() const { return ptr_; }
+    explicit operator bool() const { return ptr_ != nullptr; }
+};
+
+template <typename Sig>
+class function;
+
+template <typename R, typename... Args>
+class function<R(Args...)> {
+public:
+    function() = default;
+    template <typename F>
+    function(F&&) {}
+    template <typename F>
+    function& operator=(F&&) {
+        return *this;
+    }
+    R operator()(Args...) const { return R(); }
+};
+
+class thread {
+public:
+    template <typename F, typename... Args>
+    explicit thread(F&&, Args&&...) {}
+    void join() {}
+};
+
+class jthread {
+public:
+    template <typename F, typename... Args>
+    explicit jthread(F&&, Args&&...) {}
+};
+
+enum class launch { async = 1 };
+
+template <typename F, typename... Args>
+int async(F&&, Args&&...) {
+    return 0;
+}
+
+template <typename F, typename... Args>
+int async(launch, F&&, Args&&...) {
+    return 0;
+}
+
+template <typename C>
+auto begin(C& c) {
+    return c.begin();
+}
+template <typename C>
+auto end(C& c) {
+    return c.end();
+}
+template <typename C>
+auto data(C& c) {
+    return c.data();
+}
+
+// Minimal C++20 coroutine support stubs.
+template <typename R, typename... Args>
+struct coroutine_traits {
+    using promise_type = typename R::promise_type;
+};
+
+template <typename Promise = void>
+struct coroutine_handle;
+
+template <>
+struct [[clang::annotate("safecpp.allow_view_field")]] coroutine_handle<void> {
+    void* ptr = nullptr;
+    static coroutine_handle from_address(void* p) noexcept { return {p}; }
+    void* address() const noexcept { return ptr; }
+};
+
+template <typename Promise>
+struct [[clang::annotate("safecpp.allow_view_field")]] coroutine_handle {
+    void* ptr = nullptr;
+    static coroutine_handle from_address(void* p) noexcept { return {p}; }
+    void* address() const noexcept { return ptr; }
+    operator coroutine_handle<void>() const noexcept { return coroutine_handle<void>{ptr}; }
+};
+
+struct suspend_never {
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(coroutine_handle<>) const noexcept {}
+    void await_resume() const noexcept {}
+};
+
+struct suspend_always {
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(coroutine_handle<>) const noexcept {}
+    void await_resume() const noexcept {}
+};
+
+}  // namespace std
+
+namespace lifetime_ext_tests {
+
+[[noreturn]] void die_now();
+
+// ============================================================================
+// Check (a): Persistent non-owning pointer/reference/view fields
+// ============================================================================
+
+struct BadPersistentFields {
+    int* raw_ptr;                // expected-warning {{persistent struct field stores raw pointer, reference, or non-owning view}}
+    const char* cstr;            // expected-warning {{persistent struct field stores raw pointer, reference, or non-owning view}}
+    int& lref;                   // expected-warning {{persistent struct field stores raw pointer, reference, or non-owning view}}
+    const int& cref;             // expected-warning {{persistent struct field stores raw pointer, reference, or non-owning view}}
+    int&& rref;                  // expected-warning {{persistent struct field stores raw pointer, reference, or non-owning view}}
+    std::string_view sv;         // expected-warning {{persistent struct field stores raw pointer, reference, or non-owning view}}
+    std::span<int> sp;           // expected-warning {{persistent struct field stores raw pointer, reference, or non-owning view}}
+    int* ptr_array[2];           // expected-warning {{persistent struct field stores raw pointer, reference, or non-owning view}}
+
+    // Safe fields:
+    int value = 0;
+    void (*fn_ptr)(int) = nullptr;
+    std::string owned_str;
+    std::unique_ptr<int> owned_ptr;
+    static inline int* static_ptr = nullptr;
+};
+
+// Class annotated safecpp.allow_view_field is exempt.
+struct [[clang::annotate("safecpp.allow_view_field")]] AllowedViewStruct {
+    int* raw_ptr = nullptr;
+    std::string_view sv;
+    std::span<int> sp;
+};
+
+// Class annotated SAFECPP_BORROW_GUARD (safecpp.borrow_guard) is exempt.
+struct SAFECPP_BORROW_GUARD ScopedBorrowGuard {
+    int* raw_ptr = nullptr;
+    std::string_view sv;
+};
+
+// Field-level safecpp.allow_view_field exemption.
+struct FieldExemptStruct {
+    [[clang::annotate("safecpp.allow_view_field")]] std::string_view ok_view;
+    int owned = 0;
+};
+
+// Template struct instantiated with owning vs non-owning field type.
+template <typename T>
+struct Box {
+    T item; // expected-warning {{persistent struct field stores raw pointer, reference, or non-owning view}}
+};
+
+Box<int> ok_int_box{1};
+Box<std::string> ok_str_box{};
+Box<std::string_view> bad_sv_box{};
+Box<int*> bad_ptr_box{nullptr};
+
+// Local struct inside a function is exempt from Check (a).
+void local_struct_is_exempt(int& x, std::string_view sv) {
+    struct LocalBundle {
+        int* p;
+        int& r;
+        std::string_view view;
+        std::span<int> s;
+    };
+    LocalBundle b{&x, x, sv, {}};
+    (void)b.p;
+}
+
+// ============================================================================
+// Check (b): Container iterator / pointer / view invalidation
+// ============================================================================
+
+void use_int(int);
+void use_cstr(const char*);
+void use_sv(std::string_view);
+
+void bad_iter_push_back(std::vector<int>& v) {
+    auto it = v.begin();
+    v.push_back(1);
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_iter_emplace_back(std::vector<int>& v) {
+    auto it = v.cbegin();
+    v.emplace_back(2);
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_ptr_data_reserve(std::vector<int>& v) {
+    int* p = v.data();
+    v.reserve(64);
+    use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_addr_of_subscript_resize(std::vector<int>& v) {
+    int* p = &v[0];
+    v.resize(100);
+    use_int(p[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_ref_front_pop_back(std::vector<int>& v) {
+    int& r = v.front();
+    v.pop_back();
+    r = 42; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_ref_at_clear(std::vector<int>& v) {
+    int& r = v.at(0);
+    v.clear();
+    use_int(r); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_ref_back_shrink(std::vector<int>& v) {
+    int& r = v.back();
+    v.shrink_to_fit();
+    use_int(r); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_string_view_append(std::string& s) {
+    std::string_view sv = s;
+    s.append("more");
+    use_sv(sv); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_string_cstr_plus_eq(std::string& s) {
+    const char* p = s.c_str();
+    s += "tail";
+    use_cstr(p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_span_insert(std::vector<int>& v) {
+    std::span<int> sp(v);
+    v.insert(v.begin(), 7);
+    use_int(sp[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_map_rehash(std::unordered_map<int, int>& m) {
+    auto it = m.begin();
+    m.rehash(128);
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_assign_invalidates(std::vector<int>& v, const std::vector<int>& other) {
+    auto it = v.begin();
+    v = other;
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_branch_join_invalidation(std::vector<int>& v, bool cond) {
+    auto it = v.begin();
+    if (cond) {
+        v.push_back(9);
+    }
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_loop_mutation(std::vector<int>& v) {
+    for (auto it = v.begin(); it != v.end(); ++it) { // expected-warning 2 {{use of iterator, pointer, or view invalidated by container mutation}}
+        if (*it == 0) { // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+            v.push_back(1);
+        }
+    }
+}
+
+void bad_range_for_mutation(std::vector<int>& v) {
+    for (auto& x : v) { // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+        v.push_back(x);
+    }
+}
+
+void ok_range_for_mutate_then_break(std::vector<int>& v) {
+    for (auto& x : v) {
+        if (x == 0) {
+            v.push_back(1);
+            break;
+        }
+    }
+}
+
+void bad_rbegin_assign_method(std::vector<int>& v) {
+    auto it = v.rbegin();
+    v.assign(5, 0);
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_std_data_emplace(std::vector<int>& v) {
+    int* p = std::data(v);
+    (void)v.emplace(v.begin(), 3);
+    use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+struct ContainerOwner {
+    std::vector<int> items;
+    void bad_member_container() {
+        auto it = items.begin();
+        items.push_back(1);
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+};
+
+void bad_erase_ignored(std::vector<int>& v) {
+    auto it = v.begin();
+    v.erase(it);
+    ++it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_derived_subspan(std::vector<int>& v) {
+    std::span<int> sp(v);
+    auto sub = sp.subspan(1);
+    v.emplace_back(5);
+    use_int(sub[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+// Negative tests for Check (b):
+void ok_value_copy_not_alias(std::vector<int>& v) {
+    int x = v.front();
+    int y = v[0];
+    v.push_back(1);
+    use_int(x + y);
+}
+
+void ok_different_containers(std::vector<int>& v1, std::vector<int>& v2) {
+    auto it = v1.begin();
+    v2.push_back(1);
+    use_int(*it);
+}
+
+void ok_const_methods_dont_invalidate(std::vector<int>& v) {
+    auto it = v.begin();
+    auto n = v.size();
+    bool e = v.empty();
+    (void)n;
+    (void)e;
+    use_int(*it);
+}
+
+void ok_rebind_iterator_after_mutation(std::vector<int>& v) {
+    auto it = v.begin();
+    v.push_back(1);
+    it = v.begin();
+    use_int(*it);
+}
+
+void ok_erase_return_value_idiom(std::vector<int>& v) {
+    for (auto it = v.begin(); it != v.end();) {
+        if (*it == 0) {
+            it = v.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void ok_loop_mutate_then_break(std::vector<int>& v) {
+    for (auto it = v.begin(); it != v.end(); ++it) {
+        if (*it == 0) {
+            v.push_back(1);
+            break;
+        }
+    }
+}
+
+void ok_branch_mutate_then_return(std::vector<int>& v, bool cond) {
+    auto it = v.begin();
+    if (cond) {
+        v.push_back(1);
+        return;
+    }
+    use_int(*it);
+}
+
+void ok_branch_mutate_then_noreturn(std::vector<int>& v, bool cond) {
+    auto it = v.begin();
+    if (cond) {
+        v.push_back(1);
+        die_now();
+    }
+    use_int(*it);
+}
+
+void ok_unused_invalidated_iter(std::vector<int>& v) {
+    auto it = v.begin();
+    v.push_back(1);
+    (void)it;
+}
+
+void ok_string_view_literal(std::string& s) {
+    std::string_view sv = "static_literal";
+    s.append("abc");
+    use_sv(sv);
+}
+
+// ============================================================================
+// Check (c): Escaping lambda reference/this capture
+// ============================================================================
+
+std::function<void()> g_callback;
+
+template <typename F>
+void schedule_async(SAFECPP_ASYNC_RETAINED F&& cb) {
+    (void)cb;
+}
+
+template <typename F>
+void run_sync(F&& cb) {
+    cb();
+}
+
+auto bad_return_default_ref() {
+    int x = 10;
+    return [&]() { return x; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_return_explicit_ref() {
+    int x = 10;
+    return [&x]() { return x; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_return_local_var_lambda() {
+    int x = 10;
+    auto cb = [&x]() { return x; };
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_assign_global() {
+    int x = 1;
+    g_callback = [&]() { (void)x; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_assign_static_local() {
+    int x = 1;
+    static std::function<void()> s_cb;
+    s_cb = [&x]() { (void)x; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_assign_out_param(std::function<void()>& out) {
+    int x = 1;
+    out = [&]() { (void)x; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_std_thread() {
+    int x = 1;
+    std::thread t([&x]() { ++x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    t.join();
+}
+
+void bad_std_jthread_via_var() {
+    int x = 1;
+    auto work = [&]() { ++x; };
+    std::jthread t(work); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_std_async() {
+    int x = 1;
+    (void)std::async(std::launch::async, [&]() { return x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_async_retained_sink() {
+    int x = 1;
+    schedule_async([&x]() { ++x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_std_function_ctor() {
+    int x = 1;
+    std::function<void()> f([&x]() { ++x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    (void)f;
+}
+
+struct Widget {
+    int val = 7;
+    std::function<void()> saved_cb;
+
+    auto bad_capture_this() {
+        return [this]() { return val; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+
+    auto bad_implicit_this() {
+        return [=]() { return val; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+
+    void bad_store_member_ref() {
+        int local = 3;
+        saved_cb = [&local]() { (void)local; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+
+    auto ok_capture_star_this() {
+        return [*this]() { return val; };
+    }
+};
+
+// Negative tests for Check (c):
+auto ok_return_by_value() {
+    int x = 10;
+    return [x]() { return x; };
+}
+
+auto ok_return_default_value() {
+    int x = 10;
+    return [=]() { return x; };
+}
+
+auto ok_return_no_capture() {
+    return []() { return 42; };
+}
+
+void ok_sync_ref_lambda() {
+    int x = 0;
+    run_sync([&]() { ++x; });
+    auto local_cb = [&x]() { ++x; };
+    local_cb();
+}
+
+void ok_thread_by_value() {
+    int x = 1;
+    std::thread t([x]() { use_int(x); });
+    t.join();
+}
+
+void ok_async_retained_by_value() {
+    int x = 1;
+    schedule_async([x]() { use_int(x); });
+}
+
+void ok_generic_lambda_escaping_inner() {
+    auto outer = [](auto v) {
+        int local = 1;
+        return [&]() { return local + v; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+    };
+    (void)outer(1);
+    (void)outer(2.0);
+}
+
+// ============================================================================
+// Check (d): Coroutine dangling reference/view parameter
+// ============================================================================
+
+struct Task {
+    struct promise_type {
+        Task get_return_object() { return {}; }
+        std::suspend_never initial_suspend() noexcept { return {}; }
+        std::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() {}
+        void unhandled_exception() {}
+    };
+};
+
+Task bad_coro_lref(int& r) { // expected-warning {{coroutine parameter passed by reference or non-owning view may dangle across suspension}}
+    co_await std::suspend_always{};
+    use_int(r);
+}
+
+Task bad_coro_const_ref(const std::string& s) { // expected-warning {{coroutine parameter passed by reference or non-owning view may dangle across suspension}}
+    co_await std::suspend_always{};
+    use_int(static_cast<int>(s.size()));
+}
+
+Task bad_coro_rref(std::string&& s) { // expected-warning {{coroutine parameter passed by reference or non-owning view may dangle across suspension}}
+    co_await std::suspend_always{};
+    use_int(static_cast<int>(s.size()));
+}
+
+Task bad_coro_string_view(std::string_view sv) { // expected-warning {{coroutine parameter passed by reference or non-owning view may dangle across suspension}}
+    co_await std::suspend_always{};
+    use_sv(sv);
+}
+
+Task bad_coro_span(std::span<int> sp) { // expected-warning {{coroutine parameter passed by reference or non-owning view may dangle across suspension}}
+    co_await std::suspend_always{};
+    use_int(static_cast<int>(sp.size()));
+}
+
+void bad_coro_lambda() {
+    auto coro = [](const std::string& s) -> Task { // expected-warning {{coroutine parameter passed by reference or non-owning view may dangle across suspension}}
+        co_await std::suspend_always{};
+        use_int(static_cast<int>(s.size()));
+    };
+    (void)coro;
+}
+
+// Negative tests for Check (d):
+Task ok_coro_by_value(int x, std::string s, std::unique_ptr<int> p) {
+    co_await std::suspend_always{};
+    use_int(x + static_cast<int>(s.size()));
+    (void)p;
+}
+
+void ok_non_coro_refs_and_views(int& r, const std::string& s, std::string_view sv,
+                                std::span<int> sp) {
+    use_int(r + static_cast<int>(s.size()) + static_cast<int>(sp.size()));
+    use_sv(sv);
+}
+
+// ============================================================================
+// Check (e): Generic CFG Use-After-Move
+// ============================================================================
+
+struct Pod {
+    int a;
+    int b;
+};
+
+void consume_str_val(std::string s);
+void consume_str_rref(std::string&& s);
+void borrow_str_const(const std::string& s);
+std::string transform_str(std::string s);
+
+void bad_uam_move_ctor() {
+    std::string s("hello");
+    std::string t(std::move(s));
+    use_int(static_cast<int>(s.size())); // expected-warning {{use of object after std::move}}
+    (void)t;
+}
+
+void bad_uam_move_assign() {
+    std::string s("hello");
+    std::string t;
+    t = std::move(s);
+    use_int(static_cast<int>(s.empty())); // expected-warning {{use of object after std::move}}
+    (void)t;
+}
+
+void bad_uam_rref_call() {
+    std::string s("hello");
+    consume_str_rref(std::move(s));
+    borrow_str_const(s); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_by_val_call() {
+    std::string s("hello");
+    consume_str_val(std::move(s));
+    use_cstr(s.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_value_param(std::string s) {
+    consume_str_val(std::move(s));
+    use_int(static_cast<int>(s.size())); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_double_move() {
+    std::string s("hello");
+    consume_str_val(std::move(s));
+    consume_str_val(std::move(s)); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_branch_join(bool cond) {
+    std::string s("hello");
+    if (cond) {
+        consume_str_val(std::move(s));
+    }
+    use_int(static_cast<int>(s.size())); // expected-warning {{use of object after std::move}}
+}
+
+void bad_uam_unique_ptr(int* raw) {
+    std::unique_ptr<int> p(raw);
+    auto q = std::move(p);
+    use_int(*p); // expected-warning {{use of object after std::move}}
+    (void)q;
+}
+
+void bad_uam_loop() {
+    std::string s("hello");
+    for (int i = 0; i < 3; ++i) {
+        consume_str_val(std::move(s)); // expected-warning {{use of object after std::move}}
+    }
+}
+
+void bad_uam_lambda_init_capture() {
+    std::string s("hello");
+    auto fn = [captured = std::move(s)]() { return captured.size(); };
+    use_int(static_cast<int>(s.size())); // expected-warning {{use of object after std::move}}
+    (void)fn;
+}
+
+void bad_uam_self_assign_after_move() {
+    std::string s("hello");
+    consume_str_val(std::move(s));
+    s = s; // expected-warning {{use of object after std::move}}
+}
+
+// Negative tests for Check (e):
+void ok_uam_reassigned() {
+    std::string s("hello");
+    consume_str_val(std::move(s));
+    s = std::string("world");
+    use_int(static_cast<int>(s.size()));
+}
+
+void ok_uam_clear() {
+    std::string s("hello");
+    consume_str_val(std::move(s));
+    s.clear();
+    use_int(static_cast<int>(s.size()));
+}
+
+void ok_uam_assign() {
+    std::string s("hello");
+    consume_str_val(std::move(s));
+    s.assign("reset");
+    use_int(static_cast<int>(s.size()));
+}
+
+void ok_uam_reset_unique_ptr(int* raw1, int* raw2) {
+    std::unique_ptr<int> p(raw1);
+    auto q = std::move(p);
+    p.reset(raw2);
+    use_int(*p);
+    (void)q;
+}
+
+void ok_uam_swap() {
+    std::string s("hello");
+    std::string other("fresh");
+    consume_str_val(std::move(s));
+    s.swap(other);
+    use_int(static_cast<int>(s.size()));
+}
+
+void ok_uam_self_transform() {
+    std::string s("hello");
+    s = transform_str(std::move(s));
+    use_int(static_cast<int>(s.size()));
+}
+
+void ok_uam_branch_return(bool cond) {
+    std::string s("hello");
+    if (cond) {
+        consume_str_val(std::move(s));
+        return;
+    }
+    use_int(static_cast<int>(s.size()));
+}
+
+void ok_uam_branch_noreturn(bool cond) {
+    std::string s("hello");
+    if (cond) {
+        consume_str_val(std::move(s));
+        die_now();
+    }
+    use_int(static_cast<int>(s.size()));
+}
+
+void ok_uam_const_ref_not_consumed() {
+    std::string s("hello");
+    borrow_str_const(std::move(s));
+    use_int(static_cast<int>(s.size()));
+}
+
+void ok_uam_scalar_and_pod() {
+    int x = 1;
+    int y = std::move(x);
+    Pod p{1, 2};
+    Pod q = std::move(p);
+    use_int(x + y + p.a + q.b);
+}
+
+void ok_uam_loop_local_decl() {
+    for (int i = 0; i < 3; ++i) {
+        std::string s("iter");
+        consume_str_val(std::move(s));
+    }
+}
+
+void ok_uam_unevaluated_sizeof() {
+    std::string s("hello");
+    consume_str_val(std::move(s));
+    (void)sizeof(s);
+}
+
+struct ResettableBox {
+    int val = 0;
+    ResettableBox() = default;
+    ~ResettableBox() {}
+    ResettableBox(ResettableBox&& o) noexcept : val(o.val) { o.val = 0; }
+    ResettableBox& operator=(ResettableBox&& o) noexcept {
+        val = o.val;
+        o.val = 0;
+        return *this;
+    }
+    void emplace(int v) { val = v; }
+    int get() const { return val; }
+};
+
+void ok_uam_emplace() {
+    ResettableBox b;
+    ResettableBox c(std::move(b));
+    b.emplace(42);
+    use_int(b.get() + c.get());
+}
+
+template <typename T>
+void bad_uam_template(T val) {
+    T moved_to(std::move(val));
+    use_int(static_cast<int>(val.size())); // expected-warning {{use of object after std::move}}
+    (void)moved_to;
+}
+
+void trigger_uam_template() {
+    bad_uam_template(std::string("a"));
+    bad_uam_template(std::vector<int>{});
+}
+
+void bad_nested_generic_lambda_uam() {
+    auto outer = [](auto v) {
+        auto inner = [](auto w) {
+            std::string s("hi");
+            std::string t = std::move(s);
+            (void)t;
+            (void)w;
+            return s.size(); // expected-warning {{use of object after std::move}}
+        };
+        return inner(v);
+    };
+    (void)outer(1);
+    (void)outer(2.0);
+}
+
+}  // namespace lifetime_ext_tests

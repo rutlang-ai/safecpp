@@ -1869,23 +1869,68 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return false;
     }
 
-    std::optional<OptPlaceKey> extract_opt_place(const Expr* e,
-                                                 bool allow_deref,
-                                                 const OptCfgState& st) {
-        e = strip_place_casts(e);
-        if (!e) return std::nullopt;
-
-        if (const auto* call = dyn_cast<CallExpr>(e)) {
-            if (const FunctionDecl* callee = call->getDirectCallee()) {
-                if (callee->isInStdNamespace() && callee->getIdentifier()) {
-                    const llvm::StringRef name = callee->getName();
-                    if ((name == "move" || name == "forward") && call->getNumArgs() == 1) {
-                        return extract_opt_place(call->getArg(0), allow_deref, st);
+    static const Expr* unwrap_place_identity(const Expr* e) {
+        while (e) {
+            e = strip_place_casts(e);
+            if (!e) return nullptr;
+            if (const auto* call = dyn_cast<CallExpr>(e)) {
+                if (const FunctionDecl* callee = call->getDirectCallee()) {
+                    if (callee->isInStdNamespace() && callee->getIdentifier()) {
+                        const llvm::StringRef name = callee->getName();
+                        if ((name == "move" || name == "forward") && call->getNumArgs() == 1) {
+                            e = call->getArg(0);
+                            continue;
+                        }
                     }
                 }
             }
-            return std::nullopt;
+            if (const auto* sc = dyn_cast<CXXStaticCastExpr>(e); sc && sc->isGLValue()) {
+                const CastKind ck = sc->getCastKind();
+                if (ck == CK_NoOp || ck == CK_DerivedToBase ||
+                    ck == CK_UncheckedDerivedToBase || ck == CK_BaseToDerived) {
+                    e = sc->getSubExpr();
+                    continue;
+                }
+            }
+            break;
         }
+        return e;
+    }
+
+    static bool is_this_object_expr(const Expr* e) {
+        e = unwrap_place_identity(e);
+        if (!e) return false;
+        if (isa<CXXThisExpr>(e)) return true;
+        if (const auto* uo = dyn_cast<UnaryOperator>(e); uo && uo->getOpcode() == UO_Deref) {
+            const Expr* sub = unwrap_place_identity(uo->getSubExpr());
+            return sub && isa<CXXThisExpr>(sub);
+        }
+        return false;
+    }
+
+    void invalidate_receiver_object(const Expr* raw_obj, OptCfgState& st) {
+        const Expr* obj = unwrap_place_identity(raw_obj);
+        if (!obj) return;
+        if (const Expr* addr_target = unwrap_addr_of_expr(obj)) {
+            obj = unwrap_place_identity(addr_target);
+            if (!obj) return;
+        }
+        if (is_this_object_expr(obj)) {
+            st.invalidate_fields_of(nullptr);
+        } else if (auto pk = extract_opt_place(obj, true, st)) {
+            st.invalidate_place_tree(*pk);
+        } else if (const auto* dre = dyn_cast<DeclRefExpr>(obj)) {
+            if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
+                st.invalidate_fields_of(vd);
+            }
+        }
+    }
+
+    std::optional<OptPlaceKey> extract_opt_place(const Expr* e,
+                                                 bool allow_deref,
+                                                 const OptCfgState& st) {
+        e = unwrap_place_identity(e);
+        if (!e) return std::nullopt;
 
         if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
             if (bo->getOpcode() == BO_Assign) {
@@ -2652,7 +2697,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 st.invalidate_escaped_places();
             }
 
-            if (!param_ty.isNull() && param_ty->isLValueReferenceType() &&
+            if (!param_ty.isNull() && param_ty->isReferenceType() &&
                 !param_ty.getNonReferenceType().isConstQualified()) {
                 const QualType ref_ty = param_ty.getNonReferenceType();
                 if (is_optional_like_type(ref_ty)) {
@@ -2665,15 +2710,26 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 } else if (ref_ty->isBooleanType()) {
                     invalidate_escaped_bools_in_expr(arg, st);
                 } else if (ref_ty->isPointerType()) {
-                    if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(strip_place_casts(arg))) {
+                    if (auto pk = extract_opt_place(arg, false, st)) {
+                        if (pk->field1 == nullptr && pk->base) {
+                            st.invalidate_fields_of(pk->base);
+                            st.detach_ref_aliases_to_base(pk->base);
+                        } else {
+                            st.invalidate_place_tree(*pk);
+                        }
+                    } else if (const auto* dre =
+                                   dyn_cast_or_null<DeclRefExpr>(unwrap_place_identity(arg))) {
                         if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
                             st.invalidate_fields_of(vd);
                             st.detach_ref_aliases_to_base(vd);
                         }
                     }
+                } else if (is_this_object_expr(arg)) {
+                    st.invalidate_fields_of(nullptr);
                 } else if (auto pk = extract_opt_place(arg, true, st)) {
                     st.invalidate_place_tree(*pk);
-                } else if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(strip_place_casts(arg))) {
+                } else if (const auto* dre =
+                               dyn_cast_or_null<DeclRefExpr>(unwrap_place_identity(arg))) {
                     if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
                         st.invalidate_fields_of(vd);
                     }
@@ -2773,18 +2829,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 }
             }
             if (md && !md->isConst()) {
-                const Expr* obj = strip_place_casts(mcall->getImplicitObjectArgument());
-                if (obj) {
-                    if (isa<CXXThisExpr>(obj)) {
-                        st.invalidate_fields_of(nullptr);
-                    } else if (auto pk = extract_opt_place(obj, true, st)) {
-                        st.invalidate_place_tree(*pk);
-                    } else if (const auto* dre = dyn_cast<DeclRefExpr>(obj)) {
-                        if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
-                            st.invalidate_fields_of(vd);
-                        }
-                    }
-                }
+                invalidate_receiver_object(mcall->getImplicitObjectArgument(), st);
             }
         }
 
@@ -2811,6 +2856,14 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                         st.set_place(*pk, rhs_state);
                         return;
                     }
+                }
+            }
+            if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(callee);
+                md && !md->isConst() && ocall->getNumArgs() >= 1) {
+                const Expr* recv = ocall->getArg(0);
+                if (!is_optional_like_type(recv->getType()) &&
+                    !is_optional_like_record(md->getParent())) {
+                    invalidate_receiver_object(recv, st);
                 }
             }
         }
@@ -3043,7 +3096,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                             if (idx >= ile->getNumInits()) break;
                             const Expr* init = ile->getInit(idx++);
                             const QualType fty = fd->getType();
-                            if (fty->isLValueReferenceType() &&
+                            if (fty->isReferenceType() &&
                                 !fty.getNonReferenceType().isConstQualified()) {
                                 const QualType nr_ty = fty.getNonReferenceType();
                                 if (nr_ty->isBooleanType()) {

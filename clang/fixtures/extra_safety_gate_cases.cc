@@ -1396,6 +1396,192 @@ bool bad_nested_std_optional_nullopt_outer() {
     return outer->has_value();  // expected-warning {{unchecked dereference of optional/expected value}}
 }
 
+// Mutating overloaded member operators & mutable rvalue-reference escape invalidation.
+struct OptHolder {
+    std::optional<int> opt;
+    int arr[2] = {};
+
+    OptHolder& operator+=(int) {
+        opt.reset();
+        return *this;
+    }
+    void operator()() { opt.reset(); }
+    int& operator[](int i) { return arr[i]; }
+    const int& operator[](int i) const { return arr[i]; }
+    bool operator==(const OptHolder& o) const { return opt == o.opt; }
+
+    int bad_self_assign(const OptHolder& empty) {
+        opt.emplace(1);
+        *this = empty;
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+};
+
+struct OuterOptHolder {
+    OptHolder inner;
+};
+
+struct PairOptHolder {
+    OptHolder a;
+    OptHolder b;
+};
+
+struct OptRrefConsumer {
+    explicit OptRrefConsumer(std::optional<int>&& o);
+};
+
+void clear_std_opt_rref(std::optional<int>&& o);
+void clear_std_exp_rref(std::expected<int, int>&& e);
+void consume_opt_holder_rref(OptHolder&& h);
+void read_const_opt_rref(const std::optional<int>&& o);
+void read_const_holder_rref(const OptHolder&& h);
+void force_true_rref(bool&& b);
+
+// Positive cases: mutating member operators on non-optional records (must warn)
+int bad_holder_copy_assign_invalidates_opt() {
+    OptHolder h;
+    h.opt.emplace(1);
+    OptHolder empty;
+    h = empty;
+    return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_holder_plus_assign_invalidates_opt() {
+    OptHolder h;
+    h.opt.emplace(1);
+    h += 1;
+    return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_holder_call_op_invalidates_opt() {
+    OptHolder h;
+    h.opt.emplace(1);
+    h();
+    return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_holder_nonconst_subscript_invalidates_opt() {
+    OptHolder h;
+    h.opt.emplace(1);
+    (void)h[0];
+    return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_holder_nested_field_assign_invalidates_opt() {
+    OuterOptHolder oh;
+    oh.inner.opt.emplace(1);
+    OptHolder empty;
+    oh.inner = empty;
+    return *oh.inner.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases: const member operators & unmodified operands (must NOT warn)
+int good_holder_const_ops_preserve_opt() {
+    OptHolder h;
+    h.opt.emplace(1);
+    OptHolder empty;
+    (void)(h == empty);
+    const OptHolder& ch = h;
+    (void)ch[0];
+    return *h.opt;
+}
+
+int good_holder_copy_assign_preserves_rhs_opt() {
+    OptHolder src;
+    src.opt.emplace(2);
+    OptHolder dst;
+    dst = src;
+    return *src.opt;
+}
+
+int good_holder_sibling_field_preserved() {
+    PairOptHolder p;
+    p.a.opt.emplace(1);
+    p.b.opt.emplace(2);
+    OptHolder empty;
+    p.a = empty;
+    return *p.b.opt;
+}
+
+// Positive cases: mutable rvalue-reference escapes (must warn)
+int bad_opt_mutable_rref_move() {
+    std::optional<int> opt = 1;
+    clear_std_opt_rref(std::move(opt));
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_mutable_rref_static_cast() {
+    std::optional<int> opt = 1;
+    clear_std_opt_rref(static_cast<std::optional<int>&&>(opt));
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_expected_mutable_rref_move() {
+    std::expected<int, int> exp = 1;
+    clear_std_exp_rref(std::move(exp));
+    return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_holder_mutable_rref_move() {
+    OptHolder h;
+    h.opt.emplace(1);
+    consume_opt_holder_rref(std::move(h));
+    return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_holder_move_ctor_invalidates_src() {
+    OptHolder h;
+    h.opt.emplace(1);
+    OptHolder h2(std::move(h));
+    (void)h2;
+    return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_holder_move_assign_invalidates_src() {
+    OptHolder src;
+    src.opt.emplace(1);
+    OptHolder dst;
+    dst = std::move(src);
+    return *src.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_rref_ctor_consumer() {
+    std::optional<int> opt = 1;
+    OptRrefConsumer c(std::move(opt));
+    (void)c;
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_cached_bool_mutable_rref(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    force_true_rref(std::move(ok));
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+// Negative cases: const rvalue-reference & std::optional move ctor (must NOT warn)
+int good_opt_const_rref_move() {
+    std::optional<int> opt = 1;
+    read_const_opt_rref(std::move(opt));
+    return *opt;
+}
+
+int good_holder_const_rref_move() {
+    OptHolder h;
+    h.opt.emplace(1);
+    read_const_holder_rref(std::move(h));
+    return *h.opt;
+}
+
+int good_std_opt_move_ctor_preserves_src() {
+    std::optional<int> opt = 1;
+    std::optional<int> opt2(std::move(opt));
+    (void)opt2;
+    return *opt;
+}
+
 // ============================================================================
 // 9a. SAFECPP_OUT_PARAM definite-write check via CFG
 // ============================================================================

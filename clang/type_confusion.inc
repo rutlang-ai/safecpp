@@ -5043,6 +5043,13 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         llvm::DenseSet<const Stmt*> empty_cfg;
                         StmtFlow init_flow(self, fn, init_state, /*diagnose=*/true, empty_cfg, pre,
                                            vd->getInit());
+                        const QualType vtype = vd->getType().getCanonicalType();
+                        const RecordDecl* init_rd = vtype->getAsRecordDecl();
+                        if (init_rd && !init_rd->isUnion() && record_contains_union(init_rd)) {
+                            PathKey prefix;
+                            prefix.root = vd->getCanonicalDecl();
+                            init_flow.set_aggregate_prefix(std::move(prefix));
+                        }
                         init_flow.TraverseStmt(vd->getInit());
                         init_flow.process_reference_binding(vd->getInit(),
                                                             vd->getType().getCanonicalType());

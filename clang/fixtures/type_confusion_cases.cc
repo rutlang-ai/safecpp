@@ -7494,6 +7494,19 @@ const float& ok_conditional_reference_return_branch_sensitive(bool c) {
 // and zero-offset bases in a data-bearing standard-layout derived class.
 namespace review22_regressions {
 union DefaultRefUnion { int a; float b; };
+struct StaticLocalAggregate {
+    DefaultRefUnion u;
+    int n;
+};
+int ok_static_local_aggregate_initializer_reads_prior_union_field() {
+    static constexpr StaticLocalAggregate h{{.a = 42}, h.u.a};
+    return h.n;
+}
+int bad_static_local_aggregate_initializer_reads_inactive_union_field() {
+    static const StaticLocalAggregate h{{.a = 42}, static_cast<int>(h.u.b)};  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+    return h.n;
+}
+
 struct DefaultRefAggregate {
     DefaultRefUnion u{.a = 1};
     const int& r = u.a;

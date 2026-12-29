@@ -1518,6 +1518,114 @@ void test_r7_eval_typeid_bad(std::atomic<int>& a) {
         self.assertIn('concurrency=1', out_r7_tid)
         self.assertIn('invalid memory_order for atomic load', out_r7_tid)
 
+        # 10) Real <csignal>/<cstdio>/<mutex>: round-8 regressions for
+        #     alternative unique_lock guard targets across CFG joins and
+        #     constant function-pointer aliases for signal handlers.
+        r8_src = self.root / 'round8_real.cc'
+        r8_src.write_text('''#include "safecpp/concurrency.h"
+#include <csignal>
+#include <cstdio>
+#include <mutex>
+
+volatile std::sig_atomic_t g_r8_flag = 0;
+
+void r8_safe_handler(int) { g_r8_flag = 1; }
+void r8_unsafe_handler(int) { std::puts("unsafe"); }
+void r8_unsafe_handler_2(int) { std::puts("unsafe 2"); }
+void r8_unregistered_unsafe(int) { std::puts("never registered"); }
+
+void test_r8_ok(std::mutex& m1, std::mutex& m2, std::mutex& m3, bool b) {
+    {
+        std::unique_lock<std::mutex> g;
+        if (b) {
+            g = std::unique_lock<std::mutex>(m1);
+        } else {
+            g = std::unique_lock<std::mutex>(m2);
+        }
+    }
+    {
+        std::unique_lock<std::mutex> g;
+        if (b) {
+            g = std::unique_lock<std::mutex>(m1);
+        }
+    }
+    {
+        std::unique_lock<std::mutex> g;
+        if (b) {
+            g = std::unique_lock<std::mutex>(m1);
+        } else {
+            g = std::unique_lock<std::mutex>(m2);
+        }
+        g.unlock();
+        m1.lock();
+        m1.unlock();
+        m2.lock();
+        m2.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g;
+        if (b) {
+            g = std::unique_lock<std::mutex>(m1);
+        } else {
+            g = std::unique_lock<std::mutex>(m2);
+        }
+        g = std::unique_lock<std::mutex>(m3);
+        m1.lock();
+        m1.unlock();
+        m2.lock();
+        m2.unlock();
+    }
+    constexpr auto safe_alias = r8_safe_handler;
+    std::signal(SIGINT, safe_alias);
+    void (*mut_h)(int) = r8_unregistered_unsafe;
+    mut_h = r8_safe_handler;
+    std::signal(SIGINT, mut_h);
+}
+
+#ifdef TEST_BAD_R8_JOIN_LEAK
+void test_r8_join_release_leak(std::mutex& m1, std::mutex& m2, bool b) {
+    std::unique_lock<std::mutex> g;
+    if (b) {
+        g = std::unique_lock<std::mutex>(m1);
+    } else {
+        g = std::unique_lock<std::mutex>(m2);
+    }
+    (void)g.release();
+    m1.unlock();
+}
+
+void test_r8_join_branch_release_leak(std::mutex& m1, std::mutex& m2, bool b) {
+    std::unique_lock<std::mutex> g;
+    if (b) {
+        g = std::unique_lock<std::mutex>(m1);
+        (void)g.release();
+    } else {
+        g = std::unique_lock<std::mutex>(m2);
+    }
+}
+#endif
+
+#ifdef TEST_BAD_R8_SIG_ALIAS
+void test_r8_sig_alias_bad(bool b) {
+    constexpr auto h1 = r8_unsafe_handler;
+    std::signal(SIGINT, h1);
+    void (*const h2)(int) = +[](int) { std::puts("unsafe lambda alias"); };
+    std::signal(SIGINT, h2);
+    static constexpr auto h3 = r8_unsafe_handler_2;
+    std::signal(SIGINT, b ? h3 : r8_safe_handler);
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r8_src)
+        out_r8_leak = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                   r8_src, '--', '-DTEST_BAD_R8_JOIN_LEAK')
+        self.assertIn('concurrency=2', out_r8_leak)
+        self.assertIn('mutex locked without matching unlock on exit path', out_r8_leak)
+        out_r8_sig = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                  r8_src, '--', '-DTEST_BAD_R8_SIG_ALIAS')
+        self.assertIn('concurrency=3', out_r8_sig)
+        self.assertIn('call to non-async-signal-safe operation inside signal handler', out_r8_sig)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

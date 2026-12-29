@@ -2671,4 +2671,409 @@ void test_evaluated_typeid_and_decltype_init_bad(std::atomic<int>& a, std::mutex
     (void)v;
 } // expected-warning {{mutex locked without matching unlock on exit path}}
 
+// ===========================================================================
+// Round 8 regressions:
+// 1. Preserve alternative guard targets across CFG joins
+// 2. Resolve constant function-pointer aliases for signal handlers
+// ===========================================================================
+
+void cfg_joined_guard_targets_ok(std::mutex& m1,
+                                 std::mutex& m2,
+                                 std::mutex& m3,
+                                 std::recursive_mutex& rm,
+                                 bool b,
+                                 int mode,
+                                 int n) {
+    // 1. Two-branch acquisition of different mutexes released by ~g().
+    {
+        std::unique_lock<std::mutex> g;
+        if (b) {
+            g = std::unique_lock<std::mutex>(m1);
+        } else {
+            g = std::unique_lock<std::mutex>(m2);
+        }
+        do_work();
+    }
+    // 2. Single-branch acquisition released by ~g().
+    {
+        std::unique_lock<std::mutex> g;
+        if (b) {
+            g = std::unique_lock<std::mutex>(m1);
+        }
+        do_work();
+    }
+    // 3. Explicit g.unlock() after branch join unlocks whichever mutex was acquired.
+    {
+        std::unique_lock<std::mutex> g;
+        if (b) {
+            g = std::unique_lock<std::mutex>(m1);
+        } else {
+            g = std::unique_lock<std::mutex>(m2);
+        }
+        g.unlock();
+        m1.lock();
+        m1.unlock();
+        m2.lock();
+        m2.unlock();
+    }
+    // 4. Three-way branch join across three distinct mutexes.
+    {
+        std::unique_lock<std::mutex> g;
+        if (mode == 0) {
+            g = std::unique_lock<std::mutex>(m1);
+        } else if (mode == 1) {
+            g = std::unique_lock<std::mutex>(m2);
+        } else {
+            g = std::unique_lock<std::mutex>(m3);
+        }
+        do_work();
+    }
+    // 5. Move-assigning g to m3 after a join releases prior targets m1/m2 first.
+    {
+        std::unique_lock<std::mutex> g;
+        if (b) {
+            g = std::unique_lock<std::mutex>(m1);
+        } else {
+            g = std::unique_lock<std::mutex>(m2);
+        }
+        g = std::unique_lock<std::mutex>(m3);
+        m1.lock();
+        m1.unlock();
+        m2.lock();
+        m2.unlock();
+    }
+    // 6. Swapping a joined guard into an inner guard releases both prior targets.
+    {
+        std::unique_lock<std::mutex> a;
+        if (b) {
+            a = std::unique_lock<std::mutex>(m1);
+        } else {
+            a = std::unique_lock<std::mutex>(m2);
+        }
+        {
+            std::unique_lock<std::mutex> inner;
+            a.swap(inner);
+        }
+        m1.lock();
+        m1.unlock();
+        m2.lock();
+        m2.unlock();
+    }
+    // 7. Single-branch acquisition with owns_lock()-guarded release + unlock.
+    {
+        std::unique_lock<std::mutex> g;
+        if (b) {
+            g = std::unique_lock<std::mutex>(m1);
+        }
+        if (g.owns_lock()) {
+            auto* p = g.release();
+            p->unlock();
+        }
+    }
+    // 8. Branch releasing m1 and manually unlocking it while else owns m2.
+    {
+        std::unique_lock<std::mutex> g;
+        if (b) {
+            g = std::unique_lock<std::mutex>(m1);
+            (void)g.release();
+            m1.unlock();
+        } else {
+            g = std::unique_lock<std::mutex>(m2);
+        }
+    }
+    // 9. Deferred lock on alternative mutexes followed by g.lock() / g.try_lock().
+    {
+        std::unique_lock<std::mutex> g;
+        if (b) {
+            g = std::unique_lock<std::mutex>(m1, std::defer_lock);
+        } else {
+            g = std::unique_lock<std::mutex>(m2, std::defer_lock);
+        }
+        g.lock();
+    }
+    {
+        std::unique_lock<std::mutex> g;
+        if (b) {
+            g = std::unique_lock<std::mutex>(m1, std::defer_lock);
+        } else {
+            g = std::unique_lock<std::mutex>(m2, std::defer_lock);
+        }
+        if (g.try_lock()) {
+            do_work();
+        }
+    }
+    // 10. Conditional nested recursive_mutex guard under an outer lock.
+    {
+        rm.lock();
+        {
+            std::unique_lock<std::recursive_mutex> g;
+            if (b) {
+                g = std::unique_lock<std::recursive_mutex>(rm);
+            }
+        }
+        rm.unlock();
+    }
+    // 11. Loop reassigning a single guard across branches.
+    {
+        std::unique_lock<std::mutex> g;
+        for (int i = 0; i < n; ++i) {
+            if (b) {
+                g = std::unique_lock<std::mutex>(m1);
+            } else {
+                g = std::unique_lock<std::mutex>(m2);
+            }
+        }
+    }
+}
+
+std::unique_lock<std::mutex> cfg_joined_guard_return_ok(std::mutex& m1,
+                                                        std::mutex& m2,
+                                                        bool b) {
+    std::unique_lock<std::mutex> g;
+    if (b) {
+        g = std::unique_lock<std::mutex>(m1);
+    } else {
+        g = std::unique_lock<std::mutex>(m2);
+    }
+    return g;
+}
+
+void cfg_joined_guard_release_both_leak_bad(std::mutex& m1, std::mutex& m2, bool b) {
+    std::unique_lock<std::mutex> g;
+    if (b) {
+        g = std::unique_lock<std::mutex>(m1);
+    } else {
+        g = std::unique_lock<std::mutex>(m2);
+    }
+    (void)g.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_joined_guard_release_partial_unlock_leak_bad(std::mutex& m1, std::mutex& m2, bool b) {
+    std::unique_lock<std::mutex> g;
+    if (b) {
+        g = std::unique_lock<std::mutex>(m1);
+    } else {
+        g = std::unique_lock<std::mutex>(m2);
+    }
+    (void)g.release();
+    m1.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_joined_guard_branch_release_leak_bad(std::mutex& m1, std::mutex& m2, bool b) {
+    std::unique_lock<std::mutex> g;
+    if (b) {
+        g = std::unique_lock<std::mutex>(m1);
+        (void)g.release();
+    } else {
+        g = std::unique_lock<std::mutex>(m2);
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_joined_guard_branch_release_then_unlock_leak_bad(std::mutex& m1,
+                                                          std::mutex& m2,
+                                                          bool b) {
+    std::unique_lock<std::mutex> g;
+    if (b) {
+        g = std::unique_lock<std::mutex>(m1);
+        (void)g.release();
+    } else {
+        g = std::unique_lock<std::mutex>(m2);
+    }
+    g.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_joined_guard_raw_vs_guard_leak_bad(std::mutex& m1, bool b) {
+    std::unique_lock<std::mutex> g;
+    if (b) {
+        m1.lock();
+    } else {
+        g = std::unique_lock<std::mutex>(m1);
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_joined_guard_single_branch_release_leak_bad(std::mutex& m1, bool b) {
+    std::unique_lock<std::mutex> g;
+    if (b) {
+        g = std::unique_lock<std::mutex>(m1);
+    }
+    (void)g.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_joined_guard_swap_then_release_leak_bad(std::mutex& m1, std::mutex& m2, bool b) {
+    std::unique_lock<std::mutex> a;
+    std::unique_lock<std::mutex> c;
+    if (b) {
+        a = std::unique_lock<std::mutex>(m1);
+    } else {
+        a = std::unique_lock<std::mutex>(m2);
+    }
+    a.swap(c);
+    (void)c.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void cfg_joined_guard_double_lock_after_join_bad(std::mutex& m1, std::mutex& m2, bool b) {
+    std::unique_lock<std::mutex> g;
+    if (b) {
+        g = std::unique_lock<std::mutex>(m1);
+    } else {
+        g = std::unique_lock<std::mutex>(m2);
+    }
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+}
+
+void cfg_joined_guard_recursive_raw_vs_guard_leak_bad(std::recursive_mutex& rm, bool b) {
+    rm.lock();
+    {
+        std::unique_lock<std::recursive_mutex> g;
+        if (b) {
+            g = std::unique_lock<std::recursive_mutex>(rm);
+        } else {
+            rm.lock();
+        }
+    }
+    rm.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void sig_r8_unsafe_direct_alias(int) {
+    puts("unsafe via constexpr alias"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+void sig_r8_unsafe_chained_alias(int) {
+    puts("unsafe via chained alias"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+void sig_r8_unsafe_ref_alias(int) {
+    puts("unsafe via const ref alias"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+void sig_r8_unsafe_fn_ref_alias(int) {
+    puts("unsafe via fn ref alias"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+void sig_r8_unsafe_static_member(int) {
+    puts("unsafe via static member"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+void sig_r8_unsafe_ternary_a(int) {
+    puts("unsafe via ternary a"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+void sig_r8_unsafe_ternary_b(int) {
+    puts("unsafe via ternary b"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+void sig_r8_unsafe_sigaction_alias(int, siginfo_t*, void*) {
+    puts("unsafe via sa_sigaction alias"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+void sig_r8_unsafe_constexpr_helper(int) {
+    puts("unsafe via constexpr helper"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+void sig_r8_unsafe_extern_const(int) {
+    puts("unsafe via extern const"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+void sig_r8_safe_handler(int) {
+    g_sig_flag = 1;
+}
+
+void sig_r8_unregistered_unsafe_1(int) {
+    puts("not registered: constant ternary false branch");
+}
+
+void sig_r8_unregistered_unsafe_2(int) {
+    puts("not registered: overwritten mutable fptr");
+}
+
+void sig_r8_unregistered_unsafe_3(int) {
+    puts("not registered: default param");
+}
+
+struct SignalHandlerHolderR8 {
+    static constexpr sighandler_t kUnsafe = sig_r8_unsafe_static_member;
+    static constexpr sighandler_t kSafe = sig_r8_safe_handler;
+};
+
+constexpr sighandler_t get_r8_unsafe_handler() { return sig_r8_unsafe_constexpr_helper; }
+
+extern void (*const g_r8_extern_handler)(int);
+
+static constexpr auto g_r8_chain_1 = sig_r8_unsafe_chained_alias;
+static constexpr auto g_r8_chain_2 = g_r8_chain_1;
+
+void test_signal_const_alias_bad(bool cond) {
+    constexpr auto h1 = sig_r8_unsafe_direct_alias;
+    signal(2, h1);
+
+    void (*const h_lam)(int) = +[](int) {
+        puts("unsafe via const lambda fptr"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    };
+    signal(2, h_lam);
+
+    constexpr auto h_lam_constexpr = +[](int) {
+        puts("unsafe via constexpr lambda fptr"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    };
+    signal(2, *h_lam_constexpr);
+
+    signal(2, g_r8_chain_2);
+
+    const sighandler_t& ref_alias = sig_r8_unsafe_ref_alias;
+    signal(2, ref_alias);
+
+    void (&fn_ref)(int) = sig_r8_unsafe_fn_ref_alias;
+    signal(2, fn_ref);
+
+    SignalHandlerHolderR8 holder{};
+    signal(2, holder.kUnsafe);
+
+    constexpr auto h_ta = sig_r8_unsafe_ternary_a;
+    constexpr auto h_tb = sig_r8_unsafe_ternary_b;
+    signal(2, cond ? h_ta : h_tb);
+
+    void (*const sa_fn)(int, siginfo_t*, void*) = sig_r8_unsafe_sigaction_alias;
+    struct sigaction sa{};
+    sa.sa_handler = h1;
+    sa.sa_sigaction = sa_fn;
+    struct sigaction sa_init = {
+        .sa_handler = g_r8_extern_handler,
+    };
+    (void)sa;
+    (void)sa_init;
+
+    constexpr auto h_helper = get_r8_unsafe_handler();
+    signal(2, h_helper);
+}
+
+void (*const g_r8_extern_handler)(int) = sig_r8_unsafe_extern_const;
+
+void test_signal_const_alias_param_ok(sighandler_t const h = sig_r8_unregistered_unsafe_3) {
+    signal(2, h);
+}
+
+void test_signal_const_alias_ok() {
+    constexpr auto safe_h = sig_r8_safe_handler;
+    signal(2, safe_h);
+
+    void (*const safe_lam)(int) = +[](int) { g_sig_flag = 2; };
+    signal(2, safe_lam);
+
+    constexpr bool kUseSafe = true;
+    signal(2, kUseSafe ? sig_r8_safe_handler : sig_r8_unregistered_unsafe_1);
+
+    // Mutable function pointers (and const references to them) must not be
+    // assumed constant.
+    sighandler_t mut_h = sig_r8_unregistered_unsafe_2;
+    const auto& mut_ref = mut_h;
+    mut_h = sig_r8_safe_handler;
+    signal(2, mut_h);
+    signal(2, mut_ref);
+
+    constexpr sighandler_t null_h = nullptr;
+    signal(2, null_h);
+
+    signal(2, SignalHandlerHolderR8::kSafe);
+}
+
 #pragma clang diagnostic pop

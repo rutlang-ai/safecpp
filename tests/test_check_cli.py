@@ -948,6 +948,25 @@ void test_stronger_fail(std::atomic<int>& a) {
     int exp = 0;
     (void)a.compare_exchange_weak(exp, 1, std::memory_order_relaxed, std::memory_order_acquire);
     (void)a.compare_exchange_strong(exp, 2, std::memory_order_acquire, std::memory_order_seq_cst);
+    (void)a.compare_exchange_weak(exp, 3, std::memory_order_release, std::memory_order_acquire);
+    (void)a.compare_exchange_strong(exp, 4, std::memory_order_release, std::memory_order_consume);
+    (void)std::atomic_compare_exchange_weak_explicit(
+        &a, &exp, 5, std::memory_order_release, std::memory_order_acquire);
+    (void)std::atomic_compare_exchange_strong_explicit(
+        &a, &exp, 6, std::memory_order_release, std::memory_order_consume);
+}
+void test_valid_cpp14(std::atomic<int>& a) {
+    int exp = 0;
+    (void)a.compare_exchange_weak(exp, 1, std::memory_order_relaxed, std::memory_order_relaxed);
+    (void)a.compare_exchange_weak(exp, 2, std::memory_order_release, std::memory_order_relaxed);
+    (void)a.compare_exchange_strong(exp, 3, std::memory_order_consume, std::memory_order_consume);
+    (void)a.compare_exchange_strong(exp, 4, std::memory_order_acquire, std::memory_order_acquire);
+    (void)a.compare_exchange_weak(exp, 5, std::memory_order_acq_rel, std::memory_order_acquire);
+    (void)a.compare_exchange_strong(exp, 6, std::memory_order_seq_cst, std::memory_order_seq_cst);
+    (void)std::atomic_compare_exchange_weak_explicit(
+        &a, &exp, 7, std::memory_order_release, std::memory_order_relaxed);
+    (void)std::atomic_compare_exchange_strong_explicit(
+        &a, &exp, 8, std::memory_order_acq_rel, std::memory_order_consume);
 }
 #ifdef TEST_ILLEGAL_FAIL
 void test_illegal_fail(std::atomic<int>& a) {
@@ -957,12 +976,12 @@ void test_illegal_fail(std::atomic<int>& a) {
 }
 #endif
 ''')
-        # C++14: stronger failure order than success order warns (2 findings).
+        # C++14: stronger or incomparable failure order warns (6 findings; test_valid_cpp14 is clean).
         out14 = self.run_cli(1, '--std', 'c++14', '--checks', 'concurrency', cmpxchg)
-        self.assertIn('concurrency=2', out14)
+        self.assertIn('concurrency=6', out14)
         self.assertIn('invalid failure memory_order for atomic compare_exchange', out14)
 
-        # C++17 and C++23 (P0418R2): stronger failure order is valid (0 findings).
+        # C++17 and C++23 (P0418R2): stronger/incomparable acquire/consume failure order is valid (0 findings).
         self.run_cli(0, '--std', 'c++17', '--checks', 'concurrency', cmpxchg)
         self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', cmpxchg)
 

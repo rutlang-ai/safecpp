@@ -1205,9 +1205,15 @@ class ThreadDetachDetector : public RecursiveASTVisitor<ThreadDetachDetector> {
 public:
     explicit ThreadDetachDetector(const ASTContext& ctx) : ctx(ctx) {}
 
-    // Do not cross into nested lambdas or local classes; they are scanned as
-    // separate FunctionDecls.
-    bool TraverseLambdaExpr(LambdaExpr*) { return true; }
+    // Do not cross into nested lambda bodies or local classes; they are scanned as
+    // separate FunctionDecls. Capture initializers execute in the enclosing function.
+    bool TraverseLambdaExpr(LambdaExpr* le) {
+        if (!le) return true;
+        for (Expr* init : le->capture_inits()) {
+            if (init && !TraverseStmt(init)) return false;
+        }
+        return true;
+    }
     bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
 
     // Skip unevaluated operands (sizeof, alignof, noexcept, decltype, typeof,
@@ -1276,7 +1282,13 @@ public:
         const llvm::SmallPtrSetImpl<const CXXConstructExpr*>& detached_ctors)
         : ctx(ctx), detached_ctors(detached_ctors) {}
 
-    bool TraverseLambdaExpr(LambdaExpr*) { return true; }
+    bool TraverseLambdaExpr(LambdaExpr* le) {
+        if (!le) return true;
+        for (Expr* init : le->capture_inits()) {
+            if (init && !TraverseStmt(init)) return false;
+        }
+        return true;
+    }
     bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
 
     bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
@@ -1381,7 +1393,13 @@ public:
         llvm::SmallPtrSetImpl<const CXXConstructExpr*>& detached_ctors)
         : ctx(ctx), detached_ctors(detached_ctors) {}
 
-    bool TraverseLambdaExpr(LambdaExpr*) { return true; }
+    bool TraverseLambdaExpr(LambdaExpr* le) {
+        if (!le) return true;
+        for (Expr* init : le->capture_inits()) {
+            if (init && !TraverseStmt(init)) return false;
+        }
+        return true;
+    }
     bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
 
     bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
@@ -1558,17 +1576,20 @@ bool is_invalid_cmpxchg_failure_order(MemOrder success,
     // C++17 (P0418R2) allows compare_exchange failure order to be stronger than
     // success order (e.g. relaxed success with acquire failure).
     if (is_cpp17_or_later) return false;
-    // Pre-C++17: check if failure is strictly stronger than success in the C++
-    // memory order partial order:
+    // Pre-C++17: failure must be no stronger than success in the C++ memory
+    // order partial order (failure <= success):
     //   relaxed < consume < acquire < acq_rel < seq_cst
     //   relaxed < release < acq_rel < seq_cst
+    // In particular, release has no consume/acquire semantics, so when success
+    // is release only relaxed is valid as the failure order.
     switch (failure) {
         case MemOrder::Relaxed:
             return false;
         case MemOrder::Consume:
-            return success == MemOrder::Relaxed;
+            return success == MemOrder::Relaxed || success == MemOrder::Release;
         case MemOrder::Acquire:
-            return success == MemOrder::Relaxed || success == MemOrder::Consume;
+            return success == MemOrder::Relaxed || success == MemOrder::Consume ||
+                   success == MemOrder::Release;
         case MemOrder::SeqCst:
             return success != MemOrder::SeqCst;
         case MemOrder::Release:
@@ -2419,11 +2440,21 @@ public:
         // A pointer variable captured by reference in a nested lambda may be mutated.
         for (const LambdaCapture& cap : le->captures()) {
             if (cap.getCaptureKind() == LCK_ByRef && cap.capturesVariable()) {
-                if (const auto* vd = dyn_cast_or_null<VarDecl>(cap.getCapturedVar());
-                    vd && vd->getType()->isPointerType()) {
-                    mutated_ptrs.insert(vd->getCanonicalDecl());
+                if (const auto* vd = dyn_cast_or_null<VarDecl>(cap.getCapturedVar())) {
+                    if (vd->getType()->isPointerType()) {
+                        mutated_ptrs.insert(vd->getCanonicalDecl());
+                    } else if (vd->getType()->isLValueReferenceType() &&
+                               !vd->getType().getNonReferenceType().isConstQualified() &&
+                               vd->hasInit()) {
+                        mark_if_ptr_var(vd->getInit());
+                    }
                 }
             }
+        }
+        // Capture initializers execute in the enclosing function when the closure
+        // is constructed; traverse them while skipping the uninvoked lambda body.
+        for (Expr* init : le->capture_inits()) {
+            if (init && !TraverseStmt(init)) return false;
         }
         return true;
     }
@@ -2797,7 +2828,12 @@ void collect_sub_stmts(const Stmt* s, llvm::DenseSet<const Stmt*>& out) {
 
 void collect_unevaluated_stmts(const Stmt* s, llvm::DenseSet<const Stmt*>& out) {
     if (!s) return;
-    if (isa<LambdaExpr>(s)) return;
+    if (const auto* le = dyn_cast<LambdaExpr>(s)) {
+        for (const Expr* init : le->capture_inits()) {
+            if (init) collect_unevaluated_stmts(init, out);
+        }
+        return;
+    }
     if (isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) || isa<RequiresExpr>(s)) {
         collect_sub_stmts(s, out);
         return;
@@ -4120,7 +4156,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         bool is_top) {
         if (!s) return;
         if (!is_top && cfg_stmts.count(s)) return;
-        if (isa<LambdaExpr>(s) || isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) ||
+        if (const auto* le = dyn_cast<LambdaExpr>(s)) {
+            for (const Expr* init : le->capture_inits()) {
+                if (init) {
+                    eval_mutex_stmt(init, state, expr_guards, expr_mutex_ptrs, var_init_ctors,
+                                    mutated_ptrs, diagnose, cfg_stmts, false);
+                }
+            }
+            return;
+        }
+        if (isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) ||
             isa<RequiresExpr>(s)) {
             return;
         }
@@ -4823,7 +4868,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (!s) return;
         if (unevaluated_stmts.count(s)) return;
         if (!is_top && cfg_stmts.count(s)) return;
-        if (isa<LambdaExpr>(s) || isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) ||
+        if (const auto* le = dyn_cast<LambdaExpr>(s)) {
+            for (const Expr* init : le->capture_inits()) {
+                if (init) {
+                    eval_thread_stmt(init, state, handled_ctors, collect, cfg_stmts,
+                                     unevaluated_stmts, false);
+                }
+            }
+            return;
+        }
+        if (isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) ||
             isa<RequiresExpr>(s)) {
             return;
         }

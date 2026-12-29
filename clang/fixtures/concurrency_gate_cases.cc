@@ -4689,4 +4689,86 @@ void test_r13_release_ptr_reassigned_leak_bad(std::mutex& m, std::mutex& m2) {
     (void)b;
 } // expected-warning {{mutex locked without matching unlock on exit path}}
 
+// ===========================================================================
+// Round 14 regressions: lambda init-capture mutex/stack/detach detection &
+// C++17+ compare_exchange(release, acquire/consume) negative checks
+// ===========================================================================
+
+void test_r14_capture_init_try_lock_leak_bad(std::mutex& m) {
+    auto task = [ok = m.try_lock()]() { (void)ok; };
+    (void)task;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r14_capture_init_lock_comma_leak_bad(std::mutex& m) {
+    auto task = [p = (m.lock(), 1)]() { (void)p; };
+    (void)task;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r14_capture_init_scoped_lock_double_bad(std::mutex& m) {
+    auto task = [lk = std::scoped_lock<std::mutex, std::mutex>(m, m)]() { (void)lk; }; // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)task;
+}
+
+void test_r14_capture_init_unique_lock_after_lock_double_bad(std::mutex& m) {
+    m.lock();
+    auto task = [lk = std::unique_lock<std::mutex>(m)]() { (void)lk; }; // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)task;
+    m.unlock();
+}
+
+void test_r14_capture_init_mutex_clean_ok(std::mutex& m) {
+    // RAII unique_lock captured by value unlocks m when the closure dies.
+    {
+        auto task = [lk = std::unique_lock<std::mutex>(m)]() { (void)lk; };
+        (void)task;
+    }
+    // try_lock result recorded in outer bool and conditionally unlocked.
+    {
+        bool ok = false;
+        auto task = [x = (ok = m.try_lock())]() { (void)x; };
+        (void)task;
+        if (ok) m.unlock();
+    }
+    // Adopted lock transferred into lambda capture guard.
+    {
+        m.lock();
+        auto task = [lk = std::unique_lock<std::mutex>(m, std::adopt_lock)]() { (void)lk; };
+        (void)task;
+    }
+    // Unevaluated sizeof in capture init does not trigger lock analysis.
+    {
+        auto task = [n = sizeof(m.try_lock())]() { (void)n; };
+        (void)task;
+    }
+    // Uninvoked lambda body has its own balanced lock/unlock; enclosing fn is clean.
+    {
+        auto task = [&m]() {
+            m.lock();
+            m.unlock();
+        };
+        (void)task;
+    }
+}
+
+void test_r14_capture_init_spawn_stack_bad() {
+    int local = 7;
+    int* p = &local;
+    auto task = [x = (custom_spawn_ptr(p), 1)]() { (void)x; }; // expected-warning {{stack address or local reference passed across thread boundary}}
+    (void)task;
+}
+
+void test_r14_capture_init_detach_stack_bad() {
+    int local = 7;
+    std::thread t([&local]() { (void)local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto task = [x = (t.detach(), 1)]() { (void)x; };
+    (void)task;
+}
+
+void test_r14_cmpxchg_release_acquire_cpp17_plus_ok(std::atomic<int>& a) {
+    int exp = 0;
+    (void)a.compare_exchange_weak(exp, 1, std::memory_order_release, std::memory_order_acquire);
+    (void)a.compare_exchange_strong(exp, 2, std::memory_order_release, std::memory_order_consume);
+    (void)a.compare_exchange_weak(exp, 3, std::memory_order_release, std::memory_order_relaxed);
+}
+
 #pragma clang diagnostic pop

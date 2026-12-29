@@ -870,6 +870,357 @@ int good_opt_checks(TestOptional<int> opt,
     return sum;
 }
 
+// Optional/expected reference alias & cached boolean predicate invalidation cases.
+void clear_std_opt_ref(std::optional<int>& o);
+void clear_std_opt_ptr(std::optional<int>* o);
+std::optional<int>& get_unknown_opt_ref();
+
+struct OptBox {
+    std::optional<int> opt;
+};
+void mutate_opt_box(OptBox& b);
+
+void force_true(bool& b);
+void force_true_ptr(bool* b);
+void force_true_void_ptr(void* p);
+void read_const_bool_ref(const bool& b);
+void read_const_bool_ptr(const bool* b);
+
+// Positive cases: optional/expected reference aliases (must warn)
+int bad_opt_ref_alias_reset_original() {
+    std::optional<int> opt = 1;
+    auto& alias = opt;
+    alias.reset();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_ref_alias_nullopt_assign() {
+    std::optional<int> opt = 1;
+    auto& alias = opt;
+    alias = std::nullopt;
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_original_reset_deref_alias() {
+    std::optional<int> opt = 1;
+    auto& alias = opt;
+    opt.reset();
+    return *alias;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_const_ref_original_reset() {
+    std::optional<int> opt = 1;
+    const auto& alias = opt;
+    opt.reset();
+    return *alias;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_chained_ref_alias_reset() {
+    std::optional<int> opt = 1;
+    auto& r1 = opt;
+    auto& r2 = r1;
+    r2.reset();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_rvalue_ref_alias_reset() {
+    std::optional<int> opt = 1;
+    auto&& rref = std::move(opt);
+    rref.reset();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_ref_alias_callee_invalidates_original() {
+    std::optional<int> opt = 1;
+    auto& alias = opt;
+    clear_std_opt_ref(alias);
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_ref_alias_cached_bool_invalidated(std::optional<int> opt) {
+    auto& alias = opt;
+    bool ok = opt.has_value();
+    alias.reset();
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_expected_ref_alias_unexpected_assign() {
+    std::expected<int, int> exp = 1;
+    auto& alias = exp;
+    alias = std::unexpected(7);
+    return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_expected_const_ref_original_unexpected() {
+    std::expected<int, int> exp = 1;
+    const auto& alias = exp;
+    exp = std::unexpected(7);
+    return *alias;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_member_ref_alias_reset() {
+    OptBox b;
+    b.opt = 1;
+    auto& alias = b.opt;
+    alias.reset();
+    return *b.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_member_ref_box_mutated() {
+    OptBox b;
+    b.opt = 1;
+    auto& alias = b.opt;
+    mutate_opt_box(b);
+    return *alias;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_conditional_ref_alias_reset(bool cond) {
+    std::optional<int> a = 1;
+    std::optional<int> b = 2;
+    auto& alias = cond ? a : b;
+    alias.reset();
+    return *a;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_conditional_ref_alias_original_reset(bool cond) {
+    std::optional<int> a = 1;
+    std::optional<int> b = 2;
+    const auto& alias = cond ? a : b;
+    a.reset();
+    return *alias;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_ptr_escape_reset() {
+    std::optional<int> opt = 1;
+    auto* p = &opt;
+    p->reset();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_ptr_escape_callee_clear() {
+    std::optional<int> opt = 1;
+    auto* p = &opt;
+    clear_std_opt_ptr(p);
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_opt_ptr_rebound_detaches_ref(std::optional<int>* op1, std::optional<int>* op2) {
+    auto& r = *op1;
+    op1 = op2;
+    if (op1 && *op1) {
+        return *r;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_opt_unknown_ref_unchecked() {
+    auto& alias = get_unknown_opt_ref();
+    return *alias;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases: optional/expected reference aliases (must NOT warn)
+int good_opt_ref_alias_checks(std::optional<int> opt, std::expected<int, int> exp) {
+    int sum = 0;
+
+    {
+        auto& alias = opt;
+        if (alias) {
+            sum += *opt;
+        }
+    }
+    {
+        const auto& alias = opt;
+        if (alias.has_value()) {
+            sum += *opt;
+        }
+    }
+    {
+        const auto& alias = opt;
+        if (opt) {
+            sum += *alias;
+        }
+    }
+    {
+        std::optional<int> local;
+        auto& r1 = local;
+        auto& r2 = r1;
+        r2.emplace(42);
+        sum += *local;
+    }
+    {
+        auto& alias = opt;
+        bool ok = alias.has_value();
+        if (ok) {
+            sum += *opt;
+        }
+    }
+    {
+        const auto& alias = exp;
+        if (alias) {
+            sum += *exp;
+        }
+    }
+    {
+        OptBox b;
+        auto& alias = b.opt;
+        if (alias) {
+            sum += *b.opt;
+        }
+    }
+    {
+        const auto& temp = std::make_optional(5);
+        sum += *temp;
+    }
+    return sum;
+}
+
+// Positive cases: invalidated cached boolean predicates (must warn)
+int bad_cached_bool_mutated_by_ref(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    force_true(ok);
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_cached_bool_mutated_by_ptr(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    force_true_ptr(&ok);
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_cached_bool_mutated_by_void_ptr(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    force_true_void_ptr(&ok);
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_cached_bool_mutated_by_addressof(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    force_true_ptr(std::addressof(ok));
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_cached_bool_expected_mutated_by_ref(std::expected<int, int> exp) {
+    bool ok = exp.has_value();
+    force_true(ok);
+    if (ok) {
+        return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_cached_bool_mutated_by_lambda_ref(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    auto mutate = [&ok]() { ok = true; };
+    mutate();
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_cached_bool_mutated_by_lambda_default_ref(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    auto mutate = [&]() { ok = true; };
+    mutate();
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_cached_bool_mutated_by_lambda_late_assign(std::optional<int> opt) {
+    bool ok = false;
+    auto mutate = [&ok]() { ok = true; };
+    ok = opt.has_value();
+    mutate();
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_cached_bool_mutated_by_local_ref(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    bool& rok = ok;
+    rok = true;
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_cached_bool_mutated_by_local_ptr(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    bool* pok = &ok;
+    *pok = true;
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_cached_bool_mutated_by_compound_assign(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    ok |= true;
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+// Negative cases: read-only bool observation & re-assignment (must NOT warn)
+int good_cached_bool_const_ref_and_ptr(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    read_const_bool_ref(ok);
+    read_const_bool_ptr(&ok);
+    read_const_bool_ptr(std::addressof(ok));
+    const bool& cref = ok;
+    const bool* cptr = &ok;
+    (void)cref;
+    (void)cptr;
+    auto by_val = [ok]() { return ok; };
+    (void)by_val();
+    if (ok) {
+        return *opt;
+    }
+    return 0;
+}
+
+int good_cached_bool_const_var_lambda_ref(std::optional<int> opt) {
+    const bool ok = opt.has_value();
+    auto reader = [&ok]() { return ok; };
+    (void)reader();
+    if (ok) {
+        return *opt;
+    }
+    return 0;
+}
+
+int good_cached_bool_reassigned_after_force_true(std::optional<int> opt) {
+    bool ok = opt.has_value();
+    force_true(ok);
+    ok = opt.has_value();
+    if (ok) {
+        return *opt;
+    }
+    return 0;
+}
+
 // ============================================================================
 // 9a. SAFECPP_OUT_PARAM definite-write check via CFG
 // ============================================================================

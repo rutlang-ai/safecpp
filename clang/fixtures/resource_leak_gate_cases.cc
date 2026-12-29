@@ -3764,3 +3764,389 @@ void bad_double_close_and_mismatch_independent_pair_fields() {
         close(np.left.fd);
     }  // expected-warning {{resource handle leaked without release}}
 }
+
+// --- 9h. Boolean conversions preserve resource ownership ---
+
+static bool g_bool_sink = false;
+void take_bool(bool v);
+
+struct BoolBox {
+    bool ok;
+};
+
+struct ImplicitBoolBox {
+    bool ok;
+    ImplicitBoolBox(bool v) : ok(v) {}
+};
+
+struct RaiiBoolBox {
+    bool ok;
+    explicit RaiiBoolBox(bool v) : ok(v) {}
+    ~RaiiBoolBox() {}
+};
+
+bool ok_bool_conversion_checks_and_guards() {
+    {
+        FILE* f = fopen("a", "r");
+        if (!f) return false;
+        fclose(f);
+    }
+    {
+        FILE* f = fopen("b", "r");
+        if (f) {
+            fclose(f);
+        }
+    }
+    {
+        FILE* f = fopen("c", "r");
+        bool ok = f;
+        if (ok) {
+            fclose(f);
+        }
+    }
+    {
+        FILE* f = fopen("d", "r");
+        bool ok = static_cast<bool>(f);
+        if (!ok) return false;
+        fclose(f);
+    }
+    {
+        FILE* f = fopen("e", "r");
+        if (static_cast<bool>(f)) {
+            fclose(f);
+            if (static_cast<bool>(f)) {
+            }
+        }
+    }
+    {
+        FILE* f = fopen("f", "r");
+        bool ok = (f != nullptr);
+        if (ok) {
+            fclose(f);
+        }
+    }
+    {
+        FILE* f = nullptr;
+        if (bool ok = (f = fopen("g", "r"))) {
+            (void)ok;
+            fclose(f);
+        }
+    }
+    return true;
+}
+
+FILE* ok_return_file_pointer() {
+    FILE* f = fopen("a", "r");
+    return f;
+}
+
+void* ok_return_file_as_void_pointer() {
+    FILE* f = fopen("a", "r");
+    return f;
+}
+
+bool bad_return_file_implicit_bool() {
+    FILE* f = fopen("a", "r");
+    return f;  // expected-warning {{resource handle leaked without release}}
+}
+
+bool bad_return_file_static_cast_bool() {
+    FILE* f = fopen("a", "r");
+    if (!f) return false;
+    return static_cast<bool>(f);  // expected-warning {{resource handle leaked without release}}
+}
+
+bool bad_return_file_c_cast_bool() {
+    FILE* f = fopen("a", "r");
+    if (!f) return false;
+    return (bool)f;  // expected-warning {{resource handle leaked without release}}
+}
+
+bool bad_return_file_functional_cast_bool() {
+    FILE* f = fopen("a", "r");
+    if (!f) return false;
+    return bool(f);  // expected-warning {{resource handle leaked without release}}
+}
+
+bool bad_return_fd_implicit_bool() {
+    int fd = open("a", 0);
+    if (fd < 0) return false;
+    return fd;  // expected-warning {{resource handle leaked without release}}
+}
+
+bool bad_return_fd_static_cast_bool() {
+    int fd = open("a", 0);
+    if (fd < 0) return false;
+    return static_cast<bool>(fd);  // expected-warning {{resource handle leaked without release}}
+}
+
+int bad_return_fd_cast_bool_to_int() {
+    int fd = open("a", 0);
+    if (fd < 0) return 0;
+    return static_cast<int>(static_cast<bool>(fd));  // expected-warning {{resource handle leaked without release}}
+}
+
+bool bad_return_bool_copy_of_file() {
+    FILE* f = fopen("a", "r");
+    bool b = f;
+    return b;  // expected-warning {{resource handle leaked without release}}
+}
+
+bool bad_return_bool_cast_copy_of_file() {
+    FILE* f = fopen("a", "r");
+    if (!f) return false;
+    bool b = static_cast<bool>(f);
+    return b;  // expected-warning {{resource handle leaked without release}}
+}
+
+bool bad_return_file_neq_nullptr() {
+    FILE* f = fopen("a", "r");
+    return f != nullptr;  // expected-warning {{resource handle leaked without release}}
+}
+
+bool bad_return_ternary_implicit_bool(bool cond) {
+    FILE* f1 = fopen("a", "r");
+    FILE* f2 = fopen("b", "r");
+    return cond ? f1 : f2;  // expected-warning 2 {{resource handle leaked without release}}
+}
+
+bool bad_return_ternary_static_cast_bool(bool cond) {
+    FILE* f = fopen("a", "r");
+    if (!f) return false;
+    return cond ? static_cast<bool>(f) : false;  // expected-warning {{resource handle leaked without release}}
+}
+
+BoolBox bad_return_bool_box_from_file() {
+    FILE* f = fopen("a", "r");
+    return BoolBox{static_cast<bool>(f)};  // expected-warning {{resource handle leaked without release}}
+}
+
+ImplicitBoolBox bad_return_implicit_bool_box_from_file() {
+    FILE* f = fopen("a", "r");
+    return ImplicitBoolBox(f);  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_bool_sinks_do_not_escape() {
+    {
+        FILE* f = fopen("a", "r");
+        take_bool(f);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FILE* f = fopen("b", "r");
+        g_bool_sink = f;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FILE* f = fopen("c", "r");
+        g_bool_sink = static_cast<bool>(f);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FILE* f = fopen("d", "r");
+        bool arr[1] = {static_cast<bool>(f)};
+        (void)arr;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FILE* f = fopen("e", "r");
+        RaiiBoolBox rb(f);
+        (void)rb;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FILE* f = fopen("f", "r");
+        auto lam = [ok = static_cast<bool>(f)] { return ok; };
+        (void)lam;
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+bool bad_direct_acquirer_converted_to_bool() {
+    bool b1 = fopen("a", "r");  // expected-warning {{resource handle leaked without release}}
+    bool b2 = static_cast<bool>(fopen("b", "r"));  // expected-warning {{resource handle leaked without release}}
+    (void)b1;
+    (void)b2;
+    return fopen("c", "r");  // expected-warning {{resource handle leaked without release}}
+}
+
+bool bad_direct_acquirer_static_cast_bool_return() {
+    return static_cast<bool>(fopen("a", "r"));  // expected-warning {{resource handle leaked without release}}
+}
+
+// --- 9i. Reference-owned materialized temporaries ---
+
+void ok_temp_owning_local_refs(bool cond) {
+    {
+        const int& fd = open("a", 0);
+        if (fd < 0) return;
+        close(fd);
+    }
+    {
+        int&& fd = open("b", 0);
+        if (fd >= 0) close(fd);
+    }
+    {
+        FILE* const& f = fopen("c", "r");
+        if (!f) return;
+        fclose(f);
+    }
+    {
+        const FdHolder& h = FdHolder{open("d", 0)};
+        if (h.fd < 0) return;
+        close(h.fd);
+    }
+    {
+        const int& fd = cond ? open("e", 0) : open("f", 0);
+        if (fd >= 0) close(fd);
+    }
+    {
+        const int& fd = {open("g", 0)};
+        if (fd >= 0) close(fd);
+    }
+    {
+        const int& fd = FdHolder{open("h", 0)}.fd;
+        if (fd >= 0) close(fd);
+    }
+    {
+        const int& fd = open("i", 0);
+        if (fd >= 0) {
+            int copy = fd;
+            close(copy);
+        }
+    }
+    {
+        const int& fd = open("j", 0);
+        const int& alias = fd;
+        if (alias >= 0) close(alias);
+    }
+    {
+        const FdHolder& h = FdHolder{open("k", 0)};
+        const int& rfd = h.fd;
+        if (rfd >= 0) close(rfd);
+    }
+    {
+        const FdPair& p = FdPair{open("l", 0), open("m", 0)};
+        if (p.a >= 0) close(p.a);
+        if (p.b >= 0) close(p.b);
+    }
+    {
+        const CustomBoxHandle& box = acquire_custom_box();
+        release_custom_box(box);
+    }
+    {
+        // Ordinary local references to existing locals continue aliasing the referent.
+        int fd = open("n", 0);
+        if (fd >= 0) {
+            int& r1 = fd;
+            const int& r2 = r1;
+            int&& r3 = std::move(fd);
+            (void)r2;
+            close(r3);
+        }
+    }
+    {
+        // Boolean ref guard over a local FILE* preserves guard refinement without escaping.
+        FILE* f = fopen("o", "r");
+        const bool& ok = f;
+        if (!ok) return;
+        fclose(f);
+    }
+}
+
+int ok_return_temp_owning_ref_fd() {
+    const int& fd = open("a", 0);
+    return fd;
+}
+
+FdHolder ok_return_temp_owning_ref_holder() {
+    const FdHolder& h = FdHolder{open("a", 0)};
+    return h;
+}
+
+void bad_leak_temp_owning_local_refs(bool cond) {
+    {
+        const int& fd = open("a", 0);
+        (void)fd;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int&& fd = open("b", 0);
+        (void)fd;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FILE* const& f = fopen("c", "r");
+        (void)f;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        const FdHolder& h = FdHolder{open("d", 0)};
+        (void)h;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        const int& fd = cond ? open("e", 0) : open("f", 0);
+        (void)fd;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        const int& fd = {open("g", 0)};
+        (void)fd;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        const int& fd = FdHolder{open("h", 0)}.fd;
+        (void)fd;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        const int& fd = FdPair{open("i", 0), open("j", 0)}.a;  // expected-warning {{resource handle leaked without release}}
+        if (fd >= 0) close(fd);
+    }
+    {
+        const CustomBoxHandle& box = acquire_custom_box();
+        (void)box;
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_temp_owning_ref_double_close_uac_mismatch_and_overwrite() {
+    {
+        const int& fd = open("a", 0);
+        if (fd >= 0) {
+            close(fd);
+            close(fd);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+    {
+        const int& fd = open("b", 0);
+        if (fd >= 0) {
+            int copy = fd;
+            close(copy);
+            close(fd);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+    {
+        const int& fd = open("c", 0);
+        if (fd >= 0) {
+            close(fd);
+            char buf[4];
+            (void)read(fd, buf, sizeof(buf));  // expected-warning {{use of resource handle after close/release}}
+        }
+    }
+    {
+        FILE* const& f = fopen("d", "r");
+        if (f) {
+            pclose(f);  // expected-warning {{resource handle released with mismatched releaser}}
+        }
+    }
+    {
+        int&& fd = open("e", 0);
+        if (fd >= 0) {
+            fd = open("f", 0);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+            if (fd >= 0) close(fd);
+        }
+    }
+    {
+        const FdPair& p = FdPair{open("g", 0), open("h", 0)};
+        if (p.a >= 0) close(p.a);
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+bool bad_return_temp_owning_file_ref_as_bool() {
+    FILE* const& f = fopen("a", "r");
+    return f;  // expected-warning {{resource handle leaked without release}}
+}
+
+bool bad_return_bool_ref_to_local_file() {
+    FILE* f = fopen("a", "r");
+    const bool& ok = f;
+    return ok;  // expected-warning {{resource handle leaked without release}}
+}

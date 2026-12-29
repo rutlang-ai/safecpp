@@ -180,6 +180,7 @@ public:
                 ty = path.back().field->getType();
             }
         }
+        if (!ty.isNull()) ty = ty.getNonReferenceType();
         const uint32_t id = static_cast<uint32_t>(storage.size());
         storage.push_back(Slot{var, llvm::SmallVector<FieldStep, 4>(path.begin(), path.end()), ty,
                                id});
@@ -779,7 +780,25 @@ bool is_std_move_or_forward(const CallExpr* call) {
     return is_global_or_std_ns(fn);
 }
 
-const Expr* strip_wrappers(const Expr* expr) {
+bool is_boolean_converting_cast(const CastExpr* cast_expr) {
+    if (!cast_expr) return false;
+    switch (cast_expr->getCastKind()) {
+        case CK_PointerToBoolean:
+        case CK_IntegralToBoolean:
+        case CK_FloatingToBoolean:
+        case CK_MemberPointerToBoolean:
+        case CK_FloatingComplexToBoolean:
+        case CK_IntegralComplexToBoolean:
+            return true;
+        default:
+            break;
+    }
+    const Expr* sub = cast_expr->getSubExpr();
+    return cast_expr->getType()->isBooleanType() &&
+           (!sub || !sub->getType()->isBooleanType());
+}
+
+const Expr* strip_wrappers(const Expr* expr, bool unwrap_bool_casts = false) {
     while (expr) {
         expr = expr->IgnoreParens();
         if (const auto* clean = dyn_cast<ExprWithCleanups>(expr)) {
@@ -794,7 +813,19 @@ const Expr* strip_wrappers(const Expr* expr) {
             expr = bind->getSubExpr();
             continue;
         }
+        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
+            const InitListExpr* sem =
+                (init_list->isSyntacticForm() && init_list->getSemanticForm())
+                    ? init_list->getSemanticForm()
+                    : init_list;
+            if (!sem->getType().isNull() && !sem->getType()->isRecordType() &&
+                !sem->getType()->isArrayType() && sem->getNumInits() == 1) {
+                expr = sem->getInit(0);
+                continue;
+            }
+        }
         if (const auto* imp = dyn_cast<ImplicitCastExpr>(expr)) {
+            if (!unwrap_bool_casts && is_boolean_converting_cast(imp)) break;
             expr = imp->getSubExpr();
             continue;
         }
@@ -833,14 +864,74 @@ bool is_in_current_fn(const VarDecl* var, const FunctionDecl* current_fn) {
     return dc == current_fn;
 }
 
+bool expr_extends_temp_for(const Expr* expr, const VarDecl* var) {
+    while (expr) {
+        expr = expr->IgnoreParens();
+        if (const auto* clean = dyn_cast<ExprWithCleanups>(expr)) {
+            expr = clean->getSubExpr();
+            continue;
+        }
+        if (const auto* mat = dyn_cast<MaterializeTemporaryExpr>(expr)) {
+            return mat->getExtendingDecl() == var;
+        }
+        if (const auto* bind = dyn_cast<CXXBindTemporaryExpr>(expr)) {
+            expr = bind->getSubExpr();
+            continue;
+        }
+        if (const auto* cast_expr = dyn_cast<CastExpr>(expr)) {
+            expr = cast_expr->getSubExpr();
+            continue;
+        }
+        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
+            const InitListExpr* sem =
+                (init_list->isSyntacticForm() && init_list->getSemanticForm())
+                    ? init_list->getSemanticForm()
+                    : init_list;
+            if (!sem->getType().isNull() && !sem->getType()->isRecordType() &&
+                !sem->getType()->isArrayType() && sem->getNumInits() == 1) {
+                expr = sem->getInit(0);
+                continue;
+            }
+            return false;
+        }
+        if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
+            expr = mem->getBase();
+            continue;
+        }
+        if (const auto* sub = dyn_cast<ArraySubscriptExpr>(expr)) {
+            expr = sub->getBase();
+            continue;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+            bin && bin->getOpcode() == BO_Comma) {
+            expr = bin->getRHS();
+            continue;
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            return expr_extends_temp_for(cond->getTrueExpr(), var) ||
+                   expr_extends_temp_for(cond->getFalseExpr(), var);
+        }
+        break;
+    }
+    return false;
+}
+
+bool is_temp_owning_local_ref(const VarDecl* var, const FunctionDecl* current_fn) {
+    if (!var || isa<ParmVarDecl>(var) || !var->getType()->isReferenceType()) return false;
+    if (!is_in_current_fn(var, current_fn) || !var->hasInit()) return false;
+    return expr_extends_temp_for(var->getInit(), var);
+}
+
 bool is_local_tracked_var(const VarDecl* var, const FunctionDecl* current_fn) {
-    if (!var || var->getType()->isReferenceType()) return false;
-    return is_in_current_fn(var, current_fn);
+    if (!var || !is_in_current_fn(var, current_fn)) return false;
+    if (!var->getType()->isReferenceType()) return true;
+    return is_temp_owning_local_ref(var, current_fn);
 }
 
 bool is_local_ref_var(const VarDecl* var, const FunctionDecl* current_fn) {
     if (!var || isa<ParmVarDecl>(var) || !var->getType()->isReferenceType()) return false;
-    return is_in_current_fn(var, current_fn);
+    if (!is_in_current_fn(var, current_fn)) return false;
+    return !is_temp_owning_local_ref(var, current_fn);
 }
 
 const VarDecl* resolve_local_ref_expr(const Expr* expr,
@@ -1024,7 +1115,7 @@ const Slot* extract_result_slot(const Expr* expr,
     if (!expr) return nullptr;
     if (const Slot* s = extract_direct_slot(expr, fn, slots)) return s;
     if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-        if (!cast_expr->getType()->isVoidType()) {
+        if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
             return extract_result_slot(cast_expr->getSubExpr(), fn, slots, state);
         }
         return nullptr;
@@ -1210,7 +1301,7 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
             return;
         }
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            if (!cast_expr->getType()->isVoidType()) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
                 mark_release_arg_commas(cast_expr->getSubExpr());
             }
             return;
@@ -1244,6 +1335,60 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
         }
     }
 
+    void mark_consumed_temp_member(const Expr* base, const FieldDecl* field, unsigned depth = 0) {
+        if (!base || !field || depth > 6) return;
+        base = strip_wrappers(base);
+        if (!base) return;
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(base)) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
+                mark_consumed_temp_member(cast_expr->getSubExpr(), field, depth + 1);
+            }
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(base); bin && bin->getOpcode() == BO_Comma) {
+            mark_consumed_temp_member(bin->getRHS(), field, depth + 1);
+            return;
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(base)) {
+            mark_consumed_temp_member(cond->getTrueExpr(), field, depth + 1);
+            mark_consumed_temp_member(cond->getFalseExpr(), field, depth + 1);
+            return;
+        }
+        if (const auto* init_list = dyn_cast<InitListExpr>(base)) {
+            if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
+                init_list = init_list->getSemanticForm();
+            }
+            if (const RecordDecl* rd = init_list->getType()->getAsRecordDecl()) {
+                if (rd->isUnion()) {
+                    if (init_list->getInitializedFieldInUnion() == field &&
+                        init_list->getNumInits() >= 1) {
+                        mark_consumed_expr(init_list->getInit(0));
+                    }
+                    return;
+                }
+                unsigned idx = 0;
+                if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+                    const unsigned num_bases = cxx->getNumBases();
+                    for (; idx < num_bases && idx < init_list->getNumInits(); ++idx) {
+                        mark_consumed_temp_member(init_list->getInit(idx), field, depth + 1);
+                    }
+                }
+                auto field_it = rd->field_begin();
+                for (; idx < init_list->getNumInits(); ++idx) {
+                    while (field_it != rd->field_end() && field_it->isUnnamedBitField()) {
+                        ++field_it;
+                    }
+                    const FieldDecl* f = (field_it != rd->field_end()) ? *field_it++ : nullptr;
+                    if (f == field) {
+                        mark_consumed_expr(init_list->getInit(idx));
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+    }
+
 public:
     void mark_consumed_expr(const Expr* expr) {
         expr = strip_wrappers(expr);
@@ -1269,7 +1414,7 @@ public:
             return;
         }
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            if (!cast_expr->getType()->isVoidType()) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
                 mark_consumed_expr(cast_expr->getSubExpr());
             }
             return;
@@ -1283,6 +1428,12 @@ public:
                 init_list = init_list->getSemanticForm();
             }
             for (const Expr* init : init_list->inits()) mark_consumed_expr(init);
+            return;
+        }
+        if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
+            if (const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
+                mark_consumed_temp_member(mem->getBase(), field);
+            }
             return;
         }
     }
@@ -1416,7 +1567,7 @@ class EscapedCondBranchCollector : public RecursiveASTVisitor<EscapedCondBranchC
             return;
         }
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            if (!cast_expr->getType()->isVoidType()) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
                 collect_expr(cast_expr->getSubExpr(), in_cond);
             }
             return;
@@ -1551,7 +1702,7 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
         expr = strip_wrappers(expr);
         if (!expr) return nullptr;
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            if (!cast_expr->getType()->isVoidType()) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
                 return resolve_tracked(cast_expr->getSubExpr());
             }
             return nullptr;
@@ -1614,7 +1765,7 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
             return;
         }
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            if (!cast_expr->getType()->isVoidType()) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
                 collect_tracked_in_expr(cast_expr->getSubExpr(), out, allow_addr_of);
             }
             return;
@@ -2058,7 +2209,7 @@ private:
                                      const FunctionDecl* fn,
                                      const CfgState* state = nullptr,
                                      bool* from_direct_call = nullptr) const {
-        expr = strip_wrappers(expr);
+        expr = strip_wrappers(expr, /*unwrap_bool_casts=*/true);
         if (!expr) return nullptr;
         if (const Slot* s = extract_direct_slot(expr, fn, *current_slots)) return s;
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
@@ -2124,7 +2275,7 @@ private:
         if (!cond) return false;
         bool negate = false;
         while (cond) {
-            cond = strip_wrappers(cond);
+            cond = strip_wrappers(cond, /*unwrap_bool_casts=*/true);
             if (const auto* un = dyn_cast<UnaryOperator>(cond); un && un->getOpcode() == UO_LNot) {
                 negate = !negate;
                 cond = un->getSubExpr();
@@ -2342,7 +2493,8 @@ private:
             return;
         }
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr);
-            cast_expr && !cast_expr->getType()->isVoidType()) {
+            cast_expr && !cast_expr->getType()->isVoidType() &&
+            !is_boolean_converting_cast(cast_expr)) {
             escape_lambda_releases_in_expr(cast_expr->getSubExpr(), state);
             return;
         }
@@ -2411,7 +2563,7 @@ private:
             return;
         }
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            if (!cast_expr->getType()->isVoidType()) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
                 escape_return_expr(cast_expr->getSubExpr(), fn, state, diagnose);
             }
             return;
@@ -2584,7 +2736,7 @@ private:
         if (!rhs) return {};
 
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(rhs)) {
-            if (!cast_expr->getType()->isVoidType()) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
                 return compute_rhs(cast_expr->getSubExpr(), fn, state);
             }
             return {};
@@ -2730,11 +2882,23 @@ private:
             return rhs_info;
         }
 
-        // Non-direct member expression (e.g., `(do_log(), h).fd` or `(cond ? h1 : h2).fd`).
+        // Non-direct member expression (e.g., `(do_log(), h).fd`, `(cond ? h1 : h2).fd`,
+        // or `FdHolder{open("a", 0)}.fd`).
         if (const auto* mem = dyn_cast<MemberExpr>(rhs); mem && !mem->isArrow()) {
             if (const Slot* src = extract_result_slot(mem, fn, *current_slots, &state)) {
                 if (state.vars.count(src) || src->has_param_root()) {
                     return RhsInfo{state.get_slot(src), src, nullptr, true, false};
+                }
+            }
+            if (const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
+                llvm::SmallVector<FieldStep, 4> prefix;
+                llvm::SmallVector<SubSlotRhs, 4> subs;
+                if (collect_aggregate_rhs(mem->getBase(), fn, state, prefix, subs)) {
+                    for (const SubSlotRhs& sub : subs) {
+                        if (sub.suffix.size() == 1 && sub.suffix[0].field == field) {
+                            return sub.info;
+                        }
+                    }
                 }
             }
         }
@@ -2758,7 +2922,7 @@ private:
         expr = strip_wrappers(expr);
         if (!expr) return;
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            if (!cast_expr->getType()->isVoidType()) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
                 collect_param_paths_from_expr(cast_expr->getSubExpr(), def, cur_path, out,
                                               depth + 1);
             }
@@ -2898,7 +3062,7 @@ private:
         if (!rhs) return false;
 
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(rhs)) {
-            if (!cast_expr->getType()->isVoidType()) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
                 return collect_aggregate_rhs(cast_expr->getSubExpr(), fn, state, prefix, out,
                                              depth + 1);
             }
@@ -3417,11 +3581,12 @@ private:
         if (!arg || unevaluated.count(arg) || cfg_stmts.count(arg)) return;
         if (extract_direct_slot(arg, fn, *current_slots)) return;
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(arg)) {
-            if (!cast_expr->getType()->isVoidType()) {
+            if (cast_expr->getType()->isVoidType()) return;
+            if (!is_boolean_converting_cast(cast_expr)) {
                 eval_release_arg(cast_expr->getSubExpr(), fn, state, diagnose, cfg_stmts,
                                  unevaluated, consumed_calls);
+                return;
             }
-            return;
         }
         if (const auto* bin = dyn_cast<BinaryOperator>(arg); bin && bin->getOpcode() == BO_Comma) {
             eval_stmt(bin->getLHS(), fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
@@ -3515,7 +3680,8 @@ private:
                 } else {
                     state.vars[dst] = ResourceValue::unowned();
                 }
-                if (const CXXRecordDecl* rec = vd->getType()->getAsCXXRecordDecl();
+                if (const CXXRecordDecl* rec =
+                        vd->getType().getNonReferenceType()->getAsCXXRecordDecl();
                     rec && is_raii_class(rec) && !rec->isLambda()) {
                     llvm::SmallVector<const VarDecl*, 2> guarded;
                     collect_lambda_releases_in_record(rec, guarded);
@@ -4030,10 +4196,12 @@ private:
         }
 
         // Explicit cast to void: `(void)fd;` is not a resource use.
+        // Explicit cast to bool: `static_cast<bool>(f)` is a check, not a resource use.
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(s)) {
             if (cast_expr->getType()->isVoidType()) return;
+            const bool cmp_cast = in_comparison || is_boolean_converting_cast(cast_expr);
             eval_stmt(cast_expr->getSubExpr(), fn, state, diagnose, cfg_stmts, unevaluated,
-                      consumed_calls, false, in_comparison);
+                      consumed_calls, false, cmp_cast);
             return;
         }
 
@@ -4112,9 +4280,7 @@ private:
 
         // Implicit cast to bool (e.g., `if (f)`): treat as comparison/check, not resource use.
         if (const auto* imp = dyn_cast<ImplicitCastExpr>(s)) {
-            const bool cmp_cast = in_comparison ||
-                                  imp->getCastKind() == CK_PointerToBoolean ||
-                                  imp->getCastKind() == CK_IntegralToBoolean;
+            const bool cmp_cast = in_comparison || is_boolean_converting_cast(imp);
             eval_stmt(imp->getSubExpr(), fn, state, diagnose, cfg_stmts, unevaluated,
                       consumed_calls, false, cmp_cast);
             return;

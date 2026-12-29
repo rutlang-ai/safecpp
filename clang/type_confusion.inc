@@ -6142,16 +6142,22 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                 if (!handled) {
                     PathKey obj_key;
                     const Expr* path_expr = strip_trivial(obj);
+                    while (const auto* comma = dyn_cast_or_null<BinaryOperator>(path_expr)) {
+                        if (comma->getOpcode() != BO_Comma) break;
+                        path_expr = strip_trivial(comma->getRHS());
+                    }
                     const bool pointer_receiver = path_expr && path_expr->getType()->isPointerType();
+                    bool address_receiver = false;
                     if (pointer_receiver) {
                         if (const auto* address = dyn_cast<UnaryOperator>(path_expr);
-                            address && address->getOpcode() == UO_AddrOf)
+                            address && address->getOpcode() == UO_AddrOf) {
+                            address_receiver = true;
                             path_expr = strip_trivial(address->getSubExpr());
+                        }
                     }
                     if (extract_path_key(path_expr, obj_key)) {
                         if (pointer_receiver && !isa<CXXThisExpr>(path_expr->IgnoreParenImpCasts()) &&
-                            !(isa<UnaryOperator>(strip_trivial(obj)) &&
-                              cast<UnaryOperator>(strip_trivial(obj))->getOpcode() == UO_AddrOf))
+                            !address_receiver)
                             obj_key.fields.push_back(nullptr);
                         // The fallback below may broadly invalidate facts for an aliased
                         // object. Do that before recording this object's ended lifetime,
@@ -6160,7 +6166,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                             state.invalidate_all_deref_unions();
                             state.invalidate_all_deref_guards();
                         }
-                        QualType receiver_type = obj->getType().getCanonicalType();
+                        QualType receiver_type = path_expr->getType().getCanonicalType();
                         if (receiver_type->isPointerType())
                             receiver_type = receiver_type->getPointeeType().getCanonicalType();
                         if (const RecordDecl* rd = receiver_type->getAsRecordDecl()) {

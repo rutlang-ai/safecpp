@@ -5374,7 +5374,7 @@ int ok_glvalue_comma_const_receiver() {
 int bad_glvalue_comma_dtor_receiver() {
     MutMethodUnion u{.a = 1};
     ((void)0, u).~MutMethodUnion();
-    return u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+    return u.a;  // expected-warning {{[type] read from uninitialized union member 'a'}}
 }
 
 // Codex P2 regression 83: sequence operands before assignment/call effects in namespace-scope initializers
@@ -7910,6 +7910,29 @@ int reject_conditional_pointer_whole_destructor(bool c, ArrowDtorUnion* p,
 int ok_pointer_whole_destructor_control(ArrowDtorUnion* p) {
     p->a.x = 1;
     return p->a.x;
+}
+
+int reject_comma_whole_destructor() {
+    ArrowDtorUnion u{.a = {1}};
+    ((void)0, u).~ArrowDtorUnion();
+    return u.a.x;  // expected-warning {{read from uninitialized union member 'a'}}
+}
+
+int reject_comma_pointer_whole_destructor(ArrowDtorUnion* p) {
+    p->a.x = 1;
+    ((void)0, p)->~ArrowDtorUnion();
+    return p->a.x;  // expected-warning {{read from uninitialized union member 'a'}}
+}
+
+int reject_comma_address_whole_destructor(ArrowDtorUnion& u) {
+    u.a.x = 1;
+    ((void)0, &u)->~ArrowDtorUnion();
+    return u.a.x;  // expected-warning {{read from uninitialized union member 'a'}}
+}
+
+int ok_comma_whole_destructor_control() {
+    ArrowDtorUnion u{.a = {1}};
+    return ((void)0, u.a.x);
 }
 
 }  // namespace review22_regressions

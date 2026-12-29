@@ -55,6 +55,36 @@ namespace std {
 using ::FILE;
 using ::fclose;
 using ::fopen;
+
+template <typename T>
+struct remove_reference {
+    using type = T;
+};
+template <typename T>
+struct remove_reference<T&> {
+    using type = T;
+};
+template <typename T>
+struct remove_reference<T&&> {
+    using type = T;
+};
+
+template <typename T>
+typename remove_reference<T>::type&& move(T&& x) noexcept {
+    return static_cast<typename remove_reference<T>::type&&>(x);
+}
+
+template <typename T>
+T&& forward(typename remove_reference<T>::type& x) noexcept {
+    return static_cast<T&&>(x);
+}
+
+template <typename A, typename B>
+struct pair {
+    A first;
+    B second;
+    pair(A a, B b) : first(a), second(b) {}
+};
 }  // namespace std
 
 // Custom user-annotated resources
@@ -109,6 +139,42 @@ struct PlainFdReader {
 struct FdHolder {
     int fd = -1;
 };
+
+struct FdFilePair {
+    int fd;
+    FILE* file;
+};
+
+struct OuterFdHolder {
+    FdHolder inner;
+    int tag;
+};
+
+struct RaiiHolderGuard {
+    FdHolder h;
+    explicit RaiiHolderGuard(FdHolder holder) : h(holder) {}
+    ~RaiiHolderGuard() {
+        if (h.fd >= 0) close(h.fd);
+    }
+};
+
+struct CustomBoxHandle {
+    int raw = -1;
+    CustomBoxHandle() = default;
+    CustomBoxHandle(const CustomBoxHandle&) = default;
+    CustomBoxHandle& operator=(const CustomBoxHandle& other) {
+        raw = other.raw;
+        return *this;
+    }
+};
+
+SAFECPP_ACQUIRE_RESOURCE("custom_box") CustomBoxHandle acquire_custom_box();
+void release_custom_box(SAFECPP_RELEASE_RESOURCE("custom_box") CustomBoxHandle h);
+void escape_holder(SAFECPP_ESCAPE_RESOURCE("holder") FdHolder h);
+void inspect_holder(const FdHolder& h);
+void do_log();
+
+static FdHolder g_holder{-1};
 
 struct CtorOwningFd {
     int fd;
@@ -2792,3 +2858,557 @@ void instantiate_templates() {
     bad_template_leak(1);
     bad_template_leak(2.0);
 }
+
+// ============================================================================
+// 9. Round-8 regressions: assignment/comma release args & named aggregates
+// ============================================================================
+
+// --- 9a. Clean (no warning) assignment/comma/cast/cond/overload release args ---
+
+void ok_release_assign_and_comma_exprs(bool cond) {
+    int fd1 = -1;
+    close(fd1 = open("a", 0));
+
+    FILE* f1 = nullptr;
+    fclose(f1 = fopen("a", "r"));
+
+    DIR* d1 = nullptr;
+    closedir(d1 = opendir("."));
+
+    FILE* p1 = nullptr;
+    pclose(p1 = popen("ls", "r"));
+
+    void* dl1 = nullptr;
+    dlclose(dl1 = dlopen("libfoo.so", 1));
+
+    GpuHandle* g1 = nullptr;
+    release_gpu(g1 = acquire_gpu());
+
+    CustomBoxHandle bh1;
+    release_custom_box(bh1 = acquire_custom_box());
+
+    int fd2 = open("b", 0);
+    if (fd2 < 0) return;
+    close((do_log(), fd2));
+
+    int fd3 = open("c", 0);
+    if (fd3 < 0) return;
+    int fd3_copy = -1;
+    close(fd3_copy = fd3);
+
+    int fd4 = -1;
+    int& ref4 = fd4;
+    close(ref4 = open("d", 0));
+
+    int fd5 = open("e", 0);
+    if (fd5 < 0) return;
+    close(static_cast<int>(fd5));
+
+    int fd6 = open("f", 0);
+    if (fd6 < 0) return;
+    close(cond ? fd6 : fd6);
+
+    int fd7 = open("g", 0);
+    if (fd7 < 0) return;
+    int fd7_alias = fd7;
+    close(cond ? fd7 : fd7_alias);
+
+    int fd8 = -1;
+    close((do_log(), fd8 = open("h", 0)));
+
+    int fd9 = -1;
+    char buf[4];
+    (void)read(fd9 = open("i", 0), buf, sizeof(buf));
+    if (fd9 >= 0) close(fd9);
+
+    int fd10 = -1;
+    FILE* f10 = fdopen(fd10 = open("j", 0), "r");
+    if (!f10) {
+        if (fd10 >= 0) close(fd10);
+        return;
+    }
+    fclose(f10);
+
+    int fd11 = open("k", 0);
+    if (fd11 < 0) return;
+    FILE* f11 = fdopen((do_log(), fd11), "r");
+    if (!f11) {
+        close(fd11);
+        return;
+    }
+    fclose(f11);
+
+    FILE* f12 = nullptr;
+    FILE* r12 = freopen("b", "r", f12 = fopen("a", "r"));
+    if (!r12) return;
+    fclose(r12);
+
+    FILE* f13 = nullptr;
+    FILE* r13 = freopen("b", "r", f13 = fopen("a", "r"));
+    if (!r13) return;
+    fclose(f13);
+
+    int fd14 = -1;
+    escape_fd(fd14 = open("n", 0));
+
+    int fd15 = -1;
+    FdGuard guard15(fd15 = open("o", 0));
+
+    int fd16 = -1;
+    FdGuard guard16{fd16 = open("p", 0)};
+
+    int fd17 = open("q", 0);
+    if (fd17 < 0) return;
+    close(std::move(fd17));
+}
+
+// --- 9b. Negative (-verify) assignment/comma/cast release arg diagnostics ---
+
+void bad_double_close_after_assign_in_close() {
+    int fd = -1;
+    close(fd = open("a", 0));
+    close(fd);  // expected-warning {{double release/close of resource handle}}
+
+    FILE* f = nullptr;
+    fclose(f = fopen("a", "r"));
+    fclose(f);  // expected-warning {{double release/close of resource handle}}
+
+    DIR* d = nullptr;
+    closedir(d = opendir("."));
+    closedir(d);  // expected-warning {{double release/close of resource handle}}
+
+    GpuHandle* g = nullptr;
+    release_gpu(g = acquire_gpu());
+    release_gpu(g);  // expected-warning {{double release/close of resource handle}}
+
+    CustomBoxHandle bh;
+    release_custom_box(bh = acquire_custom_box());
+    release_custom_box(bh);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_comma_and_cast_no_spurious_uac() {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return;
+    close(fd1);
+    close((do_log(), fd1));  // expected-warning {{double release/close of resource handle}}
+
+    int fd2 = open("b", 0);
+    if (fd2 < 0) return;
+    close(fd2);
+    close(static_cast<int>(fd2));  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_assign_existing_in_close() {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return;
+    int fd1_dst = -1;
+    close(fd1_dst = fd1);
+    close(fd1);  // expected-warning {{double release/close of resource handle}}
+
+    int fd2 = open("b", 0);
+    if (fd2 < 0) return;
+    int fd2_dst = -1;
+    close(fd2_dst = fd2);
+    close(fd2_dst);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_uac_after_assign_in_close() {
+    int fd = -1;
+    close(fd = open("a", 0));
+    char buf[4];
+    (void)read(fd, buf, sizeof(buf));  // expected-warning {{use of resource handle after close/release}}
+}
+
+void bad_overwrite_and_mismatch_in_close_assign() {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return;
+    close(fd1 = open("b", 0));  // expected-warning {{overwriting open resource handle leaks previous resource}}
+
+    int fd2 = open("c", 0);
+    if (fd2 < 0) return;
+    close(fd2 = -1);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+
+    FILE* p = nullptr;
+    fclose(p = popen("ls", "r"));  // expected-warning {{resource handle released with mismatched releaser}}
+}
+
+void bad_leak_comma_lhs_not_closed() {
+    int fd1 = -1;
+    int fd2 = open("b", 0);
+    if (fd2 < 0) return;
+    close((fd1 = open("a", 0), fd2));
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_leak_assign_in_read() {
+    int fd = -1;
+    char buf[4];
+    (void)read(fd = open("a", 0), buf, sizeof(buf));
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_fdopen_assign_fail_leak_and_double_close() {
+    int fd1 = -1;
+    FILE* f1 = fdopen(fd1 = open("a", 0), "r");
+    if (!f1) return;  // expected-warning {{resource handle leaked without release}}
+    fclose(f1);
+
+    int fd2 = -1;
+    FILE* f2 = fdopen(fd2 = open("b", 0), "r");
+    if (!f2) {
+        if (fd2 >= 0) close(fd2);
+        return;
+    }
+    fclose(f2);
+    close(fd2);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_freopen_assign_double_close() {
+    FILE* f1 = nullptr;
+    FILE* r1 = freopen("b", "r", f1 = fopen("a", "r"));
+    if (!r1) {
+        fclose(f1);  // expected-warning {{double release/close of resource handle}}
+        return;
+    }
+    fclose(r1);
+
+    FILE* f2 = nullptr;
+    FILE* r2 = freopen("b", "r", f2 = fopen("a", "r"));
+    if (!r2) return;
+    fclose(r2);
+    fclose(f2);  // expected-warning {{double release/close of resource handle}}
+}
+
+// --- 9c. Clean (no warning) named trivial aggregate ownership transfers ---
+
+FdHolder ok_named_aggregate_return() {
+    int fd = open("a", 0);
+    if (fd < 0) return FdHolder{-1};
+    FdHolder result{fd};
+    return result;
+}
+
+FdHolder ok_named_aggregate_designated_init_return() {
+    int fd = open("a", 0);
+    if (fd < 0) return FdHolder{-1};
+    FdHolder result = {.fd = fd};
+    return result;
+}
+
+FdHolder ok_named_aggregate_move_and_ref_return(bool cond) {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return FdHolder{-1};
+    FdHolder r1{fd1};
+    if (cond) return std::move(r1);
+    FdHolder& ref = r1;
+    return ref;
+}
+
+FdFilePair ok_named_aggregate_multi_handle_return() {
+    int fd = open("a", 0);
+    if (fd < 0) return {-1, nullptr};
+    FILE* f = fopen("b", "r");
+    if (!f) {
+        close(fd);
+        return {-1, nullptr};
+    }
+    FdFilePair pair{fd, f};
+    return pair;
+}
+
+std::pair<int, int> ok_named_std_pair_return() {
+    int fd = open("a", 0);
+    if (fd < 0) return std::pair<int, int>{-1, 0};
+    std::pair<int, int> p{fd, 1};
+    return p;
+}
+
+PlainFdReader ok_named_non_raii_ctor_return() {
+    int fd = open("a", 0);
+    if (fd < 0) return PlainFdReader(-1);
+    PlainFdReader r(fd);
+    return r;
+}
+
+OuterFdHolder ok_named_nested_aggregate_return(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return {{-1}, 0};
+    if (cond) {
+        OuterFdHolder o1{{fd}, 1};
+        return o1;
+    }
+    FdHolder inner{fd};
+    OuterFdHolder o2{inner, 2};
+    return o2;
+}
+
+FdHolder ok_named_aggregate_copy_and_assign_return(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return FdHolder{-1};
+    FdHolder r1{fd};
+    if (cond) {
+        FdHolder r2 = r1;
+        return r2;
+    }
+    FdHolder r3{-1};
+    r3 = r1;
+    return r3;
+}
+
+FdHolder ok_named_aggregate_branch_join_return(bool cond) {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return FdHolder{-1};
+    FdHolder r1{-1};
+    if (cond) {
+        r1 = FdHolder{fd1};
+    } else {
+        close(fd1);
+    }
+    return r1;
+}
+
+FdHolder ok_named_aggregate_ternary_return(bool cond) {
+    int a = open("a", 0);
+    if (a < 0) return FdHolder{-1};
+    int b = open("b", 0);
+    if (b < 0) {
+        close(a);
+        return FdHolder{-1};
+    }
+    FdHolder r1{a};
+    FdHolder r2{b};
+    return cond ? (close(b), r1) : (close(a), r2);
+}
+
+void ok_named_aggregate_escaping_sinks(FdHolder* out_ptr, FdHolder& out_ref) {
+    int fd1 = open("1", 0);
+    if (fd1 >= 0) {
+        FdHolder r1{fd1};
+        g_holder = r1;
+    }
+
+    int fd2 = open("2", 0);
+    if (fd2 >= 0) {
+        FdHolder r2{fd2};
+        *out_ptr = r2;
+    }
+
+    int fd3 = open("3", 0);
+    if (fd3 >= 0) {
+        FdHolder r3{fd3};
+        out_ref = r3;
+    }
+
+    int fd4 = open("4", 0);
+    if (fd4 >= 0) {
+        FdHolder r4{fd4};
+        FdHolder arr[1] = {r4};
+        (void)arr;
+    }
+
+    int fd5 = open("5", 0);
+    if (fd5 >= 0) {
+        FdHolder r5{fd5};
+        RaiiHolderGuard g(r5);
+    }
+
+    int fd6 = open("6", 0);
+    if (fd6 >= 0) {
+        FdHolder r6{fd6};
+        escape_holder(r6);
+    }
+
+    int fd7 = open("7", 0);
+    if (fd7 >= 0) {
+        FdHolder r7{fd7};
+        enqueue_task([r7] { close(r7.fd); });
+    }
+}
+
+int ok_named_aggregate_member_close_and_return(bool cond) {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return -1;
+    FdHolder r1{fd1};
+    close(r1.fd);
+
+    int fd2 = open("b", 0);
+    if (fd2 < 0) return -1;
+    FdHolder r2{fd2};
+    if (cond) return r2.fd;
+    close(fd2);
+    return -1;
+}
+
+FdHolder ok_named_aggregate_source_reset_and_inner_scope(bool cond) {
+    if (cond) {
+        int fd = open("a", 0);
+        if (fd < 0) return FdHolder{-1};
+        FdHolder result{fd};
+        fd = open("b", 0);
+        if (fd >= 0) close(fd);
+        return result;
+    }
+    FdHolder result{-1};
+    {
+        int fd = open("c", 0);
+        if (fd < 0) return FdHolder{-1};
+        result = FdHolder{fd};
+    }
+    return result;
+}
+
+void ok_named_aggregate_source_reset_then_close_member() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    FdHolder result{fd};
+    fd = -1;
+    close(result.fd);
+}
+
+FdHolder ok_named_aggregate_field_assign_return() {
+    int fd = open("a", 0);
+    if (fd < 0) return FdHolder{-1};
+    FdHolder result{-1};
+    result.fd = fd;
+    return result;
+}
+
+// --- 9d. Negative (-verify) named aggregate leak / double-close / UAC cases ---
+
+void bad_leak_named_aggregate_unused() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    FdHolder result{fd};
+    (void)result;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_leak_named_aggregate_designated_unused() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    FdHolder result = {.fd = fd};
+    (void)result;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_leak_named_aggregate_partial_close() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    FILE* f = fopen("b", "r");
+    if (!f) {
+        close(fd);
+        return;
+    }
+    FdFilePair pair{fd, f};
+    close(pair.fd);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_leak_named_std_pair_unused() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    std::pair<int, int> p{fd, 1};
+    (void)p;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_leak_named_nested_aggregate_unused() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    OuterFdHolder o{{fd}, 1};
+    (void)o;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_leak_named_aggregate_non_escaping_call() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    FdHolder result{fd};
+    inspect_holder(result);
+}  // expected-warning {{resource handle leaked without release}}
+
+FdHolder bad_leak_named_aggregate_overwritten_before_return() {
+    int fd = open("a", 0);
+    if (fd < 0) return FdHolder{-1};
+    FdHolder result{fd};
+    result = FdHolder{-1};
+    return result;  // expected-warning {{resource handle leaked without release}}
+}
+
+FdHolder bad_leak_named_aggregate_field_reset_before_return() {
+    int fd = open("a", 0);
+    if (fd < 0) return FdHolder{-1};
+    FdHolder result{fd};
+    result.fd = -1;
+    return result;  // expected-warning {{resource handle leaked without release}}
+}
+
+FdHolder bad_leak_named_aggregate_conditional_one_branch(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return FdHolder{-1};
+    FdHolder result{-1};
+    if (cond) {
+        result = FdHolder{fd};
+    }
+    return result;  // expected-warning {{resource handle leaked without release}}
+}
+
+FdHolder bad_leak_named_aggregate_ternary_distinct(bool cond) {
+    int a = open("a", 0);
+    if (a < 0) return FdHolder{-1};
+    int b = open("b", 0);
+    if (b < 0) {
+        close(a);
+        return FdHolder{-1};
+    }
+    FdHolder r1{a};
+    FdHolder r2{b};
+    return cond ? r1 : r2;  // expected-warning 2 {{resource handle leaked without release}}
+}
+
+void bad_leak_named_aggregate_source_reset_unused() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    FdHolder result{fd};
+    fd = -1;
+    (void)result;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_leak_named_aggregate_reverse_decl_order() {
+    FdHolder result{-1};
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    result = FdHolder{fd};
+    (void)result;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_double_close_and_uac_named_aggregate_member() {
+    int fd1 = open("a", 0);
+    if (fd1 >= 0) {
+        FdHolder r1{fd1};
+        close(r1.fd);
+        close(fd1);  // expected-warning {{double release/close of resource handle}}
+    }
+
+    int fd2 = open("b", 0);
+    if (fd2 >= 0) {
+        FdHolder r2{fd2};
+        close(fd2);
+        close(r2.fd);  // expected-warning {{double release/close of resource handle}}
+    }
+
+    int fd3 = open("c", 0);
+    if (fd3 >= 0) {
+        FdHolder r3{fd3};
+        close(r3.fd);
+        close(r3.fd);  // expected-warning {{double release/close of resource handle}}
+    }
+
+    int fd4 = open("d", 0);
+    if (fd4 >= 0) {
+        FdHolder r4{fd4};
+        close(r4.fd);
+        char buf[4];
+        (void)read(fd4, buf, sizeof(buf));  // expected-warning {{use of resource handle after close/release}}
+    }
+}
+
+void bad_leak_close_member_assign_does_not_close_original_fd() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    FdHolder result{fd};
+    close(result.fd = open("b", 0));
+}  // expected-warning {{resource handle leaked without release}}

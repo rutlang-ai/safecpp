@@ -5163,6 +5163,148 @@ int bad_r12_error_code_message_invalidates_escaped() {
     return *local;  // expected-warning {{unchecked dereference of optional/expected value}}
 }
 
+// Round-14 regressions: cross-type error_code vs error_condition comparisons & virtual category ops
+
+inline std::optional<int> g_r14_opt;
+inline std::optional<int>* g_r14_escaped_opt = nullptr;
+
+class MutatingEquivErrorCategory final : public std::error_category {
+public:
+    const char* name() const noexcept override { return "mutating_equiv"; }
+    std::string message(int) const override { return "mutating_equiv"; }
+    std::error_condition default_error_condition(int ev) const noexcept override {
+        g_r14_opt.reset();
+        if (g_r14_escaped_opt) g_r14_escaped_opt->reset();
+        return std::error_condition(ev, *this);
+    }
+    bool equivalent(int, const std::error_condition&) const noexcept override {
+        g_r14_opt.reset();
+        if (g_r14_escaped_opt) g_r14_escaped_opt->reset();
+        return false;
+    }
+    bool equivalent(const std::error_code&, int) const noexcept override {
+        g_r14_opt.reset();
+        if (g_r14_escaped_opt) g_r14_escaped_opt->reset();
+        return false;
+    }
+};
+
+inline const std::error_category& mutating_equiv_error_category() {
+    static const MutatingEquivErrorCategory cat;
+    return cat;
+}
+
+int bad_r14_error_code_eq_condition_invalidates_global() {
+    std::error_code code(1, mutating_equiv_error_category());
+    std::error_condition cond(1, std::generic_category());
+    g_r14_opt.emplace(1);
+    (void)(code == cond);
+    return *g_r14_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r14_condition_eq_error_code_invalidates_global() {
+    std::error_code code(1, mutating_equiv_error_category());
+    std::error_condition cond(1, std::generic_category());
+    g_r14_opt.emplace(1);
+    (void)(cond == code);
+    return *g_r14_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r14_error_code_ne_condition_invalidates_global() {
+    std::error_code code(1, mutating_equiv_error_category());
+    std::error_condition cond(1, std::generic_category());
+    g_r14_opt.emplace(1);
+    (void)(code != cond);
+    return *g_r14_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r14_condition_ne_error_code_invalidates_global() {
+    std::error_code code(1, mutating_equiv_error_category());
+    std::error_condition cond(1, std::generic_category());
+    g_r14_opt.emplace(1);
+    (void)(cond != code);
+    return *g_r14_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r14_error_code_eq_condition_invalidates_escaped() {
+    std::optional<int> local = 1;
+    g_r14_escaped_opt = &local;
+    std::error_code code(1, mutating_equiv_error_category());
+    std::error_condition cond(1, std::generic_category());
+    (void)(code == cond);
+    return *local;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r14_error_code_eq_errc_invalidates_global() {
+    std::error_code code(1, mutating_equiv_error_category());
+    g_r14_opt.emplace(1);
+    (void)(code == std::errc::invalid_argument);
+    return *g_r14_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r14_optional_error_code_eq_condition_invalidates_global() {
+    std::optional<std::error_code> ocode(std::error_code(1, mutating_equiv_error_category()));
+    std::error_condition cond(1, std::generic_category());
+    g_r14_opt.emplace(1);
+    (void)(ocode == cond);
+    return *g_r14_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r14_optional_error_code_eq_optional_condition_invalidates_global() {
+    std::optional<std::error_code> ocode(std::error_code(1, mutating_equiv_error_category()));
+    std::optional<std::error_condition> ocond(std::error_condition(1, std::generic_category()));
+    g_r14_opt.emplace(1);
+    (void)(ocode == ocond);
+    return *g_r14_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r14_error_code_default_error_condition_invalidates_global() {
+    std::error_code code(1, mutating_equiv_error_category());
+    g_r14_opt.emplace(1);
+    (void)code.default_error_condition();
+    return *g_r14_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+enum class R14MutatingErrCode { Fail = 1 };
+
+inline std::error_code make_error_code(R14MutatingErrCode e) {
+    g_r14_opt.reset();
+    return std::error_code(static_cast<int>(e), mutating_equiv_error_category());
+}
+
+namespace std {
+template <>
+struct is_error_code_enum<R14MutatingErrCode> : true_type {};
+}  // namespace std
+
+int bad_r14_error_code_enum_ctor_invalidates_global() {
+    g_r14_opt.emplace(1);
+    std::error_code code(R14MutatingErrCode::Fail);
+    (void)code;
+    return *g_r14_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int good_r14_same_type_error_code_and_condition_comparisons_preserve_global() {
+    std::error_code code1(1, mutating_equiv_error_category());
+    std::error_code code2(2, mutating_equiv_error_category());
+    std::error_condition cond1(1, mutating_equiv_error_category());
+    std::error_condition cond2(2, mutating_equiv_error_category());
+    std::optional<std::error_code> ocode1(code1);
+    std::optional<std::error_code> ocode2(code2);
+    g_r14_opt.emplace(42);
+    (void)(code1 == code2);
+    (void)(code1 != code2);
+    (void)(code1 < code2);
+    (void)(code1 <=> code2);
+    (void)(cond1 == cond2);
+    (void)(cond1 != cond2);
+    (void)(cond1 < cond2);
+    (void)(cond1 <=> cond2);
+    (void)(ocode1 == ocode2);
+    (void)(ocode1 == code2);
+    return *g_r14_opt;
+}
+
 int bad_r12_expected_err_copy_ctor_invalidates_global() {
     std::expected<int, R12SideEffectCopyErr> src(std::unexpect, 1);
     g_r12_opt.emplace(1);
@@ -6016,6 +6158,160 @@ void out_void_ptr_alias_deref_preinc_written(SAFECPP_OUT_PARAM int* out) {
 void out_void_ptr_alias_addr_zero_subscript_written(SAFECPP_OUT_PARAM int* out) {
     int* alias = out;
     int* p = &alias[0];
+    *p = 1;
+}
+
+// Round-14: delayed pointer-to-pointer / indirect alias invalidation in OutParamAnalyzer
+
+struct OutPtrHolder {
+    int** pp;
+};
+
+struct OutPtrRefHolder {
+    int*& rp;
+};
+
+// Positive cases (must warn)
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_r14_delayed_ptr_ptr_assign_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int other = 0;
+    int* alias = out;
+    int** pp = nullptr;
+    pp = &alias;
+    *pp = &other;
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_r14_delayed_addressof_assign_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int other = 0;
+    int* alias = out;
+    int** pp = nullptr;
+    pp = std::addressof(alias);
+    *pp = &other;
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_r14_struct_member_ptr_ptr_assign_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int other = 0;
+    int* alias = out;
+    OutPtrHolder s{nullptr};
+    s.pp = &alias;
+    *s.pp = &other;
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_r14_struct_aggregate_ptr_ptr_init_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int other = 0;
+    int* alias = out;
+    OutPtrHolder s{&alias};
+    *s.pp = &other;
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_r14_array_elem_ptr_ptr_assign_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int other = 0;
+    int* alias = out;
+    int** arr[1] = {nullptr};
+    arr[0] = &alias;
+    *arr[0] = &other;
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_r14_escaped_alias_rebound_before_indirect_overwrite_unwritten(
+    SAFECPP_OUT_PARAM int* out) {
+    int other = 0;
+    int* alias = nullptr;
+    int** pp = &alias;
+    alias = out;
+    *pp = &other;
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_r14_delayed_out_param_addr_assign_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int other = 0;
+    int** pp = nullptr;
+    pp = &out;
+    *pp = &other;
+    *out = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_r14_auto_ref_rebind_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int other = 0;
+    int* alias = out;
+    auto& r = alias;
+    r = &other;
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_r14_struct_ref_holder_rebind_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int other = 0;
+    int* alias = out;
+    OutPtrRefHolder holder{alias};
+    holder.rp = &other;
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_r14_std_swap_alias_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int other = 0;
+    int* alias = out;
+    int* p = &other;
+    std::swap(alias, p);
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_r14_std_exchange_alias_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int other = 0;
+    int* alias = out;
+    (void)std::exchange(alias, &other);
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void out_void_r14_lambda_ref_capture_rebind_unwritten(SAFECPP_OUT_PARAM int* out) {
+    int other = 0;
+    int* alias = out;
+    auto rebind = [&alias, &other] { alias = &other; };
+    rebind();
+    *alias = 1;
+}
+
+// Negative cases (must NOT warn)
+
+void out_void_r14_clean_alias_written(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    *alias = 1;
+}
+
+void out_void_r14_delayed_alias_addr_direct_out_still_written(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    int** pp = nullptr;
+    pp = &alias;
+    (void)pp;
+    *out = 1;
+}
+
+void out_void_r14_const_ptr_alias_addr_still_written(SAFECPP_OUT_PARAM int* out) {
+    int* const alias = out;
+    int* const* cpp = nullptr;
+    cpp = &alias;
+    (void)cpp;
+    *alias = 1;
+}
+
+void out_void_r14_addressof_deref_alias_still_written(SAFECPP_OUT_PARAM int* out) {
+    int* alias = out;
+    int* p = std::addressof(*alias);
     *p = 1;
 }
 

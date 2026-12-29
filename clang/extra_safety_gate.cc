@@ -1283,6 +1283,9 @@ class OutParamAnalyzer {
         // Must-alias map: canonical VarDecl -> out_params index.
         // Includes the out-parameters themselves so pointer rebinding invalidates them.
         llvm::DenseMap<const VarDecl*, unsigned> aliases;
+        // Pointer variables whose address was taken or that were bound to a non-const
+        // reference/capture; a surviving alias may rebind them indirectly later.
+        llvm::DenseSet<const VarDecl*> escaped_ptr_vars;
 
         bool join_from(const CfgState& other) {
             if (!other.visited) return false;
@@ -1300,10 +1303,16 @@ class OutParamAnalyzer {
                     changed = true;
                 }
             }
+            for (const VarDecl* vd : other.escaped_ptr_vars) {
+                if (escaped_ptr_vars.insert(vd).second) {
+                    changed = true;
+                }
+            }
             llvm::SmallVector<const VarDecl*, 4> drop_aliases;
             for (const auto& entry : aliases) {
                 const auto oit = other.aliases.find(entry.first);
-                if (oit == other.aliases.end() || oit->second != entry.second) {
+                if (escaped_ptr_vars.count(entry.first) || oit == other.aliases.end() ||
+                    oit->second != entry.second) {
                     drop_aliases.push_back(entry.first);
                 }
             }
@@ -1445,15 +1454,60 @@ class OutParamAnalyzer {
         }
     }
 
-    void erase_ptr_alias(CfgState& state, const Expr* expr) const {
+    void invalidate_ptr_alias(CfgState& state,
+                              const Expr* expr,
+                              bool mark_escaped,
+                              unsigned depth = 0) const {
+        if (!expr || depth > 16) return;
         const Expr* stripped = strip_lvalue_wrappers(expr);
-        if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(stripped)) {
+        if (!stripped) return;
+        if (const auto* dre = dyn_cast<DeclRefExpr>(stripped)) {
             if (const auto* var = dyn_cast<VarDecl>(dre->getDecl())) {
-                if (var->getType()->isPointerType()) {
-                    state.aliases.erase(var->getCanonicalDecl());
+                const QualType vt = var->getType().getCanonicalType();
+                if (vt->isPointerType() && !vt.isConstQualified()) {
+                    const VarDecl* cv = var->getCanonicalDecl();
+                    state.aliases.erase(cv);
+                    if (mark_escaped) {
+                        state.escaped_ptr_vars.insert(cv);
+                    }
                 }
             }
+            return;
         }
+        if (const auto* bop = dyn_cast<BinaryOperator>(stripped)) {
+            if (bop->getOpcode() == BO_Comma) {
+                invalidate_ptr_alias(state, bop->getRHS(), mark_escaped, depth + 1);
+            } else if (bop->isAssignmentOp()) {
+                invalidate_ptr_alias(state, bop->getLHS(), mark_escaped, depth + 1);
+            }
+            return;
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(stripped)) {
+            invalidate_ptr_alias(state, cond->getTrueExpr(), mark_escaped, depth + 1);
+            invalidate_ptr_alias(state, cond->getFalseExpr(), mark_escaped, depth + 1);
+            return;
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(stripped);
+            uo && (uo->getOpcode() == UO_PreInc || uo->getOpcode() == UO_PreDec)) {
+            invalidate_ptr_alias(state, uo->getSubExpr(), mark_escaped, depth + 1);
+            return;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(stripped)) {
+            if (const FunctionDecl* callee = call->getDirectCallee();
+                callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                call->getNumArgs() == 1 &&
+                (callee->getName() == "move" || callee->getName() == "forward")) {
+                invalidate_ptr_alias(state, call->getArg(0), mark_escaped, depth + 1);
+            }
+        }
+    }
+
+    void erase_ptr_alias(CfgState& state, const Expr* expr) const {
+        invalidate_ptr_alias(state, expr, /*mark_escaped=*/false);
+    }
+
+    void escape_ptr_alias(CfgState& state, const Expr* expr) const {
+        invalidate_ptr_alias(state, expr, /*mark_escaped=*/true);
     }
 
     void handle_call_args(const FunctionDecl* callee,
@@ -1462,7 +1516,13 @@ class OutParamAnalyzer {
                           CfgState& state) const {
         if (callee && callee->isInStdNamespace() && callee->getIdentifier()) {
             const llvm::StringRef n = callee->getName();
-            if (n == "move" || n == "forward" || n == "addressof") return;
+            if (n == "addressof") {
+                if (args.size() == 1) {
+                    escape_ptr_alias(state, args[0]);
+                }
+                return;
+            }
+            if (n == "move" || n == "forward") return;
         }
 
         if (callee && callee->getIdentifier() && is_global_or_std_free_function(callee)) {
@@ -1511,28 +1571,17 @@ class OutParamAnalyzer {
                 if (can_pt->isLValueReferenceType() &&
                     !can_pt.getNonReferenceType().isConstQualified()) {
                     mark_lvalue_written(state, arg);
-                    if (const auto* dre =
-                            dyn_cast_or_null<DeclRefExpr>(strip_lvalue_wrappers(arg))) {
-                        if (const auto* var = dyn_cast<VarDecl>(dre->getDecl())) {
-                            if (var->getType()->isPointerType()) {
-                                state.aliases.erase(var->getCanonicalDecl());
-                            }
-                        }
-                    }
+                    escape_ptr_alias(state, arg);
+                } else if (can_pt->isRValueReferenceType() &&
+                           !can_pt.getNonReferenceType().isConstQualified()) {
+                    escape_ptr_alias(state, arg);
                 } else if (can_pt->isPointerType() &&
                            !can_pt->getPointeeType().isConstQualified()) {
                     mark_ptr_written(state, arg);
                     const Expr* stripped = strip_ptr_casts(arg);
                     if (const auto* uo = dyn_cast_or_null<UnaryOperator>(stripped);
                         uo && uo->getOpcode() == UO_AddrOf) {
-                        if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(
-                                strip_lvalue_wrappers(uo->getSubExpr()))) {
-                            if (const auto* var = dyn_cast<VarDecl>(dre->getDecl())) {
-                                if (var->getType()->isPointerType()) {
-                                    state.aliases.erase(var->getCanonicalDecl());
-                                }
-                            }
-                        }
+                        escape_ptr_alias(state, uo->getSubExpr());
                     }
                 }
             } else {
@@ -1567,6 +1616,7 @@ class OutParamAnalyzer {
                 const auto* var = dyn_cast<VarDecl>(d);
                 if (!var) continue;
                 const VarDecl* cv = var->getCanonicalDecl();
+                state.escaped_ptr_vars.erase(cv);
                 const Expr* init = var->getInit();
                 if (init) {
                     eval_stmt(init, state, emit_diag, cfg_stmts, unevaluated, false);
@@ -1576,7 +1626,7 @@ class OutParamAnalyzer {
                 if (init && vt->isLValueReferenceType() &&
                     !vt.getNonReferenceType().isConstQualified()) {
                     if (vt.getNonReferenceType()->isPointerType()) {
-                        erase_ptr_alias(state, init);
+                        escape_ptr_alias(state, init);
                         state.aliases.erase(cv);
                     } else if (const auto out_idx = match_out_param_lvalue(state, init)) {
                         state.aliases[cv] = *out_idx;
@@ -1585,21 +1635,12 @@ class OutParamAnalyzer {
                     }
                 } else if (init && vt->isPointerType() &&
                            !vt->getPointeeType().isConstQualified()) {
-                    if (vt->getPointeeType()->isPointerType()) {
-                        const Expr* stripped_init = strip_ptr_casts(init);
-                        if (const auto* uo = dyn_cast_or_null<UnaryOperator>(stripped_init);
-                            uo && uo->getOpcode() == UO_AddrOf) {
-                            erase_ptr_alias(state, uo->getSubExpr());
-                        } else if (const auto* call = dyn_cast_or_null<CallExpr>(stripped_init)) {
-                            if (const FunctionDecl* callee = call->getDirectCallee();
-                                callee && callee->isInStdNamespace() && callee->getIdentifier() &&
-                                callee->getName() == "addressof" && call->getNumArgs() == 1) {
-                                erase_ptr_alias(state, call->getArg(0));
-                            }
+                    if (!state.escaped_ptr_vars.count(cv)) {
+                        if (const auto out_idx = match_out_param_ptr(state, init)) {
+                            state.aliases[cv] = *out_idx;
+                        } else {
+                            state.aliases.erase(cv);
                         }
-                    }
-                    if (const auto out_idx = match_out_param_ptr(state, init)) {
-                        state.aliases[cv] = *out_idx;
                     } else {
                         state.aliases.erase(cv);
                     }
@@ -1622,7 +1663,8 @@ class OutParamAnalyzer {
                         const QualType vt = var->getType().getCanonicalType();
                         if (vt->isPointerType()) {
                             const VarDecl* cv = var->getCanonicalDecl();
-                            if (!vt->getPointeeType().isConstQualified()) {
+                            if (!vt->getPointeeType().isConstQualified() &&
+                                !state.escaped_ptr_vars.count(cv)) {
                                 if (const auto out_idx =
                                         match_out_param_ptr(state, bop->getRHS())) {
                                     state.aliases[cv] = *out_idx;
@@ -1656,6 +1698,8 @@ class OutParamAnalyzer {
             if (uo->isIncrementDecrementOp()) {
                 mark_lvalue_written(state, uo->getSubExpr());
                 erase_ptr_alias(state, uo->getSubExpr());
+            } else if (uo->getOpcode() == UO_AddrOf) {
+                escape_ptr_alias(state, uo->getSubExpr());
             }
             return;
         }
@@ -1730,9 +1774,47 @@ class OutParamAnalyzer {
             return;
         }
 
+        if (const auto* ile = dyn_cast<InitListExpr>(stmt)) {
+            for (const Expr* init : ile->inits()) {
+                eval_stmt(init, state, emit_diag, cfg_stmts, unevaluated, false);
+                if (state.terminated) return;
+            }
+            if (const RecordDecl* rd = ile->getType()->getAsRecordDecl()) {
+                unsigned idx = 0;
+                if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
+                    idx = cxx_rd->getNumBases();
+                }
+                for (const FieldDecl* fd : rd->fields()) {
+                    if (fd->isUnnamedBitField()) continue;
+                    if (idx >= ile->getNumInits()) break;
+                    const QualType ft = fd->getType().getCanonicalType();
+                    if (ft->isLValueReferenceType() &&
+                        !ft.getNonReferenceType().isConstQualified() &&
+                        ft.getNonReferenceType()->isPointerType()) {
+                        escape_ptr_alias(state, ile->getInit(idx));
+                    }
+                    ++idx;
+                }
+            }
+            return;
+        }
+
         if (const auto* lam = dyn_cast<LambdaExpr>(stmt)) {
             for (const Expr* ci : lam->capture_inits()) {
                 eval_stmt(ci, state, emit_diag, cfg_stmts, unevaluated, false);
+            }
+            if (state.terminated) return;
+            for (const LambdaCapture& cap : lam->captures()) {
+                if (cap.capturesVariable() && cap.getCaptureKind() == LCK_ByRef) {
+                    if (const auto* var = dyn_cast_or_null<VarDecl>(cap.getCapturedVar())) {
+                        const QualType vt = var->getType().getCanonicalType();
+                        if (vt->isPointerType() && !vt.isConstQualified()) {
+                            const VarDecl* cv = var->getCanonicalDecl();
+                            state.aliases.erase(cv);
+                            state.escaped_ptr_vars.insert(cv);
+                        }
+                    }
+                }
             }
             return;
         }
@@ -4036,6 +4118,77 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return record_subobjects_comparison_may_have_side_effects(def, is_ordering, depth);
     }
 
+    struct ErrorCodeCmpKinds {
+        bool has_error_code = false;
+        bool has_error_condition = false;
+        bool has_enum = false;
+    };
+
+    void collect_error_code_cmp_kinds(QualType qt,
+                                      ErrorCodeCmpKinds& out,
+                                      unsigned depth = 0) const {
+        if (qt.isNull() || depth > 8) return;
+        qt = context.getBaseElementType(qt.getNonReferenceType());
+        if (qt.isNull()) return;
+        if (qt->isEnumeralType()) {
+            out.has_enum = true;
+            return;
+        }
+        const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
+        if (!rd) return;
+        const CXXRecordDecl* def = rd->getDefinition();
+        if (!def) def = rd;
+        if (def->isInStdNamespace() && def->getIdentifier()) {
+            const llvm::StringRef name = def->getName();
+            if (name == "error_code") {
+                out.has_error_code = true;
+                return;
+            }
+            if (name == "error_condition") {
+                out.has_error_condition = true;
+                return;
+            }
+            if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def)) {
+                for (const TemplateArgument& targ : spec->getTemplateArgs().asArray()) {
+                    if (targ.getKind() == TemplateArgument::Type) {
+                        collect_error_code_cmp_kinds(targ.getAsType(), out, depth + 1);
+                    } else if (targ.getKind() == TemplateArgument::Pack) {
+                        for (const TemplateArgument& pt : targ.pack_elements()) {
+                            if (pt.getKind() == TemplateArgument::Type) {
+                                collect_error_code_cmp_kinds(pt.getAsType(), out, depth + 1);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if (def->isCompleteDefinition() && !def->isInvalidDecl()) {
+            for (const CXXBaseSpecifier& base : def->bases()) {
+                collect_error_code_cmp_kinds(base.getType(), out, depth + 1);
+            }
+            for (const FieldDecl* fd : def->fields()) {
+                collect_error_code_cmp_kinds(fd->getType(), out, depth + 1);
+            }
+        }
+    }
+
+    bool std_comparison_may_invoke_error_category_virtual(QualType t0, QualType t1) const {
+        const QualType c0 = t0.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        const QualType c1 = t1.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        if (c0 == c1) return false;
+        ErrorCodeCmpKinds k0;
+        ErrorCodeCmpKinds k1;
+        collect_error_code_cmp_kinds(c0, k0);
+        collect_error_code_cmp_kinds(c1, k1);
+        const bool any_code = k0.has_error_code || k1.has_error_code;
+        const bool any_cond = k0.has_error_condition || k1.has_error_condition;
+        if (!any_code && !any_cond) return false;
+        if (any_code && any_cond) return true;
+        if (k0.has_enum || k1.has_enum) return true;
+        return false;
+    }
+
     bool is_pure_const_observer_op(const CallExpr* call, const FunctionDecl* callee) {
         const auto* ocall = dyn_cast<CXXOperatorCallExpr>(call);
         if (!ocall || !callee) return false;
@@ -4089,6 +4242,11 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                         if ((t0->isNullPtrType() && is_std_nullable_handle(t1)) ||
                             (t1->isNullPtrType() && is_std_nullable_handle(t0))) {
                             return true;
+                        }
+                        // Cross-type std::error_code vs std::error_condition comparisons invoke
+                        // virtual std::error_category::equivalent(...), which may mutate state.
+                        if (std_comparison_may_invoke_error_category_virtual(t0, t1)) {
+                            return false;
                         }
                     }
                     for (const Expr* arg : ocall->arguments()) {
@@ -4701,13 +4859,27 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         if (def->isInStdNamespace() && def->getIdentifier()) {
             const llvm::StringRef name = def->getName();
             if (name == "span" || name == "reference_wrapper" || name == "bitset" ||
-                name == "error_code" || name == "error_condition" || name == "monostate" ||
+                name == "monostate" ||
                 name == "in_place_t" || name == "in_place_type_t" || name == "in_place_index_t" ||
                 name == "nullopt_t" || name == "unexpect_t" || name == "initializer_list" ||
                 name == "default_delete" ||
                 name == "allocator" || name == "strong_ordering" || name == "weak_ordering" ||
                 name == "partial_ordering") {
                 return any_arg_ops_may_have_side_effects();
+            }
+            if (name == "error_code" || name == "error_condition") {
+                if (cdecl->isDefaultConstructor() || cdecl->isCopyOrMoveConstructor()) {
+                    return false;
+                }
+                if (cdecl->getNumParams() == 2 &&
+                    cdecl->getParamDecl(0)->getType()->isIntegerType() &&
+                    cdecl->getParamDecl(1)->getType()->isLValueReferenceType()) {
+                    return args.size() >= 1 && args[0] && !isa<CXXDefaultArgExpr>(args[0]) &&
+                           type_ops_may_have_side_effects(args[0]->getType(), depth + 1);
+                }
+                // 1-arg ErrorCodeEnum/ErrorConditionEnum template constructors call ADL
+                // make_error_code / make_error_condition, which may have side effects.
+                return true;
             }
             if (name == "less" || name == "greater" || name == "equal_to" || name == "hash") {
                 if (is_std_non_user_specialized(def)) {

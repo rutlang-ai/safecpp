@@ -8349,6 +8349,37 @@ int bad_scalar_default_member_initializer_switches_union() {
     return h.u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
 }
 
+struct RecordDmiS {
+    constexpr explicit RecordDmiS(float) {}
+};
+struct RecordDmiH {
+    ScalarDmiU u{.a = 1};
+    RecordDmiS s{(u.b = 2.0f)};
+};
+
+int bad_record_default_member_initializer_switches_union() {
+    RecordDmiH h;
+    return h.u.a;  // expected-warning {{[type] union type confusion: reading inactive member 'a' (active member is 'b')}}
+}
+
+float ok_record_default_member_initializer_switches_union() {
+    RecordDmiH h;
+    return h.u.b;
+}
+
+struct MutatingRecordDmiS {
+    MutatingRecordDmiS(ScalarDmiU& u) { u.b = 2.0f; }
+};
+struct MutatingRecordDmiH {
+    ScalarDmiU u{.a = 1};
+    MutatingRecordDmiS s{u};
+};
+
+int bad_record_constructor_default_member_initializer() {
+    MutatingRecordDmiH h;
+    return h.u.a;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
 struct ConditionalScalarDmiH {
     ScalarDmiU u{.a = 1};
     bool choose_b = false;
@@ -8381,9 +8412,25 @@ constexpr int ok_recursively_seed_zero_initialized_union_alternatives() {
 }
 static_assert(ok_recursively_seed_zero_initialized_union_alternatives() == 0);
 
+constexpr int ok_direct_value_initialized_nested_union() {
+    RecursiveSeedW w = RecursiveSeedW();
+    return w.v.a;
+}
+static_assert(ok_direct_value_initialized_nested_union() == 0);
+
 float bad_recursively_seed_zero_initialized_union_alternatives() {
     RecursiveSeedX x = RecursiveSeedX();
     return x.w.v.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+float bad_direct_value_initialized_nested_union() {
+    RecursiveSeedW w = RecursiveSeedW();
+    return w.v.b;  // expected-warning {{[type] union type confusion: reading inactive member 'b' (active member is 'a')}}
+}
+
+int bad_direct_default_initialized_nested_union() {
+    RecursiveSeedW w;
+    return w.v.a;  // expected-warning {{[type] read from uninitialized union member 'v'}}
 }
 
 }  // namespace review22_regressions

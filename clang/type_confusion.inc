@@ -1725,6 +1725,12 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         child.fields.push_back(df->getCanonicalDecl());
                         seed_union_from_init(state, child, df->getType(), field_init, false, false,
                                              depth + 1);
+                    } else if (const RecordDecl* member_rd =
+                                   df->getType().getCanonicalType()->getAsRecordDecl();
+                               member_rd && record_contains_union(member_rd)) {
+                        PathKey child = prefix;
+                        child.fields.push_back(df->getCanonicalDecl());
+                        seed_default_nested_unions(state, child, member_rd, true, depth + 1);
                     }
                 } else {
                     state.set_union(prefix, UnionState::uninitialized());
@@ -1742,6 +1748,14 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                                 child.fields.push_back(df->getCanonicalDecl());
                                 seed_union_from_init(state, child, df->getType(), field_init, false,
                                                      false, depth + 1);
+                            } else if (const RecordDecl* member_rd =
+                                           df->getType().getCanonicalType()->getAsRecordDecl();
+                                       member_rd && record_contains_union(member_rd)) {
+                                PathKey child = prefix;
+                                child.fields.push_back(df->getCanonicalDecl());
+                                seed_default_nested_unions(
+                                    state, child, member_rd, ce->requiresZeroInitialization(),
+                                    depth + 1);
                             }
                         } else {
                             state.set_union(prefix, UnionState::uninitialized());
@@ -2116,8 +2130,7 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
             }
         }
         for (const FieldDecl* fd : rd->fields()) {
-            if (const Expr* field_init = fd->getInClassInitializer();
-                field_init && fd->getType()->isScalarType()) {
+            if (const Expr* field_init = fd->getInClassInitializer()) {
                 // Only model the unconditional, direct assignments in a comma
                 // expression. For other effects, discard nested active-member
                 // facts instead of guessing at evaluation order or control flow.
@@ -2130,6 +2143,35 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                         comma && comma->getOpcode() == BO_Comma)
                         return self(comma->getLHS(), effect_depth + 1, self) &&
                                self(comma->getRHS(), effect_depth + 1, self);
+                    if (const auto* construct = dyn_cast<CXXConstructExpr>(expr)) {
+                        const CXXConstructorDecl* ctor = construct->getConstructor();
+                        const auto* definition =
+                            dyn_cast_or_null<CXXConstructorDecl>(ctor->getDefinition());
+                        const auto* body = definition
+                                               ? dyn_cast_or_null<CompoundStmt>(definition->getBody())
+                                               : nullptr;
+                        const bool empty_constructor =
+                            body && body->body_empty() && definition->inits().empty() &&
+                            !definition->isDelegatingConstructor();
+                        if (!ctor->isTrivial() && !empty_constructor) return false;
+                        unsigned effectful_args = 0;
+                        for (const Expr* arg : construct->arguments()) {
+                            if (arg->HasSideEffects(rd->getASTContext()) && ++effectful_args > 1)
+                                return false;
+                            if (!self(arg, effect_depth + 1, self)) return false;
+                        }
+                        return true;
+                    }
+                    if (const auto* cleanup = dyn_cast<ExprWithCleanups>(expr))
+                        return self(cleanup->getSubExpr(), effect_depth + 1, self);
+                    if (const auto* bind = dyn_cast<CXXBindTemporaryExpr>(expr))
+                        return bind->getTemporary() &&
+                               bind->getTemporary()->getDestructor()->isTrivial() &&
+                               self(bind->getSubExpr(), effect_depth + 1, self);
+                    if (const auto* materialize = dyn_cast<MaterializeTemporaryExpr>(expr))
+                        return self(materialize->getSubExpr(), effect_depth + 1, self);
+                    if (const auto* cast = dyn_cast<ExplicitCastExpr>(expr))
+                        return self(cast->getSubExpr(), effect_depth + 1, self);
                     const auto* assignment = dyn_cast<BinaryOperator>(expr);
                     if (!assignment || assignment->getOpcode() != BO_Assign ||
                         !assignment->getLHS()->getType()->isScalarType())

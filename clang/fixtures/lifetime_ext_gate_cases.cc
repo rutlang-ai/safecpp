@@ -472,6 +472,7 @@ public:
     void splice(iterator, list&) {}
     void splice(iterator, list&&) {}
     void splice(iterator, list&, iterator) {}
+    void splice(iterator, list&, iterator, iterator) {}
     void merge(list&) {}
     template <typename Comp>
     void merge(list&, Comp) {}
@@ -566,6 +567,7 @@ public:
     void splice_after(iterator, forward_list&) {}
     void splice_after(iterator, forward_list&&) {}
     void splice_after(iterator, forward_list&, iterator) {}
+    void splice_after(iterator, forward_list&, iterator, iterator) {}
     void merge(forward_list&) {}
     template <typename Comp>
     void merge(forward_list&, Comp) {}
@@ -5360,6 +5362,425 @@ void ok_structured_binding_rebind_and_node_stability(
     (void)nk;
     inner.clear();
     use_int(static_cast<int>(inner.size()));
+}
+
+// ============================================================================
+// Round 12: Node-transfer origin preservation (splice / splice_after / merge)
+//           and SAFECPP_OUT_PARAM on member methods, operators, and constructors.
+// ============================================================================
+
+void bad_list_splice_and_merge_transfer_ref_and_ptr_to_dst(std::list<int>& dst,
+                                                           std::list<int>& src,
+                                                           std::list<int>& dst2) {
+    int& r1 = src.front();
+    int* p1 = &src.front();
+    dst.splice(dst.end(), src);
+    dst.clear();
+    use_int(r1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*p1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& r2 = src.front();
+    int* p2 = &src.front();
+    dst.splice(dst.end(), src, src.begin());
+    dst.clear();
+    use_int(r2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*p2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& r3 = src.front();
+    dst.splice(dst.end(), src, src.begin());
+    src.clear();
+    use_int(r3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& r4 = src.front();
+    dst.splice(dst.end(), src, src.begin(), src.end());
+    dst.clear();
+    use_int(r4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& r5 = src.front();
+    dst.splice(dst.end(), src, src.begin(), src.end());
+    src.clear();
+    use_int(r5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& r6 = src.front();
+    int* p6 = &src.front();
+    dst.merge(src);
+    dst.clear();
+    use_int(r6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*p6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& r7 = src.front();
+    dst.merge(src, [](int a, int b) { return a < b; });
+    dst.clear();
+    use_int(r7); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& r8 = src.front();
+    dst.splice(dst.end(), src);
+    dst2.splice(dst2.end(), dst);
+    dst2.clear();
+    use_int(r8); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_forward_list_splice_after_and_merge_transfer_ref_and_ptr(std::forward_list<int>& dst,
+                                                                  std::forward_list<int>& src) {
+    int& r1 = src.front();
+    int* p1 = &src.front();
+    dst.splice_after(dst.before_begin(), src);
+    dst.clear();
+    use_int(r1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*p1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& r2 = src.front();
+    dst.splice_after(dst.before_begin(), src, src.before_begin());
+    dst.clear();
+    use_int(r2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& r3 = src.front();
+    dst.splice_after(dst.before_begin(), src, src.before_begin(), src.end());
+    src.clear();
+    use_int(r3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& r4 = src.front();
+    int* p4 = &src.front();
+    dst.merge(src);
+    dst.clear();
+    use_int(r4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*p4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_list_splice_transfers_view_and_nested_container_aliases(
+    std::list<std::string>& sdst, std::list<std::string>& ssrc,
+    std::list<std::vector<int>>& vdst, std::list<std::vector<int>>& vsrc) {
+    std::string_view sv = ssrc.front();
+    sdst.splice(sdst.end(), ssrc);
+    sdst.clear();
+    use_sv(sv); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto& inner = vsrc.front();
+    auto it_before = inner.begin();
+    auto* pinner = &vsrc.front();
+    vdst.splice(vdst.end(), vsrc);
+    auto it_after = inner.begin();
+    auto it_ptr = pinner->begin();
+    vdst.clear();
+    use_int(*it_before); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_after); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_ptr); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(static_cast<int>(inner.size())); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_assoc_merge_transfers_ref_ptr_and_view_origins(
+    std::map<int, int>& mdst, std::map<int, int>& msrc,
+    std::unordered_map<int, int>& udst, std::unordered_map<int, int>& usrc,
+    std::map<int, std::string>& smdst, std::map<int, std::string>& smsrc) {
+    int& mr1 = msrc[1];
+    int* mp1 = &msrc[1];
+    mdst.merge(msrc);
+    mdst.clear();
+    use_int(mr1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*mp1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& mr2 = msrc[1];
+    mdst.merge(msrc);
+    msrc.clear();
+    use_int(mr2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& ur1 = usrc[1];
+    int* up1 = &usrc[1];
+    udst.merge(usrc);
+    udst.clear();
+    use_int(ur1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*up1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int& ur2 = usrc[1];
+    udst.merge(usrc);
+    usrc.clear();
+    use_int(ur2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::string_view sv1 = smsrc[1];
+    smdst.merge(smsrc);
+    smdst.clear();
+    use_sv(sv1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::string_view sv2 = smsrc[1];
+    smdst.merge(smsrc);
+    smdst[1].push_back('x');
+    use_sv(sv2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void ok_node_transfer_whole_src_clear_and_non_destructive_dst(
+    std::list<int>& ldst, std::list<int>& lsrc,
+    std::forward_list<int>& fdst, std::forward_list<int>& fsrc,
+    std::unordered_map<int, int>& udst, std::unordered_map<int, int>& usrc,
+    std::map<int, std::string>& smdst, std::map<int, std::string>& smsrc) {
+    int& lr1 = lsrc.front();
+    int* lp1 = &lsrc.front();
+    auto& sref = lsrc;
+    ldst.splice(ldst.end(), lsrc);
+    lsrc.clear();
+    use_int(lr1);
+    use_int(*lp1);
+
+    // `sref` refers to `lsrc` itself, NOT to a moved element; `ldst.clear()` must not invalidate
+    // iterators derived from `sref` after the splice.
+    auto sref_it = sref.begin();
+    ldst.clear();
+    use_int(*sref_it);
+
+    int& lr2 = lsrc.front();
+    ldst.merge(lsrc);
+    lsrc.clear();
+    use_int(lr2);
+
+    int& fr1 = fsrc.front();
+    int* fp1 = &fsrc.front();
+    fdst.splice_after(fdst.before_begin(), fsrc);
+    fsrc.clear();
+    use_int(fr1);
+    use_int(*fp1);
+
+    int& fr2 = fsrc.front();
+    fdst.merge(fsrc);
+    fsrc.clear();
+    use_int(fr2);
+
+    int& ur = usrc[1];
+    udst.merge(usrc);
+    udst.rehash(64);
+    use_int(ur);
+
+    std::string_view sv = smsrc[1];
+    smdst.merge(smsrc);
+    smdst[2].push_back('x');
+    use_sv(sv);
+}
+
+struct OutParamWriter {
+    std::string tag;
+
+    OutParamWriter() : tag("w") {}
+    OutParamWriter(OutParamWriter&& o) noexcept : tag(std::move(o.tag)) {}
+    virtual ~OutParamWriter() = default;
+
+    void fill([[clang::annotate("safecpp.out_param")]] std::string& out) const {
+        out = std::string("filled");
+    }
+    void fill_ptr([[clang::annotate("safecpp.out_param")]] std::string* out) const {
+        if (out) *out = std::string("filled");
+    }
+    void fill_unique([[clang::annotate("safecpp.out_param")]] std::unique_ptr<int>& out) const {
+        out = std::make_unique<int>(7);
+    }
+    void fill_unique_ptr([[clang::annotate("safecpp.out_param")]] std::unique_ptr<int>* out) const {
+        if (out) *out = std::make_unique<int>(8);
+    }
+    template <typename T>
+    void fill_tmpl([[clang::annotate("safecpp.out_param")]] T& out) const {
+        out = T{};
+    }
+    virtual void fill_virt([[clang::annotate("safecpp.out_param")]] std::string& out) const {
+        out = std::string("base");
+    }
+    void read(std::string& in) const { use_cstr(in.c_str()); }
+    void read_ptr(std::string* in) const {
+        if (in) use_cstr(in->c_str());
+    }
+};
+
+struct DerivedOutParamWriter : OutParamWriter {
+    void fill_virt(std::string& out) const override { out = std::string("derived"); }
+};
+
+struct OutParamFunctor {
+    std::string tag;
+
+    OutParamFunctor() : tag("f") {}
+    OutParamFunctor(OutParamFunctor&& o) noexcept : tag(std::move(o.tag)) {}
+
+    void operator()([[clang::annotate("safecpp.out_param")]] std::string& out) const {
+        out = std::string("called");
+    }
+    void operator()([[clang::annotate("safecpp.out_param")]] std::string* out) const {
+        if (out) *out = std::string("called_ptr");
+    }
+    void operator()([[clang::annotate("safecpp.out_param")]] std::unique_ptr<int>& out) const {
+        out = std::make_unique<int>(9);
+    }
+};
+
+struct PlainFunctor {
+    void operator()(std::string& in) const { use_cstr(in.c_str()); }
+};
+
+const OutParamWriter& operator>>(const OutParamWriter& w,
+                                 [[clang::annotate("safecpp.out_param")]] std::string& out) {
+    out = std::string("streamed");
+    return w;
+}
+
+struct OutParamCtorFiller {
+    explicit OutParamCtorFiller([[clang::annotate("safecpp.out_param")]] std::string& out) {
+        out = std::string("ctor_ref");
+    }
+    explicit OutParamCtorFiller([[clang::annotate("safecpp.out_param")]] std::string* out) {
+        if (out) *out = std::string("ctor_ptr");
+    }
+    explicit OutParamCtorFiller(
+        [[clang::annotate("safecpp.out_param")]] std::unique_ptr<int>& out) {
+        out = std::make_unique<int>(10);
+    }
+};
+
+struct PlainCtorConsumer {
+    explicit PlainCtorConsumer(std::string& in) { use_cstr(in.c_str()); }
+};
+
+void ok_out_param_member_operator_and_ctor() {
+    OutParamWriter writer;
+    DerivedOutParamWriter derived;
+    OutParamFunctor functor;
+
+    std::string s("hello");
+    auto& r = s;
+    auto* alias = &s;
+
+    consume_str_val(std::move(s));
+    writer.fill(s);
+    use_cstr(s.c_str());
+
+    consume_str_val(std::move(s));
+    writer.fill(r);
+    use_cstr(s.c_str());
+
+    consume_str_val(std::move(s));
+    writer.fill_ptr(&s);
+    use_cstr(s.c_str());
+
+    consume_str_val(std::move(s));
+    writer.fill_ptr(alias);
+    use_cstr(alias->c_str());
+
+    consume_str_val(std::move(s));
+    writer.fill_tmpl(s);
+    use_cstr(s.c_str());
+
+    consume_str_val(std::move(s));
+    derived.fill_virt(s);
+    use_cstr(s.c_str());
+
+    consume_str_val(std::move(s));
+    functor(s);
+    use_cstr(s.c_str());
+
+    consume_str_val(std::move(s));
+    functor(&s);
+    use_cstr(s.c_str());
+
+    consume_str_val(std::move(s));
+    writer >> s;
+    use_cstr(s.c_str());
+
+    consume_str_val(std::move(s));
+    OutParamCtorFiller f1(s);
+    (void)f1;
+    use_cstr(s.c_str());
+
+    consume_str_val(std::move(s));
+    OutParamCtorFiller f2(&s);
+    (void)f2;
+    use_cstr(s.c_str());
+
+    auto p = std::make_unique<int>(1);
+    auto q1 = std::move(p);
+    (void)q1;
+    writer.fill_unique(p);
+    use_int(*p);
+
+    auto q2 = std::move(p);
+    (void)q2;
+    writer.fill_unique_ptr(&p);
+    use_int(*p);
+
+    auto q3 = std::move(p);
+    (void)q3;
+    functor(p);
+    use_int(*p);
+
+    auto q4 = std::move(p);
+    (void)q4;
+    OutParamCtorFiller f3(p);
+    (void)f3;
+    use_int(*p);
+}
+
+void bad_non_out_param_member_operator_and_ctor_still_diagnose_uam() {
+    OutParamWriter writer;
+    PlainFunctor pf;
+
+    std::string s1("a");
+    consume_str_val(std::move(s1));
+    writer.read(s1); // expected-warning {{use of object after std::move}}
+    use_cstr(s1.c_str()); // expected-warning {{use of object after std::move}}
+
+    std::string s2("b");
+    auto* p2 = &s2;
+    consume_str_val(std::move(s2));
+    writer.read_ptr(p2);
+    use_cstr(s2.c_str()); // expected-warning {{use of object after std::move}}
+
+    std::string s3("c");
+    consume_str_val(std::move(s3));
+    pf(s3); // expected-warning {{use of object after std::move}}
+    use_cstr(s3.c_str()); // expected-warning {{use of object after std::move}}
+
+    std::string s4("d");
+    consume_str_val(std::move(s4));
+    PlainCtorConsumer c(s4); // expected-warning {{use of object after std::move}}
+    (void)c;
+    use_cstr(s4.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+void bad_out_param_moved_receiver_and_may_alias_and_view_invalidation(bool cond) {
+    OutParamWriter writer;
+    OutParamWriter moved_writer(std::move(writer));
+    (void)moved_writer;
+    std::string s("a");
+    writer.fill(s); // expected-warning {{use of object after std::move}}
+
+    OutParamFunctor functor;
+    OutParamFunctor moved_functor(std::move(functor));
+    (void)moved_functor;
+    functor(s); // expected-warning {{use of object after std::move}}
+
+    OutParamWriter ok_writer;
+    std::string s1("x");
+    std::string s2("y");
+    auto* alias = &s1;
+    if (cond) alias = &s2;
+    consume_str_val(std::move(s1));
+    ok_writer.fill_ptr(alias);
+    use_cstr(s1.c_str()); // expected-warning {{use of object after std::move}}
+
+    std::string t1("hello");
+    std::string_view sv1 = t1;
+    ok_writer.fill(t1);
+    use_sv(sv1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::string t2("hello");
+    std::string_view sv2 = t2;
+    ok_writer.fill_ptr(&t2);
+    use_sv(sv2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::string t3("hello");
+    std::string_view sv3 = t3;
+    OutParamFunctor ok_functor;
+    ok_functor(t3);
+    use_sv(sv3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::string t4("hello");
+    std::string_view sv4 = t4;
+    OutParamCtorFiller filler(t4);
+    (void)filler;
+    use_sv(sv4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
 }
 
 }  // namespace lifetime_ext_tests

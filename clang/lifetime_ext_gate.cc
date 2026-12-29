@@ -263,10 +263,26 @@ bool param_has_async_retained(const FunctionDecl* fn, unsigned param_idx) {
 
 bool param_is_out_param(const FunctionDecl* fn, unsigned param_idx) {
     if (!fn || param_idx >= fn->getNumParams()) return false;
-    for (const FunctionDecl* redecl : fn->redecls()) {
-        if (param_idx < redecl->getNumParams()) {
-            const ParmVarDecl* p = redecl->getParamDecl(param_idx);
-            if (p && safecpp_plugin::has_annotation(p, "safecpp.out_param")) return true;
+    auto check_fn_redecls = [param_idx](const FunctionDecl* f) -> bool {
+        if (!f) return false;
+        for (const FunctionDecl* redecl : f->redecls()) {
+            if (param_idx < redecl->getNumParams()) {
+                const ParmVarDecl* p = redecl->getParamDecl(param_idx);
+                if (p && safecpp_plugin::has_annotation(p, "safecpp.out_param")) return true;
+            }
+        }
+        return false;
+    };
+    if (check_fn_redecls(fn)) return true;
+    if (const FunctionTemplateDecl* ftd = fn->getPrimaryTemplate()) {
+        if (check_fn_redecls(ftd->getTemplatedDecl())) return true;
+    }
+    if (const FunctionDecl* pattern = fn->getInstantiatedFromMemberFunction()) {
+        if (check_fn_redecls(pattern)) return true;
+    }
+    if (const auto* md = dyn_cast<CXXMethodDecl>(fn)) {
+        for (const CXXMethodDecl* overridden : md->overridden_methods()) {
+            if (param_is_out_param(overridden, param_idx)) return true;
         }
     }
     return false;
@@ -726,13 +742,16 @@ inline bool add_unique_value(llvm::SmallVectorImpl<const ValueDecl*>& out, const
     return true;
 }
 
-inline bool is_same_single_exact_container(const ContainerKeyList& a, const ContainerKeyList& b) {
-    if (a.size() != 1 || b.size() != 1) return false;
-    if (a[0] != b[0]) return false;
-    for (const ContainerStep& step : a[0].steps) {
+inline bool is_exact_single_container_key(const ContainerKeyList& cks) {
+    if (cks.size() != 1) return false;
+    for (const ContainerStep& step : cks[0].steps) {
         if (step.kind == ContainerStep::Kind::WildcardElem) return false;
     }
     return true;
+}
+
+inline bool is_same_single_exact_container(const ContainerKeyList& a, const ContainerKeyList& b) {
+    return is_exact_single_container_key(a) && is_exact_single_container_key(b) && a[0] == b[0];
 }
 
 struct AliasInfo {
@@ -891,6 +910,123 @@ struct CfgState {
         if (kind == InvalidationKind::None) return;
         for (const ContainerKey& ck : cks) {
             invalidate_container(ck, kind);
+        }
+    }
+
+    static ContainerKey relocate_container_key(const ContainerKey& existing,
+                                               const ContainerKey& src_ck,
+                                               const ContainerKey& dst_ck,
+                                               bool erase_first_const_index) {
+        ContainerKey relocated = dst_ck;
+        const size_t suffix_start = src_ck.steps.size();
+        const size_t suffix_len = existing.steps.size() - suffix_start;
+        if (relocated.steps.size() + suffix_len > kMaxContainerPathDepth) {
+            return relocated;
+        }
+        for (size_t i = suffix_start; i < existing.steps.size(); ++i) {
+            ContainerStep step = existing.steps[i];
+            if (erase_first_const_index && i == suffix_start &&
+                step.kind == ContainerStep::Kind::ConstIndex) {
+                step = ContainerStep::make_wildcard(step.is_indirect);
+            }
+            relocated.steps.push_back(step);
+        }
+        return relocated;
+    }
+
+    static void transfer_alias_info_origins(AliasInfo& info,
+                                            const ContainerKeyList& src_cks,
+                                            const ContainerKeyList& dst_cks,
+                                            bool erase_first_const_index,
+                                            bool replace_source) {
+        if (src_cks.empty() || dst_cks.empty() || info.origins.empty()) return;
+        ContainerKeyList updated;
+        bool changed = false;
+        for (const ContainerKey& existing : info.origins) {
+            bool matched_src = false;
+            for (const ContainerKey& src_ck : src_cks) {
+                if (!src_ck.is_prefix_of(existing)) continue;
+                // Direct iterators of `src` are invalidated on `src`, not relocated to `dst`.
+                if (info.is_iterator && src_ck.may_match_exact(existing)) continue;
+                matched_src = true;
+                for (const ContainerKey& dst_ck : dst_cks) {
+                    const ContainerKey reloc =
+                        relocate_container_key(existing, src_ck, dst_ck, erase_first_const_index);
+                    add_unique_container_key(updated, reloc);
+                }
+            }
+            if (matched_src) {
+                changed = true;
+                if (!replace_source) {
+                    add_unique_container_key(updated, existing);
+                }
+            } else {
+                add_unique_container_key(updated, existing);
+            }
+        }
+        if (changed) {
+            info.origins = std::move(updated);
+        }
+    }
+
+    static void transfer_strict_child_keys(TrackedKeySet& ks,
+                                           const ContainerKeyList& src_cks,
+                                           const ContainerKeyList& dst_cks,
+                                           bool erase_first_const_index,
+                                           bool replace_source) {
+        if (src_cks.empty() || dst_cks.empty() || ks.keys.empty()) return;
+        ContainerKeyList updated;
+        bool changed = false;
+        for (const ContainerKey& existing : ks.keys) {
+            bool matched_src = false;
+            for (const ContainerKey& src_ck : src_cks) {
+                // Only strict descendants (elements stored inside `src`) move to `dst`;
+                // references/pointers to `src` itself remain bound to `src`.
+                if (existing.steps.size() <= src_ck.steps.size()) continue;
+                if (!src_ck.is_prefix_of(existing)) continue;
+                matched_src = true;
+                for (const ContainerKey& dst_ck : dst_cks) {
+                    const ContainerKey reloc =
+                        relocate_container_key(existing, src_ck, dst_ck, erase_first_const_index);
+                    add_unique_container_key(updated, reloc);
+                }
+            }
+            if (matched_src) {
+                changed = true;
+                if (!replace_source) {
+                    add_unique_container_key(updated, existing);
+                }
+            } else {
+                add_unique_container_key(updated, existing);
+            }
+        }
+        if (changed) {
+            ks.keys = std::move(updated);
+        }
+    }
+
+    void transfer_node_origins(const ContainerKeyList& src_cks,
+                               const ContainerKeyList& dst_cks,
+                               bool erase_first_const_index,
+                               bool replace_source) {
+        if (src_cks.empty() || dst_cks.empty()) return;
+        for (auto& entry : aliases) {
+            transfer_alias_info_origins(entry.second, src_cks, dst_cks, erase_first_const_index,
+                                        replace_source);
+        }
+        for (auto& entry : tuple_elem_aliases) {
+            for (TupleElementAlias& elem : entry.second) {
+                transfer_alias_info_origins(elem.info, src_cks, dst_cks, erase_first_const_index,
+                                            replace_source);
+            }
+        }
+        for (auto& entry : container_refs) {
+            transfer_strict_child_keys(entry.second, src_cks, dst_cks, erase_first_const_index,
+                                       replace_source);
+        }
+        for (auto& entry : ptr_aliases) {
+            transfer_strict_child_keys(entry.second, src_cks, dst_cks, erase_first_const_index,
+                                       replace_source);
         }
     }
 
@@ -1412,6 +1548,43 @@ private:
             append_container_step(base_keys, ContainerStep::make_field(fd), out);
             return;
         }
+    }
+
+    bool expr_container_may_be_unknown(const Expr* e, const CfgState& st) const {
+        e = strip_place_casts(e);
+        if (!e) return true;
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+                return expr_container_may_be_unknown(call->getArg(0), st);
+            }
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_Deref) {
+                TrackedKeySet ks;
+                extract_container_ptr_keys(uo->getSubExpr(), st, ks);
+                return ks.may_be_unknown;
+            }
+        }
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+            if (!unwrap_array_decay(ase->getBase())) {
+                TrackedKeySet ks;
+                extract_container_ptr_keys(ase->getBase(), st, ks);
+                return ks.may_be_unknown;
+            }
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+            return expr_container_may_be_unknown(cond->getTrueExpr(), st) ||
+                   expr_container_may_be_unknown(cond->getFalseExpr(), st);
+        }
+        if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+            if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
+                const auto rit = st.container_refs.find(vd);
+                if (rit != st.container_refs.end()) return rit->second.may_be_unknown;
+                const auto pit = st.ptr_aliases.find(vd);
+                if (pit != st.ptr_aliases.end()) return pit->second.may_be_unknown;
+            }
+        }
+        return false;
     }
 
     void extract_addr_of_record_keys(const Expr* sub,
@@ -3514,6 +3687,89 @@ private:
         }
     }
 
+    void check_call_arg_with_out_param(const FunctionDecl* callee,
+                                       unsigned param_idx,
+                                       const Expr* arg,
+                                       CfgState& st,
+                                       bool emit_diags,
+                                       const FunctionDecl* current_fn,
+                                       const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                                       const llvm::DenseSet<const Stmt*>& unevaluated_stmts) {
+        if (callee && param_is_out_param(callee, param_idx)) {
+            const ParmVarDecl* param =
+                (param_idx < callee->getNumParams()) ? callee->getParamDecl(param_idx) : nullptr;
+            const bool param_is_ptr =
+                param && param->getType().getCanonicalType()->isPointerType();
+            if (param_is_ptr) {
+                if (!resolve_movable_ptr_targets(arg, st).vars.empty()) {
+                    check_ptr_expr_without_target_checks(arg, st, emit_diags, current_fn, cfg_stmts,
+                                                         unevaluated_stmts, /*skip_uam=*/true,
+                                                         /*skip_invalidated_alias=*/false);
+                    return;
+                }
+            } else if (!resolve_movable_targets(arg, st).vars.empty()) {
+                check_lvalue_without_target_checks(arg, st, emit_diags, current_fn, cfg_stmts,
+                                                   unevaluated_stmts, /*skip_uam=*/true,
+                                                   /*skip_invalidated_alias=*/false);
+                return;
+            }
+        }
+        check_and_transfer(arg, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts, false);
+    }
+
+    void apply_out_param_effect(const FunctionDecl* callee,
+                                unsigned param_idx,
+                                const Expr* arg,
+                                CfgState& st) const {
+        if (!callee || !arg || !param_is_out_param(callee, param_idx)) return;
+        const ParmVarDecl* param =
+            (param_idx < callee->getNumParams()) ? callee->getParamDecl(param_idx) : nullptr;
+        if (!param) return;
+        const QualType param_canon = param->getType().getCanonicalType();
+        const bool param_is_ptr = param_canon->isPointerType();
+
+        // Restore MoveState::Valid when the out-param must-aliases a single movable local variable.
+        const MovableTargets out_movable =
+            param_is_ptr ? resolve_movable_ptr_targets(arg, st)
+                         : resolve_movable_targets(arg, st);
+        if (out_movable.is_must_alias && out_movable.vars.size() == 1) {
+            st.move_states[out_movable.vars[0]] = MoveState::Valid;
+        }
+
+        // Overwriting a container / record object via an out-param invalidates derived aliases.
+        const QualType target_ty =
+            param_is_ptr ? param_canon->getPointeeType().getCanonicalType()
+                         : param->getType().getNonReferenceType().getCanonicalType();
+        if (!target_ty.isNull() && target_ty->isRecordType() &&
+            !is_non_owning_view_type(target_ty) && !is_iterator_like_type(target_ty)) {
+            if (param_is_ptr) {
+                TrackedKeySet ptr_keys;
+                extract_container_ptr_keys(arg, st, ptr_keys);
+                st.invalidate_containers(ptr_keys.keys);
+            } else {
+                ContainerKeyList out_cks;
+                extract_container_keys(arg, st, out_cks);
+                st.invalidate_containers(out_cks);
+            }
+        }
+    }
+
+    void invalidate_mut_ptr_ref_arg(const ParmVarDecl* param,
+                                    const Expr* arg,
+                                    CfgState& st) const {
+        if (!param || !arg) return;
+        if (param->getType()->isLValueReferenceType() &&
+            !param->getType().getNonReferenceType().isConstQualified()) {
+            if (const VarDecl* arg_vd = extract_direct_local_var(arg)) {
+                if (!arg_vd->getType()->isReferenceType() &&
+                    arg_vd->getType()->isPointerType()) {
+                    st.ptr_aliases.erase(arg_vd);
+                    st.alias_ptrs.erase(arg_vd);
+                }
+            }
+        }
+    }
+
     void check_and_transfer(const Stmt* s,
                             CfgState& st,
                             bool emit_diags,
@@ -3730,9 +3986,9 @@ private:
             const CXXConstructorDecl* cd = ctor->getConstructor();
             const CXXRecordDecl* rd = cd ? cd->getParent() : nullptr;
 
-            for (const Expr* arg : ctor->arguments()) {
-                check_and_transfer(arg, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
-                                   false);
+            for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                check_call_arg_with_out_param(cd, i, ctor->getArg(i), st, emit_diags, current_fn,
+                                              cfg_stmts, unevaluated_stmts);
             }
             if (st.halted()) return;
 
@@ -3746,7 +4002,8 @@ private:
                 }
             }
 
-            // Check (b)/(e): move-constructor or constructor parameter taking non-const T&&.
+            // Check (b)/(e): move-constructor or constructor parameter taking non-const T&&,
+            // and SAFECPP_OUT_PARAM restoration / container invalidation.
             if (cd) {
                 for (unsigned i = 0; i < ctor->getNumArgs() && i < cd->getNumParams(); ++i) {
                     const ParmVarDecl* param = cd->getParamDecl(i);
@@ -3757,6 +4014,8 @@ private:
                     if (consumes) {
                         consume_moved_expr(ctor->getArg(i), st);
                     }
+                    apply_out_param_effect(cd, i, ctor->getArg(i), st);
+                    invalidate_mut_ptr_ref_arg(param, ctor->getArg(i), st);
                 }
             }
             return;
@@ -3774,10 +4033,21 @@ private:
                 return;
             }
 
-            // Evaluate arguments.
-            for (const Expr* arg : ocall->arguments()) {
-                check_and_transfer(arg, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
-                                   false);
+            const unsigned arg_offset =
+                (md && !md->isExplicitObjectMemberFunction()) ? 1u : 0u;
+            const unsigned first_out_arg = md ? 1u : 0u;
+
+            // Evaluate arguments (never treating a member operator's receiver as an out-param).
+            for (unsigned i = 0; i < ocall->getNumArgs(); ++i) {
+                const Expr* arg = ocall->getArg(i);
+                if (callee && i >= first_out_arg) {
+                    const unsigned pidx = i - arg_offset;
+                    check_call_arg_with_out_param(callee, pidx, arg, st, emit_diags, current_fn,
+                                                  cfg_stmts, unevaluated_stmts);
+                } else {
+                    check_and_transfer(arg, st, emit_diags, current_fn, cfg_stmts,
+                                       unevaluated_stmts, false);
+                }
             }
             if (st.halted()) return;
 
@@ -3792,10 +4062,9 @@ private:
             }
 
             // Check (c): SAFECPP_ASYNC_RETAINED parameter on overloaded operator.
-            // Check (b)/(e): non-const T&& parameter consumes std::move(x).
+            // Check (b)/(e): non-const T&& parameter consumes std::move(x), and SAFECPP_OUT_PARAM
+            // restores MoveState::Valid / invalidates container aliases.
             if (callee) {
-                const unsigned arg_offset =
-                    (md && !md->isExplicitObjectMemberFunction()) ? 1u : 0u;
                 for (unsigned i = arg_offset; i < ocall->getNumArgs(); ++i) {
                     const unsigned pidx = i - arg_offset;
                     if (param_has_async_retained(callee, pidx)) {
@@ -3807,6 +4076,10 @@ private:
                             !param->getType().getNonReferenceType().isConstQualified()) {
                             consume_moved_expr(ocall->getArg(i), st);
                         }
+                        if (i >= first_out_arg) {
+                            apply_out_param_effect(callee, pidx, ocall->getArg(i), st);
+                        }
+                        invalidate_mut_ptr_ref_arg(param, ocall->getArg(i), st);
                     }
                 }
             }
@@ -3828,13 +4101,13 @@ private:
                 return;
             }
 
-            const unsigned swap_param_idx =
+            const unsigned param_offset =
                 (md && md->isExplicitObjectMemberFunction()) ? 1u : 0u;
             const bool is_member_swap =
                 md && md->getIdentifier() && md->getName() == "swap" && obj &&
-                mcall->getNumArgs() == 1 && swap_param_idx < md->getNumParams() &&
-                md->getParamDecl(swap_param_idx)->getType()->isLValueReferenceType() &&
-                !md->getParamDecl(swap_param_idx)
+                mcall->getNumArgs() == 1 && param_offset < md->getNumParams() &&
+                md->getParamDecl(param_offset)->getType()->isLValueReferenceType() &&
+                !md->getParamDecl(param_offset)
                      ->getType()
                      .getNonReferenceType()
                      .isConstQualified();
@@ -3887,28 +4160,32 @@ private:
                                                        /*skip_invalidated_alias=*/false);
                     continue;
                 }
-                check_and_transfer(arg, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
-                                   false);
+                check_call_arg_with_out_param(md, i + param_offset, arg, st, emit_diags,
+                                              current_fn, cfg_stmts, unevaluated_stmts);
             }
             if (st.halted()) return;
 
             // Check (c): async-retained method parameter or member container storing callback.
             if (md) {
                 for (unsigned i = 0; i < mcall->getNumArgs(); ++i) {
-                    if (param_has_async_retained(md, i)) {
+                    if (param_has_async_retained(md, i + param_offset)) {
                         check_escaping_lambda_expr(mcall->getArg(i), st, emit_diags);
                     }
                 }
             }
 
-            // Check (b)/(e): consuming T&& arguments.
+            // Check (b)/(e): consuming T&& arguments and SAFECPP_OUT_PARAM effects.
             if (md) {
-                for (unsigned i = 0; i < mcall->getNumArgs() && i < md->getNumParams(); ++i) {
-                    const ParmVarDecl* param = md->getParamDecl(i);
+                for (unsigned i = 0; i < mcall->getNumArgs(); ++i) {
+                    const unsigned pidx = i + param_offset;
+                    if (pidx >= md->getNumParams()) break;
+                    const ParmVarDecl* param = md->getParamDecl(pidx);
                     if (param && param->getType()->isRValueReferenceType() &&
                         !param->getType().getNonReferenceType().isConstQualified()) {
                         consume_moved_expr(mcall->getArg(i), st);
                     }
+                    apply_out_param_effect(md, pidx, mcall->getArg(i), st);
+                    invalidate_mut_ptr_ref_arg(param, mcall->getArg(i), st);
                 }
             }
 
@@ -3934,7 +4211,8 @@ private:
             // Check (b): container mutation invalidates derived aliases.
             // Member `swap(other)` mutates both the receiver and the argument container;
             // associative/list `merge(source, ...)` and list `splice`/`splice_after(pos, source, ...)`
-            // extract nodes from `source`.
+            // extract nodes from `source` and relocate element reference/pointer/sub-container
+            // origins into the destination container.
             if (md && obj) {
                 const InvalidationKind inv_kind = container_invalidation_kind(md);
                 ContainerKeyList obj_cks;
@@ -3950,27 +4228,48 @@ private:
                 }
                 if (md->getIdentifier()) {
                     const llvm::StringRef mname = md->getName();
+                    const Expr* src_arg = nullptr;
+                    InvalidationKind src_kind = InvalidationKind::None;
                     if (mname == "merge" && mcall->getNumArgs() >= 1) {
-                        const InvalidationKind src_kind =
-                            merge_source_invalidation_kind(md, mcall->getArg(0));
-                        if (src_kind != InvalidationKind::None) {
-                            if (obj_cks.empty()) extract_container_keys(obj, st, obj_cks);
-                            ContainerKeyList arg_cks;
-                            extract_container_keys(mcall->getArg(0), st, arg_cks);
-                            if (!is_same_single_exact_container(obj_cks, arg_cks)) {
-                                st.invalidate_containers(arg_cks, src_kind);
-                            }
-                        }
+                        src_arg = mcall->getArg(0);
+                        src_kind = merge_source_invalidation_kind(md, src_arg);
                     } else if ((mname == "splice" || mname == "splice_after") &&
                                mcall->getNumArgs() >= 2) {
-                        const InvalidationKind src_kind =
-                            splice_source_invalidation_kind(md, mcall->getArg(1));
-                        if (src_kind != InvalidationKind::None) {
-                            if (obj_cks.empty()) extract_container_keys(obj, st, obj_cks);
-                            ContainerKeyList arg_cks;
-                            extract_container_keys(mcall->getArg(1), st, arg_cks);
-                            if (!is_same_single_exact_container(obj_cks, arg_cks)) {
-                                st.invalidate_containers(arg_cks, src_kind);
+                        src_arg = mcall->getArg(1);
+                        src_kind = splice_source_invalidation_kind(md, src_arg);
+                    }
+                    if (src_arg && src_kind != InvalidationKind::None) {
+                        if (obj_cks.empty()) extract_container_keys(obj, st, obj_cks);
+                        ContainerKeyList arg_cks;
+                        extract_container_keys(src_arg, st, arg_cks);
+                        if (!is_same_single_exact_container(obj_cks, arg_cks)) {
+                            st.invalidate_containers(arg_cks, src_kind);
+                            if (src_kind == InvalidationKind::IteratorsOnly && !obj_cks.empty()) {
+                                const ContainerFamily parent_family =
+                                    classify_container_family(md->getParent());
+                                const QualType src_ty =
+                                    src_arg->getType().getNonReferenceType().getCanonicalType();
+                                const ContainerFamily src_family =
+                                    classify_container_family(src_ty->getAsCXXRecordDecl());
+                                const bool is_node_list =
+                                    parent_family == ContainerFamily::NodeList &&
+                                    src_family == ContainerFamily::NodeList;
+                                const bool is_node_assoc =
+                                    (parent_family == ContainerFamily::OrderedNode ||
+                                     parent_family == ContainerFamily::UnorderedNode) &&
+                                    (src_family == ContainerFamily::OrderedNode ||
+                                     src_family == ContainerFamily::UnorderedNode);
+                                if (is_node_list || is_node_assoc) {
+                                    const bool whole_transfer =
+                                        is_node_list &&
+                                        (mname == "merge" || mcall->getNumArgs() == 2);
+                                    const bool replace_source =
+                                        whole_transfer && is_exact_single_container_key(arg_cks) &&
+                                        !expr_container_may_be_unknown(src_arg, st) &&
+                                        !expr_container_may_be_unknown(obj, st);
+                                    st.transfer_node_origins(arg_cks, obj_cks, is_node_list,
+                                                             replace_source);
+                                }
                             }
                         }
                     }
@@ -4010,29 +4309,8 @@ private:
                                                        /*skip_invalidated_alias=*/false);
                     continue;
                 }
-                if (callee && param_is_out_param(callee, i)) {
-                    const ParmVarDecl* param =
-                        (i < callee->getNumParams()) ? callee->getParamDecl(i) : nullptr;
-                    const bool param_is_ptr =
-                        param && param->getType().getCanonicalType()->isPointerType();
-                    if (param_is_ptr) {
-                        if (!resolve_movable_ptr_targets(arg, st).vars.empty()) {
-                            check_ptr_expr_without_target_checks(arg, st, emit_diags, current_fn,
-                                                                 cfg_stmts, unevaluated_stmts,
-                                                                 /*skip_uam=*/true,
-                                                                 /*skip_invalidated_alias=*/false);
-                            continue;
-                        }
-                    } else if (!resolve_movable_targets(arg, st).vars.empty()) {
-                        check_lvalue_without_target_checks(arg, st, emit_diags, current_fn,
-                                                           cfg_stmts, unevaluated_stmts,
-                                                           /*skip_uam=*/true,
-                                                           /*skip_invalidated_alias=*/false);
-                        continue;
-                    }
-                }
-                check_and_transfer(arg, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
-                                   false);
+                check_call_arg_with_out_param(callee, i, arg, st, emit_diags, current_fn,
+                                              cfg_stmts, unevaluated_stmts);
             }
             if (st.halted()) return;
 
@@ -4070,26 +4348,8 @@ private:
                         !param->getType().getNonReferenceType().isConstQualified()) {
                         consume_moved_expr(call->getArg(i), st);
                     }
-                    if (param_is_out_param(callee, i)) {
-                        const bool param_is_ptr =
-                            param && param->getType().getCanonicalType()->isPointerType();
-                        const MovableTargets out_movable =
-                            param_is_ptr ? resolve_movable_ptr_targets(call->getArg(i), st)
-                                         : resolve_movable_targets(call->getArg(i), st);
-                        if (out_movable.is_must_alias && out_movable.vars.size() == 1) {
-                            st.move_states[out_movable.vars[0]] = MoveState::Valid;
-                        }
-                    }
-                    if (param && param->getType()->isLValueReferenceType() &&
-                        !param->getType().getNonReferenceType().isConstQualified()) {
-                        if (const VarDecl* arg_vd = extract_direct_local_var(call->getArg(i))) {
-                            if (!arg_vd->getType()->isReferenceType() &&
-                                arg_vd->getType()->isPointerType()) {
-                                st.ptr_aliases.erase(arg_vd);
-                                st.alias_ptrs.erase(arg_vd);
-                            }
-                        }
-                    }
+                    apply_out_param_effect(callee, i, call->getArg(i), st);
+                    invalidate_mut_ptr_ref_arg(param, call->getArg(i), st);
                 }
             }
 

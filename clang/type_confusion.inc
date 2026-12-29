@@ -5921,53 +5921,86 @@ class TypeConfusionVisitor : public RecursiveASTVisitor<TypeConfusionVisitor> {
                     if (!opaque || !opaque->getSourceExpr()) break;
                     receiver = strip_trivial(opaque->getSourceExpr());
                 }
-                if (isa_and_nonnull<ConditionalOperator>(receiver) ||
-                    isa_and_nonnull<BinaryConditionalOperator>(receiver)) {
-                    llvm::SmallVector<const Expr*, 8> branches;
-                    auto collect_branches = [&](auto&& collect, const Expr* expr) -> void {
+                auto contains_conditional_receiver = [&](auto&& contains,
+                                                         const Expr* expr) -> bool {
+                    expr = strip_trivial(expr);
+                    if (!expr) return false;
+                    if (isa<ConditionalOperator>(expr) ||
+                        isa<BinaryConditionalOperator>(expr)) return true;
+                    if (const auto* member = dyn_cast<MemberExpr>(expr))
+                        return contains(contains, member->getBase());
+                    return false;
+                };
+                if (contains_conditional_receiver(contains_conditional_receiver, receiver)) {
+                    // A member access may wrap the conditional (`(c ? u : v).a`).
+                    // Resolve each branch while carrying the member suffix so the
+                    // resulting union path still identifies the enclosing union.
+                    llvm::SmallVector<UnionAccessChain, 8> target_chains;
+                    auto collect_chains =
+                        [&](auto&& collect, const Expr* expr,
+                            llvm::SmallVector<AccessStep, 8>& suffix) -> void {
                         expr = strip_trivial(expr);
                         if (!expr) return;
                         if (const auto* nested = dyn_cast<ConditionalOperator>(expr)) {
-                            collect(collect, nested->getTrueExpr());
-                            collect(collect, nested->getFalseExpr());
+                            collect(collect, nested->getTrueExpr(), suffix);
+                            collect(collect, nested->getFalseExpr(), suffix);
                             return;
                         }
                         if (const auto* nested = dyn_cast<BinaryConditionalOperator>(expr)) {
-                            collect(collect, nested->getCommon());
-                            collect(collect, nested->getFalseExpr());
+                            collect(collect, nested->getCommon(), suffix);
+                            collect(collect, nested->getFalseExpr(), suffix);
                             return;
                         }
-                        branches.push_back(expr);
+                        if (const auto* member = dyn_cast<MemberExpr>(expr);
+                            member && contains_conditional_receiver(
+                                          contains_conditional_receiver, member->getBase())) {
+                            const auto* field = dyn_cast<FieldDecl>(member->getMemberDecl());
+                            if (!field) return;
+                            suffix.insert(suffix.begin(),
+                                          {field->getCanonicalDecl(), false, false, nullptr});
+                            const bool has_deref =
+                                member->isArrow() &&
+                                !isa<CXXThisExpr>(member->getBase()->IgnoreParenImpCasts());
+                            if (has_deref)
+                                suffix.insert(suffix.begin(), {nullptr, true, false, nullptr});
+                            collect(collect, member->getBase(), suffix);
+                            suffix.erase(suffix.begin(), suffix.begin() + (has_deref ? 2 : 1));
+                            return;
+                        }
+                        UnionAccessChain chain = extract_union_chain(expr);
+                        chain.steps.append(suffix.begin(), suffix.end());
+                        target_chains.push_back(std::move(chain));
                     };
-                    collect_branches(collect_branches, receiver);
-                    for (const Expr* branch : branches) {
-                        const UnionAccessChain branch_chain = extract_union_chain(branch);
-                        if (chain_has_union_member(branch_chain) && branch_chain.has_root &&
-                            !branch_chain.steps.empty() && branch_chain.steps.back().field &&
-                            branch_chain.steps.back().field->getParent()->isUnion()) {
-                            PathKey branch_key;
-                            branch_key.root = branch_chain.is_this_root ? nullptr : branch_chain.root;
-                            bool valid = true;
-                            for (size_t j = 0; j + 1 < branch_chain.steps.size(); ++j) {
-                                if (branch_chain.steps[j].is_array_elem) {
-                                    valid = false;
-                                    break;
-                                }
-                                branch_key.fields.push_back(branch_chain.steps[j].as_key_decl());
-                            }
-                            if (valid)
+                    llvm::SmallVector<AccessStep, 8> suffix;
+                    collect_chains(collect_chains, receiver, suffix);
+                    for (const UnionAccessChain& branch_chain : target_chains) {
+                        PathKey branch_key;
+                        if (!branch_chain.has_root) continue;
+                        branch_key.root = branch_chain.is_this_root ? nullptr : branch_chain.root;
+                        bool valid = true;
+                        for (const AccessStep& step : branch_chain.steps) {
+                            if (step.is_array_elem) { valid = false; break; }
+                            branch_key.fields.push_back(step.as_key_decl());
+                        }
+                        if (!valid) continue;
+
+                        // Destroying a union member directly ends that member's
+                        // lifetime. For a nested subobject, keep the enclosing union
+                        // active and invalidate only union facts inside the target.
+                        if (!branch_chain.steps.empty()) {
+                            const FieldDecl* terminal_field = branch_chain.steps.back().field;
+                            if (terminal_field && terminal_field->getParent() &&
+                                terminal_field->getParent()->isUnion()) {
+                                branch_key.fields.pop_back();
                                 state.set_union(branch_key,
                                                 UnionState::possibly_uninitialized());
-                            continue;
+                                continue;
+                            }
                         }
 
-                        // A conditional can select a union object itself (or a record
-                        // containing unions), with no union-member access in either
-                        // branch. Its destructor ends the lifetime of those facts too.
-                        PathKey branch_key;
-                        if (!extract_path_key(branch, branch_key)) continue;
-                        const RecordDecl* rd =
-                            branch->getType().getCanonicalType()->getAsRecordDecl();
+                        const RecordDecl* rd = receiver->getType()
+                                                   .getCanonicalType()
+                                                   ->getAsRecordDecl();
                         if (!rd) continue;
                         if (rd->isUnion()) {
                             reset_strict_nested_unions(state, branch_key,

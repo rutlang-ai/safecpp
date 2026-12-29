@@ -7503,6 +7503,65 @@ int nested_conditional_destroy_control(bool c, bool d) {
     return 0;
 }
 
+struct MemberWrappedDestroyB { int x; };
+union MemberWrappedDestroyU { A a; MemberWrappedDestroyB b; };
+int member_wrapped_conditional_destroy_may_end_lifetime(bool cond) {
+    MemberWrappedDestroyU left{.a = {1}};
+    MemberWrappedDestroyU right{.a = {2}};
+    (cond ? left : right).a.~A();
+    return left.a.x;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+int member_wrapped_conditional_destroy_read_control(bool cond) {
+    MemberWrappedDestroyU left{.a = {1}};
+    MemberWrappedDestroyU right{.a = {2}};
+    return (cond ? left : right).a.x;
+}
+int conditional_arrow_member_destroy(bool cond) {
+    MemberWrappedDestroyU left{.a = {1}};
+    MemberWrappedDestroyU right{.a = {2}};
+    MemberWrappedDestroyU* p = &left;
+    MemberWrappedDestroyU* q = &right;
+    q->a.x = 4;
+    p->a.x = 3;
+    int before = p->a.x;
+    (cond ? p->a : q->a).~A();  // expected-warning {{[type] unproven active union member 'a' on destroy}}
+    return before + p->a.x;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+int conditional_pointer_arrow_member_destroy(bool cond) {
+    MemberWrappedDestroyU left{.a = {1}};
+    MemberWrappedDestroyU right{.a = {2}};
+    MemberWrappedDestroyU* p = &left;
+    MemberWrappedDestroyU* q = &right;
+    q->a.x = 4;
+    p->a.x = 3;
+    int before = p->a.x;
+    (cond ? p : q)->a.~A();  // expected-warning {{[type] unproven active union member 'a' on destroy}}
+    return before + p->a.x;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+struct MemberWrappedInner { int value; ~MemberWrappedInner() {} };
+struct MemberWrappedOuter { MemberWrappedInner inner; int sibling; };
+union MemberWrappedSubobjectU { MemberWrappedOuter a; int b; ~MemberWrappedSubobjectU() {} };
+int member_wrapped_conditional_subobject_destroy_preserves_sibling(bool cond) {
+    MemberWrappedSubobjectU left{.a = {.inner = {1}, .sibling = 2}};
+    MemberWrappedSubobjectU right{.a = {.inner = {3}, .sibling = 4}};
+    (cond ? left : right).a.inner.~MemberWrappedInner();
+    return left.a.sibling;
+}
+
+struct MemberWrappedInnerWithUnion { V nested; ~MemberWrappedInnerWithUnion() {} };
+struct MemberWrappedOuterWithUnion { MemberWrappedInnerWithUnion inner; int sibling; };
+union MemberWrappedNestedU {
+    MemberWrappedOuterWithUnion a;
+    int b;
+    ~MemberWrappedNestedU() {}
+};
+int member_wrapped_conditional_subobject_destroy_invalidates_nested_union(bool cond) {
+    MemberWrappedNestedU left{.a = {.inner = {.nested = {.a = {1}}}, .sibling = 2}};
+    MemberWrappedNestedU right{.a = {.inner = {.nested = {.a = {3}}}, .sibling = 4}};
+    (cond ? left : right).a.inner.~MemberWrappedInnerWithUnion();
+    return left.a.inner.nested.a.x;  // expected-warning {{[type] unproven active union member 'a' on read}}
+}
+
 union WholeU { int a; float b; };
 int conditional_destroy_whole_union(bool cond) {
     WholeU left{.a = 1};

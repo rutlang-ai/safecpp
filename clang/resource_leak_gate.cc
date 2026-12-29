@@ -3369,6 +3369,26 @@ private:
         }
     }
 
+    static bool is_ctor_defaulted(const CXXConstructorDecl* decl) {
+        if (!decl) return false;
+        if (decl->isDefaulted()) return true;
+        if (const auto* def = dyn_cast_or_null<CXXConstructorDecl>(decl->getDefinition())) {
+            return def->isDefaulted();
+        }
+        return false;
+    }
+
+    // Returns true only when `decl` is guaranteed not to execute a user-provided body that
+    // could release, escape, or overwrite resources acquired by member/default initializers.
+    static bool ctor_has_trivial_empty_body(const CXXConstructorDecl* decl) {
+        if (!decl) return false;
+        if (is_ctor_defaulted(decl)) return true;
+        const auto* def = dyn_cast_or_null<CXXConstructorDecl>(decl->getDefinition());
+        if (!def) return false;
+        const auto* body = dyn_cast_or_null<CompoundStmt>(def->getBody());
+        return body && body->body_empty();
+    }
+
     // Fallback default-member-initializer walker for defaulted default constructors
     // when Clang has not synthesized `CXXCtorInitializer` entries (or for `ImplicitValueInitExpr`).
     void collect_record_default_inits(
@@ -3383,6 +3403,16 @@ private:
         llvm::SmallPtrSetImpl<const CXXRecordDecl*>* visited_records = nullptr) const {
         if (!rec || !rec->hasDefinition() || is_raii_class(rec) || rec->isLambda() || depth > 8) {
             return;
+        }
+        // If `rec` has a user-provided (non-defaulted) default constructor, delegate to it
+        // rather than assuming raw default member initializers survive constructor execution.
+        for (const CXXConstructorDecl* c : rec->ctors()) {
+            if (!c || c->isDeleted() || !c->isDefaultConstructor()) continue;
+            if (!is_ctor_defaulted(c)) {
+                collect_ctor_member_inits(c, fn, state, prefix, out, depth + 1,
+                                          visited_default_inits, visited_ctors);
+                return;
+            }
         }
         llvm::SmallPtrSet<const CXXRecordDecl*, 8> local_visited;
         auto* vrec = visited_records ? visited_records : &local_visited;
@@ -3432,6 +3462,9 @@ private:
         llvm::SmallPtrSetImpl<const Expr*>* visited_default_inits,
         llvm::SmallPtrSetImpl<const CXXConstructorDecl*>* visited_ctors) const {
         if (!decl || is_raii_class(decl->getParent()) || depth > 8) return;
+        // If a user-provided constructor has a non-empty or out-of-line body, conservatively
+        // avoid assuming initializer-acquired resources remain open after construction.
+        if (!ctor_has_trivial_empty_body(decl)) return;
         llvm::SmallPtrSet<const CXXConstructorDecl*, 8> local_ctors;
         auto* vctors = visited_ctors ? visited_ctors : &local_ctors;
         if (!vctors->insert(decl).second) return;
@@ -3453,7 +3486,7 @@ private:
                                           visited_default_inits, vctors);
                 }
             }
-        } else if (decl->isDefaultConstructor() && decl->isDefaulted()) {
+        } else if (decl->isDefaultConstructor() && is_ctor_defaulted(decl)) {
             collect_record_default_inits(decl->getParent(), fn, state, prefix, out, depth + 1,
                                          visited_default_inits, vctors, nullptr);
         }
@@ -3882,7 +3915,8 @@ private:
                     state.vars.try_emplace(dst, ResourceValue::unowned());
                 }
                 // Check if any field reads from a DIFFERENT existing sub-slot of `dst`
-                // (e.g., `p = Pair{p.b, p.a};` or `p = Pair{p.b, -1};`).
+                // (e.g., `p = Pair{p.b, p.a};` or `p = Pair{p.b, -1};`) or carries conditional
+                // open-alias dependencies referencing an existing sub-slot of `dst`.
                 bool has_cross_self_read = false;
                 llvm::SmallVector<const Slot*, 4> target_slots;
                 target_slots.reserve(new_subs.size());
@@ -3894,6 +3928,12 @@ private:
                     if (sub.info.source_slot && sub.info.source_slot->has_prefix(dst) &&
                         sub.info.source_slot != ts) {
                         has_cross_self_read = true;
+                    }
+                    for (const Slot* dep : sub.info.open_alias_deps) {
+                        if (dep && dep->has_prefix(dst)) {
+                            has_cross_self_read = true;
+                            break;
+                        }
                     }
                 }
 
@@ -3918,16 +3958,60 @@ private:
                                                 state, diagnose, is_init);
                     }
                 } else {
-                    // Snapshot external alias, pre-mutation alias root, & adoption before clearing.
+                    // Snapshot alias-group ownership, surviving external aliases, conditional
+                    // open-alias dependencies, and adoptions before mutating `dst`'s sub-slots.
+                    struct GroupSnapshot {
+                        const Slot* ext_alias = nullptr;
+                        bool ext_has_open = false;
+                        bool internal_has_open = false;
+                        bool has_internal_open_deps = false;
+                        std::string internal_open_kind;
+                        llvm::SmallVector<const Slot*, 2> internal_open_deps;
+                        const Slot* installed_target = nullptr;
+                        const Slot* open_owner_target = nullptr;
+                        bool open_assigned = false;
+                    };
                     struct Snapshot {
                         const Slot* target = nullptr;
                         RhsInfo info;
                         SourceLocation uac_loc;
                         const Slot* orig_root = nullptr;
-                        const Slot* ext_alias = nullptr;
                         bool has_adopted = false;
                         AdoptedInfo adopted;
+                        const Slot* adopted_src_root = nullptr;
+                        llvm::SmallVector<const Slot*, 2> pre_open_deps;
                     };
+
+                    auto pick_ext_alias = [&](const Slot* root) -> const Slot* {
+                        const Slot* best = nullptr;
+                        for (const Slot* m : state.alias_group(root)) {
+                            if (m->has_prefix(dst) || !state.vars.count(m)) continue;
+                            if (!best) {
+                                best = m;
+                                continue;
+                            }
+                            const bool m_param = m->has_param_root();
+                            const bool b_param = best->has_param_root();
+                            if (m_param != b_param) {
+                                if (!m_param) best = m;
+                            } else if (CfgState::slot_less(m, best)) {
+                                best = m;
+                            }
+                        }
+                        return best;
+                    };
+
+                    llvm::DenseMap<const Slot*, const Slot*> pre_root_ext_member;
+                    auto record_pre_root = [&](const Slot* s) -> const Slot* {
+                        if (!s) return nullptr;
+                        const Slot* r = state.alias_root(s);
+                        if (!pre_root_ext_member.count(r)) {
+                            pre_root_ext_member[r] = pick_ext_alias(r);
+                        }
+                        return r;
+                    };
+
+                    llvm::DenseMap<const Slot*, GroupSnapshot> group_snaps;
                     llvm::SmallVector<Snapshot, 4> snaps;
                     snaps.reserve(new_subs.size());
                     for (size_t i = 0; i < new_subs.size(); ++i) {
@@ -3937,33 +4021,115 @@ private:
                         sn.info = sub.info;
                         sn.uac_loc = sub.expr_loc.isValid() ? sub.expr_loc : assign_loc;
                         if (sub.info.source_slot) {
-                            sn.orig_root = state.alias_root(sub.info.source_slot);
-                            for (const Slot* m : state.alias_group(sub.info.source_slot)) {
-                                if (!m->has_prefix(dst) && state.vars.count(m)) {
-                                    if (!sn.ext_alias || CfgState::slot_less(m, sn.ext_alias)) {
-                                        sn.ext_alias = m;
+                            if (sub.info.source_slot->has_param_root()) {
+                                state.vars.try_emplace(sub.info.source_slot,
+                                                       ResourceValue::unowned());
+                            }
+                            if (!sub.info.from_rebind_call && sub.info.value.may_be_closed()) {
+                                check_use_after_close(sub.info.source_slot, sn.uac_loc, state,
+                                                      diagnose);
+                            }
+                            const Slot* root = record_pre_root(sub.info.source_slot);
+                            sn.orig_root = root;
+                            auto [gs_it, inserted] = group_snaps.try_emplace(root);
+                            if (inserted) {
+                                GroupSnapshot& gs = gs_it->second;
+                                gs.ext_alias = pre_root_ext_member[root];
+                                bool saw_internal_open = false;
+                                bool all_internal_open_have_deps = true;
+                                for (const Slot* m : state.alias_group(root)) {
+                                    auto mv_it = state.vars.find(m);
+                                    if (mv_it == state.vars.end()) continue;
+                                    if (!m->has_prefix(dst)) {
+                                        if (mv_it->second.may_be_open()) gs.ext_has_open = true;
+                                    } else if (m != dst && mv_it->second.may_be_open()) {
+                                        gs.internal_has_open = true;
+                                        saw_internal_open = true;
+                                        if (!mv_it->second.kind.empty() &&
+                                            gs.internal_open_kind != kMixedKind) {
+                                            if (gs.internal_open_kind.empty()) {
+                                                gs.internal_open_kind = mv_it->second.kind;
+                                            } else if (gs.internal_open_kind != mv_it->second.kind) {
+                                                gs.internal_open_kind = kMixedKind.str();
+                                            }
+                                        }
+                                        auto dep_it = state.open_alias_deps.find(m);
+                                        if (dep_it != state.open_alias_deps.end() &&
+                                            !dep_it->second.empty()) {
+                                            for (const Slot* d : dep_it->second) {
+                                                gs.internal_open_deps.push_back(record_pre_root(d));
+                                            }
+                                        } else {
+                                            all_internal_open_have_deps = false;
+                                        }
                                     }
                                 }
+                                if (saw_internal_open && all_internal_open_have_deps &&
+                                    !gs.internal_open_deps.empty()) {
+                                    gs.has_internal_open_deps = true;
+                                } else {
+                                    gs.internal_open_deps.clear();
+                                }
+                                gs.open_assigned = gs.ext_has_open;
                             }
                             if (auto ad_it = state.adopted_from.find(sub.info.source_slot);
                                 ad_it != state.adopted_from.end()) {
                                 sn.has_adopted = true;
                                 sn.adopted = ad_it->second;
+                                if (sn.adopted.src_fd && sn.adopted.src_fd->has_prefix(dst)) {
+                                    sn.adopted_src_root = record_pre_root(sn.adopted.src_fd);
+                                }
                             }
+                        } else if (sub.info.value.may_be_open() &&
+                                   !sub.info.open_alias_deps.empty()) {
+                            for (const Slot* d : sub.info.open_alias_deps) {
+                                sn.pre_open_deps.push_back(record_pre_root(d));
+                            }
+                        }
+                        if (!sn.has_adopted && sub.info.adopted_slot &&
+                            sub.info.adopted_slot->has_prefix(dst)) {
+                            sn.adopted_src_root = record_pre_root(sub.info.adopted_slot);
                         }
                         snaps.push_back(std::move(sn));
                     }
 
-                    // Warn overwrite only for old sub-slots NOT preserved by any new source.
-                    for (const Slot* old_sub : state.slots_with_prefix(dst, /*strict=*/true)) {
-                        bool preserved = false;
-                        for (const Snapshot& sn : snaps) {
-                            if (sn.info.source_slot &&
-                                state.are_aliased(old_sub, sn.info.source_slot)) {
-                                preserved = true;
-                                break;
+                    // Preserve pre-mutation alias roots for all old sub-slots of `dst` and any
+                    // external `open_alias_deps` referencing them before clearing mutates aliases.
+                    const auto old_subs = state.slots_with_prefix(dst, /*strict=*/true);
+                    llvm::DenseMap<const Slot*, const Slot*> old_sub_roots;
+                    for (const Slot* old_sub : old_subs) {
+                        old_sub_roots[old_sub] = state.alias_root(old_sub);
+                    }
+                    struct SavedExtDep {
+                        const Slot* holder = nullptr;
+                        llvm::SmallVector<const Slot*, 2> dep_roots;
+                    };
+                    llvm::SmallVector<SavedExtDep, 4> saved_ext_deps;
+                    if (!state.open_alias_deps.empty()) {
+                        for (const auto& [holder, deps] : state.open_alias_deps) {
+                            if (holder->has_prefix(dst)) continue;
+                            bool touches_dst = false;
+                            for (const Slot* d : deps) {
+                                if (d && (d->has_prefix(dst) ||
+                                          state.alias_root(d)->has_prefix(dst))) {
+                                    touches_dst = true;
+                                    break;
+                                }
                             }
+                            if (!touches_dst) continue;
+                            SavedExtDep entry;
+                            entry.holder = holder;
+                            for (const Slot* d : deps) {
+                                entry.dep_roots.push_back(record_pre_root(d));
+                            }
+                            saved_ext_deps.push_back(std::move(entry));
                         }
+                    }
+
+                    // Warn overwrite only for old sub-slots whose pre-mutation alias group is NOT
+                    // preserved by any new source.
+                    for (const Slot* old_sub : old_subs) {
+                        const bool preserved = group_snaps.count(old_sub_roots[old_sub]) != 0;
                         if (!is_init && !preserved) {
                             if (!state.transfer_open_to_surviving_alias(old_sub)) {
                                 if (state.get_slot(old_sub).may_be_open() && diagnose) {
@@ -3979,49 +4145,124 @@ private:
                         state.vars.erase(old_sub);
                     }
 
-                    // Install snapshotted values into their new target sub-slots.
-                    for (size_t i = 0; i < snaps.size(); ++i) {
-                        const Snapshot& sn = snaps[i];
-                        if (sn.info.source_slot && !sn.info.from_rebind_call &&
-                            sn.info.value.may_be_closed()) {
-                            check_use_after_close(sn.info.source_slot, sn.uac_loc, state, diagnose);
-                        }
-                        const Slot* prior_same_source = nullptr;
-                        if (sn.orig_root) {
-                            for (size_t j = 0; j < i; ++j) {
-                                if (snaps[j].orig_root == sn.orig_root) {
-                                    prior_same_source = snaps[j].target;
-                                    break;
-                                }
-                            }
-                        }
+                    // Install snapshotted values into their new target sub-slots, ensuring every
+                    // preserved alias group retains exactly one BitOpen owner.
+                    for (const Snapshot& sn : snaps) {
                         ResourceValue rv = sn.info.value;
-                        if (prior_same_source && rv.may_be_open()) {
-                            rv.bits = static_cast<uint8_t>((rv.bits & ~ResourceValue::BitOpen) |
-                                                           ResourceValue::BitEscaped);
-                        }
-                        state.vars[sn.target] = std::move(rv);
-                        if (prior_same_source) {
-                            state.add_alias(sn.target, prior_same_source);
-                        } else if (sn.ext_alias) {
-                            if (sn.info.value.may_be_open()) {
-                                for (const Slot* m : state.alias_group(sn.ext_alias)) {
-                                    auto it = state.vars.find(m);
-                                    if (it != state.vars.end() && it->second.may_be_open()) {
-                                        it->second.bits = static_cast<uint8_t>(
-                                            (it->second.bits & ~ResourceValue::BitOpen) |
-                                            ResourceValue::BitEscaped);
+                        if (sn.orig_root) {
+                            GroupSnapshot& gs = group_snaps[sn.orig_root];
+                            if (!gs.open_assigned && gs.internal_has_open) {
+                                rv.bits =
+                                    static_cast<uint8_t>(rv.bits | ResourceValue::BitOpen);
+                                if (!gs.internal_open_kind.empty() && rv.kind != kMixedKind) {
+                                    if (rv.kind.empty()) {
+                                        rv.kind = gs.internal_open_kind;
+                                    } else if (rv.kind != gs.internal_open_kind) {
+                                        rv.kind = kMixedKind.str();
+                                    }
+                                }
+                                gs.open_assigned = true;
+                                gs.open_owner_target = sn.target;
+                            } else if (gs.open_assigned && rv.may_be_open()) {
+                                rv.bits = static_cast<uint8_t>(
+                                    (rv.bits & ~ResourceValue::BitOpen) |
+                                    ResourceValue::BitEscaped);
+                            }
+                            if (gs.ext_has_open && gs.internal_has_open &&
+                                !gs.has_internal_open_deps && gs.ext_alias) {
+                                for (const Slot* m : state.alias_group(gs.ext_alias)) {
+                                    if (state.get_slot(m).may_be_open()) {
+                                        state.open_alias_deps.erase(m);
                                     }
                                 }
                             }
-                            state.add_alias(sn.target, sn.ext_alias);
+                            state.vars[sn.target] = std::move(rv);
+                            if (gs.installed_target) {
+                                state.add_alias(sn.target, gs.installed_target);
+                            } else {
+                                gs.installed_target = sn.target;
+                                if (gs.ext_alias && state.vars.count(gs.ext_alias)) {
+                                    state.add_alias(sn.target, gs.ext_alias);
+                                }
+                            }
+                        } else {
+                            state.vars[sn.target] = std::move(rv);
                         }
+                    }
+
+                    auto remap_pre_root = [&](const Slot* pre_r) -> const Slot* {
+                        if (!pre_r) return nullptr;
+                        if (auto it = group_snaps.find(pre_r); it != group_snaps.end()) {
+                            if (it->second.installed_target) {
+                                return state.alias_root(it->second.installed_target);
+                            }
+                            if (it->second.ext_alias && state.vars.count(it->second.ext_alias)) {
+                                return state.alias_root(it->second.ext_alias);
+                            }
+                        }
+                        if (auto it = pre_root_ext_member.find(pre_r);
+                            it != pre_root_ext_member.end() && it->second &&
+                            state.vars.count(it->second)) {
+                            return state.alias_root(it->second);
+                        }
+                        if (!pre_r->has_prefix(dst) && state.vars.count(pre_r)) {
+                            return state.alias_root(pre_r);
+                        }
+                        return nullptr;
+                    };
+
+                    auto install_remapped_deps =
+                        [&](const Slot* holder, llvm::ArrayRef<const Slot*> pre_roots) {
+                            if (!holder || !state.get_slot(holder).may_be_open()) return;
+                            llvm::SmallVector<const Slot*, 2> remapped;
+                            for (const Slot* pre_r : pre_roots) {
+                                const Slot* mapped = remap_pre_root(pre_r);
+                                if (!mapped) {
+                                    state.open_alias_deps.erase(holder);
+                                    return;
+                                }
+                                if (mapped != holder && !state.are_aliased(mapped, holder)) {
+                                    remapped.push_back(mapped);
+                                }
+                            }
+                            CfgState::normalize_dep_list(holder, remapped);
+                            if (!remapped.empty()) {
+                                state.open_alias_deps[holder] = std::move(remapped);
+                            } else {
+                                state.open_alias_deps.erase(holder);
+                            }
+                        };
+
+                    // Re-install adoptions and conditional open-alias dependencies using the
+                    // post-assignment slot representatives.
+                    for (const Snapshot& sn : snaps) {
                         if (sn.has_adopted) {
-                            state.adopted_from[sn.target] = sn.adopted;
+                            AdoptedInfo ad = sn.adopted;
+                            if (sn.adopted_src_root) {
+                                ad.src_fd = remap_pre_root(sn.adopted_src_root);
+                                if (!ad.src_fd && !ad.src_closed) continue;
+                            }
+                            state.adopted_from[sn.target] = ad;
                         } else if (sn.info.adopted_slot) {
-                            state.adopted_from[sn.target] =
-                                AdoptedInfo{sn.info.adopted_slot, false, false};
+                            const Slot* src_fd = sn.adopted_src_root
+                                                     ? remap_pre_root(sn.adopted_src_root)
+                                                     : sn.info.adopted_slot;
+                            if (src_fd) {
+                                state.adopted_from[sn.target] = AdoptedInfo{src_fd, false, false};
+                            }
                         }
+                        if (!sn.orig_root && sn.info.value.may_be_open() &&
+                            !sn.pre_open_deps.empty()) {
+                            install_remapped_deps(sn.target, sn.pre_open_deps);
+                        }
+                    }
+                    for (const auto& [_, gs] : group_snaps) {
+                        if (gs.has_internal_open_deps && gs.open_owner_target) {
+                            install_remapped_deps(gs.open_owner_target, gs.internal_open_deps);
+                        }
+                    }
+                    for (const SavedExtDep& entry : saved_ext_deps) {
+                        install_remapped_deps(entry.holder, entry.dep_roots);
                     }
                 }
                 return;

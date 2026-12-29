@@ -4654,3 +4654,340 @@ void bad_dmi_leaks() {
         (void)fd;
     }  // expected-warning {{resource handle leaked without release}}
 }
+
+// --- 9l. Aliased cross-field aggregate snapshots (round 12) ---
+
+void ok_cross_field_aliased_snapshot_ownership(bool cond) {
+    {
+        // Both RHS fields read non-owning alias p.a while old p.b owns BitOpen.
+        FdPair p{open("a", 0), -1};
+        if (p.a < 0) return;
+        p.b = p.a;
+        p = FdPair{p.a, p.a};
+        close(p.a);
+    }
+    {
+        // Closing p.b after p = FdPair{p.a, p.a} also releases the shared handle.
+        FdPair p{open("b", 0), -1};
+        if (p.a < 0) return;
+        p.b = p.a;
+        p = FdPair{p.a, p.a};
+        close(p.b);
+    }
+    {
+        // Swap when p.b owns BitOpen and p.a is Escaped.
+        FdPair p{open("c", 0), -1};
+        if (p.a < 0) return;
+        p.b = p.a;
+        p = FdPair{p.b, p.a};
+        close(p.a);
+    }
+    {
+        // Swap when p.a owns BitOpen and p.b is Escaped.
+        int t = open("d", 0);
+        if (t < 0) return;
+        FdPair p{-1, t};
+        p.a = p.b;
+        t = -1;
+        p = FdPair{p.b, p.a};
+        close(p.b);
+    }
+    {
+        // External variable already holds BitOpen; replacement fields must alias it.
+        FdPair p{open("e", 0), -1};
+        if (p.a < 0) return;
+        int external = p.a;
+        p.b = p.a;
+        p = FdPair{p.a, p.a};
+        close(external);
+    }
+    {
+        // External variable already holds BitOpen; closing replacement field closes external.
+        FdPair p{open("f", 0), -1};
+        if (p.a < 0) return;
+        int external = p.a;
+        p.b = p.a;
+        p = FdPair{p.a, p.a};
+        close(p.a);
+    }
+    {
+        // Old p.b owns BitOpen while external holds BitEscaped; closing external releases all.
+        FdPair p{open("g", 0), -1};
+        if (p.a < 0) return;
+        p.b = p.a;
+        int external = p.a;
+        p = FdPair{p.a, p.a};
+        close(external);
+    }
+    {
+        // Old p.b owns BitOpen while external holds BitEscaped; closing p.b releases all.
+        FdPair p{open("h", 0), -1};
+        if (p.a < 0) return;
+        p.b = p.a;
+        int external = p.a;
+        (void)external;
+        p = FdPair{p.a, p.a};
+        close(p.b);
+    }
+    {
+        // Conditional alias dep on moved field survives cross-field snapshot.
+        int ext = open("i", 0);
+        if (ext < 0) return;
+        FdPair p{-1, -1};
+        if (cond) p.b = ext;
+        p = FdPair{p.b, -1};
+        close(ext);
+    }
+    {
+        // External slot conditionally depending on moved field gets remapped to new target.
+        FdPair p{open("j", 0), -1};
+        if (p.a < 0) return;
+        int q = cond ? p.a : -1;
+        (void)q;
+        p = FdPair{-1, p.a};
+        close(p.b);
+    }
+    {
+        // Conditional alias created in the same cross-field assignment remaps to moved owner.
+        FdPair p{-1, open("k", 0)};
+        if (p.b < 0) return;
+        p = FdPair{p.b, cond ? p.b : -1};
+        close(p.a);
+    }
+}
+
+void bad_cross_field_aliased_snapshot_ownership(bool cond) {
+    {
+        // Both RHS fields read non-owning alias p.a while old p.b owns BitOpen -> must leak!
+        FdPair p{open("a", 0), -1};
+        if (p.a < 0) return;
+        p.b = p.a;
+        p = FdPair{p.a, p.a};
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Replacement fields from same alias group remain must-aliased -> double close!
+        FdPair p{open("b", 0), -1};
+        if (p.a < 0) return;
+        p.b = p.a;
+        p = FdPair{p.a, p.a};
+        close(p.a);
+        close(p.b);  // expected-warning {{double release/close of resource handle}}
+    }
+    {
+        // Swap when p.a owns BitOpen and p.b is Escaped -> must NOT silently drop BitOpen!
+        int t = open("c", 0);
+        if (t < 0) return;
+        FdPair p{-1, t};
+        p.a = p.b;
+        t = -1;
+        p = FdPair{p.b, p.a};
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Swap when p.b owns BitOpen and p.a is Escaped -> must leak if unclosed.
+        FdPair p{open("d", 0), -1};
+        if (p.a < 0) return;
+        p.b = p.a;
+        p = FdPair{p.b, p.a};
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // External surviving variable holds BitEscaped, old p.b holds BitOpen -> leak ONCE.
+        FdPair p{open("e", 0), -1};
+        if (p.a < 0) return;
+        p.b = p.a;
+        int external = p.a;
+        (void)external;
+        p = FdPair{p.a, p.a};
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // External surviving variable holds BitOpen -> leak ONCE (no double ownership).
+        FdPair p{open("f", 0), -1};
+        if (p.a < 0) return;
+        int external = p.a;
+        p.b = p.a;
+        (void)external;
+        p = FdPair{p.a, p.a};
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Overwriting both fields with -1 when no external alias exists -> overwrite leak.
+        FdPair p{open("g", 0), -1};
+        if (p.a < 0) return;
+        p.b = p.a;
+        p = FdPair{-1, -1};  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    }
+    {
+        // Conditional read of overwritten old p.a must not become dependent on the NEW p.a.
+        FdPair p{open("h", 0), -1};
+        if (p.a < 0) return;
+        p = FdPair{open("i", 0), cond ? p.a : -1};  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        if (p.a >= 0) close(p.a);
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+// --- 9m. Constructor-body effects on member/default initializers (round 12) ---
+
+struct CtorClosesDmi {
+    int fd = open("a", 0);
+    CtorClosesDmi() {
+        if (fd >= 0) close(fd);
+    }
+};
+
+struct CtorClosesMemInit {
+    int fd;
+    CtorClosesMemInit() : fd(open("a", 0)) {
+        if (fd >= 0) close(fd);
+    }
+};
+
+struct CtorOverwritesDmi {
+    int fd = open("a", 0);
+    CtorOverwritesDmi() { fd = -1; }
+};
+
+struct CtorOutOfLineDmi {
+    int fd = open("a", 0);
+    CtorOutOfLineDmi();
+};
+
+struct CtorCallsHelperDmi {
+    int fd = open("a", 0);
+    CtorCallsHelperDmi() { do_log(); }
+};
+
+struct OuterWithCtorClosesDmi {
+    CtorClosesDmi inner;
+};
+
+struct DerivedFromCtorClosesDmi : CtorClosesDmi {
+    int x = 1;
+};
+
+struct DerivedClosesBaseDmi : DmiHolder {
+    DerivedClosesBaseDmi() {
+        if (fd >= 0) close(fd);
+    }
+};
+
+struct DelegatingClosesDmi {
+    int fd = open("a", 0);
+    explicit DelegatingClosesDmi(int) {
+        if (fd >= 0) close(fd);
+    }
+    DelegatingClosesDmi() : DelegatingClosesDmi(0) {}
+};
+
+struct CtorOverridesDmiToInvalid {
+    int fd = open("a", 0);
+    CtorOverridesDmiToInvalid() : fd(-1) {}
+};
+
+struct OuterOverridesDmi {
+    CtorOverridesDmiToInvalid inner;
+};
+
+struct CtorEmptyBodyDmi {
+    int fd = open("a", 0);
+    CtorEmptyBodyDmi() {}
+};
+
+struct CtorOutOfLineDefaultDmi {
+    int fd = open("a", 0);
+    CtorOutOfLineDefaultDmi();
+};
+inline CtorOutOfLineDefaultDmi::CtorOutOfLineDefaultDmi() = default;
+
+struct CtorEmptyBodyMemInit {
+    int fd;
+    CtorEmptyBodyMemInit() : fd(open("a", 0)) {}
+};
+
+struct OuterEmptyBodyDmi {
+    CtorEmptyBodyDmi inner;
+};
+
+void ok_ctor_body_effects_and_trivial_empty_ctors() {
+    {
+        CtorClosesDmi h;
+        CtorClosesDmi h2{};
+        (void)CtorClosesDmi();
+        int fd = CtorClosesDmi().fd;
+        (void)h;
+        (void)h2;
+        (void)fd;
+    }
+    {
+        CtorClosesMemInit h;
+        (void)h;
+    }
+    {
+        CtorOverwritesDmi h;
+        (void)h;
+    }
+    {
+        CtorOutOfLineDmi h;
+        (void)h;
+    }
+    {
+        CtorCallsHelperDmi h;
+        (void)h;
+    }
+    {
+        OuterWithCtorClosesDmi o;
+        OuterWithCtorClosesDmi o2{};
+        (void)o;
+        (void)o2;
+    }
+    {
+        DerivedFromCtorClosesDmi d;
+        DerivedFromCtorClosesDmi d2{};
+        DerivedClosesBaseDmi d3;
+        (void)d;
+        (void)d2;
+        (void)d3;
+    }
+    {
+        DelegatingClosesDmi d;
+        (void)d;
+    }
+    {
+        OuterOverridesDmi o;
+        OuterOverridesDmi o2{};
+        (void)o;
+        (void)o2;
+    }
+    {
+        CtorEmptyBodyDmi h;
+        if (h.fd >= 0) close(h.fd);
+    }
+    {
+        CtorOutOfLineDefaultDmi h;
+        if (h.fd >= 0) close(h.fd);
+    }
+    {
+        CtorEmptyBodyMemInit h;
+        if (h.fd >= 0) close(h.fd);
+    }
+    {
+        OuterEmptyBodyDmi o;
+        if (o.inner.fd >= 0) close(o.inner.fd);
+    }
+}
+
+void bad_trivial_empty_and_defaulted_ctor_dmi_leaks() {
+    {
+        CtorEmptyBodyDmi h;
+        (void)h;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        CtorOutOfLineDefaultDmi h;
+        (void)h;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        CtorEmptyBodyMemInit h;
+        (void)h;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        OuterEmptyBodyDmi o;
+        (void)o;
+    }  // expected-warning {{resource handle leaked without release}}
+}

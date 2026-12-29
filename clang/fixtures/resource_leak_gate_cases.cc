@@ -405,6 +405,37 @@ void ok_multi_alias_after_src_reset() {
     close(c);
 }
 
+void ok_inner_scope_alias_close_outer() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    {
+        int copy = fd;
+        (void)copy;
+    }
+    close(fd);
+}
+
+void ok_nested_scope_alias_close_outer(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    if (cond) {
+        int b = fd;
+        {
+            int c = b;
+            (void)c;
+        }
+    }
+    close(fd);
+}
+
+void ok_alias_overwrite_close_outer() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int copy = fd;
+    copy = -1;
+    close(fd);
+}
+
 void ok_dup2_dup3_patterns() {
     int src = open("a", 0);
     if (src < 0) return;
@@ -505,6 +536,57 @@ int ok_escape_return() {
 FdHolder ok_escape_return_struct() {
     int fd = open("a", 0);
     return FdHolder{fd};
+}
+
+int ok_escape_return_ternary_same(bool choose) {
+    int a = open("a", 0);
+    if (a < 0) return -1;
+    return choose ? a : a;
+}
+
+int ok_escape_return_ternary_alias(bool choose) {
+    int a = open("a", 0);
+    if (a < 0) return -1;
+    int alias = a;
+    return choose ? a : alias;
+}
+
+int ok_escape_return_ternary_guarded() {
+    int a = open("a", 0);
+    return (a >= 0) ? a : -1;
+}
+
+int ok_escape_return_ternary_close_other(bool choose) {
+    int a = open("a", 0);
+    if (a < 0) return -1;
+    int b = open("b", 0);
+    if (b < 0) {
+        close(a);
+        return -1;
+    }
+    return choose ? (close(b), a) : (close(a), b);
+}
+
+int ok_escape_return_if_else_close_other(bool choose) {
+    int a = open("a", 0);
+    if (a < 0) return -1;
+    int b = open("b", 0);
+    if (b < 0) {
+        close(a);
+        return -1;
+    }
+    if (choose) {
+        close(b);
+        return a;
+    }
+    close(a);
+    return b;
+}
+
+void ok_escape_global_ternary_same(bool choose) {
+    int a = open("a", 0);
+    if (a < 0) return;
+    g_fd = choose ? a : a;
 }
 
 void ok_escape_global_and_static() {
@@ -756,6 +838,50 @@ void bad_dup2_leak_non_stdio_const_ret() {
     }
     close(src);
 }  // expected-warning {{resource handle leaked without release}}
+
+void bad_inner_scope_alias_leak_outer() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    {
+        int copy = fd;
+        (void)copy;
+    }
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_alias_overwrite_leak_outer() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int copy = fd;
+    copy = -1;
+}  // expected-warning {{resource handle leaked without release}}
+
+int bad_return_ternary_distinct_handles(bool choose) {
+    int a = open("a", 0);
+    if (a < 0) return -1;
+    int b = open("b", 0);
+    if (b < 0) {
+        close(a);
+        return -1;
+    }
+    return choose ? a : b;  // expected-warning 2 {{resource handle leaked without release}}
+}
+
+int bad_return_ternary_one_sentinel(bool choose) {
+    int a = open("a", 0);
+    if (a < 0) return -1;
+    return choose ? a : -1;  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_escape_global_ternary_distinct(bool choose) {
+    int a = open("a", 0);
+    if (a < 0) return;
+    int b = open("b", 0);
+    if (b < 0) {
+        close(a);
+        return;
+    }
+    g_fd = choose ? a : b;
+}  // expected-warning 2 {{resource handle leaked without release}}
 
 // ============================================================================
 // 5. Overwrite leak ("overwriting open resource handle leaks previous resource")

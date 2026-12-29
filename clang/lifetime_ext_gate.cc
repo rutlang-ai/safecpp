@@ -387,10 +387,14 @@ const Expr* strip_place_casts(const Expr* e) {
 
 bool lambda_captures_ref_or_this(const LambdaExpr* le) {
     if (!le) return false;
-    if (le->getCaptureDefault() == LCD_ByRef) return true;
     for (const LambdaCapture& cap : le->captures()) {
         const LambdaCaptureKind kind = cap.getCaptureKind();
         if (kind == LCK_ByRef || kind == LCK_This) return true;
+        if (le->isInitCapture(&cap) && cap.capturesVariable()) {
+            if (const ValueDecl* vd = cap.getCapturedVar()) {
+                if (vd->getType()->isReferenceType()) return true;
+            }
+        }
     }
     return false;
 }

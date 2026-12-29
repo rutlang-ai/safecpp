@@ -669,6 +669,11 @@ auto bad_return_explicit_ref() {
     return [&x]() { return x; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
 }
 
+auto bad_return_init_capture_ref() {
+    int x = 10;
+    return [&r = x]() { return r; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
 auto bad_return_local_var_lambda() {
     int x = 10;
     auto cb = [&x]() { return x; };
@@ -731,6 +736,10 @@ struct Widget {
         return [=]() { return val; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
     }
 
+    auto bad_default_ref_this() {
+        return [&]() { return this->val; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+
     void bad_store_member_ref() {
         int local = 3;
         saved_cb = [&local]() { (void)local; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
@@ -754,6 +763,23 @@ auto ok_return_default_value() {
 
 auto ok_return_no_capture() {
     return []() { return 42; };
+}
+
+auto ok_return_default_ref_explicit_value(int x) {
+    return [&, x]() { return x; };
+}
+
+auto ok_return_default_ref_no_capture() {
+    return [&]() { return 42; };
+}
+
+auto ok_return_init_capture_value(int x) {
+    return [r = x]() { return r; };
+}
+
+void ok_retained_default_ref_no_ref_capture(int x) {
+    schedule_async([&, x]() { use_int(x); });
+    schedule_async([&]() { use_int(42); });
 }
 
 void ok_sync_ref_lambda() {

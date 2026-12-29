@@ -80,6 +80,10 @@ struct jthread {
 
 enum class launch { async = 1, deferred = 2 };
 
+constexpr launch operator|(launch a, launch b) noexcept {
+    return static_cast<launch>(static_cast<int>(a) | static_cast<int>(b));
+}
+
 template <typename T>
 struct future {
     T get() { return T{}; }
@@ -130,6 +134,22 @@ struct atomic {
         return true;
     }
     bool compare_exchange_strong(T&, T, memory_order, memory_order) noexcept { return true; }
+};
+
+// Model libstdc++'s implementation base for std::atomic_ref<T>.
+template <typename T>
+struct __atomic_ref {
+    T* ptr;
+    explicit __atomic_ref(T& v) noexcept : ptr(&v) {}
+    T load(memory_order = memory_order::seq_cst) const noexcept { return *ptr; }
+    void store(T v, memory_order = memory_order::seq_cst) const noexcept { *ptr = v; }
+    bool compare_exchange_weak(T&, T, memory_order, memory_order) const noexcept { return true; }
+    bool compare_exchange_strong(T&, T, memory_order, memory_order) const noexcept { return true; }
+};
+
+template <typename T>
+struct atomic_ref : __atomic_ref<T> {
+    using __atomic_ref<T>::__atomic_ref;
 };
 
 void atomic_thread_fence(memory_order) noexcept;
@@ -347,6 +367,14 @@ void test_send_sync_positive() {
     auto f1 = std::async(std::launch::async, [direct_ns]() { (void)direct_ns; }); // expected-warning {{non-Send type transferred across thread boundary}}
     f1.get();
 
+    // Combined async|deferred and runtime launch policies may still run on another thread.
+    auto f1_both = std::async(std::launch::async | std::launch::deferred, [h]() { (void)h; }); // expected-warning {{non-Send type transferred across thread boundary}}
+    f1_both.get();
+
+    std::launch runtime_policy = std::launch::deferred;
+    auto f1_rt = std::async(runtime_policy, [h]() { (void)h; }); // expected-warning {{non-Send type transferred across thread boundary}}
+    f1_rt.get();
+
     // Named lambda capturing non-Send by value
     auto bad_lambda = [h]() { (void)h; };
     std::thread t3(bad_lambda); // expected-warning {{non-Send type transferred across thread boundary}}
@@ -417,17 +445,41 @@ void test_stack_boundary_positive() {
     std::thread detached_t([&local_val]() { (void)local_val; }); // expected-warning {{stack address or local reference passed across thread boundary}}
     detached_t.detach();
 
-    // SAFECPP_SPAWN_THREAD with &local, by-ref capture, and ref param
+    // Ordinary by-value captured local pointer (explicit, default, chained, array-decayed)
+    // and init-captured pointer on detached thread / SAFECPP_SPAWN_THREAD
+    std::thread([local_ptr]() { (void)local_ptr; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([=]() { (void)local_ptr; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    int* alias_ptr = local_ptr;
+    std::thread([alias_ptr]() { (void)alias_ptr; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    char* buf_ptr = local_buf;
+    std::thread([buf_ptr]() { (void)buf_ptr; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto named_ptr_lambda = [local_ptr]() { (void)local_ptr; };
+    std::thread(named_ptr_lambda).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread([p = &local_val]() { (void)p; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // SAFECPP_SPAWN_THREAD with &local, by-ref capture, by-value local pointer capture, and ref param
     custom_spawn([&local_val]() { (void)local_val; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    custom_spawn([local_ptr]() { (void)local_ptr; }); // expected-warning {{stack address or local reference passed across thread boundary}}
     custom_spawn_ptr(&local_val); // expected-warning {{stack address or local reference passed across thread boundary}}
     custom_spawn_int_ref(local_val); // expected-warning {{stack address or local reference passed across thread boundary}}
 }
 
-void test_send_sync_stack_negative() {
+void test_send_sync_stack_negative(int* param_ptr) {
     SafeData s{1};
     int local_ok = 7;
     static int static_val = 9;
     UnsafeCell movable_cell{3};
+    ThreadLocalHandle local_handle{};
+
+    // Explicitly deferred-only std::async runs synchronously on the caller's thread.
+    auto f_def = std::async(std::launch::deferred, [local_handle, &movable_cell]() {
+        (void)local_handle;
+        (void)movable_cell;
+    });
+    f_def.get();
+    constexpr std::launch deferred_only = std::launch::deferred;
+    auto f_def_ce = std::async(deferred_only, [local_handle]() { (void)local_handle; });
+    f_def_ce.get();
 
     // Moving/copying SafeData and moving a Send + !Sync value by value is allowed.
     std::thread t1(take_safe, s);
@@ -436,17 +488,28 @@ void test_send_sync_stack_negative() {
     std::thread t2(take_not_sync_val, std::move(movable_cell));
     t2.join();
 
-    // Joined std::thread and std::jthread with &local_ok / [&local_ok] are safe.
+    // Joined std::thread and std::jthread with &local_ok / [&local_ok] / [p] are safe.
     std::thread t3(take_int_ptr, &local_ok);
     t3.join();
 
     std::thread t4([&local_ok]() { (void)local_ok; });
     t4.join();
 
+    int* joined_local_ptr = &local_ok;
+    std::thread t5([joined_local_ptr]() { (void)joined_local_ptr; });
+    t5.join();
+
     std::jthread jt([&local_ok]() { (void)local_ok; });
 
-    // Detached thread capturing by value is safe.
+    // Detached thread capturing by value or non-stack pointers is safe.
     std::thread([local_ok]() { (void)local_ok; }).detach();
+    int* static_ptr = &static_val;
+    int* heap_ptr = new int(5);
+    std::thread([static_ptr, heap_ptr, param_ptr]() {
+        (void)static_ptr;
+        (void)heap_ptr;
+        (void)param_ptr;
+    }).detach();
 
     // pthread_create with static or heap storage is safe.
     pthread_t tid = 0;
@@ -456,6 +519,11 @@ void test_send_sync_stack_negative() {
 
     // SAFECPP_SPAWN_THREAD with value capture or static storage is safe.
     custom_spawn([local_ok]() { (void)local_ok; });
+    custom_spawn([static_ptr, heap_ptr, param_ptr]() {
+        (void)static_ptr;
+        (void)heap_ptr;
+        (void)param_ptr;
+    });
     custom_spawn_ptr(&static_val);
 }
 
@@ -484,12 +552,17 @@ void test_atomic_memory_order_positive(std::atomic<int>& a) {
     a.store(1, std::memory_order::acq_rel); // expected-warning {{invalid memory_order for atomic store}}
     a.store(1, std::memory_order_acquire); // expected-warning {{invalid memory_order for atomic store}}
 
-    // Invalid compare_exchange failure orders
+    // Invalid compare_exchange failure orders (release / acq_rel illegal in all C++ standards)
     (void)a.compare_exchange_weak(expected, 1, std::memory_order::acq_rel, std::memory_order::release); // expected-warning {{invalid failure memory_order for atomic compare_exchange}}
     (void)a.compare_exchange_strong(expected, 1, std::memory_order::seq_cst, std::memory_order::acq_rel); // expected-warning {{invalid failure memory_order for atomic compare_exchange}}
-    (void)a.compare_exchange_weak(expected, 1, std::memory_order::relaxed, std::memory_order::acquire); // expected-warning {{invalid failure memory_order for atomic compare_exchange}}
-    (void)a.compare_exchange_strong(expected, 1, std::memory_order::acquire, std::memory_order::seq_cst); // expected-warning {{invalid failure memory_order for atomic compare_exchange}}
-    (void)a.compare_exchange_weak(expected, 1, std::memory_order_release, std::memory_order_seq_cst); // expected-warning {{invalid failure memory_order for atomic compare_exchange}}
+    (void)a.compare_exchange_weak(expected, 1, std::memory_order_relaxed, std::memory_order_release); // expected-warning {{invalid failure memory_order for atomic compare_exchange}}
+
+    // std::atomic_ref inheriting methods from std::__atomic_ref
+    int ref_target = 0;
+    std::atomic_ref<int> aref(ref_target);
+    (void)aref.load(std::memory_order::release); // expected-warning {{invalid memory_order for atomic load}}
+    aref.store(1, std::memory_order::acquire); // expected-warning {{invalid memory_order for atomic store}}
+    (void)aref.compare_exchange_weak(expected, 1, std::memory_order::acq_rel, std::memory_order::release); // expected-warning {{invalid failure memory_order for atomic compare_exchange}}
 
     // Relaxed atomic_thread_fence
     std::atomic_thread_fence(std::memory_order::relaxed); // expected-warning {{relaxed atomic_thread_fence has no synchronization effect}}
@@ -513,12 +586,22 @@ void test_atomic_memory_order_negative(std::atomic<int>& a, std::memory_order ru
     a.store(1, std::memory_order::release);
     a.store(1, std::memory_order::seq_cst);
 
-    // Valid compare_exchange orders
+    // Valid compare_exchange orders (including C++17+ P0418R2 stronger failure orders)
     (void)a.compare_exchange_weak(expected, 1, std::memory_order::acq_rel);
     (void)a.compare_exchange_weak(expected, 1, std::memory_order::acq_rel, std::memory_order::acquire);
     (void)a.compare_exchange_strong(expected, 1, std::memory_order::seq_cst, std::memory_order::relaxed);
     (void)a.compare_exchange_strong(expected, 1, std::memory_order::release, std::memory_order::relaxed);
     (void)a.compare_exchange_weak(expected, 1, std::memory_order::relaxed, std::memory_order::relaxed);
+    (void)a.compare_exchange_weak(expected, 1, std::memory_order::relaxed, std::memory_order::acquire);
+    (void)a.compare_exchange_strong(expected, 1, std::memory_order::acquire, std::memory_order::seq_cst);
+    (void)a.compare_exchange_weak(expected, 1, std::memory_order_release, std::memory_order_seq_cst);
+
+    // Valid atomic_ref orders
+    int ref_target = 0;
+    std::atomic_ref<int> aref(ref_target);
+    (void)aref.load(std::memory_order::acquire);
+    aref.store(1, std::memory_order::release);
+    (void)aref.compare_exchange_weak(expected, 1, std::memory_order::relaxed, std::memory_order::acquire);
 
     // Valid fences
     std::atomic_thread_fence(std::memory_order::acquire);

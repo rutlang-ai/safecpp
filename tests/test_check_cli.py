@@ -843,7 +843,7 @@ void bad_atomic(std::atomic<int>& a) {
     int exp = 0;
     (void)a.load(std::memory_order::release);
     a.store(1, std::memory_order::acquire);
-    (void)a.compare_exchange_weak(exp, 2, std::memory_order::relaxed, std::memory_order::acquire);
+    (void)a.compare_exchange_weak(exp, 2, std::memory_order::acq_rel, std::memory_order::release);
     std::atomic_thread_fence(std::memory_order::relaxed);
 }
 #endif
@@ -938,6 +938,107 @@ void clean_concurrency(std::atomic<int>& a, std::mutex& m) {
         fake.chmod(0o755)
         self.assertIn('expected one CONCURRENCY completion',
                       self.run_cli(2, '--clang', fake, '--checks', 'concurrency', conc))
+
+    def test_concurrency_real_headers_and_cpp_standards(self):
+        # 1) Real <atomic> std::atomic_ref (libstdc++ __atomic_ref / __atomic_ref_base)
+        #    and std::atomic with C++14 vs C++17+/C++23 compare_exchange rules.
+        cmpxchg = self.root / 'cmpxchg_std.cc'
+        cmpxchg.write_text('''#include <atomic>
+void test_stronger_fail(std::atomic<int>& a) {
+    int exp = 0;
+    (void)a.compare_exchange_weak(exp, 1, std::memory_order_relaxed, std::memory_order_acquire);
+    (void)a.compare_exchange_strong(exp, 2, std::memory_order_acquire, std::memory_order_seq_cst);
+}
+#ifdef TEST_ILLEGAL_FAIL
+void test_illegal_fail(std::atomic<int>& a) {
+    int exp = 0;
+    (void)a.compare_exchange_weak(exp, 1, std::memory_order_acq_rel, std::memory_order_release);
+    (void)a.compare_exchange_strong(exp, 2, std::memory_order_seq_cst, std::memory_order_acq_rel);
+}
+#endif
+''')
+        # C++14: stronger failure order than success order warns (2 findings).
+        out14 = self.run_cli(1, '--std', 'c++14', '--checks', 'concurrency', cmpxchg)
+        self.assertIn('concurrency=2', out14)
+        self.assertIn('invalid failure memory_order for atomic compare_exchange', out14)
+
+        # C++17 and C++23 (P0418R2): stronger failure order is valid (0 findings).
+        self.run_cli(0, '--std', 'c++17', '--checks', 'concurrency', cmpxchg)
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', cmpxchg)
+
+        # C++23: release / acq_rel failure orders remain illegal (2 findings).
+        out23_bad = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                 cmpxchg, '--', '-DTEST_ILLEGAL_FAIL')
+        self.assertIn('concurrency=2', out23_bad)
+        self.assertIn('invalid failure memory_order for atomic compare_exchange', out23_bad)
+
+        # 2) Real <atomic> std::atomic_ref<int>, std::atomic_ref<float>, std::atomic_ref<int*>
+        aref = self.root / 'atomic_ref_real.cc'
+        aref.write_text('''#include <atomic>
+void test_atomic_ref_ok(int& x, float& f, int*& p) {
+    int exp = 0;
+    std::atomic_ref<int> ri(x);
+    (void)ri.load(std::memory_order_acquire);
+    ri.store(1, std::memory_order_release);
+    (void)ri.compare_exchange_weak(exp, 2, std::memory_order_relaxed, std::memory_order_acquire);
+    std::atomic_ref<float> rf(f);
+    (void)rf.load(std::memory_order_relaxed);
+    std::atomic_ref<int*> rp(p);
+    (void)rp.load(std::memory_order_acquire);
+}
+#ifdef TEST_BAD_ATOMIC_REF
+void test_atomic_ref_bad(int& x, float& f, int*& p) {
+    int exp = 0;
+    std::atomic_ref<int> ri(x);
+    (void)ri.load(std::memory_order_release);
+    ri.store(1, std::memory_order_acquire);
+    (void)ri.compare_exchange_weak(exp, 2, std::memory_order_acq_rel, std::memory_order_release);
+    std::atomic_ref<float> rf(f);
+    (void)rf.load(std::memory_order_acq_rel);
+    std::atomic_ref<int*> rp(p);
+    rp.store(nullptr, std::memory_order_acquire);
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', aref)
+        out_aref = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                aref, '--', '-DTEST_BAD_ATOMIC_REF')
+        self.assertIn('concurrency=5', out_aref)
+        self.assertIn('invalid memory_order for atomic load', out_aref)
+        self.assertIn('invalid memory_order for atomic store', out_aref)
+        self.assertIn('invalid failure memory_order for atomic compare_exchange', out_aref)
+
+        # 3) Real <future> std::async with std::launch::deferred vs async / combined / runtime
+        async_src = self.root / 'async_real.cc'
+        async_src.write_text('''#include "safecpp/concurrency.h"
+#include <future>
+struct SAFECPP_NOT_SEND LocalToken { int id = 0; };
+struct SAFECPP_NOT_SYNC UnsafeCell { int v = 0; };
+void test_async_deferred_ok() {
+    LocalToken tok{};
+    UnsafeCell cell{};
+    auto f1 = std::async(std::launch::deferred, [tok, &cell]() { (void)tok; (void)cell; });
+    f1.get();
+    constexpr auto policy = std::launch::deferred;
+    auto f2 = std::async(policy, [tok]() { (void)tok; });
+    f2.get();
+}
+#ifdef TEST_BAD_ASYNC
+void test_async_bad(std::launch runtime_policy) {
+    LocalToken tok{};
+    auto f1 = std::async(std::launch::async, [tok]() { (void)tok; });
+    auto f2 = std::async(std::launch::async | std::launch::deferred, [tok]() { (void)tok; });
+    auto f3 = std::async(runtime_policy, [tok]() { (void)tok; });
+    auto f4 = std::async([tok]() { (void)tok; });
+    f1.get(); f2.get(); f3.get(); f4.get();
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', async_src)
+        out_async = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                 async_src, '--', '-DTEST_BAD_ASYNC')
+        self.assertIn('concurrency=4', out_async)
+        self.assertIn('non-Send type transferred across thread boundary', out_async)
 
 
 if __name__ == '__main__':

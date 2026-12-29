@@ -173,7 +173,8 @@ bool is_std_atomic_record(const CXXRecordDecl* rd) {
     if (!rd || !rd->getIdentifier()) return false;
     if (!is_in_std_namespace(rd->getDeclContext())) return false;
     const llvm::StringRef name = rd->getName();
-    return name == "atomic" || name == "atomic_ref" || name == "__atomic_base";
+    return name == "atomic" || name == "atomic_ref" || name == "__atomic_base" ||
+           name == "__atomic_ref" || name == "__atomic_ref_base" || name == "__atomic_float";
 }
 
 bool is_adopt_or_defer_lock_tag(QualType ty, bool& is_adopt, bool& is_defer) {
@@ -227,6 +228,59 @@ const Expr* strip_void_ptr_casts(const Expr* e) {
         break;
     }
     return e;
+}
+
+const CXXRecordDecl* get_member_call_receiver_record(const CXXMemberCallExpr* mce) {
+    if (!mce) return nullptr;
+    const Expr* obj = strip_wrappers(mce->getImplicitObjectArgument());
+    if (!obj) return nullptr;
+    QualType ty = obj->getType().getNonReferenceType();
+    if (ty->isPointerType()) {
+        ty = ty->getPointeeType();
+    }
+    return ty->getAsCXXRecordDecl();
+}
+
+bool is_provably_deferred_launch(const ASTContext& ctx,
+                                 const Expr* expr,
+                                 unsigned depth = 0) {
+    if (!expr || depth > 8) return false;
+    if (expr->isTypeDependent() || expr->isValueDependent()) return false;
+
+    QualType ty = expr->getType().getCanonicalType();
+    const auto* et = ty->getAs<EnumType>();
+    if (!et) return false;
+    const EnumDecl* ed = et->getDecl();
+    if (!ed || !ed->getIdentifier() || ed->getName() != "launch" ||
+        !is_in_std_namespace(ed->getDeclContext())) {
+        return false;
+    }
+
+    std::optional<llvm::APSInt> deferred_val;
+    for (const EnumConstantDecl* ecd : ed->enumerators()) {
+        if (ecd->getIdentifier() && ecd->getName() == "deferred") {
+            deferred_val = ecd->getInitVal();
+            break;
+        }
+    }
+    if (!deferred_val) return false;
+
+    Expr::EvalResult eval;
+    if (expr->EvaluateAsRValue(eval, ctx) && !eval.HasSideEffects && eval.Val.isInt()) {
+        return llvm::APSInt::isSameValue(eval.Val.getInt(), *deferred_val);
+    }
+
+    const Expr* e = strip_wrappers(expr);
+    if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(e)) {
+        if (const auto* var = dyn_cast<VarDecl>(dre->getDecl());
+            var && !isa<ParmVarDecl>(var) &&
+            (var->isConstexpr() || var->getType().isConstQualified())) {
+            if (const Expr* init = var->getAnyInitializer()) {
+                return is_provably_deferred_launch(ctx, init, depth + 1);
+            }
+        }
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -427,7 +481,7 @@ bool expr_points_to_local_stack(const Expr* e, unsigned depth = 0) {
     }
     if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
         const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
-        if (!vd) return false;
+        if (!vd || isa<ParmVarDecl>(vd)) return false;
         // Local array decays to pointer to stack storage.
         if (vd->hasLocalStorage() && vd->getType()->isArrayType()) return true;
         // Local pointer variable initialized directly from &local.
@@ -644,9 +698,15 @@ std::optional<MemOrder> extract_memory_order(const ASTContext& ctx,
     return std::nullopt;
 }
 
-bool is_invalid_cmpxchg_failure_order(MemOrder success, MemOrder failure) {
+bool is_invalid_cmpxchg_failure_order(MemOrder success,
+                                      MemOrder failure,
+                                      bool is_cpp17_or_later) {
     if (failure == MemOrder::Release || failure == MemOrder::AcqRel) return true;
-    // Check if failure is strictly stronger than success in the C++ memory order partial order:
+    // C++17 (P0418R2) allows compare_exchange failure order to be stronger than
+    // success order (e.g. relaxed success with acquire failure).
+    if (is_cpp17_or_later) return false;
+    // Pre-C++17: check if failure is strictly stronger than success in the C++
+    // memory order partial order:
     //   relaxed < consume < acquire < acq_rel < seq_cst
     //   relaxed < release < acq_rel < seq_cst
     switch (failure) {
@@ -963,14 +1023,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (type_is_not_send(context, vty)) {
                     report(loc, range, DiagKind::NotSend, kDiagNotSend);
                 }
-                // Init-capture pointer or reference_wrapper or shared_ptr
+                // Captured pointer (init-capture or ordinary by-value local pointer)
+                // or reference_wrapper or shared_ptr
                 if (vty->isPointerType()) {
                     if (type_is_not_sync(context, vty->getPointeeType())) {
                         report(loc, range, DiagKind::NotSync, kDiagNotSync);
                     }
                     if (check_stack) {
                         if (const auto* var = dyn_cast<VarDecl>(vd);
-                            var && var->isInitCapture() &&
+                            var && !isa<ParmVarDecl>(var) &&
+                            (var->isInitCapture() || var->hasLocalStorage()) &&
                             expr_points_to_local_stack(var->getInit())) {
                             report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
                         }
@@ -1150,9 +1212,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                    kDiagAtomicCmpXchg);
             return;
         }
+        if (context.getLangOpts().CPlusPlus17) return;
         const auto succ = extract_memory_order(context, call->getArg(succ_idx));
         if (!succ) return;
-        if (is_invalid_cmpxchg_failure_order(*succ, *fail)) {
+        if (is_invalid_cmpxchg_failure_order(*succ, *fail, /*is_cpp17_or_later=*/false)) {
             report(call->getExprLoc(), call->getSourceRange(), DiagKind::AtomicCmpXchg,
                    kDiagAtomicCmpXchg);
         }
@@ -1734,7 +1797,9 @@ public:
         // Check (b): std::atomic / std::atomic_ref member calls.
         if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
             const CXXMethodDecl* md = mce->getMethodDecl();
-            if (md && md->getIdentifier() && is_std_atomic_record(md->getParent())) {
+            if (md && md->getIdentifier() &&
+                (is_std_atomic_record(md->getParent()) ||
+                 is_std_atomic_record(get_member_call_receiver_record(mce)))) {
                 const llvm::StringRef mname = md->getName();
                 if (mname == "load") {
                     check_atomic_load_order(call, 0);
@@ -1755,10 +1820,15 @@ public:
 
         // Check (a): std::async
         if (name == "async" && is_in_std_namespace(fn->getDeclContext())) {
-            for (unsigned i = 0; i < call->getNumArgs(); ++i) {
-                check_thread_arg(call->getArg(i), call->getExprLoc(), call->getSourceRange(),
-                                 /*check_stack=*/false, /*is_pthread_arg=*/false,
-                                 /*param_is_lval_ref=*/false);
+            const bool is_deferred_only =
+                call->getNumArgs() >= 2 &&
+                is_provably_deferred_launch(context, call->getArg(0));
+            if (!is_deferred_only) {
+                for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                    check_thread_arg(call->getArg(i), call->getExprLoc(), call->getSourceRange(),
+                                     /*check_stack=*/false, /*is_pthread_arg=*/false,
+                                     /*param_is_lval_ref=*/false);
+                }
             }
         }
 

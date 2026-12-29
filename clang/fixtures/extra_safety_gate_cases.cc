@@ -16,8 +16,11 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <strings.h>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 extern "C" {
 using ssize_t = long;
@@ -2957,6 +2960,451 @@ int good_opt_scalar_emplace_preserves_bool_fact(std::optional<int> opt) {
     std::optional<bool> b;
     b.emplace(ok);
     if (ok) return *opt;
+    return 0;
+}
+
+// ============================================================================
+// 8h. Const member calls invalidating escaped places/bools/globals
+// ============================================================================
+
+struct ConstRefClearer {
+    std::optional<int>& ref;
+    void clear() const { ref.reset(); }
+};
+
+struct ConstPtrClearer {
+    std::optional<int>* ptr;
+    void clear() const { ptr->reset(); }
+};
+
+struct ConstCtorRefClearer {
+    std::optional<int>& ref;
+    explicit ConstCtorRefClearer(std::optional<int>& r) : ref(r) {}
+    void clear() const { ref.reset(); }
+};
+
+struct ConstHolderRefClearer {
+    OptHolder& holder;
+    void clear() const { holder.opt.reset(); }
+};
+
+struct ConstGlobalClearer {
+    void clear() const { g_erased_opt.reset(); }
+};
+
+struct ConstExpRefClearer {
+    std::expected<int, int>& ref;
+    void fail() const { ref = std::unexpected(1); }
+};
+
+struct ConstBoolRefFlipper {
+    bool& flag;
+    void flip() const { flag = true; }
+};
+
+struct MutableOptFieldHolder {
+    mutable std::optional<int> opt;
+    void clear() const { opt.reset(); }
+};
+
+struct ConstMutatingOps {
+    std::optional<int>& ref;
+    void operator+=(int) const { ref.reset(); }
+    operator int() const {
+        ref.reset();
+        return 0;
+    }
+};
+
+struct ConstReadOnlyHolder {
+    std::optional<int> opt;
+    void inspect() const;
+    int good_self_const_call() const {
+        if (opt.has_value()) {
+            inspect();
+            return *opt;
+        }
+        return 0;
+    }
+};
+
+// Positive cases (must warn)
+int bad_const_member_resets_stored_ref() {
+    std::optional<int> opt;
+    ConstRefClearer c{opt};
+    opt.emplace(1);
+    c.clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_const_member_resets_stored_ptr() {
+    std::optional<int> opt;
+    ConstPtrClearer c{&opt};
+    opt.emplace(1);
+    c.clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_const_member_ctor_resets_stored_ref() {
+    std::optional<int> opt;
+    ConstCtorRefClearer c(opt);
+    opt.emplace(1);
+    c.clear();
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_const_member_resets_holder_ref() {
+    OptHolder h;
+    ConstHolderRefClearer c{h};
+    h.opt.emplace(1);
+    c.clear();
+    return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_const_member_resets_global(const ConstGlobalClearer& c) {
+    g_erased_opt.emplace(1);
+    c.clear();
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_const_member_resets_expected_ref() {
+    std::expected<int, int> exp = std::unexpected(0);
+    ConstExpRefClearer c{exp};
+    exp = 7;
+    c.fail();
+    return *exp;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_const_member_flips_escaped_bool(std::optional<int> opt) {
+    bool ok = false;
+    ConstBoolRefFlipper flipper{ok};
+    ok = opt.has_value();
+    flipper.flip();
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_const_member_resets_mutable_field() {
+    MutableOptFieldHolder m;
+    m.opt.emplace(1);
+    m.clear();
+    return *m.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_const_plus_assign_op_resets_ref() {
+    std::optional<int> opt;
+    ConstMutatingOps c{opt};
+    opt.emplace(1);
+    c += 1;
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_const_conversion_op_resets_ref() {
+    std::optional<int> opt;
+    ConstMutatingOps c{opt};
+    opt.emplace(1);
+    int v = c;
+    (void)v;
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (must NOT warn)
+int good_const_member_preserves_unescaped_local() {
+    std::optional<int> escaped;
+    std::optional<int> unescaped = 42;
+    ConstRefClearer c{escaped};
+    escaped.emplace(1);
+    c.clear();
+    return *unescaped;
+}
+
+int good_const_member_preserves_own_nonmutable_field() {
+    ConstReadOnlyHolder h;
+    h.opt.emplace(1);
+    h.inspect();
+    return *h.opt;
+}
+
+int good_std_const_observers_preserve_escaped_and_global() {
+    std::optional<int> opt;
+    ConstRefClearer c{opt};
+    opt.emplace(1);
+    g_erased_opt.emplace(2);
+
+    std::string s = "hello";
+    std::string_view sv = s;
+    std::vector<int> vec = {1, 2, 3};
+    std::array<int, 2> arr = {4, 5};
+    std::unique_ptr<int> up;
+    auto cref = std::cref(opt);
+
+    (void)s.size();
+    (void)s.empty();
+    (void)s.length();
+    (void)s.data();
+    (void)s.c_str();
+    (void)s.substr(0, 2);
+    (void)sv.size();
+    (void)sv.empty();
+    (void)sv.data();
+    (void)vec.size();
+    (void)vec.empty();
+    (void)vec.cbegin();
+    (void)vec.cend();
+    (void)arr.size();
+    (void)arr.empty();
+    (void)up.get();
+    (void)static_cast<bool>(up);
+    (void)cref.get().has_value();
+    (void)opt.has_value();
+    (void)static_cast<bool>(opt);
+    (void)static_cast<bool>(g_erased_opt);
+    return *opt + *g_erased_opt + opt.value_or(0);
+}
+
+int good_const_member_rechecked_after_clear() {
+    std::optional<int> opt;
+    ConstRefClearer c{opt};
+    opt.emplace(1);
+    c.clear();
+    if (opt.has_value()) {
+        return *opt;
+    }
+    return 0;
+}
+
+// ============================================================================
+// 8i. Non-optional constructor side effects beyond explicit arguments
+// ============================================================================
+
+bool* g_erased_bool_ptr = nullptr;
+
+struct ResetGlobalCtor {
+    ResetGlobalCtor() { g_erased_opt.reset(); }
+};
+
+struct ResetEscapedPtrCtor {
+    ResetEscapedPtrCtor() {
+        if (g_erased_opt_ptr) g_erased_opt_ptr->reset();
+    }
+};
+
+struct FlipEscapedBoolCtor {
+    FlipEscapedBoolCtor() {
+        if (g_erased_bool_ptr) *g_erased_bool_ptr = true;
+    }
+};
+
+struct WrapResetGlobal {
+    ResetGlobalCtor r;
+};
+
+struct DeriveResetGlobal : ResetGlobalCtor {};
+
+struct InheritResetGlobal : ResetGlobalCtor {
+    using ResetGlobalCtor::ResetGlobalCtor;
+};
+
+struct CopyResetGlobalCtor {
+    CopyResetGlobalCtor() = default;
+    CopyResetGlobalCtor(const CopyResetGlobalCtor&) { g_erased_opt.reset(); }
+};
+
+struct DefaultInitSideEffect {
+    int x = (g_erased_opt.reset(), 1);
+};
+
+struct MemberInitResetGlobal {
+    int a;
+    ResetGlobalCtor r;
+    MemberInitResetGlobal() : a((g_erased_opt.emplace(1), 0)), r() {
+        (void)*g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+};
+
+struct TrivialPairObj {
+    int a;
+    int b;
+};
+
+struct HarmlessCompositeObj {
+    int x = 0;
+    std::string s;
+    std::vector<int> v;
+};
+
+// Positive cases (must warn)
+int bad_ctor_resets_global() {
+    g_erased_opt.emplace(1);
+    ResetGlobalCtor reset;
+    (void)reset;
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_ctor_resets_escaped_local() {
+    std::optional<int> opt;
+    g_erased_opt_ptr = &opt;
+    opt.emplace(1);
+    ResetEscapedPtrCtor reset;
+    (void)reset;
+    return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_ctor_flips_escaped_bool(std::optional<int> opt) {
+    bool ok = false;
+    g_erased_bool_ptr = &ok;
+    ok = opt.has_value();
+    FlipEscapedBoolCtor flip;
+    (void)flip;
+    if (ok) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_temp_ctor_resets_global() {
+    g_erased_opt.emplace(1);
+    (void)ResetGlobalCtor();
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_new_ctor_resets_global() {
+    g_erased_opt.emplace(1);
+    ResetGlobalCtor* p = new ResetGlobalCtor();
+    (void)p;
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_new_array_ctor_resets_global() {
+    g_erased_opt.emplace(1);
+    ResetGlobalCtor* p = new ResetGlobalCtor[2];
+    (void)p;
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_array_var_ctor_resets_global() {
+    g_erased_opt.emplace(1);
+    ResetGlobalCtor arr[2];
+    (void)arr;
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_wrapped_default_ctor_resets_global() {
+    g_erased_opt.emplace(1);
+    WrapResetGlobal w;
+    (void)w;
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_aggregate_wrapped_ctor_resets_global() {
+    g_erased_opt.emplace(1);
+    WrapResetGlobal w{};
+    (void)w;
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_derived_default_ctor_resets_global() {
+    g_erased_opt.emplace(1);
+    DeriveResetGlobal d;
+    (void)d;
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_inherited_ctor_resets_global() {
+    g_erased_opt.emplace(1);
+    InheritResetGlobal i;
+    (void)i;
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_copy_ctor_resets_global() {
+    CopyResetGlobalCtor a;
+    g_erased_opt.emplace(1);
+    CopyResetGlobalCtor b(a);
+    (void)b;
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_default_member_init_ctor_resets_global() {
+    g_erased_opt.emplace(1);
+    DefaultInitSideEffect d;
+    (void)d;
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_default_member_init_brace_resets_global() {
+    g_erased_opt.emplace(1);
+    DefaultInitSideEffect d{};
+    (void)d;
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_std_vector_of_reset_ctor_resets_global() {
+    g_erased_opt.emplace(1);
+    std::vector<ResetGlobalCtor> v(1);
+    (void)v;
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_std_pair_of_reset_ctor_resets_global() {
+    g_erased_opt.emplace(1);
+    std::pair<int, ResetGlobalCtor> p;
+    (void)p;
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (must NOT warn)
+int good_harmless_ctors_preserve_global_and_escaped() {
+    std::optional<int> opt;
+    g_erased_opt_ptr = &opt;
+    opt.emplace(1);
+    g_erased_opt.emplace(2);
+
+    TrivialPairObj tr{};
+    CopyResetGlobalCtor trivial_default_only;
+    std::string s = "hello";
+    std::string_view sv = "world";
+    std::vector<int> v1 = {1, 2, 3};
+    std::vector<int> v2(4, 0);
+    std::pair<int, int> p{1, 2};
+    std::tuple<int, std::string> t{1, "ok"};
+    std::array<int, 2> arr{1, 2};
+    std::unique_ptr<int> up;
+    std::optional<int> other = 5;
+    std::optional<std::string> os = "ok";
+    HarmlessCompositeObj comp;
+    (void)tr;
+    (void)trivial_default_only;
+    (void)s;
+    (void)sv;
+    (void)v1;
+    (void)v2;
+    (void)p;
+    (void)t;
+    (void)arr;
+    (void)up;
+    (void)other;
+    (void)os;
+    (void)comp;
+    return *opt + *g_erased_opt;
+}
+
+int good_side_effect_ctor_preserves_unescaped_local() {
+    std::optional<int> local = 9;
+    ResetGlobalCtor reset;
+    (void)reset;
+    return *local;
+}
+
+int good_rechecked_global_after_reset_ctor() {
+    g_erased_opt.emplace(1);
+    ResetGlobalCtor reset;
+    (void)reset;
+    if (g_erased_opt.has_value()) {
+        return *g_erased_opt;
+    }
     return 0;
 }
 

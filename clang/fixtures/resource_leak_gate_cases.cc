@@ -3412,3 +3412,355 @@ void bad_leak_close_member_assign_does_not_close_original_fd() {
     FdHolder result{fd};
     close(result.fd = open("b", 0));
 }  // expected-warning {{resource handle leaked without release}}
+
+// --- 9e. Direct acquisitions inside trivial / non-RAII aggregate initializers ---
+
+struct FdPair {
+    int a;
+    int b;
+};
+
+struct StreamPair {
+    FILE* a;
+    FILE* b;
+};
+
+struct NestedFdPair {
+    FdHolder left;
+    FdHolder right;
+};
+
+FdHolder ok_direct_acq_aggregate_check_close_and_return(bool cond) {
+    FdHolder h1{open("a", 0)};
+    if (h1.fd < 0) return FdHolder{-1};
+    if (cond) return h1;
+    close(h1.fd);
+
+    FdHolder h2 = {.fd = open("b", 0)};
+    if (h2.fd >= 0) close(h2.fd);
+
+    FdHolder h3{-1};
+    h3 = FdHolder{open("c", 0)};
+    if (h3.fd >= 0) close(h3.fd);
+
+    FdHolder h4{-1};
+    h4 = {open("d", 0)};
+    if (h4.fd >= 0) close(h4.fd);
+
+    return FdHolder{-1};
+}
+
+void ok_direct_acq_pair_std_pair_nested_and_ctor() {
+    FdPair p{open("a", 0), open("b", 0)};
+    if (p.a >= 0) close(p.a);
+    if (p.b >= 0) close(p.b);
+
+    std::pair<int, int> sp{open("c", 0), 0};
+    if (sp.first >= 0) close(sp.first);
+
+    OuterFdHolder o{{open("d", 0)}, 1};
+    if (o.inner.fd >= 0) close(o.inner.fd);
+
+    PlainFdReader r(open("e", 0));
+    if (r.fd >= 0) close(r.fd);
+
+    FdHolder arr_holder{open("f", 0)};
+    RaiiHolderGuard g(arr_holder);
+
+    g_holder = FdHolder{open("g", 0)};
+    escape_holder(FdHolder{open("h", 0)});
+}
+
+void bad_leak_direct_acq_aggregate_basic() {
+    FdHolder h{open("a", 0)};
+    (void)h;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_leak_direct_acq_aggregate_designated() {
+    FdHolder h = {.fd = open("a", 0)};
+    (void)h;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_leak_direct_acq_pair_unused_and_partial() {
+    {
+        FdPair p{open("a", 0), open("b", 0)};
+        (void)p;
+    }  // expected-warning 2 {{resource handle leaked without release}}
+    {
+        FdPair p{open("c", 0), open("d", 0)};
+        if (p.a >= 0) close(p.a);
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_leak_direct_acq_std_pair_and_nested() {
+    {
+        std::pair<int, int> p{open("a", 0), 0};
+        (void)p;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        OuterFdHolder o{{open("b", 0)}, 1};
+        (void)o;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        PlainFdReader r(open("c", 0));
+        (void)r;
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_leak_direct_acq_aggregate_reassign_and_discarded_temp() {
+    FdHolder h{open("a", 0)};
+    if (h.fd < 0) return;
+    h = FdHolder{open("b", 0)};  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    if (h.fd >= 0) close(h.fd);
+
+    FdHolder h2{open("c", 0)};
+    if (h2.fd >= 0) {
+        h2.fd = open("d", 0);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        if (h2.fd >= 0) close(h2.fd);
+    }
+
+    FdHolder h3{open("e", 0)};
+    if (h3.fd >= 0) {
+        h3 = FdHolder{-1};  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    }
+
+    (void)FdHolder{open("f", 0)};  // expected-warning {{resource handle leaked without release}}
+    inspect_holder(FdHolder{open("g", 0)});  // expected-warning {{resource handle leaked without release}}
+}
+
+// --- 9f. Preserving resource identity when copying tracked aggregate fields ---
+
+void ok_copy_tracked_aggregate_fields() {
+    int fd1 = open("a", 0);
+    if (fd1 >= 0) {
+        FdHolder h{fd1};
+        int copy = h.fd;
+        close(copy);
+    }
+
+    FdHolder h2{open("b", 0)};
+    if (h2.fd >= 0) {
+        int copy = h2.fd;
+        close(copy);
+    }
+
+    std::pair<int, int> p{open("c", 0), 0};
+    if (p.first >= 0) {
+        int copy = -1;
+        copy = p.first;
+        close(copy);
+    }
+
+    OuterFdHolder o{{open("d", 0)}, 1};
+    if (o.inner.fd >= 0) {
+        int copy = o.inner.fd;
+        close(copy);
+    }
+
+    OuterFdHolder o2{{open("e", 0)}, 2};
+    if (o2.inner.fd >= 0) {
+        FdHolder inner_copy = o2.inner;
+        close(inner_copy.fd);
+    }
+
+    FdHolder h3{open("f", 0)};
+    if (h3.fd >= 0) {
+        int& ref = h3.fd;
+        int copy = ref;
+        close(copy);
+    }
+}
+
+void bad_copy_tracked_aggregate_field_double_close_uac_and_leak() {
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            FdHolder h{fd};
+            int copy = h.fd;
+            close(copy);
+            close(fd);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+    {
+        FdHolder h{open("b", 0)};
+        if (h.fd >= 0) {
+            int copy = h.fd;
+            close(copy);
+            close(h.fd);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+    {
+        FdHolder h{open("c", 0)};
+        if (h.fd >= 0) {
+            int copy = h.fd;
+            close(h.fd);
+            close(copy);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+    {
+        FdHolder h{open("d", 0)};
+        if (h.fd >= 0) {
+            int copy = h.fd;
+            close(copy);
+            char buf[4];
+            (void)read(h.fd, buf, sizeof(buf));  // expected-warning {{use of resource handle after close/release}}
+        }
+    }
+    {
+        FdHolder h{open("e", 0)};
+        if (h.fd >= 0) {
+            close(h.fd);
+            int copy = h.fd;  // expected-warning {{use of resource handle after close/release}}
+            (void)copy;
+        }
+    }
+    {
+        OuterFdHolder o{{open("f", 0)}, 1};
+        if (o.inner.fd >= 0) {
+            int copy = o.inner.fd;
+            (void)copy;
+        }
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+// --- 9g. Independent aggregate fields kept separate across ownership transfer ---
+
+void ok_independent_pair_fields_across_inner_scope() {
+    FdPair p{-1, -1};
+    {
+        int a = open("a", 0);
+        if (a < 0) return;
+        int b = open("b", 0);
+        if (b < 0) {
+            close(a);
+            return;
+        }
+        p = FdPair{a, b};
+    }
+    close(p.a);
+    close(p.b);
+
+    StreamPair sp{nullptr, nullptr};
+    {
+        FILE* f = fopen("c", "r");
+        if (!f) return;
+        FILE* proc = popen("ls", "r");
+        if (!proc) {
+            fclose(f);
+            return;
+        }
+        sp = StreamPair{f, proc};
+    }
+    fclose(sp.a);
+    pclose(sp.b);
+
+    std::pair<int, int> stdp{-1, -1};
+    {
+        int a = open("d", 0);
+        if (a < 0) return;
+        int b = open("e", 0);
+        if (b < 0) {
+            close(a);
+            return;
+        }
+        stdp = std::pair<int, int>{a, b};
+    }
+    close(stdp.first);
+    close(stdp.second);
+
+    NestedFdPair np{{-1}, {-1}};
+    {
+        int a = open("f", 0);
+        if (a < 0) return;
+        int b = open("g", 0);
+        if (b < 0) {
+            close(a);
+            return;
+        }
+        np = NestedFdPair{{a}, {b}};
+    }
+    close(np.left.fd);
+    close(np.right.fd);
+
+    FdPair swapped{open("h", 0), open("i", 0)};
+    swapped = FdPair{swapped.b, swapped.a};
+    if (swapped.a >= 0) close(swapped.a);
+    if (swapped.b >= 0) close(swapped.b);
+}
+
+void bad_leak_independent_pair_fields_close_one_only() {
+    FdPair p{-1, -1};
+    {
+        int a = open("a", 0);
+        if (a < 0) return;
+        int b = open("b", 0);
+        if (b < 0) {
+            close(a);
+            return;
+        }
+        p = FdPair{a, b};
+    }
+    close(p.a);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_leak_independent_pair_fields_close_neither() {
+    FdPair p{-1, -1};
+    {
+        int a = open("a", 0);
+        if (a < 0) return;
+        int b = open("b", 0);
+        if (b < 0) {
+            close(a);
+            return;
+        }
+        p = FdPair{a, b};
+    }
+}  // expected-warning 2 {{resource handle leaked without release}}
+
+void bad_double_close_and_mismatch_independent_pair_fields() {
+    {
+        FdPair p{-1, -1};
+        {
+            int a = open("a", 0);
+            if (a < 0) return;
+            int b = open("b", 0);
+            if (b < 0) {
+                close(a);
+                return;
+            }
+            p = FdPair{a, b};
+        }
+        close(p.a);
+        close(p.a);  // expected-warning {{double release/close of resource handle}}
+        close(p.b);
+    }
+    {
+        StreamPair sp{nullptr, nullptr};
+        {
+            FILE* f = fopen("c", "r");
+            if (!f) return;
+            FILE* proc = popen("ls", "r");
+            if (!proc) {
+                fclose(f);
+                return;
+            }
+            sp = StreamPair{f, proc};
+        }
+        fclose(sp.b);  // expected-warning {{resource handle released with mismatched releaser}}
+        pclose(sp.a);  // expected-warning {{resource handle released with mismatched releaser}}
+    }
+    {
+        NestedFdPair np{{-1}, {-1}};
+        {
+            int a = open("d", 0);
+            if (a < 0) return;
+            int b = open("e", 0);
+            if (b < 0) {
+                close(a);
+                return;
+            }
+            np = NestedFdPair{{a}, {b}};
+        }
+        close(np.left.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+}

@@ -119,8 +119,95 @@ struct ResourceValue {
     }
 };
 
+struct FieldStep {
+    const FieldDecl* field = nullptr;
+    int synthetic_index = -1;  // Used only when field == nullptr (opaque non-RAII ctor arg).
+
+    bool operator==(const FieldStep& other) const {
+        return field == other.field && synthetic_index == other.synthetic_index;
+    }
+    bool operator!=(const FieldStep& other) const { return !(*this == other); }
+};
+
+// A first-class resource storage location: either a root local variable `(var, {})` or a
+// nested field path inside a tracked non-RAII local aggregate `(var, {f1, f2, ...})`.
+struct Slot {
+    const VarDecl* var = nullptr;
+    llvm::SmallVector<FieldStep, 4> path;
+    QualType type;
+    uint32_t id = 0;
+
+    bool is_root() const { return path.empty(); }
+    bool has_param_root() const { return var && isa<ParmVarDecl>(var); }
+
+    bool has_prefix(const Slot* prefix) const {
+        if (!prefix || var != prefix->var) return false;
+        if (prefix->path.size() > path.size()) return false;
+        for (size_t i = 0; i < prefix->path.size(); ++i) {
+            if (path[i] != prefix->path[i]) return false;
+        }
+        return true;
+    }
+};
+
+// Per-function interned arena of pointer-stable `Slot` objects.
+class SlotPool {
+    std::deque<Slot> storage;
+    llvm::DenseMap<const VarDecl*, llvm::SmallVector<const Slot*, 4>> by_var;
+
+public:
+    const Slot* get_root(const VarDecl* var) {
+        if (!var) return nullptr;
+        return get_slot(var, {});
+    }
+
+    const Slot* get_slot(const VarDecl* var,
+                         llvm::ArrayRef<FieldStep> path,
+                         QualType explicit_type = QualType()) {
+        if (!var) return nullptr;
+        auto& list = by_var[var];
+        for (const Slot* s : list) {
+            if (s->path.size() == path.size() &&
+                std::equal(s->path.begin(), s->path.end(), path.begin())) {
+                return s;
+            }
+        }
+        QualType ty = explicit_type;
+        if (ty.isNull()) {
+            if (path.empty()) {
+                ty = var->getType();
+            } else if (path.back().field) {
+                ty = path.back().field->getType();
+            }
+        }
+        const uint32_t id = static_cast<uint32_t>(storage.size());
+        storage.push_back(Slot{var, llvm::SmallVector<FieldStep, 4>(path.begin(), path.end()), ty,
+                               id});
+        const Slot* ptr = &storage.back();
+        list.push_back(ptr);
+        return ptr;
+    }
+
+    const Slot* get_field(const Slot* parent, const FieldDecl* field) {
+        if (!parent || !field) return nullptr;
+        llvm::SmallVector<FieldStep, 4> path(parent->path.begin(), parent->path.end());
+        path.push_back(FieldStep{field, -1});
+        return get_slot(parent->var, path, field->getType());
+    }
+
+    const Slot* get_subpath(const Slot* parent,
+                            llvm::ArrayRef<FieldStep> suffix,
+                            QualType explicit_type = QualType()) {
+        if (!parent) return nullptr;
+        if (suffix.empty()) return parent;
+        llvm::SmallVector<FieldStep, 4> path(parent->path.begin(), parent->path.end());
+        path.append(suffix.begin(), suffix.end());
+        return get_slot(parent->var, path, explicit_type);
+    }
+};
+
 struct GuardInfo {
-    const VarDecl* target = nullptr;
+    const Slot* target = nullptr;
     bool true_means_valid = true;
     bool from_direct_call = false;
 
@@ -137,29 +224,29 @@ enum class RebindFailureAction : uint8_t {
 };
 
 struct PendingRebindInfo {
-    const VarDecl* target = nullptr;
+    const Slot* target = nullptr;
     RebindFailureAction on_failure = RebindFailureAction::RestoreTarget;
-    // Canonical (pointer-sorted) pre-call ResourceValue for each var in target's alias group.
-    llvm::SmallVector<std::pair<const VarDecl*, ResourceValue>, 4> saved_states;
+    // Canonical (id-sorted) pre-call ResourceValue for each slot in target's alias group.
+    llvm::SmallVector<std::pair<const Slot*, ResourceValue>, 4> saved_states;
     // True when keyed on `target` itself for a direct call in a condition
     // (e.g. `if (dup2(src, dst) < 0)` or `if (!freopen(..., f))`).
     bool direct_call = false;
     // Non-null when the return value overwrote a member of `target`'s own alias group
     // (e.g. `dst = dup2(src, dst)` or `f = freopen(..., f)`).
-    const VarDecl* overwritten_var = nullptr;
+    const Slot* overwritten_slot = nullptr;
     // Source location of the self-overwriting assignment (for diagnostics on failure).
     SourceLocation assign_loc;
 
-    bool has_saved_var(const VarDecl* v) const {
+    bool has_saved_slot(const Slot* s) const {
         for (const auto& [sv, _] : saved_states) {
-            if (sv == v) return true;
+            if (sv == s) return true;
         }
         return false;
     }
 
     bool operator==(const PendingRebindInfo& other) const {
         if (target != other.target || on_failure != other.on_failure ||
-            direct_call != other.direct_call || overwritten_var != other.overwritten_var ||
+            direct_call != other.direct_call || overwritten_slot != other.overwritten_slot ||
             assign_loc.getRawEncoding() != other.assign_loc.getRawEncoding() ||
             saved_states.size() != other.saved_states.size()) {
             return false;
@@ -177,8 +264,8 @@ struct PendingRebindInfo {
 };
 
 struct AdoptedInfo {
-    // Adopted underlying descriptor variable (or nullptr if overwritten/dead after being closed).
-    const VarDecl* src_fd = nullptr;
+    // Adopted underlying descriptor slot (or nullptr if overwritten/dead after being closed).
+    const Slot* src_fd = nullptr;
     // True once the wrapper has been proven non-null (fdopen/fdopendir succeeded).
     bool confirmed = false;
     // True if the adopted underlying descriptor was directly closed while the wrapper is live.
@@ -193,54 +280,26 @@ struct AdoptedInfo {
 
 struct CfgState {
     bool initialized = false;
-    llvm::DenseMap<const VarDecl*, ResourceValue> vars;
-    // Canonical must-alias map: maps each non-root member of an alias group to the minimum
-    // VarDecl* representative of its group. Roots are not present as keys.
-    llvm::DenseMap<const VarDecl*, const VarDecl*> alias_of;
+    llvm::DenseMap<const Slot*, ResourceValue> vars;
+    // Canonical must-alias map: maps each non-root member of an alias group to the minimum-id
+    // Slot* representative of its group. Roots are not present as keys.
+    llvm::DenseMap<const Slot*, const Slot*> alias_of;
     // Boolean guard variable tracking: e.g., bool ok = (fd >= 0); or bool ok = try_acquire(&h);
-    llvm::DenseMap<const VarDecl*, GuardInfo> bool_guards;
+    llvm::DenseMap<const Slot*, GuardInfo> bool_guards;
     // Lifecycle adoption from fdopen/fdopendir: wrapper -> adopted source fd info.
     // Pending until the wrapper is validated non-null, then retained until release or overwrite.
-    llvm::DenseMap<const VarDecl*, AdoptedInfo> adopted_from;
+    llvm::DenseMap<const Slot*, AdoptedInfo> adopted_from;
     // Pending conditional rebind/alias results (dup2/dup3, signalfd reconfig, freopen).
-    llvm::DenseMap<const VarDecl*, PendingRebindInfo> pending_rebinds;
+    llvm::DenseMap<const Slot*, PendingRebindInfo> pending_rebinds;
     // Active local RAII scope-guard variables (e.g. `ScopeGuard g([&fd] { if (fd >= 0) close(fd); });`)
     // mapped to the local variables their wrapped lambda may release when `~g()` runs.
     llvm::DenseMap<const VarDecl*, llvm::SmallVector<const VarDecl*, 2>> raii_guards;
-    // Tracked local handles stored inside a local trivial aggregate / non-RAII wrapper variable.
-    // Each entry is `(field, var)` where `field` is the direct FieldDecl of the aggregate when
-    // known (e.g. from InitListExpr), or nullptr for constructors / nested / joined entries.
-    using ContainedList = llvm::SmallVector<std::pair<const FieldDecl*, const VarDecl*>, 4>;
-    llvm::DenseMap<const VarDecl*, ContainedList> contained_vars;
 
-    static void canonicalize_contained(ContainedList& list, const VarDecl* self = nullptr) {
-        list.erase(
-            std::remove_if(list.begin(), list.end(),
-                           [self](const std::pair<const FieldDecl*, const VarDecl*>& e) {
-                               return !e.second || (e.second == self && e.first == nullptr);
-                           }),
-            list.end());
-        std::sort(list.begin(), list.end(),
-                  [](const std::pair<const FieldDecl*, const VarDecl*>& a,
-                     const std::pair<const FieldDecl*, const VarDecl*>& b) {
-                      const std::less<const void*> lt;
-                      if (a.second != b.second) return lt(a.second, b.second);
-                      return lt(a.first, b.first);
-                  });
-        list.erase(std::unique(list.begin(), list.end()), list.end());
-    }
-
-    bool any_alias_open(const VarDecl* var) const {
-        if (!var) return false;
-        for (const VarDecl* m : alias_group(var)) {
-            if (get_var(m).may_be_open()) return true;
-        }
-        return false;
-    }
+    static bool slot_less(const Slot* a, const Slot* b) { return a->id < b->id; }
 
     static bool dense_ptr_maps_equal(
-        const llvm::DenseMap<const VarDecl*, const VarDecl*>& a,
-        const llvm::DenseMap<const VarDecl*, const VarDecl*>& b) {
+        const llvm::DenseMap<const Slot*, const Slot*>& a,
+        const llvm::DenseMap<const Slot*, const Slot*>& b) {
         if (a.size() != b.size()) return false;
         for (const auto& [k, v] : a) {
             auto it = b.find(k);
@@ -261,13 +320,13 @@ struct CfgState {
         // A path where the wrapper is strictly Unowned (null) acts as Bottom for that wrapper;
         // a path where the wrapper is non-Unowned without a matching adoption acts as Top.
         if (!adopted_from.empty() || !other.adopted_from.empty()) {
-            llvm::SmallPtrSet<const VarDecl*, 4> wrappers;
+            llvm::SmallPtrSet<const Slot*, 4> wrappers;
             for (const auto& [w, _] : adopted_from) wrappers.insert(w);
             for (const auto& [w, _] : other.adopted_from) wrappers.insert(w);
 
-            for (const VarDecl* w : wrappers) {
-                const bool this_unowned = (get_var(w).bits == ResourceValue::BitUnowned);
-                const bool other_unowned = (other.get_var(w).bits == ResourceValue::BitUnowned);
+            for (const Slot* w : wrappers) {
+                const bool this_unowned = (get_slot(w).bits == ResourceValue::BitUnowned);
+                const bool other_unowned = (other.get_slot(w).bits == ResourceValue::BitUnowned);
                 auto it_this = adopted_from.find(w);
                 auto it_other = other.adopted_from.find(w);
                 const bool has_this = (it_this != adopted_from.end());
@@ -284,16 +343,14 @@ struct CfgState {
                 } else if (has_this && has_other) {
                     const AdoptedInfo& a = it_this->second;
                     const AdoptedInfo& b = it_other->second;
-                    const VarDecl* common_src = nullptr;
+                    const Slot* common_src = nullptr;
                     if (a.src_fd == b.src_fd) {
                         common_src = a.src_fd;
                     } else if (a.src_fd && b.src_fd) {
                         const bool aliased_here = are_aliased(a.src_fd, b.src_fd);
                         const bool aliased_there = other.are_aliased(a.src_fd, b.src_fd);
                         if (aliased_here && aliased_there) {
-                            common_src = std::less<const VarDecl*>{}(a.src_fd, b.src_fd)
-                                             ? a.src_fd
-                                             : b.src_fd;
+                            common_src = slot_less(a.src_fd, b.src_fd) ? a.src_fd : b.src_fd;
                         } else if (aliased_here) {
                             common_src = b.src_fd;
                         } else if (aliased_there) {
@@ -322,132 +379,43 @@ struct CfgState {
             }
         }
 
-        // Lattice join for aggregate contained handles (must run before mutating vars/alias_of):
-        // A path where a handle is not open acts as Bottom for that handle in the aggregate;
-        // a path where it is open and absent from the aggregate acts as Top (drops the entry).
-        if (!contained_vars.empty() || !other.contained_vars.empty()) {
-            llvm::SmallPtrSet<const VarDecl*, 4> aggs;
-            for (const auto& [agg, _] : contained_vars) aggs.insert(agg);
-            for (const auto& [agg, _] : other.contained_vars) aggs.insert(agg);
-
-            for (const VarDecl* agg : aggs) {
-                auto it_this = contained_vars.find(agg);
-                auto it_other = other.contained_vars.find(agg);
-                const ContainedList* list_this =
-                    (it_this != contained_vars.end()) ? &it_this->second : nullptr;
-                const ContainedList* list_other =
-                    (it_other != other.contained_vars.end()) ? &it_other->second : nullptr;
-
-                llvm::SmallPtrSet<const VarDecl*, 4> members;
-                if (list_this) {
-                    for (const auto& [f, v] : *list_this) {
-                        if (v) members.insert(v);
-                    }
-                }
-                if (list_other) {
-                    for (const auto& [f, v] : *list_other) {
-                        if (v) members.insert(v);
-                    }
-                }
-
-                ContainedList merged;
-                for (const VarDecl* v : members) {
-                    llvm::SmallVector<const FieldDecl*, 2> this_fields;
-                    bool has_this = false;
-                    if (list_this) {
-                        for (const auto& [f, m] : *list_this) {
-                            if (m == v) {
-                                has_this = true;
-                                if (f) this_fields.push_back(f);
-                            }
-                        }
-                    }
-                    llvm::SmallVector<const FieldDecl*, 2> other_fields;
-                    bool has_other = false;
-                    if (list_other) {
-                        for (const auto& [f, m] : *list_other) {
-                            if (m == v) {
-                                has_other = true;
-                                if (f) other_fields.push_back(f);
-                            }
-                        }
-                    }
-
-                    if (has_this && has_other) {
-                        bool any_common_field = false;
-                        for (const FieldDecl* f : this_fields) {
-                            if (std::find(other_fields.begin(), other_fields.end(), f) !=
-                                other_fields.end()) {
-                                merged.push_back({f, v});
-                                any_common_field = true;
-                            }
-                        }
-                        if (!any_common_field) {
-                            merged.push_back({nullptr, v});
-                        }
-                    } else if (has_this) {
-                        if (!other.any_alias_open(v)) {
-                            merged.push_back({nullptr, v});
-                        }
-                    } else if (has_other) {
-                        if (!any_alias_open(v)) {
-                            merged.push_back({nullptr, v});
-                        }
-                    }
-                }
-
-                canonicalize_contained(merged, agg);
-                if (merged.empty()) {
-                    if (list_this) {
-                        contained_vars.erase(agg);
-                        changed = true;
-                    }
-                } else if (!list_this || *list_this != merged) {
-                    contained_vars[agg] = std::move(merged);
-                    changed = true;
-                }
-            }
-        }
-
-        for (const auto& [var, val] : other.vars) {
-            auto it = vars.find(var);
+        for (const auto& [slot, val] : other.vars) {
+            auto it = vars.find(slot);
             if (it == vars.end()) {
                 ResourceValue merged = ResourceValue::unowned();
                 merged.join_from(val);
-                vars.try_emplace(var, std::move(merged));
+                vars.try_emplace(slot, std::move(merged));
                 changed = true;
             } else {
                 changed |= it->second.join_from(val);
             }
         }
-        for (auto& [var, val] : vars) {
-            if (!other.vars.count(var)) {
+        for (auto& [slot, val] : vars) {
+            if (!other.vars.count(slot)) {
                 changed |= val.join_from(ResourceValue::unowned());
             }
         }
 
         // Intersection join for must-alias equivalence classes.
         if (!alias_of.empty()) {
-            llvm::SmallPtrSet<const VarDecl*, 8> participants;
+            llvm::SmallPtrSet<const Slot*, 8> participants;
             for (const auto& [member, rep] : alias_of) {
                 participants.insert(member);
                 participants.insert(rep);
             }
-            llvm::DenseMap<std::pair<const VarDecl*, const VarDecl*>,
-                           llvm::SmallVector<const VarDecl*, 4>>
+            llvm::DenseMap<std::pair<const Slot*, const Slot*>, llvm::SmallVector<const Slot*, 4>>
                 buckets;
-            for (const VarDecl* v : participants) {
-                buckets[{alias_root(v), other.alias_root(v)}].push_back(v);
+            for (const Slot* s : participants) {
+                buckets[{alias_root(s), other.alias_root(s)}].push_back(s);
             }
-            llvm::DenseMap<const VarDecl*, const VarDecl*> new_aliases;
-            const std::less<const VarDecl*> lt;
+            llvm::DenseMap<const Slot*, const Slot*> new_aliases;
             for (const auto& [key, members] : buckets) {
                 if (members.size() < 2) continue;
-                const VarDecl* new_root = members[0];
+                const Slot* new_root = members[0];
                 for (size_t i = 1; i < members.size(); ++i) {
-                    if (lt(members[i], new_root)) new_root = members[i];
+                    if (slot_less(members[i], new_root)) new_root = members[i];
                 }
-                for (const VarDecl* m : members) {
+                for (const Slot* m : members) {
                     if (m != new_root) new_aliases[m] = new_root;
                 }
             }
@@ -458,28 +426,28 @@ struct CfgState {
         }
 
         // Intersection join for boolean guards.
-        llvm::SmallVector<const VarDecl*, 4> drop_guards;
-        for (const auto& [gv, gi] : bool_guards) {
-            auto it = other.bool_guards.find(gv);
+        llvm::SmallVector<const Slot*, 4> drop_guards;
+        for (const auto& [gs, gi] : bool_guards) {
+            auto it = other.bool_guards.find(gs);
             if (it == other.bool_guards.end() || it->second != gi) {
-                drop_guards.push_back(gv);
+                drop_guards.push_back(gs);
             }
         }
-        for (const VarDecl* gv : drop_guards) {
-            bool_guards.erase(gv);
+        for (const Slot* gs : drop_guards) {
+            bool_guards.erase(gs);
             changed = true;
         }
 
         // Intersection join for pending conditional rebinds.
-        llvm::SmallVector<const VarDecl*, 4> drop_rebinds;
-        for (const auto& [rv, ri] : pending_rebinds) {
-            auto it = other.pending_rebinds.find(rv);
+        llvm::SmallVector<const Slot*, 4> drop_rebinds;
+        for (const auto& [rs, ri] : pending_rebinds) {
+            auto it = other.pending_rebinds.find(rs);
             if (it == other.pending_rebinds.end() || it->second != ri) {
-                drop_rebinds.push_back(rv);
+                drop_rebinds.push_back(rs);
             }
         }
-        for (const VarDecl* rv : drop_rebinds) {
-            pending_rebinds.erase(rv);
+        for (const Slot* rs : drop_rebinds) {
+            pending_rebinds.erase(rs);
             changed = true;
         }
 
@@ -499,66 +467,67 @@ struct CfgState {
         return changed;
     }
 
-    ResourceValue get_var(const VarDecl* var) const {
-        auto it = vars.find(var);
+    ResourceValue get_slot(const Slot* slot) const {
+        if (!slot) return ResourceValue::unowned();
+        auto it = vars.find(slot);
         if (it == vars.end()) return ResourceValue::unowned();
         return it->second;
     }
 
-    const VarDecl* alias_root(const VarDecl* var) const {
-        if (auto it = alias_of.find(var); it != alias_of.end()) {
+    const Slot* alias_root(const Slot* slot) const {
+        if (auto it = alias_of.find(slot); it != alias_of.end()) {
             return it->second;
         }
-        return var;
+        return slot;
     }
 
-    bool are_aliased(const VarDecl* a, const VarDecl* b) const {
+    bool are_aliased(const Slot* a, const Slot* b) const {
         return a && b && (a == b || alias_root(a) == alias_root(b));
     }
 
-    void add_alias(const VarDecl* a, const VarDecl* b) {
+    void add_alias(const Slot* a, const Slot* b) {
         if (!a || !b) return;
-        const VarDecl* ra = alias_root(a);
-        const VarDecl* rb = alias_root(b);
+        const Slot* ra = alias_root(a);
+        const Slot* rb = alias_root(b);
         if (ra == rb) return;
-        const std::less<const VarDecl*> lt;
-        const VarDecl* new_root = lt(ra, rb) ? ra : rb;
-        const VarDecl* old_root = (new_root == ra) ? rb : ra;
+        const Slot* new_root = slot_less(ra, rb) ? ra : rb;
+        const Slot* old_root = (new_root == ra) ? rb : ra;
         alias_of[old_root] = new_root;
         for (auto& [member, rep] : alias_of) {
             if (rep == old_root) rep = new_root;
         }
     }
 
-    void invalidate_guards_for(const VarDecl* target) {
-        llvm::SmallVector<const VarDecl*, 4> drop;
-        for (const auto& [gv, gi] : bool_guards) {
-            if (gi.target == target) drop.push_back(gv);
+    void invalidate_guards_for(const Slot* target) {
+        if (!target || bool_guards.empty()) return;
+        llvm::SmallVector<const Slot*, 4> drop;
+        for (const auto& [gs, gi] : bool_guards) {
+            if (gi.target == target) drop.push_back(gs);
         }
-        for (const VarDecl* gv : drop) bool_guards.erase(gv);
+        for (const Slot* gs : drop) bool_guards.erase(gs);
     }
 
-    void invalidate_pending_rebinds_for(const VarDecl* var) {
-        if (!var || pending_rebinds.empty()) return;
-        llvm::SmallVector<const VarDecl*, 4> drop;
+    void invalidate_pending_rebinds_for(const Slot* slot) {
+        if (!slot || pending_rebinds.empty()) return;
+        llvm::SmallVector<const Slot*, 4> drop;
         for (const auto& [k, info] : pending_rebinds) {
-            if (k == var || info.target == var || info.has_saved_var(var)) {
+            if (k == slot || info.target == slot || info.has_saved_slot(slot)) {
                 drop.push_back(k);
             }
         }
-        for (const VarDecl* k : drop) pending_rebinds.erase(k);
+        for (const Slot* k : drop) pending_rebinds.erase(k);
     }
 
-    void invalidate_adoptions_for(const VarDecl* var) {
-        if (!var || adopted_from.empty()) return;
-        const VarDecl* replacement = nullptr;
-        const std::less<const VarDecl*> lt;
-        for (const VarDecl* m : alias_group(var)) {
-            if (m != var && vars.count(m) && (!replacement || lt(m, replacement))) {
+    void invalidate_adoptions_for(const Slot* slot, const VarDecl* skip_var = nullptr) {
+        if (!slot || adopted_from.empty()) return;
+        const Slot* replacement = nullptr;
+        for (const Slot* m : alias_group(slot)) {
+            if (m != slot && (!skip_var || m->var != skip_var) && vars.count(m) &&
+                (!replacement || slot_less(m, replacement))) {
                 replacement = m;
             }
         }
-        if (auto it = adopted_from.find(var); it != adopted_from.end()) {
+        if (auto it = adopted_from.find(slot); it != adopted_from.end()) {
             const AdoptedInfo info = it->second;
             adopted_from.erase(it);
             if (replacement) {
@@ -569,9 +538,9 @@ struct CfgState {
                 }
             }
         }
-        llvm::SmallVector<const VarDecl*, 4> drop;
+        llvm::SmallVector<const Slot*, 4> drop;
         for (auto& [wrapper, info] : adopted_from) {
-            if (info.src_fd == var) {
+            if (info.src_fd == slot) {
                 if (replacement) {
                     info.src_fd = replacement;
                 } else if (info.src_closed) {
@@ -581,31 +550,31 @@ struct CfgState {
                 }
             }
         }
-        for (const VarDecl* w : drop) adopted_from.erase(w);
+        for (const Slot* w : drop) adopted_from.erase(w);
     }
 
-    void break_aliases_for(const VarDecl* var) {
-        if (!var) return;
-        if (alias_of.erase(var)) return;
-        llvm::SmallVector<const VarDecl*, 4> children;
+    void break_aliases_for(const Slot* slot) {
+        if (!slot) return;
+        if (alias_of.erase(slot)) return;
+        llvm::SmallVector<const Slot*, 4> children;
         for (const auto& [member, rep] : alias_of) {
-            if (rep == var) children.push_back(member);
+            if (rep == slot) children.push_back(member);
         }
         if (children.empty()) return;
-        const std::less<const VarDecl*> lt;
-        const VarDecl* new_root = children[0];
+        const Slot* new_root = children[0];
         for (size_t i = 1; i < children.size(); ++i) {
-            if (lt(children[i], new_root)) new_root = children[i];
+            if (slot_less(children[i], new_root)) new_root = children[i];
         }
         alias_of.erase(new_root);
-        for (const VarDecl* child : children) {
+        for (const Slot* child : children) {
             if (child != new_root) alias_of[child] = new_root;
         }
     }
 
-    llvm::SmallVector<const VarDecl*, 4> alias_group(const VarDecl* var) const {
-        const VarDecl* root = alias_root(var);
-        llvm::SmallVector<const VarDecl*, 4> group;
+    llvm::SmallVector<const Slot*, 4> alias_group(const Slot* slot) const {
+        if (!slot) return {};
+        const Slot* root = alias_root(slot);
+        llvm::SmallVector<const Slot*, 4> group;
         group.push_back(root);
         for (const auto& [member, rep] : alias_of) {
             if (rep == root) group.push_back(member);
@@ -613,26 +582,54 @@ struct CfgState {
         return group;
     }
 
-    // If `vd` currently holds Open ownership and another live variable remains in its
-    // alias group, transfer Open ownership to a surviving alias and return true.
-    bool transfer_open_to_surviving_alias(const VarDecl* vd) {
-        if (!vd) return false;
-        auto it = vars.find(vd);
+    llvm::SmallVector<const Slot*, 4> slots_with_prefix(const Slot* prefix,
+                                                        bool strict = false) const {
+        llvm::SmallVector<const Slot*, 4> out;
+        if (!prefix) return out;
+        for (const auto& [s, _] : vars) {
+            if (s->has_prefix(prefix) && (!strict || s != prefix)) {
+                out.push_back(s);
+            }
+        }
+        std::sort(out.begin(), out.end(), slot_less);
+        return out;
+    }
+
+    llvm::SmallVector<const Slot*, 4> all_slots_for_var(const VarDecl* vd) const {
+        llvm::SmallPtrSet<const Slot*, 8> seen;
+        llvm::SmallVector<const Slot*, 4> out;
+        auto add = [&](const Slot* s) {
+            if (s && s->var == vd && seen.insert(s).second) out.push_back(s);
+        };
+        for (const auto& [s, _] : vars) add(s);
+        for (const auto& [s, _] : alias_of) add(s);
+        for (const auto& [s, _] : bool_guards) add(s);
+        for (const auto& [s, _] : adopted_from) add(s);
+        for (const auto& [s, _] : pending_rebinds) add(s);
+        std::sort(out.begin(), out.end(), slot_less);
+        return out;
+    }
+
+    // If `slot` currently holds Open ownership and another live slot remains in its
+    // alias group (excluding slots owned by `skip_var` if provided), transfer Open ownership
+    // to a surviving alias and return true.
+    bool transfer_open_to_surviving_alias(const Slot* slot, const VarDecl* skip_var = nullptr) {
+        if (!slot) return false;
+        auto it = vars.find(slot);
         if (it == vars.end() || !it->second.may_be_open()) return false;
 
-        const VarDecl* target = nullptr;
-        const std::less<const VarDecl*> lt;
-        for (const VarDecl* m : alias_group(vd)) {
-            if (m == vd || !vars.count(m)) continue;
+        const Slot* target = nullptr;
+        for (const Slot* m : alias_group(slot)) {
+            if (m == slot || (skip_var && m->var == skip_var) || !vars.count(m)) continue;
             if (!target) {
                 target = m;
                 continue;
             }
-            const bool m_is_param = isa<ParmVarDecl>(m);
-            const bool t_is_param = isa<ParmVarDecl>(target);
+            const bool m_is_param = m->has_param_root();
+            const bool t_is_param = target->has_param_root();
             if (m_is_param != t_is_param) {
                 if (!m_is_param) target = m;
-            } else if (lt(m, target)) {
+            } else if (slot_less(m, target)) {
                 target = m;
             }
         }
@@ -649,85 +646,6 @@ struct CfgState {
         }
         it->second.bits = static_cast<uint8_t>(it->second.bits & ~ResourceValue::BitOpen);
         return true;
-    }
-
-    // If `vd` currently holds Open ownership and a live local aggregate holds `vd`,
-    // transfer Open ownership to a surviving aggregate and return it.
-    const VarDecl* transfer_open_to_containing_aggregate(const VarDecl* vd) {
-        if (!vd || contained_vars.empty()) return nullptr;
-        auto it = vars.find(vd);
-        if (it == vars.end() || !it->second.may_be_open()) return nullptr;
-
-        const VarDecl* target = nullptr;
-        const std::less<const VarDecl*> lt;
-        for (const auto& [agg, entries] : contained_vars) {
-            if (agg == vd || !vars.count(agg)) continue;
-            bool contains = false;
-            for (const auto& [field, member] : entries) {
-                if (member == vd) {
-                    contains = true;
-                    break;
-                }
-            }
-            if (contains && (!target || lt(agg, target))) {
-                target = agg;
-            }
-        }
-        if (!target) return nullptr;
-
-        ResourceValue& dst_rv = vars[target];
-        dst_rv.bits = static_cast<uint8_t>(dst_rv.bits | ResourceValue::BitOpen);
-        if (!it->second.kind.empty() && dst_rv.kind != kMixedKind) {
-            if (dst_rv.kind.empty()) {
-                dst_rv.kind = it->second.kind;
-            } else if (dst_rv.kind != it->second.kind) {
-                dst_rv.kind = kMixedKind.str();
-            }
-        }
-        it->second.bits = static_cast<uint8_t>(it->second.bits & ~ResourceValue::BitOpen);
-        return target;
-    }
-
-    void invalidate_contained_for(const VarDecl* var, const VarDecl* transferred_agg = nullptr) {
-        if (!var || contained_vars.empty()) return;
-        contained_vars.erase(var);
-
-        const VarDecl* replacement = nullptr;
-        const std::less<const VarDecl*> lt;
-        for (const VarDecl* m : alias_group(var)) {
-            if (m != var && vars.count(m) && (!replacement || lt(m, replacement))) {
-                replacement = m;
-            }
-        }
-        if (!replacement) replacement = transferred_agg;
-
-        llvm::SmallVector<const VarDecl*, 4> drop_aggs;
-        for (auto& [agg, entries] : contained_vars) {
-            bool modified = false;
-            ContainedList updated;
-            updated.reserve(entries.size());
-            for (const auto& [field, member] : entries) {
-                if (member != var) {
-                    updated.push_back({field, member});
-                    continue;
-                }
-                modified = true;
-                if (replacement) {
-                    if (agg != replacement || field != nullptr) {
-                        updated.push_back({field, replacement});
-                    }
-                }
-            }
-            if (modified) {
-                canonicalize_contained(updated, agg);
-                if (updated.empty()) {
-                    drop_aggs.push_back(agg);
-                } else {
-                    entries = std::move(updated);
-                }
-            }
-        }
-        for (const VarDecl* agg : drop_aggs) contained_vars.erase(agg);
     }
 };
 
@@ -894,6 +812,16 @@ bool is_raii_class(const CXXRecordDecl* record) {
     return !record->hasTrivialDestructor();
 }
 
+bool is_trackable_aggregate_type(QualType qt) {
+    if (qt.isNull()) return false;
+    qt = qt.getNonReferenceType();
+    if (!qt->isRecordType()) return false;
+    if (const CXXRecordDecl* rec = qt->getAsCXXRecordDecl()) {
+        if (is_raii_class(rec) || rec->isLambda()) return false;
+    }
+    return true;
+}
+
 bool is_in_current_fn(const VarDecl* var, const FunctionDecl* current_fn) {
     if (!var || !var->hasLocalStorage()) return false;
     // Must belong to current_fn (not captured from an enclosing function).
@@ -986,44 +914,138 @@ const VarDecl* extract_local_var(const Expr* expr, const FunctionDecl* fn) {
     return nullptr;
 }
 
-// Resolve the local variable whose handle/value is produced by `expr` after its side effects
-// have been evaluated. Unlike `extract_local_var`, this unwraps side-effecting expressions
-// (`BO_Assign`, `OO_Equal`, `BO_Comma`), non-void explicit casts, `ConditionalOperator` when
-// both branches resolve to the same or must-aliased local variable, and non-RAII copy/move
-// constructors. When `resolve_member` is true (rvalue handle consumers only, never lvalue
-// targets), also resolves `base.field` through `state->contained_vars`.
-const VarDecl* extract_result_local_var(const Expr* expr,
-                                        const FunctionDecl* fn,
-                                        const CfgState* state = nullptr,
-                                        bool resolve_member = false) {
-    expr = strip_wrappers(expr);
+const Slot* resolve_local_ref_slot(const Expr* expr,
+                                   const FunctionDecl* fn,
+                                   SlotPool& slots,
+                                   llvm::SmallPtrSetImpl<const VarDecl*>& visited) {
+    while (expr) {
+        expr = expr->IgnoreParens();
+        if (const auto* clean = dyn_cast<ExprWithCleanups>(expr)) {
+            expr = clean->getSubExpr();
+            continue;
+        }
+        if (const auto* cast_expr = dyn_cast<CastExpr>(expr);
+            cast_expr && cast_expr->isGLValue() &&
+            (cast_expr->getCastKind() == CK_NoOp ||
+             cast_expr->getCastKind() == CK_DerivedToBase ||
+             cast_expr->getCastKind() == CK_UncheckedDerivedToBase)) {
+            expr = cast_expr->getSubExpr();
+            continue;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(expr); call && is_std_move_or_forward(call)) {
+            expr = call->getArg(0);
+            continue;
+        }
+        break;
+    }
     if (!expr) return nullptr;
-    if (const VarDecl* vd = extract_local_var(expr, fn)) return vd;
-    if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-        if (!cast_expr->getType()->isVoidType()) {
-            return extract_result_local_var(cast_expr->getSubExpr(), fn, state, resolve_member);
+
+    if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+        const auto* vd = dyn_cast<VarDecl>(ref->getDecl());
+        if (!vd) return nullptr;
+        if (is_local_tracked_var(vd, fn)) return slots.get_root(vd);
+        if (is_local_ref_var(vd, fn) && vd->hasInit() && visited.insert(vd).second) {
+            return resolve_local_ref_slot(vd->getInit(), fn, slots, visited);
+        }
+        return nullptr;
+    }
+    if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
+        if (const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
+            if (const Slot* base = resolve_local_ref_slot(mem->getBase(), fn, slots, visited)) {
+                if (is_trackable_aggregate_type(base->type)) {
+                    return slots.get_field(base, field);
+                }
+            }
         }
         return nullptr;
     }
     if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
         if (bin->getOpcode() == BO_Assign) {
-            return extract_result_local_var(bin->getLHS(), fn, state, /*resolve_member=*/false);
+            return resolve_local_ref_slot(bin->getLHS(), fn, slots, visited);
         }
         if (bin->getOpcode() == BO_Comma) {
-            return extract_result_local_var(bin->getRHS(), fn, state, resolve_member);
+            return resolve_local_ref_slot(bin->getRHS(), fn, slots, visited);
+        }
+        return nullptr;
+    }
+    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
+        op && op->getOperator() == OO_Equal && op->isGLValue() && op->getNumArgs() >= 1) {
+        return resolve_local_ref_slot(op->getArg(0), fn, slots, visited);
+    }
+    if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+        llvm::SmallPtrSet<const VarDecl*, 4> visited_true(visited.begin(), visited.end());
+        llvm::SmallPtrSet<const VarDecl*, 4> visited_false(visited.begin(), visited.end());
+        const Slot* t = resolve_local_ref_slot(cond->getTrueExpr(), fn, slots, visited_true);
+        if (!t) return nullptr;
+        const Slot* f = resolve_local_ref_slot(cond->getFalseExpr(), fn, slots, visited_false);
+        return (t == f) ? t : nullptr;
+    }
+    return nullptr;
+}
+
+// Resolve a pure (side-effect-free) local variable or tracked non-RAII aggregate member
+// chain (e.g. `fd`, `h.fd`, `p.first`, `o.inner.fd`, or local reference thereto) to its Slot.
+const Slot* extract_direct_slot(const Expr* expr, const FunctionDecl* fn, SlotPool& slots) {
+    expr = strip_wrappers(expr);
+    if (!expr) return nullptr;
+    if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+        if (const auto* vd = dyn_cast<VarDecl>(ref->getDecl())) {
+            if (is_local_tracked_var(vd, fn)) return slots.get_root(vd);
+            if (is_local_ref_var(vd, fn) && vd->hasInit()) {
+                llvm::SmallPtrSet<const VarDecl*, 4> visited;
+                visited.insert(vd);
+                return resolve_local_ref_slot(vd->getInit(), fn, slots, visited);
+            }
+        }
+        return nullptr;
+    }
+    if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
+        if (const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
+            if (const Slot* base = extract_direct_slot(mem->getBase(), fn, slots)) {
+                if (is_trackable_aggregate_type(base->type)) {
+                    return slots.get_field(base, field);
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
+// Resolve the Slot whose handle/value is produced by `expr` after its side effects
+// have been evaluated. Unwraps side-effecting expressions (`BO_Assign`, `OO_Equal`,
+// `BO_Comma`), non-void explicit casts, `ConditionalOperator` when both branches resolve
+// to the same or must-aliased slot, non-RAII copy/move constructors, and non-arrow
+// `MemberExpr` chains over tracked non-RAII local aggregates.
+const Slot* extract_result_slot(const Expr* expr,
+                                const FunctionDecl* fn,
+                                SlotPool& slots,
+                                const CfgState* state = nullptr) {
+    expr = strip_wrappers(expr);
+    if (!expr) return nullptr;
+    if (const Slot* s = extract_direct_slot(expr, fn, slots)) return s;
+    if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+        if (!cast_expr->getType()->isVoidType()) {
+            return extract_result_slot(cast_expr->getSubExpr(), fn, slots, state);
+        }
+        return nullptr;
+    }
+    if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
+        if (bin->getOpcode() == BO_Assign) {
+            return extract_result_slot(bin->getLHS(), fn, slots, state);
+        }
+        if (bin->getOpcode() == BO_Comma) {
+            return extract_result_slot(bin->getRHS(), fn, slots, state);
         }
         return nullptr;
     }
     if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
         op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
-        return extract_result_local_var(op->getArg(0), fn, state, /*resolve_member=*/false);
+        return extract_result_slot(op->getArg(0), fn, slots, state);
     }
     if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
-        const VarDecl* t =
-            extract_result_local_var(cond->getTrueExpr(), fn, state, resolve_member);
+        const Slot* t = extract_result_slot(cond->getTrueExpr(), fn, slots, state);
         if (!t) return nullptr;
-        const VarDecl* f =
-            extract_result_local_var(cond->getFalseExpr(), fn, state, resolve_member);
+        const Slot* f = extract_result_slot(cond->getFalseExpr(), fn, slots, state);
         if (!f) return nullptr;
         if (t == f || (state && state->are_aliased(t, f))) return t;
         return nullptr;
@@ -1032,29 +1054,15 @@ const VarDecl* extract_result_local_var(const Expr* expr,
         const CXXConstructorDecl* decl = ctor->getConstructor();
         if (decl && !is_raii_class(decl->getParent()) && ctor->getNumArgs() == 1 &&
             decl->isCopyOrMoveConstructor()) {
-            return extract_result_local_var(ctor->getArg(0), fn, state, resolve_member);
+            return extract_result_slot(ctor->getArg(0), fn, slots, state);
         }
         return nullptr;
     }
-    if (resolve_member && state) {
-        if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
-            if (const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
-                if (const VarDecl* base =
-                        extract_result_local_var(mem->getBase(), fn, state,
-                                                 /*resolve_member=*/false)) {
-                    if (auto it = state->contained_vars.find(base);
-                        it != state->contained_vars.end()) {
-                        const VarDecl* matched = nullptr;
-                        for (const auto& [f, v] : it->second) {
-                            if (f == field) {
-                                if (matched && !state->are_aliased(matched, v)) {
-                                    return nullptr;
-                                }
-                                matched = v;
-                            }
-                        }
-                        if (matched) return matched;
-                    }
+    if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
+        if (const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
+            if (const Slot* base = extract_result_slot(mem->getBase(), fn, slots, state)) {
+                if (is_trackable_aggregate_type(base->type)) {
+                    return slots.get_field(base, field);
                 }
             }
         }
@@ -1062,10 +1070,13 @@ const VarDecl* extract_result_local_var(const Expr* expr,
     return nullptr;
 }
 
-// Check if an expression is an assignment LHS that escapes (non-local, field, *ptr, array, ref).
-bool is_escaping_lhs(const Expr* lhs, const FunctionDecl* fn) {
+// Check if an expression is an assignment LHS that escapes (non-local, non-tracked field,
+// *ptr, array, ref). Tracked local variables and fields of tracked non-RAII local aggregates
+// are NOT escaping LHS expressions.
+bool is_escaping_lhs(const Expr* lhs, const FunctionDecl* fn, SlotPool& slots) {
     lhs = strip_wrappers(lhs);
     if (!lhs) return false;
+    if (extract_direct_slot(lhs, fn, slots)) return false;
     if (isa<MemberExpr>(lhs) || isa<ArraySubscriptExpr>(lhs)) return true;
     if (const auto* un = dyn_cast<UnaryOperator>(lhs); un && un->getOpcode() == UO_Deref) {
         return true;
@@ -1076,7 +1087,7 @@ bool is_escaping_lhs(const Expr* lhs, const FunctionDecl* fn) {
     }
     if (const auto* ref = dyn_cast<DeclRefExpr>(lhs)) {
         if (isa<VarDecl>(ref->getDecl())) {
-            if (!extract_local_var(ref, fn)) return true;
+            if (!extract_direct_slot(ref, fn, slots)) return true;
         }
     }
     return false;
@@ -1186,6 +1197,7 @@ unsigned call_arg_offset(const CallExpr* call, const FunctionDecl* callee) {
 class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCollector> {
     ASTContext& context;
     const FunctionDecl* fn;
+    SlotPool& slots;
     llvm::DenseSet<const CallExpr*>& consumed;
     llvm::DenseSet<const Stmt*>& release_arg_commas;
     const llvm::DenseSet<const Stmt*>& unevaluated;
@@ -1209,8 +1221,8 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
             return;
         }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
-            const VarDecl* t = extract_result_local_var(cond->getTrueExpr(), fn);
-            const VarDecl* f = extract_result_local_var(cond->getFalseExpr(), fn);
+            const Slot* t = extract_result_slot(cond->getTrueExpr(), fn, slots);
+            const Slot* f = extract_result_slot(cond->getFalseExpr(), fn, slots);
             if (t && t == f) {
                 mark_release_arg_commas(cond->getTrueExpr());
                 mark_release_arg_commas(cond->getFalseExpr());
@@ -1226,11 +1238,13 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
             return;
         }
         if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
+            release_arg_commas.insert(mem);
             mark_release_arg_commas(mem->getBase());
             return;
         }
     }
 
+public:
     void mark_consumed_expr(const Expr* expr) {
         expr = strip_wrappers(expr);
         if (!expr) return;
@@ -1265,19 +1279,23 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
             return;
         }
         if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
+            if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
+                init_list = init_list->getSemanticForm();
+            }
             for (const Expr* init : init_list->inits()) mark_consumed_expr(init);
             return;
         }
     }
 
-public:
     ConsumedAcquirerCollector(ASTContext& context,
                               const FunctionDecl* fn,
+                              SlotPool& slots,
                               llvm::DenseSet<const CallExpr*>& consumed,
                               llvm::DenseSet<const Stmt*>& release_arg_commas,
                               const llvm::DenseSet<const Stmt*>& unevaluated)
         : context(context),
           fn(fn),
+          slots(slots),
           consumed(consumed),
           release_arg_commas(release_arg_commas),
           unevaluated(unevaluated) {}
@@ -1339,8 +1357,13 @@ public:
 
     bool VisitInitListExpr(InitListExpr* init_list) {
         if (!init_list || unevaluated.count(init_list)) return true;
-        if (init_list->getType()->isRecordType() || init_list->getType()->isArrayType()) {
-            for (const Expr* init : init_list->inits()) mark_consumed_expr(init);
+        const CXXRecordDecl* rec = init_list->getType()->getAsCXXRecordDecl();
+        if (is_raii_class(rec) || init_list->getType()->isArrayType()) {
+            const InitListExpr* sem =
+                (init_list->isSyntacticForm() && init_list->getSemanticForm())
+                    ? init_list->getSemanticForm()
+                    : init_list;
+            for (const Expr* init : sem->inits()) mark_consumed_expr(init);
         }
         return true;
     }
@@ -1380,6 +1403,7 @@ public:
 // handle on its own CFG path before the branches merge at the join block.
 class EscapedCondBranchCollector : public RecursiveASTVisitor<EscapedCondBranchCollector> {
     const FunctionDecl* fn;
+    SlotPool& slots;
     llvm::DenseSet<const Stmt*>& escaped_exprs;
     const llvm::DenseSet<const Stmt*>& unevaluated;
 
@@ -1404,6 +1428,9 @@ class EscapedCondBranchCollector : public RecursiveASTVisitor<EscapedCondBranchC
             return;
         }
         if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
+            if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
+                init_list = init_list->getSemanticForm();
+            }
             for (const Expr* init : init_list->inits()) {
                 collect_expr(init, in_cond);
             }
@@ -1415,7 +1442,7 @@ class EscapedCondBranchCollector : public RecursiveASTVisitor<EscapedCondBranchC
                 return;
             }
             if (bin->getOpcode() == BO_Assign && in_cond) {
-                if (extract_result_local_var(bin->getLHS(), fn)) {
+                if (extract_result_slot(bin->getLHS(), fn, slots)) {
                     escaped_exprs.insert(bin);
                 }
                 return;
@@ -1424,15 +1451,19 @@ class EscapedCondBranchCollector : public RecursiveASTVisitor<EscapedCondBranchC
         }
         if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
             op && op->getOperator() == OO_Equal && op->getNumArgs() >= 2) {
-            if (in_cond && extract_result_local_var(op->getArg(0), fn)) {
+            if (in_cond && extract_result_slot(op->getArg(0), fn, slots)) {
                 escaped_exprs.insert(op);
             }
             return;
         }
         if (in_cond) {
             if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
-                if (extract_local_var(ref, fn)) {
+                if (extract_direct_slot(ref, fn, slots)) {
                     escaped_exprs.insert(ref);
+                }
+            } else if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
+                if (extract_direct_slot(mem, fn, slots)) {
+                    escaped_exprs.insert(mem);
                 }
             } else if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
                        op && op->getOperator() == OO_Call) {
@@ -1443,9 +1474,10 @@ class EscapedCondBranchCollector : public RecursiveASTVisitor<EscapedCondBranchC
 
 public:
     EscapedCondBranchCollector(const FunctionDecl* fn,
+                               SlotPool& slots,
                                llvm::DenseSet<const Stmt*>& escaped_exprs,
                                const llvm::DenseSet<const Stmt*>& unevaluated)
-        : fn(fn), escaped_exprs(escaped_exprs), unevaluated(unevaluated) {}
+        : fn(fn), slots(slots), escaped_exprs(escaped_exprs), unevaluated(unevaluated) {}
 
     bool TraverseLambdaExpr(LambdaExpr*) {
         // Do not descend into nested lambda bodies when analyzing enclosing function.
@@ -1461,7 +1493,7 @@ public:
 
     bool VisitBinaryOperator(BinaryOperator* op) {
         if (op && !unevaluated.count(op) && op->getOpcode() == BO_Assign &&
-            is_escaping_lhs(op->getLHS(), fn)) {
+            is_escaping_lhs(op->getLHS(), fn, slots)) {
             collect_expr(op->getRHS(), false);
         }
         return true;
@@ -1469,7 +1501,7 @@ public:
 
     bool VisitCXXOperatorCallExpr(CXXOperatorCallExpr* op) {
         if (op && !unevaluated.count(op) && op->getOperator() == OO_Equal &&
-            op->getNumArgs() >= 2 && is_escaping_lhs(op->getArg(0), fn)) {
+            op->getNumArgs() >= 2 && is_escaping_lhs(op->getArg(0), fn, slots)) {
             collect_expr(op->getArg(1), false);
         }
         return true;
@@ -1531,6 +1563,9 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
                 }
             }
             return nullptr;
+        }
+        if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
+            return resolve_tracked(mem->getBase());
         }
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
             if (bin->getOpcode() == BO_Comma) return resolve_tracked(bin->getRHS());
@@ -1853,7 +1888,7 @@ class LambdaSummaryCollector : public RecursiveASTVisitor<LambdaSummaryCollector
                 captures_releasing_lambda = true;
             }
             if (cap.getCaptureKind() != LCK_ByRef) continue;
-            const VarDecl* outer_vd = extract_result_local_var(init, fn);
+            const VarDecl* outer_vd = extract_local_var(init, fn);
             if (!outer_vd) continue;
             if (const auto* inner_vd = dyn_cast<VarDecl>(cap.getCapturedVar())) {
                 tracked[inner_vd] = outer_vd;
@@ -1903,7 +1938,8 @@ class ResourceLeakGateVisitor : public RecursiveASTVisitor<ResourceLeakGateVisit
     ASTContext& context;
     std::string checkout;
     llvm::DenseSet<const FunctionDecl*> analyzed_fns;
-    llvm::DenseSet<std::tuple<unsigned, uint8_t, unsigned>> reported;
+    llvm::DenseSet<std::tuple<unsigned, uint8_t, uint64_t>> reported;
+    SlotPool* current_slots = nullptr;
     const llvm::DenseSet<const Stmt*>* current_escaped_cond_exprs = nullptr;
     const llvm::DenseSet<const Stmt*>* current_release_arg_commas = nullptr;
     const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>* current_lambda_summaries =
@@ -1950,63 +1986,92 @@ public:
     }
 
 private:
-    void emit(SourceLocation loc,
-              DiagKind kind,
-              llvm::StringRef message,
-              SourceLocation key_loc = SourceLocation(),
-              SourceRange range = SourceRange()) {
+    uint64_t slot_diag_key(const Slot* slot) const {
+        if (!slot || !slot->var) return 0;
+        const auto& sm = context.getSourceManager();
+        uint64_t h = sm.getExpansionLoc(slot->var->getLocation()).getRawEncoding();
+        for (const FieldStep& step : slot->path) {
+            const uint64_t step_val =
+                step.field ? sm.getExpansionLoc(step.field->getLocation()).getRawEncoding()
+                           : static_cast<uint64_t>(step.synthetic_index + 1);
+            h = h * 0x9e3779b97f4a7c15ULL ^
+                (step_val + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+        }
+        return h;
+    }
+
+    void emit_key(SourceLocation loc,
+                  DiagKind kind,
+                  llvm::StringRef message,
+                  uint64_t key_id,
+                  SourceRange range = SourceRange()) {
         if (!safecpp_plugin::is_in_scope(context, checkout, loc)) return;
         const auto& sm = context.getSourceManager();
         const SourceLocation exp = sm.getExpansionLoc(loc);
-        const SourceLocation key_exp =
-            key_loc.isValid() ? sm.getExpansionLoc(key_loc) : SourceLocation();
-        if (!reported
-                 .insert({exp.getRawEncoding(), static_cast<uint8_t>(kind),
-                          key_exp.getRawEncoding()})
-                 .second) {
+        if (!reported.insert({exp.getRawEncoding(), static_cast<uint8_t>(kind), key_id}).second) {
             return;
         }
         warnings.report(context, exp, message, range);
     }
 
-    // Extract out-param target local variable from `&v` or `v` (for pointer or reference out-param).
-    const VarDecl* extract_out_param_var(const Expr* arg,
-                                         const ParmVarDecl* param,
-                                         const FunctionDecl* fn) const {
+    void emit(SourceLocation loc,
+              DiagKind kind,
+              llvm::StringRef message,
+              SourceLocation key_loc = SourceLocation(),
+              SourceRange range = SourceRange()) {
+        const auto& sm = context.getSourceManager();
+        const SourceLocation key_exp =
+            key_loc.isValid() ? sm.getExpansionLoc(key_loc) : SourceLocation();
+        emit_key(loc, kind, message, key_exp.getRawEncoding(), range);
+    }
+
+    void emit_slot(SourceLocation loc,
+                   DiagKind kind,
+                   llvm::StringRef message,
+                   const Slot* key_slot,
+                   SourceRange range = SourceRange()) {
+        emit_key(loc, kind, message, slot_diag_key(key_slot), range);
+    }
+
+    // Extract out-param target slot from `&v` / `&h.fd` or `v` / `h.fd` (for pointer or ref out-param).
+    const Slot* extract_out_param_slot(const Expr* arg,
+                                       const ParmVarDecl* param,
+                                       const FunctionDecl* fn) const {
         arg = strip_wrappers(arg);
         if (!arg || !param) return nullptr;
         if (param->getType()->isReferenceType()) {
-            return extract_local_var(arg, fn);
+            return extract_direct_slot(arg, fn, *current_slots);
         }
         if (param->getType()->isPointerType()) {
             if (const auto* un = dyn_cast<UnaryOperator>(arg);
                 un && un->getOpcode() == UO_AddrOf) {
-                return extract_local_var(un->getSubExpr(), fn);
+                return extract_direct_slot(un->getSubExpr(), fn, *current_slots);
             }
         }
         return nullptr;
     }
 
-    // Extract a local variable being checked in a condition, including `(fd = open(...))`,
-    // `(do_log(), fd)`, `dup2(src, dst)` / `dup3(src, dst, flags)`, `signalfd(fd, ...)`, and
-    // `freopen(..., f)`.
-    const VarDecl* extract_checked_var(const Expr* expr,
-                                       const FunctionDecl* fn,
-                                       bool* from_direct_call = nullptr) const {
+    // Extract a slot being checked in a condition, including `h.fd`, `(fd = open(...))`,
+    // `(h.fd = open(...))`, `(do_log(), h.fd)`, `dup2(src, dst)` / `dup3(src, dst, flags)`,
+    // `signalfd(fd, ...)`, and `freopen(..., f)`.
+    const Slot* extract_checked_slot(const Expr* expr,
+                                     const FunctionDecl* fn,
+                                     const CfgState* state = nullptr,
+                                     bool* from_direct_call = nullptr) const {
         expr = strip_wrappers(expr);
         if (!expr) return nullptr;
-        if (const auto* vd = extract_local_var(expr, fn)) return vd;
+        if (const Slot* s = extract_direct_slot(expr, fn, *current_slots)) return s;
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
             if (bin->getOpcode() == BO_Assign) {
-                return extract_result_local_var(bin->getLHS(), fn);
+                return extract_result_slot(bin->getLHS(), fn, *current_slots, state);
             }
             if (bin->getOpcode() == BO_Comma) {
-                return extract_checked_var(bin->getRHS(), fn, from_direct_call);
+                return extract_checked_slot(bin->getRHS(), fn, state, from_direct_call);
             }
         }
         if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
             op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
-            return extract_result_local_var(op->getArg(0), fn);
+            return extract_result_slot(op->getArg(0), fn, *current_slots, state);
         }
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
             const FunctionDecl* callee = call->getDirectCallee();
@@ -2014,20 +2079,20 @@ private:
                 int64_t cval = 0;
                 if (!eval_int_const(call->getArg(1), cval)) {
                     if (from_direct_call) *from_direct_call = true;
-                    return extract_result_local_var(call->getArg(1), fn);
+                    return extract_result_slot(call->getArg(1), fn, *current_slots, state);
                 }
             }
             if (is_signalfd_reconfig_call(call, context)) {
                 if (from_direct_call) *from_direct_call = true;
-                return extract_result_local_var(call->getArg(0), fn);
+                return extract_result_slot(call->getArg(0), fn, *current_slots, state);
             }
             if (is_freopen_fn(callee) && call->getNumArgs() >= 3) {
                 if (from_direct_call) *from_direct_call = true;
-                return extract_result_local_var(call->getArg(2), fn);
+                return extract_result_slot(call->getArg(2), fn, *current_slots, state);
             }
         }
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            return extract_checked_var(cast_expr->getSubExpr(), fn, from_direct_call);
+            return extract_checked_slot(cast_expr->getSubExpr(), fn, state, from_direct_call);
         }
         return nullptr;
     }
@@ -2044,14 +2109,13 @@ private:
         return eval_int_const_expr(expr, context, out);
     }
 
-    bool is_fd_kind(const VarDecl* var, const CfgState& state) const {
-        const ResourceValue rv = state.get_var(var);
-        if (rv.kind == "fd") return true;
-        return false;
+    bool is_fd_kind(const Slot* slot, const CfgState& state) const {
+        const ResourceValue rv = state.get_slot(slot);
+        return rv.kind == "fd";
     }
 
     // Extract a validity guard from a boolean condition expression.
-    // Returns true if `cond` tests whether `out_var` is valid (true_means_valid = true)
+    // Returns true if `cond` tests whether `out.target` is valid (true_means_valid = true)
     // or invalid (true_means_valid = false).
     bool extract_guard(const Expr* cond,
                        const FunctionDecl* fn,
@@ -2081,29 +2145,30 @@ private:
         }
         if (!cond) return false;
 
-        // Direct variable: `if (f)` / `if (!f)` or `if (ok)` (bool guard var).
+        // Direct slot: `if (f)` / `if (!f)` / `if (!p.file)` or `if (ok)` (bool guard var).
         bool direct_call = false;
-        if (const VarDecl* vd = extract_checked_var(cond, fn, &direct_call)) {
+        if (const Slot* slot = extract_checked_slot(cond, fn, &state, &direct_call)) {
             if (!direct_call) {
-                if (auto it = state.bool_guards.find(vd); it != state.bool_guards.end()) {
+                if (auto it = state.bool_guards.find(slot); it != state.bool_guards.end()) {
                     out = it->second;
                     if (negate) out.true_means_valid = !out.true_means_valid;
                     return true;
                 }
             }
+            if (slot->type.isNull()) return false;
             // Pointer types (or non-fd custom handles) use truthiness for validity.
-            if (vd->getType()->isPointerType() ||
-                (!is_fd_kind(vd, state) && !vd->getType()->isBooleanType())) {
+            if (slot->type->isPointerType() ||
+                (!is_fd_kind(slot, state) && !slot->type->isBooleanType())) {
                 // For `int` fd, `if (fd)` is NOT a valid failure check because 0 (stdin) is valid.
-                if (vd->getType()->isIntegerType() && !state.vars.count(vd)) return false;
-                if (is_fd_kind(vd, state)) return false;
-                out = GuardInfo{vd, !negate, direct_call};
+                if (slot->type->isIntegerType() && !state.vars.count(slot)) return false;
+                if (is_fd_kind(slot, state)) return false;
+                out = GuardInfo{slot, !negate, direct_call};
                 return true;
             }
             return false;
         }
 
-        // Direct bool-returning out-param acquirer call: `if (try_acquire(&h))` / `if (!try_acquire(&h))`
+        // Direct bool-returning out-param acquirer call: `if (try_acquire(&h))` / `if (!try_acquire(&h.fd))`
         if (const auto* call = dyn_cast<CallExpr>(cond)) {
             const FunctionDecl* callee = call->getDirectCallee();
             if (callee && call->getType()->isBooleanType()) {
@@ -2111,9 +2176,9 @@ private:
                 for (unsigned p = 0; p < callee->getNumParams() && (p + offset) < call->getNumArgs();
                      ++p) {
                     if (!find_param_annotation(callee, p, kAcquirePrefix).empty()) {
-                        if (const VarDecl* vd = extract_out_param_var(
+                        if (const Slot* slot = extract_out_param_slot(
                                 call->getArg(p + offset), callee->getParamDecl(p), fn)) {
-                            out = GuardInfo{vd, !negate, false};
+                            out = GuardInfo{slot, !negate, false};
                             return true;
                         }
                     }
@@ -2122,19 +2187,19 @@ private:
             return false;
         }
 
-        // Binary comparison: `fd < 0`, `fd >= 0`, `fd == -1`, `f == nullptr`, `f != nullptr`, etc.
+        // Binary comparison: `fd < 0`, `h.fd >= 0`, `fd == -1`, `f == nullptr`, `p.file != nullptr`, etc.
         if (const auto* bin = dyn_cast<BinaryOperator>(cond); bin && bin->isComparisonOp()) {
             const BinaryOperatorKind op = bin->getOpcode();
             const Expr* lhs = bin->getLHS();
             const Expr* rhs = bin->getRHS();
 
             bool cmp_direct_call = false;
-            const VarDecl* vd = extract_checked_var(lhs, fn, &cmp_direct_call);
+            const Slot* slot = extract_checked_slot(lhs, fn, &state, &cmp_direct_call);
             const Expr* other = rhs;
             BinaryOperatorKind norm_op = op;
-            if (!vd) {
+            if (!slot) {
                 cmp_direct_call = false;
-                vd = extract_checked_var(rhs, fn, &cmp_direct_call);
+                slot = extract_checked_slot(rhs, fn, &state, &cmp_direct_call);
                 other = lhs;
                 switch (op) {
                     case BO_LT: norm_op = BO_GT; break;
@@ -2144,12 +2209,12 @@ private:
                     default: norm_op = op; break;
                 }
             }
-            if (!vd) return false;
+            if (!slot || slot->type.isNull()) return false;
 
             bool matched = false;
             bool true_is_valid = true;
 
-            if (vd->getType()->isPointerType()) {
+            if (slot->type->isPointerType()) {
                 if (is_null_literal(other)) {
                     if (norm_op == BO_EQ) {
                         matched = true;
@@ -2159,7 +2224,7 @@ private:
                         true_is_valid = true;
                     }
                 }
-            } else if (vd->getType()->isIntegerType()) {
+            } else if (slot->type->isIntegerType()) {
                 int64_t cval = 0;
                 if (eval_int_const(other, cval)) {
                     if (cval == 0) {
@@ -2169,7 +2234,7 @@ private:
                         } else if (norm_op == BO_GE) {
                             matched = true;
                             true_is_valid = true;
-                        } else if (!is_fd_kind(vd, state)) {
+                        } else if (!is_fd_kind(slot, state)) {
                             if (norm_op == BO_EQ) {
                                 matched = true;
                                 true_is_valid = false;
@@ -2191,7 +2256,7 @@ private:
             }
 
             if (matched) {
-                out = GuardInfo{vd, negate ? !true_is_valid : true_is_valid, cmp_direct_call};
+                out = GuardInfo{slot, negate ? !true_is_valid : true_is_valid, cmp_direct_call};
                 return true;
             }
         }
@@ -2199,35 +2264,33 @@ private:
         return false;
     }
 
-    void check_use_after_close(const VarDecl* var,
+    void check_use_after_close(const Slot* slot,
                                SourceLocation loc,
                                const CfgState& state,
                                bool diagnose) {
-        if (!diagnose || !var) return;
-        if (state.get_var(var).may_be_closed()) {
-            emit(loc, DiagKind::UseAfterClose, kDiagUseAfterClose, var->getLocation());
+        if (!diagnose || !slot) return;
+        if (state.get_slot(slot).may_be_closed()) {
+            emit_slot(loc, DiagKind::UseAfterClose, kDiagUseAfterClose, slot);
         }
     }
 
-    // Escape a tracked variable (mark as Escaped across its alias group if open).
-    void escape_var(const VarDecl* var, SourceLocation loc, CfgState& state, bool diagnose) {
-        if (!var) return;
-        check_use_after_close(var, loc, state, diagnose);
-        escape_var_if_open(var, state);
+    // Escape a tracked slot (and all nested sub-slots under it, plus all their aliases).
+    void escape_slot(const Slot* slot, SourceLocation loc, CfgState& state, bool diagnose) {
+        if (!slot) return;
+        check_use_after_close(slot, loc, state, diagnose);
+        escape_slot_if_open(slot, state);
     }
 
-    // Transition an open tracked variable (its aliases, and any handles contained inside a
-    // local aggregate) to Escaped without emitting UAC.
-    void escape_var_if_open(const VarDecl* var, CfgState& state) const {
-        if (!var) return;
-        llvm::SmallVector<const VarDecl*, 8> worklist;
-        llvm::SmallPtrSet<const VarDecl*, 8> visited;
-        worklist.push_back(var);
-        while (!worklist.empty()) {
-            const VarDecl* cur = worklist.pop_back_val();
+    // Transition an open tracked slot, all strict sub-slots under it, and all their aliases
+    // to Escaped without emitting UAC.
+    void escape_slot_if_open(const Slot* slot, CfgState& state) const {
+        if (!slot) return;
+        llvm::SmallVector<const Slot*, 8> targets = state.slots_with_prefix(slot);
+        if (targets.empty()) targets.push_back(slot);
+        llvm::SmallPtrSet<const Slot*, 8> visited;
+        for (const Slot* cur : targets) {
             if (!visited.insert(cur).second) continue;
-            const auto group = state.alias_group(cur);
-            for (const VarDecl* member : group) {
+            for (const Slot* member : state.alias_group(cur)) {
                 visited.insert(member);
                 state.invalidate_pending_rebinds_for(member);
                 auto it = state.vars.find(member);
@@ -2235,16 +2298,13 @@ private:
                     it->second.bits = static_cast<uint8_t>(
                         (it->second.bits & ~ResourceValue::BitOpen) | ResourceValue::BitEscaped);
                 }
-                if (auto cit = state.contained_vars.find(member);
-                    cit != state.contained_vars.end()) {
-                    for (const auto& [field, contained] : cit->second) {
-                        if (contained && !visited.count(contained)) {
-                            worklist.push_back(contained);
-                        }
-                    }
-                }
             }
         }
+    }
+
+    void escape_var_if_open(const VarDecl* var, CfgState& state) const {
+        if (!var) return;
+        escape_slot_if_open(current_slots->get_root(var), state);
     }
 
     const LambdaCaptureSummary* find_lambda_summary_for_type(QualType qt) const {
@@ -2318,7 +2378,7 @@ private:
         }
     }
 
-    // Recursively mark any handles returned via direct ref / wrapper ctor / init-list as escaped.
+    // Recursively mark any handles returned via direct ref / member / wrapper ctor / init-list as escaped.
     // ConditionalOperator branches are escaped per-branch during CFG evaluation before joining.
     void escape_return_expr(const Expr* expr,
                             const FunctionDecl* fn,
@@ -2327,14 +2387,13 @@ private:
         escape_lambda_releases_in_expr(expr, state);
         expr = strip_wrappers(expr);
         if (!expr) return;
-        if (const VarDecl* vd = extract_local_var(expr, fn)) {
-            escape_var(vd, expr->getBeginLoc(), state, diagnose);
+        if (const Slot* slot = extract_direct_slot(expr, fn, *current_slots)) {
+            escape_slot(slot, expr->getBeginLoc(), state, diagnose);
             return;
         }
         if (isa<MemberExpr>(expr)) {
-            if (const VarDecl* vd =
-                    extract_result_local_var(expr, fn, &state, /*resolve_member=*/true)) {
-                escape_var(vd, expr->getBeginLoc(), state, diagnose);
+            if (const Slot* slot = extract_result_slot(expr, fn, *current_slots, &state)) {
+                escape_slot(slot, expr->getBeginLoc(), state, diagnose);
             }
             return;
         }
@@ -2343,7 +2402,7 @@ private:
             if (const LambdaCaptureSummary* sum =
                     find_lambda_summary_for_type(op->getArg(0)->getType())) {
                 for (const VarDecl* vd : sum->ref_returned_vars) {
-                    escape_var(vd, expr->getBeginLoc(), state, diagnose);
+                    escape_slot(current_slots->get_root(vd), expr->getBeginLoc(), state, diagnose);
                 }
             }
             return;
@@ -2364,6 +2423,9 @@ private:
             return;
         }
         if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
+            if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
+                init_list = init_list->getSemanticForm();
+            }
             for (const Expr* init : init_list->inits()) {
                 escape_return_expr(init, fn, state, diagnose);
             }
@@ -2373,24 +2435,26 @@ private:
             if (bin->getOpcode() == BO_Comma) {
                 escape_return_expr(bin->getRHS(), fn, state, diagnose);
             } else if (bin->getOpcode() == BO_Assign) {
-                if (const VarDecl* vd = extract_result_local_var(bin->getLHS(), fn, &state)) {
-                    escape_var(vd, bin->getBeginLoc(), state, diagnose);
+                if (const Slot* slot =
+                        extract_result_slot(bin->getLHS(), fn, *current_slots, &state)) {
+                    escape_slot(slot, bin->getBeginLoc(), state, diagnose);
                 }
             }
             return;
         }
         if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
             op && op->getOperator() == OO_Equal && op->getNumArgs() >= 2) {
-            if (const VarDecl* vd = extract_result_local_var(op->getArg(0), fn, &state)) {
-                escape_var(vd, op->getBeginLoc(), state, diagnose);
+            if (const Slot* slot =
+                    extract_result_slot(op->getArg(0), fn, *current_slots, &state)) {
+                escape_slot(slot, op->getBeginLoc(), state, diagnose);
             }
             return;
         }
     }
 
-    void close_adopted_fd_group(const VarDecl* src_fd, bool confirmed, CfgState& state) const {
+    void close_adopted_fd_group(const Slot* src_fd, bool confirmed, CfgState& state) const {
         if (!src_fd) return;
-        for (const VarDecl* fd_member : state.alias_group(src_fd)) {
+        for (const Slot* fd_member : state.alias_group(src_fd)) {
             state.invalidate_pending_rebinds_for(fd_member);
             auto it = state.vars.find(fd_member);
             if (it != state.vars.end()) {
@@ -2424,15 +2488,15 @@ private:
                         const FunctionDecl* fn,
                         CfgState& state,
                         bool diagnose) {
-        const VarDecl* var = extract_result_local_var(arg, fn, &state, /*resolve_member=*/true);
-        if (!var) return;
+        const Slot* slot = extract_result_slot(arg, fn, *current_slots, &state);
+        if (!slot) return;
 
-        const auto group = state.alias_group(var);
+        const auto group = state.alias_group(slot);
         bool any_closed = false;
         bool any_open = false;
         std::string active_kind;
-        for (const VarDecl* member : group) {
-            const ResourceValue rv = state.get_var(member);
+        for (const Slot* member : group) {
+            const ResourceValue rv = state.get_slot(member);
             if (rv.may_be_closed()) any_closed = true;
             if (rv.may_be_open()) any_open = true;
             if (!rv.kind.empty()) {
@@ -2443,8 +2507,8 @@ private:
 
         // Collect any underlying descriptors adopted by this wrapper (e.g., fdopen/fdopendir).
         bool adopted_already_closed = false;
-        llvm::SmallVector<std::pair<const VarDecl*, bool>, 2> adopted_to_close;
-        for (const VarDecl* member : group) {
+        llvm::SmallVector<std::pair<const Slot*, bool>, 2> adopted_to_close;
+        for (const Slot* member : group) {
             if (auto it = state.adopted_from.find(member); it != state.adopted_from.end()) {
                 if (it->second.src_closed) adopted_already_closed = true;
                 if (it->second.src_fd) {
@@ -2456,15 +2520,15 @@ private:
 
         if (any_closed || adopted_already_closed) {
             if (diagnose) {
-                emit(call_loc, DiagKind::DoubleRelease, kDiagDoubleRelease, var->getLocation());
+                emit_slot(call_loc, DiagKind::DoubleRelease, kDiagDoubleRelease, slot);
             }
         } else if (!expected_kind.empty() && !active_kind.empty() && active_kind != expected_kind) {
             if (diagnose) {
-                emit(call_loc, DiagKind::Mismatch, kDiagMismatch, var->getLocation());
+                emit_slot(call_loc, DiagKind::Mismatch, kDiagMismatch, slot);
             }
         }
 
-        for (const VarDecl* member : group) {
+        for (const Slot* member : group) {
             state.invalidate_pending_rebinds_for(member);
             ResourceValue& rv = state.vars[member];
             if (any_open || rv.may_be_open()) {
@@ -2489,19 +2553,19 @@ private:
         // If a live wrapper has adopted a member of `group`, record that its underlying
         // descriptor has been directly closed so releasing the wrapper catches double-close.
         for (auto& [wrapper, info] : state.adopted_from) {
-            if (info.src_fd && state.are_aliased(info.src_fd, var)) {
+            if (info.src_fd && state.are_aliased(info.src_fd, slot)) {
                 info.src_closed = true;
             }
         }
     }
 
-    llvm::SmallVector<std::pair<const VarDecl*, ResourceValue>, 4> capture_group_states(
-        const VarDecl* var, const CfgState& state) const {
-        llvm::SmallVector<std::pair<const VarDecl*, ResourceValue>, 4> saved;
-        auto group = state.alias_group(var);
-        std::sort(group.begin(), group.end(), std::less<const VarDecl*>{});
-        for (const VarDecl* m : group) {
-            saved.push_back({m, state.get_var(m)});
+    llvm::SmallVector<std::pair<const Slot*, ResourceValue>, 4> capture_group_states(
+        const Slot* slot, const CfgState& state) const {
+        llvm::SmallVector<std::pair<const Slot*, ResourceValue>, 4> saved;
+        auto group = state.alias_group(slot);
+        std::sort(group.begin(), group.end(), CfgState::slot_less);
+        for (const Slot* m : group) {
+            saved.push_back({m, state.get_slot(m)});
         }
         return saved;
     }
@@ -2509,8 +2573,8 @@ private:
     // Compute the ResourceValue produced by an RHS expression (without re-running CFG side effects).
     struct RhsInfo {
         ResourceValue value = ResourceValue::unowned();
-        const VarDecl* source_var = nullptr;
-        const VarDecl* adopted_var = nullptr;
+        const Slot* source_slot = nullptr;
+        const Slot* adopted_slot = nullptr;
         bool has_resource = false;
         bool from_rebind_call = false;
     };
@@ -2539,32 +2603,33 @@ private:
                     }
                     return {};
                 }
-                if (const VarDecl* dst_var = extract_result_local_var(arg1, fn, &state)) {
-                    if (state.vars.count(dst_var)) {
-                        return RhsInfo{state.get_var(dst_var), dst_var, nullptr, true, true};
+                if (const Slot* dst_slot =
+                        extract_result_slot(arg1, fn, *current_slots, &state)) {
+                    if (state.vars.count(dst_slot)) {
+                        return RhsInfo{state.get_slot(dst_slot), dst_slot, nullptr, true, true};
                     }
                 }
                 return {};
             }
             if (is_signalfd_reconfig_call(call, context)) {
-                if (const VarDecl* fd_var =
-                        extract_result_local_var(call->getArg(0), fn, &state)) {
-                    if (state.vars.count(fd_var)) {
-                        const ResourceValue rv = state.get_var(fd_var);
+                if (const Slot* fd_slot =
+                        extract_result_slot(call->getArg(0), fn, *current_slots, &state)) {
+                    if (state.vars.count(fd_slot)) {
+                        const ResourceValue rv = state.get_slot(fd_slot);
                         if (rv.bits == ResourceValue::BitClosed) return {};
-                        return RhsInfo{rv, fd_var, nullptr, true, true};
+                        return RhsInfo{rv, fd_slot, nullptr, true, true};
                     }
                 }
                 return {};
             }
             if (is_freopen_fn(callee) && call->getNumArgs() >= 3) {
                 const Expr* arg2 = call->getArg(2);
-                if (const VarDecl* stream_var =
-                        extract_result_local_var(arg2, fn, &state, /*resolve_member=*/true)) {
-                    if (state.vars.count(stream_var)) {
-                        const ResourceValue rv = state.get_var(stream_var);
+                if (const Slot* stream_slot =
+                        extract_result_slot(arg2, fn, *current_slots, &state)) {
+                    if (state.vars.count(stream_slot)) {
+                        const ResourceValue rv = state.get_slot(stream_slot);
                         if (rv.bits == ResourceValue::BitClosed) return {};
-                        return RhsInfo{rv, stream_var, nullptr, true, true};
+                        return RhsInfo{rv, stream_slot, nullptr, true, true};
                     }
                     return {};
                 }
@@ -2575,20 +2640,18 @@ private:
             }
             const llvm::StringRef k = acquire_return_kind(call, context);
             if (!k.empty()) {
-                const VarDecl* adopted = nullptr;
+                const Slot* adopted = nullptr;
                 if (is_fd_taking_wrapper(callee) && call->getNumArgs() >= 1) {
-                    adopted =
-                        extract_result_local_var(call->getArg(0), fn, &state,
-                                                 /*resolve_member=*/true);
+                    adopted = extract_result_slot(call->getArg(0), fn, *current_slots, &state);
                 }
                 return RhsInfo{ResourceValue::open(k), nullptr, adopted, true, false};
             }
             return {};
         }
 
-        if (const VarDecl* src = extract_local_var(rhs, fn)) {
-            if (state.vars.count(src)) {
-                return RhsInfo{state.get_var(src), src, nullptr, true, false};
+        if (const Slot* src = extract_direct_slot(rhs, fn, *current_slots)) {
+            if (state.vars.count(src) || src->has_param_root()) {
+                return RhsInfo{state.get_slot(src), src, nullptr, true, false};
             }
             return {};
         }
@@ -2609,19 +2672,20 @@ private:
             if (!t.has_resource && !f.has_resource) return {};
             ResourceValue merged = t.has_resource ? t.value : ResourceValue::unowned();
             merged.join_from(f.has_resource ? f.value : ResourceValue::unowned());
-            const VarDecl* source_var = nullptr;
-            if (t.source_var && f.source_var && state.are_aliased(t.source_var, f.source_var)) {
-                source_var = t.value.may_be_open() ? t.source_var : f.source_var;
+            const Slot* source_slot = nullptr;
+            if (t.source_slot && f.source_slot &&
+                state.are_aliased(t.source_slot, f.source_slot)) {
+                source_slot = t.value.may_be_open() ? t.source_slot : f.source_slot;
             }
-            const VarDecl* adopted = nullptr;
-            if (t.adopted_var && !f.has_resource) {
-                adopted = t.adopted_var;
-            } else if (f.adopted_var && !t.has_resource) {
-                adopted = f.adopted_var;
-            } else if (t.adopted_var == f.adopted_var) {
-                adopted = t.adopted_var;
+            const Slot* adopted = nullptr;
+            if (t.adopted_slot && !f.has_resource) {
+                adopted = t.adopted_slot;
+            } else if (f.adopted_slot && !t.has_resource) {
+                adopted = f.adopted_slot;
+            } else if (t.adopted_slot == f.adopted_slot) {
+                adopted = t.adopted_slot;
             }
-            return RhsInfo{merged, source_var, adopted, true};
+            return RhsInfo{merged, source_slot, adopted, true};
         }
 
         if (const auto* bin = dyn_cast<BinaryOperator>(rhs)) {
@@ -2629,14 +2693,16 @@ private:
                 return compute_rhs(bin->getRHS(), fn, state);
             }
             if (bin->getOpcode() == BO_Assign) {
-                if (const VarDecl* lhs_var = extract_result_local_var(bin->getLHS(), fn, &state)) {
-                    if (state.vars.count(lhs_var)) {
-                        return RhsInfo{state.get_var(lhs_var), lhs_var, nullptr, true};
+                if (const Slot* lhs_slot =
+                        extract_result_slot(bin->getLHS(), fn, *current_slots, &state)) {
+                    if (state.vars.count(lhs_slot)) {
+                        return RhsInfo{state.get_slot(lhs_slot), lhs_slot, nullptr, true};
                     }
                     return {};
                 }
                 RhsInfo rhs_info = compute_rhs(bin->getRHS(), fn, state);
-                if (is_escaping_lhs(bin->getLHS(), fn) && rhs_info.value.may_be_open()) {
+                if (is_escaping_lhs(bin->getLHS(), fn, *current_slots) &&
+                    rhs_info.value.may_be_open()) {
                     rhs_info.value.bits = static_cast<uint8_t>(
                         (rhs_info.value.bits & ~ResourceValue::BitOpen) |
                         ResourceValue::BitEscaped);
@@ -2647,14 +2713,16 @@ private:
 
         if (const auto* op = dyn_cast<CXXOperatorCallExpr>(rhs);
             op && op->getOperator() == OO_Equal && op->getNumArgs() >= 2) {
-            if (const VarDecl* lhs_var = extract_result_local_var(op->getArg(0), fn, &state)) {
-                if (state.vars.count(lhs_var)) {
-                    return RhsInfo{state.get_var(lhs_var), lhs_var, nullptr, true};
+            if (const Slot* lhs_slot =
+                    extract_result_slot(op->getArg(0), fn, *current_slots, &state)) {
+                if (state.vars.count(lhs_slot)) {
+                    return RhsInfo{state.get_slot(lhs_slot), lhs_slot, nullptr, true};
                 }
                 return {};
             }
             RhsInfo rhs_info = compute_rhs(op->getArg(1), fn, state);
-            if (is_escaping_lhs(op->getArg(0), fn) && rhs_info.value.may_be_open()) {
+            if (is_escaping_lhs(op->getArg(0), fn, *current_slots) &&
+                rhs_info.value.may_be_open()) {
                 rhs_info.value.bits = static_cast<uint8_t>(
                     (rhs_info.value.bits & ~ResourceValue::BitOpen) |
                     ResourceValue::BitEscaped);
@@ -2662,115 +2730,72 @@ private:
             return rhs_info;
         }
 
+        // Non-direct member expression (e.g., `(do_log(), h).fd` or `(cond ? h1 : h2).fd`).
+        if (const auto* mem = dyn_cast<MemberExpr>(rhs); mem && !mem->isArrow()) {
+            if (const Slot* src = extract_result_slot(mem, fn, *current_slots, &state)) {
+                if (state.vars.count(src) || src->has_param_root()) {
+                    return RhsInfo{state.get_slot(src), src, nullptr, true, false};
+                }
+            }
+        }
+
         return {};
     }
 
-    static bool is_trackable_aggregate_var(const VarDecl* vd) {
-        if (!vd || !vd->getType()->isRecordType()) return false;
-        if (const CXXRecordDecl* rec = vd->getType()->getAsCXXRecordDecl()) {
-            if (is_raii_class(rec) || rec->isLambda()) return false;
-        }
-        return true;
-    }
+    // Map constructor parameter indices to the member field paths they directly initialize
+    // in a non-RAII constructor's member-initializer list (e.g., `pair(A a, B b) : first(a), second(b) {}`).
+    struct CtorParamPath {
+        unsigned param_idx = 0;
+        llvm::SmallVector<FieldStep, 4> path;
+    };
 
-    // Collect tracked local resource handles placed into a single member/argument initializer
-    // of a non-RAII aggregate/wrapper.
-    void collect_contained_from_member_init(const Expr* expr,
-                                            const FieldDecl* field,
-                                            const FunctionDecl* fn,
-                                            const CfgState& state,
-                                            CfgState::ContainedList& out,
-                                            unsigned depth = 0) const {
-        if (!expr || depth > 8) return;
+    static void collect_param_paths_from_expr(const Expr* expr,
+                                              const CXXConstructorDecl* def,
+                                              llvm::SmallVectorImpl<FieldStep>& cur_path,
+                                              llvm::SmallVectorImpl<CtorParamPath>& out,
+                                              unsigned depth = 0) {
+        if (!expr || !def || depth > 6) return;
         expr = strip_wrappers(expr);
         if (!expr) return;
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
             if (!cast_expr->getType()->isVoidType()) {
-                collect_contained_from_member_init(cast_expr->getSubExpr(), field, fn, state, out,
-                                                   depth + 1);
+                collect_param_paths_from_expr(cast_expr->getSubExpr(), def, cur_path, out,
+                                              depth + 1);
+            }
+            return;
+        }
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const auto* pv = dyn_cast<ParmVarDecl>(ref->getDecl())) {
+                for (unsigned i = 0; i < def->getNumParams(); ++i) {
+                    if (def->getParamDecl(i) == pv) {
+                        out.push_back(CtorParamPath{
+                            i, llvm::SmallVector<FieldStep, 4>(cur_path.begin(), cur_path.end())});
+                        return;
+                    }
+                }
             }
             return;
         }
         if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
-            for (const Expr* sub : init_list->inits()) {
-                collect_contained_from_member_init(sub, nullptr, fn, state, out, depth + 1);
+            if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
+                init_list = init_list->getSemanticForm();
             }
-            return;
-        }
-        if (const VarDecl* vd =
-                extract_result_local_var(expr, fn, &state, /*resolve_member=*/true)) {
-            if (auto cit = state.contained_vars.find(vd); cit != state.contained_vars.end()) {
-                for (const auto& [sub_field, member] : cit->second) {
-                    if (member) out.push_back({nullptr, member});
-                }
-            }
-            if (state.vars.count(vd)) {
-                const ResourceValue rv = state.get_var(vd);
-                if (rv.bits != ResourceValue::BitUnowned || !rv.kind.empty() ||
-                    isa<ParmVarDecl>(vd)) {
-                    out.push_back({field, vd});
-                }
-            }
-            return;
-        }
-        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
-            const CXXConstructorDecl* decl = ctor->getConstructor();
-            if (decl && !is_raii_class(decl->getParent())) {
-                for (const Expr* arg : ctor->arguments()) {
-                    collect_contained_from_member_init(arg, nullptr, fn, state, out, depth + 1);
-                }
-            }
-            return;
-        }
-    }
-
-    // Collect tracked local resource handles stored in an RHS expression initializing or
-    // assigning to a non-RAII local aggregate variable.
-    void collect_contained_from_rhs(const Expr* rhs,
-                                    const FunctionDecl* fn,
-                                    const CfgState& state,
-                                    CfgState::ContainedList& out,
-                                    unsigned depth = 0) const {
-        if (!rhs || depth > 8) return;
-        rhs = strip_wrappers(rhs);
-        if (!rhs) return;
-        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(rhs)) {
-            if (!cast_expr->getType()->isVoidType()) {
-                collect_contained_from_rhs(cast_expr->getSubExpr(), fn, state, out, depth + 1);
-            }
-            return;
-        }
-        if (const auto* bin = dyn_cast<BinaryOperator>(rhs)) {
-            if (bin->getOpcode() == BO_Comma) {
-                collect_contained_from_rhs(bin->getRHS(), fn, state, out, depth + 1);
-                return;
-            }
-            if (bin->getOpcode() == BO_Assign) {
-                collect_contained_from_rhs(bin->getLHS(), fn, state, out, depth + 1);
-                return;
-            }
-            return;
-        }
-        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(rhs);
-            op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
-            collect_contained_from_rhs(op->getArg(0), fn, state, out, depth + 1);
-            return;
-        }
-        if (const auto* init_list = dyn_cast<InitListExpr>(rhs)) {
             if (const RecordDecl* rd = init_list->getType()->getAsRecordDecl()) {
                 if (rd->isUnion()) {
-                    const FieldDecl* ufield = init_list->getInitializedFieldInUnion();
-                    for (const Expr* init : init_list->inits()) {
-                        collect_contained_from_member_init(init, ufield, fn, state, out,
-                                                           depth + 1);
+                    if (const FieldDecl* uf = init_list->getInitializedFieldInUnion();
+                        uf && init_list->getNumInits() >= 1) {
+                        cur_path.push_back(FieldStep{uf, -1});
+                        collect_param_paths_from_expr(init_list->getInit(0), def, cur_path, out,
+                                                      depth + 1);
+                        cur_path.pop_back();
                     }
                 } else {
                     unsigned idx = 0;
                     if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
                         const unsigned num_bases = cxx->getNumBases();
                         for (; idx < num_bases && idx < init_list->getNumInits(); ++idx) {
-                            collect_contained_from_member_init(init_list->getInit(idx), nullptr,
-                                                               fn, state, out, depth + 1);
+                            collect_param_paths_from_expr(init_list->getInit(idx), def, cur_path,
+                                                          out, depth + 1);
                         }
                     }
                     auto field_it = rd->field_begin();
@@ -2780,95 +2805,301 @@ private:
                         }
                         const FieldDecl* field =
                             (field_it != rd->field_end()) ? *field_it++ : nullptr;
-                        collect_contained_from_member_init(init_list->getInit(idx), field, fn,
-                                                           state, out, depth + 1);
+                        if (!field) continue;
+                        cur_path.push_back(FieldStep{field, -1});
+                        collect_param_paths_from_expr(init_list->getInit(idx), def, cur_path, out,
+                                                      depth + 1);
+                        cur_path.pop_back();
                     }
                 }
             }
             return;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            const CXXConstructorDecl* inner_decl = ctor->getConstructor();
+            if (!inner_decl || is_raii_class(inner_decl->getParent())) return;
+            if (inner_decl->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
+                collect_param_paths_from_expr(ctor->getArg(0), def, cur_path, out, depth + 1);
+                return;
+            }
+            llvm::SmallVector<CtorParamPath, 4> inner_map;
+            collect_ctor_param_paths(inner_decl, inner_map, depth + 1);
+            for (const CtorParamPath& entry : inner_map) {
+                if (entry.param_idx >= ctor->getNumArgs()) continue;
+                const size_t saved_len = cur_path.size();
+                cur_path.append(entry.path.begin(), entry.path.end());
+                collect_param_paths_from_expr(ctor->getArg(entry.param_idx), def, cur_path, out,
+                                              depth + 1);
+                cur_path.resize(saved_len);
+            }
+        }
+    }
+
+    static void collect_ctor_param_paths(const CXXConstructorDecl* decl,
+                                         llvm::SmallVectorImpl<CtorParamPath>& out,
+                                         unsigned depth = 0) {
+        if (!decl || depth > 6) return;
+        const auto* def = dyn_cast_or_null<CXXConstructorDecl>(decl->getDefinition());
+        if (!def) return;
+        llvm::SmallVector<FieldStep, 4> cur_path;
+        for (const CXXCtorInitializer* init : def->inits()) {
+            if (!init) continue;
+            if (init->isAnyMemberInitializer()) {
+                if (const FieldDecl* field = init->getAnyMember()) {
+                    cur_path.push_back(FieldStep{field, -1});
+                    collect_param_paths_from_expr(init->getInit(), def, cur_path, out, depth + 1);
+                    cur_path.pop_back();
+                }
+            } else if (init->isBaseInitializer() || init->isDelegatingInitializer()) {
+                collect_param_paths_from_expr(init->getInit(), def, cur_path, out, depth + 1);
+            }
+        }
+    }
+
+    struct SubSlotRhs {
+        llvm::SmallVector<FieldStep, 4> suffix;
+        QualType type;
+        RhsInfo info;
+        SourceLocation expr_loc;
+    };
+
+    void collect_field_init(const Expr* init,
+                            QualType field_type,
+                            const FunctionDecl* fn,
+                            const CfgState& state,
+                            llvm::SmallVectorImpl<FieldStep>& prefix,
+                            llvm::SmallVectorImpl<SubSlotRhs>& out,
+                            unsigned depth) const {
+        if (!init || depth > 8) return;
+        if (is_trackable_aggregate_type(field_type) &&
+            collect_aggregate_rhs(init, fn, state, prefix, out, depth + 1)) {
+            return;
+        }
+        const RhsInfo fi = compute_rhs(init, fn, state);
+        if (fi.has_resource) {
+            out.push_back(SubSlotRhs{
+                llvm::SmallVector<FieldStep, 4>(prefix.begin(), prefix.end()),
+                field_type.isNull() ? init->getType() : field_type, fi, init->getBeginLoc()});
+        }
+    }
+
+    // Decompose a non-RAII aggregate/struct RHS into per-sub-slot RhsInfo entries.
+    // Returns true if `rhs` was decomposed as an aggregate initializer / constructor /
+    // tracked aggregate with sub-slots; returns false for whole-struct resource values
+    // (such as `acquire_custom_box()` or `CustomBoxHandle h2 = h1;`).
+    bool collect_aggregate_rhs(const Expr* rhs,
+                               const FunctionDecl* fn,
+                               const CfgState& state,
+                               llvm::SmallVectorImpl<FieldStep>& prefix,
+                               llvm::SmallVectorImpl<SubSlotRhs>& out,
+                               unsigned depth = 0) const {
+        if (!rhs || depth > 8) return false;
+        rhs = strip_wrappers(rhs);
+        if (!rhs) return false;
+
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(rhs)) {
+            if (!cast_expr->getType()->isVoidType()) {
+                return collect_aggregate_rhs(cast_expr->getSubExpr(), fn, state, prefix, out,
+                                             depth + 1);
+            }
+            return false;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(rhs)) {
+            if (bin->getOpcode() == BO_Comma) {
+                return collect_aggregate_rhs(bin->getRHS(), fn, state, prefix, out, depth + 1);
+            }
+            if (bin->getOpcode() == BO_Assign) {
+                return collect_aggregate_rhs(bin->getLHS(), fn, state, prefix, out, depth + 1);
+            }
+            return false;
+        }
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(rhs);
+            op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
+            return collect_aggregate_rhs(op->getArg(0), fn, state, prefix, out, depth + 1);
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(rhs)) {
+            llvm::SmallVector<FieldStep, 4> empty_prefix;
+            llvm::SmallVector<SubSlotRhs, 4> t_subs;
+            llvm::SmallVector<SubSlotRhs, 4> f_subs;
+            const bool t_ok = collect_aggregate_rhs(cond->getTrueExpr(), fn, state, empty_prefix,
+                                                    t_subs, depth + 1);
+            empty_prefix.clear();
+            const bool f_ok = collect_aggregate_rhs(cond->getFalseExpr(), fn, state, empty_prefix,
+                                                    f_subs, depth + 1);
+            if (!t_ok && !f_ok) return false;
+            llvm::SmallVector<llvm::SmallVector<FieldStep, 4>, 4> all_suffixes;
+            auto add_suffix = [&](const llvm::SmallVector<FieldStep, 4>& s) {
+                for (const auto& existing : all_suffixes) {
+                    if (existing == s) return;
+                }
+                all_suffixes.push_back(s);
+            };
+            for (const auto& e : t_subs) add_suffix(e.suffix);
+            for (const auto& e : f_subs) add_suffix(e.suffix);
+
+            auto find_sub = [](const llvm::SmallVector<SubSlotRhs, 4>& list,
+                               const llvm::SmallVector<FieldStep, 4>& suf) -> const SubSlotRhs* {
+                for (const auto& e : list) {
+                    if (e.suffix == suf) return &e;
+                }
+                return nullptr;
+            };
+            for (const auto& suf : all_suffixes) {
+                const SubSlotRhs* t = find_sub(t_subs, suf);
+                const SubSlotRhs* f = find_sub(f_subs, suf);
+                ResourceValue merged = t ? t->info.value : ResourceValue::unowned();
+                merged.join_from(f ? f->info.value : ResourceValue::unowned());
+                const Slot* source_slot = nullptr;
+                if (t && f && t->info.source_slot && f->info.source_slot &&
+                    state.are_aliased(t->info.source_slot, f->info.source_slot)) {
+                    source_slot = t->info.value.may_be_open() ? t->info.source_slot
+                                                              : f->info.source_slot;
+                }
+                const Slot* adopted = nullptr;
+                if (t && t->info.adopted_slot && !f) {
+                    adopted = t->info.adopted_slot;
+                } else if (f && f->info.adopted_slot && !t) {
+                    adopted = f->info.adopted_slot;
+                } else if (t && f && t->info.adopted_slot == f->info.adopted_slot) {
+                    adopted = t->info.adopted_slot;
+                }
+                llvm::SmallVector<FieldStep, 4> full(prefix.begin(), prefix.end());
+                full.append(suf.begin(), suf.end());
+                out.push_back(SubSlotRhs{
+                    std::move(full), t ? t->type : f->type,
+                    RhsInfo{merged, source_slot, adopted, true, false},
+                    t ? t->expr_loc : f->expr_loc});
+            }
+            return true;
+        }
+        if (const auto* init_list = dyn_cast<InitListExpr>(rhs)) {
+            if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
+                init_list = init_list->getSemanticForm();
+            }
+            if (const RecordDecl* rd = init_list->getType()->getAsRecordDecl()) {
+                if (rd->isUnion()) {
+                    if (const FieldDecl* ufield = init_list->getInitializedFieldInUnion();
+                        ufield && init_list->getNumInits() >= 1) {
+                        prefix.push_back(FieldStep{ufield, -1});
+                        collect_field_init(init_list->getInit(0), ufield->getType(), fn, state,
+                                           prefix, out, depth + 1);
+                        prefix.pop_back();
+                    }
+                } else {
+                    unsigned idx = 0;
+                    if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+                        const unsigned num_bases = cxx->getNumBases();
+                        for (; idx < num_bases && idx < init_list->getNumInits(); ++idx) {
+                            collect_aggregate_rhs(init_list->getInit(idx), fn, state, prefix, out,
+                                                  depth + 1);
+                        }
+                    }
+                    auto field_it = rd->field_begin();
+                    for (; idx < init_list->getNumInits(); ++idx) {
+                        while (field_it != rd->field_end() && field_it->isUnnamedBitField()) {
+                            ++field_it;
+                        }
+                        const FieldDecl* field =
+                            (field_it != rd->field_end()) ? *field_it++ : nullptr;
+                        if (!field) continue;
+                        prefix.push_back(FieldStep{field, -1});
+                        collect_field_init(init_list->getInit(idx), field->getType(), fn, state,
+                                           prefix, out, depth + 1);
+                        prefix.pop_back();
+                    }
+                }
+                return true;
+            }
+            return false;
         }
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(rhs)) {
             const CXXConstructorDecl* decl = ctor->getConstructor();
-            if (decl && !is_raii_class(decl->getParent())) {
-                if (decl->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
-                    collect_contained_from_rhs(ctor->getArg(0), fn, state, out, depth + 1);
-                } else {
-                    for (const Expr* arg : ctor->arguments()) {
-                        collect_contained_from_member_init(arg, nullptr, fn, state, out,
-                                                           depth + 1);
+            if (!decl || is_raii_class(decl->getParent())) return false;
+            if (decl->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
+                return collect_aggregate_rhs(ctor->getArg(0), fn, state, prefix, out, depth + 1);
+            }
+            if (ctor->getNumArgs() == 0) return true;
+            llvm::SmallVector<CtorParamPath, 4> param_map;
+            collect_ctor_param_paths(decl, param_map);
+            for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                const Expr* arg = ctor->getArg(i);
+                bool mapped = false;
+                for (const CtorParamPath& entry : param_map) {
+                    if (entry.param_idx != i) continue;
+                    mapped = true;
+                    const size_t saved_len = prefix.size();
+                    prefix.append(entry.path.begin(), entry.path.end());
+                    QualType ftype = (!entry.path.empty() && entry.path.back().field)
+                                         ? entry.path.back().field->getType()
+                                         : arg->getType();
+                    collect_field_init(arg, ftype, fn, state, prefix, out, depth + 1);
+                    prefix.resize(saved_len);
+                }
+                if (!mapped) {
+                    prefix.push_back(FieldStep{nullptr, static_cast<int>(i)});
+                    collect_field_init(arg, arg->getType(), fn, state, prefix, out, depth + 1);
+                    prefix.pop_back();
+                }
+            }
+            return true;
+        }
+        if (const Slot* src = extract_result_slot(rhs, fn, *current_slots, &state)) {
+            const auto strict_subs = state.slots_with_prefix(src, /*strict=*/true);
+            if (!strict_subs.empty()) {
+                for (const Slot* s : strict_subs) {
+                    llvm::SmallVector<FieldStep, 4> full(prefix.begin(), prefix.end());
+                    full.append(s->path.begin() + src->path.size(), s->path.end());
+                    out.push_back(SubSlotRhs{
+                        std::move(full), s->type,
+                        RhsInfo{state.get_slot(s), s, nullptr, true, false}, rhs->getBeginLoc()});
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Overwrite and remove any existing strict sub-slots under `dst` (e.g., when overwriting
+    // an aggregate with a fresh value that no longer populates those fields).
+    void drop_old_sub_slots(const Slot* dst,
+                            SourceLocation assign_loc,
+                            CfgState& state,
+                            bool diagnose,
+                            bool is_init,
+                            const llvm::SmallPtrSetImpl<const Slot*>* keep_slots = nullptr) {
+        for (const Slot* old_sub : state.slots_with_prefix(dst, /*strict=*/true)) {
+            if (keep_slots && keep_slots->count(old_sub)) continue;
+            if (!is_init) {
+                if (!state.transfer_open_to_surviving_alias(old_sub)) {
+                    if (state.get_slot(old_sub).may_be_open() && diagnose) {
+                        emit_slot(assign_loc, DiagKind::Overwrite, kDiagOverwrite, old_sub);
                     }
                 }
             }
-            return;
-        }
-        if (const VarDecl* src = extract_result_local_var(rhs, fn, &state)) {
-            if (auto cit = state.contained_vars.find(src); cit != state.contained_vars.end()) {
-                for (const auto& entry : cit->second) {
-                    out.push_back(entry);
-                }
-            }
-            return;
+            state.invalidate_adoptions_for(old_sub);
+            state.invalidate_pending_rebinds_for(old_sub);
+            state.break_aliases_for(old_sub);
+            state.invalidate_guards_for(old_sub);
+            state.vars.erase(old_sub);
         }
     }
 
-    // If `lhs` overwrites a direct field `agg.field` of a local aggregate, drop any
-    // previously tracked contained-handle association for that field.
-    void invalidate_member_contained(const Expr* lhs,
-                                     const FunctionDecl* fn,
-                                     CfgState& state) const {
-        lhs = strip_wrappers(lhs);
-        if (!lhs) return;
-        const auto* mem = dyn_cast<MemberExpr>(lhs);
-        if (!mem || mem->isArrow()) return;
-        const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl());
-        if (!field) return;
-        const VarDecl* base = extract_result_local_var(mem->getBase(), fn, &state);
-        if (!base) return;
-        auto it = state.contained_vars.find(base);
-        if (it == state.contained_vars.end()) return;
-        auto& entries = it->second;
-        entries.erase(std::remove_if(entries.begin(), entries.end(),
-                                     [field](const std::pair<const FieldDecl*, const VarDecl*>& e) {
-                                         return e.first == field;
-                                     }),
-                      entries.end());
-        if (entries.empty()) state.contained_vars.erase(it);
-    }
-
-    void assign_to_local(const VarDecl* dst,
-                         const Expr* rhs,
-                         SourceLocation assign_loc,
-                         const FunctionDecl* fn,
-                         CfgState& state,
-                         bool diagnose,
-                         bool is_init) {
+    void assign_single_slot_info(const Slot* dst,
+                                 const RhsInfo& info,
+                                 SourceLocation assign_loc,
+                                 SourceLocation uac_loc,
+                                 CfgState& state,
+                                 bool diagnose,
+                                 bool is_init) {
         if (!dst) return;
-
-        // Check boolean guard assignment: `bool ok = (fd >= 0);` or `bool ok = try_acquire(&h);`
-        if (dst->getType()->isBooleanType() && rhs) {
-            GuardInfo gi;
-            if (extract_guard(rhs, fn, state, gi) && gi.target != dst) {
-                state.bool_guards[dst] = gi;
-            } else {
-                state.bool_guards.erase(dst);
-            }
-        }
-
-        CfgState::ContainedList new_contained;
-        if (rhs && is_trackable_aggregate_var(dst)) {
-            collect_contained_from_rhs(rhs, fn, state, new_contained);
-            CfgState::canonicalize_contained(new_contained, dst);
-        }
-
-        const RhsInfo info = compute_rhs(rhs, fn, state);
 
         // Extract any pending conditional rebind from a direct rebind call on RHS
         // (dup2/dup3, signalfd reconfig, freopen) or from copying a pending return var.
         bool has_rebind = false;
         PendingRebindInfo rebind_info;
-        if (info.source_var) {
+        if (info.source_slot) {
             if (info.from_rebind_call) {
-                if (auto it = state.pending_rebinds.find(info.source_var);
+                if (auto it = state.pending_rebinds.find(info.source_slot);
                     it != state.pending_rebinds.end() && it->second.direct_call) {
                     rebind_info = it->second;
                     state.pending_rebinds.erase(it);
@@ -2876,7 +3107,7 @@ private:
                     has_rebind = true;
                 }
             } else {
-                if (auto it = state.pending_rebinds.find(info.source_var);
+                if (auto it = state.pending_rebinds.find(info.source_slot);
                     it != state.pending_rebinds.end() && !it->second.direct_call) {
                     rebind_info = it->second;
                     has_rebind = true;
@@ -2886,25 +3117,22 @@ private:
 
         // Self-assignment `h = h` (or `dst = dup2(src, dst)`, `fd = signalfd(fd, ...)`,
         // `f = freopen(..., f)`).
-        if (info.source_var == dst) {
+        if (info.source_slot == dst) {
             if (has_rebind && info.from_rebind_call) {
-                rebind_info.overwritten_var = dst;
+                rebind_info.overwritten_slot = dst;
                 rebind_info.assign_loc = assign_loc;
                 state.pending_rebinds[dst] = std::move(rebind_info);
             }
             return;
         }
 
-        const bool same_alias = info.source_var && state.are_aliased(dst, info.source_var);
+        const bool same_alias = info.source_slot && state.are_aliased(dst, info.source_slot);
 
-        // Check overwrite leak on existing open local variable (preserving ownership in any
-        // surviving alias in the same alias group or live containing aggregate).
-        const VarDecl* transferred_agg = nullptr;
+        // Check overwrite leak on existing open slot (preserving ownership in any surviving alias).
         if (!is_init && !same_alias) {
             if (!state.transfer_open_to_surviving_alias(dst)) {
-                transferred_agg = state.transfer_open_to_containing_aggregate(dst);
-                if (!transferred_agg && state.get_var(dst).may_be_open() && diagnose) {
-                    emit(assign_loc, DiagKind::Overwrite, kDiagOverwrite, dst->getLocation());
+                if (state.get_slot(dst).may_be_open() && diagnose) {
+                    emit_slot(assign_loc, DiagKind::Overwrite, kDiagOverwrite, dst);
                 }
             }
         }
@@ -2912,35 +3140,44 @@ private:
         // Re-assigning from an existing must-alias preserves the handle and its alias group.
         if (same_alias) {
             if (!info.from_rebind_call && info.value.may_be_closed()) {
-                check_use_after_close(info.source_var, assign_loc, state, diagnose);
+                check_use_after_close(info.source_slot, uac_loc, state, diagnose);
             }
             if (has_rebind && info.from_rebind_call) {
-                rebind_info.overwritten_var = dst;
+                rebind_info.overwritten_slot = dst;
                 rebind_info.assign_loc = assign_loc;
                 state.pending_rebinds[dst] = std::move(rebind_info);
-            }
-            if (!new_contained.empty()) {
-                state.contained_vars[dst] = std::move(new_contained);
             }
             return;
         }
 
-        state.invalidate_contained_for(dst, transferred_agg);
         state.invalidate_adoptions_for(dst);
         state.invalidate_pending_rebinds_for(dst);
         state.break_aliases_for(dst);
         state.invalidate_guards_for(dst);
 
-        if (info.source_var) {
-            // Local-to-local transfer: dst receives src's resource state.
+        if (info.source_slot) {
+            // Slot-to-slot transfer: dst receives src's resource state.
             if (!info.from_rebind_call && info.value.may_be_closed()) {
-                check_use_after_close(info.source_var, assign_loc, state, diagnose);
+                check_use_after_close(info.source_slot, uac_loc, state, diagnose);
+            }
+            // Preserve alias-group membership even when src already transferred Open ownership
+            // to another alias (e.g. `int b = a; int c = a; close(c); close(b);`).
+            const bool track_alias = info.value.bits != ResourceValue::BitUnowned ||
+                                     !info.value.kind.empty() ||
+                                     info.source_slot->has_param_root() ||
+                                     state.alias_group(info.source_slot).size() > 1 ||
+                                     has_rebind;
+            // Avoid populating strictly-Unowned non-aliased non-root field slots (e.g., `tag`).
+            if (!dst->is_root() && !track_alias &&
+                info.value.bits == ResourceValue::BitUnowned && info.value.kind.empty()) {
+                state.vars.erase(dst);
+                return;
             }
             state.vars[dst] = info.value;
             if (info.value.may_be_open()) {
                 // Mark source (and any open aliases in its group) as Escaped so only dst warns
                 // if leaked, while keeping alias link so closing any alias closes all.
-                for (const VarDecl* member : state.alias_group(info.source_var)) {
+                for (const Slot* member : state.alias_group(info.source_slot)) {
                     auto it = state.vars.find(member);
                     if (it != state.vars.end() && it->second.may_be_open()) {
                         it->second.bits = static_cast<uint8_t>(
@@ -2949,39 +3186,221 @@ private:
                     }
                 }
             }
-            // Preserve alias-group membership even when src already transferred Open ownership
-            // to another alias (e.g. `int b = a; int c = a; close(c); close(b);`).
-            const bool track_alias = info.value.bits != ResourceValue::BitUnowned ||
-                                     !info.value.kind.empty() ||
-                                     isa<ParmVarDecl>(info.source_var) ||
-                                     state.alias_group(info.source_var).size() > 1 ||
-                                     has_rebind;
             if (track_alias) {
-                state.add_alias(dst, info.source_var);
+                if (info.source_slot->has_param_root()) {
+                    state.vars.try_emplace(info.source_slot, ResourceValue::unowned());
+                }
+                state.add_alias(dst, info.source_slot);
             }
             if (has_rebind) {
                 state.pending_rebinds[dst] = std::move(rebind_info);
             }
         } else if (info.has_resource) {
             state.vars[dst] = info.value;
-            if (info.adopted_var) {
-                state.adopted_from[dst] = AdoptedInfo{info.adopted_var, false, false};
+            if (info.adopted_slot) {
+                state.adopted_from[dst] = AdoptedInfo{info.adopted_slot, false, false};
             }
         } else {
             // Resetting to sentinel (-1, nullptr) or any unowned value -> Unowned.
-            if (is_init) {
-                if (dst->getType()->isIntegerType() || dst->getType()->isPointerType() ||
-                    dst->getType()->isRecordType()) {
+            if (dst->is_root()) {
+                if (is_init) {
+                    if (!dst->type.isNull() &&
+                        (dst->type->isIntegerType() || dst->type->isPointerType() ||
+                         dst->type->isRecordType())) {
+                        state.vars[dst] = ResourceValue::unowned();
+                    }
+                } else if (state.vars.count(dst)) {
                     state.vars[dst] = ResourceValue::unowned();
                 }
-            } else if (state.vars.count(dst)) {
-                state.vars[dst] = ResourceValue::unowned();
+            } else {
+                state.vars.erase(dst);
+            }
+        }
+    }
+
+    void assign_to_slot(const Slot* dst,
+                        const Expr* rhs,
+                        SourceLocation assign_loc,
+                        const FunctionDecl* fn,
+                        CfgState& state,
+                        bool diagnose,
+                        bool is_init) {
+        if (!dst) return;
+
+        // Check boolean guard assignment: `bool ok = (fd >= 0);` or `bool ok = try_acquire(&h);`
+        if (!dst->type.isNull() && dst->type->isBooleanType() && rhs) {
+            GuardInfo gi;
+            if (extract_guard(rhs, fn, state, gi) && gi.target != dst) {
+                state.bool_guards[dst] = gi;
+            } else {
+                state.bool_guards.erase(dst);
             }
         }
 
-        if (!new_contained.empty()) {
-            state.contained_vars[dst] = std::move(new_contained);
+        // Handle non-RAII aggregate/struct initialization or assignment via per-field sub-slots.
+        if (rhs && is_trackable_aggregate_type(dst->type)) {
+            llvm::SmallVector<FieldStep, 4> prefix;
+            llvm::SmallVector<SubSlotRhs, 4> new_subs;
+            if (collect_aggregate_rhs(rhs, fn, state, prefix, new_subs)) {
+                // Ensure the root slot exists for lifetime/exit bookkeeping if initializing.
+                if (is_init && dst->is_root()) {
+                    state.vars.try_emplace(dst, ResourceValue::unowned());
+                }
+                // Check if any field reads from a DIFFERENT existing sub-slot of `dst`
+                // (e.g., `p = Pair{p.b, p.a};` or `p = Pair{p.b, -1};`).
+                bool has_cross_self_read = false;
+                llvm::SmallVector<const Slot*, 4> target_slots;
+                target_slots.reserve(new_subs.size());
+                llvm::SmallPtrSet<const Slot*, 4> target_set;
+                for (const SubSlotRhs& sub : new_subs) {
+                    const Slot* ts = current_slots->get_subpath(dst, sub.suffix, sub.type);
+                    target_slots.push_back(ts);
+                    target_set.insert(ts);
+                    if (sub.info.source_slot && sub.info.source_slot->has_prefix(dst) &&
+                        sub.info.source_slot != ts) {
+                        has_cross_self_read = true;
+                    }
+                }
+
+                // Clear any whole-struct ownership on `dst` itself before setting sub-slots.
+                if (!is_init && state.get_slot(dst).may_be_open()) {
+                    if (!state.transfer_open_to_surviving_alias(dst) && diagnose) {
+                        emit_slot(assign_loc, DiagKind::Overwrite, kDiagOverwrite, dst);
+                    }
+                    state.invalidate_adoptions_for(dst);
+                    state.invalidate_pending_rebinds_for(dst);
+                    state.break_aliases_for(dst);
+                    state.invalidate_guards_for(dst);
+                    state.vars[dst] = ResourceValue::unowned();
+                }
+
+                if (!has_cross_self_read) {
+                    drop_old_sub_slots(dst, assign_loc, state, diagnose, is_init, &target_set);
+                    for (size_t i = 0; i < new_subs.size(); ++i) {
+                        const SubSlotRhs& sub = new_subs[i];
+                        assign_single_slot_info(target_slots[i], sub.info, assign_loc,
+                                                sub.expr_loc.isValid() ? sub.expr_loc : assign_loc,
+                                                state, diagnose, is_init);
+                    }
+                } else {
+                    // Snapshot external alias, pre-mutation alias root, & adoption before clearing.
+                    struct Snapshot {
+                        const Slot* target = nullptr;
+                        RhsInfo info;
+                        SourceLocation uac_loc;
+                        const Slot* orig_root = nullptr;
+                        const Slot* ext_alias = nullptr;
+                        bool has_adopted = false;
+                        AdoptedInfo adopted;
+                    };
+                    llvm::SmallVector<Snapshot, 4> snaps;
+                    snaps.reserve(new_subs.size());
+                    for (size_t i = 0; i < new_subs.size(); ++i) {
+                        const SubSlotRhs& sub = new_subs[i];
+                        Snapshot sn;
+                        sn.target = target_slots[i];
+                        sn.info = sub.info;
+                        sn.uac_loc = sub.expr_loc.isValid() ? sub.expr_loc : assign_loc;
+                        if (sub.info.source_slot) {
+                            sn.orig_root = state.alias_root(sub.info.source_slot);
+                            for (const Slot* m : state.alias_group(sub.info.source_slot)) {
+                                if (!m->has_prefix(dst) && state.vars.count(m)) {
+                                    if (!sn.ext_alias || CfgState::slot_less(m, sn.ext_alias)) {
+                                        sn.ext_alias = m;
+                                    }
+                                }
+                            }
+                            if (auto ad_it = state.adopted_from.find(sub.info.source_slot);
+                                ad_it != state.adopted_from.end()) {
+                                sn.has_adopted = true;
+                                sn.adopted = ad_it->second;
+                            }
+                        }
+                        snaps.push_back(std::move(sn));
+                    }
+
+                    // Warn overwrite only for old sub-slots NOT preserved by any new source.
+                    for (const Slot* old_sub : state.slots_with_prefix(dst, /*strict=*/true)) {
+                        bool preserved = false;
+                        for (const Snapshot& sn : snaps) {
+                            if (sn.info.source_slot &&
+                                state.are_aliased(old_sub, sn.info.source_slot)) {
+                                preserved = true;
+                                break;
+                            }
+                        }
+                        if (!is_init && !preserved) {
+                            if (!state.transfer_open_to_surviving_alias(old_sub)) {
+                                if (state.get_slot(old_sub).may_be_open() && diagnose) {
+                                    emit_slot(assign_loc, DiagKind::Overwrite, kDiagOverwrite,
+                                              old_sub);
+                                }
+                            }
+                        }
+                        state.invalidate_adoptions_for(old_sub);
+                        state.invalidate_pending_rebinds_for(old_sub);
+                        state.break_aliases_for(old_sub);
+                        state.invalidate_guards_for(old_sub);
+                        state.vars.erase(old_sub);
+                    }
+
+                    // Install snapshotted values into their new target sub-slots.
+                    for (size_t i = 0; i < snaps.size(); ++i) {
+                        const Snapshot& sn = snaps[i];
+                        if (sn.info.source_slot && !sn.info.from_rebind_call &&
+                            sn.info.value.may_be_closed()) {
+                            check_use_after_close(sn.info.source_slot, sn.uac_loc, state, diagnose);
+                        }
+                        const Slot* prior_same_source = nullptr;
+                        if (sn.orig_root) {
+                            for (size_t j = 0; j < i; ++j) {
+                                if (snaps[j].orig_root == sn.orig_root) {
+                                    prior_same_source = snaps[j].target;
+                                    break;
+                                }
+                            }
+                        }
+                        ResourceValue rv = sn.info.value;
+                        if (prior_same_source && rv.may_be_open()) {
+                            rv.bits = static_cast<uint8_t>((rv.bits & ~ResourceValue::BitOpen) |
+                                                           ResourceValue::BitEscaped);
+                        }
+                        state.vars[sn.target] = std::move(rv);
+                        if (prior_same_source) {
+                            state.add_alias(sn.target, prior_same_source);
+                        } else if (sn.ext_alias) {
+                            if (sn.info.value.may_be_open()) {
+                                for (const Slot* m : state.alias_group(sn.ext_alias)) {
+                                    auto it = state.vars.find(m);
+                                    if (it != state.vars.end() && it->second.may_be_open()) {
+                                        it->second.bits = static_cast<uint8_t>(
+                                            (it->second.bits & ~ResourceValue::BitOpen) |
+                                            ResourceValue::BitEscaped);
+                                    }
+                                }
+                            }
+                            state.add_alias(sn.target, sn.ext_alias);
+                        }
+                        if (sn.has_adopted) {
+                            state.adopted_from[sn.target] = sn.adopted;
+                        } else if (sn.info.adopted_slot) {
+                            state.adopted_from[sn.target] =
+                                AdoptedInfo{sn.info.adopted_slot, false, false};
+                        }
+                    }
+                }
+                return;
+            }
         }
+
+        const RhsInfo info = compute_rhs(rhs, fn, state);
+        // If overwriting an aggregate with a non-aggregate value (e.g., an empty aggregate
+        // variable or a fresh whole-struct resource), drop any stale strict sub-slots.
+        if (info.source_slot != dst &&
+            !(info.source_slot && state.are_aliased(dst, info.source_slot))) {
+            drop_old_sub_slots(dst, assign_loc, state, diagnose, is_init);
+        }
+        assign_single_slot_info(dst, info, assign_loc, assign_loc, state, diagnose, is_init);
     }
 
     // Evaluate side effects inside an argument passed to a releaser / escape / wrapper /
@@ -2996,7 +3415,7 @@ private:
                           const llvm::DenseSet<const CallExpr*>& consumed_calls) {
         arg = strip_wrappers(arg);
         if (!arg || unevaluated.count(arg) || cfg_stmts.count(arg)) return;
-        if (extract_local_var(arg, fn)) return;
+        if (extract_direct_slot(arg, fn, *current_slots)) return;
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(arg)) {
             if (!cast_expr->getType()->isVoidType()) {
                 eval_release_arg(cast_expr->getSubExpr(), fn, state, diagnose, cfg_stmts,
@@ -3055,22 +3474,17 @@ private:
                 if (cap.capturesVariable() && cap.getCaptureKind() == LCK_ByRef) {
                     // Capturing a local resource by reference does not transfer ownership and
                     // does not read the handle value yet (matching `int& r = fd;`).
-                    if (!extract_local_var(init, fn)) {
+                    if (!extract_direct_slot(init, fn, *current_slots)) {
                         eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
                                   false);
                     }
                     continue;
                 }
                 eval_release_arg(init, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls);
-                if (const VarDecl* vd =
-                        extract_result_local_var(init, fn, &state, /*resolve_member=*/true)) {
-                    escape_var(vd, init->getBeginLoc(), state, diagnose);
+                if (const Slot* slot = extract_result_slot(init, fn, *current_slots, &state)) {
+                    escape_slot(slot, init->getBeginLoc(), state, diagnose);
                 } else {
-                    CfgState::ContainedList captured;
-                    collect_contained_from_rhs(init, fn, state, captured);
-                    for (const auto& [field, member] : captured) {
-                        escape_var(member, init->getBeginLoc(), state, diagnose);
-                    }
+                    escape_return_expr(init, fn, state, diagnose);
                 }
             }
             return;
@@ -3083,22 +3497,23 @@ private:
                 if (!is_local_tracked_var(vd, fn)) {
                     if (is_local_ref_var(vd, fn)) {
                         if (const Expr* init = vd->getInit();
-                            init && !extract_local_var(init, fn)) {
+                            init && !extract_direct_slot(init, fn, *current_slots)) {
                             eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated,
                                       consumed_calls, false);
                         }
                     }
                     continue;
                 }
+                const Slot* dst = current_slots->get_root(vd);
                 const Expr* init = vd->getInit();
                 if (init) {
-                    if (!extract_local_var(init, fn)) {
+                    if (!extract_direct_slot(init, fn, *current_slots)) {
                         eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated,
                                   consumed_calls, false);
                     }
-                    assign_to_local(vd, init, vd->getLocation(), fn, state, diagnose, true);
+                    assign_to_slot(dst, init, vd->getLocation(), fn, state, diagnose, true);
                 } else {
-                    state.vars[vd] = ResourceValue::unowned();
+                    state.vars[dst] = ResourceValue::unowned();
                 }
                 if (const CXXRecordDecl* rec = vd->getType()->getAsCXXRecordDecl();
                     rec && is_raii_class(rec) && !rec->isLambda()) {
@@ -3130,36 +3545,35 @@ private:
                 const Expr* lhs = bin->getLHS();
                 const Expr* rhs = bin->getRHS();
 
-                // Evaluate RHS first (skipping direct bare DeclRefExpr to avoid duplicate UAC).
-                const VarDecl* rhs_var = extract_local_var(rhs, fn);
-                if (!rhs_var) {
+                // Evaluate RHS first (skipping direct bare/member slot to avoid duplicate UAC).
+                const Slot* rhs_slot = extract_direct_slot(rhs, fn, *current_slots);
+                if (!rhs_slot) {
                     eval_stmt(rhs, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
                               false);
                 }
 
-                if (const VarDecl* dst = extract_result_local_var(lhs, fn, &state)) {
-                    if (!extract_local_var(lhs, fn)) {
+                if (const Slot* dst = extract_result_slot(lhs, fn, *current_slots, &state)) {
+                    if (!extract_direct_slot(lhs, fn, *current_slots)) {
                         eval_release_arg(lhs, fn, state, diagnose, cfg_stmts, unevaluated,
                                          consumed_calls);
                     }
-                    assign_to_local(dst, rhs, bin->getOperatorLoc(), fn, state, diagnose, false);
+                    assign_to_slot(dst, rhs, bin->getOperatorLoc(), fn, state, diagnose, false);
                     if (current_escaped_cond_exprs && current_escaped_cond_exprs->count(bin)) {
-                        escape_var(dst, bin->getBeginLoc(), state, diagnose);
+                        escape_slot(dst, bin->getBeginLoc(), state, diagnose);
                     }
                 } else {
                     // Evaluate LHS subexpressions (e.g., `arr[i]` or `*ptr`).
                     eval_lhs_subexprs(lhs, fn, state, diagnose, cfg_stmts, unevaluated,
                                       consumed_calls);
-                    invalidate_member_contained(lhs, fn, state);
-                    if (is_escaping_lhs(lhs, fn)) {
+                    if (is_escaping_lhs(lhs, fn, *current_slots)) {
                         escape_lambda_releases_in_expr(rhs, state);
-                        if (rhs_var) {
-                            escape_var(rhs_var, rhs->getBeginLoc(), state, diagnose);
+                        if (rhs_slot) {
+                            escape_slot(rhs_slot, rhs->getBeginLoc(), state, diagnose);
                         } else {
                             escape_return_expr(rhs, fn, state, diagnose);
                         }
-                    } else if (rhs_var) {
-                        check_use_after_close(rhs_var, rhs->getBeginLoc(), state, diagnose);
+                    } else if (rhs_slot) {
+                        check_use_after_close(rhs_slot, rhs->getBeginLoc(), state, diagnose);
                     }
                 }
                 return;
@@ -3182,38 +3596,38 @@ private:
             return;
         }
 
-        // Overloaded `operator=` for custom handle structs
+        // Overloaded `operator=` for custom handle structs / trivial aggregates
         if (const auto* op = dyn_cast<CXXOperatorCallExpr>(s);
             op && op->getOperator() == OO_Equal && op->getNumArgs() >= 2) {
             const Expr* lhs = op->getArg(0);
             const Expr* rhs = op->getArg(1);
-            const VarDecl* rhs_var = extract_local_var(rhs, fn);
-            if (!rhs_var) {
+            const Slot* rhs_slot = extract_direct_slot(rhs, fn, *current_slots);
+            if (!rhs_slot) {
                 eval_stmt(rhs, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
             }
-            if (const VarDecl* dst = extract_result_local_var(lhs, fn, &state)) {
-                if (!extract_local_var(lhs, fn)) {
+            if (const Slot* dst = extract_result_slot(lhs, fn, *current_slots, &state)) {
+                if (!extract_direct_slot(lhs, fn, *current_slots)) {
                     eval_release_arg(lhs, fn, state, diagnose, cfg_stmts, unevaluated,
                                      consumed_calls);
                 }
-                assign_to_local(dst, rhs, op->getOperatorLoc(), fn, state, diagnose, false);
-                if (const CXXRecordDecl* dst_rec = dst->getType()->getAsCXXRecordDecl();
+                assign_to_slot(dst, rhs, op->getOperatorLoc(), fn, state, diagnose, false);
+                if (const CXXRecordDecl* dst_rec =
+                        !dst->type.isNull() ? dst->type->getAsCXXRecordDecl() : nullptr;
                     dst_rec && is_raii_class(dst_rec) && !dst_rec->isLambda()) {
                     escape_lambda_releases_in_expr(rhs, state);
                 }
                 if (current_escaped_cond_exprs && current_escaped_cond_exprs->count(op)) {
-                    escape_var(dst, op->getBeginLoc(), state, diagnose);
+                    escape_slot(dst, op->getBeginLoc(), state, diagnose);
                 }
             } else {
                 eval_lhs_subexprs(lhs, fn, state, diagnose, cfg_stmts, unevaluated,
                                   consumed_calls);
-                invalidate_member_contained(lhs, fn, state);
-                if (is_escaping_lhs(lhs, fn)) {
+                if (is_escaping_lhs(lhs, fn, *current_slots)) {
                     escape_lambda_releases_in_expr(rhs, state);
-                    if (rhs_var) escape_var(rhs_var, rhs->getBeginLoc(), state, diagnose);
+                    if (rhs_slot) escape_slot(rhs_slot, rhs->getBeginLoc(), state, diagnose);
                     else escape_return_expr(rhs, fn, state, diagnose);
-                } else if (rhs_var) {
-                    check_use_after_close(rhs_var, rhs->getBeginLoc(), state, diagnose);
+                } else if (rhs_slot) {
+                    check_use_after_close(rhs_slot, rhs->getBeginLoc(), state, diagnose);
                 }
             }
             return;
@@ -3247,7 +3661,8 @@ private:
                     if (const LambdaCaptureSummary* sum =
                             find_lambda_summary_for_type(op->getArg(0)->getType())) {
                         for (const VarDecl* vd : sum->ref_returned_vars) {
-                            escape_var(vd, call->getBeginLoc(), state, diagnose);
+                            escape_slot(current_slots->get_root(vd), call->getBeginLoc(), state,
+                                        diagnose);
                         }
                     }
                 }
@@ -3274,9 +3689,9 @@ private:
                 const Expr* arg0 = call->getArg(0);
                 eval_release_arg(arg0, fn, state, diagnose, cfg_stmts, unevaluated,
                                  consumed_calls);
-                if (const VarDecl* fd_var =
-                        extract_result_local_var(arg0, fn, &state, /*resolve_member=*/true)) {
-                    check_use_after_close(fd_var, arg0->getBeginLoc(), state, diagnose);
+                if (const Slot* fd_slot =
+                        extract_result_slot(arg0, fn, *current_slots, &state)) {
+                    check_use_after_close(fd_slot, arg0->getBeginLoc(), state, diagnose);
                 }
                 handled_arg[0] = true;
             }
@@ -3297,53 +3712,54 @@ private:
                     eval_release_arg(arg1, fn, state, diagnose, cfg_stmts, unevaluated,
                                      consumed_calls);
                     handled_arg[1] = true;
-                    if (const VarDecl* dst_var = extract_result_local_var(arg1, fn, &state)) {
-                    const auto saved = capture_group_states(dst_var, state);
-                    state.invalidate_guards_for(dst_var);
-                    state.invalidate_pending_rebinds_for(dst_var);
-                    const auto group = state.alias_group(dst_var);
-                    if (isa<ParmVarDecl>(dst_var)) {
-                        for (const VarDecl* m : group) {
-                            auto it = state.vars.find(m);
-                            if (it != state.vars.end()) {
-                                if (it->second.may_be_closed()) {
-                                    it->second.bits = static_cast<uint8_t>(
-                                        (it->second.bits & ~ResourceValue::BitClosed) |
-                                        ResourceValue::BitUnowned);
-                                }
-                                if (it->second.kind.empty()) it->second.kind = "fd";
-                            }
-                        }
-                    } else {
-                        bool any_open = false;
-                        for (const VarDecl* m : group) {
-                            if (state.get_var(m).may_be_open()) any_open = true;
-                        }
-                        if (any_open) {
-                            for (const VarDecl* m : group) {
+                    if (const Slot* dst_slot =
+                            extract_result_slot(arg1, fn, *current_slots, &state)) {
+                        const auto saved = capture_group_states(dst_slot, state);
+                        state.invalidate_guards_for(dst_slot);
+                        state.invalidate_pending_rebinds_for(dst_slot);
+                        const auto group = state.alias_group(dst_slot);
+                        if (dst_slot->has_param_root()) {
+                            for (const Slot* m : group) {
                                 auto it = state.vars.find(m);
                                 if (it != state.vars.end()) {
-                                    it->second.bits = static_cast<uint8_t>(
-                                        it->second.bits & ~ResourceValue::BitClosed);
-                                    if (it->second.bits == 0) {
-                                        it->second.bits = ResourceValue::BitEscaped;
+                                    if (it->second.may_be_closed()) {
+                                        it->second.bits = static_cast<uint8_t>(
+                                            (it->second.bits & ~ResourceValue::BitClosed) |
+                                            ResourceValue::BitUnowned);
                                     }
                                     if (it->second.kind.empty()) it->second.kind = "fd";
                                 }
                             }
                         } else {
-                            for (const VarDecl* m : group) {
-                                if (m == dst_var) {
-                                    state.vars[m] = ResourceValue::open("fd");
-                                } else {
-                                    state.vars[m] = ResourceValue::escaped("fd");
+                            bool any_open = false;
+                            for (const Slot* m : group) {
+                                if (state.get_slot(m).may_be_open()) any_open = true;
+                            }
+                            if (any_open) {
+                                for (const Slot* m : group) {
+                                    auto it = state.vars.find(m);
+                                    if (it != state.vars.end()) {
+                                        it->second.bits = static_cast<uint8_t>(
+                                            it->second.bits & ~ResourceValue::BitClosed);
+                                        if (it->second.bits == 0) {
+                                            it->second.bits = ResourceValue::BitEscaped;
+                                        }
+                                        if (it->second.kind.empty()) it->second.kind = "fd";
+                                    }
+                                }
+                            } else {
+                                for (const Slot* m : group) {
+                                    if (m == dst_slot) {
+                                        state.vars[m] = ResourceValue::open("fd");
+                                    } else {
+                                        state.vars[m] = ResourceValue::escaped("fd");
+                                    }
                                 }
                             }
                         }
-                    }
-                    state.pending_rebinds[dst_var] = PendingRebindInfo{
-                        dst_var, RebindFailureAction::RestoreTarget, saved,
-                        /*direct_call=*/true, /*overwritten_var=*/nullptr, SourceLocation()};
+                        state.pending_rebinds[dst_slot] = PendingRebindInfo{
+                            dst_slot, RebindFailureAction::RestoreTarget, saved,
+                            /*direct_call=*/true, /*overwritten_slot=*/nullptr, SourceLocation()};
                     }
                 }
             }
@@ -3355,20 +3771,21 @@ private:
                 eval_release_arg(arg0, fn, state, diagnose, cfg_stmts, unevaluated,
                                  consumed_calls);
                 handled_arg[0] = true;
-                if (const VarDecl* fd_var = extract_result_local_var(arg0, fn, &state)) {
-                    check_use_after_close(fd_var, arg0->getBeginLoc(), state, diagnose);
-                    if (state.get_var(fd_var).bits != ResourceValue::BitClosed) {
-                        const auto saved = capture_group_states(fd_var, state);
-                        state.invalidate_pending_rebinds_for(fd_var);
-                        for (const VarDecl* m : state.alias_group(fd_var)) {
+                if (const Slot* fd_slot =
+                        extract_result_slot(arg0, fn, *current_slots, &state)) {
+                    check_use_after_close(fd_slot, arg0->getBeginLoc(), state, diagnose);
+                    if (state.get_slot(fd_slot).bits != ResourceValue::BitClosed) {
+                        const auto saved = capture_group_states(fd_slot, state);
+                        state.invalidate_pending_rebinds_for(fd_slot);
+                        for (const Slot* m : state.alias_group(fd_slot)) {
                             auto it = state.vars.find(m);
                             if (it != state.vars.end() && it->second.kind.empty()) {
                                 it->second.kind = "fd";
                             }
                         }
-                        state.pending_rebinds[fd_var] = PendingRebindInfo{
-                            fd_var, RebindFailureAction::RestoreTarget, saved,
-                            /*direct_call=*/true, /*overwritten_var=*/nullptr, SourceLocation()};
+                        state.pending_rebinds[fd_slot] = PendingRebindInfo{
+                            fd_slot, RebindFailureAction::RestoreTarget, saved,
+                            /*direct_call=*/true, /*overwritten_slot=*/nullptr, SourceLocation()};
                     }
                 }
             }
@@ -3380,23 +3797,23 @@ private:
                 eval_release_arg(arg2, fn, state, diagnose, cfg_stmts, unevaluated,
                                  consumed_calls);
                 handled_arg[2] = true;
-                if (const VarDecl* stream_var =
-                        extract_result_local_var(arg2, fn, &state, /*resolve_member=*/true)) {
-                    const ResourceValue rv = state.get_var(stream_var);
+                if (const Slot* stream_slot =
+                        extract_result_slot(arg2, fn, *current_slots, &state)) {
+                    const ResourceValue rv = state.get_slot(stream_slot);
                     if (rv.may_be_closed()) {
-                        check_use_after_close(stream_var, arg2->getBeginLoc(), state, diagnose);
+                        check_use_after_close(stream_slot, arg2->getBeginLoc(), state, diagnose);
                     } else if (!rv.kind.empty() && rv.kind != "FILE") {
                         if (diagnose) {
-                            emit(call->getBeginLoc(), DiagKind::Mismatch, kDiagMismatch,
-                                 stream_var->getLocation());
+                            emit_slot(call->getBeginLoc(), DiagKind::Mismatch, kDiagMismatch,
+                                      stream_slot);
                         }
                     }
                     if (rv.bits != ResourceValue::BitClosed) {
                         // freopen closes any underlying fd adopted via fdopen (even on failure)
                         // and disassociates the stream from that old descriptor.
                         bool adopted_already_closed = false;
-                        llvm::SmallVector<std::pair<const VarDecl*, bool>, 2> adopted_to_close;
-                        for (const VarDecl* m : state.alias_group(stream_var)) {
+                        llvm::SmallVector<std::pair<const Slot*, bool>, 2> adopted_to_close;
+                        for (const Slot* m : state.alias_group(stream_slot)) {
                             if (auto it = state.adopted_from.find(m);
                                 it != state.adopted_from.end()) {
                                 if (it->second.src_closed) adopted_already_closed = true;
@@ -3408,17 +3825,17 @@ private:
                             }
                         }
                         if (adopted_already_closed && diagnose) {
-                            emit(call->getBeginLoc(), DiagKind::DoubleRelease, kDiagDoubleRelease,
-                                 stream_var->getLocation());
+                            emit_slot(call->getBeginLoc(), DiagKind::DoubleRelease,
+                                      kDiagDoubleRelease, stream_slot);
                         }
                         for (const auto& [src_fd, confirmed] : adopted_to_close) {
                             close_adopted_fd_group(src_fd, confirmed, state);
                         }
 
-                        const auto saved = capture_group_states(stream_var, state);
-                        state.invalidate_guards_for(stream_var);
-                        state.invalidate_pending_rebinds_for(stream_var);
-                        for (const VarDecl* m : state.alias_group(stream_var)) {
+                        const auto saved = capture_group_states(stream_slot, state);
+                        state.invalidate_guards_for(stream_slot);
+                        state.invalidate_pending_rebinds_for(stream_slot);
+                        for (const Slot* m : state.alias_group(stream_slot)) {
                             auto it = state.vars.find(m);
                             if (it != state.vars.end()) {
                                 if (it->second.may_be_open() && it->second.may_be_closed()) {
@@ -3430,9 +3847,9 @@ private:
                                 }
                             }
                         }
-                        state.pending_rebinds[stream_var] = PendingRebindInfo{
-                            stream_var, RebindFailureAction::CloseTarget, saved,
-                            /*direct_call=*/true, /*overwritten_var=*/nullptr, SourceLocation()};
+                        state.pending_rebinds[stream_slot] = PendingRebindInfo{
+                            stream_slot, RebindFailureAction::CloseTarget, saved,
+                            /*direct_call=*/true, /*overwritten_slot=*/nullptr, SourceLocation()};
                     }
                 }
             }
@@ -3459,12 +3876,12 @@ private:
                     if (!esc_ann.empty()) {
                         eval_release_arg(arg, fn, state, diagnose, cfg_stmts, unevaluated,
                                          consumed_calls);
-                        if (const VarDecl* vd = extract_result_local_var(
-                                arg, fn, &state, /*resolve_member=*/true)) {
-                            check_use_after_close(vd, arg->getBeginLoc(), state, diagnose);
-                            const ResourceValue rv = state.get_var(vd);
+                        if (const Slot* slot =
+                                extract_result_slot(arg, fn, *current_slots, &state)) {
+                            check_use_after_close(slot, arg->getBeginLoc(), state, diagnose);
+                            const ResourceValue rv = state.get_slot(slot);
                             if (esc_ann.empty() || rv.kind.empty() || rv.kind == esc_ann) {
-                                escape_var(vd, arg->getBeginLoc(), state, diagnose);
+                                escape_slot(slot, arg->getBeginLoc(), state, diagnose);
                             }
                         } else {
                             escape_return_expr(arg, fn, state, diagnose);
@@ -3475,23 +3892,19 @@ private:
 
                     const llvm::StringRef acq_ann = find_param_annotation(callee, p, kAcquirePrefix);
                     if (!acq_ann.empty()) {
-                        if (const VarDecl* vd = extract_out_param_var(arg, param, fn)) {
-                            const VarDecl* transferred_agg = nullptr;
-                            if (!state.transfer_open_to_surviving_alias(vd)) {
-                                transferred_agg =
-                                    state.transfer_open_to_containing_aggregate(vd);
-                                if (!transferred_agg && state.get_var(vd).may_be_open() &&
-                                    diagnose) {
-                                    emit(call->getBeginLoc(), DiagKind::Overwrite, kDiagOverwrite,
-                                         vd->getLocation());
+                        if (const Slot* slot = extract_out_param_slot(arg, param, fn)) {
+                            drop_old_sub_slots(slot, call->getBeginLoc(), state, diagnose, false);
+                            if (!state.transfer_open_to_surviving_alias(slot)) {
+                                if (state.get_slot(slot).may_be_open() && diagnose) {
+                                    emit_slot(call->getBeginLoc(), DiagKind::Overwrite,
+                                              kDiagOverwrite, slot);
                                 }
                             }
-                            state.invalidate_contained_for(vd, transferred_agg);
-                            state.invalidate_adoptions_for(vd);
-                            state.invalidate_pending_rebinds_for(vd);
-                            state.break_aliases_for(vd);
-                            state.invalidate_guards_for(vd);
-                            state.vars[vd] = ResourceValue::open(acq_ann);
+                            state.invalidate_adoptions_for(slot);
+                            state.invalidate_pending_rebinds_for(slot);
+                            state.break_aliases_for(slot);
+                            state.invalidate_guards_for(slot);
+                            state.vars[slot] = ResourceValue::open(acq_ann);
                             handled_arg[a] = true;
                             continue;
                         }
@@ -3503,11 +3916,11 @@ private:
             for (unsigned a = 0; a < call->getNumArgs(); ++a) {
                 if (handled_arg[a]) continue;
                 const Expr* arg = call->getArg(a);
-                // Passing `&v` to a non-const pointer param may be an unannotated out-param;
-                // do not report use-after-close on `&v`.
+                // Passing `&v` / `&h.fd` to a non-const pointer param may be an unannotated
+                // out-param; do not report use-after-close on `&v`.
                 if (const auto* un = dyn_cast<UnaryOperator>(strip_wrappers(arg));
                     un && un->getOpcode() == UO_AddrOf) {
-                    if (extract_local_var(un->getSubExpr(), fn)) continue;
+                    if (extract_direct_slot(un->getSubExpr(), fn, *current_slots)) continue;
                 }
                 eval_stmt(arg, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
             }
@@ -3515,7 +3928,7 @@ private:
             // Check discarded return value of an acquirer call.
             const bool is_discarded_freopen_temp =
                 callee && is_freopen_fn(callee) && call->getNumArgs() >= 3 &&
-                !extract_result_local_var(call->getArg(2), fn, &state, /*resolve_member=*/true) &&
+                !extract_result_slot(call->getArg(2), fn, *current_slots, &state) &&
                 compute_rhs(call->getArg(2), fn, state).has_resource;
             if (callee &&
                 (!acquire_return_kind(call, context).empty() || is_discarded_freopen_temp) &&
@@ -3536,7 +3949,7 @@ private:
                                                 decl->isCopyOrMoveConstructor();
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                 const Expr* arg = ctor->getArg(i);
-                const VarDecl* direct_vd = extract_local_var(arg, fn);
+                const Slot* direct_slot = extract_direct_slot(arg, fn, *current_slots);
                 if (!is_lambda_copy_or_move) {
                     escape_lambda_releases_in_expr(arg, state);
                 }
@@ -3552,12 +3965,12 @@ private:
                     if (!esc_ann.empty()) {
                         eval_release_arg(arg, fn, state, diagnose, cfg_stmts, unevaluated,
                                          consumed_calls);
-                        if (const VarDecl* vd = extract_result_local_var(
-                                arg, fn, &state, /*resolve_member=*/true)) {
-                            check_use_after_close(vd, arg->getBeginLoc(), state, diagnose);
-                            const ResourceValue rv = state.get_var(vd);
+                        if (const Slot* slot =
+                                extract_result_slot(arg, fn, *current_slots, &state)) {
+                            check_use_after_close(slot, arg->getBeginLoc(), state, diagnose);
+                            const ResourceValue rv = state.get_slot(slot);
                             if (esc_ann.empty() || rv.kind.empty() || rv.kind == esc_ann) {
-                                escape_var(vd, arg->getBeginLoc(), state, diagnose);
+                                escape_slot(slot, arg->getBeginLoc(), state, diagnose);
                             }
                         } else {
                             escape_return_expr(arg, fn, state, diagnose);
@@ -3568,17 +3981,17 @@ private:
                 if (raii) {
                     eval_release_arg(arg, fn, state, diagnose, cfg_stmts, unevaluated,
                                      consumed_calls);
-                    if (const VarDecl* vd =
-                            extract_result_local_var(arg, fn, &state, /*resolve_member=*/true)) {
-                        escape_var(vd, arg->getBeginLoc(), state, diagnose);
+                    if (const Slot* slot =
+                            extract_result_slot(arg, fn, *current_slots, &state)) {
+                        escape_slot(slot, arg->getBeginLoc(), state, diagnose);
                     } else {
                         escape_return_expr(arg, fn, state, diagnose);
                     }
                 } else if (decl && !raii && decl->isCopyOrMoveConstructor() &&
-                           ctor->getNumArgs() == 1 && direct_vd) {
+                           ctor->getNumArgs() == 1 && direct_slot) {
                     if (current_escaped_cond_exprs &&
                         current_escaped_cond_exprs->count(strip_wrappers(arg))) {
-                        escape_var(direct_vd, arg->getBeginLoc(), state, diagnose);
+                        escape_slot(direct_slot, arg->getBeginLoc(), state, diagnose);
                     }
                     // Copy/move of a non-RAII handle is handled by VarDecl init / assignment.
                     continue;
@@ -3594,14 +4007,18 @@ private:
         if (const auto* init_list = dyn_cast<InitListExpr>(s)) {
             const CXXRecordDecl* rec = init_list->getType()->getAsCXXRecordDecl();
             const bool escapes = is_raii_class(rec) || init_list->getType()->isArrayType();
-            for (const Expr* init : init_list->inits()) {
+            const InitListExpr* sem =
+                (init_list->isSyntacticForm() && init_list->getSemanticForm())
+                    ? init_list->getSemanticForm()
+                    : init_list;
+            for (const Expr* init : sem->inits()) {
                 if (escapes) {
                     escape_lambda_releases_in_expr(init, state);
                     eval_release_arg(init, fn, state, diagnose, cfg_stmts, unevaluated,
                                      consumed_calls);
-                    if (const VarDecl* vd =
-                            extract_result_local_var(init, fn, &state, /*resolve_member=*/true)) {
-                        escape_var(vd, init->getBeginLoc(), state, diagnose);
+                    if (const Slot* slot =
+                            extract_result_slot(init, fn, *current_slots, &state)) {
+                        escape_slot(slot, init->getBeginLoc(), state, diagnose);
                     } else {
                         escape_return_expr(init, fn, state, diagnose);
                     }
@@ -3628,8 +4045,8 @@ private:
                 return;
             }
             if (un->getOpcode() == UO_Deref) {
-                if (const VarDecl* vd = extract_local_var(un->getSubExpr(), fn)) {
-                    check_use_after_close(vd, un->getBeginLoc(), state, diagnose);
+                if (const Slot* slot = extract_direct_slot(un->getSubExpr(), fn, *current_slots)) {
+                    check_use_after_close(slot, un->getBeginLoc(), state, diagnose);
                     return;
                 }
             }
@@ -3638,13 +4055,26 @@ private:
             return;
         }
 
-        // Member access (`f->field`)
+        // Member access (`f->field` or tracked local aggregate `h.fd` / `o.inner.fd`)
         if (const auto* mem = dyn_cast<MemberExpr>(s)) {
             if (mem->isArrow()) {
-                if (const VarDecl* vd = extract_local_var(mem->getBase(), fn)) {
-                    check_use_after_close(vd, mem->getBeginLoc(), state, diagnose);
+                if (const Slot* slot = extract_direct_slot(mem->getBase(), fn, *current_slots)) {
+                    check_use_after_close(slot, mem->getBeginLoc(), state, diagnose);
                     return;
                 }
+            } else if (const Slot* slot = extract_direct_slot(mem, fn, *current_slots)) {
+                if (current_escaped_cond_exprs && current_escaped_cond_exprs->count(mem)) {
+                    escape_slot(slot, mem->getBeginLoc(), state, diagnose);
+                } else if (current_release_arg_commas && current_release_arg_commas->count(mem)) {
+                    // Direct handle operand of a releaser/dup2 dst; double-close is checked
+                    // by the consumer without emitting a redundant use-after-close warning.
+                } else if (!in_comparison) {
+                    check_use_after_close(slot, mem->getBeginLoc(), state, diagnose);
+                    if (const Slot* root = current_slots->get_root(slot->var); root != slot) {
+                        check_use_after_close(root, mem->getBeginLoc(), state, diagnose);
+                    }
+                }
+                return;
             }
             eval_stmt(mem->getBase(), fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
                       false);
@@ -3653,8 +4083,8 @@ private:
 
         // Subscript (`f[0]`)
         if (const auto* sub = dyn_cast<ArraySubscriptExpr>(s)) {
-            if (const VarDecl* vd = extract_local_var(sub->getBase(), fn)) {
-                check_use_after_close(vd, sub->getBeginLoc(), state, diagnose);
+            if (const Slot* slot = extract_direct_slot(sub->getBase(), fn, *current_slots)) {
+                check_use_after_close(slot, sub->getBeginLoc(), state, diagnose);
             } else {
                 eval_stmt(sub->getBase(), fn, state, diagnose, cfg_stmts, unevaluated,
                           consumed_calls, false);
@@ -3667,14 +4097,14 @@ private:
         // Bare DeclRefExpr (rvalue read of a closed variable outside comparisons/null checks,
         // or selected branch handle inside an escaping ConditionalOperator).
         if (const auto* ref = dyn_cast<DeclRefExpr>(s)) {
-            if (const VarDecl* vd = extract_local_var(ref, fn)) {
+            if (const Slot* slot = extract_direct_slot(ref, fn, *current_slots)) {
                 if (current_escaped_cond_exprs && current_escaped_cond_exprs->count(ref)) {
-                    escape_var(vd, ref->getBeginLoc(), state, diagnose);
+                    escape_slot(slot, ref->getBeginLoc(), state, diagnose);
                 } else if (current_release_arg_commas && current_release_arg_commas->count(ref)) {
                     // Direct handle operand of a releaser/dup2 dst; double-close is checked
                     // by the consumer without emitting a redundant use-after-close warning.
                 } else if (!in_comparison) {
-                    check_use_after_close(vd, ref->getBeginLoc(), state, diagnose);
+                    check_use_after_close(slot, ref->getBeginLoc(), state, diagnose);
                 }
             }
             return;
@@ -3735,34 +4165,35 @@ private:
                 escape_var_if_open(target, state);
             }
         }
-        const VarDecl* transferred_agg = nullptr;
-        if (!state.transfer_open_to_surviving_alias(vd)) {
-            transferred_agg = state.transfer_open_to_containing_aggregate(vd);
-            if (!transferred_agg) {
-                auto it = state.vars.find(vd);
+        const Stmt* trigger = le.getTriggerStmt();
+        SourceLocation loc = vd->getLocation();
+        if (trigger) {
+            if (isa<ReturnStmt>(trigger) || isa<BreakStmt>(trigger) ||
+                isa<ContinueStmt>(trigger) || isa<GotoStmt>(trigger)) {
+                loc = trigger->getBeginLoc();
+            } else {
+                loc = trigger->getEndLoc();
+            }
+        }
+        const auto var_slots = state.all_slots_for_var(vd);
+        for (const Slot* slot : var_slots) {
+            if (!state.transfer_open_to_surviving_alias(slot, /*skip_var=*/vd)) {
+                auto it = state.vars.find(slot);
                 if (it != state.vars.end() && it->second.may_be_open()) {
                     if (diagnose) {
-                        const Stmt* trigger = le.getTriggerStmt();
-                        SourceLocation loc = vd->getLocation();
-                        if (trigger) {
-                            if (isa<ReturnStmt>(trigger) || isa<BreakStmt>(trigger) ||
-                                isa<ContinueStmt>(trigger) || isa<GotoStmt>(trigger)) {
-                                loc = trigger->getBeginLoc();
-                            } else {
-                                loc = trigger->getEndLoc();
-                            }
-                        }
-                        emit(loc, DiagKind::Leak, kDiagLeak, vd->getLocation());
+                        emit_slot(loc, DiagKind::Leak, kDiagLeak, slot);
                     }
                 }
             }
         }
-        state.invalidate_contained_for(vd, transferred_agg);
-        state.invalidate_adoptions_for(vd);
-        state.invalidate_pending_rebinds_for(vd);
-        state.break_aliases_for(vd);
-        state.invalidate_guards_for(vd);
-        state.vars.erase(vd);
+        for (const Slot* slot : var_slots) {
+            state.invalidate_adoptions_for(slot, /*skip_var=*/vd);
+            state.invalidate_pending_rebinds_for(slot);
+            state.break_aliases_for(slot);
+            state.invalidate_guards_for(slot);
+            state.bool_guards.erase(slot);
+            state.vars.erase(slot);
+        }
     }
 
     void refine_edge(const CFGBlock* block,
@@ -3798,24 +4229,24 @@ private:
             rb_it != edge_state.pending_rebinds.end() &&
             (!rb_it->second.direct_call || guard.from_direct_call)) {
             const PendingRebindInfo info = rb_it->second;
-            for (const VarDecl* m : group) {
+            for (const Slot* m : group) {
                 edge_state.pending_rebinds.erase(m);
             }
             edge_state.pending_rebinds.erase(guard.target);
 
             if (!is_valid_branch) {
                 if (!info.direct_call) {
-                    llvm::SmallVector<const VarDecl*, 4> ret_vars;
-                    for (const VarDecl* m : group) {
-                        if (!info.has_saved_var(m) || m == info.overwritten_var) {
-                            ret_vars.push_back(m);
+                    llvm::SmallVector<const Slot*, 4> ret_slots;
+                    for (const Slot* m : group) {
+                        if (!info.has_saved_slot(m) || m == info.overwritten_slot) {
+                            ret_slots.push_back(m);
                         }
                     }
-                    for (const VarDecl* rv_var : ret_vars) {
-                        edge_state.break_aliases_for(rv_var);
-                        edge_state.invalidate_guards_for(rv_var);
-                        if (edge_state.vars.count(rv_var)) {
-                            edge_state.vars[rv_var] = ResourceValue::unowned();
+                    for (const Slot* rv_slot : ret_slots) {
+                        edge_state.break_aliases_for(rv_slot);
+                        edge_state.invalidate_guards_for(rv_slot);
+                        if (edge_state.vars.count(rv_slot)) {
+                            edge_state.vars[rv_slot] = ResourceValue::unowned();
                         }
                     }
                 }
@@ -3823,9 +4254,9 @@ private:
                 if (info.on_failure == RebindFailureAction::RestoreTarget) {
                     bool lost_open = false;
                     std::string lost_kind;
-                    const VarDecl* surviving_target = nullptr;
+                    const Slot* surviving_target = nullptr;
                     for (const auto& [sv, saved_rv] : info.saved_states) {
-                        if (!info.direct_call && sv == info.overwritten_var) {
+                        if (!info.direct_call && sv == info.overwritten_slot) {
                             if (saved_rv.may_be_open()) {
                                 lost_open = true;
                                 lost_kind = saved_rv.kind;
@@ -3849,15 +4280,14 @@ private:
                             const SourceLocation diag_loc =
                                 info.assign_loc.isValid() ? info.assign_loc
                                                           : term_stmt->getBeginLoc();
-                            const VarDecl* key_var =
-                                info.overwritten_var ? info.overwritten_var : guard.target;
-                            emit(diag_loc, DiagKind::Overwrite, kDiagOverwrite,
-                                 key_var->getLocation());
+                            const Slot* key_slot =
+                                info.overwritten_slot ? info.overwritten_slot : guard.target;
+                            emit_slot(diag_loc, DiagKind::Overwrite, kDiagOverwrite, key_slot);
                         }
                     }
                 } else {
                     for (const auto& [sv, _] : info.saved_states) {
-                        if (!info.direct_call && sv == info.overwritten_var) {
+                        if (!info.direct_call && sv == info.overwritten_slot) {
                             continue;
                         }
                         if (edge_state.vars.count(sv)) {
@@ -3870,7 +4300,7 @@ private:
             }
         }
 
-        for (const VarDecl* member : group) {
+        for (const Slot* member : group) {
             auto it = edge_state.vars.find(member);
             if (it == edge_state.vars.end()) continue;
             if (is_valid_branch) {
@@ -3884,8 +4314,8 @@ private:
         // on the valid branch (non-null), transition the source fd to Escaped and retain the
         // confirmed adoption link so releasing the wrapper closes the underlying fd;
         // on the invalid branch (null), drop the adoption so the source fd retains Open ownership.
-        llvm::SmallVector<const VarDecl*, 2> adopted_sources;
-        for (const VarDecl* member : group) {
+        llvm::SmallVector<const Slot*, 2> adopted_sources;
+        for (const Slot* member : group) {
             if (auto ad_it = edge_state.adopted_from.find(member);
                 ad_it != edge_state.adopted_from.end()) {
                 if (is_valid_branch) {
@@ -3900,8 +4330,8 @@ private:
                 }
             }
         }
-        for (const VarDecl* src_fd : adopted_sources) {
-            for (const VarDecl* fd_member : edge_state.alias_group(src_fd)) {
+        for (const Slot* src_fd : adopted_sources) {
+            for (const Slot* fd_member : edge_state.alias_group(src_fd)) {
                 auto it = edge_state.vars.find(fd_member);
                 if (it != edge_state.vars.end() && it->second.may_be_open()) {
                     it->second.bits = static_cast<uint8_t>(
@@ -3916,15 +4346,24 @@ private:
         Stmt* body = fn->getBody();
         if (!body) return;
 
+        SlotPool slots;
+        struct SlotPoolGuard {
+            SlotPool*& slot;
+            SlotPool* prev;
+            SlotPoolGuard(SlotPool*& slot, SlotPool* next) : slot(slot), prev(slot) { slot = next; }
+            ~SlotPoolGuard() { slot = prev; }
+        } slot_pool_guard(current_slots, &slots);
+
         llvm::DenseSet<const Stmt*> unevaluated;
         UnevaluatedStmtCollector(unevaluated).TraverseStmt(body);
 
         llvm::DenseSet<const CallExpr*> consumed_calls;
         llvm::DenseSet<const Stmt*> release_arg_commas;
-        ConsumedAcquirerCollector(context, fn, consumed_calls, release_arg_commas, unevaluated)
-            .TraverseStmt(body);
+        ConsumedAcquirerCollector consumed_collector(context, fn, slots, consumed_calls,
+                                                     release_arg_commas, unevaluated);
+        consumed_collector.TraverseStmt(body);
         llvm::DenseSet<const Stmt*> escaped_cond_exprs;
-        EscapedCondBranchCollector(fn, escaped_cond_exprs, unevaluated).TraverseStmt(body);
+        EscapedCondBranchCollector(fn, slots, escaped_cond_exprs, unevaluated).TraverseStmt(body);
         llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary> lambda_summaries;
         LambdaSummaryCollector(fn, lambda_summaries, unevaluated).TraverseStmt(body);
         struct EscapedCondGuard {
@@ -3953,13 +4392,7 @@ private:
         if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
             for (const CXXCtorInitializer* init : ctor->inits()) {
                 if (const Expr* e = init ? init->getInit() : nullptr) {
-                    const Expr* stripped = strip_wrappers(e);
-                    if (const auto* call = dyn_cast_or_null<CallExpr>(stripped)) {
-                        if (!acquire_return_kind(call, context).empty() ||
-                            is_freopen_fn(call->getDirectCallee())) {
-                            consumed_calls.insert(call);
-                        }
-                    }
+                    consumed_collector.mark_consumed_expr(e);
                 }
             }
         }
@@ -4006,7 +4439,7 @@ private:
         in_states[entry_bid].initialized = true;
         for (const ParmVarDecl* param : fn->parameters()) {
             if (param && is_local_tracked_var(param, fn)) {
-                in_states[entry_bid].vars[param] = ResourceValue::unowned();
+                in_states[entry_bid].vars[slots.get_root(param)] = ResourceValue::unowned();
             }
         }
 
@@ -4104,16 +4537,19 @@ private:
                 }
             }
 
-            // Safety net at CFG Exit block for any open local variable or by-value parameter
+            // Safety net at CFG Exit block for any open local slot or by-value parameter
             // without CFGLifetimeEnds. Incoming parameters start Unowned, so a by-value
             // ParmVarDecl can only carry BitOpen if a resource was acquired or transferred into
             // it inside the function; reference parameters escape to the caller.
             if (b == &cfg->getExit()) {
-                for (const auto& [vd, rv] : cur.vars) {
-                    if (isa<ParmVarDecl>(vd) && vd->getType()->isReferenceType()) continue;
-                    if (rv.may_be_open()) {
-                        emit(body->getEndLoc(), DiagKind::Leak, kDiagLeak, vd->getLocation());
-                    }
+                llvm::SmallVector<const Slot*, 8> open_slots;
+                for (const auto& [slot, rv] : cur.vars) {
+                    if (slot->has_param_root() && slot->var->getType()->isReferenceType()) continue;
+                    if (rv.may_be_open()) open_slots.push_back(slot);
+                }
+                std::sort(open_slots.begin(), open_slots.end(), CfgState::slot_less);
+                for (const Slot* slot : open_slots) {
+                    emit_slot(body->getEndLoc(), DiagKind::Leak, kDiagLeak, slot);
                 }
             }
         }

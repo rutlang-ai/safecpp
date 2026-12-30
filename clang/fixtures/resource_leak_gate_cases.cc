@@ -14191,3 +14191,575 @@ void ok_r33_pointer_and_custom_handle_preserving_guards() {
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------------------
+// Round 34 regressions:
+// 1. Preserve resource identity only through value-preserving conversions
+//    (initialization/assignment, release args, return/escape, lambdas,
+//    aggregates, constructors, std::exchange, fdopen/dup2).
+// 2. Refine every annotated output of a boolean acquisition call (direct
+//    conditions, saved boolean guards, 3+ mixed outputs, struct fields,
+//    partial invalidation, member methods, short-circuit conditions).
+// ---------------------------------------------------------------------------
+
+SAFECPP_ACQUIRE_RESOURCE("h64_r34") long acquire_h64_r34();
+void release_h64_r34(SAFECPP_RELEASE_RESOURCE("h64_r34") long h);
+void escape_u8_r34(SAFECPP_ESCAPE_RESOURCE("fd") unsigned char h);
+
+bool acquire_pair_r34(SAFECPP_ACQUIRE_RESOURCE("fd") int* a,
+                      SAFECPP_ACQUIRE_RESOURCE("fd") int* b);
+bool acquire_triple_mixed_r34(int* meta,
+                              SAFECPP_ACQUIRE_RESOURCE("fd") int* a,
+                              int* flags,
+                              SAFECPP_ACQUIRE_RESOURCE("FILE") FILE** f,
+                              SAFECPP_ACQUIRE_RESOURCE("gpu") GpuHandle*& g);
+
+struct PairFactoryR34 {
+    bool acquire_pair(SAFECPP_ACQUIRE_RESOURCE("fd") int* a,
+                      SAFECPP_ACQUIRE_RESOURCE("fd") int* b);
+};
+
+namespace {
+
+unsigned char g_u8_r34 = 0;
+
+struct NarrowBoxR34 {
+    unsigned char fd;
+};
+
+struct NarrowCtorBoxR34 {
+    unsigned char fd;
+    NarrowCtorBoxR34(int f) : fd(f) {}
+};
+
+struct NarrowDmiBoxR34 {
+    int fd = open("a", 0);
+    unsigned char copy = fd;
+};
+
+struct NarrowRaiiR34 {
+    unsigned char fd;
+    NarrowRaiiR34(unsigned char f) : fd(f) {}
+    ~NarrowRaiiR34() { close(fd); }
+};
+
+void bad_r34_narrowing_copy_and_release() {
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        unsigned char copy = fd;
+        close(copy);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("b", 0);
+        if (fd < 0) return;
+        signed char copy = fd;
+        close(copy);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("c", 0);
+        if (fd < 0) return;
+        short copy = fd;
+        close(copy);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("d", 0);
+        if (fd < 0) return;
+        int copy = static_cast<unsigned char>(fd);
+        close(copy);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("e", 0);
+        if (fd < 0) return;
+        int copy = static_cast<short>(fd);
+        close(copy);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("f", 0);
+        if (fd < 0) return;
+        close(static_cast<unsigned char>(fd));
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("g", 0);
+        if (fd < 0) return;
+        close(static_cast<signed char>(fd));
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("h", 0);
+        if (fd < 0) return;
+        close(static_cast<short>(fd));
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("i", 0);
+        if (fd < 0) return;
+        float f = fd;
+        close(f);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("j", 0);
+        if (fd < 0) return;
+        double d = fd;
+        close(d);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("k", 0);
+        if (fd < 0) return;
+        bool b = fd;
+        close(b);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("l", 0);
+        if (fd < 0) return;
+        unsigned int u = fd;
+        close(u);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("m", 0);
+        if (fd < 0) return;
+        long wide = fd;
+        short bad = wide;
+        close(bad);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        long h = acquire_h64_r34();
+        if (h < 0) return;
+        int trunc = h;
+        release_h64_r34(trunc);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        long h = acquire_h64_r34();
+        if (h < 0) return;
+        release_h64_r34(static_cast<int>(h));
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        unsigned int uh = acquire_u32_r33();
+        if (uh == 0) return;
+        unsigned char trunc = uh;
+        release_u32_r33(trunc);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("n", 0);
+        if (fd < 0) return;
+        close(static_cast<unsigned char>(std::exchange(fd, -1)));  // expected-warning {{resource handle leaked without release}}
+    }
+    {
+        long h = acquire_h64_r34();
+        if (h < 0) return;
+        close(std::exchange(h, -1));  // expected-warning {{resource handle leaked without release}}
+    }
+}
+
+void bad_r34_narrowing_direct_acquire_and_escape() {
+    {
+        unsigned char bad_fd = open("a", 0);  // expected-warning {{resource handle leaked without release}}
+        close(bad_fd);
+    }
+    {
+        int bad_fd = static_cast<unsigned char>(open("b", 0));  // expected-warning {{resource handle leaked without release}}
+        close(bad_fd);
+    }
+    {
+        close(static_cast<unsigned char>(open("c", 0)));  // expected-warning {{resource handle leaked without release}}
+    }
+    {
+        float f = open("d", 0);  // expected-warning {{resource handle leaked without release}}
+        (void)f;
+    }
+    {
+        int fd = open("e", 0);
+        if (fd < 0) return;
+        g_u8_r34 = fd;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("f", 0);
+        if (fd < 0) return;
+        escape_u8_r34(fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("g", 0);
+        if (fd < 0) return;
+        NarrowBoxR34 b{static_cast<unsigned char>(fd)};
+        close(b.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("h", 0);
+        if (fd < 0) return;
+        NarrowCtorBoxR34 b(fd);
+        close(b.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        NarrowDmiBoxR34 d;
+        if (d.fd < 0) return;
+        close(d.copy);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("i", 0);
+        if (fd < 0) return;
+        NarrowRaiiR34 r(fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("j", 0);
+        if (fd < 0) return;
+        unsigned char copy = 0;
+        (void)std::exchange(copy, fd);
+        close(copy);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        unsigned char copy = 0;
+        (void)std::exchange(copy, open("k", 0));  // expected-warning {{resource handle leaked without release}}
+        close(copy);
+    }
+    {
+        int fd = open("l", 0);
+        if (fd < 0) return;
+        auto closer = [&fd] {
+            unsigned char copy = fd;
+            close(copy);
+        };
+        closer();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("m", 0);
+        if (fd < 0) return;
+        auto closer = [copy = static_cast<unsigned char>(fd)] {
+            close(copy);
+        };
+        closer();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("n", 0);
+        if (fd < 0) return;
+        FILE* fp = fdopen(static_cast<unsigned char>(fd), "r");
+        if (!fp) return;  // expected-warning {{resource handle leaked without release}}
+        fclose(fp);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        BaseR33* bp = acquire_base_r33();
+        if (!bp) return;
+        DerivedR33* dp = dynamic_cast<DerivedR33*>(bp);
+        release_derived_r33(dp);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FILE* fp = fopen("o", "r");
+        if (!fp) return;
+        uintptr_t_r33 u = reinterpret_cast<uintptr_t_r33>(fp);
+        fclose(reinterpret_cast<FILE*>(u));
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+unsigned char bad_r34_narrowing_return_implicit() {
+    int fd = open("a", 0);
+    if (fd < 0) return 0;
+    return fd;  // expected-warning {{resource handle leaked without release}}
+}
+
+int bad_r34_narrowing_return_explicit() {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    return static_cast<unsigned char>(fd);  // expected-warning {{resource handle leaked without release}}
+}
+
+unsigned char bad_r34_narrowing_return_cond(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return 0;
+    return cond ? fd : 0;  // expected-warning {{resource handle leaked without release}}
+}
+
+void ok_r34_value_preserving_conversions() {
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int fd2 = fd;
+        close(fd2);
+    }
+    {
+        int fd = open("b", 0);
+        if (fd < 0) return;
+        long wide = fd;
+        close(wide);
+    }
+    {
+        int fd = open("c", 0);
+        if (fd < 0) return;
+        long wide = fd;
+        int fd2 = static_cast<int>(wide);
+        close(fd2);
+    }
+    {
+        long wide = open("d", 0);
+        if (wide < 0) return;
+        close(wide);
+    }
+    {
+        int fd = open("e", 0);
+        if (fd < 0) return;
+        close(static_cast<long>(fd));
+    }
+    {
+        close(static_cast<long>(open("f", 0)));
+    }
+    {
+        long wide = open("g", 0);
+        if (wide < 0) return;
+        close(std::exchange(wide, -1));
+    }
+    {
+        long wide = open("h", 0);
+        if (wide < 0) return;
+        FILE* fp = fdopen(wide, "r");
+        if (!fp) {
+            close(wide);
+            return;
+        }
+        fclose(fp);
+    }
+    {
+        FILE* fp = fopen("i", "r");
+        if (!fp) return;
+        void* vp = fp;
+        fclose(static_cast<FILE*>(vp));
+    }
+    {
+        void* p = alloc_mem_r24();
+        if (!p) return;
+        const void* cp = p;
+        free_mem_r24(const_cast<void*>(cp));
+    }
+    {
+        DerivedR33* dp = acquire_derived_r33();
+        if (!dp) return;
+        BaseR33* bp = dp;
+        release_derived_r33(static_cast<DerivedR33*>(bp));
+    }
+    {
+        unsigned int uh = acquire_u32_r33();
+        if (uh == 0) return;
+        unsigned long wide_u = uh;
+        release_u32_r33(wide_u);
+    }
+    {
+        unsigned int uh = acquire_u32_r33();
+        if (uh == 0) return;
+        long long wide_s = uh;
+        release_u32_r33(static_cast<unsigned int>(wide_s));
+    }
+}
+
+long ok_r34_widening_return() {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    return fd;
+}
+
+int ok_r34_roundtrip_return() {
+    long wide = open("a", 0);
+    if (wide < 0) return -1;
+    return wide;
+}
+
+// Multi-output boolean acquisition call regressions.
+struct FdPairR34 {
+    int a = -1;
+    int b = -1;
+};
+
+int g_fd_r34 = -1;
+
+void ok_r34_multi_output_bool_acquire(bool flag) {
+    {
+        int a = -1, b = -1;
+        if (!acquire_pair_r34(&a, &b)) return;
+        close(a);
+        close(b);
+    }
+    {
+        int a = -1, b = -1;
+        if (acquire_pair_r34(&a, &b)) {
+            close(a);
+            close(b);
+        }
+    }
+    {
+        int a = -1, b = -1;
+        if (acquire_pair_r34(&a, &b) == false) return;
+        close(a);
+        close(b);
+    }
+    {
+        int a = -1, b = -1;
+        bool ok = acquire_pair_r34(&a, &b);
+        if (!ok) return;
+        close(a);
+        close(b);
+    }
+    {
+        int a = -1, b = -1;
+        bool fail = !acquire_pair_r34(&a, &b);
+        if (fail) return;
+        close(a);
+        close(b);
+    }
+    {
+        int a = -1, b = -1;
+        bool ok = acquire_pair_r34(&a, &b);
+        bool ok2 = ok;
+        if (!ok2) return;
+        close(a);
+        close(b);
+    }
+    {
+        int a = -1, b = -1;
+        if (bool ok = acquire_pair_r34(&a, &b); !ok) return;
+        close(a);
+        close(b);
+    }
+    {
+        int a = -1, b = -1;
+        switch (static_cast<int>(acquire_pair_r34(&a, &b))) {
+        case 0:
+            return;
+        case 1:
+            close(a);
+            close(b);
+            break;
+        }
+    }
+    {
+        int meta = 0, a = -1, flags = 0;
+        FILE* f = nullptr;
+        GpuHandle* g = nullptr;
+        if (!acquire_triple_mixed_r34(&meta, &a, &flags, &f, g)) return;
+        close(a);
+        fclose(f);
+        release_gpu(g);
+    }
+    {
+        FdPairR34 p;
+        if (!acquire_pair_r34(&p.a, &p.b)) return;
+        close(p.a);
+        close(p.b);
+    }
+    {
+        PairFactoryR34 fac;
+        int a = -1, b = -1;
+        if (!fac.acquire_pair(&a, &b)) return;
+        close(a);
+        close(b);
+    }
+    {
+        int b = -1;
+        if (!acquire_pair_r34(&g_fd_r34, &b)) return;
+        close(b);
+    }
+    {
+        int a = -1, b = -1;
+        if (flag && !acquire_pair_r34(&a, &b)) return;
+        if (flag) {
+            close(a);
+            close(b);
+        } else {
+            if (a >= 0) close(a);
+            if (b >= 0) close(b);
+        }
+    }
+    {
+        int a = -1, b = -1;
+        if (!acquire_pair_r34(&a, &b) || !flag) {
+            if (a >= 0) close(a);
+            if (b >= 0) close(b);
+            return;
+        }
+        close(a);
+        close(b);
+    }
+    {
+        // Partial invalidation of saved bool guard: after `a` is closed and re-opened,
+        // `ok` still guards `b` (no false leak on `b`) without clearing the new `a`.
+        int a = -1, b = -1;
+        bool ok = acquire_pair_r34(&a, &b);
+        if (a >= 0) close(a);
+        a = open("fresh", 0);
+        if (a < 0) {
+            if (ok) close(b);
+            return;
+        }
+        if (!ok) {
+            close(a);
+            return;
+        }
+        close(a);
+        close(b);
+    }
+}
+
+void bad_r34_multi_output_bool_acquire_leaks() {
+    {
+        int a = -1;
+        int b = -1;
+        if (!acquire_pair_r34(&a, &b)) return;
+        close(a);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int a = -1;
+        int b = -1;
+        if (!acquire_pair_r34(&a, &b)) return;
+        close(b);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int a = -1;
+        int b = -1;
+        bool ok = acquire_pair_r34(&a, &b);
+        if (!ok) return;
+        close(a);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int a = -1;
+        int b = -1;
+        bool ok = acquire_pair_r34(&a, &b);
+        if (!ok) return;
+        close(b);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int meta = 0, a = -1, flags = 0;
+        FILE* f = nullptr;
+        GpuHandle* g = nullptr;
+        if (!acquire_triple_mixed_r34(&meta, &a, &flags, &f, g)) return;
+        close(a);
+        fclose(f);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FdPairR34 p;
+        if (!acquire_pair_r34(&p.a, &p.b)) return;
+        close(p.a);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        PairFactoryR34 fac;
+        int a = -1;
+        int b = -1;
+        if (!fac.acquire_pair(&a, &b)) return;
+        close(a);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int b = -1;
+        if (!acquire_pair_r34(&g_fd_r34, &b)) return;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Partial invalidation must NOT let `!ok` clear a freshly reassigned `a`.
+        int a = -1;
+        int b = -1;
+        bool ok = acquire_pair_r34(&a, &b);
+        if (a >= 0) close(a);
+        a = open("fresh", 0);
+        if (a < 0) {
+            if (ok) close(b);
+            return;
+        }
+        if (!ok) {
+            return;  // expected-warning {{resource handle leaked without release}}
+        }
+        close(a);
+        close(b);
+    }
+}
+
+}  // namespace

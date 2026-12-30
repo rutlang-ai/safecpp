@@ -68,11 +68,28 @@ struct ResourceValue {
 
     uint8_t bits = BitUnowned;
     std::string kind;
+    // Canonical unqualified origin type of the acquired resource handle when uniform across
+    // incoming paths (e.g., `int` for a POSIX fd stored into a wider `long` variable), so
+    // lossless round-trips back to the origin type remain value-preserving while true narrowing
+    // is rejected.
+    QualType origin_type;
+    bool origin_type_mixed = false;
 
-    static ResourceValue unowned() { return ResourceValue{BitUnowned, {}}; }
-    static ResourceValue open(llvm::StringRef k) { return ResourceValue{BitOpen, k.str()}; }
-    static ResourceValue closed(llvm::StringRef k) { return ResourceValue{BitClosed, k.str()}; }
-    static ResourceValue escaped(llvm::StringRef k) { return ResourceValue{BitEscaped, k.str()}; }
+    static QualType canonical_origin_type(QualType ty) {
+        if (ty.isNull()) return QualType();
+        return ty.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+    }
+
+    static ResourceValue unowned() { return ResourceValue{BitUnowned, {}, {}, false}; }
+    static ResourceValue open(llvm::StringRef k, QualType orig_ty = QualType()) {
+        return ResourceValue{BitOpen, k.str(), canonical_origin_type(orig_ty), false};
+    }
+    static ResourceValue closed(llvm::StringRef k) {
+        return ResourceValue{BitClosed, k.str(), {}, false};
+    }
+    static ResourceValue escaped(llvm::StringRef k) {
+        return ResourceValue{BitEscaped, k.str(), {}, false};
+    }
 
     bool has(uint8_t bit) const { return (bits & bit) != 0; }
     bool may_be_open() const { return has(BitOpen); }
@@ -102,6 +119,22 @@ struct ResourceValue {
             } else if (kind != other.kind) {
                 kind = kMixedKind.str();
                 changed = true;
+            }
+        }
+        if (!origin_type_mixed) {
+            if (other.origin_type_mixed) {
+                origin_type = QualType();
+                origin_type_mixed = true;
+                changed = true;
+            } else if (!other.origin_type.isNull()) {
+                if (origin_type.isNull()) {
+                    origin_type = other.origin_type;
+                    changed = true;
+                } else if (origin_type != other.origin_type) {
+                    origin_type = QualType();
+                    origin_type_mixed = true;
+                    changed = true;
+                }
             }
         }
         return changed;
@@ -172,6 +205,13 @@ struct Slot {
             if (path[i] != prefix->path[i]) return false;
         }
         return true;
+    }
+
+    static bool less(const Slot* a, const Slot* b) {
+        if (a == b) return false;
+        if (!a) return true;
+        if (!b) return false;
+        return a->id < b->id;
     }
 };
 
@@ -367,12 +407,35 @@ public:
 };
 
 struct GuardInfo {
-    const Slot* target = nullptr;
+    // Canonical (id-sorted, deduplicated, non-null) guarded resource slots.
+    // A boolean-returning out-param acquirer with multiple SAFECPP_ACQUIRE_RESOURCE outputs
+    // populates all annotated target slots here so failure/success edges refine every output.
+    llvm::SmallVector<const Slot*, 2> targets;
     bool true_means_valid = true;
     bool from_direct_call = false;
 
+    GuardInfo() = default;
+    GuardInfo(const Slot* single_target, bool tmv, bool direct = false)
+        : true_means_valid(tmv), from_direct_call(direct) {
+        if (single_target) targets.push_back(single_target);
+    }
+    GuardInfo(llvm::SmallVector<const Slot*, 2> tgts, bool tmv, bool direct = false)
+        : targets(std::move(tgts)), true_means_valid(tmv), from_direct_call(direct) {
+        normalize_targets();
+    }
+
+    bool empty() const { return targets.empty(); }
+    bool has_target(const Slot* s) const {
+        return s && std::find(targets.begin(), targets.end(), s) != targets.end();
+    }
+    void normalize_targets() {
+        targets.erase(std::remove(targets.begin(), targets.end(), nullptr), targets.end());
+        std::sort(targets.begin(), targets.end(), Slot::less);
+        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+    }
+
     bool operator==(const GuardInfo& other) const {
-        return target == other.target && true_means_valid == other.true_means_valid &&
+        return targets == other.targets && true_means_valid == other.true_means_valid &&
                from_direct_call == other.from_direct_call;
     }
     bool operator!=(const GuardInfo& other) const { return !(*this == other); }
@@ -417,7 +480,10 @@ struct PendingRebindInfo {
         for (size_t i = 0; i < saved_states.size(); ++i) {
             if (saved_states[i].first != other.saved_states[i].first ||
                 saved_states[i].second.bits != other.saved_states[i].second.bits ||
-                saved_states[i].second.kind != other.saved_states[i].second.kind) {
+                saved_states[i].second.kind != other.saved_states[i].second.kind ||
+                saved_states[i].second.origin_type != other.saved_states[i].second.origin_type ||
+                saved_states[i].second.origin_type_mixed !=
+                    other.saved_states[i].second.origin_type_mixed) {
                 return false;
             }
         }
@@ -797,10 +863,27 @@ struct CfgState {
 
         // Intersection join for boolean guards.
         llvm::SmallVector<const Slot*, 4> drop_guards;
-        for (const auto& [gs, gi] : bool_guards) {
+        for (auto& [gs, gi] : bool_guards) {
             auto it = other.bool_guards.find(gs);
-            if (it == other.bool_guards.end() || it->second != gi || is_bool_slot_aliased(gs)) {
+            if (it == other.bool_guards.end() || is_bool_slot_aliased(gs) ||
+                it->second.true_means_valid != gi.true_means_valid ||
+                it->second.from_direct_call != gi.from_direct_call) {
                 drop_guards.push_back(gs);
+                continue;
+            }
+            if (it->second.targets != gi.targets) {
+                llvm::SmallVector<const Slot*, 2> common;
+                for (const Slot* t : gi.targets) {
+                    if (it->second.has_target(t)) {
+                        common.push_back(t);
+                    }
+                }
+                if (common.empty()) {
+                    drop_guards.push_back(gs);
+                } else {
+                    gi.targets = std::move(common);
+                    changed = true;
+                }
             }
         }
         for (const Slot* gs : drop_guards) {
@@ -871,8 +954,12 @@ struct CfgState {
     void invalidate_guards_for(const Slot* target) {
         if (!target || bool_guards.empty()) return;
         llvm::SmallVector<const Slot*, 4> drop;
-        for (const auto& [gs, gi] : bool_guards) {
-            if (gi.target == target) drop.push_back(gs);
+        for (auto& [gs, gi] : bool_guards) {
+            gi.targets.erase(
+                std::remove_if(gi.targets.begin(), gi.targets.end(),
+                               [&](const Slot* t) { return t && t->has_prefix(target); }),
+                gi.targets.end());
+            if (gi.targets.empty()) drop.push_back(gs);
         }
         for (const Slot* gs : drop) bool_guards.erase(gs);
     }
@@ -1110,7 +1197,7 @@ struct CfgState {
         }
         for (const auto& [gs, gi] : bool_guards) {
             add(gs);
-            add(gi.target);
+            for (const Slot* t : gi.targets) add(t);
         }
         for (const auto& [w, info] : adopted_from) {
             add(w);
@@ -1466,6 +1553,106 @@ const Expr* strip_wrappers(const Expr* expr, bool unwrap_bool_casts = false) {
         break;
     }
     return expr;
+}
+
+// Check whether converting an integer value from `src_ty` to `dst_ty` preserves its exact
+// numeric value (no narrowing truncation, signed-to-unsigned / same-width unsigned-to-signed
+// reinterpretation, or boolean collapse).
+bool is_value_preserving_int_type_conversion(QualType src_ty,
+                                             QualType dst_ty,
+                                             const ASTContext& context) {
+    if (src_ty.isNull() || dst_ty.isNull()) return false;
+    src_ty = src_ty.getNonReferenceType();
+    dst_ty = dst_ty.getNonReferenceType();
+    if (dst_ty->isBooleanType() || src_ty->isBooleanType()) {
+        return false;
+    }
+    const bool src_signed = src_ty->isSignedIntegerType();
+    const bool src_unsigned = src_ty->isUnsignedIntegerType();
+    const bool dst_signed = dst_ty->isSignedIntegerType();
+    const bool dst_unsigned = dst_ty->isUnsignedIntegerType();
+    if ((!src_signed && !src_unsigned) || (!dst_signed && !dst_unsigned)) {
+        return false;
+    }
+    const uint64_t dst_bits = context.getTypeSize(dst_ty);
+    const uint64_t src_bits = context.getTypeSize(src_ty);
+    const bool same_sign = (src_signed == dst_signed);
+    const bool widening_unsigned_to_signed =
+        src_unsigned && dst_signed && dst_bits > src_bits;
+    return (same_sign && dst_bits >= src_bits) || widening_unsigned_to_signed;
+}
+
+// Check whether a single CastExpr preserves exact integer values.
+bool is_value_preserving_int_cast(const CastExpr* cast_expr, const ASTContext& context) {
+    if (!cast_expr) return false;
+    const CastKind ck = cast_expr->getCastKind();
+    if (ck == CK_LValueToRValue || ck == CK_NoOp) {
+        return true;
+    }
+    if (ck != CK_IntegralCast) {
+        return false;
+    }
+    const Expr* sub = cast_expr->getSubExpr();
+    if (!sub) return false;
+    return is_value_preserving_int_type_conversion(sub->getType(), cast_expr->getType(), context);
+}
+
+// Check whether a type conversion from `src_ty` to `dst_ty` preserves validity-guard / handle
+// identity semantics (exact value/sign for integer handles, non-truncating pointer representation
+// for pointers, or identical unqualified type for bool/opaque handles).
+bool is_guard_preserving_type_conversion(QualType src_ty,
+                                         QualType dst_ty,
+                                         const ASTContext& context) {
+    if (src_ty.isNull() || dst_ty.isNull()) return false;
+    src_ty = src_ty.getNonReferenceType();
+    dst_ty = dst_ty.getNonReferenceType();
+    if (context.hasSameUnqualifiedType(src_ty, dst_ty)) {
+        return true;
+    }
+    if (src_ty->isPointerType() && dst_ty->isPointerType()) {
+        return context.getTypeSize(dst_ty) == context.getTypeSize(src_ty);
+    }
+    return is_value_preserving_int_type_conversion(src_ty, dst_ty, context);
+}
+
+// Check whether a single CastExpr preserves validity-guard semantics (sentinel/sign for integer
+// handles, nullness for pointer handles). Rejects narrowing/sign-changing integer casts,
+// floating-point casts, boolean conversions, dynamic_cast (which may return nullptr for a valid
+// non-null pointer), and pointer<->integer conversions.
+bool is_guard_preserving_cast(const CastExpr* cast_expr, const ASTContext& context) {
+    if (!cast_expr) return false;
+    const CastKind ck = cast_expr->getCastKind();
+    if (ck == CK_LValueToRValue || ck == CK_NoOp) {
+        return true;
+    }
+    if (ck == CK_IntegralCast) {
+        return is_value_preserving_int_cast(cast_expr, context);
+    }
+    if (ck == CK_BitCast || ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase ||
+        ck == CK_BaseToDerived) {
+        const Expr* sub = cast_expr->getSubExpr();
+        if (!sub) return false;
+        const QualType dst_ty = cast_expr->getType().getNonReferenceType();
+        const QualType src_ty = sub->getType().getNonReferenceType();
+        if (dst_ty.isNull() || src_ty.isNull() || !dst_ty->isPointerType() ||
+            !src_ty->isPointerType()) {
+            return false;
+        }
+        return ck != CK_BitCast || context.getTypeSize(dst_ty) == context.getTypeSize(src_ty);
+    }
+    return false;
+}
+
+QualType effective_slot_value_type(const Slot* slot, const CfgState* state) {
+    if (!slot) return QualType();
+    if (state) {
+        if (auto it = state->vars.find(slot);
+            it != state->vars.end() && !it->second.origin_type_mixed &&
+            !it->second.origin_type.isNull()) {
+            return it->second.origin_type;
+        }
+    }
+    return slot->type.getNonReferenceType();
 }
 
 struct SwapCallInfo {
@@ -1919,15 +2106,17 @@ const Slot* resolve_local_ref_slot(const Expr* expr,
     return nullptr;
 }
 
-// Resolve a pure (side-effect-free) local variable, structured binding, or tracked non-RAII
-// aggregate member chain (e.g. `fd`, `h.fd`, `p.first`, `o.inner.fd`, or local reference
-// thereto) to its Slot. When `dmi_this_slot` is non-null, also resolves `this` / `this->field`
-// chains relative to the aggregate/constructor object being initialized.
 const Slot* extract_direct_slot(const Expr* expr,
                                 const FunctionDecl* fn,
                                 SlotPool& slots,
-                                const Slot* dmi_this_slot = nullptr) {
-    expr = strip_wrappers(expr);
+                                const Slot* dmi_this_slot = nullptr,
+                                const CfgState* state = nullptr);
+
+const Slot* extract_direct_slot_no_casts(const Expr* expr,
+                                         const FunctionDecl* fn,
+                                         SlotPool& slots,
+                                         const Slot* dmi_this_slot = nullptr,
+                                         const CfgState* state = nullptr) {
     if (!expr) return nullptr;
     if (dmi_this_slot) {
         if (isa<CXXThisExpr>(expr)) return dmi_this_slot;
@@ -1957,7 +2146,7 @@ const Slot* extract_direct_slot(const Expr* expr,
     if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
         if (const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
             if (const Slot* base =
-                    extract_direct_slot(mem->getBase(), fn, slots, dmi_this_slot)) {
+                    extract_direct_slot(mem->getBase(), fn, slots, dmi_this_slot, state)) {
                 if (is_trackable_aggregate_type(base->type)) {
                     return slots.get_field(base, field);
                 }
@@ -1965,6 +2154,171 @@ const Slot* extract_direct_slot(const Expr* expr,
         }
     }
     return nullptr;
+}
+
+QualType effective_expr_value_type(const Expr* expr,
+                                   const ASTContext& context,
+                                   const FunctionDecl* fn,
+                                   SlotPool* slots,
+                                   const CfgState* state,
+                                   const Slot* dmi_this_slot,
+                                   unsigned depth = 0) {
+    if (!expr || depth > 8) return QualType();
+    expr = strip_non_cast_wrappers(expr);
+    if (!expr) return QualType();
+    if (const auto* die = dyn_cast<CXXDefaultInitExpr>(expr)) {
+        return effective_expr_value_type(die->getExpr(), context, fn, slots, state, dmi_this_slot,
+                                         depth + 1);
+    }
+    if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(expr)) {
+        return effective_expr_value_type(dae->getExpr(), context, fn, slots, state, dmi_this_slot,
+                                         depth + 1);
+    }
+    if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
+        if (bin->getOpcode() == BO_Comma) {
+            return effective_expr_value_type(bin->getRHS(), context, fn, slots, state,
+                                             dmi_this_slot, depth + 1);
+        }
+        if (bin->getOpcode() == BO_Assign) {
+            return effective_expr_value_type(bin->getLHS(), context, fn, slots, state,
+                                             dmi_this_slot, depth + 1);
+        }
+    }
+    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
+        op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
+        return effective_expr_value_type(op->getArg(0), context, fn, slots, state, dmi_this_slot,
+                                         depth + 1);
+    }
+    if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+        return effective_expr_value_type(sel, context, fn, slots, state, dmi_this_slot, depth + 1);
+    }
+    if (slots && state) {
+        if (const auto* call = dyn_cast<CallExpr>(expr); call && is_std_exchange(call)) {
+            if (const Slot* ex_slot = slots->find_exchange_slot(call)) {
+                const QualType eff = effective_slot_value_type(ex_slot, state);
+                if (!eff.isNull()) return eff;
+            }
+        }
+        if (fn) {
+            if (const Slot* s =
+                    extract_direct_slot_no_casts(expr, fn, *slots, dmi_this_slot, state)) {
+                const QualType eff = effective_slot_value_type(s, state);
+                if (!eff.isNull()) return eff;
+            }
+        }
+    }
+    return expr->getType().getNonReferenceType();
+}
+
+// Unwrap non-cast wrappers and cast chains (implicit and optionally explicit) that preserve
+// resource handle identity (exact numeric value for integers, non-truncating non-dynamic pointer
+// value for pointers, glvalue derived-to-base subobject access, or constructor conversion wrappers).
+// For integer cast chains `T_0 -> T_1 -> ... -> T_k`, every intermediate destination type `T_i`
+// must losslessly represent all values of `base_ty` (accepting widening and lossless round-trips
+// such as `int -> long -> int`, while rejecting narrowing, sign-changing, boolean, floating-point,
+// dynamic_cast, or pointer<->integer conversions). Returns nullptr if any cast loses identity.
+const Expr* unwrap_identity_preserving_casts(const Expr* expr,
+                                             const ASTContext& context,
+                                             bool unwrap_explicit = true,
+                                             const FunctionDecl* fn = nullptr,
+                                             SlotPool* slots = nullptr,
+                                             const CfgState* state = nullptr,
+                                             const Slot* dmi_this_slot = nullptr) {
+    if (!expr) return nullptr;
+    llvm::SmallVector<const CastExpr*, 8> casts;
+    const Expr* cur = expr;
+    unsigned depth = 0;
+    while (cur && depth++ < 32) {
+        cur = strip_non_cast_wrappers(cur);
+        if (!cur) return nullptr;
+        if (const auto* cast_expr = dyn_cast<CastExpr>(cur)) {
+            if (!unwrap_explicit && isa<ExplicitCastExpr>(cast_expr)) {
+                break;
+            }
+            casts.push_back(cast_expr);
+            cur = cast_expr->getSubExpr();
+            continue;
+        }
+        break;
+    }
+    if (!cur) return nullptr;
+    if (casts.empty()) return cur;
+
+    QualType cur_val_ty =
+        effective_expr_value_type(cur, context, fn, slots, state, dmi_this_slot);
+
+    for (auto it = casts.rbegin(); it != casts.rend(); ++it) {
+        const CastExpr* cast_expr = *it;
+        const CastKind ck = cast_expr->getCastKind();
+        if (cast_expr->getType().isNull() || cast_expr->getType()->isVoidType()) {
+            return nullptr;
+        }
+        if (ck == CK_LValueToRValue || ck == CK_NoOp) {
+            continue;
+        }
+        if (ck == CK_ConstructorConversion) {
+            const Expr* sub = strip_non_cast_wrappers(cast_expr->getSubExpr());
+            if (!isa_and_nonnull<CXXConstructExpr>(sub)) {
+                return nullptr;
+            }
+            cur_val_ty = cast_expr->getType().getNonReferenceType();
+            continue;
+        }
+        if (ck == CK_IntegralCast) {
+            const QualType dst_ty = cast_expr->getType().getNonReferenceType();
+            if (!is_value_preserving_int_type_conversion(cur_val_ty, dst_ty, context)) {
+                return nullptr;
+            }
+            continue;
+        }
+        if (ck == CK_BitCast || ck == CK_LValueBitCast || ck == CK_DerivedToBase ||
+            ck == CK_UncheckedDerivedToBase || ck == CK_BaseToDerived) {
+            const Expr* sub = cast_expr->getSubExpr();
+            if (!sub) return nullptr;
+            const QualType dst_ty = cast_expr->getType().getNonReferenceType();
+            const QualType src_ty = sub->getType().getNonReferenceType();
+            if (dst_ty.isNull() || src_ty.isNull()) return nullptr;
+            if ((ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase ||
+                 ck == CK_BaseToDerived) &&
+                cast_expr->isGLValue()) {
+                cur_val_ty = dst_ty;
+                continue;
+            }
+            if (!dst_ty->isPointerType() || !src_ty->isPointerType()) {
+                return nullptr;
+            }
+            if ((ck == CK_BitCast || ck == CK_LValueBitCast) &&
+                context.getTypeSize(dst_ty) != context.getTypeSize(src_ty)) {
+                return nullptr;
+            }
+            cur_val_ty = dst_ty;
+            continue;
+        }
+        return nullptr;
+    }
+    return cur;
+}
+
+// Resolve a pure (side-effect-free) local variable, structured binding, or tracked non-RAII
+// aggregate member chain (e.g. `fd`, `h.fd`, `p.first`, `o.inner.fd`, or local reference
+// thereto) to its Slot. When `dmi_this_slot` is non-null, also resolves `this` / `this->field`
+// chains relative to the aggregate/constructor object being initialized.
+// Only unwraps implicit casts that preserve resource handle identity.
+const Slot* extract_direct_slot(const Expr* expr,
+                                const FunctionDecl* fn,
+                                SlotPool& slots,
+                                const Slot* dmi_this_slot,
+                                const CfgState* state) {
+    if (!expr) return nullptr;
+    if (fn) {
+        expr = unwrap_identity_preserving_casts(expr, fn->getASTContext(),
+                                                /*unwrap_explicit=*/false, fn, &slots, state,
+                                                dmi_this_slot);
+    } else {
+        expr = strip_non_cast_wrappers(expr);
+    }
+    if (!expr) return nullptr;
+    return extract_direct_slot_no_casts(expr, fn, slots, dmi_this_slot, state);
 }
 
 struct LambdaCaptureSummary {
@@ -2101,18 +2455,20 @@ const Slot* extract_result_slot(
     const CfgState* state = nullptr,
     const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>* lambda_summaries = nullptr,
     const Slot* dmi_this_slot = nullptr) {
-    expr = strip_wrappers(expr);
     if (!expr) return nullptr;
-    if (const Slot* s = extract_direct_slot(expr, fn, slots, dmi_this_slot)) return s;
+    if (fn) {
+        expr = unwrap_identity_preserving_casts(expr, fn->getASTContext(),
+                                                /*unwrap_explicit=*/true, fn, &slots, state,
+                                                dmi_this_slot);
+    } else {
+        expr = strip_non_cast_wrappers(expr);
+    }
+    if (!expr) return nullptr;
+    if (const Slot* s = extract_direct_slot_no_casts(expr, fn, slots, dmi_this_slot, state)) {
+        return s;
+    }
     if (const auto* call = dyn_cast<CallExpr>(expr); call && is_std_exchange(call)) {
         return slots.find_exchange_slot(call);
-    }
-    if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-        if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-            return extract_result_slot(cast_expr->getSubExpr(), fn, slots, state, lambda_summaries,
-                                       dmi_this_slot);
-        }
-        return nullptr;
     }
     if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
         if (bin->getOpcode() == BO_Assign) {
@@ -2556,15 +2912,9 @@ bool extract_param_field_path(const Expr* expr,
                               const CXXConstructorDecl* def,
                               unsigned& out_param_idx,
                               llvm::SmallVectorImpl<FieldStep>& out_src_path) {
-    expr = strip_wrappers(expr);
     if (!expr || !def) return false;
-    if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-        if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-            return extract_param_field_path(cast_expr->getSubExpr(), def, out_param_idx,
-                                            out_src_path);
-        }
-        return false;
-    }
+    expr = unwrap_identity_preserving_casts(expr, def->getASTContext(), /*unwrap_explicit=*/true);
+    if (!expr) return false;
     if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
         if (const auto* pv = dyn_cast<ParmVarDecl>(ref->getDecl())) {
             for (unsigned i = 0; i < def->getNumParams(); ++i) {
@@ -2652,14 +3002,8 @@ void collect_param_indices_in_init_expr(const Expr* expr,
                                         llvm::SmallVectorImpl<unsigned>& out,
                                         unsigned depth = 0) {
     if (!expr || !def || depth > 6) return;
-    expr = strip_wrappers(expr);
+    expr = unwrap_identity_preserving_casts(expr, def->getASTContext(), /*unwrap_explicit=*/true);
     if (!expr) return;
-    if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-        if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-            collect_param_indices_in_init_expr(cast_expr->getSubExpr(), def, out, depth + 1);
-        }
-        return;
-    }
     if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
         if (const auto* pv = dyn_cast<ParmVarDecl>(ref->getDecl())) {
             for (unsigned i = 0; i < def->getNumParams(); ++i) {
@@ -2723,20 +3067,12 @@ void collect_param_paths_from_expr(
     unsigned depth = 0,
     size_t this_prefix_len = 0) {
     if (!expr || !def || depth > 6) return;
-    expr = strip_wrappers(expr);
+    expr = unwrap_identity_preserving_casts(expr, def->getASTContext(), /*unwrap_explicit=*/true);
     if (!expr) return;
     if (const auto* die = dyn_cast<CXXDefaultInitExpr>(expr)) {
         collect_param_paths_from_expr(die->getExpr(), def, cur_path, out_paths, reset_paths,
                                       consumed_params, opaque_params, cache, active_ctors,
                                       depth + 1, this_prefix_len);
-        return;
-    }
-    if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-        if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-            collect_param_paths_from_expr(cast_expr->getSubExpr(), def, cur_path, out_paths,
-                                          reset_paths, consumed_params, opaque_params, cache,
-                                          active_ctors, depth + 1, this_prefix_len);
-        }
         return;
     }
     {
@@ -3222,94 +3558,6 @@ const Expr* unwrap_bool_switch_cond(const Expr* cond, const ASTContext& context)
         break;
     }
     return nullptr;
-}
-
-// Check whether converting an integer value from `src_ty` to `dst_ty` preserves its exact
-// numeric value (no narrowing truncation, signed-to-unsigned / same-width unsigned-to-signed
-// reinterpretation, or boolean collapse).
-bool is_value_preserving_int_type_conversion(QualType src_ty,
-                                             QualType dst_ty,
-                                             const ASTContext& context) {
-    if (src_ty.isNull() || dst_ty.isNull()) return false;
-    src_ty = src_ty.getNonReferenceType();
-    dst_ty = dst_ty.getNonReferenceType();
-    if (dst_ty->isBooleanType() || src_ty->isBooleanType()) {
-        return false;
-    }
-    const bool src_signed = src_ty->isSignedIntegerType();
-    const bool src_unsigned = src_ty->isUnsignedIntegerType();
-    const bool dst_signed = dst_ty->isSignedIntegerType();
-    const bool dst_unsigned = dst_ty->isUnsignedIntegerType();
-    if ((!src_signed && !src_unsigned) || (!dst_signed && !dst_unsigned)) {
-        return false;
-    }
-    const uint64_t dst_bits = context.getTypeSize(dst_ty);
-    const uint64_t src_bits = context.getTypeSize(src_ty);
-    const bool same_sign = (src_signed == dst_signed);
-    const bool widening_unsigned_to_signed =
-        src_unsigned && dst_signed && dst_bits > src_bits;
-    return (same_sign && dst_bits >= src_bits) || widening_unsigned_to_signed;
-}
-
-// Check whether a single CastExpr preserves exact integer values.
-bool is_value_preserving_int_cast(const CastExpr* cast_expr, const ASTContext& context) {
-    if (!cast_expr) return false;
-    const CastKind ck = cast_expr->getCastKind();
-    if (ck == CK_LValueToRValue || ck == CK_NoOp) {
-        return true;
-    }
-    if (ck != CK_IntegralCast) {
-        return false;
-    }
-    const Expr* sub = cast_expr->getSubExpr();
-    if (!sub) return false;
-    return is_value_preserving_int_type_conversion(sub->getType(), cast_expr->getType(), context);
-}
-
-// Check whether a type conversion from `src_ty` to `dst_ty` preserves validity-guard semantics
-// (exact value/sign for integer handles, non-truncating pointer representation for pointers,
-// or identical unqualified type for bool/opaque handles).
-bool is_guard_preserving_type_conversion(QualType src_ty,
-                                         QualType dst_ty,
-                                         const ASTContext& context) {
-    if (src_ty.isNull() || dst_ty.isNull()) return false;
-    src_ty = src_ty.getNonReferenceType();
-    dst_ty = dst_ty.getNonReferenceType();
-    if (context.hasSameUnqualifiedType(src_ty, dst_ty)) {
-        return true;
-    }
-    if (src_ty->isPointerType() && dst_ty->isPointerType()) {
-        return context.getTypeSize(dst_ty) == context.getTypeSize(src_ty);
-    }
-    return is_value_preserving_int_type_conversion(src_ty, dst_ty, context);
-}
-
-// Check whether a single CastExpr preserves validity-guard semantics (sentinel/sign for integer
-// handles, nullness for pointer handles). Rejects narrowing/sign-changing integer casts,
-// floating-point casts, boolean conversions, dynamic_cast (which may return nullptr for a valid
-// non-null pointer), and pointer<->integer conversions.
-bool is_guard_preserving_cast(const CastExpr* cast_expr, const ASTContext& context) {
-    if (!cast_expr) return false;
-    const CastKind ck = cast_expr->getCastKind();
-    if (ck == CK_LValueToRValue || ck == CK_NoOp) {
-        return true;
-    }
-    if (ck == CK_IntegralCast) {
-        return is_value_preserving_int_cast(cast_expr, context);
-    }
-    if (ck == CK_BitCast || ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase ||
-        ck == CK_BaseToDerived) {
-        const Expr* sub = cast_expr->getSubExpr();
-        if (!sub) return false;
-        const QualType dst_ty = cast_expr->getType().getNonReferenceType();
-        const QualType src_ty = sub->getType().getNonReferenceType();
-        if (dst_ty.isNull() || src_ty.isNull() || !dst_ty->isPointerType() ||
-            !src_ty->isPointerType()) {
-            return false;
-        }
-        return ck != CK_BitCast || context.getTypeSize(dst_ty) == context.getTypeSize(src_ty);
-    }
-    return false;
 }
 
 // Check that any integral casts wrapping a switched integer handle preserve its exact value
@@ -4399,16 +4647,10 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
     const llvm::DenseSet<const Stmt*>& unevaluated;
 
     void mark_release_arg_commas(const Expr* expr, bool allow_diff_cond_branches = false) {
-        expr = strip_wrappers(expr);
+        expr = unwrap_identity_preserving_casts(expr, context, /*unwrap_explicit=*/true);
         if (!expr || unevaluated.count(expr)) return;
         if (isa<DeclRefExpr>(expr)) {
             release_arg_commas.insert(expr);
-            return;
-        }
-        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-                mark_release_arg_commas(cast_expr->getSubExpr(), allow_diff_cond_branches);
-            }
             return;
         }
         if (const auto* bin = dyn_cast<BinaryOperator>(expr); bin && bin->getOpcode() == BO_Comma) {
@@ -4530,14 +4772,8 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
 
     bool mark_consumed_temp_member(const Expr* base, const FieldDecl* field, unsigned depth = 0) {
         if (!base || !field || depth > 6) return false;
-        base = strip_wrappers(base);
+        base = unwrap_identity_preserving_casts(base, context, /*unwrap_explicit=*/true);
         if (!base) return false;
-        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(base)) {
-            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-                return mark_consumed_temp_member(cast_expr->getSubExpr(), field, depth + 1);
-            }
-            return false;
-        }
         if (const auto* bin = dyn_cast<BinaryOperator>(base); bin && bin->getOpcode() == BO_Comma) {
             return mark_consumed_temp_member(bin->getRHS(), field, depth + 1);
         }
@@ -4703,8 +4939,29 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
 
 public:
     void mark_consumed_expr(const Expr* expr) {
-        expr = strip_wrappers(expr);
-        if (!expr) return;
+        const Expr* raw = expr;
+        expr = unwrap_identity_preserving_casts(expr, context, /*unwrap_explicit=*/true);
+        if (!expr) {
+            // Defer consumption checking of `std::exchange` results across casts (e.g.
+            // `close(std::exchange(wide, -1))` where `wide` is a widened `int` fd) to CFG
+            // analysis, which has `origin_type` and reports unretired open exchange slots at exit.
+            const Expr* cur = raw;
+            while (cur) {
+                cur = strip_wrappers(cur);
+                if (!cur) break;
+                if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(cur);
+                    cast_expr && !cast_expr->getType()->isVoidType() &&
+                    !is_boolean_converting_cast(cast_expr)) {
+                    cur = cast_expr->getSubExpr();
+                    continue;
+                }
+                break;
+            }
+            if (const auto* call = dyn_cast_or_null<CallExpr>(cur); call && is_std_exchange(call)) {
+                consumed.insert(call);
+            }
+            return;
+        }
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
             if (!acquire_return_kind(call, context).empty() ||
                 is_freopen_fn(call->getDirectCallee()) ||
@@ -4741,12 +4998,6 @@ public:
                 mark_consumed_expr(bin->getRHS());
             } else if (bin->getOpcode() == BO_Assign) {
                 mark_consumed_expr(bin->getRHS());
-            }
-            return;
-        }
-        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-                mark_consumed_expr(cast_expr->getSubExpr());
             }
             return;
         }
@@ -4889,7 +5140,15 @@ public:
     bool VisitCallExpr(CallExpr* call) {
         if (!call || unevaluated.count(call)) return true;
         if (is_std_exchange(call)) {
-            mark_consumed_expr(call->getArg(1));
+            const QualType dst_ty = call->getArg(0)->getType().getNonReferenceType();
+            const QualType src_ty = call->getArg(1)->getType().getNonReferenceType();
+            const bool scalar_narrow =
+                !dst_ty.isNull() && !src_ty.isNull() &&
+                (dst_ty->isArithmeticType() || dst_ty->isPointerType()) &&
+                !is_guard_preserving_type_conversion(src_ty, dst_ty, context);
+            if (!scalar_narrow) {
+                mark_consumed_expr(call->getArg(1));
+            }
             mark_release_arg_commas(call->getArg(0));
             return true;
         }
@@ -4943,7 +5202,7 @@ class EscapedCondBranchCollector : public RecursiveASTVisitor<EscapedCondBranchC
     const llvm::DenseSet<const Stmt*>& unevaluated;
 
     void collect_expr(const Expr* expr, bool in_cond) {
-        expr = strip_wrappers(expr);
+        expr = unwrap_identity_preserving_casts(expr, context, /*unwrap_explicit=*/true);
         if (!expr || unevaluated.count(expr)) return;
         if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
             collect_expr(sel, in_cond);
@@ -4960,17 +5219,14 @@ class EscapedCondBranchCollector : public RecursiveASTVisitor<EscapedCondBranchC
             // `getCommon()` is evaluated before the BCO branch and is escaped on the true edge
             // in `refine_edge`. Only recurse into `getCommon()` if it wraps a nested conditional
             // whose own branches must escape per-branch.
-            const Expr* common = strip_wrappers(bcond->getCommon());
+            const Expr* common =
+                unwrap_identity_preserving_casts(bcond->getCommon(), context,
+                                                 /*unwrap_explicit=*/true);
             while (common) {
-                if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(common);
-                    cast_expr && !cast_expr->getType()->isVoidType() &&
-                    !is_boolean_converting_cast(cast_expr)) {
-                    common = strip_wrappers(cast_expr->getSubExpr());
-                    continue;
-                }
                 if (const auto* bin = dyn_cast<BinaryOperator>(common);
                     bin && bin->getOpcode() == BO_Comma) {
-                    common = strip_wrappers(bin->getRHS());
+                    common = unwrap_identity_preserving_casts(bin->getRHS(), context,
+                                                              /*unwrap_explicit=*/true);
                     continue;
                 }
                 break;
@@ -4978,12 +5234,6 @@ class EscapedCondBranchCollector : public RecursiveASTVisitor<EscapedCondBranchC
             if (common && !common->getType().isNull() && common->getType()->isPointerType() &&
                 (isa<ConditionalOperator>(common) || isa<BinaryConditionalOperator>(common))) {
                 collect_expr(common, true);
-            }
-            return;
-        }
-        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-                collect_expr(cast_expr->getSubExpr(), in_cond);
             }
             return;
         }
@@ -5279,7 +5529,7 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
 
     const Slot* resolve_local_slot(const Expr* expr, unsigned depth = 0) const {
         if (!expr || depth > 16) return nullptr;
-        expr = strip_wrappers(expr);
+        expr = unwrap_identity_preserving_casts(expr, context, /*unwrap_explicit=*/false);
         if (!expr) return nullptr;
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
             const ValueDecl* vd = ref->getDecl();
@@ -5407,14 +5657,8 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
     TrackedSubtree snapshot_expr(const Expr* expr, unsigned depth = 0) const {
         TrackedSubtree snap;
         if (!expr || depth > 8) return snap;
-        expr = strip_wrappers(expr);
+        expr = unwrap_identity_preserving_casts(expr, context, /*unwrap_explicit=*/true);
         if (!expr) return snap;
-        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-                return snapshot_expr(cast_expr->getSubExpr(), depth + 1);
-            }
-            return snap;
-        }
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
             if (bin->getOpcode() == BO_Comma) return snapshot_expr(bin->getRHS(), depth + 1);
             if (bin->getOpcode() == BO_Assign) return snapshot_expr(bin->getLHS(), depth + 1);
@@ -5644,14 +5888,8 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
     }
 
     const Slot* resolve_tracked(const Expr* expr) const {
-        expr = strip_wrappers(expr);
+        expr = unwrap_identity_preserving_casts(expr, context, /*unwrap_explicit=*/true);
         if (!expr) return nullptr;
-        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-                return resolve_tracked(cast_expr->getSubExpr());
-            }
-            return nullptr;
-        }
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
             if (bin->getOpcode() == BO_Comma) return resolve_tracked(bin->getRHS());
             if (bin->getOpcode() == BO_Assign) return resolve_tracked(bin->getLHS());
@@ -5749,7 +5987,7 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
     void collect_tracked_in_expr(const Expr* expr,
                                  llvm::SmallVectorImpl<const Slot*>& out,
                                  bool allow_addr_of = false) const {
-        expr = strip_wrappers(expr);
+        expr = unwrap_identity_preserving_casts(expr, context, /*unwrap_explicit=*/true);
         if (!expr) return;
         if (const Slot* s = resolve_tracked(expr)) {
             out.push_back(s);
@@ -5797,12 +6035,6 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
             if (bin->getOpcode() == BO_Comma) {
                 collect_tracked_in_expr(bin->getRHS(), out, allow_addr_of);
-            }
-            return;
-        }
-        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-                collect_tracked_in_expr(cast_expr->getSubExpr(), out, allow_addr_of);
             }
             return;
         }
@@ -7054,8 +7286,10 @@ private:
         warnings.report(context, exp, message, range);
     }
 
-    const Slot* resolve_direct_slot(const Expr* expr, const FunctionDecl* fn) const {
-        return extract_direct_slot(expr, fn, *current_slots, current_dmi_this_slot);
+    const Slot* resolve_direct_slot(const Expr* expr,
+                                    const FunctionDecl* fn,
+                                    const CfgState* state = nullptr) const {
+        return extract_direct_slot(expr, fn, *current_slots, current_dmi_this_slot, state);
     }
 
     void emit(SourceLocation loc,
@@ -7418,20 +7652,25 @@ private:
             return false;
         }
 
-        // Direct bool-returning out-param acquirer call: `if (try_acquire(&h))` / `if (!try_acquire(&h.fd))`
+        // Direct bool-returning out-param acquirer call: `if (try_acquire(&h))` /
+        // `if (!try_acquire(&h.fd))` or multi-output `if (!acquire_pair(&a, &b))`
         if (const auto* call = dyn_cast<CallExpr>(cond)) {
             const FunctionDecl* callee = call->getDirectCallee();
             if (callee && call->getType()->isBooleanType()) {
                 const unsigned offset = call_arg_offset(call, callee);
+                llvm::SmallVector<const Slot*, 2> acq_targets;
                 for (unsigned p = 0; p < callee->getNumParams() && (p + offset) < call->getNumArgs();
                      ++p) {
                     if (!find_param_annotation(callee, p, kAcquirePrefix).empty()) {
                         if (const Slot* slot = extract_out_param_slot(
                                 call->getArg(p + offset), callee->getParamDecl(p), fn)) {
-                            out = GuardInfo{slot, !negate, false};
-                            return true;
+                            acq_targets.push_back(slot);
                         }
                     }
+                }
+                if (!acq_targets.empty()) {
+                    out = GuardInfo(std::move(acq_targets), !negate, false);
+                    return true;
                 }
             }
             return false;
@@ -8150,7 +8389,8 @@ private:
                             CfgState& state,
                             bool diagnose) {
         escape_lambda_releases_in_expr(expr, state);
-        expr = strip_wrappers(expr);
+        expr = unwrap_identity_preserving_casts(expr, context, /*unwrap_explicit=*/true, fn,
+                                                current_slots, &state, current_dmi_this_slot);
         if (!expr) return;
         if (const Slot* cslot = find_const_fd_slot_for_expr(expr)) {
             escape_slot_if_open(cslot, state);
@@ -8210,7 +8450,7 @@ private:
                 return;
             }
         }
-        if (const Slot* slot = resolve_direct_slot(expr, fn)) {
+        if (const Slot* slot = resolve_direct_slot(expr, fn, &state)) {
             escape_slot(slot, expr->getBeginLoc(), state, diagnose);
             return;
         }
@@ -8236,24 +8476,22 @@ private:
             // escape `getCommon()` only when the guard proves it is invalid on the false branch
             // and the false branch cannot re-open it.
             GuardInfo gi;
-            if (extract_guard(bcond->getCommon(), fn, state, gi) && gi.target &&
+            if (extract_guard(bcond->getCommon(), fn, state, gi) && !gi.empty() &&
                 gi.true_means_valid) {
-                if (const Slot* common_slot = resolve_result_slot(bcond->getCommon(), fn, &state);
-                    common_slot && state.are_aliased(common_slot, gi.target) &&
-                    !expr_may_reopen_slot(bcond->getFalseExpr(), common_slot, fn, state)) {
-                    escape_return_expr(bcond->getCommon(), fn, state, diagnose);
+                if (const Slot* common_slot = resolve_result_slot(bcond->getCommon(), fn, &state)) {
+                    for (const Slot* t : gi.targets) {
+                        if (state.are_aliased(common_slot, t) &&
+                            !expr_may_reopen_slot(bcond->getFalseExpr(), common_slot, fn, state)) {
+                            escape_return_expr(bcond->getCommon(), fn, state, diagnose);
+                            break;
+                        }
+                    }
                 }
             }
             return;
         }
         if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(expr)) {
             escape_return_expr(dae->getExpr(), fn, state, diagnose);
-            return;
-        }
-        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-                escape_return_expr(cast_expr->getSubExpr(), fn, state, diagnose);
-            }
             return;
         }
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
@@ -8368,14 +8606,9 @@ private:
                                             const CfgState& state,
                                             unsigned depth = 0) const {
         if (!expr || depth > 8) return nullptr;
-        expr = strip_wrappers(expr);
+        expr = unwrap_identity_preserving_casts(expr, context, /*unwrap_explicit=*/true, fn,
+                                                current_slots, &state, current_dmi_this_slot);
         if (!expr) return nullptr;
-        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-                return resolve_rebind_release_slot(cast_expr->getSubExpr(), fn, state, depth + 1);
-            }
-            return nullptr;
-        }
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
             if (bin->getOpcode() == BO_Comma) {
                 return resolve_rebind_release_slot(bin->getRHS(), fn, state, depth + 1);
@@ -8472,15 +8705,9 @@ private:
                                              llvm::SmallVectorImpl<const Slot*>& out,
                                              unsigned depth = 0) const {
         if (!expr || depth > 8) return;
-        expr = strip_wrappers(expr);
+        expr = unwrap_identity_preserving_casts(expr, context, /*unwrap_explicit=*/true, fn,
+                                                current_slots, &state, current_dmi_this_slot);
         if (!expr) return;
-        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-                collect_cond_exchange_release_slots(cast_expr->getSubExpr(), fn, state, out,
-                                                    depth + 1);
-            }
-            return;
-        }
         if (const auto* bin = dyn_cast<BinaryOperator>(expr); bin && bin->getOpcode() == BO_Comma) {
             collect_cond_exchange_release_slots(bin->getRHS(), fn, state, out, depth + 1);
             return;
@@ -8847,7 +9074,8 @@ private:
                         llvm::SmallPtrSetImpl<const Expr*>* visited_default_inits = nullptr,
                         const AggregateInitContext* init_ctx = nullptr) const {
         if (depth > 8) return {};
-        rhs = strip_wrappers(rhs);
+        rhs = unwrap_identity_preserving_casts(rhs, context, /*unwrap_explicit=*/true, fn,
+                                               current_slots, &state, current_dmi_this_slot);
         if (!rhs) return {};
 
         if (const auto* die = dyn_cast<CXXDefaultInitExpr>(rhs)) {
@@ -8870,14 +9098,6 @@ private:
             const RhsInfo res = compute_rhs(inner, fn, state, depth + 1, visited, init_ctx);
             visited->erase(inner);
             return res;
-        }
-
-        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(rhs)) {
-            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-                return compute_rhs(cast_expr->getSubExpr(), fn, state, depth + 1,
-                                   visited_default_inits, init_ctx);
-            }
-            return {};
         }
 
         if (const auto* call = dyn_cast<CallExpr>(rhs)) {
@@ -8911,7 +9131,8 @@ private:
                                            !same_target};
                         }
                         if (same_target) return {};
-                        return RhsInfo{ResourceValue::open("fd"), nullptr, nullptr, true, false};
+                        return RhsInfo{ResourceValue::open("fd", call->getType()), nullptr,
+                                       nullptr, true, false};
                     }
                     return {};
                 }
@@ -8930,7 +9151,8 @@ private:
                 const SignalfdMode mode = classify_signalfd_call(call, fn, state, fd_slot);
                 switch (mode) {
                     case SignalfdMode::Acquire:
-                        return RhsInfo{ResourceValue::open("fd"), nullptr, nullptr, true, false};
+                        return RhsInfo{ResourceValue::open("fd", call->getType()), nullptr,
+                                       nullptr, true, false};
                     case SignalfdMode::ReconfigSlot:
                         if (fd_slot && state.vars.count(fd_slot)) {
                             const ResourceValue rv = state.get_slot(fd_slot);
@@ -8940,10 +9162,11 @@ private:
                         return {};
                     case SignalfdMode::MaybeAcquireReconfigSlot:
                         if (fd_slot && state.vars.count(fd_slot)) {
-                            return RhsInfo{ResourceValue::open("fd"), fd_slot, nullptr, true, true,
-                                           {}, /*may_acquire_rebind=*/true};
+                            return RhsInfo{ResourceValue::open("fd", call->getType()), fd_slot,
+                                           nullptr, true, true, {}, /*may_acquire_rebind=*/true};
                         }
-                        return RhsInfo{ResourceValue::open("fd"), nullptr, nullptr, true, false};
+                        return RhsInfo{ResourceValue::open("fd", call->getType()), nullptr,
+                                       nullptr, true, false};
                     case SignalfdMode::ReconfigConst:
                     case SignalfdMode::None:
                         return {};
@@ -8960,7 +9183,8 @@ private:
                     return {};
                 }
                 if (compute_rhs(arg2, fn, state).has_resource) {
-                    return RhsInfo{ResourceValue::open("FILE"), nullptr, nullptr, true, false};
+                    return RhsInfo{ResourceValue::open("FILE", call->getType()), nullptr, nullptr,
+                                   true, false};
                 }
                 return {};
             }
@@ -8975,7 +9199,8 @@ private:
                         adopted = current_slots->find_temp_fd(call);
                     }
                 }
-                return RhsInfo{ResourceValue::open(k), nullptr, adopted, true, false};
+                return RhsInfo{ResourceValue::open(k, call->getType()), nullptr, adopted, true,
+                               false};
             }
             if (const LambdaCaptureSummary* sum = find_lambda_call_summary(call);
                 sum && !sum->direct_returned_slots.empty()) {
@@ -9002,8 +9227,9 @@ private:
                         return {};
                     }
                 }
-                ResourceValue merged = sum->has_non_direct_return ? ResourceValue::unowned()
-                                                                  : ResourceValue{0, ""};
+                ResourceValue merged = sum->has_non_direct_return
+                                           ? ResourceValue::unowned()
+                                           : ResourceValue{0, "", {}, false};
                 bool any_tracked = false;
                 llvm::SmallVector<const Slot*, 2> deps;
                 for (const Slot* s : sum->direct_returned_slots) {
@@ -9034,7 +9260,7 @@ private:
             return {};
         }
 
-        if (const Slot* src = resolve_direct_slot(rhs, fn)) {
+        if (const Slot* src = resolve_direct_slot(rhs, fn, &state)) {
             if (state.vars.count(src) || src->has_param_root()) {
                 return RhsInfo{state.get_slot(src), src, nullptr, true, false};
             }
@@ -9124,14 +9350,20 @@ private:
                     return false;
                 };
                 GuardInfo gi;
-                if (cond_expr && extract_guard(cond_expr, fn, state, gi) && gi.target) {
+                if (cond_expr && extract_guard(cond_expr, fn, state, gi) && !gi.empty()) {
+                    auto aliases_any_target = [&](const Slot* s) {
+                        for (const Slot* t : gi.targets) {
+                            if (state.are_aliased(s, t)) return true;
+                        }
+                        return false;
+                    };
                     if (gi.true_means_valid && t.source_slot && group_has_open(t.source_slot) &&
-                        state.are_aliased(t.source_slot, gi.target) &&
+                        aliases_any_target(t.source_slot) &&
                         !expr_may_reopen_slot(false_expr, t.source_slot, fn, state)) {
                         res.transferred_open_slot = t.source_slot;
                     } else if (!gi.true_means_valid && f.source_slot &&
                                group_has_open(f.source_slot) &&
-                               state.are_aliased(f.source_slot, gi.target) &&
+                               aliases_any_target(f.source_slot) &&
                                !expr_may_reopen_slot(true_expr, f.source_slot, fn, state)) {
                         res.transferred_open_slot = f.source_slot;
                     }
@@ -9461,7 +9693,8 @@ private:
         llvm::SmallPtrSetImpl<const CXXConstructorDecl*>* visited_ctors = nullptr,
         const AggregateInitContext* init_ctx = nullptr) const {
         if (!rhs || depth > 8) return false;
-        rhs = strip_wrappers(rhs);
+        rhs = unwrap_identity_preserving_casts(rhs, context, /*unwrap_explicit=*/true, fn,
+                                               current_slots, &state, current_dmi_this_slot);
         if (!rhs) return false;
 
         if (const auto* die = dyn_cast<CXXDefaultInitExpr>(rhs)) {
@@ -9492,14 +9725,6 @@ private:
                 collect_record_default_inits(rec, fn, state, prefix, out, depth + 1,
                                              visited_default_inits, visited_ctors, nullptr);
                 return true;
-            }
-            return false;
-        }
-        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(rhs)) {
-            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-                return collect_aggregate_rhs(cast_expr->getSubExpr(), fn, state, prefix, out,
-                                             depth + 1, visited_default_inits, visited_ctors,
-                                             init_ctx);
             }
             return false;
         }
@@ -10267,8 +10492,8 @@ private:
         if (!dst->type.isNull() && dst->type->isBooleanType() && rhs) {
             GuardInfo gi;
             if (is_bool_guard_trackable_slot(dst, fn) && !state.is_bool_slot_aliased(dst) &&
-                extract_guard(rhs, fn, state, gi) && gi.target != dst) {
-                state.bool_guards[dst] = gi;
+                extract_guard(rhs, fn, state, gi) && !gi.empty() && !gi.has_target(dst)) {
+                state.bool_guards[dst] = std::move(gi);
             } else {
                 state.bool_guards.erase(dst);
             }
@@ -10720,7 +10945,19 @@ private:
             }
         }
 
-        const RhsInfo info = compute_rhs(rhs, fn, state);
+        RhsInfo info = compute_rhs(rhs, fn, state);
+        if (info.has_resource && rhs && !dst->type.isNull() && !rhs->getType().isNull()) {
+            const QualType dst_ty = dst->type.getNonReferenceType();
+            if (dst_ty->isArithmeticType() || dst_ty->isPointerType()) {
+                QualType src_ty = rhs->getType().getNonReferenceType();
+                if (!info.value.origin_type_mixed && !info.value.origin_type.isNull()) {
+                    src_ty = info.value.origin_type;
+                }
+                if (!is_guard_preserving_type_conversion(src_ty, dst_ty, context)) {
+                    info = {};
+                }
+            }
+        }
         // If overwriting an aggregate with a non-aggregate value (e.g., an empty aggregate
         // variable or a fresh whole-struct resource), drop any stale strict sub-slots.
         if (info.source_slot != dst &&
@@ -11446,7 +11683,7 @@ private:
 
         // Evaluate new_value (arg1) if not already evaluated by CFG (skipping direct slot to
         // avoid duplicate UAC, matching BO_Assign).
-        const Slot* rhs_slot = resolve_direct_slot(arg1, fn);
+        const Slot* rhs_slot = resolve_direct_slot(arg1, fn, &state);
         if (!rhs_slot) {
             eval_stmt(arg1, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
         }
@@ -11658,8 +11895,13 @@ private:
                 if (is_bool_guard_trackable_slot(mapped_gs, fn) &&
                     !state.is_bool_slot_aliased(mapped_gs)) {
                     GuardInfo ngi = gi;
-                    ngi.target = map_slot(gi.target);
-                    new_guards[mapped_gs] = ngi;
+                    for (const Slot*& t : ngi.targets) {
+                        t = map_slot(t);
+                    }
+                    ngi.normalize_targets();
+                    if (!ngi.empty()) {
+                        new_guards[mapped_gs] = std::move(ngi);
+                    }
                 }
             }
             state.bool_guards = std::move(new_guards);
@@ -12039,7 +12281,7 @@ private:
                 const Slot* dst = current_slots->get_root(vd);
                 const Expr* init = vd->getInit();
                 if (init) {
-                    if (!resolve_direct_slot(init, fn)) {
+                    if (!resolve_direct_slot(init, fn, &state)) {
                         eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated,
                                   consumed_calls, false);
                     }
@@ -12085,7 +12327,7 @@ private:
                 const Expr* rhs = bin->getRHS();
 
                 // Evaluate RHS first (skipping direct bare/member slot to avoid duplicate UAC).
-                const Slot* rhs_slot = resolve_direct_slot(rhs, fn);
+                const Slot* rhs_slot = resolve_direct_slot(rhs, fn, &state);
                 if (!rhs_slot) {
                     eval_stmt(rhs, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
                               false);
@@ -12187,7 +12429,7 @@ private:
                 (assign_md->isCopyAssignmentOperator() || assign_md->isMoveAssignmentOperator()) &&
                 !is_raii_class(assign_md->getParent()) &&
                 !is_fieldwise_identity_copy_or_move_assign(assign_md);
-            const Slot* rhs_slot = resolve_direct_slot(rhs, fn);
+            const Slot* rhs_slot = resolve_direct_slot(rhs, fn, &state);
             if (!rhs_slot) {
                 eval_stmt(rhs, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
             }
@@ -12379,7 +12621,7 @@ private:
                     state.invalidate_pending_rebinds_for(temp_slot);
                     state.break_aliases_for(temp_slot);
                     state.invalidate_guards_for(temp_slot);
-                    state.vars[temp_slot] = ResourceValue::open("fd");
+                    state.vars[temp_slot] = ResourceValue::open("fd", context.IntTy);
                 }
                 handled_arg[0] = true;
             }
@@ -12451,7 +12693,7 @@ private:
                     } else {
                         for (const Slot* m : group) {
                             if (m == dst_slot) {
-                                state.vars[m] = ResourceValue::open("fd");
+                                state.vars[m] = ResourceValue::open("fd", context.IntTy);
                             } else {
                                 state.vars[m] = ResourceValue::escaped("fd");
                             }
@@ -12620,7 +12862,7 @@ private:
                             state.break_aliases_for(slot);
                             state.invalidate_guards_for(slot);
                             state.erase_bool_guards_under(slot);
-                            state.vars[slot] = ResourceValue::open(acq_ann);
+                            state.vars[slot] = ResourceValue::open(acq_ann, slot->type);
                             handled_arg[a] = true;
                             continue;
                         }
@@ -13301,27 +13543,28 @@ private:
         }
     }
 
-    void apply_guard_refinement(const GuardInfo& guard,
-                                bool is_valid_branch,
-                                const FunctionDecl* fn,
-                                CfgState& edge_state,
-                                bool diagnose = false,
-                                SourceLocation fallback_loc = SourceLocation()) {
-        if (!guard.target) return;
+    void apply_single_guard_target(const Slot* target,
+                                   bool from_direct_call,
+                                   bool is_valid_branch,
+                                   const FunctionDecl* fn,
+                                   CfgState& edge_state,
+                                   bool diagnose = false,
+                                   SourceLocation fallback_loc = SourceLocation()) {
+        if (!target) return;
 
-        const auto group = edge_state.alias_group(guard.target);
+        const auto group = edge_state.alias_group(target);
 
         // Handle pending conditional rebind (dup2/dup3, signalfd reconfig, freopen) BEFORE
         // normal alias-group refinement, because on failure the return variable does NOT
         // alias the target variable.
-        if (auto rb_it = edge_state.pending_rebinds.find(guard.target);
+        if (auto rb_it = edge_state.pending_rebinds.find(target);
             rb_it != edge_state.pending_rebinds.end() &&
-            (!rb_it->second.direct_call || guard.from_direct_call)) {
+            (!rb_it->second.direct_call || from_direct_call)) {
             const PendingRebindInfo info = rb_it->second;
             for (const Slot* m : group) {
                 edge_state.pending_rebinds.erase(m);
             }
-            edge_state.pending_rebinds.erase(guard.target);
+            edge_state.pending_rebinds.erase(target);
 
             if (!is_valid_branch) {
                 if (!info.direct_call) {
@@ -13389,7 +13632,7 @@ private:
                             const SourceLocation diag_loc =
                                 info.assign_loc.isValid() ? info.assign_loc : fallback_loc;
                             const Slot* key_slot =
-                                info.overwritten_slot ? info.overwritten_slot : guard.target;
+                                info.overwritten_slot ? info.overwritten_slot : target;
                             emit_slot(diag_loc, DiagKind::Overwrite, kDiagOverwrite, key_slot);
                         }
                     }
@@ -13421,10 +13664,11 @@ private:
                 if (it->second.bits == ResourceValue::BitOpen) {
                     if (auto dep_it = edge_state.open_alias_deps.find(member);
                         dep_it != edge_state.open_alias_deps.end() && dep_it->second.size() == 1) {
-                        const Slot* target = dep_it->second[0];
-                        if (target && target != member && edge_state.vars.count(target)) {
+                        const Slot* dep_target = dep_it->second[0];
+                        if (dep_target && dep_target != member &&
+                            edge_state.vars.count(dep_target)) {
                             edge_state.open_alias_deps.erase(dep_it);
-                            edge_state.add_alias(member, target);
+                            edge_state.add_alias(member, dep_target);
                         }
                     }
                 }
@@ -13473,6 +13717,18 @@ private:
         }
     }
 
+    void apply_guard_refinement(const GuardInfo& guard,
+                                bool is_valid_branch,
+                                const FunctionDecl* fn,
+                                CfgState& edge_state,
+                                bool diagnose = false,
+                                SourceLocation fallback_loc = SourceLocation()) {
+        for (const Slot* target : guard.targets) {
+            apply_single_guard_target(target, guard.from_direct_call, is_valid_branch, fn,
+                                      edge_state, diagnose, fallback_loc);
+        }
+    }
+
     void refine_cond_branch(const Expr* cond,
                             bool branch_is_true,
                             const FunctionDecl* fn,
@@ -13481,8 +13737,20 @@ private:
                             SourceLocation fallback_loc = SourceLocation()) {
         if (!cond) return;
 
+        const Expr* stripped_cond = strip_non_cast_wrappers(cond);
+        if (const auto* bin = dyn_cast_or_null<BinaryOperator>(stripped_cond)) {
+            if ((bin->getOpcode() == BO_LAnd && branch_is_true) ||
+                (bin->getOpcode() == BO_LOr && !branch_is_true)) {
+                const SourceLocation loc =
+                    fallback_loc.isValid() ? fallback_loc : bin->getBeginLoc();
+                refine_cond_branch(bin->getLHS(), branch_is_true, fn, edge_state, diagnose, loc);
+                refine_cond_branch(bin->getRHS(), branch_is_true, fn, edge_state, diagnose, loc);
+                return;
+            }
+        }
+
         GuardInfo guard;
-        if (!extract_guard(cond, fn, edge_state, guard) || !guard.target) return;
+        if (!extract_guard(cond, fn, edge_state, guard) || guard.empty()) return;
 
         const bool is_valid_branch = (branch_is_true == guard.true_means_valid);
         const SourceLocation loc = fallback_loc.isValid() ? fallback_loc : cond->getBeginLoc();

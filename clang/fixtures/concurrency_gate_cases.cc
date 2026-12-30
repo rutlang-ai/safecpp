@@ -19450,4 +19450,313 @@ void test_r51_non_signal_handler_clean(R51File* fp) {
     std::exit(0);
 }
 
+// ===========================================================================
+// Round 52: Guarded local static / thread_local initialization in signal handlers
+// ===========================================================================
+
+static volatile int g_r52_sig_flag = 1;
+static int g_r52_ext = 7;
+
+static int r52_init() {
+    return g_r52_sig_flag;
+}
+
+static int r52_malloc_wrapper() {
+    void* p = malloc(8);
+    return p != nullptr ? 1 : 0;
+}
+
+struct R52ConstexprTrivial {
+    int a;
+    int b;
+    constexpr R52ConstexprTrivial(int x, int y) : a(x), b(y) {}
+};
+
+struct R52TrivialPOD {
+    int a;
+    int b;
+};
+
+struct R52DefaultInitConst {
+    int x = 0;
+};
+
+struct R52DefaultInitDyn {
+    int x = r52_init();
+};
+
+struct R52NonTrivialCtor {
+    int a;
+    R52NonTrivialCtor() : a(g_r52_sig_flag) {}
+};
+
+struct R52ConstexprCtorDynArg {
+    int a;
+    constexpr R52ConstexprCtorDynArg(int x) : a(x) {}
+};
+
+struct R52NonTrivialDtor {
+    int a;
+    constexpr R52NonTrivialDtor(int x) : a(x) {}
+    ~R52NonTrivialDtor() {}
+};
+
+struct R52HasNonTrivialDtorMember {
+    R52NonTrivialDtor m;
+    constexpr R52HasNonTrivialDtorMember(int x) : m(x) {}
+};
+
+struct R52AggWithRef {
+    const R52NonTrivialDtor& r;
+};
+
+struct R52ConstexprDtorSafe {
+    int a;
+    constexpr R52ConstexprDtorSafe(int x) : a(x) {}
+    constexpr ~R52ConstexprDtorSafe() {
+        if (!__builtin_is_constant_evaluated()) {
+            g_r52_sig_flag = 0;
+        }
+    }
+};
+
+struct R52Pair {
+    int a;
+    int b;
+};
+
+static constexpr R52Pair r52_make_pair_ce() {
+    return {1, 2};
+}
+
+static R52Pair r52_make_pair_dyn() {
+    return {r52_init(), 2};
+}
+
+static constexpr int r52_compile_time_only() {
+    if consteval {
+        return 42;
+    }
+    return r52_malloc_wrapper();
+}
+
+static int r52_cached() {
+    static int value = r52_init();
+    return value;
+}
+
+static int r52_cached_nontrivial_dtor() {
+    static R52NonTrivialDtor obj{1};
+    return obj.a;
+}
+
+static int r52_cached_tl_dyn() {
+    thread_local int value = r52_init();
+    return value;
+}
+
+static int r52_cached_const_safe() {
+    static int value = 0;
+    static std::atomic<int> atom{0};
+    return value + atom.load();
+}
+
+template <typename T>
+static T r52_tmpl_cached() {
+    static T value = static_cast<T>(r52_init());
+    return value;
+}
+
+template <typename T>
+static T r52_tmpl_const_safe() {
+    static T value = T{};
+    return value;
+}
+
+// Uninstantiated dependent signal handler template must not crash constant-init checks.
+template <typename T>
+SAFECPP_SIGNAL_HANDLER void test_r52_dependent_template_no_crash(int) {
+    static T dep_val = r52_tmpl_const_safe<T>();
+    (void)dep_val;
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r52_signal_guarded_static_bad(int) {
+    int local_x = 1;
+
+    // Direct dynamically initialized local statics
+    static int v_dyn = r52_init(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)v_dyn;
+    static int v_unsafe = r52_malloc_wrapper(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)v_unsafe;
+    static R52NonTrivialCtor ntc; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)ntc;
+    static R52ConstexprCtorDynArg ce_dyn{r52_init()}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)ce_dyn;
+    static R52DefaultInitDyn def_dyn; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)def_dyn;
+
+    // Constant-initialized local statics with non-trivial destructors (__cxa_guard + __cxa_atexit)
+    static R52NonTrivialDtor ntd{1}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)ntd;
+    static constinit R52NonTrivialDtor ci_ntd{1}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)ci_ntd;
+    static R52HasNonTrivialDtorMember ntd_mem{1}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)ntd_mem;
+    static R52NonTrivialDtor ntd_arr[2]{1, 2}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)ntd_arr;
+
+    // Dynamic or lifetime-extended-dtor static references and structured bindings
+    static const int& lref_dyn = r52_init(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)lref_dyn;
+    static int&& rref_dyn = r52_init(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)rref_dyn;
+    static const int& lref_auto = local_x; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)lref_auto;
+    static const R52NonTrivialDtor& lref_ntd = R52NonTrivialDtor{1}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)lref_ntd;
+    static R52AggWithRef agg_ntd{R52NonTrivialDtor{1}}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)agg_ntd;
+    static auto [sb_a, sb_b] = r52_make_pair_dyn(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)sb_a;
+    (void)sb_b;
+
+    // Dynamically initialized or non-trivially destructed local thread_local variables
+    thread_local int tl_dyn = r52_init(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)tl_dyn;
+    thread_local R52NonTrivialCtor tl_ntc; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)tl_ntc;
+    thread_local R52NonTrivialDtor tl_ntd{1}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)tl_ntd;
+    static thread_local int stl_dyn = r52_init(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)stl_dyn;
+
+    // Inside if init-statement, active if constexpr, and invoked lambda
+    if (static int if_dyn = r52_init(); if_dyn > 0) { // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    }
+    if constexpr (true) {
+        static int active_dyn = r52_init(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        (void)active_dyn;
+    }
+    (void)[]() { static int lam_dyn = r52_init(); return lam_dyn; }(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Transitive helpers, constructors, and template helpers
+    (void)r52_cached(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r52_cached_nontrivial_dtor(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r52_cached_tl_dyn(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r52_tmpl_cached<int>(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    {
+        struct R52CtorStaticLocal {
+            R52CtorStaticLocal() {
+                static int ctor_v = r52_init();
+                (void)ctor_v;
+            }
+        };
+        R52CtorStaticLocal cs; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        (void)cs;
+    }
+}
+
+static void r52_signal_reg_handler(int) {
+    (void)r52_cached(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+static void r52_sigaction_reg_handler(int) {
+    static int reg_dyn = r52_init(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)reg_dyn;
+}
+
+static void r52_register_handlers() {
+    (void)signal(2, r52_signal_reg_handler);
+    struct sigaction sa{};
+    sa.sa_handler = r52_sigaction_reg_handler;
+    (void)sigaction(2, &sa, nullptr);
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r52_signal_const_static_clean(int) {
+    // Constant-initialized, trivially destructed local statics must remain clean
+    static volatile int flag = 0;
+    static int counter = 0;
+    static int uninit;
+    static constexpr int k = 42;
+    static constinit int ci = 7;
+    static R52ConstexprTrivial s{1, 2};
+    static R52TrivialPOD pod;
+    static R52TrivialPOD pod_arr[4];
+    static R52DefaultInitConst def_const;
+    static std::atomic<int> atom_init{0};
+    static std::atomic<int> atom_def;
+    static const int& lref_global = g_r52_ext;
+    static const int& lref_lit = 42;
+    static int& lref_static = counter;
+    static auto [ce_a, ce_b] = r52_make_pair_ce();
+    static int ce_only = r52_compile_time_only();
+    [[clang::no_destroy]] static R52NonTrivialDtor nd_ce{1};
+    static R52ConstexprDtorSafe ce_dtor{1};
+    extern int g_r52_ext_decl;
+
+    // Constant-initialized, trivially destructed local thread_local variables must remain clean
+    thread_local int tl_zero = 0;
+    thread_local int tl_uninit;
+    thread_local R52TrivialPOD tl_pod;
+    thread_local std::atomic<int> tl_atom{0};
+
+    // Transitive constant-initialized helpers
+    (void)r52_cached_const_safe();
+    (void)r52_tmpl_const_safe<int>();
+
+    // Discarded / unevaluated / uninvoked contexts must remain clean
+    if constexpr (false) {
+        static int discarded = r52_init();
+        (void)discarded;
+    }
+    if consteval {
+        static int ce_branch = r52_init();
+        (void)ce_branch;
+    }
+    (void)sizeof([]() {
+        static int uneval = r52_init();
+        return uneval;
+    }());
+    auto uninvoked = []() {
+        static int uninv = r52_init();
+        return uninv;
+    };
+
+    (void)flag;
+    (void)counter;
+    (void)uninit;
+    (void)k;
+    (void)ci;
+    (void)s;
+    (void)pod;
+    (void)pod_arr;
+    (void)def_const;
+    (void)atom_init.load();
+    (void)atom_def.load();
+    (void)lref_global;
+    (void)lref_lit;
+    (void)lref_static;
+    (void)ce_a;
+    (void)ce_b;
+    (void)ce_only;
+    (void)nd_ce;
+    (void)ce_dtor;
+    (void)g_r52_ext_decl;
+    (void)tl_zero;
+    (void)tl_uninit;
+    (void)tl_pod;
+    (void)tl_atom.load();
+    (void)uninvoked;
+}
+
+void test_r52_non_signal_handler_clean() {
+    static int v_dyn = r52_init();
+    static R52NonTrivialDtor ntd{1};
+    thread_local int tl_dyn = r52_init();
+    (void)v_dyn;
+    (void)ntd;
+    (void)tl_dyn;
+    (void)r52_cached();
+}
+
 #pragma clang diagnostic pop

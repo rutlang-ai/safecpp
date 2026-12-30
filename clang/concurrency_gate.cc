@@ -15607,12 +15607,77 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (!ce || ce->isImmediateInvocation() || ce->hasAPValueResult()) return true;
                 return RecursiveASTVisitor<BodyScanner>::TraverseConstantExpr(ce);
             }
+            enum class StaticLocalInitKind {
+                NotStaticLocal,
+                Dependent,
+                ConstantSafe,
+                GuardedRuntime,
+            };
+
+            StaticLocalInitKind classify_static_local_init(const VarDecl* vd) const {
+                if (!vd || !vd->isStaticLocal()) {
+                    return StaticLocalInitKind::NotStaticLocal;
+                }
+                if (vd->isInvalidDecl() || vd->getType().isNull() ||
+                    vd->getType()->isDependentType() ||
+                    (vd->getDeclContext() && vd->getDeclContext()->isDependentContext())) {
+                    return StaticLocalInitKind::Dependent;
+                }
+                const Expr* init = vd->getInit();
+                if (init && (init->isTypeDependent() || init->isValueDependent() ||
+                             init->containsErrors())) {
+                    return StaticLocalInitKind::Dependent;
+                }
+                const bool has_const_init =
+                    !init || vd->hasConstantInitialization() ||
+                    init->isConstantInitializer(owner.context, vd->getType()->isReferenceType());
+                const bool needs_dtor =
+                    vd->needsDestruction(owner.context) != QualType::DK_none;
+                if (!has_const_init || needs_dtor) {
+                    return StaticLocalInitKind::GuardedRuntime;
+                }
+                return StaticLocalInitKind::ConstantSafe;
+            }
+
             bool TraverseVarDecl(VarDecl* vd) {
                 if (!vd) return true;
+                switch (classify_static_local_init(vd)) {
+                    case StaticLocalInitKind::GuardedRuntime:
+                        return report_unsafe(vd->getLocation(), vd->getSourceRange());
+                    case StaticLocalInitKind::ConstantSafe:
+                        return true;
+                    case StaticLocalInitKind::Dependent:
+                    case StaticLocalInitKind::NotStaticLocal:
+                        break;
+                }
                 if (vd->isConstexpr()) {
                     return VisitVarDecl(vd);
                 }
                 return RecursiveASTVisitor<BodyScanner>::TraverseVarDecl(vd);
+            }
+
+            bool TraverseDecompositionDecl(DecompositionDecl* dd) {
+                if (!dd) return true;
+                switch (classify_static_local_init(dd)) {
+                    case StaticLocalInitKind::GuardedRuntime:
+                        return report_unsafe(dd->getLocation(), dd->getSourceRange());
+                    case StaticLocalInitKind::ConstantSafe:
+                        for (const BindingDecl* bd : dd->bindings()) {
+                            if (const VarDecl* hv = bd ? bd->getHoldingVar() : nullptr;
+                                classify_static_local_init(hv) ==
+                                StaticLocalInitKind::GuardedRuntime) {
+                                return report_unsafe(dd->getLocation(), dd->getSourceRange());
+                            }
+                        }
+                        return true;
+                    case StaticLocalInitKind::Dependent:
+                    case StaticLocalInitKind::NotStaticLocal:
+                        break;
+                }
+                if (dd->isConstexpr()) {
+                    return VisitVarDecl(dd);
+                }
+                return RecursiveASTVisitor<BodyScanner>::TraverseDecompositionDecl(dd);
             }
 
             // Skip discarded `if constexpr` branches and compile-time-only `if consteval`

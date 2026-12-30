@@ -5183,6 +5183,265 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return context.getSourceManager().isInSystemHeader(spec->getLocation());
     }
 
+    static bool is_std_from_range_t(QualType qt) {
+        if (qt.isNull()) return false;
+        const CXXRecordDecl* rd = qt.getNonReferenceType()->getAsCXXRecordDecl();
+        return rd && rd->isInStdNamespace() && rd->getIdentifier() &&
+               rd->getName() == "from_range_t";
+    }
+
+    static bool is_std_initializer_list_type(QualType qt) {
+        if (qt.isNull()) return false;
+        const CXXRecordDecl* rd = qt.getNonReferenceType()->getAsCXXRecordDecl();
+        return rd && rd->isInStdNamespace() && rd->getIdentifier() &&
+               rd->getName() == "initializer_list";
+    }
+
+    static QualType get_std_iterator_pointee_type(QualType qt, unsigned depth = 0) {
+        if (qt.isNull() || depth > 4) return QualType();
+        qt = qt.getNonReferenceType().getCanonicalType();
+        if (qt->isPointerType()) return qt->getPointeeType();
+        const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
+        if (!rd || !rd->getIdentifier()) return QualType();
+        const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(rd);
+        if (!spec) return QualType();
+        const TemplateArgumentList& targs = spec->getTemplateArgs();
+        if (targs.size() < 1 || targs[0].getKind() != TemplateArgument::Type) {
+            return QualType();
+        }
+        const llvm::StringRef name = rd->getName();
+        if ((is_in_gnu_cxx_namespace(rd) && name == "__normal_iterator") ||
+            (rd->isInStdNamespace() &&
+             (name == "__wrap_iter" || name == "reverse_iterator" ||
+              name == "move_iterator" || name == "basic_const_iterator"))) {
+            return get_std_iterator_pointee_type(targs[0].getAsType(), depth + 1);
+        }
+        return targs[0].getAsType();
+    }
+
+    bool is_std_pure_contiguous_iterator_type(QualType qt, unsigned depth = 0) const {
+        if (qt.isNull() || depth > 4) return false;
+        qt = qt.getNonReferenceType().getCanonicalType();
+        if (qt->isPointerType()) return true;
+        const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
+        if (!rd || !rd->getIdentifier()) return false;
+        const llvm::StringRef name = rd->getName();
+        if (is_in_gnu_cxx_namespace(rd)) {
+            if (name != "__normal_iterator") return false;
+            if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(rd)) {
+                const TemplateArgumentList& targs = spec->getTemplateArgs();
+                return targs.size() >= 1 && targs[0].getKind() == TemplateArgument::Type &&
+                       targs[0].getAsType().getNonReferenceType()->isPointerType();
+            }
+            return false;
+        }
+        if (!rd->isInStdNamespace()) return false;
+        if (name == "__wrap_iter") {
+            if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(rd)) {
+                const TemplateArgumentList& targs = spec->getTemplateArgs();
+                return targs.size() >= 1 && targs[0].getKind() == TemplateArgument::Type &&
+                       targs[0].getAsType().getNonReferenceType()->isPointerType();
+            }
+            return false;
+        }
+        if (name == "basic_const_iterator" && is_std_non_user_specialized(rd)) {
+            if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(rd)) {
+                const TemplateArgumentList& targs = spec->getTemplateArgs();
+                return targs.size() >= 1 && targs[0].getKind() == TemplateArgument::Type &&
+                       is_std_pure_contiguous_iterator_type(targs[0].getAsType(), depth + 1);
+            }
+            return false;
+        }
+        return false;
+    }
+
+    bool is_std_pure_contiguous_range_type(QualType qt) const {
+        if (qt.isNull()) return false;
+        qt = qt.getNonReferenceType().getCanonicalType();
+        if (qt->isArrayType()) return true;
+        const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
+        if (!rd) return false;
+        const CXXRecordDecl* def = rd->getDefinition();
+        if (!def) def = rd;
+        if (!def->isInStdNamespace() || !def->getIdentifier()) return false;
+        if (!is_std_non_user_specialized(def)) return false;
+        const llvm::StringRef name = def->getName();
+        if (name == "span" || name == "array" || name == "initializer_list") {
+            return true;
+        }
+        if (name == "vector") {
+            return has_std_container_builtin_pointer_type(def, "vector");
+        }
+        if (name == "basic_string") {
+            return has_std_string_default_traits(def) &&
+                   has_std_container_builtin_pointer_type(def, "basic_string");
+        }
+        if (name == "basic_string_view") {
+            return has_std_string_view_default_traits(def);
+        }
+        return false;
+    }
+
+    bool is_std_pure_container_range_type(QualType qt) const {
+        if (is_std_pure_contiguous_range_type(qt)) return true;
+        if (qt.isNull()) return false;
+        qt = qt.getNonReferenceType().getCanonicalType();
+        const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
+        if (!rd) return false;
+        const CXXRecordDecl* def = rd->getDefinition();
+        if (!def) def = rd;
+        if (!def->isInStdNamespace() || !def->getIdentifier()) return false;
+        if (!is_std_non_user_specialized(def)) return false;
+        const llvm::StringRef name = def->getName();
+        if (name == "deque" || name == "list" || name == "forward_list" ||
+            name == "set" || name == "multiset" || name == "map" || name == "multimap" ||
+            name == "unordered_set" || name == "unordered_multiset" ||
+            name == "unordered_map" || name == "unordered_multimap") {
+            return has_std_container_builtin_pointer_type(def, name);
+        }
+        return false;
+    }
+
+    bool is_pure_span_ctor_args(llvm::ArrayRef<const Expr*> explicit_args,
+                                const CXXConstructorDecl* cdecl = nullptr) const {
+        if (explicit_args.empty()) return true;
+        if (explicit_args.size() == 1) {
+            return is_std_pure_contiguous_range_type(explicit_args[0]->getType());
+        }
+        if (explicit_args.size() == 2) {
+            const QualType t0 = explicit_args[0]->getType().getNonReferenceType();
+            const QualType t1 = explicit_args[1]->getType().getNonReferenceType();
+            if (!is_std_pure_contiguous_iterator_type(t0)) return false;
+            const bool count_param_ok =
+                !cdecl || (cdecl->getNumParams() >= 2 &&
+                           cdecl->getParamDecl(1)->getType()->isIntegerType());
+            if (count_param_ok && t1->isIntegerType()) {
+                return true;
+            }
+            return is_std_pure_contiguous_iterator_type(t1);
+        }
+        return false;
+    }
+
+    bool is_pure_string_view_ctor_args(llvm::ArrayRef<const Expr*> explicit_args,
+                                       const CXXConstructorDecl* cdecl = nullptr) const {
+        if (explicit_args.empty()) return true;
+        if (explicit_args.size() == 1) {
+            const QualType t0 = explicit_args[0]->getType().getNonReferenceType();
+            return t0->isPointerType() || is_std_pure_contiguous_range_type(t0);
+        }
+        if (explicit_args.size() == 2) {
+            const QualType t0 = explicit_args[0]->getType().getNonReferenceType();
+            const QualType t1 = explicit_args[1]->getType().getNonReferenceType();
+            if (!is_std_pure_contiguous_iterator_type(t0)) return false;
+            const bool count_param_ok =
+                !cdecl || (cdecl->getNumParams() >= 2 &&
+                           cdecl->getParamDecl(1)->getType()->isIntegerType());
+            if (count_param_ok && t1->isIntegerType()) {
+                return true;
+            }
+            return is_std_pure_contiguous_iterator_type(t1);
+        }
+        return false;
+    }
+
+    bool std_view_target_ctor_args_may_have_side_effects(
+        QualType target_ty,
+        llvm::ArrayRef<const Expr*> explicit_args) const {
+        if (target_ty.isNull()) return false;
+        const CXXRecordDecl* rd = target_ty.getNonReferenceType()->getAsCXXRecordDecl();
+        if (!rd) return false;
+        const CXXRecordDecl* def = rd->getDefinition();
+        if (!def) def = rd;
+        if (!def->isInStdNamespace() || !def->getIdentifier()) return false;
+        const llvm::StringRef name = def->getName();
+        if (name == "span") {
+            return !is_std_non_user_specialized(def) ||
+                   !is_pure_span_ctor_args(explicit_args);
+        }
+        if (name == "basic_string_view") {
+            return !has_std_string_view_default_traits(def) ||
+                   !is_pure_string_view_ctor_args(explicit_args);
+        }
+        return false;
+    }
+
+    bool std_view_conversion_may_have_side_effects(QualType dst_ty, QualType src_ty) const {
+        if (dst_ty.isNull() || src_ty.isNull()) return false;
+        const CXXRecordDecl* rd = dst_ty.getNonReferenceType()->getAsCXXRecordDecl();
+        if (!rd) return false;
+        const CXXRecordDecl* def = rd->getDefinition();
+        if (!def) def = rd;
+        if (!def->isInStdNamespace() || !def->getIdentifier()) return false;
+        const llvm::StringRef name = def->getName();
+        if (name == "span") {
+            return !is_std_non_user_specialized(def) ||
+                   !is_std_pure_contiguous_range_type(src_ty);
+        }
+        if (name == "basic_string_view") {
+            const QualType src_nr = src_ty.getNonReferenceType();
+            return !has_std_string_view_default_traits(def) ||
+                   (!src_nr->isPointerType() && !is_std_pure_contiguous_range_type(src_nr));
+        }
+        return false;
+    }
+
+    bool optional_forwarding_args_may_have_side_effects(QualType target_opt_ty,
+                                                        llvm::ArrayRef<const Expr*> args,
+                                                        unsigned arg_offset,
+                                                        bool check_error_type = true) const {
+        const QualType val_ty = get_optional_value_type(target_opt_ty);
+        const QualType err_ty =
+            check_error_type ? get_optional_error_type(target_opt_ty) : QualType();
+        llvm::SmallVector<const Expr*, 4> fwd_args;
+        bool targets_error = false;
+        for (unsigned i = arg_offset; i < args.size(); ++i) {
+            const Expr* arg = args[i];
+            if (!arg || isa<CXXDefaultArgExpr>(arg)) continue;
+            const QualType aty = arg->getType().getNonReferenceType();
+            if (fwd_args.empty()) {
+                if (is_nullopt_type(aty)) return false;
+                if (is_std_unexpect_tag_type(aty)) {
+                    targets_error = true;
+                    continue;
+                }
+                if (const CXXRecordDecl* ard = aty->getAsCXXRecordDecl();
+                    ard && ard->isInStdNamespace() && ard->getIdentifier() &&
+                    ard->getName() == "in_place_t") {
+                    continue;
+                }
+            }
+            fwd_args.push_back(arg);
+        }
+        if (targets_error) {
+            return std_view_target_ctor_args_may_have_side_effects(err_ty, fwd_args);
+        }
+        if (fwd_args.size() == 1) {
+            const QualType aty = fwd_args[0]->getType().getNonReferenceType();
+            if (const CXXRecordDecl* ard = aty->getAsCXXRecordDecl();
+                ard && ard->isInStdNamespace() && ard->getIdentifier() &&
+                ard->getName() == "unexpected") {
+                if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(ard)) {
+                    const TemplateArgumentList& targs = spec->getTemplateArgs();
+                    if (targs.size() >= 1 && targs[0].getKind() == TemplateArgument::Type) {
+                        return std_view_conversion_may_have_side_effects(err_ty,
+                                                                         targs[0].getAsType());
+                    }
+                }
+                return true;
+            }
+        }
+        return std_view_target_ctor_args_may_have_side_effects(val_ty, fwd_args);
+    }
+
+    bool optional_preserving_conversion_may_have_side_effects(QualType dst_opt_ty,
+                                                              QualType src_opt_ty) const {
+        return std_view_conversion_may_have_side_effects(get_optional_value_type(dst_opt_ty),
+                                                         get_optional_value_type(src_opt_ty)) ||
+               std_view_conversion_may_have_side_effects(get_optional_error_type(dst_opt_ty),
+                                                         get_optional_error_type(src_opt_ty));
+    }
+
     bool is_std_pure_hash_key_type(QualType qt) const {
         if (qt.isNull()) return false;
         qt = qt.getNonReferenceType().getCanonicalType();
@@ -6130,11 +6389,18 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 if (optional_payload_ops_may_have_side_effects(ctor->getType(), depth + 1)) {
                     return true;
                 }
+                if (optional_forwarding_args_may_have_side_effects(ctor->getType(), cargs, 0)) {
+                    return true;
+                }
                 for (const Expr* arg : cargs) {
                     if (!arg || isa<CXXDefaultArgExpr>(arg)) continue;
                     const QualType aty = arg->getType().getNonReferenceType();
                     if (is_optional_like_type(aty)) {
-                        if (optional_payload_ops_may_have_side_effects(aty, depth + 1)) return true;
+                        if (optional_payload_ops_may_have_side_effects(aty, depth + 1) ||
+                            optional_preserving_conversion_may_have_side_effects(ctor->getType(),
+                                                                                 aty)) {
+                            return true;
+                        }
                     } else if (!is_trivial_non_ptr_scalar(aty) && !is_nullopt_type(aty) &&
                                !is_std_unexpect_tag_type(aty) &&
                                type_ops_may_have_side_effects(aty, depth + 1)) {
@@ -6214,7 +6480,19 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
 
         if (def->isInStdNamespace() && def->getIdentifier()) {
             const llvm::StringRef name = def->getName();
-            if (name == "span" || name == "reference_wrapper" || name == "bitset" ||
+            if (name == "span") {
+                if (!is_std_non_user_specialized(def)) return true;
+                if (cdecl->isDefaultConstructor() || cdecl->isCopyOrMoveConstructor()) {
+                    return false;
+                }
+                llvm::SmallVector<const Expr*, 4> explicit_args;
+                for (const Expr* arg : args) {
+                    if (!arg || isa<CXXDefaultArgExpr>(arg)) continue;
+                    explicit_args.push_back(arg);
+                }
+                return !is_pure_span_ctor_args(explicit_args, cdecl);
+            }
+            if (name == "reference_wrapper" || name == "bitset" ||
                 name == "monostate" ||
                 name == "in_place_t" || name == "in_place_type_t" || name == "in_place_index_t" ||
                 name == "nullopt_t" || name == "unexpect_t" || name == "initializer_list" ||
@@ -6244,9 +6522,63 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             }
             if (name == "basic_string_view") {
                 if (!has_std_string_view_default_traits(def)) return true;
-                return any_arg_ops_may_have_side_effects();
+                if (cdecl->isDefaultConstructor() || cdecl->isCopyOrMoveConstructor()) {
+                    return false;
+                }
+                llvm::SmallVector<const Expr*, 4> explicit_args;
+                for (const Expr* arg : args) {
+                    if (!arg || isa<CXXDefaultArgExpr>(arg)) continue;
+                    explicit_args.push_back(arg);
+                }
+                return !is_pure_string_view_ctor_args(explicit_args, cdecl);
             } else if (name == "basic_string") {
                 if (!has_std_string_default_traits_and_allocator(def)) return true;
+                if (cdecl->isDefaultConstructor() || cdecl->isCopyOrMoveConstructor()) {
+                    return false;
+                }
+                llvm::SmallVector<const Expr*, 4> explicit_args;
+                for (const Expr* arg : args) {
+                    if (!arg || isa<CXXDefaultArgExpr>(arg)) continue;
+                    explicit_args.push_back(arg);
+                }
+                if (cdecl->getNumParams() >= 2 &&
+                    is_std_from_range_t(cdecl->getParamDecl(0)->getType())) {
+                    if (explicit_args.size() < 2 ||
+                        !is_std_pure_container_range_type(explicit_args[1]->getType())) {
+                        return true;
+                    }
+                    return any_arg_ops_may_have_side_effects();
+                }
+                for (const Expr* arg : explicit_args) {
+                    const QualType aty = arg->getType().getNonReferenceType().getCanonicalType();
+                    if (aty->isIntegerType() || aty->isPointerType() ||
+                        is_std_allocator_type(aty) || is_std_initializer_list_type(aty)) {
+                        continue;
+                    }
+                    if (is_std_iterator_type(aty)) {
+                        if (const QualType elem_ty = get_std_iterator_pointee_type(aty);
+                            !elem_ty.isNull() &&
+                            type_ops_may_have_side_effects(elem_ty, depth + 1)) {
+                            return true;
+                        }
+                        continue;
+                    }
+                    const CXXRecordDecl* ard = aty->getAsCXXRecordDecl();
+                    const CXXRecordDecl* adef = ard ? ard->getDefinition() : nullptr;
+                    if (!adef) adef = ard;
+                    if (adef && adef->isInStdNamespace() && adef->getIdentifier()) {
+                        const llvm::StringRef aname = adef->getName();
+                        if (aname == "basic_string" &&
+                            has_std_string_default_traits_and_allocator(adef)) {
+                            continue;
+                        }
+                        if (aname == "basic_string_view" &&
+                            has_std_string_view_default_traits(adef)) {
+                            continue;
+                        }
+                    }
+                    return true;
+                }
                 return any_arg_ops_may_have_side_effects();
             } else if (name == "unique_ptr") {
                 if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def)) {
@@ -6291,15 +6623,62 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             } else if (name == "optional" || name == "expected" || name == "unexpected" ||
                        name == "variant" || name == "tuple" || name == "pair" || name == "array") {
                 if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def)) {
+                    llvm::SmallVector<QualType, 4> elem_tys;
                     for (const TemplateArgument& targ : spec->getTemplateArgs().asArray()) {
                         if (targ.getKind() == TemplateArgument::Type) {
+                            elem_tys.push_back(targ.getAsType());
                             if (type_ops_may_have_side_effects(targ.getAsType(), depth + 1)) {
                                 return true;
                             }
                         } else if (targ.getKind() == TemplateArgument::Pack) {
                             for (const TemplateArgument& pt : targ.pack_elements()) {
-                                if (pt.getKind() == TemplateArgument::Type &&
-                                    type_ops_may_have_side_effects(pt.getAsType(), depth + 1)) {
+                                if (pt.getKind() == TemplateArgument::Type) {
+                                    elem_tys.push_back(pt.getAsType());
+                                    if (type_ops_may_have_side_effects(pt.getAsType(), depth + 1)) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!cdecl->isDefaultConstructor() && !cdecl->isCopyOrMoveConstructor()) {
+                        llvm::SmallVector<const Expr*, 4> explicit_args;
+                        for (const Expr* arg : args) {
+                            if (!arg || isa<CXXDefaultArgExpr>(arg)) continue;
+                            explicit_args.push_back(arg);
+                        }
+                        if (name == "unexpected") {
+                            llvm::SmallVector<const Expr*, 4> fwd_args;
+                            for (const Expr* arg : explicit_args) {
+                                const CXXRecordDecl* ard =
+                                    arg->getType().getNonReferenceType()->getAsCXXRecordDecl();
+                                if (fwd_args.empty() && ard && ard->isInStdNamespace() &&
+                                    ard->getIdentifier() && ard->getName() == "in_place_t") {
+                                    continue;
+                                }
+                                fwd_args.push_back(arg);
+                            }
+                            if (!elem_tys.empty() &&
+                                std_view_target_ctor_args_may_have_side_effects(elem_tys[0],
+                                                                                fwd_args)) {
+                                return true;
+                            }
+                        } else if ((name == "pair" || name == "tuple") &&
+                                   explicit_args.size() == elem_tys.size()) {
+                            for (size_t i = 0; i < elem_tys.size(); ++i) {
+                                if (std_view_target_ctor_args_may_have_side_effects(
+                                        elem_tys[i],
+                                        llvm::ArrayRef<const Expr*>(&explicit_args[i], 1))) {
+                                    return true;
+                                }
+                            }
+                        } else if (name != "array") {
+                            for (QualType et : elem_tys) {
+                                const CXXRecordDecl* erd =
+                                    et.getNonReferenceType()->getAsCXXRecordDecl();
+                                if (erd && erd->isInStdNamespace() && erd->getIdentifier() &&
+                                    (erd->getName() == "span" ||
+                                     erd->getName() == "basic_string_view")) {
                                     return true;
                                 }
                             }
@@ -6321,6 +6700,60 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                             if (targs[i].getKind() == TemplateArgument::Type &&
                                 type_ops_may_have_side_effects(targs[i].getAsType(), depth + 1)) {
                                 return true;
+                            }
+                        }
+                        if (cdecl->isDefaultConstructor() || cdecl->isCopyOrMoveConstructor()) {
+                            return false;
+                        }
+                        const bool is_ordered_assoc =
+                            (name == "set" || name == "multiset" || name == "map" ||
+                             name == "multimap");
+                        const bool is_unordered_assoc =
+                            (name == "unordered_set" || name == "unordered_multiset" ||
+                             name == "unordered_map" || name == "unordered_multimap");
+                        if (is_ordered_assoc &&
+                            !has_std_ordered_assoc_pure_comparator(def, name, {})) {
+                            return true;
+                        }
+                        if (is_unordered_assoc &&
+                            !has_std_unordered_assoc_pure_ops(def, name, {})) {
+                            return true;
+                        }
+                        llvm::SmallVector<const Expr*, 4> explicit_args;
+                        for (const Expr* arg : args) {
+                            if (!arg || isa<CXXDefaultArgExpr>(arg)) continue;
+                            explicit_args.push_back(arg);
+                        }
+                        if (cdecl->getNumParams() >= 2 &&
+                            is_std_from_range_t(cdecl->getParamDecl(0)->getType())) {
+                            if (explicit_args.size() < 2 ||
+                                !is_std_pure_container_range_type(explicit_args[1]->getType())) {
+                                return true;
+                            }
+                            return any_arg_ops_may_have_side_effects();
+                        }
+                        if (cdecl->getNumParams() >= 2) {
+                            const QualType p0 = cdecl->getParamDecl(0)
+                                                    ->getType()
+                                                    .getNonReferenceType()
+                                                    .getCanonicalType();
+                            const CXXRecordDecl* p0_rd = p0->getAsCXXRecordDecl();
+                            const bool p0_is_self =
+                                p0_rd && p0_rd->getCanonicalDecl() == def->getCanonicalDecl();
+                            if (!p0->isIntegerType() && !is_std_allocator_type(p0) &&
+                                !is_std_initializer_list_type(p0) && !p0_is_self) {
+                                const QualType p1 = cdecl->getParamDecl(1)
+                                                        ->getType()
+                                                        .getNonReferenceType()
+                                                        .getCanonicalType();
+                                if (p0.getUnqualifiedType() == p1.getUnqualifiedType()) {
+                                    if (!is_std_iterator_type(p0)) return true;
+                                    if (const QualType elem_ty = get_std_iterator_pointee_type(p0);
+                                        !elem_ty.isNull() &&
+                                        type_ops_may_have_side_effects(elem_ty, depth + 1)) {
+                                        return true;
+                                    }
+                                }
                             }
                         }
                         return any_arg_ops_may_have_side_effects();
@@ -6440,7 +6873,10 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             check_error_type
                 ? optional_payload_ops_may_have_side_effects(target_opt_ty)
                 : (val_ty.isNull() ? true : type_ops_may_have_side_effects(val_ty));
-        if (payload_may_mutate || any_arg_ops_may_mutate) {
+        const bool forwarding_view_may_mutate =
+            optional_forwarding_args_may_have_side_effects(target_opt_ty, args, arg_offset,
+                                                           check_error_type);
+        if (payload_may_mutate || any_arg_ops_may_mutate || forwarding_view_may_mutate) {
             st.invalidate_escaped_bools();
             st.invalidate_escaped_places();
             st.invalidate_globals();
@@ -6799,7 +7235,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                         if (is_preserving_assign) {
                             if (dtor_may_mutate_type(lhs_ty) ||
                                 optional_payload_ops_may_have_side_effects(lhs_ty) ||
-                                optional_payload_ops_may_have_side_effects(rhs->getType())) {
+                                optional_payload_ops_may_have_side_effects(rhs->getType()) ||
+                                optional_preserving_conversion_may_have_side_effects(
+                                    lhs_ty, rhs->getType())) {
                                 st.invalidate_escaped_bools();
                                 st.invalidate_escaped_places();
                                 st.invalidate_globals();
@@ -6919,7 +7357,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                         if (is_preserving_assign) {
                             if (dtor_may_mutate_type(lhs->getType()) ||
                                 optional_payload_ops_may_have_side_effects(lhs->getType()) ||
-                                optional_payload_ops_may_have_side_effects(rhs->getType())) {
+                                optional_payload_ops_may_have_side_effects(rhs->getType()) ||
+                                optional_preserving_conversion_may_have_side_effects(
+                                    lhs->getType(), rhs->getType())) {
                                 st.invalidate_escaped_bools();
                                 st.invalidate_escaped_places();
                                 st.invalidate_globals();
@@ -7728,7 +8168,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                                                          cdecl);
                 if (is_preserving_opt_ctor) {
                     if (optional_payload_ops_may_have_side_effects(ctor->getType()) ||
-                        optional_payload_ops_may_have_side_effects(first_arg->getType())) {
+                        optional_payload_ops_may_have_side_effects(first_arg->getType()) ||
+                        optional_preserving_conversion_may_have_side_effects(
+                            ctor->getType(), first_arg->getType())) {
                         st.invalidate_escaped_bools();
                         st.invalidate_escaped_places();
                         st.invalidate_globals();

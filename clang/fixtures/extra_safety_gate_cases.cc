@@ -16,13 +16,16 @@
 #include <expected>
 #include <forward_list>
 #include <functional>
+#include <iterator>
 #include <list>
 #include <map>
 #include <memory>
 #include <new>
 #include <optional>
 #include <queue>
+#include <ranges>
 #include <set>
+#include <span>
 #include <stack>
 #include <string>
 #include <string_view>
@@ -9455,4 +9458,485 @@ void test_r24_default_scanf_format(char* dst, R24ScanReader& reader) {
     r24_scan_into_const_safe(dst);
     reader.scan_safe(dst);
     reader.scan_bad(dst, "%15s");
+}
+
+// ============================================================================
+// 8y. Round-25: std::span, std::basic_string_view, and container range/iterator
+// constructor side effects (PRRT_kwDOWaTJHM7KSBvw)
+// ============================================================================
+
+static std::optional<int> g_r25_opt;
+
+struct R25MutatingRange {
+    int a[2];
+    int* begin() {
+        g_r25_opt.reset();
+        return a;
+    }
+    int* end() { return a + 2; }
+};
+
+struct R25MutatingSizeRange {
+    int a[2];
+    int* data() { return a; }
+    std::size_t size() {
+        g_r25_opt.reset();
+        return 2;
+    }
+    int* begin() { return a; }
+    int* end() { return a + 2; }
+};
+
+struct R25MutatingDataRange {
+    int a[2];
+    int* data() {
+        g_r25_opt.reset();
+        return a;
+    }
+    std::size_t size() const { return 2; }
+    int* begin() { return a; }
+    int* end() { return a + 2; }
+};
+
+struct R25DerivedVec : std::vector<int> {
+    using std::vector<int>::vector;
+    int* data() {
+        g_r25_opt.reset();
+        return std::vector<int>::data();
+    }
+};
+
+struct R25MutatingContigIter {
+    using iterator_concept = std::contiguous_iterator_tag;
+    using iterator_category = std::random_access_iterator_tag;
+    using value_type = int;
+    using difference_type = std::ptrdiff_t;
+    using pointer = int*;
+    using reference = int&;
+
+    int* p;
+
+    int& operator*() const { return *p; }
+    int* operator->() const {
+        g_r25_opt.reset();
+        return p;
+    }
+    int& operator[](difference_type n) const { return p[n]; }
+    R25MutatingContigIter& operator++() { ++p; return *this; }
+    R25MutatingContigIter operator++(int) { auto c = *this; ++p; return c; }
+    R25MutatingContigIter& operator--() { --p; return *this; }
+    R25MutatingContigIter operator--(int) { auto c = *this; --p; return c; }
+    R25MutatingContigIter& operator+=(difference_type n) { p += n; return *this; }
+    R25MutatingContigIter& operator-=(difference_type n) { p -= n; return *this; }
+    friend R25MutatingContigIter operator+(R25MutatingContigIter it, difference_type n) {
+        return {it.p + n};
+    }
+    friend R25MutatingContigIter operator+(difference_type n, R25MutatingContigIter it) {
+        return {it.p + n};
+    }
+    friend R25MutatingContigIter operator-(R25MutatingContigIter it, difference_type n) {
+        return {it.p - n};
+    }
+    friend difference_type operator-(R25MutatingContigIter a, R25MutatingContigIter b) {
+        g_r25_opt.reset();
+        return a.p - b.p;
+    }
+    auto operator<=>(const R25MutatingContigIter&) const = default;
+};
+
+struct R25MutatingSentinel {
+    int* p;
+    bool operator==(const int* q) const { return p == q; }
+    friend std::ptrdiff_t operator-(R25MutatingSentinel s, const int* q) {
+        g_r25_opt.reset();
+        return s.p - q;
+    }
+    friend std::ptrdiff_t operator-(const int* q, R25MutatingSentinel s) {
+        g_r25_opt.reset();
+        return q - s.p;
+    }
+};
+
+struct R25MutatingLen {
+    operator std::size_t() const {
+        g_r25_opt.reset();
+        return 2;
+    }
+};
+
+struct R25MutatingToSpan {
+    int* p;
+    operator std::span<int>() const {
+        g_r25_opt.reset();
+        return std::span<int>(p, 2);
+    }
+};
+
+struct R25MutatingCharRange {
+    char a[3];
+    char* begin() {
+        g_r25_opt.reset();
+        return a;
+    }
+    char* end() { return a + 3; }
+};
+
+struct R25MutatingCharIter {
+    using iterator_concept = std::contiguous_iterator_tag;
+    using iterator_category = std::random_access_iterator_tag;
+    using value_type = char;
+    using difference_type = std::ptrdiff_t;
+    using pointer = const char*;
+    using reference = const char&;
+
+    const char* p;
+
+    const char& operator*() const { return *p; }
+    const char* operator->() const {
+        g_r25_opt.reset();
+        return p;
+    }
+    const char& operator[](difference_type n) const { return p[n]; }
+    R25MutatingCharIter& operator++() { ++p; return *this; }
+    R25MutatingCharIter operator++(int) { auto c = *this; ++p; return c; }
+    R25MutatingCharIter& operator--() { --p; return *this; }
+    R25MutatingCharIter operator--(int) { auto c = *this; --p; return c; }
+    R25MutatingCharIter& operator+=(difference_type n) { p += n; return *this; }
+    R25MutatingCharIter& operator-=(difference_type n) { p -= n; return *this; }
+    friend R25MutatingCharIter operator+(R25MutatingCharIter it, difference_type n) {
+        return {it.p + n};
+    }
+    friend R25MutatingCharIter operator+(difference_type n, R25MutatingCharIter it) {
+        return {it.p + n};
+    }
+    friend R25MutatingCharIter operator-(R25MutatingCharIter it, difference_type n) {
+        return {it.p - n};
+    }
+    friend difference_type operator-(R25MutatingCharIter a, R25MutatingCharIter b) {
+        g_r25_opt.reset();
+        return a.p - b.p;
+    }
+    auto operator<=>(const R25MutatingCharIter&) const = default;
+};
+
+struct R25MutatingCharSentinel {
+    const char* p;
+    bool operator==(const char* q) const { return p == q; }
+    friend std::ptrdiff_t operator-(R25MutatingCharSentinel s, const char* q) {
+        g_r25_opt.reset();
+        return s.p - q;
+    }
+    friend std::ptrdiff_t operator-(const char* q, R25MutatingCharSentinel s) {
+        g_r25_opt.reset();
+        return q - s.p;
+    }
+};
+
+struct R25MutatingCmp {
+    bool operator()(int a, int b) const {
+        g_r25_opt.reset();
+        return a < b;
+    }
+};
+
+// Positive cases (MUST warn)
+
+int bad_r25_span_user_range_begin(R25MutatingRange& r) {
+    g_r25_opt.emplace(1);
+    std::span<int> s(r);
+    (void)s;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_span_user_range_copy_init(R25MutatingRange& r) {
+    g_r25_opt.emplace(1);
+    std::span<int> s = r;
+    (void)s;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_span_user_range_size(R25MutatingSizeRange& r) {
+    g_r25_opt.emplace(1);
+    std::span<int> s(r);
+    (void)s;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_span_user_range_data(R25MutatingDataRange& r) {
+    g_r25_opt.emplace(1);
+    std::span<int> s(r);
+    (void)s;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_span_derived_vector(R25DerivedVec& dv) {
+    g_r25_opt.emplace(1);
+    std::span<int> s(dv);
+    (void)s;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_span_custom_iter_count(int* p) {
+    g_r25_opt.emplace(1);
+    std::span<int> s(R25MutatingContigIter{p}, 2);
+    (void)s;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_span_custom_iter_pair(int* p) {
+    g_r25_opt.emplace(1);
+    std::span<int> s(R25MutatingContigIter{p}, R25MutatingContigIter{p + 2});
+    (void)s;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_span_raw_ptr_custom_sentinel(int* p) {
+    g_r25_opt.emplace(1);
+    std::span<int> s(p, R25MutatingSentinel{p + 2});
+    (void)s;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_span_custom_len_conv(int* p) {
+    g_r25_opt.emplace(1);
+    std::span<int> s(p, R25MutatingLen{});
+    (void)s;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_span_custom_span_conv(int* p) {
+    g_r25_opt.emplace(1);
+    std::span<int> s(R25MutatingToSpan{p});
+    (void)s;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_string_view_user_range(R25MutatingCharRange& cr) {
+    g_r25_opt.emplace(1);
+    std::string_view sv(cr);
+    (void)sv;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_string_view_custom_iter_pair(const char* p) {
+    g_r25_opt.emplace(1);
+    std::string_view sv(R25MutatingCharIter{p}, R25MutatingCharIter{p + 2});
+    (void)sv;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_string_view_custom_sentinel(const char* p) {
+    g_r25_opt.emplace(1);
+    std::string_view sv(p, R25MutatingCharSentinel{p + 2});
+    (void)sv;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_string_view_custom_len_conv(const char* p) {
+    g_r25_opt.emplace(1);
+    std::string_view sv(p, R25MutatingLen{});
+    (void)sv;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_span_from_mutating_traits_string(const R22MutStr& ms) {
+    g_r25_opt.emplace(1);
+    std::span<const char> s(ms);
+    (void)s;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_span_from_mutating_traits_sv(R22MutSV msv) {
+    g_r25_opt.emplace(1);
+    std::span<const char> s(msv);
+    (void)s;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_set_custom_cmp_iter_pair(const std::vector<int>& v) {
+    g_r25_opt.emplace(1);
+    std::set<int, R25MutatingCmp> st(v.begin(), v.end());
+    (void)st;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_optional_span_user_range_ctor(R25MutatingRange& r) {
+    g_r25_opt.emplace(1);
+    std::optional<std::span<int>> os(r);
+    (void)os;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_optional_span_user_range_emplace(R25MutatingRange& r) {
+    std::optional<std::span<int>> os;
+    g_r25_opt.emplace(1);
+    os.emplace(r);
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_optional_span_in_place_custom_iter(int* p) {
+    g_r25_opt.emplace(1);
+    std::optional<std::span<int>> os(std::in_place, R25MutatingContigIter{p},
+                                     R25MutatingContigIter{p + 2});
+    (void)os;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+struct R25MutatingConstRange {
+    int a[2];
+    const int* begin() const {
+        g_r25_opt.reset();
+        return a;
+    }
+    const int* end() const { return a + 2; }
+};
+
+int bad_r25_optional_span_converting_from_opt_range(
+    const std::optional<R25MutatingConstRange>& orng) {
+    g_r25_opt.emplace(1);
+    std::optional<std::span<const int>> os(orng);
+    (void)os;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_pair_span_user_range(R25MutatingRange& r) {
+    g_r25_opt.emplace(1);
+    std::pair<int, std::span<int>> pr(1, r);
+    (void)pr;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_optional_sv_user_range(R25MutatingCharRange& cr) {
+    g_r25_opt.emplace(1);
+    std::optional<std::string_view> osv(std::in_place, cr);
+    (void)osv;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_vector_from_range_user(R25MutatingRange& r) {
+    g_r25_opt.emplace(1);
+    std::vector<int> v(std::from_range, r);
+    (void)v;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_vector_custom_iter_pair(int* p) {
+    g_r25_opt.emplace(1);
+    std::vector<int> v(R25MutatingContigIter{p}, R25MutatingContigIter{p + 2});
+    (void)v;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_string_from_range_user(R25MutatingCharRange& cr) {
+    g_r25_opt.emplace(1);
+    std::string s(std::from_range, cr);
+    (void)s;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_string_custom_iter_pair(const char* p) {
+    g_r25_opt.emplace(1);
+    std::string s(R25MutatingCharIter{p}, R25MutatingCharIter{p + 2});
+    (void)s;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r25_set_custom_cmp_init_list() {
+    g_r25_opt.emplace(1);
+    std::set<int, R25MutatingCmp> st{1, 2};
+    (void)st;
+    return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (MUST NOT warn — known-pure span / string_view / container ctors preserve Engaged)
+
+int good_r25_span_known_pure_ctors(std::array<int, 3>& std_arr,
+                                   const std::array<int, 3>& c_std_arr,
+                                   std::vector<int>& vec,
+                                   const std::string& str,
+                                   std::string_view sv,
+                                   std::initializer_list<int> il,
+                                   int* ptr) {
+    int c_arr[3] = {1, 2, 3};
+    g_r25_opt.emplace(42);
+
+    std::span<int> s_def;
+    std::span<int> s_carr(c_arr);
+    std::span<int> s_arr(std_arr);
+    std::span<const int> s_carr_const(c_std_arr);
+    std::span<int> s_vec(vec);
+    std::span<const int> s_copy(s_carr);
+    std::span<const int> s_il(il);
+    std::span<const char> s_str(str);
+    std::span<const char> s_sv(sv);
+    std::span<int> s_ptr_n(ptr, 2);
+    std::span<int> s_ptr_ptr(ptr, ptr + 2);
+    std::span<int> s_vit_n(vec.begin(), 2);
+    std::span<int> s_vit_pair(vec.begin(), vec.end());
+    std::span<int> s_ait_pair(std_arr.begin(), std_arr.end());
+    std::span<const int> s_cit_pair(s_carr.cbegin(), s_carr.cend());
+
+    (void)s_def;
+    (void)s_carr;
+    (void)s_arr;
+    (void)s_carr_const;
+    (void)s_vec;
+    (void)s_copy;
+    (void)s_il;
+    (void)s_str;
+    (void)s_sv;
+    (void)s_ptr_n;
+    (void)s_ptr_ptr;
+    (void)s_vit_n;
+    (void)s_vit_pair;
+    (void)s_ait_pair;
+    (void)s_cit_pair;
+    return *g_r25_opt;
+}
+
+int good_r25_string_view_and_wrapper_known_pure_ctors(std::array<char, 3>& char_arr,
+                                                      std::vector<char>& char_vec,
+                                                      const std::string& str,
+                                                      std::span<const char> char_span,
+                                                      const char* cptr,
+                                                      std::array<int, 3>& int_arr,
+                                                      std::vector<int>& int_vec) {
+    g_r25_opt.emplace(7);
+
+    std::string_view sv_def;
+    std::string_view sv_cstr("abc");
+    std::string_view sv_copy(sv_cstr);
+    std::string_view sv_ptr_n(cptr, 2);
+    std::string_view sv_ptr_ptr(cptr, cptr + 2);
+    std::string_view sv_it_pair(char_vec.begin(), char_vec.end());
+    std::string_view sv_vec(char_vec);
+    std::string_view sv_arr(char_arr);
+    std::string_view sv_span(char_span);
+    std::string_view sv_str(str);
+
+    std::optional<std::span<int>> opt_span(int_arr);
+    opt_span.emplace(int_vec);
+    std::pair<int, std::span<int>> pr_span(1, int_arr);
+
+    std::vector<int> v_from_arr(std::from_range, int_arr);
+    std::vector<int> v_from_it(int_vec.begin(), int_vec.end());
+    std::string s_from_vec(std::from_range, char_vec);
+    std::set<int> st_pure(int_vec.begin(), int_vec.end());
+
+    (void)sv_def;
+    (void)sv_copy;
+    (void)sv_ptr_n;
+    (void)sv_ptr_ptr;
+    (void)sv_it_pair;
+    (void)sv_vec;
+    (void)sv_arr;
+    (void)sv_span;
+    (void)sv_str;
+    (void)opt_span;
+    (void)pr_span;
+    (void)v_from_arr;
+    (void)v_from_it;
+    (void)s_from_vec;
+    (void)st_pure;
+    return *g_r25_opt;
 }

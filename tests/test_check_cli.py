@@ -6275,6 +6275,578 @@ int ok_cases(int runtime_k) {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(inv_msg, out)
 
+    def test_round46_assigning_algorithms_nested_storage_real_stl(self):
+        src = self.root / 'r46_assigning_algorithms_nested_storage.cc'
+        src.write_text(r'''
+#include <algorithm>
+#include <array>
+#include <deque>
+#include <iterator>
+#include <list>
+#include <memory>
+#include <numeric>
+#include <ranges>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+struct NestedVec {
+    std::vector<int> v{42};
+};
+
+struct UniqueHolder {
+    std::unique_ptr<int> p;
+};
+
+int bad_cases(std::vector<std::unique_ptr<int>>& param_ups) {
+    int acc = 0;
+
+#ifdef TEST_CODEX_FILL_N_REPRO
+    {
+        std::vector<std::vector<int>> v{{42}};
+        auto it = v[0].begin();
+        std::fill_n(v.begin(), 1, std::vector<int>(v[0].capacity() + 1));
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_FILL_BAD
+    {
+        std::vector<std::vector<int>> v{{42}};
+        auto it = v[0].begin();
+        std::fill(v.begin(), v.end(), std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_GENERATE_BAD
+    {
+        std::vector<std::vector<int>> v{{42}};
+        auto it = v[0].begin();
+        std::generate(v.begin(), v.end(), [] { return std::vector<int>{}; });
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_GENERATE_N_BAD
+    {
+        std::vector<std::vector<int>> v{{42}};
+        auto it = v[0].begin();
+        std::generate_n(v.begin(), 1, [] { return std::vector<int>{}; });
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_COPY_DST_BAD
+    {
+        std::vector<std::vector<int>> src{{7}};
+        std::vector<std::vector<int>> dst{{42}};
+        auto it = dst[0].begin();
+        std::copy(src.begin(), src.end(), dst.begin());
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_COPY_N_DST_BAD
+    {
+        std::vector<std::vector<int>> src{{7}};
+        std::vector<std::vector<int>> dst{{42}};
+        auto it = dst[0].begin();
+        std::copy_n(src.begin(), 1, dst.begin());
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_MOVE_DST_BAD
+    {
+        std::vector<std::vector<int>> src{{7}};
+        std::vector<std::vector<int>> dst{{42}};
+        auto it = dst[0].begin();
+        std::move(src.begin(), src.end(), dst.begin());
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_MOVE_SRC_BAD
+    {
+        std::vector<std::vector<int>> src{{7}};
+        std::vector<std::vector<int>> dst{{42}};
+        auto it = src[0].begin();
+        std::move(src.begin(), src.end(), dst.begin());
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_MOVE_UNIQUE_PTR_THEN_DST_CLEAR_BAD
+    {
+        std::vector<std::unique_ptr<int>> src;
+        src.push_back(std::make_unique<int>(7));
+        std::vector<std::unique_ptr<int>> dst(1);
+        int* p = src[0].get();
+        std::move(src.begin(), src.end(), dst.begin());
+        dst.clear();
+        acc += *p;
+    }
+#endif
+
+#ifdef TEST_TRANSFORM_UNARY_BAD
+    {
+        std::vector<std::vector<int>> src{{7}};
+        std::vector<std::vector<int>> dst{{42}};
+        auto it = dst[0].begin();
+        std::transform(src.begin(), src.end(), dst.begin(),
+                       [](const std::vector<int>& x) { return x; });
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_TRANSFORM_BINARY_BAD
+    {
+        std::vector<std::vector<int>> src{{7}};
+        std::vector<std::vector<int>> dst{{42}};
+        auto it = dst[0].begin();
+        std::transform(src.begin(), src.end(), src.begin(), dst.begin(),
+                       [](const std::vector<int>& a, const std::vector<int>&) { return a; });
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_REPLACE_BAD
+    {
+        std::vector<std::vector<int>> v{{42}};
+        auto it = v[0].begin();
+        std::replace(v.begin(), v.end(), std::vector<int>{42}, std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_REMOVE_BAD
+    {
+        std::vector<std::vector<int>> v{{42}, {7}};
+        auto it = v[0].begin();
+        (void)std::remove(v.begin(), v.end(), std::vector<int>{42});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_SHIFT_LEFT_BAD
+    {
+        std::vector<std::vector<int>> v{{42}, {7}};
+        auto it = v[0].begin();
+        (void)std::shift_left(v.begin(), v.end(), 1);
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_RANGES_FILL_BAD
+    {
+        std::vector<std::vector<int>> v{{42}};
+        auto it = v[0].begin();
+        std::ranges::fill(v, std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_RANGES_FILL_SPAN_BAD
+    {
+        std::vector<std::vector<int>> v{{42}};
+        auto it = v[0].begin();
+        std::span<std::vector<int>> sp(v);
+        std::ranges::fill(sp, std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_RANGES_COPY_BAD
+    {
+        std::vector<std::vector<int>> src{{7}};
+        std::vector<std::vector<int>> dst{{42}};
+        auto it = dst[0].begin();
+        std::ranges::copy(src, dst.begin());
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_RANGES_TRANSFORM_UNARY_BAD
+    {
+        std::vector<std::vector<int>> src{{7}};
+        std::vector<std::vector<int>> dst{{42}};
+        auto it = dst[0].begin();
+        std::ranges::transform(src, dst.begin(),
+                               [](const std::vector<int>& x) { return x; });
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_RANGES_TRANSFORM_BINARY_BAD
+    {
+        std::vector<std::vector<int>> src{{7}};
+        std::vector<std::vector<int>> dst{{42}};
+        auto it = dst[0].begin();
+        std::ranges::transform(src, src, dst.begin(),
+                               [](const std::vector<int>& a, const std::vector<int>&) {
+                                   return a;
+                               });
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_STORED_ITER_BAD
+    {
+        std::vector<std::vector<int>> v{{42}};
+        auto it = v[0].begin();
+        auto out = v.begin();
+        std::fill_n(out, 1, std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_DEQUE_BAD
+    {
+        std::deque<std::vector<int>> d{{42}};
+        auto it = d[0].begin();
+        std::fill_n(d.begin(), 1, std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_LIST_BAD
+    {
+        std::list<std::vector<int>> l{{42}};
+        auto it = l.front().begin();
+        std::fill(l.begin(), l.end(), std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_ARRAY_BAD
+    {
+        std::array<std::vector<int>, 2> a{{{42}, {7}}};
+        auto it = a[0].begin();
+        std::fill_n(a.begin(), 1, std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_C_ARRAY_BAD
+    {
+        std::vector<int> a[2] = {{42}, {7}};
+        auto it = a[0].begin();
+        std::fill_n(a, 1, std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_STRING_VIEW_BAD
+    {
+        std::vector<std::string> v{"hello world longer than sso buffer"};
+        std::string_view sv = v[0];
+        std::fill_n(v.begin(), 1, std::string("replaced"));
+        acc += static_cast<int>(sv.size());
+    }
+#endif
+
+#ifdef TEST_NESTED_STRUCT_BAD
+    {
+        std::vector<NestedVec> v{NestedVec{{42}}};
+        auto it = v[0].v.begin();
+        std::fill_n(v.begin(), 1, NestedVec{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_UNIQUE_PTR_LOCAL_BAD
+    {
+        std::vector<std::unique_ptr<int>> v;
+        v.push_back(std::make_unique<int>(42));
+        int* p = v[0].get();
+        std::fill_n(v.begin(), 1, nullptr);
+        acc += *p;
+    }
+#endif
+
+#ifdef TEST_UNIQUE_PTR_PARAM_BAD
+    {
+        int* p = param_ups[0].get();
+        std::generate_n(param_ups.begin(), 1, [] { return std::make_unique<int>(99); });
+        acc += *p;
+    }
+#endif
+
+#ifdef TEST_SHARED_PTR_NO_KEEP_BAD
+    {
+        std::vector<std::shared_ptr<int>> v;
+        v.push_back(std::make_shared<int>(42));
+        int* p = v[0].get();
+        std::fill_n(v.begin(), 1, nullptr);
+        acc += *p;
+    }
+#endif
+
+#ifdef TEST_BACK_INSERTER_VECTOR_BAD
+    {
+        std::vector<int> v{1, 2};
+        auto it = v.begin();
+        std::fill_n(std::back_inserter(v), 1, 9);
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_ITER_ARROW_BEGIN_BAD
+    {
+        std::vector<std::vector<int>> v{{42}};
+        auto outer = v.begin();
+        auto inner = outer->begin();
+        std::fill_n(v.begin(), 1, std::vector<int>{});
+        acc += *inner;
+    }
+#endif
+
+#ifdef TEST_DATA_PTR_AND_ADDR_OF_ELEM_BAD
+    {
+        std::vector<std::vector<int>> v{{42}};
+        auto it = v[0].begin();
+        std::fill_n(&v[0], 1, std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_RBEGIN_AND_REVERSE_ITER_BAD
+    {
+        std::vector<std::vector<int>> v{{42}};
+        auto it = v[0].begin();
+        std::fill_n(v.rbegin(), 1, std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_RANGES_SUBRANGE_FILL_BAD
+    {
+        std::vector<std::vector<int>> v{{42}};
+        auto it = v[0].begin();
+        std::ranges::subrange sr(v.begin(), v.end());
+        std::ranges::fill(sr, std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_RANGES_MOVE_DST_BAD
+    {
+        std::vector<std::vector<int>> src{{7}};
+        std::vector<std::vector<int>> dst{{42}};
+        auto it = dst[0].begin();
+        std::ranges::move(src, dst.begin());
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_RANGES_REMOVE_BAD
+    {
+        std::vector<std::vector<int>> v{{42}, {7}};
+        auto it = v[0].begin();
+        (void)std::ranges::remove(v, std::vector<int>{42});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_COPY_MOVE_ITER_SRC_BAD
+    {
+        std::vector<std::vector<int>> src{{7}};
+        std::vector<std::vector<int>> dst{{42}};
+        auto it = src[0].begin();
+        std::copy(std::make_move_iterator(src.begin()), std::make_move_iterator(src.end()),
+                  dst.begin());
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_UNIQUE_PTR_DATA_PTR_BAD
+    {
+        std::vector<std::unique_ptr<int>> v;
+        v.push_back(std::make_unique<int>(42));
+        int* p = v[0].get();
+        std::fill_n(v.data(), 1, nullptr);
+        acc += *p;
+    }
+#endif
+
+    return acc;
+}
+
+int ok_cases(std::vector<std::shared_ptr<int>>& param_sps) {
+    int acc = 0;
+
+    // 1. Primitive elements: fill_n / fill / generate_n / ranges::fill / remove.
+    std::vector<int> vi{1, 2};
+    auto it_vi = vi.begin();
+    int& ref_vi = vi[0];
+    std::fill_n(vi.begin(), 1, 9);
+    std::fill(vi.begin(), vi.end(), 8);
+    std::generate_n(vi.begin(), 1, [] { return 7; });
+    std::ranges::fill(vi, 6);
+    (void)std::remove(vi.begin(), vi.end(), 6);
+    acc += *it_vi + ref_vi;
+
+    // 2. Outer container iterators and element references/pointers survive inner overwrite.
+    std::vector<std::vector<int>> vv{{42}};
+    auto outer = vv.begin();
+    std::vector<int>& elem_ref = vv[0];
+    std::vector<int>* elem_ptr = &vv[0];
+    std::fill_n(vv.begin(), 1, std::vector<int>(vv[0].capacity() + 1));
+    std::ranges::fill(vv, std::vector<int>{1, 2});
+    acc += static_cast<int>(outer->size() + elem_ref.size() + elem_ptr->size());
+
+    // 3. Outer iterator on vector<unique_ptr<int>> survives.
+    std::vector<std::unique_ptr<int>> ups;
+    ups.push_back(std::make_unique<int>(42));
+    auto up_outer = ups.begin();
+    std::fill_n(ups.begin(), 1, nullptr);
+    acc += (*up_outer == nullptr ? 1 : 0);
+
+    // 4. shared_ptr element kept alive by external owner survives overwrite.
+    std::vector<std::shared_ptr<int>> sps;
+    sps.push_back(std::make_shared<int>(42));
+    auto keep1 = sps[0];
+    int* sp_p1 = sps[0].get();
+    std::fill_n(sps.begin(), 1, nullptr);
+    std::fill_n(sps.data(), 1, nullptr);
+    acc += *sp_p1;
+    (void)keep1;
+
+    auto keep2 = param_sps[0];
+    int* sp_p2 = param_sps[0].get();
+    std::fill_n(param_sps.begin(), 1, nullptr);
+    acc += *sp_p2;
+    (void)keep2;
+
+    // 5. std::move of unique_ptr keeps pointee alive while dst is still alive.
+    std::vector<std::unique_ptr<int>> msrc;
+    msrc.push_back(std::make_unique<int>(7));
+    std::vector<std::unique_ptr<int>> mdst(1);
+    int* mp = msrc[0].get();
+    std::move(msrc.begin(), msrc.end(), mdst.begin());
+    acc += *mp;
+
+    // 6. Read-only algorithms and std::copy source range do NOT invalidate nested storage.
+    std::vector<std::vector<int>> src{{42}};
+    std::vector<std::vector<int>> dst{{99}};
+    auto src_it = src[0].begin();
+    (void)std::find(src.begin(), src.end(), std::vector<int>{42});
+    (void)std::count(src.begin(), src.end(), std::vector<int>{42});
+    (void)std::all_of(src.begin(), src.end(),
+                      [](const std::vector<int>& x) { return !x.empty(); });
+    std::copy(src.begin(), src.end(), dst.begin());
+    std::ranges::copy(src, dst.begin());
+    std::transform(src.begin(), src.end(), dst.begin(),
+                   [](const std::vector<int>& x) { return x; });
+    acc += *src_it;
+
+    // 7. Pure reordering algorithms (sort/reverse) preserve unique_ptr pointees.
+    std::vector<std::unique_ptr<int>> sort_ups;
+    sort_ups.push_back(std::make_unique<int>(2));
+    sort_ups.push_back(std::make_unique<int>(1));
+    int* sp_sort = sort_ups[0].get();
+    std::reverse(sort_ups.begin(), sort_ups.end());
+    acc += *sp_sort;
+
+    // 8. Non-owning elements and inline std::array buffers survive.
+    std::vector<int> ext_v{7};
+    std::vector<std::vector<int>*> ptrs{&ext_v};
+    auto ptr_it = ptrs[0]->begin();
+    std::fill_n(ptrs.begin(), 1, nullptr);
+    acc += *ptr_it;
+
+    std::string ext_s = "hello";
+    std::vector<std::string_view> svs{ext_s};
+    auto sv_it = svs[0].begin();
+    std::fill_n(svs.begin(), 1, std::string_view{});
+    acc += static_cast<int>(*sv_it);
+
+    std::vector<std::array<int, 2>> arrs{{1, 2}};
+    int* arr_p = arrs[0].data();
+    std::fill_n(arrs.begin(), 1, std::array<int, 2>{3, 4});
+    acc += *arr_p;
+
+    std::vector<std::array<std::vector<int>, 2>> arr_vv(1);
+    arr_vv[0][0] = {42};
+    auto mid_it = arr_vv[0].begin();
+    std::fill_n(arr_vv.begin(), 1, std::array<std::vector<int>, 2>{});
+    acc += static_cast<int>(mid_it->size());
+
+    // 9. std::back_inserter on std::list preserves existing iterators.
+    std::list<int> li{1};
+    auto li_it = li.begin();
+    std::fill_n(std::back_inserter(li), 1, 2);
+    acc += *li_it;
+
+    return acc;
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <algorithm>\n#include <ranges>\n#include <vector>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        cases = [
+            '-DTEST_CODEX_FILL_N_REPRO',
+            '-DTEST_FILL_BAD',
+            '-DTEST_GENERATE_BAD',
+            '-DTEST_GENERATE_N_BAD',
+            '-DTEST_COPY_DST_BAD',
+            '-DTEST_COPY_N_DST_BAD',
+            '-DTEST_MOVE_DST_BAD',
+            '-DTEST_MOVE_SRC_BAD',
+            '-DTEST_MOVE_UNIQUE_PTR_THEN_DST_CLEAR_BAD',
+            '-DTEST_TRANSFORM_UNARY_BAD',
+            '-DTEST_TRANSFORM_BINARY_BAD',
+            '-DTEST_REPLACE_BAD',
+            '-DTEST_REMOVE_BAD',
+            '-DTEST_SHIFT_LEFT_BAD',
+            '-DTEST_RANGES_FILL_BAD',
+            '-DTEST_RANGES_FILL_SPAN_BAD',
+            '-DTEST_RANGES_COPY_BAD',
+            '-DTEST_RANGES_TRANSFORM_UNARY_BAD',
+            '-DTEST_RANGES_TRANSFORM_BINARY_BAD',
+            '-DTEST_STORED_ITER_BAD',
+            '-DTEST_DEQUE_BAD',
+            '-DTEST_LIST_BAD',
+            '-DTEST_ARRAY_BAD',
+            '-DTEST_C_ARRAY_BAD',
+            '-DTEST_STRING_VIEW_BAD',
+            '-DTEST_NESTED_STRUCT_BAD',
+            '-DTEST_UNIQUE_PTR_LOCAL_BAD',
+            '-DTEST_UNIQUE_PTR_PARAM_BAD',
+            '-DTEST_SHARED_PTR_NO_KEEP_BAD',
+            '-DTEST_BACK_INSERTER_VECTOR_BAD',
+            '-DTEST_ITER_ARROW_BEGIN_BAD',
+            '-DTEST_DATA_PTR_AND_ADDR_OF_ELEM_BAD',
+            '-DTEST_RBEGIN_AND_REVERSE_ITER_BAD',
+            '-DTEST_RANGES_SUBRANGE_FILL_BAD',
+            '-DTEST_RANGES_MOVE_DST_BAD',
+            '-DTEST_RANGES_REMOVE_BAD',
+            '-DTEST_COPY_MOVE_ITER_SRC_BAD',
+            '-DTEST_UNIQUE_PTR_DATA_PTR_BAD',
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            for define in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

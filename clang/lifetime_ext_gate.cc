@@ -539,6 +539,8 @@ bool is_std_function_record(const CXXRecordDecl* rd) {
     return name == "function" || name == "move_only_function" || name == "copyable_function";
 }
 
+bool is_iterator_like_record(const CXXRecordDecl* rd);
+
 QualType extract_deref_element_type(QualType qt) {
     if (qt.isNull()) return QualType();
     const QualType canon = qt.getNonReferenceType().getCanonicalType();
@@ -551,9 +553,10 @@ QualType extract_deref_element_type(QualType qt) {
     QualType result;
     auto check_record = [&](const CXXRecordDecl* cur) -> bool {
         for (const CXXMethodDecl* m : cur->methods()) {
-            if (m->getOverloadedOperator() == OO_Star && m->getNumParams() == 0) {
+            const unsigned expected_params = m->isExplicitObjectMemberFunction() ? 1u : 0u;
+            if (m->getOverloadedOperator() == OO_Star && m->getNumParams() == expected_params) {
                 const QualType rt = m->getReturnType();
-                if (!rt.isNull()) {
+                if (!rt.isNull() && !rt->isUndeducedType()) {
                     result = rt.getNonReferenceType().getCanonicalType();
                     return true;
                 }
@@ -563,7 +566,84 @@ QualType extract_deref_element_type(QualType qt) {
     };
     if (check_record(rd)) return result;
     rd->forallBases([&](const CXXRecordDecl* base) { return !check_record(base); });
+    if (!result.isNull()) return result;
+
+    // Fallback for iterator adapters whose `operator*()` is an undeduced `decltype(auto)`
+    // or template method: inspect nested `value_type` typedef on iterator-like classes.
+    if (is_iterator_like_record(rd)) {
+        auto check_value_type = [&](const CXXRecordDecl* cur) -> bool {
+            for (const Decl* d : cur->decls()) {
+                if (const auto* td = dyn_cast<TypedefNameDecl>(d)) {
+                    if (td->getIdentifier() && td->getName() == "value_type") {
+                        const QualType vt = td->getUnderlyingType();
+                        if (!vt.isNull() && !vt->isDependentType() && !vt->isVoidType()) {
+                            result = vt.getNonReferenceType().getCanonicalType();
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+        if (check_value_type(rd)) return result;
+        rd->forallBases([&](const CXXRecordDecl* base) { return !check_value_type(base); });
+    }
     return result;
+}
+
+QualType extract_range_element_type(QualType qt) {
+    if (qt.isNull()) return QualType();
+    const QualType canon = qt.getNonReferenceType().getCanonicalType();
+    if (const auto* at = dyn_cast<ArrayType>(canon.getTypePtr())) {
+        return at->getElementType().getNonReferenceType().getCanonicalType();
+    }
+    const CXXRecordDecl* rd = canon->getAsCXXRecordDecl();
+    if (!rd || !rd->hasDefinition()) return QualType();
+    QualType result;
+    auto check_begin = [&](const CXXRecordDecl* cur) -> bool {
+        for (const CXXMethodDecl* m : cur->methods()) {
+            const unsigned expected_params = m->isExplicitObjectMemberFunction() ? 1u : 0u;
+            if (m->getIdentifier() && m->getName() == "begin" &&
+                m->getNumParams() == expected_params) {
+                const QualType rt = m->getReturnType();
+                if (!rt.isNull() && !rt->isUndeducedType()) {
+                    const QualType elem = extract_deref_element_type(rt);
+                    if (!elem.isNull()) {
+                        result = elem;
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+    if (check_begin(rd)) return result;
+    rd->forallBases([&](const CXXRecordDecl* base) { return !check_begin(base); });
+    if (!result.isNull()) return result;
+
+    if (const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(rd)) {
+        const TemplateArgumentList& targs = cts->getTemplateArgs();
+        if (targs.size() >= 1 && targs[0].getKind() == TemplateArgument::Type) {
+            const QualType t0 = targs[0].getAsType().getNonReferenceType().getCanonicalType();
+            if (is_std_ranges_subrange_record(rd)) {
+                return extract_deref_element_type(t0);
+            }
+            if (rd->isInStdNamespace() && rd->getIdentifier()) {
+                const llvm::StringRef name = rd->getName();
+                if (name == "vector" || name == "deque" || name == "list" ||
+                    name == "forward_list" || name == "array" || name == "span") {
+                    return t0;
+                }
+            }
+        }
+    }
+    return QualType();
+}
+
+bool is_std_move_iterator_type(QualType qt) {
+    if (qt.isNull()) return false;
+    const CXXRecordDecl* rd = qt.getNonReferenceType().getCanonicalType()->getAsCXXRecordDecl();
+    return rd && rd->isInStdNamespace() && rd->getIdentifier() && rd->getName() == "move_iterator";
 }
 
 bool is_std_function_expr(const Expr* e, bool is_arrow = false) {
@@ -6853,10 +6933,40 @@ private:
         return name == "map" || name == "unordered_map" || name == "flat_map";
     }
 
-    // Returns the inline `std::array` / C-array nesting depth of a unique-key map's
-    // mapped type when overwriting an existing mapped value can destroy/reallocate
-    // owned container storage (`std::nullopt` for primitives, raw pointers, views,
-    // smart pointers handled separately, or inline arrays of primitives).
+    // Returns the inline `std::array` / C-array nesting depth of an overwritten element
+    // type when overwriting it can destroy/reallocate owned container storage
+    // (`std::nullopt` for primitives, raw pointers, views, smart pointers handled
+    // separately, or inline arrays of primitives).
+    static std::optional<unsigned> element_overwrite_invalidation_depth(QualType elem_ty) {
+        if (elem_ty.isNull()) return std::nullopt;
+        QualType cur = elem_ty.getNonReferenceType().getCanonicalType();
+        unsigned depth = 0;
+        while (!cur.isNull()) {
+            if (const auto* cat = dyn_cast<ConstantArrayType>(cur.getTypePtr())) {
+                cur = cat->getElementType().getNonReferenceType().getCanonicalType();
+                ++depth;
+                continue;
+            }
+            const CXXRecordDecl* cur_rd = cur->getAsCXXRecordDecl();
+            if (cur_rd && cur_rd->isInStdNamespace() && cur_rd->getIdentifier() &&
+                cur_rd->getName() == "array") {
+                const auto* arr_cts = dyn_cast<ClassTemplateSpecializationDecl>(cur_rd);
+                if (!arr_cts) return std::nullopt;
+                const TemplateArgumentList& arr_targs = arr_cts->getTemplateArgs();
+                if (arr_targs.size() < 1 || arr_targs[0].getKind() != TemplateArgument::Type) {
+                    return std::nullopt;
+                }
+                cur = arr_targs[0].getAsType().getNonReferenceType().getCanonicalType();
+                ++depth;
+                continue;
+            }
+            break;
+        }
+        if (cur.isNull() || !is_container_record_type(cur)) return std::nullopt;
+        if (is_std_owning_smart_ptr_record(cur->getAsCXXRecordDecl())) return std::nullopt;
+        return depth;
+    }
+
     static std::optional<unsigned> map_mapped_value_invalidation_depth(
         const CXXRecordDecl* recv_rd) {
         if (!recv_rd) return std::nullopt;
@@ -6866,32 +6976,7 @@ private:
         if (targs.size() < 2 || targs[1].getKind() != TemplateArgument::Type) return 0u;
         QualType mapped_ty = targs[1].getAsType().getNonReferenceType().getCanonicalType();
         if (mapped_ty.isNull()) return 0u;
-
-        unsigned depth = 0;
-        while (!mapped_ty.isNull()) {
-            if (const auto* cat = dyn_cast<ConstantArrayType>(mapped_ty.getTypePtr())) {
-                mapped_ty = cat->getElementType().getNonReferenceType().getCanonicalType();
-                ++depth;
-                continue;
-            }
-            const CXXRecordDecl* cur_rd = mapped_ty->getAsCXXRecordDecl();
-            if (cur_rd && cur_rd->isInStdNamespace() && cur_rd->getIdentifier() &&
-                cur_rd->getName() == "array") {
-                const auto* arr_cts = dyn_cast<ClassTemplateSpecializationDecl>(cur_rd);
-                if (!arr_cts) return std::nullopt;
-                const TemplateArgumentList& arr_targs = arr_cts->getTemplateArgs();
-                if (arr_targs.size() < 1 || arr_targs[0].getKind() != TemplateArgument::Type) {
-                    return std::nullopt;
-                }
-                mapped_ty = arr_targs[0].getAsType().getNonReferenceType().getCanonicalType();
-                ++depth;
-                continue;
-            }
-            break;
-        }
-        if (mapped_ty.isNull() || !is_container_record_type(mapped_ty)) return std::nullopt;
-        if (is_std_owning_smart_ptr_record(mapped_ty->getAsCXXRecordDecl())) return std::nullopt;
-        return depth;
+        return element_overwrite_invalidation_depth(mapped_ty);
     }
 
     std::optional<ContainerStep> extract_map_method_key_step(const CXXMethodDecl* md,
@@ -7944,7 +8029,8 @@ private:
         const CXXRecordDecl* recv_rd,
         bool whole_container,
         CfgState& st,
-        std::optional<ContainerStep> exact_erase_key = std::nullopt) {
+        std::optional<ContainerStep> exact_erase_key = std::nullopt,
+        bool force_default_smart_ptr_scan = false) {
         if (obj_cks.empty()) return;
         const bool has_exact_erase_key =
             !whole_container && exact_erase_key &&
@@ -8025,7 +8111,8 @@ private:
         // Also handle unmaterialized default smart-pointer pointees owned by elements of a
         // parameter/external container (e.g. `auto it = owners[0]->begin(); owners.clear();`)
         // without touching elements that were moved out, released, or shared elsewhere.
-        if (recv_rd && record_may_contain_owning_smart_ptr(recv_rd)) {
+        if (force_default_smart_ptr_scan ||
+            (recv_rd && record_may_contain_owning_smart_ptr(recv_rd))) {
             ContainerKeyList default_to_invalidate;
             auto scan_origins = [&](const ContainerKeyList& origins) {
                 for (const ContainerKey& o : origins) {
@@ -18678,6 +18765,607 @@ private:
         }
     }
 
+    struct StdAlgoMutationTargets {
+        llvm::SmallVector<unsigned, 2> overwrite_args;
+        std::optional<unsigned> moved_src_arg;
+        bool is_single_element_ptr = false;
+    };
+
+    static StdAlgoMutationTargets extract_std_algo_mutation_targets(const CallExpr* call,
+                                                                    const StdAlgorithmCall& alg) {
+        StdAlgoMutationTargets targets;
+        if (!call || alg.num_args == 0) return targets;
+        const llvm::StringRef name = alg.name;
+        const unsigned total_args = call->getNumArgs();
+        auto add_overwrite = [&](unsigned raw_idx) {
+            if (raw_idx < total_args) {
+                targets.overwrite_args.push_back(raw_idx);
+            }
+        };
+        auto check_move_iter_src = [&](unsigned raw_idx) {
+            if (raw_idx < total_args && call->getArg(raw_idx) &&
+                is_std_move_iterator_type(call->getArg(raw_idx)->getType())) {
+                targets.moved_src_arg = raw_idx;
+            }
+        };
+
+        const bool first_is_range =
+            alg.is_ranges && alg.first_arg < total_args &&
+            is_ranges_range_arg(call->getArg(alg.first_arg));
+
+        // In-place overwriting / compacting / destroying algorithms on `alg.first_arg`.
+        if (name == "fill" || name == "generate" || name == "iota") {
+            const bool ok = alg.is_ranges ? (alg.num_args >= 2 && alg.num_args <= 3)
+                                          : (alg.num_args == 3);
+            if (ok) add_overwrite(alg.first_arg);
+            return targets;
+        }
+        if (name == "fill_n" || name == "generate_n") {
+            if (alg.num_args == 3) add_overwrite(alg.first_arg);
+            return targets;
+        }
+        if (name == "replace" || name == "replace_if") {
+            const bool ok = alg.is_ranges ? (alg.num_args >= 3) : (alg.num_args == 4);
+            if (ok) add_overwrite(alg.first_arg);
+            return targets;
+        }
+        if (name == "remove" || name == "remove_if") {
+            // `num_args == 3` for non-ranges excludes `<cstdio>`'s 1-arg `std::remove(const char*)`.
+            const bool ok = alg.is_ranges ? (alg.num_args >= 2) : (alg.num_args == 3);
+            if (ok) add_overwrite(alg.first_arg);
+            return targets;
+        }
+        if (name == "unique") {
+            const bool ok = alg.is_ranges ? (alg.num_args >= 1)
+                                          : (alg.num_args >= 2 && alg.num_args <= 3);
+            if (ok) add_overwrite(alg.first_arg);
+            return targets;
+        }
+        if (name == "shift_left" || name == "shift_right") {
+            const bool ok = alg.is_ranges ? (alg.num_args >= 2 && alg.num_args <= 3)
+                                          : (alg.num_args == 3);
+            if (ok) add_overwrite(alg.first_arg);
+            return targets;
+        }
+        if (name == "destroy" || name == "uninitialized_fill") {
+            const bool ok = alg.is_ranges ? (alg.num_args >= 1)
+                                          : (alg.num_args >= 2);
+            if (ok) add_overwrite(alg.first_arg);
+            return targets;
+        }
+        if (name == "destroy_n" || name == "uninitialized_fill_n") {
+            if (alg.num_args >= 2) add_overwrite(alg.first_arg);
+            return targets;
+        }
+        if (name == "destroy_at") {
+            if (alg.num_args == 1) {
+                add_overwrite(alg.first_arg);
+                targets.is_single_element_ptr = true;
+            }
+            return targets;
+        }
+
+        // Move algorithms: overwrite destination AND move-from source.
+        if (name == "move" || name == "move_backward") {
+            if (!alg.is_ranges) {
+                // `num_args == 3` excludes 1-arg `std::move(x)`.
+                if (alg.num_args == 3) {
+                    add_overwrite(alg.first_arg + 2);
+                    targets.moved_src_arg = alg.first_arg;
+                }
+                return targets;
+            }
+            if (first_is_range && alg.num_args >= 2) {
+                add_overwrite(alg.first_arg + 1);
+                targets.moved_src_arg = alg.first_arg;
+            } else if (!first_is_range && alg.num_args >= 3) {
+                add_overwrite(alg.first_arg + 2);
+                targets.moved_src_arg = alg.first_arg;
+            }
+            return targets;
+        }
+        if (name == "uninitialized_move" || name == "uninitialized_move_n") {
+            if (!alg.is_ranges) {
+                if (alg.num_args >= 3) {
+                    add_overwrite(alg.first_arg + 2);
+                    targets.moved_src_arg = alg.first_arg;
+                }
+                return targets;
+            }
+            if (name == "uninitialized_move_n") {
+                if (alg.num_args >= 4) {
+                    add_overwrite(alg.first_arg + 2);
+                    targets.moved_src_arg = alg.first_arg;
+                }
+            } else if (first_is_range && alg.num_args >= 2) {
+                add_overwrite(alg.first_arg + 1);
+                targets.moved_src_arg = alg.first_arg;
+            } else if (!first_is_range && alg.num_args >= 4) {
+                add_overwrite(alg.first_arg + 2);
+                targets.moved_src_arg = alg.first_arg;
+            }
+            return targets;
+        }
+
+        // Single-input -> single-output copying / scanning algorithms.
+        if (name == "copy" || name == "copy_if" || name == "copy_backward" ||
+            name == "replace_copy" || name == "replace_copy_if" || name == "remove_copy" ||
+            name == "remove_copy_if" || name == "unique_copy" || name == "reverse_copy" ||
+            name == "uninitialized_copy") {
+            if (!alg.is_ranges) {
+                if (alg.num_args >= 3) {
+                    add_overwrite(alg.first_arg + 2);
+                    check_move_iter_src(alg.first_arg);
+                }
+                return targets;
+            }
+            if (first_is_range && alg.num_args >= 2) {
+                add_overwrite(alg.first_arg + 1);
+            } else if (!first_is_range && alg.num_args >= 3) {
+                add_overwrite(alg.first_arg + 2);
+                check_move_iter_src(alg.first_arg);
+            }
+            return targets;
+        }
+        if (name == "copy_n" || name == "uninitialized_copy_n") {
+            if (alg.num_args >= 3) {
+                add_overwrite(alg.first_arg + 2);
+                check_move_iter_src(alg.first_arg);
+            }
+            return targets;
+        }
+        if (name == "partial_sort_copy") {
+            if (!alg.is_ranges) {
+                if (alg.num_args >= 4) add_overwrite(alg.first_arg + 2);
+                return targets;
+            }
+            if (first_is_range && alg.num_args >= 2) {
+                add_overwrite(alg.first_arg + 1);
+            } else if (!first_is_range && alg.num_args >= 4) {
+                add_overwrite(alg.first_arg + 2);
+            }
+            return targets;
+        }
+        if (name == "sample") {
+            if (!alg.is_ranges) {
+                if (alg.num_args >= 5) add_overwrite(alg.first_arg + 2);
+                return targets;
+            }
+            if (first_is_range && alg.num_args >= 4) {
+                add_overwrite(alg.first_arg + 1);
+            } else if (!first_is_range && alg.num_args >= 5) {
+                add_overwrite(alg.first_arg + 2);
+            }
+            return targets;
+        }
+        if (!alg.is_ranges &&
+            (name == "partial_sum" || name == "adjacent_difference" || name == "inclusive_scan" ||
+             name == "exclusive_scan" || name == "transform_inclusive_scan" ||
+             name == "transform_exclusive_scan")) {
+            if (alg.num_args >= 3) add_overwrite(alg.first_arg + 2);
+            return targets;
+        }
+        if (name == "rotate_copy") {
+            if (!alg.is_ranges) {
+                if (alg.num_args >= 4) {
+                    add_overwrite(alg.first_arg + 3);
+                    check_move_iter_src(alg.first_arg);
+                }
+                return targets;
+            }
+            if (first_is_range && alg.num_args >= 3) {
+                add_overwrite(alg.first_arg + 2);
+            } else if (!first_is_range && alg.num_args >= 4) {
+                add_overwrite(alg.first_arg + 3);
+                check_move_iter_src(alg.first_arg);
+            }
+            return targets;
+        }
+        if (name == "partition_copy") {
+            if (!alg.is_ranges) {
+                if (alg.num_args >= 5) {
+                    add_overwrite(alg.first_arg + 2);
+                    add_overwrite(alg.first_arg + 3);
+                }
+                return targets;
+            }
+            if (first_is_range && alg.num_args >= 4) {
+                add_overwrite(alg.first_arg + 1);
+                add_overwrite(alg.first_arg + 2);
+            } else if (!first_is_range && alg.num_args >= 5) {
+                add_overwrite(alg.first_arg + 2);
+                add_overwrite(alg.first_arg + 3);
+            }
+            return targets;
+        }
+        if (name == "transform") {
+            if (!alg.is_ranges) {
+                if (alg.num_args == 4) {
+                    add_overwrite(alg.first_arg + 2);
+                } else if (alg.num_args == 5) {
+                    add_overwrite(alg.first_arg + 3);
+                }
+                return targets;
+            }
+            const CXXRecordDecl* res_rd = call->getType()
+                                              .getNonReferenceType()
+                                              .getCanonicalType()
+                                              ->getAsCXXRecordDecl();
+            const bool is_binary_by_ret =
+                res_rd && res_rd->getIdentifier() && res_rd->getName() == "in_in_out_result";
+            const bool second_is_range =
+                alg.num_args >= 2 && alg.first_arg + 1 < total_args &&
+                is_ranges_range_arg(call->getArg(alg.first_arg + 1));
+            const bool is_binary =
+                is_binary_by_ret || (first_is_range && second_is_range) ||
+                (!first_is_range && !res_rd && alg.num_args >= 6);
+            if (is_binary) {
+                if (first_is_range && alg.num_args >= 4) {
+                    add_overwrite(alg.first_arg + 2);
+                } else if (!first_is_range && alg.num_args >= 6) {
+                    add_overwrite(alg.first_arg + 4);
+                }
+            } else {
+                if (first_is_range && alg.num_args >= 3) {
+                    add_overwrite(alg.first_arg + 1);
+                } else if (!first_is_range && alg.num_args >= 4) {
+                    add_overwrite(alg.first_arg + 2);
+                }
+            }
+            return targets;
+        }
+        if (is_std_two_range_out_algo_name(name)) {
+            if (!alg.is_ranges) {
+                if (alg.num_args >= 5) add_overwrite(alg.first_arg + 4);
+                return targets;
+            }
+            if (first_is_range && alg.num_args >= 3) {
+                add_overwrite(alg.first_arg + 2);
+            } else if (!first_is_range && alg.num_args >= 5) {
+                add_overwrite(alg.first_arg + 4);
+            }
+            return targets;
+        }
+        return targets;
+    }
+
+    const Expr* extract_decayed_array_base(const Expr* e, unsigned depth = 0) const {
+        if (!e || depth > 8) return nullptr;
+        e = strip_transparent(e);
+        if (!e) return nullptr;
+        if (const auto* cast = dyn_cast<CastExpr>(e)) {
+            if (cast->getCastKind() == CK_ArrayToPointerDecay) {
+                const Expr* sub = strip_place_casts(cast->getSubExpr());
+                if (sub && sub->getType().getNonReferenceType().getCanonicalType()->isArrayType()) {
+                    return sub;
+                }
+                return nullptr;
+            }
+            switch (cast->getCastKind()) {
+                case CK_LValueToRValue:
+                case CK_NoOp:
+                case CK_DerivedToBase:
+                case CK_UncheckedDerivedToBase:
+                case CK_BaseToDerived:
+                case CK_AddressSpaceConversion:
+                    return extract_decayed_array_base(cast->getSubExpr(), depth + 1);
+                default:
+                    return nullptr;
+            }
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Add) {
+                if (const Expr* lhs = extract_decayed_array_base(bo->getLHS(), depth + 1)) {
+                    return lhs;
+                }
+                return extract_decayed_array_base(bo->getRHS(), depth + 1);
+            }
+            if (bo->getOpcode() == BO_Sub) {
+                return extract_decayed_array_base(bo->getLHS(), depth + 1);
+            }
+            if (bo->getOpcode() == BO_Comma) {
+                return extract_decayed_array_base(bo->getRHS(), depth + 1);
+            }
+            return nullptr;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (call->getNumArgs() == 1 &&
+                (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call) ||
+                 is_std_to_address_call(call))) {
+                return extract_decayed_array_base(call->getArg(0), depth + 1);
+            }
+            if (const std::optional<StdAlgorithmCall> alg = decode_std_algorithm_call(call)) {
+                if ((alg->name == "next" || alg->name == "prev") && alg->num_args >= 1) {
+                    return extract_decayed_array_base(call->getArg(alg->first_arg), depth + 1);
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    void extract_insert_iterator_container_keys(const Expr* e,
+                                                const CfgState& st,
+                                                ContainerKeyList& out,
+                                                unsigned depth = 0) const {
+        if (!e || depth > 8) return;
+        e = strip_transparent(e);
+        if (!e) return;
+        if (const auto* cast = dyn_cast<CastExpr>(e)) {
+            extract_insert_iterator_container_keys(cast->getSubExpr(), st, out, depth + 1);
+            return;
+        }
+        if (const auto* fcast = dyn_cast<CXXFunctionalCastExpr>(e)) {
+            extract_insert_iterator_container_keys(fcast->getSubExpr(), st, out, depth + 1);
+            return;
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+            extract_insert_iterator_container_keys(cond->getTrueExpr(), st, out, depth + 1);
+            extract_insert_iterator_container_keys(cond->getFalseExpr(), st, out, depth + 1);
+            return;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                extract_insert_iterator_container_keys(bo->getRHS(), st, out, depth + 1);
+            }
+            return;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (call->getNumArgs() == 1 && is_std_identity_ref_call(call)) {
+                extract_insert_iterator_container_keys(call->getArg(0), st, out, depth + 1);
+                return;
+            }
+            if (const std::optional<StdAlgorithmCall> alg = decode_std_algorithm_call(call)) {
+                if ((alg->name == "back_inserter" || alg->name == "front_inserter" ||
+                     alg->name == "inserter") &&
+                    alg->num_args >= 1) {
+                    extract_container_keys(call->getArg(alg->first_arg), st, out);
+                    return;
+                }
+            }
+            return;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            const CXXRecordDecl* parent = cd ? cd->getParent() : nullptr;
+            if (parent && parent->isInStdNamespace() && parent->getIdentifier() &&
+                (parent->getName() == "back_insert_iterator" ||
+                 parent->getName() == "front_insert_iterator" ||
+                 parent->getName() == "insert_iterator")) {
+                if (cd->isCopyOrMoveConstructor() && ctor->getNumArgs() >= 1) {
+                    extract_insert_iterator_container_keys(ctor->getArg(0), st, out, depth + 1);
+                    return;
+                }
+                if (ctor->getNumArgs() >= 1) {
+                    extract_container_keys(ctor->getArg(0), st, out);
+                    return;
+                }
+            }
+            return;
+        }
+        extract_alias_origins(e, st, out, false, false);
+    }
+
+    struct AlgoRangeTarget {
+        ContainerKeyList container_cks;
+        ContainerKeyList elem_cks;
+        QualType elem_ty;
+        std::optional<ContainerStep> exact_single_elem_step;
+        bool is_insert_iterator = false;
+        InvalidationKind insert_iter_kind = InvalidationKind::None;
+    };
+
+    AlgoRangeTarget resolve_algo_range_target(const Expr* arg,
+                                              bool is_ranges_algo,
+                                              bool is_single_element_ptr,
+                                              const CfgState& st) const {
+        AlgoRangeTarget res;
+        if (!arg) return res;
+        const QualType arg_ty = arg->getType().getNonReferenceType().getCanonicalType();
+        if (arg_ty.isNull()) return res;
+
+        // Handle insert iterators (`std::back_insert_iterator`, `std::front_insert_iterator`,
+        // `std::insert_iterator`), which append/insert into the target container rather than
+        // overwriting existing elements.
+        if (const CXXRecordDecl* arg_rd = arg_ty->getAsCXXRecordDecl()) {
+            if (arg_rd->isInStdNamespace() && arg_rd->getIdentifier()) {
+                const llvm::StringRef rd_name = arg_rd->getName();
+                if (rd_name == "back_insert_iterator" || rd_name == "front_insert_iterator" ||
+                    rd_name == "insert_iterator") {
+                    res.is_insert_iterator = true;
+                    const CXXRecordDecl* container_rd = nullptr;
+                    if (const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(arg_rd)) {
+                        const TemplateArgumentList& targs = cts->getTemplateArgs();
+                        if (targs.size() >= 1 && targs[0].getKind() == TemplateArgument::Type) {
+                            const QualType cty =
+                                targs[0].getAsType().getNonReferenceType().getCanonicalType();
+                            if (!cty.isNull()) container_rd = cty->getAsCXXRecordDecl();
+                        }
+                    }
+                    const ContainerFamily fam = classify_container_family(container_rd);
+                    if (rd_name == "back_insert_iterator" || rd_name == "front_insert_iterator") {
+                        if (fam == ContainerFamily::Deque) {
+                            res.insert_iter_kind = InvalidationKind::IteratorsOnly;
+                        } else if (fam == ContainerFamily::NodeList) {
+                            res.insert_iter_kind = InvalidationKind::None;
+                        } else {
+                            res.insert_iter_kind = InvalidationKind::All;
+                        }
+                    } else {
+                        if (fam == ContainerFamily::OrderedNode ||
+                            fam == ContainerFamily::NodeList) {
+                            res.insert_iter_kind = InvalidationKind::None;
+                        } else if (fam == ContainerFamily::UnorderedNode) {
+                            res.insert_iter_kind = InvalidationKind::IteratorsOnly;
+                        } else {
+                            res.insert_iter_kind = InvalidationKind::All;
+                        }
+                    }
+                    extract_insert_iterator_container_keys(arg, st, res.container_cks);
+                    return res;
+                }
+            }
+        }
+
+        // Handle `std::ranges::*` range arguments (containers, C arrays, spans, subranges, views).
+        if (is_ranges_algo && is_ranges_range_arg(arg)) {
+            res.elem_ty = extract_range_element_type(arg_ty);
+            if (arg_ty->isArrayType()) {
+                extract_container_keys(arg, st, res.container_cks);
+            } else if (is_container_record_type(arg_ty)) {
+                extract_container_receiver_origins(arg, st, res.container_cks);
+            } else {
+                extract_alias_origins(arg, st, res.container_cks, false, false);
+            }
+            if (!res.container_cks.empty()) {
+                append_container_step(res.container_cks, ContainerStep::make_wildcard(false),
+                                      res.elem_cks);
+            }
+            return res;
+        }
+
+        // Iterator or raw pointer argument.
+        res.elem_ty = extract_deref_element_type(arg_ty);
+
+        if (is_single_element_ptr && arg_ty->isPointerType() && !arg_ty->isFunctionPointerType()) {
+            TrackedKeySet ptr_info;
+            extract_container_ptr_keys(arg, st, ptr_info);
+            if (!ptr_info.keys.empty()) {
+                res.elem_cks = std::move(ptr_info.keys);
+                if (res.elem_cks.size() == 1 && !res.elem_cks[0].steps.empty() &&
+                    res.elem_cks[0].steps.back().kind == ContainerStep::Kind::ConstIndex &&
+                    !res.elem_cks[0].steps.back().is_indirect) {
+                    ContainerKey parent = res.elem_cks[0];
+                    res.exact_single_elem_step = parent.steps.back();
+                    parent.steps.pop_back();
+                    res.container_cks.push_back(std::move(parent));
+                }
+                return res;
+            }
+        }
+
+        extract_alias_origins(arg, st, res.container_cks, false, false);
+        if (!res.container_cks.empty()) {
+            append_container_step(res.container_cks, ContainerStep::make_wildcard(false),
+                                  res.elem_cks);
+            return res;
+        }
+
+        if (arg_ty->isPointerType() && !arg_ty->isFunctionPointerType()) {
+            if (const Expr* arr_base = extract_decayed_array_base(arg)) {
+                extract_container_keys(arr_base, st, res.container_cks);
+                if (!res.container_cks.empty()) {
+                    append_container_step(res.container_cks, ContainerStep::make_wildcard(false),
+                                          res.elem_cks);
+                    return res;
+                }
+            }
+            TrackedKeySet ptr_info;
+            extract_container_ptr_keys(arg, st, ptr_info);
+            if (!ptr_info.keys.empty()) {
+                for (const ContainerKey& ck : ptr_info.keys) {
+                    if (!ck.steps.empty() &&
+                        ck.steps.back().kind == ContainerStep::Kind::ConstIndex &&
+                        !ck.steps.back().is_indirect) {
+                        ContainerKey parent = ck;
+                        parent.steps.pop_back();
+                        add_unique_container_key(res.container_cks, parent);
+                        ContainerKey wild = parent;
+                        wild.steps.push_back(ContainerStep::make_wildcard(false));
+                        add_unique_container_key(res.elem_cks, wild);
+                    } else {
+                        add_unique_container_key(res.elem_cks, ck);
+                    }
+                }
+                return res;
+            }
+            extract_container_keys(arg, st, res.elem_cks);
+        }
+        return res;
+    }
+
+    void invalidate_algo_range_target_elements(const AlgoRangeTarget& target,
+                                               bool destroy_smart_ptrs,
+                                               CfgState& st) const {
+        if (target.is_insert_iterator) {
+            if (destroy_smart_ptrs && !target.container_cks.empty() &&
+                target.insert_iter_kind != InvalidationKind::None) {
+                st.invalidate_containers(target.container_cks, target.insert_iter_kind);
+            }
+            return;
+        }
+        if (target.elem_cks.empty() && target.container_cks.empty()) return;
+
+        if (!target.elem_cks.empty()) {
+            if (const std::optional<unsigned> inv_depth =
+                    element_overwrite_invalidation_depth(target.elem_ty)) {
+                if (*inv_depth == 0) {
+                    st.invalidate_containers(target.elem_cks, InvalidationKind::All);
+                } else {
+                    st.invalidate_containers(target.elem_cks, InvalidationKind::DescendantsOnly,
+                                             *inv_depth);
+                }
+            }
+        }
+
+        if (destroy_smart_ptrs) {
+            const bool may_have_sp = type_may_contain_owning_smart_ptr(target.elem_ty);
+            if (!target.container_cks.empty()) {
+                destroy_container_elem_smart_ptrs(
+                    target.container_cks, /*obj_may_unknown=*/true, /*recv_rd=*/nullptr,
+                    /*whole_container=*/false, st, target.exact_single_elem_step,
+                    /*force_default_smart_ptr_scan=*/may_have_sp);
+                clear_container_elem_weak_ptrs(target.container_cks, /*obj_may_unknown=*/true,
+                                               /*whole_container=*/false, st,
+                                               target.exact_single_elem_step);
+            } else if (!target.elem_cks.empty()) {
+                const CXXRecordDecl* elem_rd =
+                    target.elem_ty.isNull() ? nullptr : target.elem_ty->getAsCXXRecordDecl();
+                downgrade_named_smart_ptr_owners(target.elem_cks, elem_rd, /*invalidate_old=*/true,
+                                                 /*only_mutable_callable=*/false, st);
+                if (is_std_weak_ptr_record(elem_rd)) {
+                    detach_weak_ptr_owners(target.elem_cks, /*owner_may_be_unknown=*/true, st);
+                }
+            }
+        }
+    }
+
+    void apply_std_algorithm_mutation_effects(const CallExpr* call,
+                                              const StdAlgorithmCall& alg,
+                                              CfgState& st) const {
+        if (!call) return;
+        const StdAlgoMutationTargets targets = extract_std_algo_mutation_targets(call, alg);
+        if (targets.overwrite_args.empty() && !targets.moved_src_arg) return;
+
+        llvm::SmallVector<AlgoRangeTarget, 2> dst_targets;
+        for (unsigned dst_idx : targets.overwrite_args) {
+            AlgoRangeTarget dst = resolve_algo_range_target(
+                call->getArg(dst_idx), alg.is_ranges, targets.is_single_element_ptr, st);
+            invalidate_algo_range_target_elements(dst, /*destroy_smart_ptrs=*/true, st);
+            dst_targets.push_back(std::move(dst));
+        }
+
+        if (targets.moved_src_arg) {
+            AlgoRangeTarget src = resolve_algo_range_target(
+                call->getArg(*targets.moved_src_arg), alg.is_ranges,
+                /*is_single_element_ptr=*/false, st);
+            if (!src.is_insert_iterator) {
+                if (!src.container_cks.empty() && !dst_targets.empty() &&
+                    !dst_targets[0].container_cks.empty() &&
+                    !is_same_single_exact_container(src.container_cks,
+                                                    dst_targets[0].container_cks)) {
+                    relocate_smart_ptr_subtrees(
+                        src.container_cks, /*src_may_unknown=*/true, dst_targets[0].container_cks,
+                        /*dst_may_unknown=*/true, /*move_src=*/false,
+                        /*erase_first_const_index=*/true, st, /*partial_move_src=*/true);
+                    relocate_weak_ptr_subtrees(
+                        src.container_cks, /*src_may_unknown=*/true, dst_targets[0].container_cks,
+                        /*dst_may_unknown=*/true, /*move_src=*/false, st);
+                }
+                invalidate_algo_range_target_elements(src, /*destroy_smart_ptrs=*/false, st);
+            }
+        }
+    }
+
     void check_decl_ref_use(const DeclRefExpr* dre,
                             const CfgState& st,
                             bool emit_diags,
@@ -20793,6 +21481,8 @@ private:
                 transfer_iter_swap_effects(ocall->getArg(ranges_alg->first_arg),
                                            ocall->getArg(ranges_alg->first_arg + 1),
                                            st, emit_diags);
+            } else if (ranges_alg) {
+                apply_std_algorithm_mutation_effects(ocall, *ranges_alg, st);
             }
 
             if (ook == OO_Call && ocall->getNumArgs() >= 1) {
@@ -22059,6 +22749,12 @@ private:
                                            free_swap_ptr0, free_swap_ptr1);
             } else if (is_free_iter_swap) {
                 transfer_iter_swap_effects(call->getArg(0), call->getArg(1), st, emit_diags);
+            } else if (!is_std_exchange && !is_shared_ptr_cast && !is_std_invoke &&
+                       !is_std_identity_ref_call(call) && !free_iter_move_arg) {
+                if (const std::optional<StdAlgorithmCall> std_alg =
+                        decode_std_algorithm_call(call)) {
+                    apply_std_algorithm_mutation_effects(call, *std_alg, st);
+                }
             }
 
             // C++20 `std::erase(c, val)` / `std::erase_if(c, pred)` mutate container `c`.

@@ -2212,9 +2212,49 @@ template <typename It>
 It rotate(It first, It, It) {
     return first;
 }
+template <typename OutIt, typename T>
+void fill(OutIt, OutIt, const T&) {}
+template <typename Policy, typename OutIt, typename T>
+void fill(Policy&&, OutIt, OutIt, const T&) {}
 template <typename OutIt, typename Size, typename T>
 OutIt fill_n(OutIt first, Size, const T&) {
     return first;
+}
+template <typename Policy, typename OutIt, typename Size, typename T>
+OutIt fill_n(Policy&&, OutIt first, Size, const T&) {
+    return first;
+}
+template <typename FwdIt, typename Gen>
+void generate(FwdIt, FwdIt, Gen) {}
+template <typename OutIt, typename Size, typename Gen>
+OutIt generate_n(OutIt first, Size, Gen) {
+    return first;
+}
+template <typename FwdIt, typename T>
+void iota(FwdIt, FwdIt, T) {}
+template <typename FwdIt, typename T>
+void replace(FwdIt, FwdIt, const T&, const T&) {}
+template <typename FwdIt, typename Pred, typename T>
+void replace_if(FwdIt, FwdIt, Pred, const T&) {}
+template <typename FwdIt>
+FwdIt shift_left(FwdIt first, FwdIt, long) {
+    return first;
+}
+template <typename FwdIt>
+FwdIt shift_right(FwdIt first, FwdIt, long) {
+    return first;
+}
+template <typename FwdIt>
+void destroy(FwdIt, FwdIt) {}
+template <typename FwdIt, typename Size>
+FwdIt destroy_n(FwdIt first, Size) {
+    return first;
+}
+template <typename T>
+void destroy_at(T*) {}
+template <typename InIt, typename OutIt1, typename OutIt2, typename Pred>
+pair<OutIt1, OutIt2> partition_copy(InIt, InIt, OutIt1 out1, OutIt2 out2, Pred) {
+    return {out1, out2};
 }
 template <typename InIt, typename OutIt>
 OutIt copy(InIt, InIt, OutIt d_first) {
@@ -2601,6 +2641,54 @@ struct __partial_sort_copy_fn {
     }
 };
 inline constexpr __partial_sort_copy_fn partial_sort_copy{};
+
+struct __fill_fn {
+    template <typename I, typename S, typename T>
+    I operator()(I first, S, const T&) const {
+        return first;
+    }
+    template <typename R, typename T>
+    auto operator()(R&& r, const T&) const {
+        return r.begin();
+    }
+};
+inline constexpr __fill_fn fill{};
+
+struct __fill_n_fn {
+    template <typename O, typename T>
+    O operator()(O first, long, const T&) const {
+        return first;
+    }
+};
+inline constexpr __fill_n_fn fill_n{};
+
+struct __generate_fn {
+    template <typename R, typename Gen>
+    auto operator()(R&& r, Gen) const {
+        return r.begin();
+    }
+};
+inline constexpr __generate_fn generate{};
+
+struct __replace_fn {
+    template <typename R, typename T>
+    auto operator()(R&& r, const T&, const T&) const {
+        return r.begin();
+    }
+};
+inline constexpr __replace_fn replace{};
+
+struct __move_fn {
+    template <typename I, typename S, typename O>
+    in_out_result<I, O> operator()(I first, S, O result) const {
+        return {first, result};
+    }
+    template <typename R, typename O>
+    auto operator()(R&& r, O result) const {
+        return in_out_result<decltype(r.begin()), O>{r.begin(), result};
+    }
+};
+inline constexpr __move_fn move{};
 
 struct __for_each_fn {
     template <typename R, typename F>
@@ -19917,6 +20005,314 @@ void ok_r45_insert_or_assign_preserves_unaffected_aliases(int runtime_k) {
     auto mid_it11 = m11[0].begin();
     m11.insert_or_assign(0, std::array<std::vector<int>, 2>{});
     use_int(static_cast<int>(mid_it11->size()));
+}
+
+// ============================================================================
+// Round 46: Assigning algorithms invalidate overwritten elements' owned storage
+// ============================================================================
+
+struct R46NestedVec {
+    std::vector<int> v;
+};
+
+struct R46UniqueHolder {
+    std::unique_ptr<int> p;
+};
+
+void bad_r46_assigning_algorithms_nested_storage(std::vector<std::unique_ptr<int>>& param_ups,
+                                                 std::vector<std::vector<int>>& param_vv) {
+    // 1. Exact Codex reproducer: std::fill_n on vector<vector<int>>.
+    std::vector<std::vector<int>> v1(1, std::vector<int>(1, 42));
+    auto it1 = v1[0].begin();
+    std::fill_n(v1.begin(), 1, std::vector<int>(2, 0));
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 2. Execution policy overload: std::fill_n(std::execution::par, ...).
+    std::vector<std::vector<int>> v2(1, std::vector<int>(1, 42));
+    auto it2 = v2[0].begin();
+    std::fill_n(std::execution::par, v2.begin(), 1, std::vector<int>{});
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 3. std::fill, std::generate, std::generate_n, std::replace, std::replace_if.
+    std::vector<std::vector<int>> v3(1, std::vector<int>(1, 42));
+    auto it3 = v3[0].begin();
+    std::fill(v3.begin(), v3.end(), std::vector<int>{});
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::vector<int>> v4(1, std::vector<int>(1, 42));
+    auto it4 = v4[0].begin();
+    std::generate(v4.begin(), v4.end(), []() { return std::vector<int>{}; });
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::vector<int>> v5(1, std::vector<int>(1, 42));
+    auto it5 = v5[0].begin();
+    std::generate_n(v5.begin(), 1, []() { return std::vector<int>{}; });
+    use_int(*it5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::vector<int>> v6(1, std::vector<int>(1, 42));
+    auto it6 = v6[0].begin();
+    std::replace(v6.begin(), v6.end(), std::vector<int>{}, std::vector<int>{});
+    use_int(*it6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::vector<int>> v7(1, std::vector<int>(1, 42));
+    auto it7 = v7[0].begin();
+    std::replace_if(v7.begin(), v7.end(), [](const std::vector<int>&) { return true; },
+                    std::vector<int>{});
+    use_int(*it7); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 4. Compacting / shifting algorithms: remove, remove_if, unique, shift_left, shift_right.
+    std::vector<std::vector<int>> v8(2, std::vector<int>(1, 42));
+    auto it8 = v8[0].begin();
+    (void)std::remove(v8.begin(), v8.end(), std::vector<int>{});
+    use_int(*it8); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::vector<int>> v9(2, std::vector<int>(1, 42));
+    auto it9 = v9[0].begin();
+    (void)std::remove_if(v9.begin(), v9.end(), [](const std::vector<int>&) { return true; });
+    use_int(*it9); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::vector<int>> v10(2, std::vector<int>(1, 42));
+    auto it10 = v10[0].begin();
+    (void)std::unique(v10.begin(), v10.end());
+    use_int(*it10); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::vector<int>> v11(2, std::vector<int>(1, 42));
+    auto it11 = v11[0].begin();
+    (void)std::shift_left(v11.begin(), v11.end(), 1);
+    use_int(*it11); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 5. Copy / transform / partition_copy / move algorithms overwrite destination elements.
+    std::vector<std::vector<int>> src12(1, std::vector<int>(1, 7));
+    std::vector<std::vector<int>> dst12(1, std::vector<int>(1, 42));
+    auto it12 = dst12[0].begin();
+    (void)std::copy(src12.begin(), src12.end(), dst12.begin());
+    use_int(*it12); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::vector<int>> dst13(1, std::vector<int>(1, 42));
+    auto it13 = dst13[0].begin();
+    (void)std::copy_n(src12.begin(), 1, dst13.begin());
+    use_int(*it13); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::vector<int>> dst14(1, std::vector<int>(1, 42));
+    auto it14 = dst14[0].begin();
+    (void)std::transform(src12.begin(), src12.end(), dst14.begin(),
+                         [](const std::vector<int>& x) { return x; });
+    use_int(*it14); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::vector<int>> dst15(1, std::vector<int>(1, 42));
+    auto it15 = dst15[0].begin();
+    (void)std::transform(src12.begin(), src12.end(), src12.begin(), dst15.begin(),
+                         [](const std::vector<int>& a, const std::vector<int>&) { return a; });
+    use_int(*it15); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::vector<int>> dst16a(1, std::vector<int>(1, 42));
+    std::vector<std::vector<int>> dst16b(1, std::vector<int>(1, 99));
+    auto it16a = dst16a[0].begin();
+    auto it16b = dst16b[0].begin();
+    (void)std::partition_copy(src12.begin(), src12.end(), dst16a.begin(), dst16b.begin(),
+                              [](const std::vector<int>&) { return true; });
+    use_int(*it16a); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it16b); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 6. std::move overwrites destination AND moves-from source elements.
+    std::vector<std::vector<int>> msrc(1, std::vector<int>(1, 7));
+    std::vector<std::vector<int>> mdst(1, std::vector<int>(1, 42));
+    auto mit_src = msrc[0].begin();
+    auto mit_dst = mdst[0].begin();
+    (void)std::move(msrc.begin(), msrc.end(), mdst.begin());
+    use_int(*mit_src); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*mit_dst); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 7. std::ranges::* algorithms (range & iterator overloads, span, stored iterator).
+    std::vector<std::vector<int>> rv1(1, std::vector<int>(1, 42));
+    auto rit1 = rv1[0].begin();
+    (void)std::ranges::fill(rv1, std::vector<int>{});
+    use_int(*rit1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::vector<int>> rv2(1, std::vector<int>(1, 42));
+    auto rit2 = rv2[0].begin();
+    std::span<std::vector<int>> rsp2(rv2);
+    (void)std::ranges::fill(rsp2, std::vector<int>{});
+    use_int(*rit2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::vector<int>> rv3(1, std::vector<int>(1, 42));
+    auto rit3 = rv3[0].begin();
+    auto rout3 = rv3.begin();
+    (void)std::ranges::fill_n(rout3, 1, std::vector<int>{});
+    use_int(*rit3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::vector<int>> rv4(1, std::vector<int>(1, 42));
+    auto rit4 = rv4[0].begin();
+    (void)std::ranges::copy(src12, rv4.begin());
+    use_int(*rit4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 8. Stored iterator variable, data() pointer, deque, list, array, string_view, nested struct.
+    std::vector<std::vector<int>> sv1(1, std::vector<int>(1, 42));
+    auto sit1 = sv1[0].begin();
+    auto out_it1 = sv1.begin();
+    std::fill_n(out_it1, 1, std::vector<int>{});
+    use_int(*sit1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::vector<int>> sv2(1, std::vector<int>(1, 42));
+    auto sit2 = sv2[0].begin();
+    std::fill_n(sv2.data(), 1, std::vector<int>{});
+    use_int(*sit2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::deque<std::vector<int>> dq1;
+    auto dit1 = dq1[0].begin();
+    std::fill_n(dq1.begin(), 1, std::vector<int>{});
+    use_int(*dit1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::list<std::vector<int>> ls1;
+    auto lit1 = ls1.front().begin();
+    std::fill(ls1.begin(), ls1.end(), std::vector<int>{});
+    use_int(*lit1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::array<std::vector<int>, 2> arr1;
+    auto ait1 = arr1[0].begin();
+    std::fill_n(arr1.begin(), 1, std::vector<int>{});
+    use_int(*ait1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::string> vs1;
+    std::string_view view1 = vs1[0];
+    std::fill_n(vs1.begin(), 1, std::string("new"));
+    use_sv(view1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<R46NestedVec> vn1;
+    auto nit1 = vn1[0].v.begin();
+    std::fill_n(vn1.begin(), 1, R46NestedVec{});
+    use_int(*nit1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::array<std::vector<int>, 2>> va1;
+    auto vait1 = va1[0][0].begin();
+    std::fill_n(va1.begin(), 1, std::array<std::vector<int>, 2>{});
+    use_int(*vait1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 9. Smart-pointer elements: local unique_ptr, param unique_ptr, local shared_ptr, holder.
+    std::vector<std::unique_ptr<int>> ups1;
+    ups1.push_back(std::make_unique<int>(42));
+    int* up_p1 = ups1[0].get();
+    std::fill_n(ups1.begin(), 1, std::unique_ptr<int>{});
+    use_int(*up_p1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    int* up_param_p = param_ups[0].get();
+    std::generate_n(param_ups.begin(), 1, []() { return std::make_unique<int>(1); });
+    use_int(*up_param_p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::shared_ptr<int>> sps1;
+    sps1.push_back(std::make_shared<int>(42));
+    int* sp_p1 = sps1[0].get();
+    std::fill_n(sps1.begin(), 1, std::shared_ptr<int>{});
+    use_int(*sp_p1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 10. std::back_inserter invalidates outer vector iterators.
+    std::vector<int> bi_vec;
+    auto bi_it = bi_vec.begin();
+    std::fill_n(std::back_inserter(bi_vec), 1, 99);
+    use_int(*bi_it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 11. Parameter vector<vector<int>> & destroy_at on single element.
+    auto pvit = param_vv[0].begin();
+    std::fill_n(param_vv.begin(), 1, std::vector<int>{});
+    use_int(*pvit); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::vector<int>> dv1(2, std::vector<int>(1, 42));
+    auto dvit0 = dv1[0].begin();
+    std::destroy_at(&dv1[0]);
+    use_int(*dvit0); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void ok_r46_assigning_algorithms_preserve_unaffected_aliases(
+    std::vector<std::vector<int>>& param_vv,
+    std::vector<std::shared_ptr<int>>& param_sps) {
+    // 1. Primitive elements: fill_n / fill / copy / remove / ranges::fill do NOT invalidate outer iterators.
+    std::vector<int> vi(2, 1);
+    auto it_vi = vi.begin();
+    int& ref_vi = vi[0];
+    std::fill_n(vi.begin(), 1, 9);
+    std::fill(vi.begin(), vi.end(), 8);
+    (void)std::ranges::fill(vi, 7);
+    (void)std::remove(vi.begin(), vi.end(), 7);
+    use_int(*it_vi);
+    use_int(ref_vi);
+
+    // 2. Outer container iterator & element reference/pointer survive inner overwrite.
+    std::vector<std::vector<int>> vv(1, std::vector<int>(1, 42));
+    auto outer_it = vv.begin();
+    std::vector<int>& elem_ref = vv[0];
+    std::vector<int>* elem_ptr = &vv[0];
+    std::fill_n(vv.begin(), 1, std::vector<int>(2, 0));
+    (void)std::ranges::fill(vv, std::vector<int>(3, 0));
+    use_int(static_cast<int>(outer_it->size()));
+    use_int(static_cast<int>(elem_ref.size()));
+    use_int(static_cast<int>(elem_ptr->size()));
+
+    // 3. Outer iterator on vector<unique_ptr<int>> survives fill_n / generate_n.
+    std::vector<std::unique_ptr<int>> ups;
+    ups.push_back(std::make_unique<int>(42));
+    auto up_outer = ups.begin();
+    std::generate_n(ups.begin(), 1, []() { return std::make_unique<int>(7); });
+    (void)up_outer->get();
+
+    // 4. shared_ptr element kept alive by external owner survives overwrite.
+    std::vector<std::shared_ptr<int>> sps;
+    sps.push_back(std::make_shared<int>(42));
+    auto keep1 = sps[0];
+    int* sp_p1 = sps[0].get();
+    std::fill_n(sps.begin(), 1, std::shared_ptr<int>{});
+    use_int(*sp_p1);
+    (void)keep1;
+
+    auto keep2 = param_sps[0];
+    int* sp_p2 = param_sps[0].get();
+    std::fill_n(param_sps.begin(), 1, std::shared_ptr<int>{});
+    use_int(*sp_p2);
+    (void)keep2;
+
+    // 5. Read-only algorithms & std::copy source range do NOT invalidate nested storage.
+    std::vector<std::vector<int>> src(1, std::vector<int>(1, 42));
+    std::vector<std::vector<int>> dst(1, std::vector<int>(1, 99));
+    auto src_inner = src[0].begin();
+    (void)std::find(src.begin(), src.end(), std::vector<int>{});
+    (void)std::copy(src.begin(), src.end(), dst.begin());
+    (void)std::ranges::copy(src, dst.begin());
+    (void)std::transform(src.begin(), src.end(), dst.begin(),
+                         [](const std::vector<int>& x) { return x; });
+    use_int(*src_inner);
+
+    // 6. Non-owning element types (pointers, string_view) & inline std::array buffers survive.
+    std::vector<int> ext_v(1, 7);
+    std::vector<std::vector<int>*> ptrs(1, &ext_v);
+    auto ptr_inner = ptrs[0]->begin();
+    std::fill_n(ptrs.begin(), 1, nullptr);
+    use_int(*ptr_inner);
+
+    std::string ext_s("hello");
+    std::vector<std::string_view> svs(1, std::string_view(ext_s));
+    auto sv_it = svs[0].begin();
+    std::fill_n(svs.begin(), 1, std::string_view{});
+    use_int(*sv_it);
+
+    std::vector<std::array<int, 2>> arrs(1);
+    int* arr_p = arrs[0].data();
+    std::fill_n(arrs.begin(), 1, std::array<int, 2>{1, 2});
+    use_int(*arr_p);
+
+    std::vector<std::array<std::vector<int>, 2>> arr_vv(1);
+    auto mid_it = arr_vv[0].begin();
+    std::fill_n(arr_vv.begin(), 1, std::array<std::vector<int>, 2>{});
+    use_int(static_cast<int>(mid_it->size()));
+
+    // 7. std::back_inserter on std::list preserves existing iterators.
+    std::list<int> li;
+    auto li_it = li.begin();
+    std::fill_n(std::back_inserter(li), 1, 5);
+    use_int(*li_it);
+
+    // 8. std::destroy_at(&v[0]) preserves unrelated index v[1].
+    auto pv1 = param_vv[1].begin();
+    std::destroy_at(&param_vv[0]);
+    use_int(*pv1);
 }
 
 }  // namespace lifetime_ext_tests

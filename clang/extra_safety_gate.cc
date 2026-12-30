@@ -4085,6 +4085,10 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
     llvm::DenseMap<const CXXRecordDecl*, bool> optional_cache;
     llvm::DenseMap<const CXXRecordDecl*, bool> callable_cache;
     llvm::DenseMap<const CXXRecordDecl*, bool> mutating_dtor_cache;
+    bool tu_has_replacement_global_new = false;
+    bool tu_has_replacement_global_array_new = false;
+    bool tu_has_replacement_global_delete = false;
+    bool tu_has_replacement_global_array_delete = false;
     const FunctionDecl* current_opt_fn = nullptr;
     unsigned opt_default_expr_depth = 0;
     SourceLocation opt_diag_loc_override;
@@ -7070,7 +7074,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             const llvm::StringRef name = md->getName();
             if (name == "substr") {
                 return cls == "basic_string_view" ||
-                       has_std_string_default_traits_and_allocator(def);
+                       (!tu_has_replacement_global_new &&
+                        has_std_string_default_traits_and_allocator(def));
             }
             if (name == "max_size") {
                 return cls == "basic_string_view" ||
@@ -7201,6 +7206,19 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         const llvm::StringRef name = md->getName();
         if (name != "push_back" && name != "emplace_back" && name != "pop_back" &&
             name != "clear" && name != "reserve" && name != "shrink_to_fit" && name != "resize") {
+            return false;
+        }
+        const bool may_allocate = (name == "push_back" || name == "emplace_back" ||
+                                   name == "reserve" || name == "shrink_to_fit" ||
+                                   name == "resize");
+        const bool may_deallocate =
+            (name == "reserve" || name == "shrink_to_fit" || name == "resize") ||
+            ((name == "push_back" || name == "emplace_back") &&
+             (cls == "vector" || cls == "deque" || cls == "basic_string")) ||
+            ((name == "pop_back" || name == "clear") &&
+             (cls == "deque" || cls == "list" || cls == "forward_list"));
+        if ((may_allocate && tu_has_replacement_global_new) ||
+            (may_deallocate && tu_has_replacement_global_delete)) {
             return false;
         }
         for (const Expr* arg : args) {
@@ -7463,6 +7481,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             if (name == "basic_string_view") {
                 return !has_std_string_view_default_traits(def);
             } else if (name == "basic_string") {
+                if (tu_has_replacement_global_new || tu_has_replacement_global_delete) {
+                    return true;
+                }
                 return !has_std_string_default_traits_and_allocator(def);
             } else if (name == "optional" || name == "expected" || name == "unexpected" ||
                        name == "variant" || name == "tuple" || name == "pair" || name == "array") {
@@ -7488,6 +7509,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                        name == "map" || name == "multimap" || name == "unordered_set" ||
                        name == "unordered_multiset" || name == "unordered_map" ||
                        name == "unordered_multimap") {
+                if (tu_has_replacement_global_new || tu_has_replacement_global_delete) {
+                    return true;
+                }
                 if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def)) {
                     const TemplateArgumentList& targs = spec->getTemplateArgs();
                     if (targs.size() >= 2 &&
@@ -7863,8 +7887,14 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 return !is_pure_string_view_ctor_args(explicit_args, cdecl);
             } else if (name == "basic_string") {
                 if (!has_std_string_default_traits_and_allocator(def)) return true;
-                if (cdecl->isDefaultConstructor() || cdecl->isCopyOrMoveConstructor()) {
+                if (cdecl->isDefaultConstructor() || cdecl->isMoveConstructor()) {
                     return false;
+                }
+                if (cdecl->isCopyConstructor()) {
+                    return tu_has_replacement_global_new;
+                }
+                if (tu_has_replacement_global_new || tu_has_replacement_global_delete) {
+                    return true;
                 }
                 llvm::SmallVector<const Expr*, 4> explicit_args;
                 for (const Expr* arg : args) {
@@ -7939,6 +7969,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 if (args.size() == 1 && args[0] && !isa<CXXDefaultArgExpr>(args[0])) {
                     const QualType aty = args[0]->getType().getNonReferenceType();
                     if (aty->isNullPtrType()) return false;
+                    if (tu_has_replacement_global_new) return true;
                     const CXXRecordDecl* arg_rd = aty->getAsCXXRecordDecl();
                     const bool is_in_place_tag =
                         arg_rd && arg_rd->isInStdNamespace() && arg_rd->getIdentifier() &&
@@ -8033,8 +8064,20 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                                 return true;
                             }
                         }
+                        const bool guaranteed_non_alloc_default_or_move =
+                            (name == "vector" || name == "forward_list") &&
+                            (cdecl->isDefaultConstructor() || cdecl->isMoveConstructor());
+                        if (guaranteed_non_alloc_default_or_move) {
+                            return false;
+                        }
+                        if (tu_has_replacement_global_new) {
+                            return true;
+                        }
                         if (cdecl->isDefaultConstructor() || cdecl->isCopyOrMoveConstructor()) {
                             return false;
+                        }
+                        if (tu_has_replacement_global_delete) {
+                            return true;
                         }
                         const bool is_ordered_assoc =
                             (name == "set" || name == "multiset" || name == "map" ||
@@ -8336,16 +8379,73 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         st.invalidate_globals();
     }
 
+    bool is_user_declared_or_defined_global_alloc(const FunctionDecl* fn) const {
+        if (!fn) return false;
+        const SourceManager& sm = context.getSourceManager();
+        for (const FunctionDecl* redecl : fn->redecls()) {
+            if (!redecl || redecl->isImplicit()) continue;
+            if (redecl->getFriendObjectKind() != Decl::FOK_None &&
+                !redecl->isThisDeclarationADefinition()) {
+                continue;
+            }
+            const SourceLocation loc = redecl->getLocation();
+            if (loc.isInvalid()) continue;
+            if (!sm.isInSystemHeader(sm.getExpansionLoc(loc))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void scan_tu_replacement_global_allocators() {
+        const TranslationUnitDecl* tu = context.getTranslationUnitDecl();
+        if (!tu) return;
+        constexpr OverloadedOperatorKind kOps[] = {
+            OO_New, OO_Array_New, OO_Delete, OO_Array_Delete};
+        for (const OverloadedOperatorKind ook : kOps) {
+            const DeclarationName dn = context.DeclarationNames.getCXXOperatorName(ook);
+            for (const NamedDecl* nd : tu->lookup(dn)) {
+                const auto* fn = dyn_cast<FunctionDecl>(nd);
+                if (!fn || isa<CXXMethodDecl>(fn)) continue;
+                if (!fn->isReplaceableGlobalAllocationFunction()) continue;
+                if (!is_user_declared_or_defined_global_alloc(fn)) continue;
+                switch (ook) {
+                    case OO_New:
+                        tu_has_replacement_global_new = true;
+                        break;
+                    case OO_Array_New:
+                        tu_has_replacement_global_array_new = true;
+                        break;
+                    case OO_Delete:
+                        tu_has_replacement_global_delete = true;
+                        break;
+                    case OO_Array_Delete:
+                        tu_has_replacement_global_array_delete = true;
+                        break;
+                    default:
+                        break;
+                }
+            }
+        }
+    }
+
     bool is_standard_global_operator_new(const FunctionDecl* op_new) const {
         if (!op_new || isa<CXXMethodDecl>(op_new)) return false;
         if (!op_new->getDeclContext()->getRedeclContext()->isTranslationUnit()) return false;
-        if (const FunctionDecl* def = op_new->getDefinition()) {
-            if (!context.getSourceManager().isInSystemHeader(def->getLocation())) {
+        if (is_user_declared_or_defined_global_alloc(op_new)) {
+            return false;
+        }
+        if (op_new->isReplaceableGlobalAllocationFunction()) {
+            const OverloadedOperatorKind ook = op_new->getOverloadedOperator();
+            if (ook == OO_New && tu_has_replacement_global_new) return false;
+            if (ook == OO_Array_New &&
+                (tu_has_replacement_global_new || tu_has_replacement_global_array_new)) {
                 return false;
             }
         }
         if (op_new->isImplicit()) return true;
-        if (!context.getSourceManager().isInSystemHeader(op_new->getLocation())) {
+        if (!context.getSourceManager().isInSystemHeader(
+                context.getSourceManager().getExpansionLoc(op_new->getLocation()))) {
             return false;
         }
         const unsigned nparams = op_new->getNumParams();
@@ -8381,13 +8481,20 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
     bool is_standard_global_operator_delete(const FunctionDecl* op_del) const {
         if (!op_del || isa<CXXMethodDecl>(op_del)) return false;
         if (!op_del->getDeclContext()->getRedeclContext()->isTranslationUnit()) return false;
-        if (const FunctionDecl* def = op_del->getDefinition()) {
-            if (!context.getSourceManager().isInSystemHeader(def->getLocation())) {
+        if (is_user_declared_or_defined_global_alloc(op_del)) {
+            return false;
+        }
+        if (op_del->isReplaceableGlobalAllocationFunction()) {
+            const OverloadedOperatorKind ook = op_del->getOverloadedOperator();
+            if (ook == OO_Delete && tu_has_replacement_global_delete) return false;
+            if (ook == OO_Array_Delete &&
+                (tu_has_replacement_global_delete || tu_has_replacement_global_array_delete)) {
                 return false;
             }
         }
         if (op_del->isImplicit()) return true;
-        if (!context.getSourceManager().isInSystemHeader(op_del->getLocation())) {
+        if (!context.getSourceManager().isInSystemHeader(
+                context.getSourceManager().getExpansionLoc(op_del->getLocation()))) {
             return false;
         }
         const unsigned nparams = op_del->getNumParams();
@@ -8802,8 +8909,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         };
 
         const CXXDestructorDecl* dtor = def->getDestructor();
-        if (!dtor) return finish(false);
-        if (dtor->isVirtual()) return finish(true);
+        if (dtor && dtor->isVirtual()) return finish(true);
 
         if (def->isInStdNamespace() && def->getIdentifier()) {
             const llvm::StringRef name = def->getName();
@@ -8817,6 +8923,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 return finish(false);
             }
             if (name == "basic_string") {
+                if (tu_has_replacement_global_delete) return finish(true);
                 return finish(!has_std_string_default_traits_and_allocator(def));
             } else if (name == "optional" || name == "expected" || name == "unexpected" ||
                        name == "variant" || name == "tuple" || name == "pair" || name == "array") {
@@ -8842,6 +8949,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                        name == "map" || name == "multimap" || name == "unordered_set" ||
                        name == "unordered_multiset" || name == "unordered_map" ||
                        name == "unordered_multimap") {
+                if (tu_has_replacement_global_delete) return finish(true);
                 if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def)) {
                     const TemplateArgumentList& targs = spec->getTemplateArgs();
                     if (targs.size() >= 2) {
@@ -8861,7 +8969,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             }
         }
 
-        if (dtor->isUserProvided()) return finish(true);
+        if (dtor && dtor->isUserProvided()) return finish(true);
 
         for (const CXXBaseSpecifier& base : def->bases()) {
             if (dtor_may_mutate_type(base.getType(), depth + 1)) return finish(true);
@@ -10176,7 +10284,9 @@ public:
     safecpp_plugin::GateWarnings warnings;
 
     ExtraSafetyGateVisitor(ASTContext& context, std::string checkout)
-        : context(context), checkout(std::move(checkout)) {}
+        : context(context), checkout(std::move(checkout)) {
+        scan_tu_replacement_global_allocators();
+    }
 
     bool shouldVisitTemplateInstantiations() const { return true; }
 

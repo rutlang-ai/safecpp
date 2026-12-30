@@ -11658,3 +11658,51 @@ void bad_r31_padding_range_leaks(int fd, std::FILE* fp, size_t dyn_len) {
     std::memcpy(buf, reinterpret_cast<const char*>(&pkt) + 1, 1);
 }
 
+// ============================================================================
+// Round 32: Verify zero false positives for default-allocator containers when
+// no replacement global operator new/delete is defined in the TU (even when
+// custom placement operator new and class-specific operator new/delete exist).
+// ============================================================================
+
+static std::optional<int> g_r32_opt;
+
+int good_r32_no_replacement_global_alloc_keeps_containers_pure(
+    std::vector<int>& v,
+    std::string& s,
+    std::deque<int>& d,
+    std::list<int>& l,
+    std::forward_list<int>& fl) {
+    g_r32_opt.emplace(42);
+    v.reserve(8);
+    v.push_back(1);
+    v.emplace_back(2);
+    v.resize(4);
+    v.shrink_to_fit();
+    v.pop_back();
+    v.clear();
+    s.reserve(32);
+    s.push_back('a');
+    s.resize(16);
+    s.shrink_to_fit();
+    auto sub = s.substr(0, 4);
+    (void)sub;
+    d.push_back(1);
+    d.pop_back();
+    d.clear();
+    l.push_back(1);
+    l.pop_back();
+    l.clear();
+    fl.resize(2);
+    fl.clear();
+    {
+        std::vector<int> local_v(8);
+        std::vector<int> copy_v(v);
+        std::string local_s(32, 'x');
+        (void)local_v;
+        (void)copy_v;
+        (void)local_s;
+    }
+    return *g_r32_opt;
+}
+
+

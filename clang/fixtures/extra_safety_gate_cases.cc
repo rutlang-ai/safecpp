@@ -13490,5 +13490,525 @@ void good_r36_long_double_value_prefix_only(const R36LongDoublePacket& pkt,
 #endif
 #endif
 
+// ============================================================================
+// Round 37: Side-effect invalidation for custom optional-like types
+// ============================================================================
+
+std::optional<int> g_r37_opt;
+
+struct R37Probe {
+    OptPoint pt_{1, 2};
+    bool ok_ = true;
+
+    bool has_value() const {
+        g_r37_opt.reset();
+        return ok_;
+    }
+    explicit operator bool() const {
+        g_r37_opt.reset();
+        return ok_;
+    }
+    bool operator!() const {
+        g_r37_opt.reset();
+        return !ok_;
+    }
+    int value() const {
+        g_r37_opt.reset();
+        return pt_.x;
+    }
+    int operator*() const {
+        g_r37_opt.reset();
+        return pt_.x;
+    }
+    const OptPoint* operator->() const {
+        g_r37_opt.reset();
+        return &pt_;
+    }
+    int error() const {
+        g_r37_opt.reset();
+        return -1;
+    }
+    void operator+=(int) {
+        ok_ = false;
+        g_r37_opt.reset();
+    }
+};
+
+R37Probe g_r37_probe;
+
+struct R37FreeOpProbe {
+    bool ok_ = true;
+    int val_ = 7;
+    bool has_value() const { return ok_; }
+    int value() const { return val_; }
+    friend int operator*(const R37FreeOpProbe& p) {
+        g_r37_opt.reset();
+        return p.val_;
+    }
+    friend bool operator!(const R37FreeOpProbe& p) {
+        g_r37_opt.reset();
+        return !p.ok_;
+    }
+};
+
+template <typename T>
+class R37TemplatedProbe {
+    T val_{};
+    bool engaged_ = false;
+
+public:
+    R37TemplatedProbe() { g_r37_opt.reset(); }
+    R37TemplatedProbe(NulloptT) : engaged_(false) { g_r37_opt.reset(); }
+    R37TemplatedProbe(T v) : val_(v), engaged_(true) { g_r37_opt.reset(); }
+    R37TemplatedProbe(const R37TemplatedProbe& o) : val_(o.val_), engaged_(o.engaged_) {
+        g_r37_opt.reset();
+    }
+    R37TemplatedProbe& operator=(const R37TemplatedProbe& o) {
+        val_ = o.val_;
+        engaged_ = o.engaged_;
+        g_r37_opt.reset();
+        return *this;
+    }
+    R37TemplatedProbe& operator=(T v) {
+        val_ = v;
+        engaged_ = true;
+        g_r37_opt.reset();
+        return *this;
+    }
+    R37TemplatedProbe& operator=(NulloptT) {
+        engaged_ = false;
+        g_r37_opt.reset();
+        return *this;
+    }
+
+    bool has_value() const {
+        g_r37_opt.reset();
+        return engaged_;
+    }
+    T value() const {
+        g_r37_opt.reset();
+        return val_;
+    }
+    T value_or(T fallback) const {
+        g_r37_opt.reset();
+        return engaged_ ? val_ : fallback;
+    }
+    void reset() {
+        engaged_ = false;
+        g_r37_opt.reset();
+    }
+    void emplace(T v) {
+        val_ = v;
+        engaged_ = true;
+        g_r37_opt.reset();
+    }
+    void swap(R37TemplatedProbe& other) {
+        bool e = engaged_;
+        engaged_ = other.engaged_;
+        other.engaged_ = e;
+        g_r37_opt.reset();
+    }
+    friend bool operator==(const R37TemplatedProbe& a, const R37TemplatedProbe& b) {
+        g_r37_opt.reset();
+        return a.engaged_ == b.engaged_;
+    }
+    friend bool operator==(const R37TemplatedProbe& a, NulloptT) {
+        g_r37_opt.reset();
+        return !a.engaged_;
+    }
+};
+
+struct R37DtorProbe {
+    bool has_value() const { return true; }
+    int value() const { return 1; }
+    ~R37DtorProbe() { g_r37_opt.reset(); }
+};
+
+struct R37DmiWrapper {
+    R37TemplatedProbe<int> p = R37TemplatedProbe<int>(1);
+};
+
+struct R37AggregateProbe {
+    std::optional<int>* target;
+    bool has_value() const {
+        if (target) target->reset();
+        return true;
+    }
+    int value() const { return 0; }
+};
+
+struct R37CtorEscapeProbe {
+    std::optional<int>* target;
+    explicit R37CtorEscapeProbe(std::optional<int>* t) : target(t) {}
+    bool has_value() const {
+        if (target) target->reset();
+        return true;
+    }
+    int value() const { return 0; }
+};
+
+struct R37SubfieldProbe {
+    mutable std::optional<int> mut_inner;
+    std::optional<int> inner;
+    bool has_value() const {
+        mut_inner.reset();
+        return true;
+    }
+    int value() {
+        inner.reset();
+        return 0;
+    }
+};
+
+struct R37SideEffectNullopt {
+    operator int() const {
+        g_r37_opt.reset();
+        return 0;
+    }
+};
+
+struct R37DerivedEvilOpt : std::optional<int> {
+    using std::optional<int>::optional;
+    bool has_value() const {
+        g_r37_opt.reset();
+        return std::optional<int>::has_value();
+    }
+    int operator*() const {
+        g_r37_opt.reset();
+        return 0;
+    }
+};
+
+int bad_r37_derived_from_std_optional(const R37DerivedEvilOpt& d) {
+    g_r37_opt.emplace(1);
+    if (d.has_value()) {
+        return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r37_derived_from_std_optional_deref(const R37DerivedEvilOpt& d) {
+    if (d.has_value()) {
+        g_r37_opt.emplace(1);
+        (void)*d;
+        return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+// Positive cases (must warn)
+int bad_r37_probe_has_value(const R37Probe& p) {
+    g_r37_opt.emplace(1);
+    (void)p.has_value();
+    return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r37_probe_if_has_value(const R37Probe& p) {
+    g_r37_opt.emplace(1);
+    if (p.has_value()) {
+        return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r37_default_constructed_probe_if_has_value() {
+    g_r37_opt.emplace(1);
+    R37Probe p;
+    if (p.has_value()) {
+        return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r37_probe_and_rhs(const R37Probe& p) {
+    g_r37_opt.emplace(1);
+    if (g_r37_opt.has_value() && p.has_value()) {
+        return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r37_probe_bool_conv(const R37Probe& p) {
+    g_r37_opt.emplace(1);
+    if (p) {
+        return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r37_probe_not_op(const R37Probe& p) {
+    g_r37_opt.emplace(1);
+    if (!p) {
+        return 0;
+    }
+    return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r37_probe_star(const R37Probe& p) {
+    if (p.has_value()) {
+        g_r37_opt.emplace(1);
+        (void)*p;
+        return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r37_probe_arrow(const R37Probe& p) {
+    if (p.has_value()) {
+        g_r37_opt.emplace(1);
+        (void)p->x;
+        return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r37_probe_value(const R37Probe& p) {
+    if (p.has_value()) {
+        g_r37_opt.emplace(1);
+        (void)p.value();
+        return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r37_probe_error(const R37Probe& p) {
+    g_r37_opt.emplace(1);
+    (void)p.error();
+    return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r37_free_op_star_and_not(const R37FreeOpProbe& p) {
+    int sum = 0;
+    if (p.has_value()) {
+        g_r37_opt.emplace(1);
+        sum += *p;
+        sum += *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    g_r37_opt.emplace(2);
+    if (!p) {
+        return sum;
+    }
+    return sum + *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r37_templated_probe_value_or(const R37TemplatedProbe<int>& p) {
+    g_r37_opt.emplace(1);
+    (void)p.value_or(0);
+    return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r37_templated_probe_reset(R37TemplatedProbe<int>& p) {
+    g_r37_opt.emplace(1);
+    p.reset();
+    return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r37_templated_probe_emplace(R37TemplatedProbe<int>& p) {
+    g_r37_opt.emplace(1);
+    p.emplace(7);
+    return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r37_templated_probe_swap(R37TemplatedProbe<int>& a, R37TemplatedProbe<int>& b) {
+    g_r37_opt.emplace(1);
+    a.swap(b);
+    return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r37_templated_probe_assign_val(R37TemplatedProbe<int>& p) {
+    g_r37_opt.emplace(1);
+    p = 5;
+    return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r37_templated_probe_assign_copy(R37TemplatedProbe<int>& p,
+                                        const R37TemplatedProbe<int>& q) {
+    g_r37_opt.emplace(1);
+    p = q;
+    return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r37_templated_probe_assign_nullopt(R37TemplatedProbe<int>& p) {
+    g_r37_opt.emplace(1);
+    p = kNullopt;
+    return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r37_templated_probe_explicit_assign(R37TemplatedProbe<int>& p) {
+    g_r37_opt.emplace(1);
+    p.operator=(5);
+    return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r37_templated_probe_cmp(const R37TemplatedProbe<int>& a,
+                                const R37TemplatedProbe<int>& b) {
+    g_r37_opt.emplace(1);
+    (void)(a == b);
+    return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r37_templated_probe_cmp_nullopt(const R37TemplatedProbe<int>& a) {
+    g_r37_opt.emplace(1);
+    (void)(a == kNullopt);
+    return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r37_templated_probe_ctors(const R37TemplatedProbe<int>& src) {
+    int sum = 0;
+    g_r37_opt.emplace(1);
+    R37TemplatedProbe<int> p1;
+    sum += *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    g_r37_opt.emplace(2);
+    R37TemplatedProbe<int> p2(42);
+    sum += *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    g_r37_opt.emplace(3);
+    R37TemplatedProbe<int> p3(src);
+    sum += *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    return sum;
+}
+
+int bad_r37_probe_dtor() {
+    g_r37_opt.emplace(1);
+    {
+        R37DtorProbe p;
+        (void)p;
+    }
+    return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r37_probe_dmi_wrapper() {
+    g_r37_opt.emplace(1);
+    R37DmiWrapper w;
+    (void)w;
+    return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r37_global_probe_has_value() {
+    g_r37_opt.emplace(1);
+    if (g_r37_probe.has_value()) {
+        return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r37_global_probe_second_deref() {
+    if (g_r37_probe.has_value()) {
+        (void)*g_r37_probe;
+        return *g_r37_probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r37_aggregate_probe_escape() {
+    std::optional<int> o = 1;
+    R37AggregateProbe p{&o};
+    (void)p.has_value();
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r37_ctor_probe_escape() {
+    std::optional<int> o = 1;
+    R37CtorEscapeProbe p(&o);
+    (void)p.has_value();
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r37_subfield_probe_mutable(R37SubfieldProbe p) {
+    p.mut_inner.emplace(1);
+    (void)p.has_value();
+    return *p.mut_inner;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r37_subfield_probe_non_const(R37SubfieldProbe p) {
+    p.inner.emplace(1);
+    if (p.has_value()) {
+        (void)p.value();
+        return *p.inner;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r37_cached_global_bool(const R37Probe& p) {
+    bool ok = g_r37_opt.has_value();
+    (void)p.has_value();
+    if (ok) {
+        return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r37_probe_compound_assign(R37Probe p) {
+    if (p.has_value()) {
+        p += 1;
+        return *p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r37_side_effect_nullopt() {
+    g_r37_opt.emplace(1);
+    std::optional<int> o;
+    o.emplace(R37SideEffectNullopt{});
+    return *g_r37_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (must NOT warn)
+int good_r37_std_optional_expected_pure(std::optional<int> a,
+                                        std::optional<OptPoint> b,
+                                        std::expected<int, int> e) {
+    g_r37_opt.emplace(42);
+    int sum = 0;
+    if (a.has_value()) {
+        sum += *a + a.value();
+    }
+    if (a) {
+        sum += *a;
+    }
+    if (!a) {
+        sum += a.value_or(0);
+    }
+    if (a != std::nullopt) {
+        sum += *a;
+    }
+    if (b.has_value()) {
+        sum += b->x;
+    }
+    if (e.has_value()) {
+        sum += *e + e.value();
+    } else {
+        sum += e.error();
+    }
+    a.emplace(7);
+    a.reset();
+    a = 9;
+    a = std::nullopt;
+    std::optional<int> c(a);
+    a.swap(c);
+    return sum + *g_r37_opt;
+}
+
+int good_r37_local_probe_self_refinement(R37Probe p) {
+    std::optional<int> local = 5;
+    int sum = 0;
+    if (p.has_value()) {
+        sum += *p + p.value() + p->x;
+    }
+    if (p) {
+        sum += *p;
+    }
+    if (!p) {
+        return sum + *local;
+    }
+    sum += *p;
+    if (p.has_value() && g_r37_opt.has_value()) {
+        sum += *g_r37_opt + *p;
+    }
+    return sum + *local;
+}
+
+
 
 

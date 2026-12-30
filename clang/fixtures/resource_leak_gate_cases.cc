@@ -13360,11 +13360,21 @@ void bad_r32_conditional_lvalue_mutation(bool cond, bool enabled) {
 }
 
 void bad_r32_inc_dec_target_invalidates_guard() {
-    int fd = open("a", 0);
-    bool ok = (fd >= 0);
-    ++fd;
-    if (!ok) return;  // expected-warning {{resource handle leaked without release}}
-    close(fd);
+    {
+        int fd = open("a", 0);
+        bool ok = (fd >= 0);
+        ++fd;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        if (!ok) return;
+        close(fd);
+    }
+    {
+        int fd = open("b", 0);
+        int orig = fd;
+        bool ok = (fd >= 0);
+        ++fd;
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(orig);
+    }
 }
 
 void bad_r32_non_const_ref_binding(bool cond) {
@@ -14760,6 +14770,485 @@ void bad_r34_multi_output_bool_acquire_leaks() {
         close(a);
         close(b);
     }
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Round 35: Invalidate resource identity on value-changing compound assignments
+// and increment/decrement operations (while preserving surviving aliases and
+// consumed postfix inc/dec semantics)
+// ---------------------------------------------------------------------------
+
+[[clang::annotate("safecpp.acquire_resource:mem_r35")]] char* alloc_buf_r35(size_t n);
+void free_buf_r35(void* p [[clang::annotate("safecpp.release_resource:mem_r35")]]);
+
+struct FdHolderR35 {
+    int fd;
+};
+
+struct OuterFdHolderR35 {
+    FdHolderR35 inner;
+};
+
+struct CustomHandleR35 {
+    int raw;
+    CustomHandleR35& operator+=(int d);
+    CustomHandleR35& operator^=(int m);
+    CustomHandleR35& operator++();
+    CustomHandleR35 operator++(int);
+};
+
+[[clang::annotate("safecpp.acquire_resource:custom_r35")]] CustomHandleR35 acquire_custom_r35();
+void release_custom_r35(
+    CustomHandleR35 h [[clang::annotate("safecpp.release_resource:custom_r35")]]);
+
+enum EnumHandleR35 : int { kInvalidEnumR35 = -1 };
+EnumHandleR35& operator^=(EnumHandleR35& h, int m);
+EnumHandleR35& operator++(EnumHandleR35& h);
+
+[[clang::annotate("safecpp.acquire_resource:enum_r35")]] EnumHandleR35 acquire_enum_r35();
+void release_enum_r35(EnumHandleR35 h [[clang::annotate("safecpp.release_resource:enum_r35")]]);
+
+namespace {
+
+void bad_r35_scalar_compound_assign_leaks() {
+    {
+        // Exact Codex reproducer.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        fd ^= 1;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        fd += 1;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        fd -= 1;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        fd *= 2;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        fd /= 2;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        fd %= 2;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        fd |= 1;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        fd &= ~1;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        fd <<= 1;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        fd >>= 1;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(fd);
+    }
+}
+
+void bad_r35_scalar_inc_dec_and_nested_leaks() {
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        ++fd;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        fd++;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        --fd;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        fd--;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        close(++fd);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        close(fd += 1);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int x = (fd ^= 1);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(x);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int orig = fd++;
+        close(fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Surviving alias keeps ownership when `fd` mutates, so closing mutated `fd` leaks `orig`.
+        int orig = open("a", 0);
+        if (orig < 0) return;
+        int fd = orig;
+        fd ^= 1;
+        close(fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Local reference mutation detaches the underlying handle.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int& r = fd;
+        r ^= 1;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(fd);
+    }
+    {
+        // Postfix ++ on a closed handle passed to close() catches double close.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        close(fd);
+        close(fd++);  // expected-warning {{double release/close of resource handle}}
+    }
+    {
+        // Compound assignment on a closed handle reads the closed handle (use-after-close).
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        close(fd);
+        fd ^= 1;  // expected-warning {{use of resource handle after close/release}}
+    }
+    {
+        // Chained assignment through pre-increment still tracks the newly assigned handle.
+        int fd = -1;
+        (++fd) = open("b", 0);
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+int bad_r35_return_preinc_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    return ++fd;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+}
+
+void bad_r35_pointer_member_cond_and_overloaded_leaks(bool cond) {
+    {
+        char* p = alloc_buf_r35(16);
+        if (!p) return;
+        p += 4;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        free_buf_r35(p);
+    }
+    {
+        char* p = alloc_buf_r35(16);
+        if (!p) return;
+        ++p;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        free_buf_r35(p);
+    }
+    {
+        char* p = alloc_buf_r35(16);
+        if (!p) return;
+        p++;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        free_buf_r35(p);
+    }
+    {
+        FILE* f = fopen("a", "r");
+        if (!f) return;
+        f += 1;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        fclose(f);
+    }
+    {
+        FdHolderR35 h{open("a", 0)};
+        if (h.fd < 0) return;
+        h.fd ^= 1;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(h.fd);
+    }
+    {
+        OuterFdHolderR35 o{{open("a", 0)}};
+        if (o.inner.fd < 0) return;
+        ++o.inner.fd;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(o.inner.fd);
+    }
+    {
+        int fd1 = open("a", 0);
+        if (fd1 < 0) return;
+        int fd2 = open("b", 0);
+        if (fd2 < 0) {
+            close(fd1);
+            return;
+        }
+        (cond ? fd1 : fd2) ^= 1;  // expected-warning 2 {{overwriting open resource handle leaks previous resource}}
+        close(fd1);
+        close(fd2);
+    }
+    {
+        int fd1 = open("a", 0);
+        if (fd1 < 0) return;
+        int fd2 = -1;
+        (cond ? fd1 : fd2) ^= 1;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(fd1);
+    }
+    {
+        // Conditional lvalue over two aliased variables: mutating fd2 on !cond leaks fd1.
+        int fd1 = open("a", 0);
+        if (fd1 < 0) return;
+        int fd2 = fd1;
+        (cond ? fd1 : fd2) ^= 1;
+        close(fd2);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FdHolderR35 h1{open("a", 0)};
+        if (h1.fd < 0) return;
+        FdHolderR35 h2{open("b", 0)};
+        if (h2.fd < 0) {
+            close(h1.fd);
+            return;
+        }
+        (cond ? h1 : h2).fd ^= 1;  // expected-warning 2 {{overwriting open resource handle leaks previous resource}}
+        close(h1.fd);
+        close(h2.fd);
+    }
+    {
+        CustomHandleR35 h = acquire_custom_r35();
+        h += 1;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        release_custom_r35(h);
+    }
+    {
+        CustomHandleR35 h = acquire_custom_r35();
+        ++h;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        release_custom_r35(h);
+    }
+    {
+        CustomHandleR35 h = acquire_custom_r35();
+        h++;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        release_custom_r35(h);
+    }
+    {
+        CustomHandleR35 h = acquire_custom_r35();
+        release_custom_r35(h);
+        CustomHandleR35 x = h++;  // expected-warning {{use of resource handle after close/release}}
+        (void)x;
+    }
+    {
+        CustomHandleR35 h = acquire_custom_r35();
+        release_custom_r35(h);
+        release_custom_r35(h++);  // expected-warning {{double release/close of resource handle}}
+    }
+    {
+        EnumHandleR35 eh = acquire_enum_r35();
+        eh ^= 1;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        release_enum_r35(eh);
+    }
+    {
+        EnumHandleR35 eh = acquire_enum_r35();
+        ++eh;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        release_enum_r35(eh);
+    }
+}
+
+void good_r35_surviving_aliases_and_safe_mutations(bool cond) {
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int orig = fd;
+        fd ^= 1;
+        close(orig);
+    }
+    {
+        int orig = open("a", 0);
+        if (orig < 0) return;
+        int fd = orig;
+        ++fd;
+        close(orig);
+    }
+    {
+        char* p = alloc_buf_r35(16);
+        if (!p) return;
+        void* orig = p;
+        p += 4;
+        free_buf_r35(orig);
+    }
+    {
+        char* orig = alloc_buf_r35(16);
+        if (!orig) return;
+        char* p = orig;
+        ++p;
+        free_buf_r35(orig);
+    }
+    {
+        FILE* f = fopen("a", "r");
+        if (!f) return;
+        FILE* orig = f;
+        ++f;
+        fclose(orig);
+    }
+    {
+        FdHolderR35 h{open("a", 0)};
+        if (h.fd < 0) return;
+        int orig = h.fd;
+        h.fd ^= 1;
+        close(orig);
+    }
+    {
+        CustomHandleR35 h = acquire_custom_r35();
+        CustomHandleR35 orig = h;
+        h += 1;
+        release_custom_r35(orig);
+    }
+    {
+        EnumHandleR35 eh = acquire_enum_r35();
+        EnumHandleR35 orig = eh;
+        eh ^= 1;
+        release_enum_r35(orig);
+    }
+    {
+        // Mutating an invalid (`fd < 0`) handle is warning-free.
+        int fd = open("a", 0);
+        if (fd < 0) {
+            fd ^= 1;
+            ++fd;
+            return;
+        }
+        close(fd);
+    }
+    {
+        // Reusing a reset handle slot after close() is warning-free.
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            close(fd);
+            fd = -1;
+        }
+        fd ^= 1;
+    }
+    {
+        // Conditional lvalue guarded so only the invalid/unowned slot is mutated.
+        int fd1 = open("a", 0);
+        int fd2 = -1;
+        (fd1 < 0 ? fd1 : fd2) ^= 1;
+        if (fd1 >= 0) close(fd1);
+    }
+    {
+        // Conditional lvalue over aliases with a third surviving alias closed.
+        int orig = open("a", 0);
+        if (orig < 0) return;
+        int fd1 = orig;
+        int fd2 = orig;
+        (cond ? fd1 : fd2) ^= 1;
+        close(orig);
+    }
+    {
+        // Consumed postfix inc/dec passes the original handle before mutation.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        close(fd++);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int orig = fd++;
+        close(orig);
+    }
+    {
+        char* p = alloc_buf_r35(16);
+        if (!p) return;
+        free_buf_r35(p++);
+    }
+    {
+        CustomHandleR35 h = acquire_custom_r35();
+        release_custom_r35(h++);
+    }
+    {
+        CustomHandleR35 h = acquire_custom_r35();
+        CustomHandleR35 orig = h++;
+        release_custom_r35(orig);
+    }
+    {
+        // No-op identity compound assignments preserve handle identity.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        fd += 0;
+        fd -= 0;
+        fd |= 0;
+        fd ^= 0;
+        fd <<= 0;
+        fd >>= 0;
+        fd *= 1;
+        fd /= 1;
+        close(fd);
+    }
+    {
+        char* p = alloc_buf_r35(16);
+        if (!p) return;
+        p += 0;
+        p -= 0;
+        free_buf_r35(p);
+    }
+    {
+        // Normal non-resource arithmetic stays warning-free.
+        int n = 0;
+        n ^= 1;
+        n += 2;
+        ++n;
+        n--;
+        (void)n;
+    }
+}
+
+int good_r35_return_postinc() {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    return fd++;
+}
+
+int good_r35_return_cond_postinc(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    if (cond) return fd++;
+    close(fd);
+    return -1;
+}
+
+void good_r35_borrowed_param_mutation(int fd, char* p) {
+    fd ^= 1;
+    ++fd;
+    p += 4;
+    ++p;
+    (void)fd;
+    (void)p;
 }
 
 }  // namespace

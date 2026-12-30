@@ -168,12 +168,13 @@ struct FieldStep {
 // synthetic constant descriptor slot `(var == nullptr, const_fd >= 3)` created by dup2/dup3,
 // a synthetic temporary descriptor slot `(var == nullptr, temp_expr != nullptr)` created
 // for an unslotted acquisition passed to fdopen/fdopendir, or a synthetic `std::exchange`
-// pre-overwrite result slot `(var == nullptr, exchange_call != nullptr, path)`.
+// pre-overwrite result slot `(var == nullptr, exchange_expr != nullptr, path)` (used for
+// `std::exchange` and consumed postfix increment/decrement expressions).
 struct Slot {
     const VarDecl* var = nullptr;
     int64_t const_fd = -1;
     const Expr* temp_expr = nullptr;
-    const CallExpr* exchange_call = nullptr;
+    const Expr* exchange_expr = nullptr;
     const Expr* init_obj_expr = nullptr;
     llvm::SmallVector<FieldStep, 4> path;
     QualType type;
@@ -181,9 +182,9 @@ struct Slot {
 
     bool is_const_fd() const { return !var && const_fd >= 0; }
     bool is_temp_fd() const {
-        return !var && temp_expr != nullptr && !exchange_call && !init_obj_expr;
+        return !var && temp_expr != nullptr && !exchange_expr && !init_obj_expr;
     }
-    bool is_exchange_result() const { return !var && exchange_call != nullptr; }
+    bool is_exchange_result() const { return !var && exchange_expr != nullptr; }
     bool is_init_obj() const { return !var && init_obj_expr != nullptr; }
     bool is_synthetic() const { return !var; }
     bool is_root() const { return path.empty(); }
@@ -191,8 +192,8 @@ struct Slot {
 
     bool has_prefix(const Slot* prefix) const {
         if (!prefix) return false;
-        if (exchange_call || prefix->exchange_call) {
-            if (exchange_call != prefix->exchange_call) return false;
+        if (exchange_expr || prefix->exchange_expr) {
+            if (exchange_expr != prefix->exchange_expr) return false;
         } else if (init_obj_expr || prefix->init_obj_expr) {
             if (init_obj_expr != prefix->init_obj_expr) return false;
         } else if (is_synthetic() || prefix->is_synthetic()) {
@@ -221,7 +222,7 @@ class SlotPool {
     llvm::DenseMap<const VarDecl*, llvm::SmallVector<const Slot*, 4>> by_var;
     llvm::DenseMap<int64_t, const Slot*> by_const_fd;
     llvm::DenseMap<const CallExpr*, const Slot*> by_temp_fd;
-    llvm::DenseMap<const CallExpr*, llvm::SmallVector<const Slot*, 4>> by_exchange;
+    llvm::DenseMap<const Expr*, llvm::SmallVector<const Slot*, 4>> by_exchange;
     llvm::DenseMap<const Expr*, llvm::SmallVector<const Slot*, 4>> by_init_obj;
 
 public:
@@ -264,11 +265,11 @@ public:
         return (it != by_temp_fd.end()) ? it->second : nullptr;
     }
 
-    const Slot* get_exchange_slot(const CallExpr* call,
+    const Slot* get_exchange_slot(const Expr* expr,
                                   llvm::ArrayRef<FieldStep> path = {},
                                   QualType explicit_type = QualType()) {
-        if (!call) return nullptr;
-        auto& list = by_exchange[call];
+        if (!expr) return nullptr;
+        auto& list = by_exchange[expr];
         for (const Slot* s : list) {
             if (s->path.size() == path.size() &&
                 std::equal(s->path.begin(), s->path.end(), path.begin())) {
@@ -278,24 +279,24 @@ public:
         QualType ty = explicit_type;
         if (ty.isNull()) {
             if (path.empty()) {
-                ty = call->getType();
+                ty = expr->getType();
             } else if (path.back().field) {
                 ty = path.back().field->getType();
             }
         }
         if (!ty.isNull()) ty = ty.getNonReferenceType();
         const uint32_t id = static_cast<uint32_t>(storage.size());
-        storage.push_back(Slot{nullptr, -1, call, call, nullptr,
+        storage.push_back(Slot{nullptr, -1, expr, expr, nullptr,
                                llvm::SmallVector<FieldStep, 4>(path.begin(), path.end()), ty, id});
         const Slot* ptr = &storage.back();
         list.push_back(ptr);
         return ptr;
     }
 
-    const Slot* find_exchange_slot(const CallExpr* call,
+    const Slot* find_exchange_slot(const Expr* expr,
                                    llvm::ArrayRef<FieldStep> path = {}) const {
-        if (!call) return nullptr;
-        auto it = by_exchange.find(call);
+        if (!expr) return nullptr;
+        auto it = by_exchange.find(expr);
         if (it == by_exchange.end()) return nullptr;
         for (const Slot* s : it->second) {
             if (s->path.size() == path.size() &&
@@ -381,7 +382,7 @@ public:
         llvm::SmallVector<FieldStep, 4> path(parent->path.begin(), parent->path.end());
         path.push_back(FieldStep{field, -1});
         if (parent->is_exchange_result()) {
-            return get_exchange_slot(parent->exchange_call, path, field->getType());
+            return get_exchange_slot(parent->exchange_expr, path, field->getType());
         }
         if (parent->is_init_obj()) {
             return get_init_obj_slot(parent->init_obj_expr, path, field->getType());
@@ -397,7 +398,7 @@ public:
         llvm::SmallVector<FieldStep, 4> path(parent->path.begin(), parent->path.end());
         path.append(suffix.begin(), suffix.end());
         if (parent->is_exchange_result()) {
-            return get_exchange_slot(parent->exchange_call, path, explicit_type);
+            return get_exchange_slot(parent->exchange_expr, path, explicit_type);
         }
         if (parent->is_init_obj()) {
             return get_init_obj_slot(parent->init_obj_expr, path, explicit_type);
@@ -1451,6 +1452,17 @@ bool is_std_exchange(const CallExpr* call) {
     return is_global_or_std_ns(fn);
 }
 
+bool is_postfix_inc_dec_op(const Expr* expr) {
+    if (const auto* un = dyn_cast_or_null<UnaryOperator>(expr)) {
+        return un->isPostfix();
+    }
+    if (const auto* op = dyn_cast_or_null<CXXOperatorCallExpr>(expr)) {
+        return (op->getOperator() == OO_PlusPlus || op->getOperator() == OO_MinusMinus) &&
+               op->getNumArgs() == 2;
+    }
+    return false;
+}
+
 bool is_std_addressof(const CallExpr* call) {
     if (!call || call->getNumArgs() != 1) return false;
     const FunctionDecl* fn = call->getDirectCallee();
@@ -2193,8 +2205,9 @@ QualType effective_expr_value_type(const Expr* expr,
         return effective_expr_value_type(sel, context, fn, slots, state, dmi_this_slot, depth + 1);
     }
     if (slots && state) {
-        if (const auto* call = dyn_cast<CallExpr>(expr); call && is_std_exchange(call)) {
-            if (const Slot* ex_slot = slots->find_exchange_slot(call)) {
+        if ((isa<CallExpr>(expr) && is_std_exchange(cast<CallExpr>(expr))) ||
+            is_postfix_inc_dec_op(expr)) {
+            if (const Slot* ex_slot = slots->find_exchange_slot(expr)) {
                 const QualType eff = effective_slot_value_type(ex_slot, state);
                 if (!eff.isNull()) return eff;
             }
@@ -2470,8 +2483,16 @@ const Slot* extract_result_slot(
     if (const auto* call = dyn_cast<CallExpr>(expr); call && is_std_exchange(call)) {
         return slots.find_exchange_slot(call);
     }
+    if (is_postfix_inc_dec_op(expr)) {
+        return slots.find_exchange_slot(expr);
+    }
+    if (const auto* un = dyn_cast<UnaryOperator>(expr);
+        un && un->isPrefix() && un->isIncrementDecrementOp()) {
+        return extract_result_slot(un->getSubExpr(), fn, slots, state, lambda_summaries,
+                                   dmi_this_slot);
+    }
     if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
-        if (bin->getOpcode() == BO_Assign) {
+        if (bin->getOpcode() == BO_Assign || bin->isCompoundAssignmentOp()) {
             return extract_result_slot(bin->getLHS(), fn, slots, state, lambda_summaries,
                                        dmi_this_slot);
         }
@@ -4653,6 +4674,17 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
             release_arg_commas.insert(expr);
             return;
         }
+        if (const auto* un = dyn_cast<UnaryOperator>(expr); un && un->isPostfix()) {
+            release_arg_commas.insert(un);
+            mark_release_arg_commas(un->getSubExpr(), allow_diff_cond_branches);
+            return;
+        }
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
+            op && is_postfix_inc_dec_op(op)) {
+            release_arg_commas.insert(op);
+            mark_release_arg_commas(op->getArg(0), allow_diff_cond_branches);
+            return;
+        }
         if (const auto* bin = dyn_cast<BinaryOperator>(expr); bin && bin->getOpcode() == BO_Comma) {
             release_arg_commas.insert(bin);
             mark_release_arg_commas(bin->getRHS(), allow_diff_cond_branches);
@@ -4959,7 +4991,13 @@ public:
             }
             if (const auto* call = dyn_cast_or_null<CallExpr>(cur); call && is_std_exchange(call)) {
                 consumed.insert(call);
+            } else if (is_postfix_inc_dec_op(cur)) {
+                consumed_inits.insert(cur);
             }
+            return;
+        }
+        if (is_postfix_inc_dec_op(expr)) {
+            consumed_inits.insert(expr);
             return;
         }
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
@@ -5267,6 +5305,12 @@ class EscapedCondBranchCollector : public RecursiveASTVisitor<EscapedCondBranchC
             op && op->getOperator() == OO_Equal && op->getNumArgs() >= 2) {
             if (in_cond && extract_result_slot(op->getArg(0), fn, slots)) {
                 escaped_exprs.insert(op);
+            }
+            return;
+        }
+        if (is_postfix_inc_dec_op(expr)) {
+            if (in_cond) {
+                escaped_exprs.insert(expr);
             }
             return;
         }
@@ -7220,7 +7264,7 @@ private:
         if (slot->is_exchange_result()) {
             const auto& sm = context.getSourceManager();
             uint64_t h = (1ULL << 61) ^
-                         (sm.getExpansionLoc(slot->exchange_call->getBeginLoc()).getRawEncoding() *
+                         (sm.getExpansionLoc(slot->exchange_expr->getBeginLoc()).getRawEncoding() *
                           0x9e3779b97f4a7c15ULL);
             for (const FieldStep& step : slot->path) {
                 const uint64_t step_val =
@@ -7857,13 +7901,13 @@ private:
         }
     }
 
-    void clear_exchange_slot(const CallExpr* call, CfgState& state) const {
-        const Slot* ex_root = current_slots->find_exchange_slot(call);
+    void clear_exchange_slot(const Expr* expr, CfgState& state) const {
+        const Slot* ex_root = current_slots->find_exchange_slot(expr);
         if (!ex_root) return;
         llvm::SmallVector<const Slot*, 4> ex_slots;
         llvm::SmallPtrSet<const Slot*, 8> seen;
         auto collect = [&](const Slot* s) {
-            if (s && s->exchange_call == call && seen.insert(s).second) {
+            if (s && s->exchange_expr == expr && seen.insert(s).second) {
                 ex_slots.push_back(s);
             }
         };
@@ -7891,8 +7935,9 @@ private:
         if (!expr || depth > 8) return;
         expr = strip_wrappers(expr);
         if (!expr) return;
-        if (const auto* call = dyn_cast<CallExpr>(expr); call && is_std_exchange(call)) {
-            if (const Slot* ex_slot = current_slots->find_exchange_slot(call)) {
+        if ((isa<CallExpr>(expr) && is_std_exchange(cast<CallExpr>(expr))) ||
+            is_postfix_inc_dec_op(expr)) {
+            if (const Slot* ex_slot = current_slots->find_exchange_slot(expr)) {
                 retire_exchange_subtree(ex_slot, state);
             }
             return;
@@ -8394,6 +8439,12 @@ private:
         if (!expr) return;
         if (const Slot* cslot = find_const_fd_slot_for_expr(expr)) {
             escape_slot_if_open(cslot, state);
+            return;
+        }
+        if (is_postfix_inc_dec_op(expr)) {
+            if (const Slot* ex_slot = current_slots->find_exchange_slot(expr)) {
+                escape_slot(ex_slot, expr->getBeginLoc(), state, diagnose);
+            }
             return;
         }
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
@@ -9100,6 +9151,15 @@ private:
             return res;
         }
 
+        if (is_postfix_inc_dec_op(rhs)) {
+            if (const Slot* ex_slot = current_slots->find_exchange_slot(rhs)) {
+                if (state.vars.count(ex_slot)) {
+                    return RhsInfo{state.get_slot(ex_slot), ex_slot, nullptr, true, false};
+                }
+            }
+            return {};
+        }
+
         if (const auto* call = dyn_cast<CallExpr>(rhs)) {
             if (is_std_exchange(call)) {
                 if (const Slot* ex_slot = current_slots->find_exchange_slot(call)) {
@@ -9377,7 +9437,8 @@ private:
                 return compute_rhs(bin->getRHS(), fn, state, depth + 1, visited_default_inits,
                                    init_ctx);
             }
-            if (bin->getOpcode() == BO_Assign) {
+            if (bin->getOpcode() == BO_Assign ||
+                (bin->isCompoundAssignmentOp() && is_identity_compound_assign(bin))) {
                 if (const Slot* lhs_slot = resolve_result_slot(bin->getLHS(), fn, &state)) {
                     if (state.vars.count(lhs_slot)) {
                         return RhsInfo{state.get_slot(lhs_slot), lhs_slot, nullptr, true, false,
@@ -9385,6 +9446,7 @@ private:
                     }
                     return {};
                 }
+                if (bin->getOpcode() != BO_Assign) return {};
                 RhsInfo rhs_info = compute_rhs(bin->getRHS(), fn, state, depth + 1,
                                                visited_default_inits, init_ctx);
                 if (is_escaping_lhs(bin->getLHS(), fn, *current_slots, current_dmi_this_slot) &&
@@ -10355,6 +10417,179 @@ private:
             }
         }
         return true;
+    }
+
+    bool is_identity_compound_assign(const BinaryOperator* bin) const {
+        if (!bin || !bin->isCompoundAssignmentOp()) return false;
+        const Expr* lhs = bin->getLHS();
+        const Expr* rhs = bin->getRHS();
+        if (!lhs || !rhs) return false;
+        const QualType lhs_ty = lhs->getType().getNonReferenceType();
+        if (lhs_ty.isNull() || lhs_ty->isBooleanType()) return false;
+        const bool is_int = lhs_ty->isIntegerType();
+        const bool is_ptr = lhs_ty->isPointerType();
+        if (!is_int && !is_ptr) return false;
+        const Expr* rhs_stripped = rhs->IgnoreParenImpCasts();
+        if (!rhs_stripped || rhs_stripped->isValueDependent() || rhs_stripped->isTypeDependent()) {
+            return false;
+        }
+        Expr::EvalResult res;
+        if (!rhs_stripped->EvaluateAsInt(res, context) || res.HasSideEffects) return false;
+        const llvm::APSInt val = res.Val.getInt();
+        switch (bin->getOpcode()) {
+        case BO_AddAssign:
+        case BO_SubAssign:
+            return val == 0;
+        case BO_OrAssign:
+        case BO_XorAssign:
+        case BO_ShlAssign:
+        case BO_ShrAssign:
+            return is_int && val == 0;
+        case BO_MulAssign:
+        case BO_DivAssign:
+            return is_int && val == 1;
+        default:
+            return false;
+        }
+    }
+
+    void overwrite_mutated_slot(const Slot* dst,
+                                SourceLocation op_loc,
+                                CfgState& state,
+                                bool diagnose) {
+        if (!dst || dst->is_exchange_result()) return;
+        drop_old_sub_slots(dst, op_loc, state, diagnose, /*is_init=*/false);
+        state.erase_bool_guards_under(dst);
+        assign_single_slot_info(dst, RhsInfo{}, op_loc, op_loc, state, diagnose, /*is_init=*/false);
+    }
+
+    void mutate_lvalue_expr(const Expr* lval,
+                            SourceLocation op_loc,
+                            const Expr* postfix_expr,
+                            bool postfix_consumed,
+                            bool whole_slot_only,
+                            const FunctionDecl* fn,
+                            CfgState& state,
+                            bool diagnose,
+                            llvm::ArrayRef<FieldStep> field_suffix = {},
+                            unsigned depth = 0) {
+        if (!lval || depth > 8) return;
+        const Expr* stripped = strip_wrappers(lval);
+        if (!stripped) return;
+
+        if (const Expr* sel = resolve_const_conditional_branch(stripped, context)) {
+            mutate_lvalue_expr(sel, op_loc, postfix_expr, postfix_consumed, whole_slot_only, fn,
+                               state, diagnose, field_suffix, depth + 1);
+            return;
+        }
+        // Fork conditional lvalues before calling `resolve_result_slot`, because value-aliased
+        // variables (`int b = a;`) are distinct storage locations (`&a != &b`).
+        if (const auto* cond = dyn_cast<ConditionalOperator>(stripped)) {
+            CfgState t_state = state;
+            CfgState f_state = state;
+            refine_cond_branch(cond->getCond(), true, fn, t_state, false);
+            refine_cond_branch(cond->getCond(), false, fn, f_state, false);
+            mutate_lvalue_expr(cond->getTrueExpr(), op_loc, postfix_expr, postfix_consumed,
+                               whole_slot_only, fn, t_state, diagnose, field_suffix, depth + 1);
+            mutate_lvalue_expr(cond->getFalseExpr(), op_loc, postfix_expr, postfix_consumed,
+                               whole_slot_only, fn, f_state, diagnose, field_suffix, depth + 1);
+            state = std::move(t_state);
+            state.join_from(f_state);
+            return;
+        }
+        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(stripped)) {
+            CfgState t_state = state;
+            CfgState f_state = state;
+            refine_cond_branch(bcond->getCommon(), true, fn, t_state, false);
+            refine_cond_branch(bcond->getCommon(), false, fn, f_state, false);
+            mutate_lvalue_expr(bcond->getCommon(), op_loc, postfix_expr, postfix_consumed,
+                               whole_slot_only, fn, t_state, diagnose, field_suffix, depth + 1);
+            mutate_lvalue_expr(bcond->getFalseExpr(), op_loc, postfix_expr, postfix_consumed,
+                               whole_slot_only, fn, f_state, diagnose, field_suffix, depth + 1);
+            state = std::move(t_state);
+            state.join_from(f_state);
+            return;
+        }
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(stripped)) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
+                mutate_lvalue_expr(cast_expr->getSubExpr(), op_loc, postfix_expr, postfix_consumed,
+                                   whole_slot_only, fn, state, diagnose, field_suffix, depth + 1);
+            }
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(stripped)) {
+            if (bin->getOpcode() == BO_Comma) {
+                mutate_lvalue_expr(bin->getRHS(), op_loc, postfix_expr, postfix_consumed,
+                                   whole_slot_only, fn, state, diagnose, field_suffix, depth + 1);
+                return;
+            }
+            if (bin->isAssignmentOp()) {
+                mutate_lvalue_expr(bin->getLHS(), op_loc, postfix_expr, postfix_consumed,
+                                   whole_slot_only, fn, state, diagnose, field_suffix, depth + 1);
+                return;
+            }
+        }
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(stripped);
+            op && op->isAssignmentOp() && op->getNumArgs() >= 1) {
+            mutate_lvalue_expr(op->getArg(0), op_loc, postfix_expr, postfix_consumed,
+                               whole_slot_only, fn, state, diagnose, field_suffix, depth + 1);
+            return;
+        }
+        if (const auto* un = dyn_cast<UnaryOperator>(stripped);
+            un && (un->getOpcode() == UO_PreInc || un->getOpcode() == UO_PreDec)) {
+            mutate_lvalue_expr(un->getSubExpr(), op_loc, postfix_expr, postfix_consumed,
+                               whole_slot_only, fn, state, diagnose, field_suffix, depth + 1);
+            return;
+        }
+
+        auto apply_to_slot = [&](const Slot* dst) {
+            if (whole_slot_only && !state.slots_with_prefix(dst, /*strict=*/true).empty()) {
+                state.erase_bool_guards_under(dst);
+                state.invalidate_guards_for(dst);
+                return;
+            }
+            if (postfix_expr && postfix_consumed) {
+                const Slot* ex_root = current_slots->get_exchange_slot(postfix_expr);
+                snapshot_slot_to_exchange(dst, ex_root, state);
+            }
+            overwrite_mutated_slot(dst, op_loc, state, diagnose);
+        };
+
+        if (const auto* mem = dyn_cast<MemberExpr>(stripped); mem && !mem->isArrow()) {
+            if (const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
+                if (const Slot* base_slot = resolve_direct_slot(mem, fn, &state)) {
+                    const Slot* dst = field_suffix.empty()
+                                          ? base_slot
+                                          : current_slots->get_subpath(base_slot, field_suffix);
+                    if (dst && !dst->is_exchange_result()) {
+                        apply_to_slot(dst);
+                        return;
+                    }
+                }
+                llvm::SmallVector<FieldStep, 4> next_suffix;
+                next_suffix.push_back(FieldStep{field, -1});
+                next_suffix.append(field_suffix.begin(), field_suffix.end());
+                mutate_lvalue_expr(mem->getBase(), op_loc, postfix_expr, postfix_consumed,
+                                   whole_slot_only, fn, state, diagnose, next_suffix, depth + 1);
+                return;
+            }
+        }
+
+        if (const Slot* base_slot = resolve_result_slot(lval, fn, &state, true);
+            base_slot && !base_slot->is_exchange_result()) {
+            const Slot* dst = field_suffix.empty()
+                                  ? base_slot
+                                  : (is_trackable_aggregate_type(base_slot->type)
+                                         ? current_slots->get_subpath(base_slot, field_suffix)
+                                         : nullptr);
+            if (dst && !dst->is_exchange_result()) {
+                apply_to_slot(dst);
+                return;
+            }
+        }
+
+        invalidate_bool_guards_in_lvalue(lval, fn, state, /*mark_aliased=*/false,
+                                         /*also_invalidate_targets=*/true);
     }
 
     void invalidate_bool_guards_in_lvalue(const Expr* expr,
@@ -12363,12 +12598,15 @@ private:
             }
 
             if (bin->isCompoundAssignmentOp()) {
-                eval_stmt(bin->getLHS(), fn, state, diagnose, cfg_stmts, unevaluated,
-                          consumed_calls, false, false);
                 eval_stmt(bin->getRHS(), fn, state, diagnose, cfg_stmts, unevaluated,
                           consumed_calls, false, false);
-                invalidate_bool_guards_in_lvalue(bin->getLHS(), fn, state, /*mark_aliased=*/false,
-                                                 /*also_invalidate_targets=*/true);
+                eval_stmt(bin->getLHS(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, false);
+                if (!is_identity_compound_assign(bin)) {
+                    mutate_lvalue_expr(bin->getLHS(), bin->getOperatorLoc(),
+                                       /*postfix_expr=*/nullptr, /*postfix_consumed=*/false,
+                                       /*whole_slot_only=*/false, fn, state, diagnose);
+                }
                 return;
             }
 
@@ -12870,6 +13108,53 @@ private:
                 }
             }
 
+            // Check if this call is a mutating overloaded compound assignment or inc/dec
+            // operator on a non-RAII whole-slot handle (e.g. custom handle struct or enum).
+            const CXXOperatorCallExpr* mutating_op_call = nullptr;
+            bool op_is_postfix = false;
+            bool op_is_escaped_cond = false;
+            bool op_is_consumed = false;
+            if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(call);
+                op_call && !is_direct_lam_opcall && op_call->getNumArgs() >= 1 && !handled_arg[0]) {
+                const OverloadedOperatorKind ok = op_call->getOperator();
+                const bool is_compound_op = op_call->isAssignmentOp() && ok != OO_Equal;
+                const bool is_inc_dec_op = (ok == OO_PlusPlus || ok == OO_MinusMinus);
+                if (is_compound_op || is_inc_dec_op) {
+                    bool mutates_arg0 = false;
+                    if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(callee)) {
+                        mutates_arg0 =
+                            !md->isConst() && !md->isStatic() && !is_raii_class(md->getParent());
+                    } else if (callee && callee->getNumParams() >= 1) {
+                        const QualType p0 = callee->getParamDecl(0)->getType();
+                        mutates_arg0 =
+                            p0->isLValueReferenceType() &&
+                            !p0.getNonReferenceType().isConstQualified() &&
+                            !is_raii_class(p0.getNonReferenceType()->getAsCXXRecordDecl());
+                    }
+                    if (mutates_arg0) {
+                        mutating_op_call = op_call;
+                        const Expr* arg0 = op_call->getArg(0);
+                        op_is_postfix = is_inc_dec_op && op_call->getNumArgs() == 2;
+                        op_is_escaped_cond = op_is_postfix && current_escaped_cond_exprs &&
+                                             current_escaped_cond_exprs->count(op_call);
+                        const bool returns_same_type =
+                            op_is_postfix && !op_call->getType().isNull() &&
+                            !arg0->getType().isNull() &&
+                            op_call->getType()
+                                    .getNonReferenceType()
+                                    .getCanonicalType()
+                                    .getUnqualifiedType() == arg0->getType()
+                                                                 .getNonReferenceType()
+                                                                 .getCanonicalType()
+                                                                 .getUnqualifiedType();
+                        op_is_consumed =
+                            returns_same_type &&
+                            (op_is_escaped_cond ||
+                             (current_consumed_inits && current_consumed_inits->count(op_call)));
+                    }
+                }
+            }
+
             // Evaluate remaining regular arguments (checking for use-after-close!).
             const FunctionProtoType* indirect_fpt = nullptr;
             if (!callee) {
@@ -12882,6 +13167,13 @@ private:
             for (unsigned a = 0; a < call->getNumArgs(); ++a) {
                 if (handled_arg[a]) continue;
                 const Expr* arg = call->getArg(a);
+                if (a == 0 && mutating_op_call && op_is_consumed) {
+                    if (!resolve_direct_slot(arg, fn)) {
+                        eval_release_arg(arg, fn, state, diagnose, cfg_stmts, unevaluated,
+                                         consumed_calls);
+                    }
+                    continue;
+                }
                 QualType param_ty;
                 if (callee && a >= offset && (a - offset) < callee->getNumParams()) {
                     param_ty = callee->getParamDecl(a - offset)->getType();
@@ -12914,6 +13206,20 @@ private:
                 if (const Slot* ex = resolve_result_slot(arg, fn, &state);
                     ex && ex->is_exchange_result()) {
                     check_use_after_close(ex, arg->getBeginLoc(), state, diagnose);
+                }
+            }
+
+            if (mutating_op_call) {
+                if (op_is_postfix) {
+                    clear_exchange_slot(mutating_op_call, state);
+                }
+                mutate_lvalue_expr(mutating_op_call->getArg(0), mutating_op_call->getOperatorLoc(),
+                                   op_is_consumed ? mutating_op_call : nullptr, op_is_consumed,
+                                   /*whole_slot_only=*/true, fn, state, diagnose);
+                if (op_is_escaped_cond) {
+                    if (const Slot* ex_root = current_slots->find_exchange_slot(mutating_op_call)) {
+                        escape_slot(ex_root, mutating_op_call->getBeginLoc(), state, diagnose);
+                    }
                 }
             }
 
@@ -13342,11 +13648,34 @@ private:
                 }
             }
             if (un->isIncrementDecrementOp()) {
-                eval_stmt(un->getSubExpr(), fn, state, diagnose, cfg_stmts, unevaluated,
-                          consumed_calls, false, false);
-                invalidate_bool_guards_in_lvalue(un->getSubExpr(), fn, state,
-                                                 /*mark_aliased=*/false,
-                                                 /*also_invalidate_targets=*/true);
+                const Expr* sub = un->getSubExpr();
+                const bool is_postfix = un->isPostfix();
+                const bool is_escaped_cond =
+                    is_postfix && current_escaped_cond_exprs &&
+                    current_escaped_cond_exprs->count(un);
+                const bool is_consumed =
+                    is_postfix &&
+                    (is_escaped_cond ||
+                     (current_consumed_inits && current_consumed_inits->count(un)));
+                if (is_postfix) {
+                    clear_exchange_slot(un, state);
+                }
+                if (is_consumed) {
+                    if (!resolve_direct_slot(sub, fn)) {
+                        eval_release_arg(sub, fn, state, diagnose, cfg_stmts, unevaluated,
+                                         consumed_calls);
+                    }
+                } else {
+                    eval_stmt(sub, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                              false, false);
+                }
+                mutate_lvalue_expr(sub, un->getOperatorLoc(), is_postfix ? un : nullptr,
+                                   is_consumed, /*whole_slot_only=*/false, fn, state, diagnose);
+                if (is_escaped_cond) {
+                    if (const Slot* ex_root = current_slots->find_exchange_slot(un)) {
+                        escape_slot(ex_root, un->getBeginLoc(), state, diagnose);
+                    }
+                }
                 return;
             }
             if (un->getOpcode() == UO_AddrOf) {

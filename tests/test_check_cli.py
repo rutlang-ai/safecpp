@@ -2345,6 +2345,368 @@ int ok_owning_wrapper_safe_patterns(int& ext) {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(inv_msg, out)
 
+    def test_lifetime_ext_smart_ptr_move_and_release(self):
+        src = self.root / 'lifetime_ext_smart_ptr_move_release.cc'
+        src.write_text('''#include <algorithm>
+#include <iterator>
+#include <memory>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#ifdef TEST_UPTR_MOVE_RESET_BAD
+int bad_uptr_move_reset() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    auto b = std::move(a);
+    b.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_UPTR_MOVE_CLEAR_BAD
+int bad_uptr_move_clear() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    auto b = std::move(a);
+    b->clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_UPTR_MOVE_ASSIGN_OLD_BAD
+int bad_uptr_move_assign_old() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto b = std::make_unique<std::vector<int>>(1, 7);
+    auto it_b = b->begin();
+    b = std::move(a);
+    return *it_b;
+}
+#endif
+
+#ifdef TEST_UPTR_MOVE_ASSIGN_NEW_RESET_BAD
+int bad_uptr_move_assign_new_reset() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto b = std::make_unique<std::vector<int>>(1, 7);
+    auto it_a = a->begin();
+    b = std::move(a);
+    b.reset();
+    return *it_a;
+}
+#endif
+
+#ifdef TEST_UPTR_EXCHANGE_RESET_BAD
+int bad_uptr_exchange_reset() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    auto b = std::exchange(a, nullptr);
+    b.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_UPTR_SWAP_RESET_BAD
+int bad_uptr_swap_reset() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto b = std::make_unique<std::vector<int>>(1, 7);
+    auto it = a->begin();
+    std::swap(a, b);
+    b.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_UPTR_ITER_SWAP_RESET_BAD
+int bad_uptr_iter_swap_reset() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto b = std::make_unique<std::vector<int>>(1, 7);
+    auto it = a->begin();
+    std::iter_swap(&a, &b);
+    b.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_UPTR_ITER_MOVE_RESET_BAD
+int bad_uptr_iter_move_reset() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    auto b = std::ranges::iter_move(&a);
+    b.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_UPTR_SCOPE_EXIT_BAD
+int bad_uptr_scope_exit() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    {
+        auto b = std::move(a);
+        (void)b;
+    }
+    return *it;
+}
+#endif
+
+#ifdef TEST_SPTR_MOVE_RESET_BAD
+int bad_sptr_move_reset() {
+    auto a = std::make_shared<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    auto b = std::move(a);
+    b.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_SPTR_COPY_CLEAR_BAD
+int bad_sptr_copy_clear() {
+    auto a = std::make_shared<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    auto b = a;
+    b->clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_SPTR_COPY_BOTH_RESET_BAD
+int bad_sptr_copy_both_reset() {
+    auto a = std::make_shared<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    auto b = a;
+    b.reset();
+    a.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_UPTR_RELEASE_CLEAR_BAD
+int bad_uptr_release_clear() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    auto* raw = a.release();
+    raw->clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_UPTR_RELEASE_DELETE_BAD
+int bad_uptr_release_delete() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    auto* raw = a.release();
+    delete raw;
+    return *it;
+}
+#endif
+
+#ifdef TEST_UPTR_RELEASE_READOPT_RESET_BAD
+int bad_uptr_release_readopt_reset() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    std::unique_ptr<std::vector<int>> b(a.release());
+    b.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_UPTR_RELEASE_RESET_ADOPT_BAD
+int bad_uptr_release_reset_adopt() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    std::unique_ptr<std::vector<int>> b;
+    b.reset(a.release());
+    b.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_UPTR_DISCARDED_FUNC_CAST_BAD
+int bad_uptr_discarded_func_cast() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    std::unique_ptr<std::vector<int>>(std::move(a));
+    return *it;
+}
+#endif
+
+#ifdef TEST_UPTR_BRACELESS_IF_EXCHANGE_BAD
+int bad_uptr_braceless_if_exchange(bool cond) {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    if (cond)
+        std::exchange(a, nullptr);
+    return *it;
+}
+#endif
+
+#ifdef TEST_UPTR_STRUCTURED_BINDING_RESET_BAD
+int bad_uptr_structured_binding_reset() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    auto [u, n] = std::make_pair(std::move(a), 1);
+    (void)n;
+    u.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_UPTR_STRUCTURED_BINDING_SCOPE_BAD
+int bad_uptr_structured_binding_scope() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    {
+        auto [u, n] = std::make_pair(std::move(a), 1);
+        (void)u;
+        (void)n;
+    }
+    return *it;
+}
+#endif
+
+#ifdef TEST_UPTR_STRUCTURED_BINDING_TUPLE_HOLDER_BAD
+int bad_uptr_structured_binding_tuple_holder() {
+    struct Holder {
+        std::unique_ptr<std::vector<int>> p;
+        int tag;
+    };
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    {
+        auto [u, n] = Holder{std::move(a), 1};
+        (void)u;
+        (void)n;
+    }
+    return *it;
+}
+#endif
+
+#ifdef TEST_UPTR_STRUCTURED_BINDING_MAKE_TUPLE_BAD
+int bad_uptr_structured_binding_make_tuple() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    auto [u, n] = std::make_tuple(std::move(a), 1);
+    (void)n;
+    u.reset();
+    return *it;
+}
+#endif
+
+int ok_smart_ptr_move_and_release_safe() {
+    int acc = 0;
+
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    auto b = std::move(a);
+    a.reset();
+    acc += *it;
+
+    a = std::make_unique<std::vector<int>>(1, 99);
+    a.reset();
+    acc += *it;
+
+    auto s1 = std::make_unique<std::vector<int>>(1, 1);
+    auto s2 = std::make_unique<std::vector<int>>(1, 2);
+    auto it_s2 = s2->begin();
+    std::swap(s1, s2);
+    s2.reset();
+    acc += *it_s2;
+
+    auto sp1 = std::make_shared<std::vector<int>>(1, 42);
+    auto sp_it = sp1->begin();
+    auto sp2 = sp1;
+    sp2.reset();
+    acc += *sp_it;
+    {
+        auto sp3 = sp1;
+        (void)sp3;
+    }
+    acc += *sp_it;
+
+    auto r = std::make_unique<std::vector<int>>(1, 42);
+    auto rit = r->begin();
+    auto* raw = r.release();
+    r.reset();
+    acc += *rit + static_cast<int>(raw->size());
+
+    auto r2 = std::make_unique<std::vector<int>>(1, 42);
+    auto rit2 = r2->begin();
+    std::unique_ptr<std::vector<int>> rb2(r2.release());
+    r2.reset();
+    acc += *rit2;
+    (void)rb2;
+
+    auto sb_sp = std::make_shared<std::vector<int>>(1, 42);
+    auto sb_sp_it = sb_sp->begin();
+    {
+        auto [su, tag] = std::make_pair(sb_sp, 1);
+        (void)tag;
+        su.reset();
+    }
+    (void)std::shared_ptr<std::vector<int>>(sb_sp);
+    std::shared_ptr<std::vector<int>>{sb_sp};
+    acc += *sb_sp_it;
+
+    auto sb_u = std::make_unique<std::vector<int>>(1, 42);
+    auto sb_u_it = sb_u->begin();
+    {
+        auto [u, tag] = std::make_pair(std::move(sb_u), 1);
+        (void)tag;
+        sb_u = std::move(u);
+    }
+    acc += *sb_u_it;
+
+    return acc;
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <memory>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        cases = [
+            '-DTEST_UPTR_MOVE_RESET_BAD',
+            '-DTEST_UPTR_MOVE_CLEAR_BAD',
+            '-DTEST_UPTR_MOVE_ASSIGN_OLD_BAD',
+            '-DTEST_UPTR_MOVE_ASSIGN_NEW_RESET_BAD',
+            '-DTEST_UPTR_EXCHANGE_RESET_BAD',
+            '-DTEST_UPTR_SWAP_RESET_BAD',
+            '-DTEST_UPTR_ITER_SWAP_RESET_BAD',
+            '-DTEST_UPTR_ITER_MOVE_RESET_BAD',
+            '-DTEST_UPTR_SCOPE_EXIT_BAD',
+            '-DTEST_SPTR_MOVE_RESET_BAD',
+            '-DTEST_SPTR_COPY_CLEAR_BAD',
+            '-DTEST_SPTR_COPY_BOTH_RESET_BAD',
+            '-DTEST_UPTR_RELEASE_CLEAR_BAD',
+            '-DTEST_UPTR_RELEASE_DELETE_BAD',
+            '-DTEST_UPTR_RELEASE_READOPT_RESET_BAD',
+            '-DTEST_UPTR_RELEASE_RESET_ADOPT_BAD',
+            '-DTEST_UPTR_DISCARDED_FUNC_CAST_BAD',
+            '-DTEST_UPTR_BRACELESS_IF_EXCHANGE_BAD',
+            '-DTEST_UPTR_STRUCTURED_BINDING_RESET_BAD',
+            '-DTEST_UPTR_STRUCTURED_BINDING_SCOPE_BAD',
+            '-DTEST_UPTR_STRUCTURED_BINDING_TUPLE_HOLDER_BAD',
+            '-DTEST_UPTR_STRUCTURED_BINDING_MAKE_TUPLE_BAD',
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            for define in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

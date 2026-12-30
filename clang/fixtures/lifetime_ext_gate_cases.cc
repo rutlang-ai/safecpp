@@ -1347,6 +1347,7 @@ class [[clang::annotate("safecpp.allow_view_field")]] unique_ptr {
 
 public:
     unique_ptr() = default;
+    unique_ptr(decltype(nullptr)) noexcept {}
     explicit unique_ptr(T* p) : ptr_(p) {}
     ~unique_ptr() {}
     unique_ptr(const unique_ptr&) = delete;
@@ -1384,6 +1385,7 @@ class [[clang::annotate("safecpp.allow_view_field")]] unique_ptr<T[]> {
 
 public:
     unique_ptr() = default;
+    unique_ptr(decltype(nullptr)) noexcept {}
     explicit unique_ptr(T* p) : ptr_(p) {}
     ~unique_ptr() {}
     unique_ptr(const unique_ptr&) = delete;
@@ -1435,7 +1437,9 @@ template <typename T>
 class [[clang::annotate("safecpp.allow_view_field")]] shared_ptr : public __shared_ptr<T> {
 public:
     shared_ptr() = default;
+    shared_ptr(decltype(nullptr)) noexcept {}
     explicit shared_ptr(T* p) : __shared_ptr<T>(p) {}
+    shared_ptr(unique_ptr<T>&& o) noexcept : __shared_ptr<T>(o.release()) {}
     shared_ptr(const shared_ptr&) = default;
     shared_ptr(shared_ptr&&) noexcept = default;
     shared_ptr& operator=(const shared_ptr&) = default;
@@ -16015,6 +16019,564 @@ int ok_r36_wrapper_safe_patterns(int& external_val) {
     auto cit = counter.items.begin();
     counter.reset();
     acc += *cit;
+
+    return acc;
+}
+
+// ============================================================================
+// Round 37 (PRRT_kwDOWaTJHM7KdM_5, PRRT_kwDOWaTJHM7KdM_-):
+//   Preserve smart-pointer pointee identity across moves, move-assignments,
+//   std::exchange, swaps, std::iter_swap, std::ranges::iter_move, scope exit
+//   destruction, shared_ptr copies/resets, and unique_ptr::release() / delete /
+//   re-adoption without false positives.
+// ============================================================================
+
+int bad_r37_unique_ptr_move_ctor_reset() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    auto b = std::move(a);
+    b.reset();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r37_unique_ptr_move_ctor_assign_nullptr() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    auto b = std::move(a);
+    b = nullptr;
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r37_unique_ptr_move_ctor_assign_make_unique() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    auto b = std::move(a);
+    b = std::make_unique<std::vector<int>>(1, 99);
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_r37_unique_ptr_move_ctor_mutate_and_direct_aliases() {
+    auto a1 = std::make_unique<std::vector<int>>(1, 42);
+    auto it1 = a1->begin();
+    auto b1 = std::move(a1);
+    b1->clear();
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a2 = std::make_unique<std::vector<int>>(1, 42);
+    auto it2 = a2->begin();
+    auto b2 = std::move(a2);
+    b2->push_back(7);
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a3 = std::make_unique<std::vector<int>>(1, 42);
+    auto& r3 = *a3;
+    auto* p3 = a3.get();
+    auto b3 = std::move(a3);
+    b3.reset();
+    use_int(r3[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int((*p3)[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_r37_unique_ptr_move_assign_old_and_new() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto b = std::make_unique<std::vector<int>>(1, 7);
+    auto it_a = a->begin();
+    auto it_b = b->begin();
+    b = std::move(a);
+    use_int(*it_b); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_a);
+    b.reset();
+    use_int(*it_a); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_r37_unique_ptr_exchange_and_iter_move() {
+    auto a1 = std::make_unique<std::vector<int>>(1, 42);
+    auto it1 = a1->begin();
+    auto b1 = std::exchange(a1, nullptr);
+    b1.reset();
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a2 = std::make_unique<std::vector<int>>(1, 42);
+    auto it2 = a2->begin();
+    auto b2 = std::exchange(a2, nullptr);
+    b2->clear();
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a3 = std::make_unique<std::vector<int>>(1, 42);
+    auto it3 = a3->begin();
+    (void)std::exchange(a3, nullptr);
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a4 = std::make_unique<std::vector<int>>(1, 42);
+    auto it4 = a4->begin();
+    auto b4 = std::ranges::iter_move(&a4);
+    b4.reset();
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a5 = std::make_unique<std::vector<int>>(1, 42);
+    auto it5 = a5->begin();
+    auto b5 = std::ranges::iter_move(&a5);
+    b5->clear();
+    use_int(*it5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_r37_unique_ptr_swaps() {
+    auto a1 = std::make_unique<std::vector<int>>(1, 42);
+    auto b1 = std::make_unique<std::vector<int>>(1, 7);
+    auto it1 = a1->begin();
+    std::swap(a1, b1);
+    b1.reset();
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a2 = std::make_unique<std::vector<int>>(1, 42);
+    auto b2 = std::make_unique<std::vector<int>>(1, 7);
+    auto it2 = a2->begin();
+    a2.swap(b2);
+    b2->clear();
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a3 = std::make_unique<std::vector<int>>(1, 42);
+    auto b3 = std::make_unique<std::vector<int>>(1, 7);
+    auto it3 = a3->begin();
+    std::ranges::swap(a3, b3);
+    b3.reset();
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a4 = std::make_unique<std::vector<int>>(1, 42);
+    auto b4 = std::make_unique<std::vector<int>>(1, 7);
+    auto it4 = a4->begin();
+    std::iter_swap(&a4, &b4);
+    b4.reset();
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a5 = std::make_unique<std::vector<int>>(1, 42);
+    auto b5 = std::make_unique<std::vector<int>>(1, 7);
+    auto it5 = a5->begin();
+    std::ranges::iter_swap(&a5, &b5);
+    b5.reset();
+    use_int(*it5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r37_unique_ptr_inner_block_dtor() {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    {
+        auto b = std::move(a);
+        (void)b;
+    }
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r37_unique_ptr_conditional_move_inner_block(bool cond) {
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    if (cond) {
+        auto b = std::move(a);
+        (void)b;
+    }
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r37_unique_ptr_holder_inner_block_dtor() {
+    struct Holder {
+        std::unique_ptr<std::vector<int>> p;
+    };
+    auto a = std::make_unique<std::vector<int>>(1, 42);
+    auto it = a->begin();
+    {
+        Holder h{std::move(a)};
+        (void)h;
+    }
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_r37_unique_ptr_make_pair_reset_and_scope() {
+    auto a1 = std::make_unique<std::vector<int>>(1, 42);
+    auto it1 = a1->begin();
+    auto p1 = std::make_pair(std::move(a1), 1);
+    a1.reset();
+    use_int(*it1);
+    p1.first.reset();
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a2 = std::make_unique<std::vector<int>>(1, 42);
+    auto it2 = a2->begin();
+    {
+        auto p2 = std::make_pair(std::move(a2), 1);
+        (void)p2;
+    }
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_r37_discarded_smart_ptr_temporaries_and_braceless_stmts(bool cond, int sel) {
+    auto a1 = std::make_unique<std::vector<int>>(1, 42);
+    auto it1 = a1->begin();
+    std::unique_ptr<std::vector<int>>(std::move(a1));
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a2 = std::make_unique<std::vector<int>>(1, 42);
+    auto it2 = a2->begin();
+    std::unique_ptr<std::vector<int>>{std::move(a2)};
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a3 = std::make_unique<std::vector<int>>(1, 42);
+    auto it3 = a3->begin();
+    std::unique_ptr<std::vector<int>>(a3.release());
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a4 = std::make_unique<std::vector<int>>(1, 42);
+    auto it4 = a4->begin();
+    if (cond)
+        std::exchange(a4, nullptr);
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a5 = std::make_unique<std::vector<int>>(1, 42);
+    auto it5 = a5->begin();
+    if (cond)
+        use_int(1);
+    else
+        std::unique_ptr<std::vector<int>>(std::move(a5));
+    use_int(*it5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a6 = std::make_unique<std::vector<int>>(1, 42);
+    auto it6 = a6->begin();
+    for (int i = 0; i < 1; ++i)
+        std::exchange(a6, nullptr);
+    use_int(*it6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a7 = std::make_unique<std::vector<int>>(1, 42);
+    auto it7 = a7->begin();
+    switch (sel) {
+        case 0:
+            std::exchange(a7, nullptr);
+            break;
+        default:
+            break;
+    }
+    use_int(*it7); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a8 = std::make_unique<std::vector<int>>(1, 42);
+    auto a9 = std::make_unique<std::vector<int>>(1, 7);
+    auto it8 = a8->begin();
+    auto it9 = a9->begin();
+    (void)(cond ? std::exchange(a8, nullptr) : std::exchange(a9, nullptr));
+    use_int(*it8); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it9); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_r37_structured_binding_smart_ptr_propagation() {
+    struct Holder {
+        std::unique_ptr<std::vector<int>> p;
+        int tag;
+    };
+
+    auto a1 = std::make_unique<std::vector<int>>(1, 42);
+    auto it1 = a1->begin();
+    auto [u1, n1] = std::make_pair(std::move(a1), 1);
+    (void)n1;
+    a1.reset();
+    use_int(*it1);
+    u1.reset();
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a2 = std::make_unique<std::vector<int>>(1, 42);
+    auto it2 = a2->begin();
+    {
+        auto [u2, n2] = std::make_pair(std::move(a2), 1);
+        (void)u2;
+        (void)n2;
+    }
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a3 = std::make_unique<std::vector<int>>(1, 42);
+    auto it3 = a3->begin();
+    auto [u3, n3] = std::make_tuple(std::move(a3), 1);
+    (void)n3;
+    u3->clear();
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a4 = std::make_unique<std::vector<int>>(1, 42);
+    auto it4 = a4->begin();
+    {
+        auto [u4, n4] = Holder{std::move(a4), 1};
+        (void)u4;
+        (void)n4;
+    }
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a5 = std::make_unique<std::vector<int>>(1, 42);
+    auto it5 = a5->begin();
+    auto p5 = std::make_pair(std::move(a5), 1);
+    auto [u5, n5] = std::move(p5);
+    (void)n5;
+    p5.first.reset();
+    use_int(*it5);
+    u5.reset();
+    use_int(*it5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto s6 = std::make_shared<std::vector<int>>(1, 42);
+    auto it6 = s6->begin();
+    auto [su6, sn6] = std::make_pair(s6, 1);
+    (void)sn6;
+    su6->clear();
+    use_int(*it6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_r37_shared_ptr_move_copy_and_scope() {
+    auto a1 = std::make_shared<std::vector<int>>(1, 42);
+    auto it1 = a1->begin();
+    auto b1 = std::move(a1);
+    b1.reset();
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a2 = std::make_shared<std::vector<int>>(1, 42);
+    auto it2 = a2->begin();
+    auto b2 = a2;
+    b2->clear();
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a3 = std::make_shared<std::vector<int>>(1, 42);
+    auto it3 = a3->begin();
+    auto b3 = a3;
+    b3.reset();
+    use_int(*it3);
+    a3.reset();
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a4 = std::make_shared<std::vector<int>>(1, 42);
+    auto it4 = a4->begin();
+    {
+        auto b4 = std::move(a4);
+        (void)b4;
+    }
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a5 = std::make_shared<std::vector<int>>(1, 42);
+    auto it5 = a5->begin();
+    {
+        auto b5 = a5;
+        a5.reset();
+        use_int(*it5);
+    }
+    use_int(*it5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto u6 = std::make_unique<std::vector<int>>(1, 42);
+    auto it6 = u6->begin();
+    std::shared_ptr<std::vector<int>> s6 = std::move(u6);
+    s6.reset();
+    use_int(*it6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_r37_unique_ptr_release_mutate_delete_readopt() {
+    auto a1 = std::make_unique<std::vector<int>>(1, 42);
+    auto it1 = a1->begin();
+    auto* raw1 = a1.release();
+    raw1->clear();
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a2 = std::make_unique<std::vector<int>>(1, 42);
+    auto it2 = a2->begin();
+    auto* raw2 = a2.release();
+    raw2->push_back(99);
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a3 = std::make_unique<std::vector<int>>(1, 42);
+    auto it3 = a3->begin();
+    a3.release()->clear();
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a4 = std::make_unique<std::vector<int>>(1, 42);
+    auto it4 = a4->begin();
+    auto& r4 = *a4;
+    auto* raw4 = a4.release();
+    delete raw4;
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r4[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(static_cast<int>(raw4->size())); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a5 = std::make_unique<std::vector<int>>(1, 42);
+    auto it5 = a5->begin();
+    delete a5.release();
+    use_int(*it5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a6 = std::make_unique<std::vector<int>>(1, 42);
+    auto it6 = a6->begin();
+    std::unique_ptr<std::vector<int>> b6(a6.release());
+    b6.reset();
+    use_int(*it6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a7 = std::make_unique<std::vector<int>>(1, 42);
+    auto it7 = a7->begin();
+    auto* raw7 = a7.release();
+    std::unique_ptr<std::vector<int>> b7(raw7);
+    b7.reset();
+    use_int(*it7); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a8 = std::make_unique<std::vector<int>>(1, 42);
+    auto it8 = a8->begin();
+    std::unique_ptr<std::vector<int>> b8;
+    b8.reset(a8.release());
+    b8.reset();
+    use_int(*it8); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a9 = std::make_unique<std::vector<int>>(1, 42);
+    auto it9 = a9->begin();
+    auto* raw9 = a9.release();
+    {
+        std::unique_ptr<std::vector<int>> b9(raw9);
+        (void)b9;
+    }
+    use_int(*it9); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a10 = std::make_unique<int>(42);
+    int* p10 = a10.get();
+    int* raw10 = a10.release();
+    delete raw10;
+    use_int(*p10); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_r37_smart_ptr_move_swap_release_safe_patterns() {
+    int acc = 0;
+
+    // Move without resetting/mutating new owner; resetting old moved-from owner is a no-op.
+    auto a1 = std::make_unique<std::vector<int>>(1, 42);
+    auto it1 = a1->begin();
+    auto b1 = std::move(a1);
+    a1.reset();
+    acc += *it1;
+
+    // Re-populating and resetting old moved-from owner touches only its new allocation.
+    a1 = std::make_unique<std::vector<int>>(1, 99);
+    a1.reset();
+    acc += *it1;
+
+    // Move into inner block, then move back before block exit.
+    {
+        auto tmp = std::move(b1);
+        b1 = std::move(tmp);
+    }
+    acc += *it1;
+
+    // std::exchange / std::ranges::iter_move detach old owner; old owner reset is a no-op.
+    auto a2 = std::make_unique<std::vector<int>>(1, 42);
+    auto it2 = a2->begin();
+    auto b2 = std::exchange(a2, nullptr);
+    a2.reset();
+    acc += *it2;
+    (void)b2;
+
+    auto a3 = std::make_unique<std::vector<int>>(1, 42);
+    auto it3 = a3->begin();
+    auto b3 = std::ranges::iter_move(&a3);
+    a3.reset();
+    acc += *it3;
+    (void)b3;
+
+    // Swapping transfers ownership cleanly: resetting the owner holding the OTHER pointee is safe.
+    auto s1 = std::make_unique<std::vector<int>>(1, 1);
+    auto s2 = std::make_unique<std::vector<int>>(1, 2);
+    auto it_s2 = s2->begin();
+    std::swap(s1, s2);
+    s2.reset();
+    acc += *it_s2;
+
+    auto s3 = std::make_unique<std::vector<int>>(1, 3);
+    auto s4 = std::make_unique<std::vector<int>>(1, 4);
+    auto it_s3 = s3->begin();
+    s3.swap(s4);
+    s3.reset();
+    acc += *it_s3;
+
+    auto s5 = std::make_unique<std::vector<int>>(1, 5);
+    auto s6 = std::make_unique<std::vector<int>>(1, 6);
+    auto it_s6 = s6->begin();
+    std::iter_swap(&s5, &s6);
+    s6.reset();
+    acc += *it_s6;
+
+    // shared_ptr: resetting one copy while another live copy still owns the pointee is safe.
+    auto sp1 = std::make_shared<std::vector<int>>(1, 42);
+    auto sp_it1 = sp1->begin();
+    auto sp2 = sp1;
+    sp2.reset();
+    acc += *sp_it1;
+
+    // shared_ptr copy destroyed at inner block exit while outer owner survives is safe.
+    {
+        auto sp3 = sp1;
+        (void)sp3;
+    }
+    acc += *sp_it1;
+
+    // shared_ptr moved-from source reset is a no-op.
+    auto sp4 = std::move(sp1);
+    sp1.reset();
+    acc += *sp_it1;
+    (void)sp4;
+
+    // unique_ptr::release() detaches owner without destroying pointee; resetting old owner is safe.
+    auto r1 = std::make_unique<std::vector<int>>(1, 42);
+    auto rit1 = r1->begin();
+    auto* raw1 = r1.release();
+    r1.reset();
+    acc += *rit1 + static_cast<int>(raw1->size());
+
+    // Mutating through released raw pointer does not invalidate the raw pointer itself.
+    auto r2 = std::make_unique<std::vector<int>>(1, 42);
+    auto* raw2 = r2.release();
+    raw2->clear();
+    acc += static_cast<int>(raw2->size());
+
+    // Releasing inside an inner block prevents block-exit destructor from destroying the pointee.
+    auto r3 = std::make_unique<std::vector<int>>(1, 42);
+    auto rit3 = r3->begin();
+    std::vector<int>* leaked = nullptr;
+    {
+        auto tmp = std::move(r3);
+        leaked = tmp.release();
+    }
+    acc += *rit3 + static_cast<int>(leaked->size());
+
+    // Re-adopting released pointer into b keeps it alive when old owner a is reset.
+    auto r4 = std::make_unique<std::vector<int>>(1, 42);
+    auto rit4 = r4->begin();
+    std::unique_ptr<std::vector<int>> rb4(r4.release());
+    r4.reset();
+    acc += *rit4;
+    (void)rb4;
+
+    // Moving unique_ptr into a container detaches old owner so old.reset() is a no-op.
+    auto r5 = std::make_unique<std::vector<int>>(1, 42);
+    auto rit5 = r5->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners;
+    owners.push_back(std::move(r5));
+    r5.reset();
+    acc += *rit5;
+
+    // Structured bindings: shared_ptr copy destroyed/reset while original survives is safe,
+    // and moving unique_ptr back out before block exit is safe.
+    auto sb_sp = std::make_shared<std::vector<int>>(1, 42);
+    auto sb_sp_it = sb_sp->begin();
+    {
+        auto [su, tag] = std::make_pair(sb_sp, 1);
+        (void)tag;
+        su.reset();
+    }
+    acc += *sb_sp_it;
+
+    auto sb_u = std::make_unique<std::vector<int>>(1, 42);
+    auto sb_u_it = sb_u->begin();
+    {
+        auto [u, tag] = std::make_pair(std::move(sb_u), 1);
+        (void)tag;
+        sb_u = std::move(u);
+    }
+    acc += *sb_u_it;
+
+    // Discarded shared_ptr temporary copy does not destroy pointee while live owner survives.
+    (void)std::shared_ptr<std::vector<int>>(sb_sp);
+    std::shared_ptr<std::vector<int>>{sb_sp};
+    acc += *sb_sp_it;
 
     return acc;
 }

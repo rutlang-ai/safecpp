@@ -19379,11 +19379,11 @@ int bad_r52_ptr_subscript_rebind_dynamic_and_alias(std::optional<int>* p,
         sum += *p[0];  // expected-warning {{unchecked dereference of optional/expected value}}
     }
     if (p[0].has_value()) {
-        p->reset();
+        q[1].reset();
         sum += *p[0];  // expected-warning {{unchecked dereference of optional/expected value}}
     }
     if (p[0].has_value()) {
-        q[1].reset();
+        p->reset();
         sum += *p[0];  // expected-warning {{unchecked dereference of optional/expected value}}
     }
     return sum;
@@ -23023,6 +23023,499 @@ void test_r60_slicing_contexts(bool flag,
 }
 
 }  // namespace r60_slicing_conditionals
+
+namespace r61_ptr_zero_index_normalization {
+
+struct Payload {
+    int x = 0;
+};
+
+struct Holder {
+    std::optional<int> opt;
+    void clear();
+};
+
+struct Wrap {
+    std::optional<int>* p = nullptr;
+};
+
+struct CustomOpt {
+    bool engaged = false;
+    int val = 0;
+    bool has_value() const { return engaged; }
+    explicit operator bool() const { return engaged; }
+    int operator*() const { return val; }
+    int value() const { return val; }
+};
+
+int g_r61_ext_flag = 0;
+
+struct ExternalBackedCustomOpt {
+    int val = 0;
+    bool has_value() const { return g_r61_ext_flag != 0; }
+    int operator*() const { return val; }
+};
+
+void opaque_call();
+
+// --- Positive (clean / 0 FP) cases ---
+
+int ok_codex_repro(std::optional<int>* p) {
+    if (p->has_value()) return *p[0];
+    return 0;
+}
+
+int ok_zero_offset_spellings(std::optional<int>* p) {
+    int sum = 0;
+    if (p[0].has_value()) sum += **p;
+    if (0[p].has_value()) sum += p->value();
+    if ((*p).has_value()) sum += *0[p];
+    if ((p + 0)->has_value()) sum += *p[0];
+    if ((*(p + 0)).has_value()) sum += **p;
+    if ((*(0 + p)).has_value()) sum += *p[0];
+    if ((p - 0)->has_value()) sum += p->value();
+    if ((p + 1)[-1].has_value()) sum += **p;
+    if (((p + 2) - 2)->has_value()) sum += *p[0];
+    if (*p != std::nullopt) sum += *p[0];
+    if (p[0]) sum += p->value();
+    return sum;
+}
+
+int ok_arrow_payload_cross_spelling(std::optional<Payload>* p) {
+    int sum = 0;
+    if (p->has_value()) sum += p[0]->x;
+    if (p[0].has_value()) sum += (*p)->x;
+    if ((p + 0)->has_value()) sum += (p + 0)->value().x;
+    return sum;
+}
+
+int ok_nonzero_offset_spellings(std::optional<int>* p) {
+    int sum = 0;
+    if ((p + 1)->has_value()) sum += *p[1];
+    if (p[1].has_value()) sum += **(p + 1);
+    if (1[p].has_value()) sum += (1 + p)->value();
+    if ((p + 1)[0].has_value()) sum += *p[1];
+    if ((p + 2)[-1].has_value()) sum += (p + 1)->value();
+    if ((p - 1)->has_value()) sum += *p[-1];
+    return sum;
+}
+
+int ok_distinct_pointer_elements_preserved(std::optional<int>* p, Holder* hp) {
+    int sum = 0;
+    if (p[0].has_value()) {
+        p[1].reset();
+        sum += **p;
+    }
+    if (p[1].has_value()) {
+        p->reset();
+        sum += *p[1];
+    }
+    if (hp->opt.has_value()) {
+        hp[1].opt.reset();
+        sum += *hp[0].opt;
+    }
+    return sum;
+}
+
+int ok_struct_member_and_nested_ptr_spellings(Holder* p, Wrap& w, Wrap* wp) {
+    int sum = 0;
+    if (p->opt.has_value()) sum += *p[0].opt;
+    if (p[0].opt.has_value()) sum += *(*p).opt;
+    if (0[p].opt.has_value()) sum += p->opt.value();
+    if ((p + 0)->opt.has_value()) sum += *p[0].opt;
+    if ((p + 1)->opt.has_value()) sum += *p[1].opt;
+    if (w.p->has_value()) sum += *w.p[0];
+    if (wp->p[0].has_value()) sum += **wp[0].p;
+    if (wp[1].p->has_value()) sum += *wp[1].p[0];
+    return sum;
+}
+
+int ok_c_array_std_array_and_array_ptrs(std::optional<int> (&a)[2],
+                                        std::optional<int> (&grid)[2][2],
+                                        std::array<std::optional<int>, 2>& arr,
+                                        std::optional<int> (*ap)[2],
+                                        std::array<std::optional<int>, 2>* sap,
+                                        std::optional<int>* (&ptrs)[2]) {
+    int sum = 0;
+    if (a->has_value()) sum += *a[0];
+    if (a[0].has_value()) sum += **a;
+    if ((a + 0)->has_value()) sum += *0[a];
+    if ((a + 1)->has_value()) sum += *a[1];
+    if (a[1].has_value()) sum += **(a + 1);
+    if ((a + 2)[-1].has_value()) sum += *a[1];
+
+    std::optional<int> seeded[2] = {10, std::nullopt};
+    sum += **seeded + *seeded[0] + seeded->value();
+
+    if (grid[0][0].has_value()) sum += ***grid;
+    if (grid[1]->has_value()) sum += *grid[1][0];
+
+    if (arr[0].has_value()) sum += **arr.data();
+    if (arr.data()->has_value()) sum += *arr.front();
+    if ((arr.data() + 1)->has_value()) sum += *arr[1];
+    if (arr.at(1).has_value()) sum += (arr.data() + 1)->value();
+
+    if ((*ap)[0].has_value()) sum += *ap[0][0];
+    if ((*ap)[1].has_value()) sum += *ap[0][1];
+    if (sap->front().has_value()) sum += *(*sap)[0];
+    if (sap->at(1).has_value()) sum += *sap[0][1];
+
+    if (ptrs[0]->has_value()) sum += *ptrs[0][0];
+    if ((*ptrs)->has_value()) sum += *ptrs[0][0];
+    return sum;
+}
+
+int ok_expected_custom_opt_addressof_and_ref(std::expected<int, int>* ep,
+                                             CustomOpt* cp,
+                                             std::optional<int>& opt,
+                                             std::optional<int>* p) {
+    int sum = 0;
+    if (ep->has_value()) sum += *ep[0];
+    if (ep[0].has_value()) sum += **ep;
+    if ((ep + 1)->has_value()) sum += *ep[1];
+
+    if (cp->has_value()) sum += *cp[0];
+    if (cp[0].has_value()) sum += **cp;
+    if ((cp + 1)->has_value()) sum += *cp[1];
+
+    if ((&opt)->has_value()) sum += *(&opt)[0];
+    if (((&opt) + 0)->has_value()) sum += *opt;
+
+    std::optional<int>& r = p[0];
+    if (p->has_value()) sum += *r;
+    return sum;
+}
+
+// --- Negative / soundness (MUST warn, 0 FN) cases ---
+
+int bad_cross_spelling_reset_ptr(std::optional<int>* p1,
+                                 std::optional<int>* p2,
+                                 std::optional<int>* p3,
+                                 std::optional<int>* p4,
+                                 std::optional<int>* p5,
+                                 std::optional<int>* p6) {
+    int sum = 0;
+    if (p1->has_value()) {
+        p1[0].reset();
+        sum += **p1;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p2[0].has_value()) {
+        p2->reset();
+        sum += *p2[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p3[0].has_value()) {
+        (*p3) = std::nullopt;
+        sum += *p3[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p4->has_value()) {
+        0[p4] = std::nullopt;
+        sum += p4->value();  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if ((p5 + 0)->has_value()) {
+        (p5 + 1)[-1].reset();
+        sum += **p5;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if ((p6 + 1)->has_value()) {
+        (p6 + 2)[-1].reset();
+        sum += *p6[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_cross_spelling_reset_array_member_expected(std::optional<int> (&a1)[2],
+                                                   std::optional<int> (&a2)[2],
+                                                   std::optional<int> (&a3)[2],
+                                                   std::array<std::optional<int>, 2>& arr,
+                                                   Holder* hp,
+                                                   std::expected<int, int>* ep) {
+    int sum = 0;
+    if (a1[0].has_value()) {
+        a1->reset();
+        sum += *a1[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (a2->has_value()) {
+        a2[0] = std::nullopt;
+        sum += **a2;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if ((a3 + 1)->has_value()) {
+        a3[1].reset();
+        sum += **(a3 + 1);  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (arr[0].has_value()) {
+        arr.data()->reset();
+        sum += *arr[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (hp->opt.has_value()) {
+        hp[0].opt.reset();
+        sum += *hp->opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (ep->has_value()) {
+        ep[0] = std::unexpected(1);
+        sum += **ep;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_custom_opt_and_local_array_invalidation(CustomOpt* cp,
+                                                CustomOpt (&ca)[2],
+                                                ExternalBackedCustomOpt* ecp,
+                                                ExternalBackedCustomOpt (&eca)[2]) {
+    int sum = 0;
+    if (cp->has_value()) {
+        cp[0].engaged = false;
+        sum += **cp;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (cp[1].has_value()) {
+        (cp + 1)->engaged = false;
+        sum += *cp[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (ca[0].has_value()) {
+        ca->engaged = false;
+        sum += *ca[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if ((ecp + 1)->has_value()) {
+        g_r61_ext_flag = 0;
+        sum += *ecp[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (eca->has_value()) {
+        g_r61_ext_flag = 0;
+        sum += *eca[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    Holder sa[2] = {{1}, {2}};
+    (sa + 1)->clear();
+    sum += *sa[1].opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    return sum;
+}
+
+int bad_rebind_mismatch_opaque_and_dynamic(std::optional<int>* p,
+                                           std::optional<int>* other,
+                                           std::optional<int> (&a)[2],
+                                           int i) {
+    int sum = 0;
+    if (p[0].has_value()) {
+        ++p;
+        sum += **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p->has_value()) {
+        p = other;
+        sum += *p[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p[1].has_value()) {
+        ++p;
+        sum += *p[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if ((p + 1)->has_value()) {
+        p += 1;
+        sum += **(p + 1);  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p->has_value()) {
+        opaque_call();
+        sum += *p[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p->has_value()) {
+        sum += *p[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p[1].has_value()) {
+        sum += **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p->has_value()) {
+        sum += *p[-1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p->has_value()) {
+        sum += *p[i];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p[0].has_value()) {
+        sum += **(p + i);  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (a->has_value()) {
+        sum += *a[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    std::optional<int> seeded[2] = {1, std::nullopt};
+    sum += **(seeded + 1);  // expected-warning {{unchecked dereference of optional/expected value}}
+    return sum;
+}
+
+int bad_aliasing_and_double_pointer_non_conflation(std::optional<int>* p,
+                                                   std::optional<int>* q,
+                                                   std::optional<int> (*ap)[2],
+                                                   std::array<std::optional<int>, 2>* sap,
+                                                   std::optional<int>** pp,
+                                                   std::optional<int>* other,
+                                                   std::optional<int>* (&ptrs)[2]) {
+    int sum = 0;
+    if (p->has_value()) {
+        q[1].reset();
+        sum += *p[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::optional<int> a[2] = {1, 2};
+        auto* pa = a;
+        pa->reset();
+        sum += *a[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::optional<int> a[2] = {1, 2};
+        std::optional<int> (*pa)[2] = &a;
+        (*pa)[1].reset();
+        sum += *a[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::array<std::optional<int>, 2> arr = {1, 2};
+        auto* ps = &arr;
+        ps->at(1).reset();
+        sum += *arr[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if ((*ap)[1].has_value()) {
+        q->reset();
+        sum += *(*ap)[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (sap->at(1).has_value()) {
+        q->reset();
+        sum += *sap->at(1);  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (pp[0]->has_value()) {
+        sum += *pp[1][0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (pp[1][0].has_value()) {
+        sum += *pp[0][1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (pp[0]->has_value()) {
+        *pp = other;
+        sum += *pp[0][0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::optional<int>*& rp = *pp;
+        if (rp->has_value()) {
+            *pp = other;
+            sum += **rp;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    if (ptrs[0][1].has_value()) {
+        sum += *ptrs[1][0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+struct ConstMutOpt {
+    mutable bool ok = true;
+    int v = 1;
+    bool has_value() const { return ok; }
+    void touch() const { ok = false; }
+    int operator*() const { return v; }
+};
+
+struct ConstMutHolder {
+    mutable std::optional<int> opt;
+    void touch() const { opt.reset(); }
+};
+
+int ok_addressof_elem_const_offset_equivalence(std::optional<int> (&a)[2],
+                                               std::array<std::optional<int>, 2>& arr,
+                                               std::optional<int>* p) {
+    int sum = 0;
+    if ((&a[0] + 1)->has_value()) sum += *a[1];
+    if ((&a[1] - 1)->has_value()) sum += *a[0];
+    if ((&a[0])[1].has_value()) sum += *a[1];
+    if ((&arr[0] + 1)->has_value()) sum += *arr[1];
+    if ((&arr.front() + 1)->has_value()) sum += *arr[1];
+    if ((&p[1] - 1)->has_value()) sum += **p;
+    if ((&(*p) + 1)->has_value()) sum += *p[1];
+    return sum;
+}
+
+int bad_addressof_elem_ptr_arith_invalidation(int i) {
+    int sum = 0;
+    {
+        std::optional<int> a[2] = {1, 2};
+        (&a[0] + 1)->reset();
+        sum += *a[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::optional<int> a[2] = {1, 2};
+        (&a[0])[1].reset();
+        sum += *a[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::optional<int> a[2] = {1, 2};
+        (&a[1] - 1)->reset();
+        sum += *a[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::optional<int> a[2] = {1, 2};
+        (&a[0] + i)->reset();
+        sum += *a[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::optional<int> a[2] = {1, 2};
+        (&a[0])[i].reset();
+        sum += *a[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::optional<int> a[2] = {1, 2};
+        (*(&a[0] + i)).reset();
+        sum += *a[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::array<std::optional<int>, 2> arr = {1, 2};
+        (&arr[0] + 1)->reset();
+        sum += *arr[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::array<std::optional<int>, 2> arr = {1, 2};
+        (&arr.front() + 1)->reset();
+        sum += *arr[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::array<std::optional<int>, 2> arr = {1, 2};
+        (&arr.front() + i)->reset();
+        sum += *arr[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        ConstMutOpt a[2];
+        if (a[1].has_value()) {
+            (&a[0] + 1)->touch();
+            sum += *a[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        ConstMutOpt a[2];
+        if (a[1].has_value()) {
+            (&a[0] + i)->touch();
+            sum += *a[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        ConstMutOpt a[2];
+        if (a[1].has_value()) {
+            (&a[0])[i].touch();
+            sum += *a[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        std::array<ConstMutOpt, 2> arr;
+        if (arr[1].has_value()) {
+            (&arr.front() + i)->touch();
+            sum += *arr[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        ConstMutHolder a[2] = {{1}, {2}};
+        if (a[1].opt.has_value()) {
+            (&a[0] + 1)->touch();
+            sum += *a[1].opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        ConstMutHolder a[2] = {{1}, {2}};
+        if (a[1].opt.has_value()) {
+            (&a[0] + i)->touch();
+            sum += *a[1].opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    return sum;
+}
+
+}  // namespace r61_ptr_zero_index_normalization
 
 
 

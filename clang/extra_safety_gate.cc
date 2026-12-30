@@ -1192,8 +1192,19 @@ struct OptCfgState {
             const unsigned da = a.depth();
             const unsigned db = b.depth();
             const unsigned min_d = std::min(da, db);
+            QualType cur_ty = a.base ? a.base->getType() : current_this_type;
+            auto is_direct_elem_ptr = [&](QualType qt) -> bool {
+                if (qt.isNull()) return false;
+                const QualType nr = qt.getNonReferenceType();
+                if (!nr->isPointerType()) return false;
+                const QualType pty = nr->getPointeeType().getNonReferenceType();
+                return !pty->isPointerType() && !pty->isArrayType() && !get_std_array_spec(pty);
+            };
             for (unsigned i = 0; i < min_d; ++i) {
-                if (a.steps[i] == b.steps[i]) continue;
+                if (a.steps[i] == b.steps[i]) {
+                    cur_ty = step_place_type(cur_ty, a.steps[i]);
+                    continue;
+                }
                 if (has_indirect_step(a, i) || has_indirect_step(b, i)) return false;
                 if (a.steps[i].is_index() && b.steps[i].is_index()) {
                     return a.steps[i].index != b.steps[i].index;
@@ -1202,7 +1213,22 @@ struct OptCfgState {
                     return !a.steps[i].field->getParent()->isUnion() &&
                            !b.steps[i].field->getParent()->isUnion();
                 }
+                // Zero-offset pointer field access (`p->field` / `p[0].field`) and non-zero
+                // indexed access (`p[k].field` for k != 0) refer to distinct array elements.
+                if (is_direct_elem_ptr(cur_ty)) {
+                    if ((a.steps[i].is_index() && a.steps[i].index != 0 && b.steps[i].is_field()) ||
+                        (b.steps[i].is_index() && b.steps[i].index != 0 && a.steps[i].is_field())) {
+                        return true;
+                    }
+                }
                 return false;
+            }
+            if (da != db && is_direct_elem_ptr(cur_ty)) {
+                const OptPlaceKey& longer = (da > db) ? a : b;
+                if (longer.steps[min_d].is_index() && longer.steps[min_d].index != 0 &&
+                    !has_indirect_step(longer, min_d)) {
+                    return true;
+                }
             }
         }
         if (has_indirect_step(a) || has_indirect_step(b)) return false;
@@ -5765,6 +5791,31 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return val.getExtValue();
     }
 
+    bool invalidate_ptr_arith_base(const Expr* base, OptCfgState& st, unsigned depth) {
+        if (!base) return false;
+        if (const Expr* decayed = unwrap_array_decay(base)) {
+            return invalidate_receiver_object(decayed, st, depth + 1);
+        }
+        if (const auto* dmcall = dyn_cast<CXXMemberCallExpr>(base);
+            dmcall && is_std_array_iter_or_data_call(dmcall)) {
+            return invalidate_receiver_object(dmcall->getImplicitObjectArgument(), st, depth + 1);
+        }
+        if (const Expr* addr_target = unwrap_addr_of_expr(base)) {
+            addr_target = unwrap_place_identity(addr_target);
+            if (!addr_target) return false;
+            if (auto pk = extract_opt_place(addr_target, /*allow_deref=*/true, st)) {
+                OptPlaceKey root = *pk;
+                while (root.has_steps() && root.steps[root.depth() - 1].is_index()) {
+                    root = root.parent();
+                }
+                st.invalidate_place_tree(root);
+                return true;
+            }
+            return invalidate_receiver_object(addr_target, st, depth + 1);
+        }
+        return invalidate_receiver_object(base, st, depth + 1);
+    }
+
     bool invalidate_receiver_object(const Expr* raw_obj, OptCfgState& st, unsigned depth = 0) {
         if (depth > 8) return false;
         const Expr* obj = unwrap_place_identity(raw_obj);
@@ -5790,15 +5841,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         } else if (const auto* ase = dyn_cast<ArraySubscriptExpr>(obj)) {
             st.invalidate_escaped_places();
             const Expr* base = strip_ptr_arith_base(ase->getBase());
-            if (const Expr* decayed = unwrap_array_decay(base)) {
-                return invalidate_receiver_object(decayed, st, depth + 1);
-            } else if (const auto* dmcall = dyn_cast_or_null<CXXMemberCallExpr>(base);
-                       dmcall && is_std_array_iter_or_data_call(dmcall)) {
-                return invalidate_receiver_object(dmcall->getImplicitObjectArgument(), st,
-                                                  depth + 1);
-            } else {
-                return invalidate_receiver_object(base, st, depth + 1);
-            }
+            return invalidate_ptr_arith_base(base, st, depth);
         } else if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(obj);
                    ocall && is_std_array_subscript_call(ocall)) {
             st.invalidate_escaped_places();
@@ -5816,14 +5859,14 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                    uo && uo->getOpcode() == UO_Deref) {
             st.invalidate_escaped_places();
             const Expr* sub = strip_ptr_arith_base(uo->getSubExpr());
-            if (const Expr* decayed = unwrap_array_decay(sub)) {
-                return invalidate_receiver_object(decayed, st, depth + 1);
-            } else if (const auto* dmcall = dyn_cast_or_null<CXXMemberCallExpr>(sub);
-                       dmcall && is_std_array_iter_or_data_call(dmcall)) {
-                return invalidate_receiver_object(dmcall->getImplicitObjectArgument(), st,
-                                                  depth + 1);
-            } else {
-                return invalidate_receiver_object(sub, st, depth + 1);
+            return invalidate_ptr_arith_base(sub, st, depth);
+        } else if (const auto* bo = dyn_cast<BinaryOperator>(obj);
+                   bo && (bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) &&
+                   bo->getType()->isPointerType()) {
+            st.invalidate_escaped_places();
+            const Expr* base = strip_ptr_arith_base(bo);
+            if (base && base != obj) {
+                return invalidate_ptr_arith_base(base, st, depth);
             }
         } else if (const auto* me = dyn_cast<MemberExpr>(obj)) {
             return invalidate_receiver_object(me->getBase(), st, depth + 1);
@@ -6474,12 +6517,69 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
     void invalidate_mutable_receiver_fields(const Expr* raw_obj, OptCfgState& st) {
         const Expr* obj = unwrap_place_identity(raw_obj);
         if (!obj) return;
+        bool stripped_offset = false;
+        if (obj->getType()->isPointerType()) {
+            if (const Expr* ptr_base = strip_ptr_arith_base(obj); ptr_base && ptr_base != obj) {
+                obj = unwrap_place_identity(ptr_base);
+                stripped_offset = true;
+                if (!obj) return;
+            }
+        } else if (!extract_opt_place(obj, true, st)) {
+            // Dynamic indexing/dereferencing (`a[i]`, `(&a[0])[i]`, `*(&a[0] + i)`, `arr[i]`):
+            // peel back to the underlying container/base pointer so all elements are covered.
+            if (const auto* ase = dyn_cast<ArraySubscriptExpr>(obj)) {
+                obj = unwrap_place_identity(strip_ptr_arith_base(ase->getBase()));
+                stripped_offset = true;
+            } else if (const auto* uo = dyn_cast<UnaryOperator>(obj);
+                       uo && uo->getOpcode() == UO_Deref) {
+                obj = unwrap_place_identity(strip_ptr_arith_base(uo->getSubExpr()));
+                stripped_offset = true;
+            } else if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(obj);
+                       ocall && is_std_array_subscript_call(ocall)) {
+                obj = unwrap_place_identity(ocall->getArg(0));
+                stripped_offset = true;
+            } else if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(obj);
+                       mcall && (is_std_array_elem_member_call(mcall) ||
+                                 is_std_array_iter_or_data_call(mcall))) {
+                obj = unwrap_place_identity(mcall->getImplicitObjectArgument());
+                stripped_offset = true;
+            } else if (const auto* call = dyn_cast<CallExpr>(obj);
+                       call && is_std_array_get_call(call)) {
+                obj = unwrap_place_identity(call->getArg(0));
+                stripped_offset = true;
+            }
+            if (!obj) return;
+        }
         if (const Expr* decayed = unwrap_array_decay(obj)) {
             obj = decayed;
         }
+        if (const auto* dmcall = dyn_cast<CXXMemberCallExpr>(obj);
+            dmcall && is_std_array_iter_or_data_call(dmcall)) {
+            obj = unwrap_place_identity(dmcall->getImplicitObjectArgument());
+            if (!obj) return;
+        }
+        bool unwrapped_addr_after_offset = false;
         if (const Expr* addr_target = unwrap_addr_of_expr(obj)) {
             obj = unwrap_place_identity(addr_target);
+            unwrapped_addr_after_offset = stripped_offset;
             if (!obj) return;
+            if (unwrapped_addr_after_offset && !extract_opt_place(obj, true, st)) {
+                if (const auto* ase = dyn_cast<ArraySubscriptExpr>(obj)) {
+                    obj = unwrap_place_identity(strip_ptr_arith_base(ase->getBase()));
+                    if (const Expr* decayed = unwrap_array_decay(obj)) obj = decayed;
+                } else if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(obj);
+                           ocall && is_std_array_subscript_call(ocall)) {
+                    obj = unwrap_place_identity(ocall->getArg(0));
+                } else if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(obj);
+                           mcall && (is_std_array_elem_member_call(mcall) ||
+                                     is_std_array_iter_or_data_call(mcall))) {
+                    obj = unwrap_place_identity(mcall->getImplicitObjectArgument());
+                } else if (const auto* call = dyn_cast<CallExpr>(obj);
+                           call && is_std_array_get_call(call)) {
+                    obj = unwrap_place_identity(call->getArg(0));
+                }
+                if (!obj) return;
+            }
         }
         std::optional<OptPlaceKey> root_pk;
         if (is_this_object_expr(obj)) {
@@ -6492,6 +6592,13 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             }
         }
         if (!root_pk) return;
+        if (unwrapped_addr_after_offset) {
+            // Pointer arithmetic from `&elem` (e.g. `(&a[0] + 1)->touch()` or `(&a[0] + i)->touch()`)
+            // can reach any sibling element in the enclosing array/container.
+            while (root_pk->has_steps() && root_pk->steps[root_pk->depth() - 1].is_index()) {
+                *root_pk = root_pk->parent();
+            }
+        }
         QualType obj_ty = unwrap_call_receiver_type(obj);
         if (obj_ty.isNull()) obj_ty = obj->getType().getNonReferenceType();
         if (obj_ty->isPointerType()) obj_ty = obj_ty->getPointeeType();
@@ -6516,6 +6623,13 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             if (!has_mutable_sub && st.has_pointer_step(pk, root_d)) {
                 has_mutable_sub = true;
             }
+            if (!has_mutable_sub) {
+                const QualType pk_ty = st.place_object_type(pk);
+                if (is_optional_like_type(pk_ty) && !is_std_optional_or_expected_type(pk_ty) &&
+                    record_has_const_mutable_state(pk_ty)) {
+                    has_mutable_sub = true;
+                }
+            }
             if (has_mutable_sub) {
                 to_invalidate.push_back(pk);
             }
@@ -6523,6 +6637,218 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         for (const OptPlaceKey& pk : to_invalidate) {
             st.set_place(pk, EngageState::MaybeEmpty);
         }
+    }
+
+    struct PtrOffsetSplit {
+        const Expr* base = nullptr;
+        int64_t offset = 0;
+        bool valid = false;
+    };
+
+    PtrOffsetSplit peel_ptr_offset(const Expr* e, int64_t initial_offset = 0) const {
+        __int128 acc = initial_offset;
+        const Expr* cur = e;
+        bool has_stepped = (initial_offset != 0);
+        for (unsigned depth = 0; cur && depth < 16; ++depth) {
+            // Strip only value/qualifier-preserving wrappers once an offset/subscript step has
+            // been accumulated so pointer arithmetic strides are never mixed across casts (e.g.,
+            // `(char*)p + 1` or `(Base*)derived + 1`). Before any offset is peeled (e.g., libc++
+            // `DerivedToBase` from `std::optional*` to `__optional_storage_base*` on
+            // `(p + 1)->has_value()`), stripping the outer base conversion is stride-safe.
+            cur = strip_transparent(cur);
+            if (!cur) return {};
+            if (const auto* ice = dyn_cast<ImplicitCastExpr>(cur)) {
+                const CastKind ck = ice->getCastKind();
+                if (ck == CK_LValueToRValue || ck == CK_NoOp ||
+                    (!has_stepped &&
+                     (ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase ||
+                      ck == CK_BaseToDerived || ck == CK_AddressSpaceConversion))) {
+                    cur = ice->getSubExpr();
+                    continue;
+                }
+            }
+            if (const auto* bo = dyn_cast<BinaryOperator>(cur);
+                bo && (bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub)) {
+                const Expr* lhs = strip_transparent(bo->getLHS());
+                const Expr* rhs = strip_transparent(bo->getRHS());
+                if (!lhs || !rhs) return {};
+                const bool lhs_ptr = lhs->getType()->isPointerType();
+                const bool rhs_ptr = rhs->getType()->isPointerType();
+                if (bo->getOpcode() == BO_Add) {
+                    if (lhs_ptr && !rhs_ptr) {
+                        auto c = extract_const_array_index(rhs);
+                        if (!c) return {};
+                        acc += static_cast<__int128>(*c);
+                        has_stepped = true;
+                        cur = lhs;
+                        continue;
+                    }
+                    if (rhs_ptr && !lhs_ptr) {
+                        auto c = extract_const_array_index(lhs);
+                        if (!c) return {};
+                        acc += static_cast<__int128>(*c);
+                        has_stepped = true;
+                        cur = rhs;
+                        continue;
+                    }
+                    return {};
+                }
+                if (lhs_ptr && !rhs_ptr) {
+                    auto c = extract_const_array_index(rhs);
+                    if (!c) return {};
+                    acc -= static_cast<__int128>(*c);
+                    has_stepped = true;
+                    cur = lhs;
+                    continue;
+                }
+                return {};
+            }
+            break;
+        }
+        if (!cur) return {};
+        if (acc < std::numeric_limits<int64_t>::min() ||
+            acc > std::numeric_limits<int64_t>::max()) {
+            return {};
+        }
+        return PtrOffsetSplit{cur, static_cast<int64_t>(acc), true};
+    }
+
+    std::optional<OptPlaceKey> extract_deref_place(const Expr* ptr_expr,
+                                                   int64_t offset,
+                                                   bool allow_ptr_deref,
+                                                   const OptCfgState& st,
+                                                   unsigned depth) {
+        if (depth > 8 || !ptr_expr) return std::nullopt;
+        const PtrOffsetSplit split = peel_ptr_offset(ptr_expr, offset);
+        if (!split.valid || !split.base) return std::nullopt;
+        const int64_t total_offset = split.offset;
+        const Expr* raw_base =
+            (total_offset == 0) ? strip_place_casts(split.base) : split.base;
+        if (!raw_base) return std::nullopt;
+
+        if (const Expr* decayed = unwrap_array_decay(raw_base)) {
+            if (total_offset < 0) return std::nullopt;
+            std::optional<OptPlaceKey> base_pk;
+            if (is_this_object_expr(decayed)) {
+                base_pk = OptPlaceKey(nullptr);
+            } else {
+                base_pk = extract_opt_place(decayed, /*allow_deref=*/true, st, depth + 1);
+            }
+            if (!base_pk) return std::nullopt;
+            if (auto next = base_pk->append(OptPlaceStep::make_index(total_offset))) {
+                return st.resolve_place(*next);
+            }
+            return std::nullopt;
+        }
+
+        if (raw_base->getType().getNonReferenceType()->isArrayType()) {
+            if (total_offset < 0) return std::nullopt;
+            auto base_pk = extract_opt_place(raw_base, /*allow_deref=*/true, st, depth + 1);
+            if (!base_pk) return std::nullopt;
+            if (auto next = base_pk->append(OptPlaceStep::make_index(total_offset))) {
+                return st.resolve_place(*next);
+            }
+            return std::nullopt;
+        }
+
+        if (const auto* dmcall = dyn_cast<CXXMemberCallExpr>(raw_base);
+            dmcall && is_std_array_data_call(dmcall)) {
+            if (total_offset < 0) return std::nullopt;
+            auto base_pk = extract_optional_member_receiver(dmcall, st);
+            if (!base_pk) return std::nullopt;
+            if (auto next = base_pk->append(OptPlaceStep::make_index(total_offset))) {
+                return st.resolve_place(*next);
+            }
+            return std::nullopt;
+        }
+
+        if (const Expr* addr_target = unwrap_addr_of_expr(raw_base)) {
+            if (is_this_object_expr(addr_target)) {
+                if (total_offset != 0) return std::nullopt;
+                return OptPlaceKey(nullptr);
+            }
+            auto target_pk =
+                extract_opt_place(addr_target, /*allow_deref=*/allow_ptr_deref, st, depth + 1);
+            if (!target_pk) return std::nullopt;
+            if (total_offset == 0) {
+                return target_pk;
+            }
+            // Fold constant pointer offsets from an addressed array/pointer element
+            // (e.g., `&a[0] + 1`, `(&a[0])[1]`, `&a[1] - 1`, `&arr.front() + 1`, `&p[1] - 1`).
+            const unsigned d = target_pk->depth();
+            if (d > 0 && target_pk->steps[d - 1].is_index()) {
+                const OptPlaceKey parent_pk = target_pk->parent();
+                const QualType parent_ty = st.place_raw_type(parent_pk);
+                const QualType parent_nr =
+                    parent_ty.isNull() ? QualType() : parent_ty.getNonReferenceType();
+                const bool is_arr_parent =
+                    !parent_nr.isNull() &&
+                    (parent_nr->isArrayType() || is_std_array_type(parent_nr));
+                const bool is_ptr_parent = !parent_nr.isNull() && parent_nr->isPointerType();
+                if (!is_arr_parent && !is_ptr_parent) return std::nullopt;
+                const __int128 sum = static_cast<__int128>(target_pk->steps[d - 1].index) +
+                                     static_cast<__int128>(total_offset);
+                if (sum < std::numeric_limits<int64_t>::min() ||
+                    sum > std::numeric_limits<int64_t>::max()) {
+                    return std::nullopt;
+                }
+                const int64_t new_idx = static_cast<int64_t>(sum);
+                if (is_arr_parent && new_idx < 0) return std::nullopt;
+                if (is_ptr_parent && new_idx == 0) {
+                    const QualType pty = parent_nr->getPointeeType().getNonReferenceType();
+                    const bool keep_zero =
+                        pty->isPointerType() || pty->isArrayType() || is_std_array_type(pty);
+                    if (!keep_zero) return st.resolve_place(parent_pk);
+                }
+                OptPlaceKey res = *target_pk;
+                res.steps[d - 1] = OptPlaceStep::make_index(new_idx);
+                return st.resolve_place(res);
+            }
+            // Fold `&(*p) + m` / `&p[0] + m` when `target_pk` normalized zero-index onto a
+            // direct-element pointer place (guard against `&p + m`, where `addr_target` itself
+            // has pointer type).
+            const QualType target_expr_ty = addr_target->getType().getNonReferenceType();
+            const QualType target_raw_ty = st.place_raw_type(*target_pk);
+            const QualType target_nr =
+                target_raw_ty.isNull() ? QualType() : target_raw_ty.getNonReferenceType();
+            if (!target_expr_ty->isPointerType() && !target_nr.isNull() &&
+                target_nr->isPointerType()) {
+                const QualType pty = target_nr->getPointeeType().getNonReferenceType();
+                if (!pty->isPointerType() && !pty->isArrayType() && !is_std_array_type(pty)) {
+                    if (auto next = target_pk->append(OptPlaceStep::make_index(total_offset))) {
+                        return st.resolve_place(*next);
+                    }
+                }
+            }
+            return std::nullopt;
+        }
+
+        if (is_this_object_expr(raw_base)) {
+            if (total_offset != 0) return std::nullopt;
+            return OptPlaceKey(nullptr);
+        }
+
+        if (!allow_ptr_deref) return std::nullopt;
+        const QualType raw_ty = raw_base->getType().getNonReferenceType();
+        if (!raw_ty->isPointerType()) return std::nullopt;
+
+        auto base_pk = extract_opt_place(raw_base, /*allow_deref=*/false, st, depth + 1);
+        if (!base_pk) return std::nullopt;
+
+        // Canonicalize zero-offset pointer accesses (`p[0]`, `0[p]`, `*p`, `(p + 0)->`,
+        // `*(p + 0)`, etc.) to the pointer's base place when the pointee itself does not take
+        // index steps (i.e. not pointer-to-pointer, pointer-to-array, or pointer-to-std::array).
+        const QualType pointee_ty = raw_ty->getPointeeType().getNonReferenceType();
+        const bool keep_zero_index =
+            pointee_ty->isPointerType() || pointee_ty->isArrayType() ||
+            is_std_array_type(pointee_ty);
+        if (total_offset == 0 && !keep_zero_index) {
+            return st.resolve_place(*base_pk);
+        }
+        if (auto next = base_pk->append(OptPlaceStep::make_index(total_offset))) {
+            return st.resolve_place(*next);
+        }
+        return std::nullopt;
     }
 
     std::optional<OptPlaceKey> extract_opt_place(const Expr* e,
@@ -6540,14 +6866,10 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             return std::nullopt;
         }
 
-        if (allow_deref) {
-            if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
-                if (uo->getOpcode() == UO_Deref) {
-                    if (const Expr* addr_target = unwrap_addr_of_expr(uo->getSubExpr())) {
-                        return extract_opt_place(addr_target, true, st, depth + 1);
-                    }
-                    return extract_opt_place(uo->getSubExpr(), false, st, depth + 1);
-                }
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_Deref) {
+                return extract_deref_place(uo->getSubExpr(), 0, /*allow_ptr_deref=*/allow_deref,
+                                           st, depth + 1);
             }
         }
 
@@ -6566,33 +6888,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
             const auto idx = extract_const_array_index(ase->getIdx());
             if (!idx) return std::nullopt;
-            const Expr* raw_base = strip_place_casts(ase->getBase());
-            if (!raw_base) return std::nullopt;
-            std::optional<OptPlaceKey> base_pk;
-            if (const Expr* decayed = unwrap_array_decay(raw_base)) {
-                if (is_this_object_expr(decayed)) {
-                    base_pk = OptPlaceKey(nullptr);
-                } else {
-                    base_pk = extract_opt_place(decayed, /*allow_deref=*/true, st, depth + 1);
-                }
-            } else if (raw_base->getType().getNonReferenceType()->isArrayType()) {
-                base_pk = extract_opt_place(raw_base, /*allow_deref=*/true, st, depth + 1);
-            } else if (const Expr* addr_target = unwrap_addr_of_expr(raw_base)) {
-                if (*idx == 0) {
-                    return extract_opt_place(addr_target, /*allow_deref=*/true, st, depth + 1);
-                }
-                return std::nullopt;
-            } else if (const auto* dmcall = dyn_cast<CXXMemberCallExpr>(raw_base);
-                       dmcall && is_std_array_data_call(dmcall)) {
-                base_pk = extract_optional_member_receiver(dmcall, st);
-            } else {
-                base_pk = extract_opt_place(raw_base, /*allow_deref=*/false, st, depth + 1);
-            }
-            if (!base_pk) return std::nullopt;
-            if (auto next = base_pk->append(OptPlaceStep::make_index(*idx))) {
-                return st.resolve_place(*next);
-            }
-            return std::nullopt;
+            return extract_deref_place(ase->getBase(), *idx, /*allow_ptr_deref=*/allow_deref,
+                                       st, depth + 1);
         }
 
         if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e);
@@ -6662,18 +6959,13 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             const auto* fd = dyn_cast_or_null<FieldDecl>(me->getMemberDecl());
             if (!fd) return std::nullopt;
             fd = canonical_field_decl(fd);
-            const Expr* base = strip_place_casts(me->getBase());
-            if (!base) return std::nullopt;
             std::optional<OptPlaceKey> base_pk;
             if (me->isArrow()) {
-                if (const Expr* addr_target = unwrap_addr_of_expr(base)) {
-                    base_pk = extract_opt_place(addr_target, /*allow_deref=*/true, st, depth + 1);
-                } else if (is_this_object_expr(base)) {
-                    base_pk = OptPlaceKey(nullptr);
-                } else {
-                    base_pk = extract_opt_place(base, /*allow_deref=*/false, st, depth + 1);
-                }
+                base_pk = extract_deref_place(me->getBase(), 0, /*allow_ptr_deref=*/true, st,
+                                              depth + 1);
             } else {
+                const Expr* base = strip_place_casts(me->getBase());
+                if (!base) return std::nullopt;
                 if (is_this_object_expr(base)) {
                     base_pk = OptPlaceKey(nullptr);
                 } else {
@@ -6698,10 +6990,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         const Expr* base = me->getBase();
         if (!base) return std::nullopt;
         if (me->isArrow()) {
-            if (const Expr* addr_target = unwrap_addr_of_expr(base)) {
-                return extract_opt_place(addr_target, true, st);
-            }
-            return extract_opt_place(base, false, st);
+            return extract_deref_place(base, 0, /*allow_ptr_deref=*/true, st, 0);
         }
         return extract_opt_place(base, true, st);
     }
@@ -8021,7 +8310,13 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     if (bty->isPointerType()) {
                         const QualType pty = bty->getPointeeType();
                         if (is_optional_like_type(pty) && !is_std_optional_or_expected_type(pty)) {
-                            handle_enc_expr(base, /*allow_deref=*/false);
+                            if (auto enc_pk = extract_deref_place(base, 0,
+                                                                  /*allow_ptr_deref=*/true, st,
+                                                                  0)) {
+                                handle_enc_place(*enc_pk);
+                            } else {
+                                handle_enc_expr(base, /*allow_deref=*/false);
+                            }
                         }
                     }
                     break;
@@ -8330,7 +8625,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         if (clean_rhs && clean_rhs->getType()->isPointerType()) {
             const QualType pty = clean_rhs->getType()->getPointeeType();
             const bool mutable_only = pointee_const || pty.isConstQualified();
-            if (auto pk = extract_opt_place(clean_rhs, false, st)) {
+            if (auto pk = extract_opt_place(ptr_base ? ptr_base : clean_rhs, false, st)) {
                 if (is_optional_like_type(pty)) {
                     if (!mutable_only) {
                         st.escaped_places.insert(*pk);
@@ -8625,26 +8920,23 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     invalidate_or_escape_enclosing_custom_opts(dmcall->getImplicitObjectArgument(),
                                                                st, /*invalidate_now=*/true,
                                                                /*mark_escaped=*/record_escapes);
-                } else if (auto pk = extract_opt_place(arg, false, st)) {
+                } else if (const Expr* addr_target =
+                               unwrap_addr_of_expr(ptr_base ? ptr_base : arg)) {
+                    invalidate_ptr_arith_base(ptr_base ? ptr_base : arg, st, 0);
+                    invalidate_or_escape_enclosing_custom_opts(addr_target, st,
+                                                               /*invalidate_now=*/true,
+                                                               /*mark_escaped=*/record_escapes);
+                } else if (auto pk = extract_opt_place(ptr_base ? ptr_base : arg, false, st)) {
                     if (!pk->has_steps() && pk->base) {
-                        if (pk->base->getType()->isPointerType() &&
-                            is_optional_like_type(pk->base->getType()->getPointeeType())) {
-                            st.set_place(*pk, EngageState::MaybeEmpty);
-                        } else {
-                            st.invalidate_fields_of(pk->base);
-                        }
+                        st.invalidate_fields_of(pk->base);
                     } else {
                         st.invalidate_place_tree(*pk);
                     }
-                } else if (const auto* dre =
-                               dyn_cast_or_null<DeclRefExpr>(strip_place_casts(arg))) {
+                } else if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(
+                               strip_place_casts(ptr_base ? ptr_base : arg))) {
                     if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
                         if (vd->getType()->isPointerType()) {
-                            if (is_optional_like_type(vd->getType()->getPointeeType())) {
-                                st.set_place(OptPlaceKey(vd), EngageState::MaybeEmpty);
-                            } else {
-                                st.invalidate_fields_of(vd);
-                            }
+                            st.invalidate_fields_of(vd);
                         }
                     }
                 }
@@ -14318,25 +14610,37 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return false;
     }
 
-    void mark_custom_opt_external_backed_place(const Expr* raw_obj, OptCfgState& st) {
+    std::optional<OptPlaceKey> extract_custom_opt_receiver_place(const Expr* raw_obj,
+                                                                 const OptCfgState& st) {
         const Expr* obj = unwrap_place_identity(raw_obj);
-        if (!obj) return;
+        if (!obj) return std::nullopt;
+        if (obj->getType()->isPointerType()) {
+            if (auto pk = extract_deref_place(obj, 0, /*allow_ptr_deref=*/true, st, 0)) {
+                return pk;
+            }
+        }
         if (const Expr* addr_target = unwrap_addr_of_expr(obj)) {
             obj = unwrap_place_identity(addr_target);
-            if (!obj) return;
+            if (!obj) return std::nullopt;
         }
-        auto record_pk = [&](const OptPlaceKey& pk) {
-            st.escaped_places.insert(pk);
-            st.external_backed_places.insert(pk);
-        };
         if (is_this_object_expr(obj)) {
-            record_pk(OptPlaceKey(nullptr));
-        } else if (auto pk = extract_opt_place(obj, true, st)) {
-            record_pk(*pk);
-        } else if (const auto* dre = dyn_cast<DeclRefExpr>(obj)) {
+            return OptPlaceKey(nullptr);
+        }
+        if (auto pk = extract_opt_place(obj, true, st)) {
+            return pk;
+        }
+        if (const auto* dre = dyn_cast<DeclRefExpr>(obj)) {
             if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
-                record_pk(st.resolve_place(OptPlaceKey(vd)));
+                return st.resolve_place(OptPlaceKey(vd));
             }
+        }
+        return std::nullopt;
+    }
+
+    void mark_custom_opt_external_backed_place(const Expr* raw_obj, OptCfgState& st) {
+        if (auto pk = extract_custom_opt_receiver_place(raw_obj, st)) {
+            st.escaped_places.insert(*pk);
+            st.external_backed_places.insert(*pk);
         }
     }
 
@@ -14400,22 +14704,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         // receiver's own engagement (via mutable/non-const pointer/reference
         // members or external state backing a proxy) without invalidating
         // non-mutable sibling subfields.
-        const Expr* obj = unwrap_place_identity(raw_obj);
-        if (!obj) return true;
-        if (const Expr* addr_target = unwrap_addr_of_expr(obj)) {
-            obj = unwrap_place_identity(addr_target);
-            if (!obj) return true;
-        }
-        std::optional<OptPlaceKey> root_pk;
-        if (is_this_object_expr(obj)) {
-            root_pk = OptPlaceKey(nullptr);
-        } else if (auto pk = extract_opt_place(obj, true, st)) {
-            root_pk = *pk;
-        } else if (const auto* dre = dyn_cast<DeclRefExpr>(obj)) {
-            if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
-                root_pk = st.resolve_place(OptPlaceKey(vd));
-            }
-        }
+        std::optional<OptPlaceKey> root_pk = extract_custom_opt_receiver_place(raw_obj, st);
         if (root_pk) {
             st.set_place(*root_pk, EngageState::MaybeEmpty);
             st.escaped_places.insert(*root_pk);
@@ -14442,20 +14731,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         }
         const Expr* obj = unwrap_place_identity(raw_obj);
         if (!obj) return;
-        if (const Expr* addr_target = unwrap_addr_of_expr(obj)) {
-            obj = unwrap_place_identity(addr_target);
-            if (!obj) return;
-        }
-        std::optional<OptPlaceKey> root_pk;
-        if (is_this_object_expr(obj)) {
-            root_pk = OptPlaceKey(nullptr);
-        } else if (auto pk = extract_opt_place(obj, true, st)) {
-            root_pk = *pk;
-        } else if (const auto* dre = dyn_cast<DeclRefExpr>(obj)) {
-            if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
-                root_pk = st.resolve_place(OptPlaceKey(vd));
-            }
-        }
+        std::optional<OptPlaceKey> root_pk = extract_custom_opt_receiver_place(raw_obj, st);
         if (!root_pk) return;
         llvm::SmallVector<OptPlaceKey, 4> to_invalidate;
         for (const auto& entry : st.places) {

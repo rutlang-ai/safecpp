@@ -79,6 +79,26 @@ T&& forward(typename remove_reference<T>::type& x) noexcept {
     return static_cast<T&&>(x);
 }
 
+template <typename T>
+T&& forward(typename remove_reference<T>::type&& x) noexcept {
+    return static_cast<T&&>(x);
+}
+
+template <typename T>
+T&& move_if_noexcept(T& x) noexcept {
+    return static_cast<T&&>(x);
+}
+
+template <typename T>
+const T& as_const(T& x) noexcept {
+    return x;
+}
+
+template <typename T, typename U>
+typename remove_reference<U>::type&& forward_like(U&& x) noexcept {
+    return static_cast<typename remove_reference<U>::type&&>(x);
+}
+
 template <typename A, typename B>
 struct pair {
     A first;
@@ -11256,4 +11276,304 @@ void bad_r26_void_cast_compound_exprs(bool cond) {
         int a = -1;
         (void)(a = open("f", 0));
     }  // expected-warning {{resource handle leaked without release}}
+}
+
+// ---------------------------------------------------------------------------
+// Round 27 regressions:
+// 1. Evaluate std::move / std::forward / std::move_if_noexcept / std::as_const /
+//    std::forward_like arguments during inline evaluation (default args & DMIs)
+//    without false UAC or CFG double-evaluation.
+// 2. Check releaser compatibility for unslotted direct acquisition results
+//    (including casts, move/forward, commas, conditionals, freopen, default
+//    args, DMIs, and lambdas).
+// ---------------------------------------------------------------------------
+
+int g_fd_r27 = -1;
+FILE* g_file_r27 = nullptr;
+bool g_flag_r27 = false;
+void noop_r27();
+
+struct StreamHolderR27 {
+    FILE* f;
+};
+
+struct AudioReleaserR27 {
+    explicit AudioReleaserR27(SAFECPP_RELEASE_RESOURCE("audio") void* p);
+};
+
+struct DmiMoveInitR27 {
+    int fd = std::move(open("a", 0));
+};
+
+struct DmiMoveCloseR27 {
+    int a = open("a", 0);
+    int b = std::move((close(a), 0));
+};
+
+struct DmiMoveClosedFieldR27 {
+    int a = open("a", 0);
+    int b = (close(a), 0);
+    bool c = (std::move(a) >= 0);
+    bool d = (std::as_const(a) >= 0);
+};
+
+struct DmiMoveCommaLeakR27 {
+    int x = std::move((open("a", 0), 0));
+};
+
+struct DmiForwardCommaLeakR27 {
+    int x = std::forward<int>((open("a", 0), 0));
+};
+
+struct DmiMoveUacR27 {
+    int a = open("a", 0);
+    int b = (close(a), std::move((read(a, nullptr, 0), 0)));
+};
+
+struct DmiOkPclosePopenR27 {
+    int r = pclose(popen("true", "r"));
+};
+
+struct DmiBadFclosePopenR27 {
+    int r = fclose(popen("true", "r"));
+};
+
+void ignore_move_comma_r27(int = std::move((open("a", 0), 0))) {}
+void ignore_forward_comma_r27(int = std::forward<int>((open("a", 0), 0))) {}
+void ignore_move_direct_r27(int = std::move(open("a", 0))) {}
+void ignore_move_if_noexcept_r27(int = std::move_if_noexcept((open("a", 0), g_fd_r27))) {}
+void ignore_forward_like_r27(int = std::forward_like<int>((open("a", 0), 0))) {}
+void ignore_as_const_r27(const int& = std::as_const((open("a", 0), g_fd_r27))) {}
+void ignore_move_cond_r27(int = std::move(g_flag_r27 ? (open("a", 0), 0) : 0)) {}
+
+void ok_def_move_close_r27(int = std::move((close(open("a", 0)), 0))) {}
+void ok_def_move_dead_cond_r27(int = std::move(false ? (open("a", 0), 0) : 0)) {}
+void ok_def_move_escape_r27(int = std::move((g_fd_r27 = open("a", 0), 0))) {}
+void ok_def_move_escaped_param_r27(int fd SAFECPP_ESCAPE_RESOURCE("fd") = std::move(open("a", 0))) {
+    (void)fd;
+}
+
+void ok_def_pclose_popen_r27(int = pclose(popen("true", "r"))) {}
+void ok_release_file_def_r27(FILE* f SAFECPP_RELEASE_RESOURCE("FILE") = fopen("a", "r")) {
+    (void)f;
+}
+
+void bad_def_fclose_popen_r27(int = fclose(popen("true", "r"))) {}
+void bad_def_move_fclose_popen_r27(int = std::move((fclose(popen("true", "r")), 0))) {}
+void bad_def_fclose_cond_r27(int = fclose(g_flag_r27 ? popen("true", "r") : fopen("a", "r"))) {}
+void bad_release_file_def_r27(FILE* f SAFECPP_RELEASE_RESOURCE("FILE") = popen("true", "r")) {
+    (void)f;
+}
+
+int ok_r27_cond_return_move(bool cond) {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return -1;
+    return cond ? std::move(fd1) : (close(fd1), -1);
+}
+
+void ok_r27_move_forward_inline_and_cfg() {
+    {
+        // Bare reference-cast wrappers on closed handles do not emit spurious UAC.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        close(fd);
+        int&& r1 = std::move(fd);
+        int& r2 = std::forward<int&>(fd);
+        int&& r3 = std::move_if_noexcept(fd);
+        const int& r4 = std::as_const(fd);
+        int&& r5 = std::forward_like<int>(fd);
+        bool b1 = (std::move(fd) >= 0);
+        bool b2 = (std::as_const(fd) >= 0);
+        (void)r1;
+        (void)r2;
+        (void)r3;
+        (void)r4;
+        (void)r5;
+        (void)b1;
+        (void)b2;
+    }
+    {
+        // Side effects inside std::move / std::forward in CFG mode are not double-evaluated.
+        int fd1 = open("a", 0);
+        if (fd1 < 0) return;
+        int x = std::move((close(fd1), 0));
+        (void)x;
+
+        int fd2 = open("b", 0);
+        if (fd2 < 0) return;
+        int y = std::forward<int>((close(fd2), 0));
+        (void)y;
+
+        int fd3 = open("c", 0);
+        if (fd3 < 0) return;
+        close(std::as_const(fd3));
+    }
+    {
+        // Safe default arguments and DMIs using move/forward wrappers.
+        ok_def_move_close_r27();
+        ok_def_move_dead_cond_r27();
+        ok_def_move_escape_r27();
+        ok_def_move_escaped_param_r27();
+
+        DmiMoveInitR27 s1{};
+        if (s1.fd >= 0) close(s1.fd);
+
+        DmiMoveCloseR27 s2{};
+        (void)s2;
+
+        DmiMoveClosedFieldR27 s3{};
+        (void)s3;
+    }
+}
+
+void bad_r27_move_forward_inline_and_cfg() {
+    {
+        // Exact Codex repro and wrapper variants in default arguments.
+        ignore_move_comma_r27();        // expected-warning {{resource handle leaked without release}}
+        ignore_forward_comma_r27();     // expected-warning {{resource handle leaked without release}}
+        ignore_move_direct_r27();       // expected-warning {{resource handle leaked without release}}
+        ignore_move_if_noexcept_r27();  // expected-warning {{resource handle leaked without release}}
+        ignore_forward_like_r27();      // expected-warning {{resource handle leaked without release}}
+        ignore_as_const_r27();          // expected-warning {{resource handle leaked without release}}
+        ignore_move_cond_r27();         // expected-warning {{resource handle leaked without release}}
+    }
+    {
+        // DMI variants with move/forward wrappers.
+        DmiMoveCommaLeakR27 s1{};     // expected-warning {{resource handle leaked without release}}
+        DmiForwardCommaLeakR27 s2{};  // expected-warning {{resource handle leaked without release}}
+        (void)s1;
+        (void)s2;
+
+        DmiMoveCloseR27 s3{};
+        close(s3.a);  // expected-warning {{double release/close of resource handle}}
+
+        DmiMoveUacR27 s4{};  // expected-warning {{use of resource handle after close/release}}
+        (void)s4;
+    }
+    {
+        DmiMoveInitR27 s{};
+        (void)s;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // CFG mode: double close through std::move emits only double-close (no spurious UAC),
+        // and discarded acquisition inside std::move emits leak once.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        close(fd);
+        close(std::move(fd));  // expected-warning {{double release/close of resource handle}}
+
+        (void)std::move((open("b", 0), 0));  // expected-warning {{resource handle leaked without release}}
+    }
+}
+
+void ok_r27_unslotted_release_compat(bool cond) {
+    pclose(popen("true", "r"));
+    fclose(fopen("a", "r"));
+    fclose(tmpfile());
+    close(open("a", 0));
+    close(socket(0, 0, 0));
+    close(signalfd(-1, nullptr, 0));
+    closedir(opendir("."));
+    dlclose(dlopen("lib.so", 0));
+
+    release_gpu(acquire_gpu());
+    release_audio(acquire_audio());
+    release_custom_id(acquire_custom_id());
+    AudioReleaserR27 ok_ctor(acquire_audio());
+    (void)ok_ctor;
+
+    pclose(std::move(popen("true", "r")));
+    pclose(std::forward<FILE*>(popen("true", "r")));
+    fclose(static_cast<FILE*>(fopen("a", "r")));
+    fclose((noop_r27(), fopen("a", "r")));
+    fclose(cond ? fopen("a", "r") : fopen("b", "r"));
+    fclose(false ? popen("true", "r") : fopen("a", "r"));
+    pclose(cond ? popen("true", "r") : nullptr);
+    fclose(freopen("b", "r", fopen("a", "r")));
+    pclose(StreamHolderR27{popen("true", "r")}.f);
+
+    ok_def_pclose_popen_r27();
+    ok_release_file_def_r27();
+    DmiOkPclosePopenR27 ok_dmi{};
+    (void)ok_dmi;
+    auto ok_lam = []() { pclose(popen("true", "r")); };
+    ok_lam();
+
+    FILE* f = fopen("a", "r");
+    if (!f) return;
+    fclose(cond ? std::exchange(f, nullptr) : fopen("b", "r"));
+    if (f) fclose(f);
+}
+
+void bad_r27_unslotted_release_compat(bool cond) {
+    // Exact Codex repro and direct mismatched releasers.
+    fclose(popen("true", "r"));       // expected-warning {{resource handle released with mismatched releaser}}
+    pclose(fopen("a", "r"));          // expected-warning {{resource handle released with mismatched releaser}}
+    pclose(tmpfile());                // expected-warning {{resource handle released with mismatched releaser}}
+    release_audio(fopen("a", "r"));   // expected-warning {{resource handle released with mismatched releaser}}
+    release_audio(acquire_gpu());     // expected-warning {{resource handle released with mismatched releaser}}
+    release_custom_id(open("a", 0));  // expected-warning {{resource handle released with mismatched releaser}}
+    close(acquire_custom_id());       // expected-warning {{resource handle released with mismatched releaser}}
+    release_audio(opendir("."));      // expected-warning {{resource handle released with mismatched releaser}}
+    release_audio(dlopen("lib.so", 0));           // expected-warning {{resource handle released with mismatched releaser}}
+    release_custom_id(signalfd(-1, nullptr, 0));  // expected-warning {{resource handle released with mismatched releaser}}
+
+    // Constructor release annotation mismatch.
+    AudioReleaserR27 bad_ctor(acquire_gpu());  // expected-warning {{resource handle released with mismatched releaser}}
+    (void)bad_ctor;
+
+    // Wrapped unslotted mismatches (move/forward, casts, comma, conditional, aggregate member, assign).
+    fclose(std::move(popen("true", "r")));             // expected-warning {{resource handle released with mismatched releaser}}
+    fclose(std::forward<FILE*>(popen("true", "r")));   // expected-warning {{resource handle released with mismatched releaser}}
+    fclose(static_cast<FILE*>(popen("true", "r")));    // expected-warning {{resource handle released with mismatched releaser}}
+    fclose((noop_r27(), popen("true", "r")));          // expected-warning {{resource handle released with mismatched releaser}}
+    fclose(cond ? popen("true", "r") : fopen("a", "r"));  // expected-warning {{resource handle released with mismatched releaser}}
+    fclose(true ? popen("true", "r") : fopen("a", "r"));  // expected-warning {{resource handle released with mismatched releaser}}
+    fclose(cond ? popen("true", "r") : nullptr);          // expected-warning {{resource handle released with mismatched releaser}}
+    fclose(StreamHolderR27{popen("true", "r")}.f);        // expected-warning {{resource handle released with mismatched releaser}}
+    fclose(g_file_r27 = popen("true", "r"));              // expected-warning {{resource handle released with mismatched releaser}}
+
+    // freopen unslotted mismatches.
+    FILE* fr = freopen("b", "r", popen("true", "r"));  // expected-warning {{resource handle released with mismatched releaser}}
+    if (fr) fclose(fr);
+    pclose(freopen("b", "r", fopen("a", "r")));  // expected-warning {{resource handle released with mismatched releaser}}
+
+    // fdopen passed directly to pclose.
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            pclose(fdopen(fd, "r"));  // expected-warning {{resource handle released with mismatched releaser}}
+            close(fd);
+        }
+    }
+
+    // Conditional std::exchange mixed with unslotted mismatch.
+    {
+        FILE* f = fopen("a", "r");
+        if (f) {
+            fclose(cond ? std::exchange(f, nullptr) : popen("true", "r"));  // expected-warning {{resource handle released with mismatched releaser}}
+            if (f) fclose(f);
+        }
+    }
+    {
+        FILE* p = popen("true", "r");
+        if (p) {
+            fclose(cond ? std::exchange(p, nullptr) : popen("false", "r"));  // expected-warning {{resource handle released with mismatched releaser}}
+            if (p) pclose(p);
+        }
+    }
+
+    // Default arguments, DMIs, and lambdas.
+    bad_def_fclose_popen_r27();       // expected-warning {{resource handle released with mismatched releaser}}
+    bad_def_move_fclose_popen_r27();  // expected-warning {{resource handle released with mismatched releaser}}
+    bad_def_fclose_cond_r27();        // expected-warning {{resource handle released with mismatched releaser}}
+    bad_release_file_def_r27();       // expected-warning {{resource handle released with mismatched releaser}}
+
+    DmiBadFclosePopenR27 bad_dmi{};   // expected-warning {{resource handle released with mismatched releaser}}
+    (void)bad_dmi;
+
+    auto bad_lam = []() {
+        fclose(popen("true", "r"));  // expected-warning {{resource handle released with mismatched releaser}}
+    };
+    bad_lam();
 }

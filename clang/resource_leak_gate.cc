@@ -1315,7 +1315,10 @@ bool is_std_move_or_forward(const CallExpr* call) {
     const FunctionDecl* fn = call->getDirectCallee();
     if (!fn || !fn->getIdentifier()) return false;
     const llvm::StringRef name = fn->getName();
-    if (name != "move" && name != "forward") return false;
+    if (name != "move" && name != "forward" && name != "forward_like" &&
+        name != "move_if_noexcept" && name != "as_const") {
+        return false;
+    }
     return is_global_or_std_ns(fn);
 }
 
@@ -7920,8 +7923,35 @@ private:
         }
         llvm::SmallVector<const Slot*, 2> cond_ex_slots;
         collect_cond_exchange_release_slots(arg, fn, state, cond_ex_slots);
+        bool diagnosed_mismatch = false;
         for (const Slot* ex_s : cond_ex_slots) {
+            if (diagnose && !expected_kind.empty()) {
+                const auto group = state.alias_group(ex_s);
+                bool any_closed = false;
+                std::string active_kind;
+                for (const Slot* member : group) {
+                    const ResourceValue rv = state.get_slot(member);
+                    if (rv.may_be_closed()) any_closed = true;
+                    if (!rv.kind.empty()) {
+                        if (active_kind.empty()) active_kind = rv.kind;
+                        else if (active_kind != rv.kind) active_kind = kMixedKind.str();
+                    }
+                    if (auto it = state.adopted_from.find(member);
+                        it != state.adopted_from.end() && it->second.src_closed) {
+                        any_closed = true;
+                    }
+                }
+                if (!any_closed && !active_kind.empty() && active_kind != expected_kind) {
+                    diagnosed_mismatch = true;
+                }
+            }
             release_slot(ex_s, false, expected_kind, call_loc, state, diagnose);
+        }
+        if (diagnose && !diagnosed_mismatch && !expected_kind.empty()) {
+            const RhsInfo rhs = compute_rhs(arg, fn, state);
+            if (rhs.has_resource && !rhs.value.kind.empty() && rhs.value.kind != expected_kind) {
+                emit(call_loc, DiagKind::Mismatch, kDiagMismatch, call_loc);
+            }
         }
     }
 
@@ -11149,7 +11179,11 @@ private:
 
         // Function / method call
         if (const auto* call = dyn_cast<CallExpr>(s)) {
-            if (is_std_move_or_forward(call)) return;
+            if (is_std_move_or_forward(call)) {
+                eval_stmt(call->getArg(0), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, /*in_comparison=*/true);
+                return;
+            }
             if (is_std_exchange(call)) {
                 eval_std_exchange(call, fn, state, diagnose, cfg_stmts, unevaluated,
                                   consumed_calls);
@@ -11425,6 +11459,12 @@ private:
                         state.pending_rebinds[stream_slot] = PendingRebindInfo{
                             stream_slot, RebindFailureAction::CloseTarget, saved, {},
                             /*direct_call=*/true, /*overwritten_slot=*/nullptr, SourceLocation()};
+                    }
+                } else if (diagnose) {
+                    const RhsInfo rhs = compute_rhs(arg2, fn, state);
+                    if (rhs.has_resource && !rhs.value.kind.empty() && rhs.value.kind != "FILE") {
+                        emit(call->getBeginLoc(), DiagKind::Mismatch, kDiagMismatch,
+                             call->getBeginLoc());
                     }
                 }
             }

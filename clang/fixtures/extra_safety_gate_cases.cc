@@ -20102,6 +20102,495 @@ int good_r53_plain_std_iterators_smart_ptrs_and_containers() {
     return sum;
 }
 
+// ============================================================================
+// Round 54: ADL swaps on standard iterators, smart pointers, wrappers, and
+//           standard containers (PRRT_kwDOWaTJHM7KkEPo)
+// ============================================================================
+
+namespace r54_model {
+
+inline std::optional<int> g;
+
+// 1. Exact Codex reproducer: ADL swap on std::vector<Tag>::iterator.
+struct Tag {};
+using Iter = std::vector<Tag>::iterator;
+void swap(Iter&, Iter&) noexcept { g.reset(); }
+
+// 2. ADL swap on std::vector<ConstIterTag>::const_iterator.
+struct ConstIterTag {};
+using ConstIter = std::vector<ConstIterTag>::const_iterator;
+void swap(ConstIter&, ConstIter&) noexcept { g.reset(); }
+
+// 3. Direct ADL swap on std::reverse_iterator and std::move_iterator.
+struct RevTag {};
+using RevIter = std::reverse_iterator<std::vector<RevTag>::iterator>;
+void swap(RevIter&, RevIter&) noexcept { g.reset(); }
+
+struct MoveTag {};
+using MoveIter = std::move_iterator<std::vector<MoveTag>::iterator>;
+void swap(MoveIter&, MoveIter&) noexcept { g.reset(); }
+
+// 4. ADL swap on std::list, std::deque, and std::map iterators.
+struct ListTag {};
+void swap(std::list<ListTag>::iterator&, std::list<ListTag>::iterator&) noexcept { g.reset(); }
+
+struct DequeTag {};
+void swap(std::deque<DequeTag>::iterator&, std::deque<DequeTag>::iterator&) noexcept { g.reset(); }
+
+struct MapTag {
+    int v = 0;
+    auto operator<=>(const MapTag&) const = default;
+};
+void swap(std::map<MapTag, int>::iterator&, std::map<MapTag, int>::iterator&) noexcept {
+    g.reset();
+}
+
+// 5. ADL swap on std::unique_ptr, std::shared_ptr, std::span, std::reference_wrapper, std::vector,
+//    plus hidden friend swap on iterator and ADL swap on std::default_delete.
+struct UniqueTag {};
+void swap(std::unique_ptr<UniqueTag>&, std::unique_ptr<UniqueTag>&) noexcept { g.reset(); }
+
+struct DeleterSwapTag {};
+void swap(std::default_delete<DeleterSwapTag>&, std::default_delete<DeleterSwapTag>&) noexcept {
+    g.reset();
+}
+
+struct SharedTag {};
+void swap(std::shared_ptr<SharedTag>&, std::shared_ptr<SharedTag>&) noexcept { g.reset(); }
+
+struct SpanTag {};
+void swap(std::span<SpanTag>&, std::span<SpanTag>&) noexcept { g.reset(); }
+
+struct RefTag {
+    int v = 0;
+};
+void swap(std::reference_wrapper<RefTag>&, std::reference_wrapper<RefTag>&) noexcept { g.reset(); }
+
+struct VecTag {
+    int v = 0;
+};
+void swap(std::vector<VecTag>&, std::vector<VecTag>&) noexcept { g.reset(); }
+
+struct FriendIterTag {
+    friend void swap(std::vector<FriendIterTag>::iterator&,
+                     std::vector<FriendIterTag>::iterator&) noexcept {
+        g.reset();
+    }
+};
+
+}  // namespace r54_model
+
+// 6. Using-declaration (`using impl::swap;`) for iterator ADL swap.
+namespace r54_using_ns {
+struct Tag {};
+}  // namespace r54_using_ns
+namespace r54_using_impl {
+void swap(std::vector<r54_using_ns::Tag>::iterator&,
+          std::vector<r54_using_ns::Tag>::iterator&) noexcept {
+    r54_model::g.reset();
+}
+}  // namespace r54_using_impl
+namespace r54_using_ns {
+using r54_using_impl::swap;
+}  // namespace r54_using_ns
+
+// 7. Template swap (unconstrained and constrained) in associated namespace.
+namespace r54_tmpl_ns {
+struct UnconstrainedTag {};
+template <class It>
+void swap(std::reverse_iterator<It>&, std::reverse_iterator<It>&) noexcept {
+    r54_model::g.reset();
+}
+}  // namespace r54_tmpl_ns
+
+namespace r54_constrained_ns {
+struct ConstrainedTag {};
+using ConstrainedIter = std::vector<ConstrainedTag>::iterator;
+template <class It>
+    requires std::is_same_v<It, ConstrainedIter>
+void swap(std::reverse_iterator<It>&, std::reverse_iterator<It>&) noexcept {
+    r54_model::g.reset();
+}
+}  // namespace r54_constrained_ns
+
+// 8. Inline namespace ADL swap (both enclosing-ns swap and inline-child-ns swap).
+namespace r54_inline_outer {
+inline namespace v1 {
+struct Tag {};
+}  // namespace v1
+void swap(std::vector<v1::Tag>::iterator&, std::vector<v1::Tag>::iterator&) noexcept {
+    r54_model::g.reset();
+}
+}  // namespace r54_inline_outer
+
+namespace r54_inline_inner {
+struct Tag {};
+inline namespace v1 {
+void swap(std::vector<Tag>::iterator&, std::vector<Tag>::iterator&) noexcept {
+    r54_model::g.reset();
+}
+}  // namespace v1
+}  // namespace r54_inline_inner
+
+// 9. Plain namespace with NO applicable custom swap (includes `using std::swap;`,
+//    unrelated `void swap(Other&, Other&)`, and unsatisfied constrained template).
+namespace r54_plain {
+struct PlainTag {
+    int v = 0;
+    auto operator<=>(const PlainTag&) const = default;
+};
+struct Other {
+    int x = 0;
+};
+using std::swap;
+void swap(Other& a, Other& b) noexcept {
+    int t = a.x;
+    a.x = b.x;
+    b.x = t;
+}
+template <class T>
+    requires std::is_same_v<T, Other>
+void swap(T& a, T& b) noexcept {
+    int t = a.x;
+    a.x = b.x;
+    b.x = t;
+}
+}  // namespace r54_plain
+
+// Positive cases (MUST warn on unchecked *r54_model::g):
+
+int bad_r54_codex_repro_optional_iter_swap() {
+    std::vector<r54_model::Tag> v(2);
+    std::optional<r54_model::Iter> a(v.begin()), b(v.end());
+    r54_model::g.emplace(1);
+    a.swap(b);
+    return *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r54_iter_adl_swap_variants() {
+    int sum = 0;
+    {
+        // std::swap(a, b) on std::optional<r54_model::Iter> delegates to a.swap(b).
+        std::vector<r54_model::Tag> v(2);
+        std::optional<r54_model::Iter> a(v.begin()), b(v.end());
+        r54_model::g.emplace(1);
+        std::swap(a, b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::ranges::swap(it1, it2) invokes ADL r54_model::swap.
+        std::vector<r54_model::Tag> v(2);
+        r54_model::Iter it1 = v.begin(), it2 = v.end();
+        r54_model::g.emplace(1);
+        std::ranges::swap(it1, it2);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // using r54_using_impl::swap;
+        std::vector<r54_using_ns::Tag> v(2);
+        std::optional<std::vector<r54_using_ns::Tag>::iterator> a(v.begin()), b(v.end());
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Unconstrained template swap in associated namespace.
+        std::vector<r54_tmpl_ns::UnconstrainedTag> v(2);
+        std::optional<std::reverse_iterator<std::vector<r54_tmpl_ns::UnconstrainedTag>::iterator>>
+            a(v.rbegin()), b(v.rend());
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Constrained template swap in associated namespace.
+        std::vector<r54_constrained_ns::ConstrainedTag> v(2);
+        std::optional<std::reverse_iterator<r54_constrained_ns::ConstrainedIter>> a(v.rbegin()),
+            b(v.rend());
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Inline namespace (Tag in v1, swap in outer).
+        std::vector<r54_inline_outer::Tag> v(2);
+        std::optional<std::vector<r54_inline_outer::Tag>::iterator> a(v.begin()), b(v.end());
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Inline namespace (Tag in outer, swap in inline v1).
+        std::vector<r54_inline_inner::Tag> v(2);
+        std::optional<std::vector<r54_inline_inner::Tag>::iterator> a(v.begin()), b(v.end());
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Hidden friend swap inside associated class FriendIterTag.
+        std::vector<r54_model::FriendIterTag> v(2);
+        std::optional<std::vector<r54_model::FriendIterTag>::iterator> a(v.begin()), b(v.end());
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r54_const_rev_move_and_container_iter_swaps() {
+    int sum = 0;
+    {
+        // const_iterator
+        std::vector<r54_model::ConstIterTag> v(2);
+        std::optional<r54_model::ConstIter> a(v.cbegin()), b(v.cend());
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Direct ADL swap on std::reverse_iterator<vector<RevTag>::iterator>.
+        std::vector<r54_model::RevTag> v(2);
+        std::optional<r54_model::RevIter> a(v.rbegin()), b(v.rend());
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // ADL swap on underlying r54_model::Iter through std::reverse_iterator adaptor.
+        std::vector<r54_model::Tag> v(2);
+        std::optional<std::reverse_iterator<r54_model::Iter>> a(v.rbegin()), b(v.rend());
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Direct ADL swap on std::move_iterator<vector<MoveTag>::iterator>.
+        std::vector<r54_model::MoveTag> v(2);
+        std::optional<r54_model::MoveIter> a(std::make_move_iterator(v.begin())),
+            b(std::make_move_iterator(v.end()));
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // ADL swap on underlying r54_model::Iter through std::move_iterator adaptor.
+        std::vector<r54_model::Tag> v(2);
+        std::optional<std::move_iterator<r54_model::Iter>> a(std::make_move_iterator(v.begin())),
+            b(std::make_move_iterator(v.end()));
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::list iterator
+        std::list<r54_model::ListTag> l(2);
+        std::optional<std::list<r54_model::ListTag>::iterator> a(l.begin()), b(l.end());
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::deque iterator
+        std::deque<r54_model::DequeTag> d(2);
+        std::optional<std::deque<r54_model::DequeTag>::iterator> a(d.begin()), b(d.end());
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::map iterator
+        std::map<r54_model::MapTag, int> m;
+        m.emplace(r54_model::MapTag{1}, 10);
+        m.emplace(r54_model::MapTag{2}, 20);
+        std::optional<std::map<r54_model::MapTag, int>::iterator> a(m.begin()), b(m.end());
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r54_smart_ptr_wrapper_container_and_compound_swaps() {
+    int sum = 0;
+    {
+        // std::unique_ptr<UniqueTag>
+        std::optional<std::unique_ptr<r54_model::UniqueTag>> a(
+            std::make_unique<r54_model::UniqueTag>());
+        std::optional<std::unique_ptr<r54_model::UniqueTag>> b(
+            std::make_unique<r54_model::UniqueTag>());
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::unique_ptr<DeleterSwapTag> with ADL swap on std::default_delete<DeleterSwapTag>
+        std::optional<std::unique_ptr<r54_model::DeleterSwapTag>> a(
+            std::make_unique<r54_model::DeleterSwapTag>());
+        std::optional<std::unique_ptr<r54_model::DeleterSwapTag>> b(
+            std::make_unique<r54_model::DeleterSwapTag>());
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::shared_ptr<SharedTag>
+        std::optional<std::shared_ptr<r54_model::SharedTag>> a(
+            std::make_shared<r54_model::SharedTag>());
+        std::optional<std::shared_ptr<r54_model::SharedTag>> b(
+            std::make_shared<r54_model::SharedTag>());
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::span<SpanTag>
+        r54_model::SpanTag arr[2]{};
+        std::optional<std::span<r54_model::SpanTag>> a(std::span<r54_model::SpanTag>(arr, 1));
+        std::optional<std::span<r54_model::SpanTag>> b(std::span<r54_model::SpanTag>(arr, 2));
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::reference_wrapper<RefTag>
+        r54_model::RefTag x{1}, y{2};
+        std::optional<std::reference_wrapper<r54_model::RefTag>> a(std::ref(x)), b(std::ref(y));
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::vector<VecTag>
+        std::optional<std::vector<r54_model::VecTag>> a(std::in_place, 1);
+        std::optional<std::vector<r54_model::VecTag>> b(std::in_place, 2);
+        r54_model::g.emplace(1);
+        a.swap(b);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::pair<r54_model::Iter, int> via std::swap and member .swap
+        std::vector<r54_model::Tag> v(2);
+        std::pair<r54_model::Iter, int> p1(v.begin(), 1), p2(v.end(), 2);
+        r54_model::g.emplace(1);
+        std::swap(p1, p2);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+        r54_model::g.emplace(1);
+        p1.swap(p2);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::tuple<r54_model::Iter> via std::swap
+        std::vector<r54_model::Tag> v(2);
+        std::tuple<r54_model::Iter> t1(v.begin()), t2(v.end());
+        r54_model::g.emplace(1);
+        std::swap(t1, t2);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::array<r54_model::Iter, 1> via std::swap and member .swap
+        std::vector<r54_model::Tag> v(2);
+        std::array<r54_model::Iter, 1> a1{v.begin()}, a2{v.end()};
+        r54_model::g.emplace(1);
+        std::swap(a1, a2);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+        r54_model::g.emplace(1);
+        a1.swap(a2);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::variant<r54_model::Iter> via std::swap and member .swap
+        std::vector<r54_model::Tag> v(2);
+        std::variant<r54_model::Iter> v1(v.begin()), v2(v.end());
+        r54_model::g.emplace(1);
+        std::swap(v1, v2);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+        r54_model::g.emplace(1);
+        v1.swap(v2);
+        sum += *r54_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+// Negative cases (MUST remain 100% warning-free under libstdc++ and libc++):
+
+int good_r54_plain_std_iterator_smart_ptr_and_wrapper_swaps() {
+    int sum = 0;
+    {
+        std::vector<int> v = {1, 2};
+        std::optional<std::vector<int>::iterator> a(v.begin()), b(v.end());
+        r54_model::g.emplace(1);
+        a.swap(b);
+        std::swap(a, b);
+        sum += *r54_model::g;
+    }
+    {
+        // PlainTag's namespace has `using std::swap;`, unrelated `swap(Other&, Other&)`,
+        // and an unsatisfied constrained template swap — none apply to these iterators.
+        std::vector<r54_plain::PlainTag> v(2);
+        std::optional<std::vector<r54_plain::PlainTag>::iterator> a(v.begin()), b(v.end());
+        std::optional<std::vector<r54_plain::PlainTag>::const_iterator> ca(v.cbegin()),
+            cb(v.cend());
+        std::optional<std::reverse_iterator<std::vector<r54_plain::PlainTag>::iterator>> ra(
+            v.rbegin()),
+            rb(v.rend());
+        std::optional<std::move_iterator<std::vector<r54_plain::PlainTag>::iterator>> ma(
+            std::make_move_iterator(v.begin())),
+            mb(std::make_move_iterator(v.end()));
+        r54_model::g.emplace(2);
+        a.swap(b);
+        std::swap(a, b);
+        ca.swap(cb);
+        ra.swap(rb);
+        ma.swap(mb);
+        sum += *r54_model::g;
+    }
+    {
+        std::list<r54_plain::PlainTag> l(2);
+        std::deque<r54_plain::PlainTag> d(2);
+        std::map<r54_plain::PlainTag, int> m;
+        m.emplace(r54_plain::PlainTag{1}, 10);
+        std::optional<std::list<r54_plain::PlainTag>::iterator> la(l.begin()), lb(l.end());
+        std::optional<std::deque<r54_plain::PlainTag>::iterator> da(d.begin()), db(d.end());
+        std::optional<std::map<r54_plain::PlainTag, int>::iterator> ma(m.begin()), mb(m.end());
+        r54_model::g.emplace(3);
+        la.swap(lb);
+        da.swap(db);
+        ma.swap(mb);
+        sum += *r54_model::g;
+    }
+    {
+        std::optional<std::unique_ptr<r54_plain::PlainTag>> ua(
+            std::make_unique<r54_plain::PlainTag>());
+        std::optional<std::unique_ptr<r54_plain::PlainTag>> ub(
+            std::make_unique<r54_plain::PlainTag>());
+        std::optional<std::shared_ptr<r54_plain::PlainTag>> sa(
+            std::make_shared<r54_plain::PlainTag>());
+        std::optional<std::shared_ptr<r54_plain::PlainTag>> sb(
+            std::make_shared<r54_plain::PlainTag>());
+        r54_plain::PlainTag arr[2]{};
+        std::optional<std::span<r54_plain::PlainTag>> spa(
+            std::span<r54_plain::PlainTag>(arr, 1));
+        std::optional<std::span<r54_plain::PlainTag>> spb(
+            std::span<r54_plain::PlainTag>(arr, 2));
+        std::optional<std::reference_wrapper<r54_plain::PlainTag>> rwa(std::ref(arr[0])),
+            rwb(std::ref(arr[1]));
+        std::optional<std::vector<r54_plain::PlainTag>> va(std::in_place, 1);
+        std::optional<std::vector<r54_plain::PlainTag>> vb(std::in_place, 2);
+        r54_model::g.emplace(4);
+        ua.swap(ub);
+        std::swap(ua, ub);
+        sa.swap(sb);
+        std::swap(sa, sb);
+        spa.swap(spb);
+        rwa.swap(rwb);
+        va.swap(vb);
+        sum += *r54_model::g;
+    }
+    return sum;
+}
+
+
 
 
 

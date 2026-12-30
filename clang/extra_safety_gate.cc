@@ -11719,7 +11719,6 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
 
     bool type_swap_may_have_side_effects(QualType qt, unsigned depth = 0) {
         if (qt.isNull() || depth > 8) return true;
-        if (type_ops_may_have_side_effects(qt, depth)) return true;
         qt = context.getBaseElementType(qt.getNonReferenceType());
         if (qt.isNull()) return false;
         if (qt->isEnumeralType()) {
@@ -11734,19 +11733,39 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         const CXXRecordDecl* def = rd->getDefinition();
         if (!def || !def->isCompleteDefinition() || def->isInvalidDecl()) return true;
 
-        if (is_std_iterator_record(def, depth + 1) || is_std_cmp_cat_tag(def)) return false;
+        // Check user ADL/friend/explicit-specialization swaps before granting any
+        // purity exemption for standard iterators, smart pointers, wrappers, or containers.
+        if (record_has_custom_swap(def)) return true;
+
+        if (is_std_iterator_record(def, depth + 1)) {
+            if (dtor_may_mutate_record(def)) return true;
+            const QualType base_it = get_std_iterator_adaptor_base_type(def);
+            if (!base_it.isNull()) {
+                return type_swap_may_have_side_effects(base_it, depth + 1);
+            }
+            return false;
+        }
+        if (is_std_cmp_cat_tag(def)) return false;
 
         if (def->isInStdNamespace() && def->getIdentifier()) {
             const llvm::StringRef name = def->getName();
-            if (name == "span" || name == "reference_wrapper" || name == "bitset" ||
-                name == "error_code" || name == "error_condition" || name == "monostate" ||
-                name == "in_place_t" || name == "in_place_type_t" || name == "in_place_index_t" ||
-                name == "nullopt_t" || name == "unexpect_t" || name == "initializer_list" ||
-                name == "default_delete" || name == "allocator" || name == "strong_ordering" ||
-                name == "weak_ordering" || name == "partial_ordering" ||
-                name == "basic_string_view" || name == "basic_string" || name == "vector" ||
-                name == "deque" || name == "list" || name == "forward_list") {
-                if (is_std_non_user_specialized(def)) return false;
+            if (name == "unique_ptr") {
+                if (is_std_non_user_specialized(def) &&
+                    unique_ptr_has_builtin_pointer_type(def)) {
+                    if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def)) {
+                        const TemplateArgumentList& targs = spec->getTemplateArgs();
+                        if (targs.size() >= 2 && targs[1].getKind() == TemplateArgument::Type &&
+                            !targs[1].getAsType()->isReferenceType() &&
+                            is_std_default_delete_type(targs[1].getAsType()) &&
+                            !type_swap_may_have_side_effects(targs[1].getAsType(), depth + 1)) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
+            if (name == "shared_ptr" || name == "weak_ptr") {
+                return !is_std_non_user_specialized(def);
             }
             if (name == "optional" || name == "expected" || name == "unexpected" ||
                 name == "variant" || name == "tuple" || name == "pair" || name == "array") {
@@ -11767,9 +11786,22 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                                 }
                             }
                         }
-                        return record_has_custom_swap(def);
+                        return false;
                     }
                 }
+                return true;
+            }
+            if (type_ops_may_have_side_effects(qt, depth)) return true;
+            if (name == "span" || name == "reference_wrapper" || name == "bitset" ||
+                name == "error_code" || name == "error_condition" || name == "monostate" ||
+                name == "in_place_t" || name == "in_place_type_t" || name == "in_place_index_t" ||
+                name == "nullopt_t" || name == "unexpect_t" || name == "initializer_list" ||
+                name == "default_delete" || name == "allocator" || name == "strong_ordering" ||
+                name == "weak_ordering" || name == "partial_ordering" ||
+                name == "less" || name == "greater" || name == "equal_to" || name == "hash" ||
+                name == "basic_string_view" || name == "basic_string" || name == "vector" ||
+                name == "deque" || name == "list" || name == "forward_list") {
+                if (is_std_non_user_specialized(def)) return false;
             }
             if (name == "set" || name == "multiset" || name == "map" || name == "multimap" ||
                 name == "unordered_set" || name == "unordered_multiset" ||
@@ -11787,9 +11819,10 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     }
                 }
             }
+        } else if (type_ops_may_have_side_effects(qt, depth)) {
+            return true;
         }
 
-        if (record_has_custom_swap(def)) return true;
         for (const CXXBaseSpecifier& base : def->bases()) {
             if (type_swap_may_have_side_effects(base.getType(), depth + 1)) return true;
         }
@@ -13524,8 +13557,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                                 st.invalidate_escaped_bools();
                                 st.invalidate_escaped_places();
                                 st.invalidate_globals();
-                            } else if (dtor_may_mutate_type(eff_obj_ty) ||
-                                       optional_payload_swap_may_have_side_effects(eff_obj_ty)) {
+                            } else if (optional_payload_swap_may_have_side_effects(eff_obj_ty)) {
                                 st.invalidate_escaped_bools();
                                 st.invalidate_escaped_places();
                                 st.invalidate_globals();
@@ -13780,9 +13812,24 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             if (ct->isPointerType()) ct = ct->getPointeeType().getCanonicalType();
             proto = dyn_cast<FunctionProtoType>(ct.getTypePtr());
         }
+        auto is_trusted_std_swap_callee = [&](const FunctionDecl* fn) -> bool {
+            if (!fn || !fn->isInStdNamespace() || !fn->getIdentifier() ||
+                fn->getName() != "swap") {
+                return false;
+            }
+            if (!is_system_header_loc(fn->getLocation())) return false;
+            if (const FunctionTemplateDecl* ftd = fn->getPrimaryTemplate();
+                ftd && !is_system_header_loc(ftd->getLocation())) {
+                return false;
+            }
+            const FunctionDecl* def_fn = nullptr;
+            if (fn->hasBody(def_fn) && def_fn && !is_system_header_loc(def_fn->getLocation())) {
+                return false;
+            }
+            return true;
+        };
         const bool is_benign_std_swap =
-            callee && callee->isInStdNamespace() && callee->getIdentifier() &&
-            callee->getName() == "swap" && args.size() == 2 &&
+            is_trusted_std_swap_callee(callee) && args.size() == 2 &&
             !type_swap_may_have_side_effects(args[0]->getType()) &&
             !type_swap_may_have_side_effects(args[1]->getType());
         apply_opt_arg_escapes(callee, proto, args, arg_offset, st,

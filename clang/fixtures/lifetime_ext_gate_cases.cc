@@ -103,6 +103,25 @@ constexpr T* addressof(T& arg) noexcept {
 }
 
 template <typename T>
+constexpr const T& as_const(T& t) noexcept {
+    return t;
+}
+
+template <typename T>
+constexpr T* launder(T* p) noexcept {
+    return p;
+}
+
+template <typename T>
+constexpr T* to_address(T* p) noexcept {
+    return p;
+}
+template <typename Ptr>
+constexpr auto to_address(const Ptr& p) noexcept {
+    return p.operator->();
+}
+
+template <typename T>
 void swap(T& a, T& b) noexcept {
     T tmp = std::move(a);
     a = std::move(b);
@@ -479,7 +498,9 @@ public:
     T& back() { return buf_[sz_ - 1]; }
     const T& back() const { return buf_[sz_ - 1]; }
     T& at(size_t i) { return buf_[i]; }
+    const T& at(size_t i) const { return buf_[i]; }
     T& operator[](size_t i) { return buf_[i]; }
+    const T& operator[](size_t i) const { return buf_[i]; }
     size_t size() const { return sz_; }
     bool empty() const { return sz_ == 0; }
 
@@ -12096,6 +12117,250 @@ int ok_derived_move_ctor_and_assign_valid() {
     DerivedForwardBox c;
     c = std::move(b);
     return *c.b + *c.d;
+}
+
+// =========================================================================
+// PR #25 round 27: std::as_const, std::launder, std::to_address identity
+// wrapper propagation (container identity, alias origins, local borrows,
+// and non-consuming semantics).
+// =========================================================================
+
+int bad_as_const_vector_begin_clear() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto it = std::as_const(v).begin();
+    v.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_as_const_vector_data_clear() {
+    std::vector<int> v;
+    v.push_back(1);
+    const int* p = std::as_const(v).data();
+    v.clear();
+    return *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_as_const_vector_subscript_clear() {
+    std::vector<int> v;
+    v.push_back(1);
+    const int& r = std::as_const(v)[0];
+    v.clear();
+    return r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_as_const_string_view_mutate() {
+    std::string s("hello");
+    std::string_view sv = std::as_const(s);
+    s.push_back('!');
+    use_sv(sv); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_as_const_span_clear() {
+    std::vector<int> v;
+    v.push_back(1);
+    std::span<const int> sp(std::as_const(v));
+    v.clear();
+    return sp[0]; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_as_const_iter_copy_clear() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto it = v.begin();
+    auto it2 = std::as_const(it);
+    v.clear();
+    return *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_as_const_addr_of_vec_clear() {
+    std::vector<int> v;
+    v.push_back(1);
+    const auto* vp = &std::as_const(v);
+    auto it = vp->begin();
+    v.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_as_const_ptr_preserves_tracking() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto* vp = &v;
+    (void)std::as_const(vp);
+    auto it1 = vp->begin();
+    auto it2 = std::as_const(vp)->begin();
+    v.clear();
+    return *it1 + *it2; // expected-warning 2 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_as_const_tuple_get_clear() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto tup = std::make_pair(v.begin(), 0);
+    v.clear();
+    return *std::get<0>(std::as_const(tup)); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_as_const_tie_container_get_clear() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto t = std::tie(v);
+    auto it = std::get<0>(std::as_const(t)).begin();
+    v.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_as_const_std_begin_clear() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto it = std::begin(std::as_const(v));
+    v.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_as_const_range_for_mutate() {
+    std::vector<int> v;
+    v.push_back(1);
+    for (const auto& x : std::as_const(v)) {
+        v.push_back(2);
+        return x; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    return 0;
+}
+
+auto bad_as_const_local_addr_escape() {
+    int x = 1;
+    const int* p = &std::as_const(x);
+    return [p]() { return *p; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_as_const_local_string_view_escape() {
+    std::string s("hi");
+    std::string_view sv = std::as_const(s);
+    return [sv]() { return sv; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_as_const_ref_lambda_async_escape() {
+    int x = 1;
+    auto fn = [&x]() { return x; };
+    std::async(std::as_const(fn)); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+int bad_launder_data_ptr_clear() {
+    std::vector<int> v;
+    v.push_back(1);
+    int* p = std::launder(v.data());
+    v.clear();
+    return *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_launder_container_ptr_clear() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto* vp = std::launder(&v);
+    auto it = vp->begin();
+    v.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_to_address_iter_clear() {
+    std::vector<int> v;
+    v.push_back(1);
+    int* p = std::to_address(v.begin());
+    v.clear();
+    return *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_to_address_container_ptr_clear() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto* vp = std::to_address(&v);
+    auto it = vp->begin();
+    v.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_as_const_vector_not_invalidated() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto it = std::as_const(v).begin();
+    const int* p = std::as_const(v).data();
+    const int& r = std::as_const(v)[0];
+    return *it + *p + r;
+}
+
+int ok_as_const_does_not_trigger_uam() {
+    auto p = std::make_unique<int>(1);
+    observe_uptr_const_ref(std::as_const(p));
+    const auto& r = std::as_const(p);
+    std::string s("hello");
+    std::string copy1 = std::as_const(s);
+    std::string copy2 = std::move(std::as_const(s));
+    (void)copy1;
+    (void)copy2;
+    use_cstr(s.c_str());
+    return *p + *r;
+}
+
+int ok_as_const_range_for_read_only() {
+    std::vector<int> v;
+    v.push_back(1);
+    int sum = 0;
+    for (const auto& x : std::as_const(v)) {
+        sum += x;
+    }
+    return sum;
+}
+
+int ok_to_address_deque_push_back_preserves_pointer() {
+    std::deque<int> d;
+    d.push_back(1);
+    int* p = std::to_address(d.begin());
+    d.push_back(2);
+    return *p;
+}
+
+int bad_as_const_ref_to_container_clear() {
+    std::vector<int> v;
+    v.push_back(1);
+    const auto& cr = std::as_const(v);
+    auto it = cr.begin();
+    v.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_as_const_nested_vec_elem_clear() {
+    std::vector<std::vector<int>> vv;
+    vv.push_back(std::vector<int>());
+    auto it = std::as_const(vv)[0].begin();
+    vv[0].clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_as_const_ref_to_iter_clear() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto it = v.begin();
+    const auto& rit = std::as_const(it);
+    v.clear();
+    return *rit; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_as_const_ref_to_iter_rebound_before_use() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto it = v.begin();
+    const auto& rit = std::as_const(it);
+    v.clear();
+    v.push_back(2);
+    it = v.begin();
+    return *rit;
+}
+
+auto bad_launder_local_addr_escape() {
+    int x = 1;
+    int* p = std::launder(&x);
+    return [p]() { return *p; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
 }
 
 }  // namespace lifetime_ext_tests

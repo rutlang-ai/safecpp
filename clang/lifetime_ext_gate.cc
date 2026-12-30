@@ -468,6 +468,39 @@ bool is_std_move_or_forward_call(const CallExpr* call) {
            name == "move_if_noexcept" || name == "forward_like";
 }
 
+bool is_std_as_const_call(const CallExpr* call) {
+    if (!call || call->getNumArgs() != 1) return false;
+    const FunctionDecl* callee = call->getDirectCallee();
+    if (!callee || !callee->getIdentifier()) return false;
+    return callee->isInStdNamespace() && callee->getName() == "as_const";
+}
+
+bool is_std_identity_ref_call(const CallExpr* call) {
+    return is_std_move_or_forward_call(call) || is_std_as_const_call(call);
+}
+
+bool is_std_to_address_call(const CallExpr* call) {
+    if (!call || call->getNumArgs() != 1) return false;
+    const FunctionDecl* callee = call->getDirectCallee();
+    if (!callee || !callee->getIdentifier()) return false;
+    return callee->isInStdNamespace() && callee->getName() == "to_address";
+}
+
+bool is_std_pointer_identity_call(const CallExpr* call) {
+    if (!call || call->getNumArgs() != 1) return false;
+    const FunctionDecl* callee = call->getDirectCallee();
+    if (!callee || !callee->getIdentifier()) return false;
+    if (!callee->isInStdNamespace()) return false;
+    const llvm::StringRef name = callee->getName();
+    if (name == "launder") return true;
+    if (name == "to_address") {
+        const QualType arg_ty =
+            call->getArg(0)->getType().getNonReferenceType().getCanonicalType();
+        return !arg_ty.isNull() && arg_ty->isPointerType() && !arg_ty->isFunctionPointerType();
+    }
+    return false;
+}
+
 bool is_rvalue_move_or_forward_call(const CallExpr* call) {
     if (!is_std_move_or_forward_call(call)) return false;
     // Recognize only rvalue-producing calls (xvalues of non-const type, i.e., `T&&`),
@@ -2214,8 +2247,16 @@ private:
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (call->getNumArgs() == 1) {
-                if (is_std_move_or_forward_call(call)) {
+                if (is_std_identity_ref_call(call)) {
                     extract_container_keys(call->getArg(0), st, out);
+                    return;
+                }
+                if (is_std_pointer_identity_call(call)) {
+                    TrackedKeySet ptr_info;
+                    extract_container_ptr_keys(call, st, ptr_info);
+                    for (const ContainerKey& ck : ptr_info.keys) {
+                        add_unique_container_key(out, ck);
+                    }
                     return;
                 }
                 if (const FunctionDecl* callee = call->getDirectCallee()) {
@@ -2408,8 +2449,13 @@ private:
         e = strip_place_casts(e);
         if (!e) return true;
         if (const auto* call = dyn_cast<CallExpr>(e)) {
-            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+            if (is_std_identity_ref_call(call)) {
                 return expr_container_may_be_unknown(call->getArg(0), st);
+            }
+            if (is_std_pointer_identity_call(call)) {
+                TrackedKeySet ks;
+                extract_container_ptr_keys(call, st, ks);
+                return ks.may_be_unknown;
             }
             if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
                 TupleElementContainerRefList crefs;
@@ -2511,6 +2557,12 @@ private:
         if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(sub)) {
             if (is_lvalue_returning_assignment_op(ocall)) {
                 extract_addr_of_record_keys(ocall->getArg(0), st, out);
+                return;
+            }
+        }
+        if (const auto* call = dyn_cast<CallExpr>(sub)) {
+            if (is_std_identity_ref_call(call)) {
+                extract_addr_of_record_keys(call->getArg(0), st, out);
                 return;
             }
         }
@@ -2641,7 +2693,7 @@ private:
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (call->getNumArgs() == 1) {
-                if (is_std_move_or_forward_call(call)) {
+                if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call)) {
                     extract_container_ptr_keys(call->getArg(0), st, out);
                     return;
                 }
@@ -3033,7 +3085,7 @@ private:
         TupleVarTargets res;
         e = strip_place_casts(e);
         while (const auto* call = dyn_cast_or_null<CallExpr>(e)) {
-            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+            if (is_std_identity_ref_call(call)) {
                 e = strip_place_casts(call->getArg(0));
                 continue;
             }
@@ -3121,6 +3173,13 @@ private:
     std::optional<TupleElemAccess> extract_tuple_elem_access(const Expr* e,
                                                              const CfgState& st) const {
         e = strip_place_casts(e);
+        while (const auto* call = dyn_cast_or_null<CallExpr>(e)) {
+            if (is_std_identity_ref_call(call)) {
+                e = strip_place_casts(call->getArg(0));
+                continue;
+            }
+            break;
+        }
         if (!e) return std::nullopt;
 
         if (const auto* me = dyn_cast<MemberExpr>(e)) {
@@ -3513,9 +3572,13 @@ private:
                                               /*lvalue_address=*/true);
                         return;
                     }
-                    if (is_std_move_or_forward_call(call)) {
+                    if (is_std_identity_ref_call(call)) {
                         extract_alias_origins(call->getArg(0), st, out,
                                               allow_direct_container_var, lvalue_address);
+                        return;
+                    }
+                    if (is_std_pointer_identity_call(call) || is_std_to_address_call(call)) {
+                        extract_alias_origins(call->getArg(0), st, out, false, false);
                         return;
                     }
                 }
@@ -3789,7 +3852,7 @@ private:
         }
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
-            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+            if (is_std_identity_ref_call(call)) {
                 extract_tuple_elem_aliases(call->getArg(0), st, out);
                 return;
             }
@@ -4135,7 +4198,7 @@ private:
                 }
             }
             if (const auto* call = dyn_cast<CallExpr>(unwrapped)) {
-                if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+                if (is_std_identity_ref_call(call)) {
                     unwrapped = strip_place_casts(call->getArg(0));
                     continue;
                 }
@@ -4268,7 +4331,7 @@ private:
         }
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
-            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+            if (is_std_identity_ref_call(call)) {
                 extract_tuple_elem_alias_refs(call->getArg(0), st, out);
                 return;
             }
@@ -4427,7 +4490,7 @@ private:
         }
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
-            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+            if (is_std_identity_ref_call(call)) {
                 extract_tuple_elem_container_refs(call->getArg(0), st, out);
                 return;
             }
@@ -4646,7 +4709,7 @@ private:
                 }
                 return false;
             }
-            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+            if (is_std_identity_ref_call(call)) {
                 return expr_produces_iterator(call->getArg(0), st);
             }
             if (const std::optional<StdAlgorithmCall> alg = decode_std_algorithm_call(call)) {
@@ -4817,7 +4880,8 @@ private:
             if (exit != st.exchange_aliases.end()) {
                 return exit->second.info.invalidated;
             }
-            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+            if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call) ||
+                is_std_to_address_call(call)) {
                 return expr_has_invalidated_alias(call->getArg(0), st);
             }
             if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
@@ -4891,7 +4955,7 @@ private:
             return false;
         }
         if (const auto* call = dyn_cast<CallExpr>(base)) {
-            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+            if (is_std_identity_ref_call(call)) {
                 return expr_has_invalidated_exchange_tuple_elem(call->getArg(0), index, st);
             }
             const auto extit = st.exchange_tuple_elem_aliases.find(call);
@@ -5006,7 +5070,8 @@ private:
                 return exit->second.info.invalidated &&
                        (!unwarned_only || !exit->second.arg0_already_warned);
             }
-            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+            if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call) ||
+                is_std_to_address_call(call)) {
                 return expr_has_invalidated_exchange_alias(call->getArg(0), st, unwarned_only);
             }
             if (!unwarned_only) {
@@ -5162,6 +5227,12 @@ private:
             }
             return false;
         }
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (is_std_identity_ref_call(call)) {
+                return expr_refers_to_local_storage(call->getArg(0), st, depth + 1, allow_state);
+            }
+            return false;
+        }
         return false;
     }
 
@@ -5287,7 +5358,7 @@ private:
         }
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
-            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+            if (is_std_identity_ref_call(call)) {
                 return resolve_callback_targets(call->getArg(0), st);
             }
             res.may_be_unknown = true;
@@ -5519,7 +5590,8 @@ private:
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (st.exchange_local_borrows.count(call)) return true;
             if (call->getNumArgs() == 1) {
-                if (is_std_move_or_forward_call(call)) {
+                if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call) ||
+                    is_std_to_address_call(call)) {
                     return expr_borrows_local_storage(call->getArg(0), st, depth + 1);
                 }
                 if (const FunctionDecl* callee = call->getDirectCallee()) {
@@ -5722,7 +5794,7 @@ private:
         }
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
-            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+            if (is_std_identity_ref_call(call)) {
                 return find_escaping_lambda(call->getArg(0), st);
             }
             if (st.exchange_ref_lambdas.count(call)) {
@@ -5894,7 +5966,7 @@ private:
         }
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
-            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+            if (is_std_identity_ref_call(call)) {
                 extract_alias_var_targets(call->getArg(0), st, out);
                 return;
             }
@@ -6089,7 +6161,7 @@ private:
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (call->getNumArgs() == 1) {
-                if (is_std_move_or_forward_call(call)) {
+                if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call)) {
                     extract_alias_var_ptr_targets(call->getArg(0), st, out);
                     return;
                 }
@@ -6325,6 +6397,15 @@ private:
                 MovableTargets lhs = resolve_movable_targets(ocall->getArg(0), st);
                 lhs.is_direct_or_ref = false;
                 return lhs;
+            }
+            return res;
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (is_std_identity_ref_call(call)) {
+                MovableTargets inner = resolve_movable_targets(call->getArg(0), st);
+                inner.is_direct_or_ref = false;
+                return inner;
             }
             return res;
         }
@@ -6686,7 +6767,7 @@ private:
                 }
             }
             if (const auto* call = dyn_cast<CallExpr>(inner)) {
-                if (is_std_move_or_forward_call(call)) {
+                if (is_std_identity_ref_call(call)) {
                     inner = call->getArg(0);
                     continue;
                 }
@@ -6761,7 +6842,7 @@ private:
                 }
             }
             if (const auto* call = dyn_cast<CallExpr>(inner)) {
-                if (is_std_move_or_forward_call(call)) {
+                if (is_std_identity_ref_call(call)) {
                     inner = call->getArg(0);
                     continue;
                 }
@@ -7410,7 +7491,7 @@ private:
                 return;
             }
             if (const auto* call = dyn_cast<CallExpr>(expr)) {
-                if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+                if (is_std_identity_ref_call(call)) {
                     self(self, call->getArg(0));
                     return;
                 }
@@ -7949,7 +8030,7 @@ private:
             }
         };
         if (const auto* call = dyn_cast<CallExpr>(rhs)) {
-            if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+            if (is_std_identity_ref_call(call)) {
                 extract_tuple_rhs_extra_states(call->getArg(0), st, out_ptr_keys, out_alias_ptrs,
                                                out_container_keys);
                 return;
@@ -8270,6 +8351,15 @@ private:
             return;
         }
 
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (is_std_identity_ref_call(call)) {
+                check_lvalue_without_target_checks(call->getArg(0), st, emit_diags, current_fn,
+                                                   cfg_stmts, unevaluated_stmts, skip_uam,
+                                                   skip_invalidated_alias);
+                return;
+            }
+        }
+
         if (skip_invalidated_alias) {
             if (const std::optional<TupleElemAccess> access = extract_tuple_elem_access(e, st)) {
                 if (is_trackable_tuple_elem_alias(*access, st) ||
@@ -8396,7 +8486,7 @@ private:
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (call->getNumArgs() == 1) {
-                if (is_std_move_or_forward_call(call)) {
+                if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call)) {
                     check_ptr_expr_without_target_checks(call->getArg(0), st, emit_diags,
                                                          current_fn, cfg_stmts, unevaluated_stmts,
                                                          skip_uam, skip_invalidated_alias);
@@ -9425,8 +9515,7 @@ private:
                 const Expr* new_val = strip_place_casts(call->getArg(1));
                 while (new_val) {
                     if (const auto* inner_call = dyn_cast<CallExpr>(new_val)) {
-                        if (is_std_move_or_forward_call(inner_call) &&
-                            inner_call->getNumArgs() == 1) {
+                        if (is_std_identity_ref_call(inner_call)) {
                             new_val = strip_place_casts(inner_call->getArg(0));
                             continue;
                         }
@@ -9465,8 +9554,9 @@ private:
                 free_swap_ptr1 = resolve_swap_ptr_slot(call->getArg(1), st);
             }
 
-            // Check (b)/(e): non-const T&& parameters consume std::move(x) (except std::move/forward).
-            if (callee && !is_std_move_or_forward_call(call)) {
+            // Check (b)/(e): non-const T&& parameters consume std::move(x) (except
+            // identity-reference wrappers like std::move/forward/as_const).
+            if (callee && !is_std_identity_ref_call(call)) {
                 for (unsigned i = 0; i < call->getNumArgs() && i < callee->getNumParams(); ++i) {
                     const ParmVarDecl* param = callee->getParamDecl(i);
                     if (param && param->getType()->isRValueReferenceType() &&
@@ -9776,7 +9866,7 @@ private:
                 return mark_if_in_comma(extract_member_tuple_index(me).has_value());
             }
             if (const auto* call = dyn_cast<CallExpr>(e)) {
-                if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+                if (is_std_identity_ref_call(call)) {
                     return mark_if_in_comma(self_lv(self_lv, self_ptr, call->getArg(0), in_comma));
                 }
                 // `std::get` calls are suppressed via `assign_lhs_std_get_calls`; deferring the
@@ -9868,7 +9958,7 @@ private:
             }
             if (const auto* call = dyn_cast<CallExpr>(e)) {
                 if (call->getNumArgs() == 1) {
-                    if (is_std_move_or_forward_call(call)) {
+                    if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call)) {
                         return mark_if_in_comma(
                             self_ptr(self_lv, self_ptr, call->getArg(0), in_comma));
                     }
@@ -9921,7 +10011,7 @@ private:
                     return;
                 }
                 if (const auto* call = dyn_cast<CallExpr>(e)) {
-                    if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+                    if (is_std_identity_ref_call(call)) {
                         self(self, call->getArg(0));
                         return;
                     }
@@ -9976,7 +10066,7 @@ private:
                 }
                 if (const auto* call = dyn_cast<CallExpr>(e)) {
                     if (call->getNumArgs() == 1) {
-                        if (is_std_move_or_forward_call(call)) {
+                        if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call)) {
                             self(self, call->getArg(0));
                             return;
                         }

@@ -16065,6 +16065,376 @@ int good_r42_vec_range_default_local_iter(const std::unordered_set<int>& s) {
     return *g_r42_opt;
 }
 
+// ============================================================================
+// Round-43: member function templates in type-operation side-effect checks
+// ============================================================================
+
+static std::optional<int> g_r43_opt;
+
+struct R43ConvTmpl {
+    template <class T>
+    operator T() const {
+        g_r43_opt.reset();
+        return T{};
+    }
+};
+
+struct R43DerivedConvTmpl : R43ConvTmpl {};
+
+struct R43DeletedConvSpec {
+    template <class T>
+    operator T() const = delete;
+};
+
+template <>
+R43DeletedConvSpec::operator int() const {
+    g_r43_opt.reset();
+    return 0;
+}
+
+struct R43CtorTmpl {
+    int v = 0;
+    R43CtorTmpl() = default;
+    template <class U>
+    R43CtorTmpl(U) {
+        g_r43_opt.reset();
+    }
+};
+
+struct R43DerivedCtorTmpl : R43CtorTmpl {
+    using R43CtorTmpl::R43CtorTmpl;
+};
+
+struct R43AssignTmpl {
+    int v = 0;
+    R43AssignTmpl() = default;
+    R43AssignTmpl(const R43AssignTmpl&) = default;
+    R43AssignTmpl& operator=(const R43AssignTmpl&) = default;
+    template <class U>
+    R43AssignTmpl& operator=(U&&) {
+        g_r43_opt.reset();
+        return *this;
+    }
+};
+
+struct R43SubCtorTmpl {
+    int x = 0;
+    R43SubCtorTmpl() = default;
+    R43SubCtorTmpl(const R43SubCtorTmpl&) = default;
+    template <class T>
+    R43SubCtorTmpl(T&&) {
+        g_r43_opt.reset();
+    }
+};
+
+struct R43OuterMove {
+    R43SubCtorTmpl s;
+    R43OuterMove() = default;
+    R43OuterMove(R43OuterMove&&) = default;
+};
+
+struct R43OuterMutable {
+    mutable R43SubCtorTmpl s;
+};
+
+template <int = 0>
+struct R43SubZeroArgTmpl {
+    int x = 0;
+    R43SubZeroArgTmpl() requires false = default;
+    template <class... Args>
+    R43SubZeroArgTmpl(Args&&...) {
+        g_r43_opt.reset();
+    }
+};
+
+struct R43OuterZeroArg {
+    R43SubZeroArgTmpl<> s;
+};
+
+struct R43TransparentMutHash {
+    using is_transparent = void;
+    template <class T>
+    size_t operator()(const T& v) const {
+        g_r43_opt.reset();
+        return static_cast<size_t>(v);
+    }
+};
+
+struct R43TransparentMutCmp {
+    using is_transparent = void;
+    template <class A, class B>
+    bool operator()(const A& a, const B& b) const {
+        g_r43_opt.reset();
+        return a < b;
+    }
+};
+
+struct R43CtorTmplHash {
+    R43CtorTmplHash() = default;
+    R43CtorTmplHash(const R43CtorTmplHash&) = default;
+    template <class U>
+    R43CtorTmplHash(U&&) {
+        g_r43_opt.reset();
+    }
+    size_t operator()(int v) const { return static_cast<size_t>(v); }
+};
+
+struct R43DerivedSpan : std::span<int> {
+    using std::span<int>::span;
+};
+
+struct R43Plain {
+    int x = 0;
+};
+
+struct R43PlainDerived : R43Plain {
+    using R43Plain::R43Plain;
+};
+
+struct R43DeletedTmpls {
+    int x = 0;
+    R43DeletedTmpls() = default;
+    R43DeletedTmpls(const R43DeletedTmpls&) = default;
+    R43DeletedTmpls(R43DeletedTmpls&&) = default;
+    R43DeletedTmpls& operator=(const R43DeletedTmpls&) = default;
+    R43DeletedTmpls& operator=(R43DeletedTmpls&&) = default;
+    template <class T>
+        requires std::is_arithmetic_v<T>
+    operator T() const = delete;
+    template <class U>
+    R43DeletedTmpls(U) = delete;
+    template <class U>
+    R43DeletedTmpls& operator=(U&&) = delete;
+};
+
+struct R43WithHelperTmpl {
+    int x = 0;
+    template <class T>
+    int helper(T v) const {
+        return static_cast<int>(v) + x;
+    }
+};
+
+struct R43OuterWithStdMembers {
+    std::optional<int> o;
+    std::pair<int, int> p;
+};
+
+struct R43TransparentTrivialHash {
+    using is_transparent = void;
+    template <class T>
+    size_t operator()(const T& v) const {
+        return static_cast<size_t>(v);
+    }
+};
+
+struct R43TransparentTrivialCmp {
+    using is_transparent = void;
+    template <class A, class B>
+    bool operator()(const A& a, const B& b) const {
+        return a < b;
+    }
+};
+
+// Positive cases (must warn)
+
+int bad_r43_optional_ctor_conv_template() {
+    g_r43_opt.emplace(1);
+    std::optional<int> v(R43ConvTmpl{});
+    (void)v;
+    return *g_r43_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r43_optional_emplace_conv_template() {
+    g_r43_opt.emplace(1);
+    std::optional<int> v;
+    v.emplace(R43ConvTmpl{});
+    return *g_r43_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r43_optional_assign_conv_template() {
+    g_r43_opt.emplace(1);
+    std::optional<int> v(1);
+    v = R43ConvTmpl{};
+    return *g_r43_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r43_optional_value_or_conv_template() {
+    g_r43_opt.emplace(1);
+    std::optional<int> empty;
+    (void)empty.value_or(R43ConvTmpl{});
+    return *g_r43_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r43_optional_ctor_inherited_conv_template() {
+    g_r43_opt.emplace(1);
+    std::optional<int> v(R43DerivedConvTmpl{});
+    (void)v;
+    return *g_r43_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r43_optional_ctor_deleted_conv_explicit_spec() {
+    g_r43_opt.emplace(1);
+    std::optional<int> v(R43DeletedConvSpec{});
+    (void)v;
+    return *g_r43_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r43_optional_ctor_template_payload() {
+    g_r43_opt.emplace(1);
+    std::optional<R43CtorTmpl> v(42);
+    (void)v;
+    return *g_r43_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r43_optional_emplace_ctor_template_payload() {
+    g_r43_opt.emplace(1);
+    std::optional<R43CtorTmpl> v;
+    v.emplace(42);
+    return *g_r43_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r43_optional_using_inherited_ctor_template() {
+    g_r43_opt.emplace(1);
+    std::optional<R43DerivedCtorTmpl> v(42);
+    (void)v;
+    return *g_r43_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r43_pair_ctor_template_payload() {
+    g_r43_opt.emplace(1);
+    std::pair<R43CtorTmpl, int> p(42, 1);
+    (void)p;
+    return *g_r43_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r43_swap_assign_template() {
+    R43AssignTmpl a;
+    R43AssignTmpl b;
+    g_r43_opt.emplace(1);
+    std::swap(a, b);
+    return *g_r43_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r43_optional_move_assign_template_payload() {
+    std::optional<R43AssignTmpl> o1(std::in_place);
+    std::optional<R43AssignTmpl> o2(std::in_place);
+    g_r43_opt.emplace(1);
+    o1 = std::move(o2);
+    return *g_r43_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r43_defaulted_move_ctor_subobject_ctor_template() {
+    R43OuterMove a;
+    g_r43_opt.emplace(1);
+    R43OuterMove b(std::move(a));
+    (void)b;
+    return *g_r43_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r43_implicit_copy_ctor_mutable_subobject_ctor_template() {
+    R43OuterMutable a;
+    g_r43_opt.emplace(1);
+    R43OuterMutable b(a);
+    (void)b;
+    return *g_r43_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r43_default_ctor_subobject_zero_arg_ctor_template() {
+    g_r43_opt.emplace(1);
+    R43OuterZeroArg o;
+    (void)o;
+    return *g_r43_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r43_transparent_mut_hash_find(const std::unordered_set<int, R43TransparentMutHash>& s) {
+    g_r43_opt.emplace(1);
+    (void)s.find(1);
+    return *g_r43_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r43_transparent_mut_cmp_find(const std::set<int, R43TransparentMutCmp>& s) {
+    g_r43_opt.emplace(1);
+    (void)s.find(1);
+    return *g_r43_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r43_unordered_set_ctor_tmpl_hash_function(
+    const std::unordered_set<int, R43CtorTmplHash>& s) {
+    g_r43_opt.emplace(1);
+    auto h = s.hash_function();
+    (void)h;
+    return *g_r43_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r43_optional_derived_span_using_ctor_template() {
+    int arr[2] = {1, 2};
+    g_r43_opt.emplace(1);
+    std::optional<R43DerivedSpan> v(arr);
+    (void)v;
+    return *g_r43_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (must NOT warn)
+
+int good_r43_plain_and_std_types() {
+    g_r43_opt.emplace(42);
+    std::optional<int> oi(7);
+    std::optional<R43Plain> op(R43Plain{1});
+    std::optional<R43PlainDerived> opd(R43PlainDerived{});
+    R43Plain a{1}, b{2};
+    std::swap(a, b);
+    std::vector<int> vec;
+    vec.push_back(1);
+    (void)oi;
+    (void)op;
+    (void)opd;
+    (void)vec;
+    return *g_r43_opt;
+}
+
+int good_r43_deleted_templates_stay_pure() {
+    g_r43_opt.emplace(42);
+    const R43DeletedTmpls a;
+    R43DeletedTmpls b;
+    R43DeletedTmpls c;
+    std::optional<R43DeletedTmpls> o(a);
+    o = a;
+    std::swap(b, c);
+    (void)o;
+    return *g_r43_opt;
+}
+
+int good_r43_ordinary_member_template_stays_pure() {
+    g_r43_opt.emplace(42);
+    R43WithHelperTmpl a{1};
+    R43WithHelperTmpl b{2};
+    std::optional<R43WithHelperTmpl> o(a);
+    std::swap(a, b);
+    (void)o;
+    return *g_r43_opt;
+}
+
+int good_r43_outer_with_std_members_copy_move() {
+    R43OuterWithStdMembers a{std::optional<int>(1), std::pair<int, int>(2, 3)};
+    g_r43_opt.emplace(42);
+    R43OuterWithStdMembers b(a);
+    R43OuterWithStdMembers c(std::move(b));
+    (void)c;
+    return *g_r43_opt;
+}
+
+int good_r43_transparent_trivial_functor_observers(
+    const std::unordered_set<int, R43TransparentTrivialHash>& us,
+    const std::set<int, R43TransparentTrivialCmp>& s) {
+    g_r43_opt.emplace(42);
+    (void)(us.begin(0) == us.end(0));
+    (void)us.hash_function();
+    (void)s.key_comp();
+    return *g_r43_opt;
+}
+
+
 
 
 

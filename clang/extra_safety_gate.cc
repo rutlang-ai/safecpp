@@ -10168,6 +10168,109 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return qt->isArithmeticType() || qt->isEnumeralType() || qt->isNullPtrType();
     }
 
+    static bool fn_accepts_arity(const FunctionDecl* fn, unsigned arity) {
+        if (!fn) return false;
+        unsigned min_required = 0;
+        bool has_pack = false;
+        for (const ParmVarDecl* param : fn->parameters()) {
+            if (!param) continue;
+            if (param->isParameterPack()) {
+                has_pack = true;
+            } else if (!param->hasDefaultArg()) {
+                ++min_required;
+            }
+        }
+        if (arity < min_required) return false;
+        if (has_pack || fn->isVariadic()) return true;
+        return arity <= fn->getNumParams();
+    }
+
+    static bool is_user_provided_type_op_method(const CXXMethodDecl* md) {
+        if (!md || md->isInvalidDecl() || md->isImplicit() || !md->isUserProvided()) {
+            return false;
+        }
+        return isa<CXXConstructorDecl>(md) || isa<CXXConversionDecl>(md) ||
+               md->getOverloadedOperator() == OO_Equal;
+    }
+
+    static bool ftd_has_user_provided_type_op(const FunctionTemplateDecl* ftd) {
+        if (!ftd || ftd->isInvalidDecl()) return false;
+        const auto* tfn = dyn_cast_or_null<CXXMethodDecl>(ftd->getTemplatedDecl());
+        if (!tfn) return false;
+        if (!isa<CXXConstructorDecl>(tfn) && !isa<CXXConversionDecl>(tfn) &&
+            tfn->getOverloadedOperator() != OO_Equal) {
+            return false;
+        }
+        if (is_user_provided_type_op_method(tfn)) return true;
+        for (const FunctionDecl* spec : ftd->specializations()) {
+            if (const auto* smd = dyn_cast_or_null<CXXMethodDecl>(spec)) {
+                if (is_user_provided_type_op_method(smd)) return true;
+            }
+        }
+        return false;
+    }
+
+    static bool record_has_user_provided_type_op(const CXXRecordDecl* def) {
+        if (!def) return false;
+        auto check_decl = [&](const Decl* d) -> bool {
+            if (!d) return false;
+            if (const auto* md = dyn_cast<CXXMethodDecl>(d)) {
+                return is_user_provided_type_op_method(md);
+            }
+            if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(d)) {
+                return ftd_has_user_provided_type_op(ftd);
+            }
+            return false;
+        };
+        for (const Decl* d : def->decls()) {
+            if (check_decl(d)) return true;
+            if (const auto* usd = dyn_cast<UsingShadowDecl>(d)) {
+                const NamedDecl* target = usd->getUnderlyingDecl();
+                while (const auto* inner = dyn_cast_or_null<UsingShadowDecl>(target)) {
+                    target = inner->getUnderlyingDecl();
+                }
+                if (check_decl(target)) return true;
+            }
+        }
+        return false;
+    }
+
+    static bool record_has_user_provided_ctor_template(const CXXRecordDecl* def,
+                                                       unsigned arity) {
+        if (!def) return false;
+        auto check_ftd = [&](const FunctionTemplateDecl* ftd) -> bool {
+            if (!ftd || ftd->isInvalidDecl()) return false;
+            const auto* tctor = dyn_cast_or_null<CXXConstructorDecl>(ftd->getTemplatedDecl());
+            if (!tctor) return false;
+            if (!tctor->isImplicit() && tctor->isUserProvided() &&
+                fn_accepts_arity(tctor, arity)) {
+                return true;
+            }
+            for (const FunctionDecl* spec : ftd->specializations()) {
+                const auto* sctor = dyn_cast_or_null<CXXConstructorDecl>(spec);
+                if (sctor && !sctor->isInvalidDecl() && !sctor->isImplicit() &&
+                    sctor->isUserProvided() && fn_accepts_arity(sctor, arity)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        for (const Decl* d : def->decls()) {
+            if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(d)) {
+                if (check_ftd(ftd)) return true;
+            } else if (const auto* usd = dyn_cast<UsingShadowDecl>(d)) {
+                const NamedDecl* target = usd->getUnderlyingDecl();
+                while (const auto* inner = dyn_cast_or_null<UsingShadowDecl>(target)) {
+                    target = inner->getUnderlyingDecl();
+                }
+                if (const auto* ftd = dyn_cast_or_null<FunctionTemplateDecl>(target)) {
+                    if (check_ftd(ftd)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     bool type_ops_may_have_side_effects(QualType qt, unsigned depth = 0) {
         if (qt.isNull() || depth > 8) return true;
         qt = context.getBaseElementType(qt.getNonReferenceType());
@@ -10250,15 +10353,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             }
         }
 
-        for (const CXXConstructorDecl* ctor : def->ctors()) {
-            if (ctor->isUserProvided()) return true;
-        }
-        for (const CXXMethodDecl* md : def->methods()) {
-            if (md->isImplicit() || !md->isUserProvided()) continue;
-            if (md->getOverloadedOperator() == OO_Equal || isa<CXXConversionDecl>(md)) {
-                return true;
-            }
-        }
+        if (record_has_user_provided_type_op(def)) return true;
         for (const CXXBaseSpecifier& base : def->bases()) {
             if (type_ops_may_have_side_effects(base.getType(), depth + 1)) return true;
         }
@@ -10391,6 +10486,10 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         if (!sub_rd) return false;
         const CXXRecordDecl* sub_def = sub_rd->getDefinition();
         if (!sub_def || !sub_def->isCompleteDefinition() || sub_def->isInvalidDecl()) {
+            return true;
+        }
+        if (!(sub_def->isInStdNamespace() && is_std_non_user_specialized(sub_def)) &&
+            record_has_user_provided_ctor_template(sub_def, /*arity=*/0)) {
             return true;
         }
         if (sub_def->hasTrivialDefaultConstructor()) return false;
@@ -10906,7 +11005,13 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             if (!sub_def || !sub_def->isCompleteDefinition() || sub_def->isInvalidDecl()) {
                 return true;
             }
+            const bool is_std_pure_sub =
+                sub_def->isInStdNamespace() && is_std_non_user_specialized(sub_def);
             if (cdecl->isCopyConstructor()) {
+                if (!is_std_pure_sub &&
+                    record_has_user_provided_ctor_template(sub_def, /*arity=*/1)) {
+                    return true;
+                }
                 if (sub_def->hasTrivialCopyConstructor()) return false;
                 bool found = false;
                 for (const CXXConstructorDecl* sub_c : sub_def->ctors()) {
@@ -10919,6 +11024,10 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 return !found;
             }
             if (cdecl->isMoveConstructor()) {
+                if (!is_std_pure_sub &&
+                    record_has_user_provided_ctor_template(sub_def, /*arity=*/1)) {
+                    return true;
+                }
                 if (sub_def->hasTrivialMoveConstructor()) return false;
                 bool found = false;
                 for (const CXXConstructorDecl* sub_c : sub_def->ctors()) {

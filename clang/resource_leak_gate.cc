@@ -3311,18 +3311,514 @@ public:
 // aggregate fields) of the enclosing function may be released, escaped, or directly returned
 // by invoking the lambda.
 class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnalyzer> {
+    using TrackedMap = llvm::DenseMap<const Slot*, const Slot*>;
+    using RefMap = llvm::DenseMap<const ValueDecl*, const Slot*>;
+
+    struct TrackedSubtree {
+        const Slot* root_value = nullptr;
+        llvm::SmallVector<std::pair<llvm::SmallVector<FieldStep, 4>, const Slot*>, 4> overrides;
+
+        bool empty() const { return !root_value && overrides.empty(); }
+    };
+
     const FunctionDecl* current_op;
     const LambdaExpr* root_lam;
     SlotPool& slots;
     llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>& known_summaries;
-    llvm::DenseMap<const ValueDecl*, const Slot*> tracked;
+    // Maps local/captured slots (e.g. `fd`, `copy`, `local`, `local.a`, `p.a`) to the outer
+    // captured slot they currently hold, or `nullptr` as an explicit invalidation tombstone
+    // when a sub-field of an otherwise tracked aggregate has been overwritten.
+    TrackedMap tracked_slots;
+    // Maps local reference variables (and captured structured bindings) to their referent slot.
+    RefMap ref_targets;
+    // Maps local reference variables bound to temporary tracked results (e.g.
+    // `const int& r = std::exchange(fd, -1);`) to their tracked outer slot.
+    llvm::DenseMap<const ValueDecl*, const Slot*> temp_ref_tracked;
+    // Maps local pointer variables (e.g. `int* p = &copy;`) to the target slot they point to.
+    RefMap ptr_targets;
+    // Pre-overwrite snapshot returned by `std::exchange(target, new_val)`, captured during
+    // post-order traversal before mutating `target`.
+    llvm::DenseMap<const CallExpr*, TrackedSubtree> exchange_old_subtrees;
+    // Outer captured declarations (variables/bindings) from the enclosing scope.
+    llvm::SmallPtrSet<const ValueDecl*, 4> captured_vars;
     llvm::SmallPtrSet<const Slot*, 4> releasing;
     llvm::SmallPtrSet<const Slot*, 4> returned;
     llvm::SmallPtrSet<const Slot*, 4> direct_returned;
     bool has_non_direct_ret = false;
 
+    static bool stmt_definitely_exits(const Stmt* s) {
+        if (!s) return false;
+        if (isa<ReturnStmt>(s) || isa<CXXThrowExpr>(s) || isa<BreakStmt>(s) ||
+            isa<ContinueStmt>(s) || isa<GotoStmt>(s)) {
+            return true;
+        }
+        if (const auto* expr = dyn_cast<Expr>(s)) {
+            expr = expr->IgnoreImplicit()->IgnoreParens();
+            if (isa<CXXThrowExpr>(expr)) return true;
+            if (const auto* call = dyn_cast<CallExpr>(expr)) {
+                if (const FunctionDecl* callee = call->getDirectCallee();
+                    callee && callee->isNoReturn()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (const auto* cs = dyn_cast<CompoundStmt>(s)) {
+            for (const Stmt* child : cs->body()) {
+                if (stmt_definitely_exits(child)) return true;
+            }
+            return false;
+        }
+        if (const auto* ifs = dyn_cast<IfStmt>(s)) {
+            return ifs->getElse() && stmt_definitely_exits(ifs->getThen()) &&
+                   stmt_definitely_exits(ifs->getElse());
+        }
+        if (const auto* sc = dyn_cast<SwitchCase>(s)) {
+            return stmt_definitely_exits(sc->getSubStmt());
+        }
+        return false;
+    }
+
+    static bool stmt_definitely_returns(const Stmt* s) {
+        if (!s) return false;
+        if (isa<ReturnStmt>(s) || isa<CXXThrowExpr>(s)) return true;
+        if (const auto* expr = dyn_cast<Expr>(s)) {
+            expr = expr->IgnoreImplicit()->IgnoreParens();
+            if (isa<CXXThrowExpr>(expr)) return true;
+            if (const auto* call = dyn_cast<CallExpr>(expr)) {
+                if (const FunctionDecl* callee = call->getDirectCallee();
+                    callee && callee->isNoReturn()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (const auto* cs = dyn_cast<CompoundStmt>(s)) {
+            for (const Stmt* child : cs->body()) {
+                if (stmt_definitely_returns(child)) return true;
+                if (isa<BreakStmt>(child) || isa<ContinueStmt>(child)) return false;
+            }
+            return false;
+        }
+        if (const auto* ifs = dyn_cast<IfStmt>(s)) {
+            return ifs->getElse() && stmt_definitely_returns(ifs->getThen()) &&
+                   stmt_definitely_returns(ifs->getElse());
+        }
+        if (const auto* sc = dyn_cast<SwitchCase>(s)) {
+            return stmt_definitely_returns(sc->getSubStmt());
+        }
+        return false;
+    }
+
     const LambdaCaptureSummary* lookup_lambda_call_summary(const CallExpr* call) const {
         return lookup_lambda_call_summary_in_map(call, known_summaries);
+    }
+
+    bool is_lambda_local_slot(const Slot* local) const {
+        return local && local->var && !captured_vars.count(local->var) && current_op &&
+               is_in_current_fn(local->var, current_op);
+    }
+
+    const Slot* lookup_exact_or_ancestor_in(const TrackedMap& map, const Slot* local) const {
+        if (!local || !local->var) return nullptr;
+        for (size_t len = local->path.size() + 1; len > 0; --len) {
+            const size_t plen = len - 1;
+            const Slot* prefix =
+                (plen == local->path.size())
+                    ? local
+                    : slots.get_slot(local->var,
+                                     llvm::ArrayRef<FieldStep>(local->path).take_front(plen));
+            if (auto it = map.find(prefix); it != map.end()) {
+                if (!it->second) return nullptr;
+                if (plen == local->path.size()) return it->second;
+                if (is_trackable_aggregate_type(it->second->type)) {
+                    return slots.get_subpath(
+                        it->second, llvm::ArrayRef<FieldStep>(local->path).drop_front(plen),
+                        local->type);
+                }
+                return it->second;
+            }
+        }
+        return nullptr;
+    }
+
+    bool has_live_ancestor(const Slot* local) const {
+        if (!local || !local->var || local->path.empty()) return false;
+        for (size_t len = local->path.size(); len > 0; --len) {
+            const size_t plen = len - 1;
+            const Slot* prefix =
+                slots.get_slot(local->var, llvm::ArrayRef<FieldStep>(local->path).take_front(plen));
+            if (auto it = tracked_slots.find(prefix); it != tracked_slots.end()) {
+                return it->second != nullptr;
+            }
+        }
+        return false;
+    }
+
+    bool has_strict_descendant_entry(const Slot* local) const {
+        if (!local) return false;
+        for (const auto& [k, _] : tracked_slots) {
+            if (k != local && k->has_prefix(local)) return true;
+        }
+        return false;
+    }
+
+    const Slot* lookup_whole_slot(const Slot* local) const {
+        if (!local || has_strict_descendant_entry(local)) return nullptr;
+        return lookup_exact_or_ancestor_in(tracked_slots, local);
+    }
+
+    void erase_subtree(const Slot* local) {
+        if (!local) return;
+        llvm::SmallVector<const Slot*, 4> to_erase;
+        for (const auto& [k, _] : tracked_slots) {
+            if (k->has_prefix(local)) to_erase.push_back(k);
+        }
+        for (const Slot* k : to_erase) {
+            tracked_slots.erase(k);
+        }
+    }
+
+    void invalidate_local_slot(const Slot* local) {
+        if (!local) return;
+        erase_subtree(local);
+        if (has_live_ancestor(local)) {
+            tracked_slots[local] = nullptr;
+        }
+    }
+
+    TrackedMap intersect_tracked(const TrackedMap& a, const TrackedMap& b) const {
+        llvm::SmallVector<const Slot*, 8> keys;
+        llvm::SmallPtrSet<const Slot*, 8> seen;
+        for (const auto& [k, _] : a) {
+            if (seen.insert(k).second) keys.push_back(k);
+        }
+        for (const auto& [k, _] : b) {
+            if (seen.insert(k).second) keys.push_back(k);
+        }
+        std::sort(keys.begin(), keys.end(), [](const Slot* x, const Slot* y) {
+            if (x->path.size() != y->path.size()) return x->path.size() < y->path.size();
+            return x->id < y->id;
+        });
+        TrackedMap result;
+        for (const Slot* k : keys) {
+            const Slot* va = lookup_exact_or_ancestor_in(a, k);
+            const Slot* vb = lookup_exact_or_ancestor_in(b, k);
+            const Slot* vr = (va && va == vb) ? va : nullptr;
+            const Slot* cur = lookup_exact_or_ancestor_in(result, k);
+            if (vr != cur) {
+                result[k] = vr;
+            }
+        }
+        return result;
+    }
+
+    static void intersect_ref_map(RefMap& dst, const RefMap& other) {
+        llvm::SmallVector<const ValueDecl*, 4> to_erase;
+        for (const auto& [k, v] : dst) {
+            auto it = other.find(k);
+            if (it == other.end() || it->second != v) {
+                to_erase.push_back(k);
+            }
+        }
+        for (const ValueDecl* k : to_erase) {
+            dst.erase(k);
+        }
+    }
+
+    const Slot* resolve_local_slot(const Expr* expr, unsigned depth = 0) const {
+        if (!expr || depth > 16) return nullptr;
+        expr = strip_wrappers(expr);
+        if (!expr) return nullptr;
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            const ValueDecl* vd = ref->getDecl();
+            if (!vd) return nullptr;
+            if (auto it = ref_targets.find(vd); it != ref_targets.end()) {
+                return it->second;
+            }
+            if (const auto* bd = dyn_cast<BindingDecl>(vd)) {
+                if (const Expr* binding = bd->getBinding()) {
+                    return resolve_local_slot(binding, depth + 1);
+                }
+                return nullptr;
+            }
+            if (const auto* var = dyn_cast<VarDecl>(vd)) {
+                if (captured_vars.count(var) ||
+                    (current_op && is_in_current_fn(var, current_op) &&
+                     !var->getType()->isReferenceType())) {
+                    return slots.get_root(var);
+                }
+            }
+            return nullptr;
+        }
+        if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
+            if (const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
+                const Slot* base = nullptr;
+                if (!mem->isArrow()) {
+                    base = resolve_local_slot(mem->getBase(), depth + 1);
+                } else {
+                    const Expr* sub = strip_wrappers(mem->getBase());
+                    if (const auto* ref = dyn_cast_or_null<DeclRefExpr>(sub)) {
+                        if (auto it = ptr_targets.find(ref->getDecl()); it != ptr_targets.end()) {
+                            base = it->second;
+                        }
+                    }
+                }
+                if (base && is_trackable_aggregate_type(base->type)) {
+                    return slots.get_field(base, field);
+                }
+            }
+            return nullptr;
+        }
+        if (const auto* un = dyn_cast<UnaryOperator>(expr); un && un->getOpcode() == UO_Deref) {
+            const Expr* sub = strip_wrappers(un->getSubExpr());
+            if (const auto* ref = dyn_cast_or_null<DeclRefExpr>(sub)) {
+                if (auto it = ptr_targets.find(ref->getDecl()); it != ptr_targets.end()) {
+                    return it->second;
+                }
+            }
+            return nullptr;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
+            if (bin->getOpcode() == BO_Comma) return resolve_local_slot(bin->getRHS(), depth + 1);
+            if (bin->getOpcode() == BO_Assign) return resolve_local_slot(bin->getLHS(), depth + 1);
+            return nullptr;
+        }
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
+            op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
+            return resolve_local_slot(op->getArg(0), depth + 1);
+        }
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (callee && is_global_or_std_ns(callee) && callee->getIdentifier() &&
+                callee->getName() == "get" && call->getNumArgs() == 1) {
+                if (const auto* targs = callee->getTemplateSpecializationArgs();
+                    targs && targs->size() >= 1 &&
+                    targs->get(0).getKind() == TemplateArgument::Integral) {
+                    const llvm::APSInt idx = targs->get(0).getAsIntegral();
+                    if (const Slot* base = resolve_local_slot(call->getArg(0), depth + 1)) {
+                        if (is_trackable_aggregate_type(base->type)) {
+                            if (const CXXRecordDecl* rec = base->type->getAsCXXRecordDecl();
+                                rec && is_global_or_std_ns(rec) && rec->getIdentifier() &&
+                                rec->getName() == "pair") {
+                                unsigned fi = 0;
+                                for (const FieldDecl* field : rec->fields()) {
+                                    if (field->isUnnamedBitField()) continue;
+                                    if (idx == fi) return slots.get_field(base, field);
+                                    ++fi;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    TrackedSubtree snapshot_local_slot(const Slot* src) const {
+        TrackedSubtree snap;
+        if (!src) return snap;
+        snap.root_value = lookup_exact_or_ancestor_in(tracked_slots, src);
+        for (const auto& [k, v] : tracked_slots) {
+            if (k != src && k->has_prefix(src)) {
+                llvm::SmallVector<FieldStep, 4> rel(k->path.begin() + src->path.size(),
+                                                    k->path.end());
+                snap.overrides.push_back({std::move(rel), v});
+            }
+        }
+        return snap;
+    }
+
+    void append_prefixed_subtree(TrackedSubtree& dst,
+                                 const FieldDecl* field,
+                                 const TrackedSubtree& sub) const {
+        if (!field) return;
+        if (sub.root_value) {
+            llvm::SmallVector<FieldStep, 4> path;
+            path.push_back(FieldStep{field, -1});
+            dst.overrides.push_back({std::move(path), sub.root_value});
+        }
+        for (const auto& [rel, val] : sub.overrides) {
+            llvm::SmallVector<FieldStep, 4> path;
+            path.push_back(FieldStep{field, -1});
+            path.append(rel.begin(), rel.end());
+            dst.overrides.push_back({std::move(path), val});
+        }
+    }
+
+    TrackedSubtree snapshot_expr(const Expr* expr, unsigned depth = 0) const {
+        TrackedSubtree snap;
+        if (!expr || depth > 8) return snap;
+        expr = strip_wrappers(expr);
+        if (!expr) return snap;
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
+                return snapshot_expr(cast_expr->getSubExpr(), depth + 1);
+            }
+            return snap;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
+            if (bin->getOpcode() == BO_Comma) return snapshot_expr(bin->getRHS(), depth + 1);
+            if (bin->getOpcode() == BO_Assign) return snapshot_expr(bin->getLHS(), depth + 1);
+            return snap;
+        }
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
+            op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
+            return snapshot_expr(op->getArg(0), depth + 1);
+        }
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (callee && is_global_or_std_ns(callee) && callee->getIdentifier() &&
+                callee->getName() == "exchange" && call->getNumArgs() >= 1) {
+                if (auto it = exchange_old_subtrees.find(call); it != exchange_old_subtrees.end()) {
+                    return it->second;
+                }
+            }
+        }
+        if (const Slot* src_local = resolve_local_slot(expr)) {
+            return snapshot_local_slot(src_local);
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            const CXXConstructorDecl* decl = ctor->getConstructor();
+            if (decl && !is_raii_class(decl->getParent())) {
+                if (ctor->getNumArgs() == 1 && is_fieldwise_identity_copy_or_move_ctor(decl)) {
+                    return snapshot_expr(ctor->getArg(0), depth + 1);
+                }
+                const CXXRecordDecl* rec = decl->getParent();
+                if (rec && is_global_or_std_ns(rec) && rec->getIdentifier() &&
+                    rec->getName() == "pair" && ctor->getNumArgs() == 2 &&
+                    is_trackable_aggregate_type(ctor->getType())) {
+                    unsigned fi = 0;
+                    for (const FieldDecl* field : rec->fields()) {
+                        if (field->isUnnamedBitField()) continue;
+                        if (fi >= 2) break;
+                        append_prefixed_subtree(snap, field,
+                                                snapshot_expr(ctor->getArg(fi), depth + 1));
+                        ++fi;
+                    }
+                    return snap;
+                }
+            }
+            return snap;
+        }
+        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
+            const InitListExpr* sem =
+                (init_list->isSyntacticForm() && init_list->getSemanticForm())
+                    ? init_list->getSemanticForm()
+                    : init_list;
+            if (is_trackable_aggregate_type(sem->getType())) {
+                if (const CXXRecordDecl* rec = sem->getType()->getAsCXXRecordDecl();
+                    rec && rec->getNumBases() == 0) {
+                    unsigned fi = 0;
+                    for (const FieldDecl* field : rec->fields()) {
+                        if (field->isUnnamedBitField()) continue;
+                        if (fi >= sem->getNumInits()) break;
+                        append_prefixed_subtree(snap, field,
+                                                snapshot_expr(sem->getInit(fi), depth + 1));
+                        ++fi;
+                    }
+                    return snap;
+                }
+            }
+            return snap;
+        }
+        if (const Slot* outer = resolve_tracked(expr)) {
+            snap.root_value = outer;
+        }
+        return snap;
+    }
+
+    void install_subtree(const Slot* dst, const TrackedSubtree& snap) {
+        if (!dst) return;
+        invalidate_local_slot(dst);
+        if (snap.root_value) {
+            tracked_slots[dst] = snap.root_value;
+        }
+        for (const auto& [rel, val] : snap.overrides) {
+            const Slot* sub = slots.get_subpath(dst, rel);
+            if (!sub) continue;
+            if (val) {
+                tracked_slots[sub] = val;
+            } else if (has_live_ancestor(sub)) {
+                tracked_slots[sub] = nullptr;
+            }
+        }
+    }
+
+    const Slot* lookup_in_subtree(const TrackedSubtree& snap,
+                                  llvm::ArrayRef<FieldStep> rel,
+                                  QualType field_ty) const {
+        for (size_t len = rel.size(); len > 0; --len) {
+            llvm::ArrayRef<FieldStep> prefix = rel.take_front(len);
+            for (const auto& [k, v] : snap.overrides) {
+                if (k.size() == prefix.size() &&
+                    std::equal(k.begin(), k.end(), prefix.begin())) {
+                    if (!v) return nullptr;
+                    if (len == rel.size()) return v;
+                    if (is_trackable_aggregate_type(v->type)) {
+                        return slots.get_subpath(v, rel.drop_front(len), field_ty);
+                    }
+                    return v;
+                }
+            }
+        }
+        if (!snap.root_value) return nullptr;
+        if (rel.empty()) return snap.root_value;
+        if (is_trackable_aggregate_type(snap.root_value->type)) {
+            return slots.get_subpath(snap.root_value, rel, field_ty);
+        }
+        return snap.root_value;
+    }
+
+    void collect_tracked_in_subtree(const TrackedSubtree& snap,
+                                    QualType cur_ty,
+                                    llvm::SmallVectorImpl<FieldStep>& rel_prefix,
+                                    llvm::SmallVectorImpl<const Slot*>& out,
+                                    unsigned depth = 0) const {
+        if (depth > 8) return;
+        bool has_strict_override = false;
+        for (const auto& [k, _] : snap.overrides) {
+            if (k.size() > rel_prefix.size() &&
+                std::equal(rel_prefix.begin(), rel_prefix.end(), k.begin())) {
+                has_strict_override = true;
+                break;
+            }
+        }
+        if (!has_strict_override) {
+            if (const Slot* s = lookup_in_subtree(snap, rel_prefix, cur_ty)) {
+                out.push_back(s);
+            }
+            return;
+        }
+        if (!is_trackable_aggregate_type(cur_ty)) return;
+        const CXXRecordDecl* rec = cur_ty->getAsCXXRecordDecl();
+        if (!rec) return;
+        for (const FieldDecl* field : rec->fields()) {
+            if (field->isUnnamedBitField()) continue;
+            rel_prefix.push_back(FieldStep{field, -1});
+            collect_tracked_in_subtree(snap, field->getType(), rel_prefix, out, depth + 1);
+            rel_prefix.pop_back();
+        }
+    }
+
+    void collect_tracked_in_local_slot(const Slot* local,
+                                       llvm::SmallVectorImpl<const Slot*>& out,
+                                       unsigned depth = 0) const {
+        if (!local || depth > 8) return;
+        if (!has_strict_descendant_entry(local)) {
+            if (const Slot* s = lookup_exact_or_ancestor_in(tracked_slots, local)) {
+                out.push_back(s);
+            }
+            return;
+        }
+        if (!is_trackable_aggregate_type(local->type)) return;
+        const CXXRecordDecl* rec = local->type->getAsCXXRecordDecl();
+        if (!rec) return;
+        for (const FieldDecl* field : rec->fields()) {
+            if (field->isUnnamedBitField()) continue;
+            collect_tracked_in_local_slot(slots.get_field(local, field), out, depth + 1);
+        }
     }
 
     void mark_releasing_lambda_type(QualType qt) {
@@ -3390,30 +3886,6 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
             }
             return nullptr;
         }
-        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
-            if (const ValueDecl* vd = ref->getDecl()) {
-                if (auto it = tracked.find(vd); it != tracked.end()) {
-                    return it->second;
-                }
-                if (const auto* bd = dyn_cast<BindingDecl>(vd)) {
-                    if (const Expr* binding = bd->getBinding()) {
-                        return resolve_tracked(binding);
-                    }
-                }
-            }
-            return nullptr;
-        }
-        if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
-            if (const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
-                if (const Slot* base = resolve_tracked(mem->getBase())) {
-                    if (is_trackable_aggregate_type(base->type)) {
-                        return slots.get_field(base, field);
-                    }
-                    return base;
-                }
-            }
-            return nullptr;
-        }
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
             if (bin->getOpcode() == BO_Comma) return resolve_tracked(bin->getRHS());
             if (bin->getOpcode() == BO_Assign) return resolve_tracked(bin->getLHS());
@@ -3439,24 +3911,59 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
             const FunctionDecl* callee = call->getDirectCallee();
             if (callee && is_global_or_std_ns(callee) && callee->getIdentifier()) {
                 if (callee->getName() == "exchange" && call->getNumArgs() >= 1) {
+                    if (auto it = exchange_old_subtrees.find(call);
+                        it != exchange_old_subtrees.end()) {
+                        return it->second.overrides.empty() ? it->second.root_value : nullptr;
+                    }
                     return resolve_tracked(call->getArg(0));
                 }
-                if (callee->getName() == "get" && call->getNumArgs() == 1) {
-                    if (const auto* targs = callee->getTemplateSpecializationArgs();
-                        targs && targs->size() >= 1 &&
-                        targs->get(0).getKind() == TemplateArgument::Integral) {
-                        const llvm::APSInt idx = targs->get(0).getAsIntegral();
-                        if (const Slot* base = resolve_tracked(call->getArg(0))) {
-                            if (is_trackable_aggregate_type(base->type)) {
-                                if (const CXXRecordDecl* rec = base->type->getAsCXXRecordDecl();
-                                    rec && is_global_or_std_ns(rec) && rec->getIdentifier() &&
-                                    rec->getName() == "pair") {
-                                    unsigned fi = 0;
-                                    for (const FieldDecl* field : rec->fields()) {
-                                        if (field->isUnnamedBitField()) continue;
-                                        if (idx == fi) return slots.get_field(base, field);
-                                        ++fi;
-                                    }
+            }
+        }
+        if (const Slot* local = resolve_local_slot(expr)) {
+            return lookup_whole_slot(local);
+        }
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const ValueDecl* vd = ref->getDecl()) {
+                if (auto it = temp_ref_tracked.find(vd); it != temp_ref_tracked.end()) {
+                    return it->second;
+                }
+                if (const auto* bd = dyn_cast<BindingDecl>(vd)) {
+                    if (const Expr* binding = bd->getBinding()) {
+                        return resolve_tracked(binding);
+                    }
+                }
+            }
+            return nullptr;
+        }
+        if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
+            if (const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
+                if (const Slot* base = resolve_tracked(mem->getBase())) {
+                    if (is_trackable_aggregate_type(base->type)) {
+                        return slots.get_field(base, field);
+                    }
+                    return base;
+                }
+            }
+            return nullptr;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (callee && is_global_or_std_ns(callee) && callee->getIdentifier() &&
+                callee->getName() == "get" && call->getNumArgs() == 1) {
+                if (const auto* targs = callee->getTemplateSpecializationArgs();
+                    targs && targs->size() >= 1 &&
+                    targs->get(0).getKind() == TemplateArgument::Integral) {
+                    const llvm::APSInt idx = targs->get(0).getAsIntegral();
+                    if (const Slot* base = resolve_tracked(call->getArg(0))) {
+                        if (is_trackable_aggregate_type(base->type)) {
+                            if (const CXXRecordDecl* rec = base->type->getAsCXXRecordDecl();
+                                rec && is_global_or_std_ns(rec) && rec->getIdentifier() &&
+                                rec->getName() == "pair") {
+                                unsigned fi = 0;
+                                for (const FieldDecl* field : rec->fields()) {
+                                    if (field->isUnnamedBitField()) continue;
+                                    if (idx == fi) return slots.get_field(base, field);
+                                    ++fi;
                                 }
                             }
                         }
@@ -3477,12 +3984,22 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
             return;
         }
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            if (auto it = exchange_old_subtrees.find(call); it != exchange_old_subtrees.end()) {
+                llvm::SmallVector<FieldStep, 4> rel_prefix;
+                collect_tracked_in_subtree(it->second, call->getType().getNonReferenceType(),
+                                           rel_prefix, out);
+                return;
+            }
             if (const LambdaCaptureSummary* sum = lookup_lambda_call_summary(call)) {
                 for (const Slot* s : sum->ref_returned_slots) {
                     out.push_back(s);
                 }
                 return;
             }
+        }
+        if (const Slot* local = resolve_local_slot(expr)) {
+            collect_tracked_in_local_slot(local, out);
+            return;
         }
         if (allow_addr_of) {
             if (const auto* un = dyn_cast<UnaryOperator>(expr);
@@ -3515,7 +4032,11 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
             return;
         }
         if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
-            for (const Expr* init : init_list->inits()) {
+            const InitListExpr* sem =
+                (init_list->isSyntacticForm() && init_list->getSemanticForm())
+                    ? init_list->getSemanticForm()
+                    : init_list;
+            for (const Expr* init : sem->inits()) {
                 collect_tracked_in_expr(init, out, false);
             }
             return;
@@ -3568,32 +4089,107 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
         }
     }
 
-    void handle_assign(const Expr* lhs, const Expr* rhs) {
-        lhs = strip_wrappers(lhs);
-        if (!lhs || !rhs) return;
-        if (const auto* ref = dyn_cast<DeclRefExpr>(lhs)) {
-            if (const auto* lhs_vd = dyn_cast<VarDecl>(ref->getDecl())) {
-                if (current_op && is_in_current_fn(lhs_vd, current_op) &&
-                    !lhs_vd->getType()->isReferenceType()) {
-                    if (const Slot* outer = resolve_tracked(rhs)) {
-                        tracked[lhs_vd] = outer;
-                    }
-                    return;
+    void invalidate_mutated_arg(const ParmVarDecl* param, const Expr* raw_arg) {
+        if (!param || !raw_arg) return;
+        const QualType pty = param->getType();
+        const Expr* arg = strip_wrappers(raw_arg);
+        if (!arg) return;
+        if (pty->isLValueReferenceType() && !pty.getNonReferenceType().isConstQualified()) {
+            if (const Slot* arg_slot = resolve_local_slot(arg)) {
+                invalidate_local_slot(arg_slot);
+            }
+        } else if (pty->isPointerType() && !pty->getPointeeType().isConstQualified()) {
+            if (const auto* un = dyn_cast<UnaryOperator>(arg);
+                un && un->getOpcode() == UO_AddrOf) {
+                if (const Slot* arg_slot = resolve_local_slot(un->getSubExpr())) {
+                    invalidate_local_slot(arg_slot);
+                }
+            } else if (const auto* ref = dyn_cast<DeclRefExpr>(arg)) {
+                if (auto it = ptr_targets.find(ref->getDecl()); it != ptr_targets.end()) {
+                    invalidate_local_slot(it->second);
                 }
             }
         }
-        if (const Slot* lhs_slot = resolve_tracked(lhs)) {
-            llvm::SmallVector<const Slot*, 4> rhs_slots;
-            collect_tracked_in_expr(rhs, rhs_slots, false);
-            for (const Slot* s : rhs_slots) {
-                if (s != lhs_slot) releasing.insert(s);
+    }
+
+    void handle_assign(const Expr* lhs, const Expr* rhs) {
+        lhs = strip_wrappers(lhs);
+        if (!lhs || !rhs) return;
+
+        // Update local pointer alias tracking when reassigning a local pointer variable.
+        if (const auto* ref = dyn_cast<DeclRefExpr>(lhs)) {
+            if (const auto* lhs_vd = dyn_cast<VarDecl>(ref->getDecl());
+                lhs_vd && current_op && is_in_current_fn(lhs_vd, current_op) &&
+                lhs_vd->getType()->isPointerType()) {
+                const Expr* stripped_rhs = strip_wrappers(rhs);
+                if (const auto* un = dyn_cast_or_null<UnaryOperator>(stripped_rhs);
+                    un && un->getOpcode() == UO_AddrOf) {
+                    if (const Slot* target = resolve_local_slot(un->getSubExpr())) {
+                        ptr_targets[lhs_vd] = target;
+                        invalidate_local_slot(slots.get_root(lhs_vd));
+                        return;
+                    }
+                } else if (const auto* rhs_ref = dyn_cast_or_null<DeclRefExpr>(stripped_rhs)) {
+                    if (auto it = ptr_targets.find(rhs_ref->getDecl()); it != ptr_targets.end()) {
+                        ptr_targets[lhs_vd] = it->second;
+                        invalidate_local_slot(slots.get_root(lhs_vd));
+                        return;
+                    }
+                }
+                ptr_targets.erase(lhs_vd);
             }
+        }
+
+        if (const Slot* lhs_local = resolve_local_slot(lhs)) {
+            TrackedSubtree rhs_snap = snapshot_expr(rhs);
+            if (!is_lambda_local_slot(lhs_local)) {
+                // Assigning a different tracked handle into an outer captured by-ref slot
+                // transfers/escapes the RHS handle back to the enclosing scope.
+                llvm::SmallVector<const Slot*, 4> lhs_cur_slots;
+                collect_tracked_in_local_slot(lhs_local, lhs_cur_slots);
+                llvm::SmallVector<const Slot*, 4> rhs_slots;
+                collect_tracked_in_expr(rhs, rhs_slots, false);
+                for (const Slot* s : rhs_slots) {
+                    bool already_in_lhs = false;
+                    for (const Slot* cur : lhs_cur_slots) {
+                        if (s == cur || s->has_prefix(cur)) {
+                            already_in_lhs = true;
+                            break;
+                        }
+                    }
+                    if (!already_in_lhs) releasing.insert(s);
+                }
+            }
+            install_subtree(lhs_local, rhs_snap);
             return;
         }
+
         // Assigning a captured handle into a global, member, array, dereferenced pointer,
         // or another outer captured reference transfers/escapes it.
         mark_releasing_expr(rhs, false);
         mark_releasing_lambda_expr(rhs);
+    }
+
+    void handle_swap(const Expr* a, const Expr* b) {
+        const Slot* la = resolve_local_slot(a);
+        const Slot* lb = resolve_local_slot(b);
+        if (la && lb) {
+            TrackedSubtree sa = snapshot_local_slot(la);
+            TrackedSubtree sb = snapshot_local_slot(lb);
+            install_subtree(la, sb);
+            install_subtree(lb, sa);
+            return;
+        }
+        if (la) {
+            mark_releasing_expr(a, false);
+            invalidate_local_slot(la);
+            return;
+        }
+        if (lb) {
+            mark_releasing_expr(b, false);
+            invalidate_local_slot(lb);
+            return;
+        }
     }
 
     void summarize_nested_lambda(const LambdaExpr* nested) {
@@ -3664,8 +4260,25 @@ public:
         : current_op(current_op),
           root_lam(root_lam),
           slots(slots),
-          known_summaries(known_summaries),
-          tracked(initial_tracked) {}
+          known_summaries(known_summaries) {
+        for (const auto& [vd, outer] : initial_tracked) {
+            if (!vd || !outer) continue;
+            captured_vars.insert(vd);
+            if (const auto* var = dyn_cast<VarDecl>(vd)) {
+                tracked_slots[slots.get_root(var)] = outer;
+            }
+        }
+        for (const auto& [vd, outer] : initial_tracked) {
+            if (!vd || !outer) continue;
+            if (const auto* bd = dyn_cast<BindingDecl>(vd)) {
+                ref_targets[bd] = outer;
+                if (outer->var) captured_vars.insert(outer->var);
+                if (lookup_exact_or_ancestor_in(tracked_slots, outer) != outer) {
+                    tracked_slots[outer] = outer;
+                }
+            }
+        }
+    }
 
     // Traverse children before visiting parent expressions so inline nested lambdas
     // (e.g., immediately-invoked `[&]{...}()`, `return [&]{...};`, `ScopeGuard([&]{...})`)
@@ -3718,6 +4331,162 @@ public:
         return true;
     }
 
+    bool TraverseIfStmt(IfStmt* s) {
+        if (!s) return true;
+        if (Stmt* init = s->getInit()) TraverseStmt(init);
+        if (VarDecl* cond_var = s->getConditionVariable()) TraverseDecl(cond_var);
+        if (Expr* cond = s->getCond()) TraverseStmt(cond);
+        auto saved_tracked = tracked_slots;
+        auto saved_ptrs = ptr_targets;
+        bool then_exits = false;
+        if (Stmt* th = s->getThen()) {
+            TraverseStmt(th);
+            then_exits = stmt_definitely_exits(th);
+        }
+        auto then_tracked = std::move(tracked_slots);
+        auto then_ptrs = std::move(ptr_targets);
+
+        tracked_slots = std::move(saved_tracked);
+        ptr_targets = std::move(saved_ptrs);
+        bool else_exits = false;
+        if (Stmt* el = s->getElse()) {
+            TraverseStmt(el);
+            else_exits = stmt_definitely_exits(el);
+        }
+        if (then_exits && else_exits) {
+            tracked_slots.clear();
+            ptr_targets.clear();
+        } else if (then_exits) {
+            // Only the else branch falls through; keep current state.
+        } else if (else_exits) {
+            tracked_slots = std::move(then_tracked);
+            ptr_targets = std::move(then_ptrs);
+        } else {
+            tracked_slots = intersect_tracked(then_tracked, tracked_slots);
+            intersect_ref_map(ptr_targets, then_ptrs);
+        }
+        return true;
+    }
+
+    bool TraverseConditionalOperator(ConditionalOperator* op) {
+        if (!op) return true;
+        if (Expr* cond = op->getCond()) TraverseStmt(cond);
+        auto saved_tracked = tracked_slots;
+        auto saved_ptrs = ptr_targets;
+        if (Expr* t = op->getTrueExpr()) TraverseStmt(t);
+        auto then_tracked = std::move(tracked_slots);
+        auto then_ptrs = std::move(ptr_targets);
+        tracked_slots = std::move(saved_tracked);
+        ptr_targets = std::move(saved_ptrs);
+        if (Expr* f = op->getFalseExpr()) TraverseStmt(f);
+        tracked_slots = intersect_tracked(then_tracked, tracked_slots);
+        intersect_ref_map(ptr_targets, then_ptrs);
+        return true;
+    }
+
+    bool TraverseBinaryOperator(BinaryOperator* bin) {
+        if (!bin) return true;
+        if (bin->getOpcode() == BO_LAnd || bin->getOpcode() == BO_LOr) {
+            if (Expr* lhs = bin->getLHS()) TraverseStmt(lhs);
+            auto saved_tracked = tracked_slots;
+            auto saved_ptrs = ptr_targets;
+            if (Expr* rhs = bin->getRHS()) TraverseStmt(rhs);
+            tracked_slots = intersect_tracked(saved_tracked, tracked_slots);
+            intersect_ref_map(ptr_targets, saved_ptrs);
+            return true;
+        }
+        return RecursiveASTVisitor::TraverseBinaryOperator(bin);
+    }
+
+    bool TraverseWhileStmt(WhileStmt* s) {
+        if (!s) return true;
+        if (VarDecl* cv = s->getConditionVariable()) TraverseDecl(cv);
+        if (Expr* cond = s->getCond()) TraverseStmt(cond);
+        auto pre_tracked = tracked_slots;
+        auto pre_ptrs = ptr_targets;
+        if (Stmt* body = s->getBody()) TraverseStmt(body);
+        tracked_slots = intersect_tracked(pre_tracked, tracked_slots);
+        intersect_ref_map(ptr_targets, pre_ptrs);
+        return true;
+    }
+
+    bool TraverseForStmt(ForStmt* s) {
+        if (!s) return true;
+        if (Stmt* init = s->getInit()) TraverseStmt(init);
+        if (VarDecl* cv = s->getConditionVariable()) TraverseDecl(cv);
+        if (Expr* cond = s->getCond()) TraverseStmt(cond);
+        auto pre_tracked = tracked_slots;
+        auto pre_ptrs = ptr_targets;
+        if (Stmt* body = s->getBody()) TraverseStmt(body);
+        if (Expr* inc = s->getInc()) TraverseStmt(inc);
+        tracked_slots = intersect_tracked(pre_tracked, tracked_slots);
+        intersect_ref_map(ptr_targets, pre_ptrs);
+        return true;
+    }
+
+    bool TraverseCXXForRangeStmt(CXXForRangeStmt* s) {
+        if (!s) return true;
+        if (Stmt* init = s->getInit()) TraverseStmt(init);
+        if (Stmt* range = s->getRangeStmt()) TraverseStmt(range);
+        if (Stmt* begin = s->getBeginStmt()) TraverseStmt(begin);
+        if (Stmt* end = s->getEndStmt()) TraverseStmt(end);
+        if (Expr* cond = s->getCond()) TraverseStmt(cond);
+        auto pre_tracked = tracked_slots;
+        auto pre_ptrs = ptr_targets;
+        if (Stmt* loop_var = s->getLoopVarStmt()) TraverseStmt(loop_var);
+        if (Stmt* body = s->getBody()) TraverseStmt(body);
+        if (Expr* inc = s->getInc()) TraverseStmt(inc);
+        tracked_slots = intersect_tracked(pre_tracked, tracked_slots);
+        intersect_ref_map(ptr_targets, pre_ptrs);
+        return true;
+    }
+
+    bool TraverseSwitchStmt(SwitchStmt* s) {
+        if (!s) return true;
+        if (Stmt* init = s->getInit()) TraverseStmt(init);
+        if (VarDecl* cv = s->getConditionVariable()) TraverseDecl(cv);
+        if (Expr* cond = s->getCond()) TraverseStmt(cond);
+        auto pre_tracked = tracked_slots;
+        auto pre_ptrs = ptr_targets;
+        if (auto* cs = dyn_cast_or_null<CompoundStmt>(s->getBody())) {
+            auto exit_tracked = pre_tracked;
+            auto exit_ptrs = pre_ptrs;
+            bool prev_exited = true;
+            for (Stmt* child : cs->body()) {
+                if (isa<SwitchCase>(child)) {
+                    if (prev_exited) {
+                        tracked_slots = pre_tracked;
+                        ptr_targets = pre_ptrs;
+                    } else {
+                        tracked_slots = intersect_tracked(tracked_slots, pre_tracked);
+                        intersect_ref_map(ptr_targets, pre_ptrs);
+                    }
+                }
+                TraverseStmt(child);
+                if (stmt_definitely_returns(child)) {
+                    prev_exited = true;
+                } else if (stmt_definitely_exits(child)) {
+                    exit_tracked = intersect_tracked(exit_tracked, tracked_slots);
+                    intersect_ref_map(exit_ptrs, ptr_targets);
+                    prev_exited = true;
+                } else {
+                    prev_exited = false;
+                }
+            }
+            if (!prev_exited) {
+                exit_tracked = intersect_tracked(exit_tracked, tracked_slots);
+                intersect_ref_map(exit_ptrs, ptr_targets);
+            }
+            tracked_slots = std::move(exit_tracked);
+            ptr_targets = std::move(exit_ptrs);
+        } else if (Stmt* body = s->getBody()) {
+            TraverseStmt(body);
+            tracked_slots = intersect_tracked(pre_tracked, tracked_slots);
+            intersect_ref_map(ptr_targets, pre_ptrs);
+        }
+        return true;
+    }
+
     bool VisitVarDecl(VarDecl* vd) {
         if (!vd || !vd->hasInit()) return true;
         if (!vd->hasLocalStorage()) {
@@ -3725,22 +4494,77 @@ public:
             mark_releasing_lambda_expr(vd->getInit());
             return true;
         }
-        if (const Slot* outer = resolve_tracked(vd->getInit())) {
-            tracked[vd] = outer;
+        const Expr* init = strip_wrappers(vd->getInit());
+        if (vd->getType()->isReferenceType()) {
+            if (const Slot* target = resolve_local_slot(init)) {
+                ref_targets[vd] = target;
+            } else if (const Slot* outer = resolve_tracked(init)) {
+                temp_ref_tracked[vd] = outer;
+            }
+            return true;
+        }
+        if (vd->getType()->isPointerType()) {
+            if (const auto* un = dyn_cast_or_null<UnaryOperator>(init);
+                un && un->getOpcode() == UO_AddrOf) {
+                if (const Slot* target = resolve_local_slot(un->getSubExpr())) {
+                    ptr_targets[vd] = target;
+                    return true;
+                }
+            } else if (const auto* ref = dyn_cast_or_null<DeclRefExpr>(init)) {
+                if (auto it = ptr_targets.find(ref->getDecl()); it != ptr_targets.end()) {
+                    ptr_targets[vd] = it->second;
+                    return true;
+                }
+            }
+        }
+        if (current_op && is_in_current_fn(vd, current_op)) {
+            TrackedSubtree snap = snapshot_expr(vd->getInit());
+            if (!snap.empty()) {
+                install_subtree(slots.get_root(vd), snap);
+            }
         }
         return true;
     }
 
     bool VisitBinaryOperator(BinaryOperator* bin) {
-        if (bin && bin->getOpcode() == BO_Assign) {
+        if (!bin) return true;
+        if (bin->getOpcode() == BO_Assign) {
             handle_assign(bin->getLHS(), bin->getRHS());
+        } else if (bin->isCompoundAssignmentOp()) {
+            const Expr* lhs = strip_wrappers(bin->getLHS());
+            if (const auto* ref = dyn_cast_or_null<DeclRefExpr>(lhs)) {
+                ptr_targets.erase(ref->getDecl());
+            }
+            if (const Slot* lhs_local = resolve_local_slot(lhs)) {
+                invalidate_local_slot(lhs_local);
+            }
+        }
+        return true;
+    }
+
+    bool VisitUnaryOperator(UnaryOperator* un) {
+        if (un && un->isIncrementDecrementOp()) {
+            const Expr* sub = strip_wrappers(un->getSubExpr());
+            if (const auto* ref = dyn_cast_or_null<DeclRefExpr>(sub)) {
+                ptr_targets.erase(ref->getDecl());
+            }
+            if (const Slot* sub_local = resolve_local_slot(sub)) {
+                invalidate_local_slot(sub_local);
+            }
         }
         return true;
     }
 
     bool VisitCXXOperatorCallExpr(CXXOperatorCallExpr* op) {
-        if (op && op->getOperator() == OO_Equal && op->getNumArgs() >= 2) {
+        if (!op) return true;
+        if (op->getOperator() == OO_Equal && op->getNumArgs() >= 2) {
             handle_assign(op->getArg(0), op->getArg(1));
+        } else if ((op->isAssignmentOp() || op->getOperator() == OO_PlusPlus ||
+                    op->getOperator() == OO_MinusMinus) &&
+                   op->getNumArgs() >= 1) {
+            if (const Slot* lhs_local = resolve_local_slot(op->getArg(0))) {
+                invalidate_local_slot(lhs_local);
+            }
         }
         return true;
     }
@@ -3778,6 +4602,21 @@ public:
             return true;
         }
 
+        if (is_global_or_std_ns(callee) && callee->getIdentifier()) {
+            if (callee->getName() == "exchange" && call->getNumArgs() >= 2) {
+                exchange_old_subtrees[call] = snapshot_expr(call->getArg(0));
+                handle_assign(call->getArg(0), call->getArg(1));
+                return true;
+            }
+            if (callee->getName() == "swap" && call->getNumArgs() == 2) {
+                handle_swap(call->getArg(0), call->getArg(1));
+                return true;
+            }
+            if (callee->getName() == "get" && call->getNumArgs() == 1) {
+                return true;
+            }
+        }
+
         if (!builtin_release_kind(callee).empty() && call->getNumArgs() >= 1) {
             mark_releasing_expr(call->getArg(0), false);
         }
@@ -3803,6 +4642,42 @@ public:
             for (unsigned a = 1; a < op->getNumArgs(); ++a) {
                 mark_releasing_expr(op->getArg(a), true);
             }
+            return true;
+        }
+
+        // VisitCXXOperatorCallExpr handles operator=, compound assignments, and ++/-- right
+        // after VisitCallExpr; do not pre-invalidate their operands here.
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call)) {
+            if (op->isAssignmentOp() || op->getOperator() == OO_PlusPlus ||
+                op->getOperator() == OO_MinusMinus) {
+                return true;
+            }
+        }
+
+        // Handle explicit `obj.operator=(rhs)` member calls just like `obj = rhs`.
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+            const CXXMethodDecl* md = mcall->getMethodDecl();
+            if (md && !md->isStatic() && md->getOverloadedOperator() == OO_Equal &&
+                mcall->getNumArgs() >= 1) {
+                handle_assign(mcall->getImplicitObjectArgument(), mcall->getArg(0));
+                return true;
+            }
+            if (md && !md->isConst() && !md->isStatic() &&
+                md->getOverloadedOperator() != OO_Call) {
+                if (const Slot* obj_slot =
+                        resolve_local_slot(mcall->getImplicitObjectArgument())) {
+                    invalidate_local_slot(obj_slot);
+                }
+            }
+        }
+
+        // Passing a tracked local/captured slot by non-const lvalue reference or via `&slot` to
+        // a non-const pointer parameter may overwrite its value.
+        if (!lookup_lambda_call_summary(call)) {
+            for (unsigned p = 0; p < callee->getNumParams() && (p + offset) < call->getNumArgs();
+                 ++p) {
+                invalidate_mutated_arg(callee->getParamDecl(p), call->getArg(p + offset));
+            }
         }
         return true;
     }
@@ -3825,6 +4700,10 @@ public:
                          !find_param_annotation(decl, i, kEscapePrefix).empty());
             if (raii || annotated) {
                 mark_releasing_expr(ctor->getArg(i), annotated);
+            }
+            if (decl && !is_lambda_copy_or_move && !is_identity_copy_or_move &&
+                i < decl->getNumParams()) {
+                invalidate_mutated_arg(decl->getParamDecl(i), ctor->getArg(i));
             }
         }
         return true;

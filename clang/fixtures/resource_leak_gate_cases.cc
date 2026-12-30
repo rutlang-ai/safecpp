@@ -8004,3 +8004,847 @@ void bad_r21_deep_nesting_sibling_wrapper_uninvoked() {
     };
     l1();
 }  // expected-warning {{resource handle leaked without release}}
+
+// ============================================================================
+// Round 22: Invalidate overwritten aliases in lambda lifecycle summaries
+// ============================================================================
+
+namespace std {
+template <typename T>
+void swap(T& a, T& b) noexcept {
+    T tmp = std::move(a);
+    a = std::move(b);
+    b = std::move(tmp);
+}
+}  // namespace std
+
+static FdPair g_pair_r22{-1, -1};
+void overwrite_ptr_r22(int* p);
+void overwrite_ref_r22(int& r);
+void inspect_const_ptr_r22(const int* p);
+void inspect_const_ref_r22(const int& r);
+void read_val_r22(int x);
+
+struct MutHolderR22 {
+    int fd = -1;
+    void reset() { fd = -1; }
+    int peek() const { return fd; }
+};
+
+void ok_r22_lambda_alias_valid_patterns(bool cond) {
+    {
+        // Release before overwrite still marks fd released.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            int copy = fd;
+            close(copy);
+            copy = -1;
+        };
+        cleanup();
+    }
+    {
+        // Untracked local later assigned tracked fd releases fd.
+        int fd = open("b", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            int copy = -1;
+            copy = fd;
+            close(copy);
+        };
+        cleanup();
+    }
+    {
+        // Copy captured fd, reset captured fd, then close local copy.
+        int fd = open("c", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            int tmp = fd;
+            fd = -1;
+            close(tmp);
+        };
+        cleanup();
+    }
+    {
+        // Close captured fd, then reset captured fd.
+        int fd = open("d", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            close(fd);
+            fd = -1;
+        };
+        cleanup();
+    }
+    {
+        // std::exchange return value consumed directly, via local, or returned.
+        int fd1 = open("e1", 0);
+        if (fd1 < 0) return;
+        auto c1 = [&fd1] { close(std::exchange(fd1, -1)); };
+        c1();
+
+        int fd2 = open("e2", 0);
+        if (fd2 < 0) return;
+        auto c2 = [&fd2] {
+            int tmp = std::exchange(fd2, -1);
+            close(tmp);
+        };
+        c2();
+
+        int fd3 = open("e3", 0);
+        if (fd3 < 0) return;
+        auto c3 = [&fd3] {
+            int copy = fd3;
+            close(std::exchange(copy, -1));
+        };
+        c3();
+
+        int fd4 = open("e4", 0);
+        if (fd4 < 0) return;
+        auto c4 = [&fd4] {
+            int copy = -1;
+            (void)std::exchange(copy, fd4);
+            close(copy);
+        };
+        c4();
+
+        int fd5 = open("e5", 0);
+        if (fd5 < 0) return;
+        auto get5 = [&fd5] { return std::exchange(fd5, -1); };
+        int out5 = get5();
+        close(out5);
+
+        int fd6 = open("e6", 0);
+        if (fd6 < 0) return;
+        auto c6 = [&fd6] {
+            int copy = fd6;
+            (void)std::exchange(copy, copy);
+            close(copy);
+        };
+        c6();
+    }
+    {
+        // std::swap transfers tracked handle to swapped destination.
+        int fd1 = open("f1", 0);
+        if (fd1 < 0) return;
+        auto c1 = [&fd1] {
+            int copy = fd1;
+            int other = -1;
+            std::swap(copy, other);
+            close(other);
+        };
+        c1();
+
+        int fd2 = open("f2", 0);
+        if (fd2 < 0) return;
+        int fd3 = open("f3", 0);
+        if (fd3 < 0) {
+            close(fd2);
+            return;
+        }
+        auto c2 = [&fd2, &fd3] {
+            std::swap(fd2, fd3);
+            close(fd2);
+            close(fd3);
+        };
+        c2();
+    }
+    {
+        // Self-assignment, chained assignment, inline assignment, and independent sibling alias.
+        int fd1 = open("g1", 0);
+        if (fd1 < 0) return;
+        auto c1 = [&fd1] {
+            int copy = fd1;
+            copy = copy;
+            close(copy);
+        };
+        c1();
+
+        int fd2 = open("g2", 0);
+        if (fd2 < 0) return;
+        auto c2 = [&fd2] {
+            int a = -1;
+            int b = -1;
+            a = b = fd2;
+            close(a);
+        };
+        c2();
+
+        int fd3 = open("g3", 0);
+        if (fd3 < 0) return;
+        auto c3 = [&fd3] {
+            int copy = -1;
+            close(copy = fd3);
+        };
+        c3();
+
+        int fd4 = open("g4", 0);
+        if (fd4 < 0) return;
+        auto c4 = [&fd4] {
+            int copy1 = fd4;
+            int copy2 = copy1;
+            copy1 = -1;
+            close(copy2);
+        };
+        c4();
+    }
+    {
+        // Aggregate local copy with one field overwritten still releases untouched sibling field,
+        // aggregate init releases both fields, field re-assignment restores tracking, and
+        // by-value structured binding overwrite leaves captured source intact.
+        FdPair p1{open("h1", 0), open("h2", 0)};
+        if (p1.a < 0) {
+            if (p1.b >= 0) close(p1.b);
+            return;
+        }
+        if (p1.b < 0) {
+            close(p1.a);
+            return;
+        }
+        auto c1 = [&p1] {
+            FdPair local = p1;
+            local.a = -1;
+            close(local.b);
+        };
+        c1();
+        close(p1.a);
+
+        int fd1 = open("h3", 0);
+        if (fd1 < 0) return;
+        int fd2 = open("h4", 0);
+        if (fd2 < 0) {
+            close(fd1);
+            return;
+        }
+        auto c2 = [&fd1, &fd2] {
+            FdPair local{fd1, fd2};
+            close(local.a);
+            close(local.b);
+        };
+        c2();
+
+        FdPair p3{open("h5", 0), open("h6", 0)};
+        if (p3.a < 0) {
+            if (p3.b >= 0) close(p3.b);
+            return;
+        }
+        if (p3.b < 0) {
+            close(p3.a);
+            return;
+        }
+        auto c3 = [&p3] {
+            FdPair local = p3;
+            local.a = -1;
+            local.a = p3.a;
+            close(local.a);
+            close(local.b);
+        };
+        c3();
+
+        FdPair p4{open("h7", 0), open("h8", 0)};
+        if (p4.a < 0) {
+            if (p4.b >= 0) close(p4.b);
+            return;
+        }
+        if (p4.b < 0) {
+            close(p4.a);
+            return;
+        }
+        auto c4 = [&p4] {
+            auto [a, b] = p4;
+            a = -1;
+            close(p4.a);
+            close(b);
+        };
+        c4();
+    }
+    {
+        // Non-mutating calls (const ptr, const ref, by-value, const member) preserve alias.
+        int fd1 = open("i1", 0);
+        if (fd1 < 0) return;
+        auto c1 = [&fd1] {
+            int copy = fd1;
+            inspect_const_ptr_r22(&copy);
+            inspect_const_ref_r22(copy);
+            read_val_r22(copy);
+            close(copy);
+        };
+        c1();
+
+        int fd2 = open("i2", 0);
+        if (fd2 < 0) return;
+        auto c2 = [&fd2] {
+            MutHolderR22 local{fd2};
+            (void)local.peek();
+            close(local.fd);
+        };
+        c2();
+    }
+    {
+        // Branching control flow where both branches preserve or assign tracked fd.
+        int fd1 = open("j1", 0);
+        if (fd1 < 0) return;
+        auto c1 = [&fd1, cond] {
+            int copy = -1;
+            if (cond) {
+                copy = fd1;
+            } else {
+                copy = fd1;
+            }
+            close(copy);
+        };
+        c1();
+
+        int fd2 = open("j2", 0);
+        if (fd2 < 0) return;
+        auto c2 = [&fd2, cond] {
+            int copy = fd2;
+            if (cond) {
+                close(copy);
+                copy = -1;
+            } else {
+                close(copy);
+            }
+        };
+        c2();
+    }
+    {
+        // Valid return of local copy, pointer handles, and non-mutating local pointer.
+        int fd1 = open("k1", 0);
+        if (fd1 < 0) return;
+        auto get1 = [&fd1] {
+            int copy = fd1;
+            return copy;
+        };
+        int out1 = get1();
+        close(out1);
+
+        FILE* f1 = fopen("k2", "r");
+        if (!f1) return;
+        auto cf1 = [&f1] {
+            FILE* copy = f1;
+            fclose(copy);
+            copy = nullptr;
+        };
+        cf1();
+
+        FILE* f2 = fopen("k3", "r");
+        if (!f2) return;
+        auto cf2 = [&f2] {
+            FILE* copy = nullptr;
+            copy = f2;
+            fclose(copy);
+        };
+        cf2();
+
+        int fd3 = open("k4", 0);
+        if (fd3 < 0) return;
+        auto c3 = [&fd3] {
+            int copy = fd3;
+            int* ptr = &copy;
+            (void)ptr;
+            close(copy);
+        };
+        c3();
+
+        int fd4 = open("k5", 0);
+        if (fd4 < 0) return;
+        auto c4 = [&fd4] {
+            int copy = fd4;
+            int* ptr = &copy;
+            close(*ptr);
+        };
+        c4();
+    }
+}
+
+void bad_r22_exact_repro_overwritten_local_copy() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto cleanup = [&fd] {
+        int copy = fd;
+        copy = -1;
+        close(copy);
+    };
+    cleanup();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r22_overwritten_local_copy_returned() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto get = [&fd] {
+        int copy = fd;
+        copy = -1;
+        return copy;
+    };
+    int r = get();
+    close(r);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r22_overwritten_with_other_untracked() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto cleanup = [&fd] {
+        int other = -1;
+        int copy = fd;
+        copy = other;
+        close(copy);
+    };
+    cleanup();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r22_reassigned_to_other_tracked_leaks_first() {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return;
+    int fd2 = open("b", 0);
+    if (fd2 < 0) {
+        close(fd1);
+        return;
+    }
+    auto cleanup = [&fd1, &fd2] {
+        int copy = fd1;
+        copy = fd2;
+        close(copy);
+    };
+    cleanup();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r22_local_pair_field_overwritten() {
+    FdPair p{open("a", 0), open("b", 0)};
+    if (p.a < 0) {
+        if (p.b >= 0) close(p.b);
+        return;
+    }
+    if (p.b < 0) {
+        close(p.a);
+        return;
+    }
+    auto cleanup = [&p] {
+        FdPair local_pair = p;
+        local_pair.a = -1;
+        close(local_pair.a);
+        close(local_pair.b);
+    };
+    cleanup();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r22_local_pair_init_list_field_overwritten() {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return;
+    int fd2 = open("b", 0);
+    if (fd2 < 0) {
+        close(fd1);
+        return;
+    }
+    auto cleanup = [&fd1, &fd2] {
+        FdPair local_pair{fd1, fd2};
+        local_pair.a = -1;
+        close(local_pair.a);
+        close(local_pair.b);
+    };
+    cleanup();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r22_modified_local_pair_copied_and_escaped() {
+    {
+        FdPair p{open("a", 0), open("b", 0)};
+        if (p.a < 0) {
+            if (p.b >= 0) close(p.b);
+            return;
+        }
+        if (p.b < 0) {
+            close(p.a);
+            return;
+        }
+        auto cleanup = [&p] {
+            FdPair local1 = p;
+            local1.a = -1;
+            FdPair local2 = local1;
+            close(local2.a);
+            close(local2.b);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FdPair p{open("c", 0), open("d", 0)};
+        if (p.a < 0) {
+            if (p.b >= 0) close(p.b);
+            return;
+        }
+        if (p.b < 0) {
+            close(p.a);
+            return;
+        }
+        auto cleanup = [&p] {
+            FdPair local = p;
+            local.a = -1;
+            g_pair_r22 = local;
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FdPair p{open("e", 0), open("f", 0)};
+        if (p.a < 0) {
+            if (p.b >= 0) close(p.b);
+            return;
+        }
+        if (p.b < 0) {
+            close(p.a);
+            return;
+        }
+        auto cleanup = [&p] {
+            FdPair local = p;
+            local = FdPair{-1, p.b};
+            close(local.a);
+            close(local.b);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r22_captured_var_and_field_overwritten_before_close() {
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            fd = -1;
+            close(fd);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FdPair p{open("b", 0), open("c", 0)};
+        if (p.a < 0) {
+            if (p.b >= 0) close(p.b);
+            return;
+        }
+        if (p.b < 0) {
+            close(p.a);
+            return;
+        }
+        auto cleanup = [&p] {
+            p.a = -1;
+            close(p.a);
+            close(p.b);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r22_compound_assign_and_inc_dec() {
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            int copy = fd;
+            copy += 1;
+            close(copy);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("b", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            int copy = fd;
+            copy |= 1;
+            close(copy);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("c", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            int copy = fd;
+            ++copy;
+            close(copy);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("d", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            int copy = fd;
+            copy--;
+            close(copy);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r22_std_exchange_and_swap_overwrites() {
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            int copy = fd;
+            (void)std::exchange(copy, -1);
+            close(copy);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("b", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            (void)std::exchange(fd, -1);
+            close(fd);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("c", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            int copy = -1;
+            close(std::exchange(copy, fd));
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("d", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            int copy = fd;
+            int other = -1;
+            std::swap(copy, other);
+            close(copy);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd1 = open("e1", 0);
+        if (fd1 < 0) return;
+        int fd2 = open("e2", 0);
+        if (fd2 < 0) {
+            close(fd1);
+            return;
+        }
+        auto cleanup = [&fd1, &fd2] {
+            int c1 = fd1;
+            int c2 = fd2;
+            std::swap(c1, c2);
+            close(c1);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r22_mutating_calls_and_indirect_aliases() {
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            int copy = fd;
+            overwrite_ptr_r22(&copy);
+            close(copy);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("b", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            int copy = fd;
+            overwrite_ref_r22(copy);
+            close(copy);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("c", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            MutHolderR22 local{fd};
+            local.reset();
+            close(local.fd);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("d", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            int copy = fd;
+            int& r = copy;
+            r = -1;
+            close(copy);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("e", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            int& r = fd;
+            r = -1;
+            close(fd);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("f", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            int copy = fd;
+            int* ptr = &copy;
+            *ptr = -1;
+            close(copy);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r22_conditional_and_loop_overwrites(bool cond, int k) {
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd, cond] {
+            int copy = fd;
+            if (cond) copy = -1;
+            close(copy);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("b", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd, cond] {
+            int copy = -1;
+            if (cond) copy = fd;
+            close(copy);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("c", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd, cond] {
+            int copy = fd;
+            (void)(cond ? (copy = -1) : 0);
+            close(copy);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("d", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd, cond] {
+            int copy = fd;
+            bool b = cond && ((copy = -1), true);
+            (void)b;
+            close(copy);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("e", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd, cond] {
+            int copy = fd;
+            while (cond) {
+                copy = -1;
+            }
+            close(copy);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("f", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd, k] {
+            int copy = fd;
+            switch (k) {
+                case 0:
+                    copy = -1;
+                    break;
+                default:
+                    break;
+            }
+            close(copy);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r22_pointer_structured_binding_nested_and_inline_assign() {
+    {
+        FILE* f = fopen("a", "r");
+        if (!f) return;
+        auto cleanup = [&f] {
+            FILE* copy = f;
+            copy = nullptr;
+            fclose(copy);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FdPair p{open("b1", 0), open("b2", 0)};
+        if (p.a < 0) {
+            if (p.b >= 0) close(p.b);
+            return;
+        }
+        if (p.b < 0) {
+            close(p.a);
+            return;
+        }
+        auto cleanup = [&p] {
+            auto [a, b] = p;
+            a = -1;
+            close(a);
+            close(b);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FdPair p{open("c1", 0), open("c2", 0)};
+        if (p.a < 0) {
+            if (p.b >= 0) close(p.b);
+            return;
+        }
+        if (p.b < 0) {
+            close(p.a);
+            return;
+        }
+        auto cleanup = [&p] {
+            auto& [a, b] = p;
+            a = -1;
+            close(p.a);
+            close(b);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("d", 0);
+        if (fd < 0) return;
+        auto outer = [&fd] {
+            int copy = fd;
+            copy = -1;
+            auto inner = [&copy] { close(copy); };
+            inner();
+        };
+        outer();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("e", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            int copy = fd;
+            close(copy = -1);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("f", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            int a = fd;
+            int b = fd;
+            a = b = -1;
+            close(a);
+            close(b);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+}

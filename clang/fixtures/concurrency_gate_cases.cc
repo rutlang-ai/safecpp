@@ -8327,4 +8327,433 @@ void test_r25_std_ref_param_lval_ref_escape_ok() {
     r25_spawn_sp_ref(gsp);
 }
 
+// =========================================================================
+// Round 26: Retain ownership for guards stored in local lambda captures
+// and local aggregate objects until the owning object is destroyed.
+// =========================================================================
+namespace {
+
+struct R26Holder {
+    std::unique_lock<std::mutex> g;
+};
+
+struct R26Holder2 {
+    std::unique_lock<std::mutex> g1;
+    std::unique_lock<std::mutex> g2;
+};
+
+struct R26RefHolder {
+    const std::unique_lock<std::mutex>& g;
+};
+
+template <typename F>
+void r26_inspect_const(const F& f) {
+    (void)f;
+}
+
+template <typename F>
+void r26_consume_val(F f) {
+    (void)f;
+}
+
+template <typename F>
+void r26_consume_rval(F&& f) {
+    (void)f;
+}
+
+void r26_unlock_helper(std::unique_lock<std::mutex>& lk) {
+    lk.unlock();
+}
+
+}  // namespace
+
+// Exact Codex repro: guard constructed directly into local lambda capture.
+void test_r26_lambda_capture_unique_lock_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m)] {};
+    (void)task;
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r26_lambda_capture_lock_guard_double_bad(std::mutex& m) {
+    auto task = [g = std::lock_guard<std::mutex>(m)] {};
+    (void)task;
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r26_lambda_capture_shared_lock_double_bad(std::shared_mutex& sm) {
+    auto task = [g = std::shared_lock<std::shared_mutex>(sm)] {};
+    (void)task;
+    sm.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    sm.unlock();
+}
+
+void test_r26_lambda_capture_scoped_lock_double_bad(std::mutex& m1, std::mutex& m2) {
+    auto task = [g = std::scoped_lock<std::mutex, std::mutex>(m1, m2)] {};
+    (void)task;
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+}
+
+void test_r26_lambda_capture_lifetime_ext_const_ref_double_bad(std::mutex& m) {
+    const auto& task = [g = std::unique_lock<std::mutex>(m)] {};
+    (void)task;
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r26_lambda_capture_lifetime_ext_rval_ref_double_bad(std::mutex& m) {
+    auto&& task = [g = std::unique_lock<std::mutex>(m)] {};
+    (void)task;
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r26_lambda_capture_multi_guards_double_bad(std::mutex& m1, std::mutex& m2) {
+    auto task = [g1 = std::unique_lock<std::mutex>(m1),
+                 g2 = std::unique_lock<std::mutex>(m2)] {};
+    (void)task;
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+}
+
+void test_r26_lambda_capture_same_mutex_twice_bad(std::mutex& m) {
+    auto task = [g1 = std::unique_lock<std::mutex>(m), g2 = std::unique_lock<std::mutex>(m)] {}; // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)task;
+}
+
+void test_r26_lambda_capture_moved_unique_lock_double_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> lk(m);
+    auto task = [g = std::move(lk)] {};
+    (void)task;
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r26_lambda_capture_adopt_lock_double_bad(std::mutex& m) {
+    m.lock();
+    auto task = [g = std::unique_lock<std::mutex>(m, std::adopt_lock)] {};
+    (void)task;
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r26_lambda_capture_try_to_lock_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::try_to_lock)] {};
+    (void)task;
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r26_lambda_capture_cond_adopt_or_defer_leak_bad(std::mutex& m, bool cond) {
+    m.lock();
+    auto task = [g = cond ? std::unique_lock<std::mutex>(m, std::adopt_lock)
+                          : std::unique_lock<std::mutex>(m, std::defer_lock)] {};
+    (void)task;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r26_lambda_capture_cond_two_mutexes_double_bad(std::mutex& m1,
+                                                         std::mutex& m2,
+                                                         bool cond) {
+    auto task = [g = cond ? std::unique_lock<std::mutex>(m1)
+                          : std::unique_lock<std::mutex>(m2)] {};
+    (void)task;
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+}
+
+void test_r26_lambda_capture_moved_closure_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m)] {};
+    auto task2 = std::move(task);
+    (void)task2;
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r26_lambda_capture_const_ref_inspect_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m)] {};
+    r26_inspect_const(task);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r26_lambda_capture_invoked_non_mutating_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m), count = 0]() mutable { ++count; };
+    task();
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r26_lambda_capture_mutable_release_leak_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m)]() mutable { (void)g.release(); };
+    task();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r26_temp_lambda_same_full_expr_double_bad(std::mutex& m) {
+    ([g = std::unique_lock<std::mutex>(m)] {}(),
+     m.lock(), // expected-warning {{double lock of non-recursive mutex on same path}}
+     m.unlock());
+}
+
+void test_r26_temp_lambda_moved_same_full_expr_double_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> lk(m);
+    ([g = std::move(lk)] {}(),
+     m.lock(), // expected-warning {{double lock of non-recursive mutex on same path}}
+     m.unlock());
+}
+
+void test_r26_nested_lambda_capture_double_bad(std::mutex& m) {
+    auto outer = [inner = [g = std::unique_lock<std::mutex>(m)] {}] {};
+    (void)outer;
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r26_aggregate_holder_double_bad(std::mutex& m) {
+    R26Holder h{std::unique_lock<std::mutex>(m)};
+    (void)h;
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r26_aggregate_holder_moved_guard_double_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> lk(m);
+    R26Holder h{std::move(lk)};
+    (void)h;
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r26_aggregate_holder_move_ctor_double_bad(std::mutex& m) {
+    R26Holder h1{std::unique_lock<std::mutex>(m)};
+    R26Holder h2 = std::move(h1);
+    (void)h2;
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r26_aggregate_holder_member_release_leak_bad(std::mutex& m) {
+    R26Holder h{std::unique_lock<std::mutex>(m)};
+    (void)h.g.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r26_aggregate_holder2_partial_unlock_double_bad(std::mutex& m1, std::mutex& m2) {
+    R26Holder2 h{std::unique_lock<std::mutex>(m1), std::unique_lock<std::mutex>(m2)};
+    h.g1.unlock();
+    m1.lock();
+    m1.unlock();
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+}
+
+// Positive (clean) regression tests: no false double-lock or mutex-leak warnings.
+auto test_r26_return_prvalue_lambda_ok(std::mutex& m) {
+    return [g = std::unique_lock<std::mutex>(m)] {};
+}
+
+auto test_r26_return_named_lambda_ok(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m)] {};
+    return task;
+}
+
+auto test_r26_return_moved_guard_lambda_ok(std::mutex& m) {
+    std::unique_lock<std::mutex> lk(m);
+    return [g = std::move(lk)] {};
+}
+
+auto test_r26_return_adopted_guard_lambda_ok(std::mutex& m) {
+    m.lock();
+    return [g = std::unique_lock<std::mutex>(m, std::adopt_lock)] {};
+}
+
+R26Holder test_r26_return_holder_ok(std::mutex& m) {
+    R26Holder h{std::unique_lock<std::mutex>(m)};
+    return h;
+}
+
+void test_r26_lambda_capture_clean_ok(std::mutex& m,
+                                      std::mutex& m2,
+                                      std::recursive_mutex& rm,
+                                      bool cond) {
+    // Unlocked when task is destroyed at scope exit (no false leak).
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        (void)task;
+    }
+    m.lock();
+    m.unlock();
+
+    // Lifetime-extended const ref destroyed at inner scope exit.
+    {
+        const auto& task = [g = std::unique_lock<std::mutex>(m)] {};
+        (void)task;
+    }
+    m.lock();
+    m.unlock();
+
+    // Multiple captured guards unlocked at inner scope exit.
+    {
+        auto task = [g1 = std::unique_lock<std::mutex>(m),
+                     g2 = std::unique_lock<std::mutex>(m2)] {};
+        (void)task;
+    }
+    m.lock();
+    m.unlock();
+    m2.lock();
+    m2.unlock();
+
+    // Moved-in unique_lock unlocked when inner closure leaves scope.
+    {
+        std::unique_lock<std::mutex> lk(m);
+        {
+            auto task = [g = std::move(lk)] {};
+            (void)task;
+        }
+        m.lock();
+        m.unlock();
+    }
+
+    // Deferred guard does not own m.
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)] {};
+        (void)task;
+        m.lock();
+        m.unlock();
+    }
+
+    // Adopted lock is unlocked when task leaves scope.
+    {
+        m.lock();
+        auto task = [g = std::unique_lock<std::mutex>(m, std::adopt_lock)] {};
+        (void)task;
+    }
+    m.lock();
+    m.unlock();
+
+    // try_to_lock captured guard cleanly released on scope exit.
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::try_to_lock)] {};
+        (void)task;
+    }
+
+    // Unnamed temporary lambda destroyed at the semicolon.
+    [g = std::unique_lock<std::mutex>(m)] {}();
+    m.lock();
+    m.unlock();
+
+    // Unnamed temporary lambda with moved-in guard destroyed at the semicolon.
+    {
+        std::unique_lock<std::mutex> lk(m);
+        [g = std::move(lk)] {}();
+        m.lock();
+        m.unlock();
+    }
+
+    // Unnamed temporary lambda with adopted lock destroyed at the semicolon.
+    m.lock();
+    [g = std::unique_lock<std::mutex>(m, std::adopt_lock)] {}();
+    m.lock();
+    m.unlock();
+
+    // Temporary guard on LHS of comma is NOT owned by the lambda closure.
+    {
+        auto task = [x = (std::unique_lock<std::mutex>(m), 1)] {};
+        (void)task;
+        m.lock();
+        m.unlock();
+    }
+
+    // Mutable lambda that explicitly unlocks its captured guard on invocation.
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)]() mutable { g.unlock(); };
+        task();
+        m.lock();
+        m.unlock();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)]() mutable { r26_unlock_helper(g); };
+        task();
+        m.lock();
+        m.unlock();
+    }
+
+    // Short-circuit conditional temporary lambda with moved-in guard.
+    {
+        std::unique_lock<std::mutex> lk(m);
+        (void)(cond && ([g = std::move(lk)] {}(), true));
+    }
+
+    // Closure moved into a by-value or rvalue-ref consumer releases ownership.
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        r26_consume_val(std::move(task));
+        m.lock();
+        m.unlock();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        r26_consume_rval(std::move(task));
+        m.lock();
+        m.unlock();
+    }
+
+    // Conditional capture initializers unlock cleanly on scope exit.
+    {
+        auto task = [g = cond ? std::unique_lock<std::mutex>(m)
+                              : std::unique_lock<std::mutex>(m2)] {};
+        (void)task;
+    }
+    {
+        auto task = [g = cond ? std::unique_lock<std::mutex>(m)
+                              : std::unique_lock<std::mutex>(m, std::defer_lock)] {};
+        (void)task;
+    }
+
+    // Recursive mutex captured twice in same closure.
+    {
+        auto task = [g1 = std::unique_lock<std::recursive_mutex>(rm),
+                     g2 = std::unique_lock<std::recursive_mutex>(rm)] {};
+        (void)task;
+        rm.lock();
+        rm.unlock();
+    }
+
+    // Aggregate holder: scope exit, explicit member unlock, member move, temp holder, ref holder.
+    {
+        R26Holder h{std::unique_lock<std::mutex>(m)};
+        (void)h;
+    }
+    m.lock();
+    m.unlock();
+
+    {
+        R26Holder h{std::unique_lock<std::mutex>(m)};
+        h.g.unlock();
+        m.lock();
+        m.unlock();
+    }
+
+    {
+        R26Holder h{std::unique_lock<std::mutex>(m)};
+        auto lk = std::move(h.g);
+        lk.unlock();
+        m.lock();
+        m.unlock();
+    }
+
+    {
+        (void)R26Holder{std::unique_lock<std::mutex>(m)};
+        m.lock();
+        m.unlock();
+    }
+
+    {
+        R26RefHolder rh{std::unique_lock<std::mutex>(m)};
+        (void)rh;
+    }
+}
+
 #pragma clang diagnostic pop
